@@ -11,22 +11,24 @@ import { withAbortScopes } from "./abort-scope.ts";
 import {
 	EXPLAINER_VOICE_ENCODE_CJS,
 	EXPLAINER_VOICE_PEER_CJS,
-	explainerSpokenMatches,
 	parseExplainerClips,
 } from "./cloud-app-kit-explainer.ts";
-import { narrateSpokenLine } from "./cloud-app-narrate-tool.ts";
 import type { CloudCodingCommandGateway } from "./cloud-coding-command-tools.ts";
+import {
+	createNarrationCommandWatcher,
+	type NarrationCommandPage,
+	type NarrationCommandWatcher,
+	narrationEndedReason,
+	narrationScriptCommand,
+	runNarrationPeerSession,
+	VOICE_COMMAND_MAX_BYTES,
+	VOICE_ENCODE_MS,
+	VOICE_FINISHING_SECONDS,
+	VOICE_USAGE_MS,
+} from "./cloud-narration-peer.ts";
 import { type CloudNativeToolIdentity, cloudToolRequest } from "./cloud-native-tool-authority.ts";
 import type { CloudNativeToolOperations } from "./cloud-native-tool-operations.ts";
-import {
-	type CloudVoiceCall,
-	type CloudVoiceChannel,
-	CloudVoiceLimitReached,
-	type CloudVoiceName,
-	CloudVoiceUnavailable,
-	cloudVoiceUsageFull,
-	MAX_CLOUD_VOICE_TEXT_BYTES,
-} from "./cloud-voice-channel.ts";
+import { type CloudVoiceChannel, type CloudVoiceName, cloudVoiceUsageFull } from "./cloud-voice-channel.ts";
 
 export interface StudioChatGptVoiceMachine {
 	readonly scope: CloudCodingCommandScope;
@@ -55,30 +57,17 @@ export interface StudioChatGptVoiceBatchResult {
 	readonly errorMessage?: string;
 }
 
-const MARK = "QORPERA-VOICE ";
 const SCRIPT_END = "QORPERA_STUDIO_VOICE_SCRIPT_END";
-const COMMAND_MAX_BYTES = 16_384;
 const BUDGET_MS = 240_000;
 const RESERVE_MS = 55_000;
-const USAGE_MS = 10_000;
 const PROBE_MS = 15_000;
-const OFFER_MS = 40_000;
-const CONNECTED_MS = 30_000;
-const SPEAK_MS = 45_000;
-const TURN_MS = 20_000;
 const ENDED_MS = 45_000;
-const ENCODE_MS = 90_000;
 const READ_CLIP_MS = 30_000;
 const READ_RPC_MS = 15_000;
-const FINISHING_SECONDS = 20;
-const TRIES = 3;
-const SHOWN_CHARS = 200;
-const LINE_MAX_BYTES = 256 * 1024;
 const MAX_CLIP_BYTES = 8 * 1024 * 1024;
+const MAX_RAW_CLIP_OUTPUT_BYTES = Math.ceil(MAX_CLIP_BYTES / 3) * 4 + 256;
 const CLIP_PAYLOAD = /^QORPERA_CLIP:([1-9][0-9]{0,7}):([0-9a-f]{64}):\n([A-Za-z0-9+/]*={0,2})$/;
 const WORK_ROOT = "/tmp/qorpera-studio-voice";
-
-type Line = Readonly<Record<string, unknown>>;
 
 const STUDIO_CDP_VOICE_PEER_CJS = [
 	'const { spawn } = require("node:child_process");',
@@ -361,37 +350,11 @@ function shellQuote(value: string): string {
 	return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
-function plain(text: unknown, max = 300): string {
-	const flat = String(text)
-		.replace(/[\0-\x1f\x7f]+/g, " ")
-		.replace(/\s+/g, " ")
-		.trim();
-	const chars = [...flat];
-	return chars.length > max ? `${chars.slice(0, max - 1).join("")}…` : flat;
-}
-
-function pause(ms: number, signal: AbortSignal): Promise<void> {
-	return new Promise((resolve, reject) => {
-		if (signal.aborted) return reject(signal.reason);
-		const stop = (): void => {
-			clearTimeout(timer);
-			reject(signal.reason);
-		};
-		const timer = setTimeout(() => {
-			signal.removeEventListener("abort", stop);
-			resolve();
-		}, ms);
-		signal.addEventListener("abort", stop, { once: true });
-	});
-}
-
 function withScript(work: string, file: string, script: string, then: string): string {
-	if (script.split("\n").includes(SCRIPT_END)) throw new Error("Voice helper script contains delimiter");
-	const command = `mkdir -p ${work} && cat > ${work}/${file} <<'${SCRIPT_END}' && ${then}\n${script.endsWith("\n") ? script : `${script}\n`}${SCRIPT_END}\n`;
-	if (Buffer.byteLength(command, "utf8") > COMMAND_MAX_BYTES) {
-		throw new Error(`Studio voice command exceeds ${COMMAND_MAX_BYTES} bytes`);
-	}
-	return command;
+	return narrationScriptCommand(work, file, script, then, SCRIPT_END, {
+		delimiter: "Voice helper script contains delimiter",
+		bound: `Studio voice command exceeds ${VOICE_COMMAND_MAX_BYTES} bytes`,
+	});
 }
 
 function decodeClipPayload(rawOutput: string): Uint8Array | null {
@@ -415,15 +378,15 @@ function decodeClipPayload(rawOutput: string): Uint8Array | null {
 	return new Uint8Array(decoded.buffer, decoded.byteOffset, decoded.byteLength);
 }
 
-class VoiceUnavailable extends Error {
-	readonly reason: string;
-	constructor(reason: string) {
-		super(reason);
-		this.reason = reason;
-	}
+function codingReceiptToPage(receipt: CloudCodingCommandReceipt): NarrationCommandPage {
+	return {
+		output: receipt.output,
+		nextOffset: receipt.log.nextOffset,
+		totalBytes: receipt.log.totalBytes,
+		ended: receipt.state !== "running" && receipt.state !== "unconfirmed",
+		exitCode: receipt.exitCode,
+	};
 }
-
-class VoiceLimit extends Error {}
 
 export async function recordStudioChatGptVoiceClips(input: {
 	readonly voice: Pick<CloudVoiceChannel, "open" | "usage">;
@@ -446,7 +409,7 @@ export async function recordStudioChatGptVoiceClips(input: {
 	const work = `${WORK_ROOT}-${tag}`;
 
 	const usageNow = () =>
-		withAbortScopes([signal], (usageSignal) => voice.usage(usageSignal), USAGE_MS).catch(() => undefined);
+		withAbortScopes([signal], (usageSignal) => voice.usage(usageSignal), VOICE_USAGE_MS).catch(() => undefined);
 	const initialUsage = await usageNow();
 	if (cloudVoiceUsageFull(initialUsage)) {
 		return { clips: [], stopReason: "limit_reached" };
@@ -508,107 +471,54 @@ export async function recordStudioChatGptVoiceClips(input: {
 		return parseCloudCodingCommandReceipt(content.value);
 	};
 
-	const watch = (initialReceipt: CloudCodingCommandReceipt) => {
-		const lines: Line[] = [];
-		const state = {
-			offset: initialReceipt.log.nextOffset,
-			partial: "",
-			raw: "",
-			done: false,
-			exitCode: initialReceipt.exitCode,
-			said: "",
-		};
-		const takeLine = (line: string) => {
-			if (!line.startsWith(MARK)) {
-				if (line.trim()) state.said = plain(`${state.said} ${line}`.slice(-600));
-				return;
-			}
-			try {
-				const parsed = JSON.parse(line.slice(MARK.length)) as unknown;
-				if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) lines.push(parsed as Line);
-			} catch {
-				return;
-			}
-		};
-		const ingest = (receipt: CloudCodingCommandReceipt) => {
-			state.raw += receipt.output;
-			state.partial += receipt.output;
-			state.offset = receipt.log.nextOffset;
-			state.exitCode = receipt.exitCode;
-			for (;;) {
-				const at = state.partial.indexOf("\n");
-				if (at < 0) break;
-				takeLine(state.partial.slice(0, at));
-				state.partial = state.partial.slice(at + 1);
-			}
-			if (Buffer.byteLength(state.partial) > LINE_MAX_BYTES) state.partial = "";
-			const ended = receipt.state !== "running" && receipt.state !== "unconfirmed";
-			if (ended && state.offset >= receipt.log.totalBytes) {
-				if (state.partial) takeLine(state.partial);
-				state.partial = "";
-				state.done = true;
-			}
-		};
-		ingest(initialReceipt);
-		const poll = async (until: number): Promise<boolean> => {
-			if (state.done) return false;
-			let got: CloudCodingCommandReceipt;
-			try {
-				got = checkedReceipt(
-					await cloudToolRequest(
-						(requestSignal) =>
-							gateway.read(
-								scope,
-								parseCloudCodingCommandRead({
-									commandId: initialReceipt.commandId,
-									offset: state.offset,
-									limit: CLOUD_CODING_COMMAND_PAGE_BYTES,
-								}),
-								requestSignal,
-							),
-						signal,
-						Math.max(1, Math.min(READ_RPC_MS, until - now())),
-					),
-					initialReceipt.commandId,
-				);
-			} catch (error) {
-				signal.throwIfAborted();
-				throw error;
-			}
-			ingest(got);
-			return got.output !== "";
-		};
-		const until = async (find: (line: Line) => boolean, end: number): Promise<Line | undefined> => {
-			for (;;) {
-				const found = lines.find(find);
-				if (found) return found;
-				if (state.done || now() >= end) return undefined;
-				if (!(await poll(end))) await pause(Math.max(1, Math.min(pollMs, end - now())), signal);
-			}
-		};
-		const look = async (): Promise<void> => {
-			const end = now() + READ_RPC_MS;
-			while (!state.done && now() < end && (await poll(end)));
-		};
-		const finish = async (end: number): Promise<void> => {
-			while (!state.done && now() < end) {
-				if (!(await poll(end))) await pause(Math.max(1, Math.min(pollMs, end - now())), signal);
-			}
-		};
-		return { commandId: initialReceipt.commandId, lines, state, until, look, finish };
+	const watch = (
+		initialReceipt: CloudCodingCommandReceipt,
+		watchOptions?: { readonly captureRaw?: boolean },
+	): NarrationCommandWatcher & { readonly commandId: string } => {
+		const watcher = createNarrationCommandWatcher({
+			initialPage: codingReceiptToPage(initialReceipt),
+			readPage: async (offset, until) => {
+				try {
+					const got = checkedReceipt(
+						await cloudToolRequest(
+							(requestSignal) =>
+								gateway.read(
+									scope,
+									parseCloudCodingCommandRead({
+										commandId: initialReceipt.commandId,
+										offset,
+										limit: CLOUD_CODING_COMMAND_PAGE_BYTES,
+									}),
+									requestSignal,
+								),
+							signal,
+							Math.max(1, Math.min(READ_RPC_MS, until - now())),
+						),
+						initialReceipt.commandId,
+					);
+					return codingReceiptToPage(got);
+				} catch (error) {
+					signal.throwIfAborted();
+					throw error;
+				}
+			},
+			now,
+			pollMs,
+			lookMs: READ_RPC_MS,
+			signal,
+			captureRaw: watchOptions?.captureRaw === true,
+			maxRawBytes: MAX_RAW_CLIP_OUTPUT_BYTES,
+		});
+		return { commandId: initialReceipt.commandId, ...watcher };
 	};
-
-	const endedReason = (line: Line | undefined) => (line && "ended" in line ? plain(line.ended) : undefined);
 
 	let worked = false;
 	let peerId: string | null = null;
 	let peerStopped = false;
-	let peerEnded: string | undefined;
-	let call: CloudVoiceCall | undefined;
 
-	const stopPeer = async (peer?: ReturnType<typeof watch>) => {
+	const stopPeer = async (peer?: NarrationCommandWatcher): Promise<string | undefined> => {
 		peerStopped = true;
-		if (!peerId) return;
+		if (!peerId) return undefined;
 		const stopped =
 			!signal.aborted &&
 			(await startCommand("stop", `touch ${work}/stop`, 20_000).then(
@@ -617,13 +527,14 @@ export async function recordStudioChatGptVoiceClips(input: {
 			));
 		const last =
 			stopped && peer ? await peer.until((line) => "ended" in line, by(ENDED_MS)).catch(() => undefined) : undefined;
-		peerEnded = endedReason(last);
+		const endedReason = narrationEndedReason(last);
 		if ((!last || !peer?.state.done) && peerId) {
 			const idToCancel = peerId;
 			await withAbortScopes([], (cancelSignal) => gateway.cancel(scope, idToCancel, cancelSignal), 10_000).catch(
 				() => undefined,
 			);
 		}
+		return endedReason;
 	};
 
 	const clips: StudioChatGptVoiceClip[] = [];
@@ -659,135 +570,48 @@ export async function recordStudioChatGptVoiceClips(input: {
 					work,
 					"voice-peer.cjs",
 					EXPLAINER_VOICE_PEER_CJS,
-					`QORPERA_PLAYWRIGHT=${shellQuote(playwrightMod)} exec node ${work}/voice-peer.cjs ${work} ${peerSeconds} ${FINISHING_SECONDS}`,
+					`QORPERA_PLAYWRIGHT=${shellQuote(playwrightMod)} exec node ${work}/voice-peer.cjs ${work} ${peerSeconds} ${VOICE_FINISHING_SECONDS}`,
 				)
 			: withScript(
 					work,
 					"voice-cdp-peer.cjs",
 					STUDIO_CDP_VOICE_PEER_CJS,
-					`exec node ${work}/voice-cdp-peer.cjs ${work} ${peerSeconds} ${FINISHING_SECONDS}`,
+					`exec node ${work}/voice-cdp-peer.cjs ${work} ${peerSeconds} ${VOICE_FINISHING_SECONDS}`,
 				);
 		const peer = watch(await startCommand("peer", peerCommand, (peerSeconds + 60) * 1000));
 		peerId = peer.commandId;
 
-		const kept: { readonly turn: number; readonly caption: { readonly hash: string; readonly text: string } }[] = [];
-		let callEnded: string | undefined;
-		let limitMet = false;
-		let heard = 0;
-		let unanswered = false;
-		const turnsPrinted = () =>
-			peer.lines.reduce((most, line) => (typeof line.turn === "number" ? Math.max(most, line.turn) : most), 0);
-		const unasked = () => {
-			if (kept.at(-1)?.turn === heard) kept.pop();
-			callEnded ??= "the recorder heard a turn that was not asked for";
-		};
-
-		try {
-			try {
-				const offer = await peer.until((line) => typeof line.offer === "string" || "ended" in line, by(OFFER_MS));
-				if (typeof offer?.offer !== "string") {
-					throw new VoiceUnavailable(
-						`the coding machine voice recorder did not produce an offer${endedReason(offer) ? ` (${endedReason(offer)})` : ""}`,
-					);
-				}
-				try {
-					call = await voice.open(
-						{ offerSdp: offer.offer, ...(input.voiceName ? { voice: input.voiceName } : {}) },
-						signal,
-					);
-				} catch (error) {
-					signal.throwIfAborted();
-					if (error instanceof CloudVoiceLimitReached) throw new VoiceLimit();
-					throw new VoiceUnavailable(
-						error instanceof CloudVoiceUnavailable
-							? "no voice call can be placed in this run"
-							: "the voice call could not be placed",
-					);
-				}
-				const answer = call.answerSdp.endsWith("\n") ? call.answerSdp : `${call.answerSdp}\n`;
-				const handover = `mkdir -p ${work} && printf '%s' '${Buffer.from(answer, "utf8").toString("base64")}' | base64 -d > ${work}/answer.sdp.part && mv -f ${work}/answer.sdp.part ${work}/answer.sdp`;
-				if (Buffer.byteLength(handover, "utf8") > COMMAND_MAX_BYTES) {
-					throw new VoiceUnavailable("the call answer is too large to hand to the coding machine");
-				}
+		const batch = await runNarrationPeerSession({
+			peer,
+			voice,
+			...(input.voiceName ? { voiceName: input.voiceName } : {}),
+			captions: input.captions,
+			work,
+			startAnswer: async (handover) => {
 				await startCommand("answer", handover, 20_000);
-				const connected = await peer.until((line) => line.connected === true || "ended" in line, by(CONNECTED_MS));
-				if (connected?.connected !== true) {
-					throw new VoiceUnavailable(
-						`the voice call did not connect to the coding machine recorder${endedReason(connected) ? ` (${endedReason(connected)})` : ""}`,
-					);
-				}
-			} catch (error) {
-				if (!(error instanceof VoiceUnavailable) && !(error instanceof VoiceLimit)) throw error;
-				await call?.close().catch(() => undefined);
-				call = undefined;
-				await stopPeer(peer);
-				const after = await usageNow();
-				if (error instanceof VoiceLimit || cloudVoiceUsageFull(after)) {
-					return { clips: [], stopReason: "limit_reached" };
-				}
-				return { clips: [], stopReason: "error", errorMessage: error.reason };
-			}
-
-			batch: for (const caption of input.captions) {
-				if (signal.aborted || left() < RESERVE_MS) break;
-				const spokenPrompt = narrateSpokenLine(caption.text);
-				if (Buffer.byteLength(spokenPrompt, "utf8") > MAX_CLOUD_VOICE_TEXT_BYTES) {
-					silent.push({ caption: plain(caption.text, SHOWN_CHARS), said: "" });
-					continue;
-				}
-				let said = "";
-				for (let attempt = 1; attempt <= TRIES; attempt++) {
-					if (signal.aborted || left() < RESERVE_MS) break batch;
-					await peer.look();
-					if (turnsPrinted() > heard) {
-						unasked();
-						break batch;
-					}
-					try {
-						const activeCall = call;
-						said = (
-							await withAbortScopes(
-								[signal],
-								(speakSignal) => activeCall.speak(spokenPrompt, speakSignal),
-								Math.max(1, Math.min(SPEAK_MS, left())),
-							)
-						).transcript;
-					} catch (error) {
-						signal.throwIfAborted();
-						limitMet = error instanceof CloudVoiceLimitReached;
-						callEnded = "the voice call ended";
-						unanswered = true;
-						break batch;
-					}
-					heard += 1;
-					const turn = heard;
-					const recorded = await peer.until((line) => line.turn === turn || "ended" in line, by(TURN_MS));
-					if (recorded?.turn !== turn) {
-						callEnded =
-							recorded && "ended" in recorded ? "the recorder ended" : "a recording did not arrive in time";
-						break batch;
-					}
-					if (explainerSpokenMatches(caption.text, said)) {
-						kept.push({ turn, caption });
-						break;
-					}
-					if (attempt === TRIES) {
-						silent.push({ caption: plain(caption.text, SHOWN_CHARS), said: plain(said, SHOWN_CHARS) });
-					}
-				}
-			}
-		} finally {
-			await call?.close().catch(() => undefined);
-			call = undefined;
-			if (!peerStopped) await stopPeer(peer);
+			},
+			stopPeer: () => stopPeer(peer),
+			reserveMs: RESERVE_MS,
+			left,
+			by,
+			usageNow,
+			initialUsage,
+			signal,
+			messages: {
+				noOfferPrefix: "the coding machine voice recorder did not produce an offer",
+				answerTooLarge: "the call answer is too large to hand to the coding machine",
+				notConnectedPrefix: "the voice call did not connect to the coding machine recorder",
+				callEnded: "the voice call ended",
+			},
+		});
+		if (batch.status === "open_failed") {
+			if (batch.limitReached) return { clips: [], stopReason: "limit_reached" };
+			return { clips: [], stopReason: "error", errorMessage: batch.reason };
 		}
-
-		if (turnsPrinted() > heard + (unanswered ? 1 : 0)) unasked();
-		const after = callEnded ? await usageNow() : initialUsage;
-		if (callEnded && cloudVoiceUsageFull(after)) limitMet = true;
+		silent.push(...batch.silent);
 
 		const printed = new Set(peer.lines.filter((line) => typeof line.turn === "number").map((line) => line.turn));
-		const encodable = kept.filter((each) => printed.has(each.turn));
+		const encodable = batch.kept.filter((each) => printed.has(each.turn));
 		const encodedMeta: { readonly hash: string; readonly file: string; readonly seconds: number }[] = [];
 		if (encodable.length > 0) {
 			const pairs = encodable.map((each) => `${each.turn}:${each.caption.hash}`).join(" ");
@@ -804,9 +628,9 @@ export async function recordStudioChatGptVoiceClips(input: {
 						STUDIO_CDP_WAV_ENCODE_CJS,
 						`node ${work}/voice-wav-encode.cjs ${work} ${work}/out ${pairs}`,
 					);
-			const encoder = watch(await startCommand("encode", encodeCmd, ENCODE_MS + 30_000));
+			const encoder = watch(await startCommand("encode", encodeCmd, VOICE_ENCODE_MS + 30_000));
 			const wanted = new Set(encodable.map((each) => each.caption.hash));
-			await encoder.finish(now() + ENCODE_MS);
+			await encoder.finish(now() + VOICE_ENCODE_MS);
 			for (const line of encoder.lines) {
 				if (typeof line.clip !== "string" || !wanted.has(line.clip) || "problem" in line) continue;
 				const file = typeof line.file === "string" ? line.file : "";
@@ -831,9 +655,10 @@ export async function recordStudioChatGptVoiceClips(input: {
 					`if [ -x /usr/bin/node ]; then NODE_BIN=/usr/bin/node; else NODE_BIN=node; fi; NODE_OPTIONS= "$NODE_BIN" -e ${shellQuote(READ_CLIP_SCRIPT)} -- ${shellQuote(clipPath)} 2>/dev/null`,
 					READ_CLIP_MS,
 				),
+				{ captureRaw: true },
 			);
 			await reader.finish(now() + READ_CLIP_MS);
-			const bytes = decodeClipPayload(reader.state.raw);
+			const bytes = decodeClipPayload(reader.rawText());
 			if (!bytes) continue;
 			const isWav = meta.file.endsWith(".wav");
 			clips.push({
@@ -845,18 +670,17 @@ export async function recordStudioChatGptVoiceClips(input: {
 			});
 		}
 
-		if (limitMet) {
+		if (batch.limitMet) {
 			stopReason = "limit_reached";
-		} else if (callEnded || (peerEnded && peerEnded !== "stop" && peerEnded !== "time")) {
+		} else if (batch.callEnded || (batch.peerEnded && batch.peerEnded !== "stop" && batch.peerEnded !== "time")) {
 			stopReason = "error";
-			errorMessage = callEnded ?? `The recorder ended early: ${peerEnded}`;
+			errorMessage = batch.callEnded ?? `The recorder ended early: ${batch.peerEnded}`;
 		}
 	} catch (error) {
 		if (signal.aborted) throw error;
 		stopReason = "error";
 		errorMessage = error instanceof Error ? error.message : String(error);
 	} finally {
-		await call?.close().catch(() => undefined);
 		if (peerId && !peerStopped) {
 			await withAbortScopes([], (cancelSignal) => gateway.cancel(scope, peerId!, cancelSignal), 10_000).catch(
 				() => undefined,

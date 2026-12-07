@@ -80,18 +80,13 @@ import {
 import { MemberMachineScreenControl } from "./member-control.ts";
 import { CodingCommandRouter, type CodingCommandPeer } from "./command-routing.ts";
 import { CodingExecutorHttpControl } from "./control.ts";
-import { readCodingServiceCredential } from "./credentials.ts";
+import { isValidCodingServiceCredentialName, readCodingServiceCredential } from "./credentials.ts";
 import { BrokerRepositoryCredentials, REPOSITORY_TOKEN } from "./repository-credentials.ts";
 import { BrokerRepositoryFetch, publicGitHubTransport } from "./repository-fetch.ts";
 
-// This one program file is both the executor and every desktop's stream instance, which systemd starts with
-// DESKTOP_STREAM_ROLE as its first argument (qorpera-desktop-stream@.service). The role is decided here, before any of
-// the executor's own code runs: an instance reads no configuration and no credential (none is readable to it), and
-// does nothing else.
 const DESKTOP_STREAM_INSTANCE = process.argv[2] === DESKTOP_STREAM_ROLE;
 if (DESKTOP_STREAM_INSTANCE)
 	runDesktopStreamInstance({
-		// The connection systemd accepted, as this process's standard input (StandardInput=socket).
 		connection: new Socket({ fd: 0, readable: true, writable: true }),
 		version: desktopStreamProgramVersion(fileURLToPath(import.meta.url)),
 		openRelay: (spec) => desktopRelay(new LxdUnixClient(), spec),
@@ -101,30 +96,15 @@ interface Config {
 	schema: "qorpera.coding-executor-service/v7";
 	owner: string;
 	supabaseUrl: string;
+	supabasePublishableKey: string | null;
 	commandPort: number;
 	peerCommandPort: number;
 	commandPeers: CodingCommandPeer[];
 	vmPolicy: LxdCodingExecutorHostOptions["vmPolicy"];
 	storagePolicy: LxdCodingExecutorHostOptions["storagePolicy"];
 	guest: LxdCodingExecutorHostOptions["guest"];
-	/** The company secret brokers' shared origin and the systemd credential
-	 * holding the executor's own broker token (never the runtime token guests
-	 * hold). Required unless every repository names a static credential. */
 	broker: { origin: string; executorTokenCredential: string } | null;
-	/** `credential` null: the company's GitHub connection through its broker
-	 * (the product path). A named credential: a static token file for that
-	 * repository, proof-only plumbing that bypasses the company connection. */
 	repositories: { repository: CloudCodingRepository; credential: string | null }[];
-	/** Company machines on this node (2026-09-28): the node policy SQL copies
-	 * into every machine placed here, and the pin of the machine guest helper
-	 * the reviewed machine image carries (plus the helpers of earlier images
-	 * whose machines still run here). Absent: this executor makes no machines,
-	 * but still forwards machine commands to its peers. `folder` (F3 6d), only
-	 * ever true: each boot gets a company folder view through the node's folder
-	 * service, whose control socket fences its commands' windows and output.
-	 * Every earlier helper takes the company folder as the current one does,
-	 * so its boots get and keep their view, unless `folderHelperSha256s` is
-	 * given: then only the earlier helpers it names do (an empty list: none). */
 	machines: {
 		policy: CompanyMachinePolicy;
 		helperSha256: string;
@@ -132,31 +112,11 @@ interface Config {
 		folderHelperSha256s?: string[];
 		folder: boolean;
 	} | null;
-	/** The companies' code hosts on this node (F3 step 5e): the same block as
-	 * the node inventory policy's `codeHosts`, so the node's observer accepts
-	 * exactly the VMs this executor makes. Absent: this executor never makes a
-	 * code host project or VM. */
 	codeHost: Readonly<CodeHostPolicy> | null;
-	/** The folder model for coding sessions (F3 5g-6a): the guest agent and the folder program this executor pushes into
-	 * each member machine, as files on this node with their pins, and the folder service's control socket (default
-	 * /run/qorpera-folder-control/control.sock). Absent: the NAS model. With `codeHost` as well, each session works in
-	 * its own worktree of its company's code area on the code host (5g-6b); without, its commands start at the company
-	 * folder and a turn pushes nothing. */
 	folder: { agent: PinnedFile; program: PinnedFile; controlSocket: string | null } | null;
-	/** Members' looks at agents' desktops (20260930712000): a listener on loopback `port`, reached from the member bridge
-	 * through this node's mux (/v1/member-machine-screens/), which begins each look as the member with their own token
-	 * and the project's publishable key (not a secret), at `supabaseUrl`. Absent: this executor takes no member's look,
-	 * but still serves the ones another executor sends it (the peer listener). One node of a deployment has it. */
 	memberScreens: { port: number; publishableKey: string } | null;
-	/** Members' live pictures (20260930745000): the live-picture listener on loopback `port`, reached only through node 1's
-	 * own Cloudflare tunnel (its connector on this host: `qorpera-screens-tunnel.service`). Tickets are bought on the
-	 * member listener, so it needs `memberScreens`. Absent: no stream is taken here (the peer listener still serves the
-	 * ones another executor asks of it). */
 	memberStreams: { port: number } | null;
 	gitHttp: { port: number } | null;
-	/** Desktops watched for members' live pictures, each in a process of its own: the unix socket of
-	 * `qorpera-desktop-stream.socket` (deploy/coding-worker/), which systemd answers with one instance of
-	 * `qorpera-desktop-stream@.service` per connection. Absent: members' live pictures of this node's desktops are refused. */
 	desktopStreams: { socket: string } | null;
 	webHosting: {
 		routerInternalUrl: string;
@@ -187,7 +147,7 @@ interface Config {
 interface PinnedFile { path: string; sha256: string }
 const RESERVED_CREDENTIALS = new Set(["qorpera-coding-executor-config", "qorpera-coding-registry", "qorpera-coding-command", "qorpera-coding-peer-command"]);
 const CONFIG_KEYS = "commandPeers,commandPort,guest,owner,peerCommandPort,repositories,schema,storagePolicy,supabaseUrl,vmPolicy";
-const OPTIONAL_CONFIG_KEYS = new Set(["broker", "codeHost", "desktopStreams", "folder", "gitHttp", "machineStandby", "machines", "memberScreens", "memberStreams", "snapshots", "standbyPoolSize", "webHosting"]);
+const OPTIONAL_CONFIG_KEYS = new Set(["broker", "codeHost", "desktopStreams", "folder", "gitHttp", "machineStandby", "machines", "memberScreens", "memberStreams", "snapshots", "standbyPoolSize", "supabasePublishableKey", "webHosting"]);
 function object(value: unknown): Record<string, unknown> {
 	if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("CODING_EXECUTOR_CONFIG_INVALID");
 	return value as Record<string, unknown>;
@@ -198,11 +158,17 @@ function origin(value: unknown): string {
 	if (url.protocol !== "https:" || url.username || url.password || url.pathname !== "/" || url.search || url.hash) throw new Error("CODING_EXECUTOR_CONFIG_INVALID");
 	return url.origin;
 }
+function publishableKey(value: unknown): string {
+	if (typeof value !== "string" || !/^[A-Za-z0-9._-]{8,8192}$/.test(value))
+		throw new Error("CODING_EXECUTOR_CONFIG_INVALID");
+	return value;
+}
 function broker(value: unknown): Config["broker"] {
 	if (value === undefined) return null;
 	const input = object(value);
-	if (Object.keys(input).sort().join() !== "executorTokenCredential,origin" || typeof input.executorTokenCredential !== "string" ||
-		!/^qorpera-coding-[a-z0-9-]{1,80}$/.test(input.executorTokenCredential) || RESERVED_CREDENTIALS.has(input.executorTokenCredential) ||
+	if (Object.keys(input).sort().join() !== "executorTokenCredential,origin" ||
+		!isValidCodingServiceCredentialName(input.executorTokenCredential, ["qorpera-coding-"], 80) ||
+		RESERVED_CREDENTIALS.has(input.executorTokenCredential) ||
 		input.executorTokenCredential.startsWith("qorpera-coding-repository-")) throw new Error("CODING_EXECUTOR_CONFIG_INVALID");
 	return { origin: origin(input.origin), executorTokenCredential: input.executorTokenCredential };
 }
@@ -224,17 +190,15 @@ function folderConfig(value: unknown): Config["folder"] {
 	if (keys !== "agent,program" && keys !== "agent,controlSocket,program") throw new Error("CODING_EXECUTOR_CONFIG_INVALID");
 	const agent = pinnedFile(input.agent), program = pinnedFile(input.program);
 	if (agent.path === program.path) throw new Error("CODING_EXECUTOR_CONFIG_INVALID");
-	// A Unix socket's path fits in 107 bytes.
 	return { agent, program, controlSocket: input.controlSocket === undefined ? null : absolutePath(input.controlSocket, 107) };
 }
 function memberScreensConfig(value: unknown, taken: readonly number[]): Config["memberScreens"] {
 	if (value === undefined) return null;
 	const input = object(value);
 	if (Object.keys(input).sort().join() !== "port,publishableKey" || !Number.isSafeInteger(input.port) ||
-		Number(input.port) < 1024 || Number(input.port) > 65535 || taken.includes(Number(input.port)) ||
-		typeof input.publishableKey !== "string" || !/^[A-Za-z0-9._-]{8,8192}$/.test(input.publishableKey))
+		Number(input.port) < 1024 || Number(input.port) > 65535 || taken.includes(Number(input.port)))
 		throw new Error("CODING_EXECUTOR_CONFIG_INVALID");
-	return { port: Number(input.port), publishableKey: input.publishableKey };
+	return { port: Number(input.port), publishableKey: publishableKey(input.publishableKey) };
 }
 function memberStreamsConfig(value: unknown, screens: Config["memberScreens"], taken: readonly number[]): Config["memberStreams"] {
 	if (value === undefined) return null;
@@ -283,10 +247,7 @@ function webHostingConfig(value: unknown): Config["webHosting"] {
 		"objectStorageUrl",
 	]);
 	if (Object.keys(input).some((k) => !allowed.has(k))) throw new Error("CODING_EXECUTOR_CONFIG_INVALID");
-	if (
-		typeof input.controlTokenCredential !== "string" ||
-		!/^qorpera-web-[a-z0-9-]{1,64}$/.test(input.controlTokenCredential)
-	)
+	if (!isValidCodingServiceCredentialName(input.controlTokenCredential, ["qorpera-web-"], 64))
 		throw new Error("CODING_EXECUTOR_CONFIG_INVALID");
 	const routerInternalUrl = internalHttpOrigin(input.routerInternalUrl);
 	const appHostInternalUrl =
@@ -294,8 +255,7 @@ function webHostingConfig(value: unknown): Config["webHosting"] {
 	const appHostControlTokenCredential =
 		input.appHostControlTokenCredential === undefined
 			? undefined
-			: typeof input.appHostControlTokenCredential === "string" &&
-					/^qorpera-web-[a-z0-9-]{1,64}$/.test(input.appHostControlTokenCredential)
+			: isValidCodingServiceCredentialName(input.appHostControlTokenCredential, ["qorpera-web-"], 64)
 				? input.appHostControlTokenCredential
 				: (() => {
 						throw new Error("CODING_EXECUTOR_CONFIG_INVALID");
@@ -314,8 +274,11 @@ function webHostingConfig(value: unknown): Config["webHosting"] {
 	const companyDataDirectLoginTokenCredential =
 		input.companyDataDirectLoginTokenCredential === undefined
 			? undefined
-			: typeof input.companyDataDirectLoginTokenCredential === "string" &&
-					/^qorpera-(?:web|data)-[a-z0-9-]{1,64}$/.test(input.companyDataDirectLoginTokenCredential)
+			: isValidCodingServiceCredentialName(
+						input.companyDataDirectLoginTokenCredential,
+						["qorpera-web-", "qorpera-data-"],
+						64,
+					)
 				? input.companyDataDirectLoginTokenCredential
 				: (() => {
 						throw new Error("CODING_EXECUTOR_CONFIG_INVALID");
@@ -336,21 +299,11 @@ function webHostingConfig(value: unknown): Config["webHosting"] {
 		...(objectStorageUrl !== undefined ? { objectStorageUrl } : {}),
 	};
 }
-/** The file's bytes, refused unless they are the pinned ones. */
 async function readPinned(file: PinnedFile): Promise<Buffer> {
 	const bytes = await readFile(file.path);
 	if (createHash("sha256").update(bytes).digest("hex") !== file.sha256) throw new Error("CODING_EXECUTOR_FOLDER_PROGRAM_CHANGED");
 	return bytes;
 }
-/** The reviewed JSON configuration (v7: SQL placement routes commands across
- * per-node executors using a separate, local-only peer listener and credential;
- * one coding machine per member, many sessions per machine, each attached
- * until it is archived; every guest path derives from the session, so the
- * guest section names only the image's own coding user, the log bound and the
- * helper pins. A command has no time, memory, CPU or task limit of its own). The executor claims coding sessions
- * for `owner` (qorpera_coding_executors.owner) and serves the command gateway
- * on `commandPort` behind the node's HTTPS reverse proxy. `repositories` is the
- * executor's own allowlist; SQL repository grants stay the authority. */
 export function parseCodingExecutorConfiguration(value: unknown): Config {
 	const config = object(value);
 	const keys = Object.keys(config).sort().join();
@@ -368,7 +321,7 @@ export function parseCodingExecutorConfiguration(value: unknown): Config {
 		if (Object.keys(entry).sort().join() !== "origin,owner,providerId,tokenCredential" ||
 			typeof entry.owner !== "string" || !/^[A-Za-z0-9_.:-]{1,120}$/.test(entry.owner) || entry.owner === config.owner ||
 			typeof entry.providerId !== "string" || !/^[a-z][a-z0-9_-]{0,63}$/.test(entry.providerId) ||
-			typeof entry.tokenCredential !== "string" || !/^qorpera-coding-peer-[a-z0-9-]{1,60}$/.test(entry.tokenCredential) ||
+			!isValidCodingServiceCredentialName(entry.tokenCredential, ["qorpera-coding-peer-"], 60) ||
 			RESERVED_CREDENTIALS.has(entry.tokenCredential) || entry.tokenCredential === brokerConfig?.executorTokenCredential)
 			throw new Error("CODING_EXECUTOR_CONFIG_INVALID");
 		return { owner: entry.owner, providerId: entry.providerId, origin: origin(entry.origin), tokenCredential: entry.tokenCredential };
@@ -381,8 +334,8 @@ export function parseCodingExecutorConfiguration(value: unknown): Config {
 		const entry = object(value);
 		const entryKeys = Object.keys(entry).sort().join();
 		if (entryKeys === "repository") return { repository: parseCloudCodingRepository(entry.repository), credential: null };
-		if (entryKeys !== "credential,repository" || typeof entry.credential !== "string" ||
-			!/^qorpera-coding-repository-[a-z0-9-]{1,60}$/.test(entry.credential)) throw new Error("CODING_EXECUTOR_CONFIG_INVALID");
+		if (entryKeys !== "credential,repository" ||
+			!isValidCodingServiceCredentialName(entry.credential, ["qorpera-coding-repository-"], 60)) throw new Error("CODING_EXECUTOR_CONFIG_INVALID");
 		return { repository: parseCloudCodingRepository(entry.repository), credential: entry.credential };
 	});
 	if (new Set(repositories.map((r) => JSON.stringify(r.repository))).size !== repositories.length ||
@@ -405,8 +358,6 @@ export function parseCodingExecutorConfiguration(value: unknown): Config {
 		const entry = object(config.machines);
 		const keys = Object.keys(entry).filter((key) => key !== "folder").sort().join();
 		const previous = entry.previousHelperSha256s ?? [];
-		// Given, the only earlier helpers that take the company folder as the current one does: each one of `previous`,
-		// once. Absent: every one of `previous` does.
 		const folderHelpers = entry.folderHelperSha256s;
 		if (![["helperSha256", "policy"], ["helperSha256", "policy", "previousHelperSha256s"],
 			["folderHelperSha256s", "helperSha256", "policy"], ["folderHelperSha256s", "helperSha256", "policy", "previousHelperSha256s"]]
@@ -419,7 +370,6 @@ export function parseCodingExecutorConfiguration(value: unknown): Config {
 				new Set(folderHelpers).size !== folderHelpers.length)))
 			throw new Error("CODING_EXECUTOR_CONFIG_INVALID");
 		const policy = parseCompanyMachinePolicy(entry.policy);
-		// Commands route to this executor by the coding provider's peer identity.
 		if (policy.providerId !== vmPolicy.providerId) throw new Error("CODING_EXECUTOR_CONFIG_INVALID");
 		machines = { policy, helperSha256: entry.helperSha256, previousHelperSha256s: previous as string[],
 			...(folderHelpers === undefined ? {} : { folderHelperSha256s: folderHelpers as string[] }), folder: entry.folder === true };
@@ -432,23 +382,22 @@ export function parseCodingExecutorConfiguration(value: unknown): Config {
 			throw new Error("CODING_EXECUTOR_CONFIG_INVALID");
 		}
 	}
+	const commandPort = Number(config.commandPort);
+	const peerCommandPort = Number(config.peerCommandPort);
+	const memberScreens = memberScreensConfig(config.memberScreens, [commandPort, peerCommandPort]);
+	const memberStreams = memberStreamsConfig(config.memberStreams, memberScreens, [commandPort, peerCommandPort]);
 	return {
 		schema: "qorpera.coding-executor-service/v7", owner: config.owner, supabaseUrl: origin(config.supabaseUrl),
-		commandPort: Number(config.commandPort), peerCommandPort: Number(config.peerCommandPort), commandPeers, storagePolicy, vmPolicy: vmPolicy as unknown as Config["vmPolicy"],
+		supabasePublishableKey: config.supabasePublishableKey === undefined ? null : publishableKey(config.supabasePublishableKey),
+		commandPort, peerCommandPort, commandPeers, storagePolicy, vmPolicy: vmPolicy as unknown as Config["vmPolicy"],
 		guest: guest as unknown as Config["guest"], broker: brokerConfig, repositories, machines, codeHost, folder: folderConfig(config.folder),
-		memberScreens: memberScreensConfig(config.memberScreens, [Number(config.commandPort), Number(config.peerCommandPort)]),
-		memberStreams: memberStreamsConfig(config.memberStreams,
-			memberScreensConfig(config.memberScreens, [Number(config.commandPort), Number(config.peerCommandPort)]),
-			[Number(config.commandPort), Number(config.peerCommandPort)]),
+		memberScreens,
+		memberStreams,
 		gitHttp: gitHttpConfig(config.gitHttp, [
-			Number(config.commandPort),
-			Number(config.peerCommandPort),
-			...(config.memberScreens && typeof (config.memberScreens as Record<string, unknown>).port === "number"
-				? [Number((config.memberScreens as Record<string, unknown>).port)]
-				: []),
-			...(config.memberStreams && typeof (config.memberStreams as Record<string, unknown>).port === "number"
-				? [Number((config.memberStreams as Record<string, unknown>).port)]
-				: []),
+			commandPort,
+			peerCommandPort,
+			...(memberScreens ? [memberScreens.port] : []),
+			...(memberStreams ? [memberStreams.port] : []),
 		]),
 		desktopStreams: desktopStreamsConfig(config.desktopStreams),
 		webHosting: webHostingConfig(config.webHosting),
@@ -529,34 +478,22 @@ function machineStandbyConfig(value: unknown, machines: Config["machines"]): Con
 		...(warm !== undefined ? { warm } : {}),
 	};
 }
-
-/** A loggable code for an executor error: fixed identifiers only (they carry
- * no credential or repository content), else UNCLASSIFIED. The guest's
- * refusal line uses the same rule. A code host's own error (`CODE: detail`) is
- * logged by its code. */
 export function errorCode(error: unknown): string {
 	const code = codingErrorCode(error);
 	return code === "UNCLASSIFIED" ? (codeHostErrorCode(error) ?? code) : code;
 }
 
-/** An error in the executor's log: its code, and what it says beyond that (git's message, the paths a code host's rule
- * names, free text), as one line of at most 500 characters with anything shaped like a credential taken out
- * (codingErrorDetail), or nothing when it says nothing more. */
 export function loggedError(error: unknown): { code: string; detail?: string } {
 	const detail = codingErrorDetail(error);
 	return { code: errorCode(error), ...(detail ? { detail } : {}) };
 }
 
-/** A code host's line in the executor's log, for its VM and for its jobs: an error by its code and its detail
- * (loggedError), never as itself. */
 export function logCodeHost(event: CodeHostEvent | CodeHostViewEvent): void {
 	if (event.event === "code-host") console.log(JSON.stringify(event));
 	else console.error(JSON.stringify({ event: event.event, step: event.step, project: event.project,
 		...(event.error === undefined ? {} : loggedError(event.error)) }));
 }
 
-/** Nightly care's line in the executor's log (`code-care`, `code-care-error`): an error by its code and its detail
- * (loggedError), never as itself. */
 export function logCodeCare(event: Record<string, unknown>): void {
 	if (event.event === "code-care") console.log(JSON.stringify(event));
 	else {
@@ -565,9 +502,6 @@ export function logCodeCare(event: Record<string, unknown>): void {
 	}
 }
 
-/** The change record's, the code requests', a restore's and a landing's checks' lines in the executor's log
- * (`code-change`, `code-request`, `code-restore`, `code-checks`, and each with `-error`): an error by its code and its
- * detail (loggedError), never as itself. */
 export function logCodeRecord(event: Record<string, unknown>): void {
 	if (!String(event.event).endsWith("-error")) console.log(JSON.stringify(event));
 	else {
@@ -576,20 +510,11 @@ export function logCodeRecord(event: Record<string, unknown>): void {
 	}
 }
 
-/** The import's two ways to GitHub (own code storage, step 6): the broker's fetch relay with the executor's own bearer,
- * for the company's connection (the token never comes here), and github.com itself for a public project. Without a
- * broker an import through the connection ends `failed IMPORT_RELAY_NOT_ROUTED`: only public projects and files come
- * in. */
 export function codeImportTransports(broker: { origin: string; executorToken: string; executorOwner: string } | null): CodeImportTransports {
 	return broker ? new BrokerRepositoryFetch(broker)
 		: { connection: () => { throw new CodeImportStop("failed", "IMPORT_RELAY_NOT_ROUTED"); }, public: (repository) => publicGitHubTransport(repository) };
 }
 
-/** The requests no coding turn carries, as the executor runs them (own code storage, steps 2b and 6): an agent's undo,
- * a member's download of the code, an operator's restore (a CodeRestore over care's check and bundle jobs and the bundle
- * store; its own jobs are code-host-restore.ts's; the runbook is deploy/code-host/RESTORE-RUNBOOK.md), and existing
- * code brought in from GitHub or a file (a CodeImport: the executor fetches the bytes itself, through `transports`, into
- * the one bundle store; every git step runs in the company's code host). A restore and an import need the bundle store. */
 export function codeHostRequestsOf(parts: {
 	control: CodeHostRequestsOptions["control"]; hosts: Pick<CodeHostJobs, "run">; records: CodeHostRequestsOptions["records"];
 	sites?: CodeHostRequestsOptions["sites"];
@@ -619,12 +544,8 @@ export function codeHostRequestsOf(parts: {
 	});
 }
 
-/** Independent Linux service: the identity host runs the model turn, this
- * service runs the repository VM, the command gateway and the Git broker. No
- * member client participates in this loop. */
 export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = process.env): Promise<void> {
 	if (process.platform !== "linux" || !process.getuid?.() || !process.geteuid?.()) throw new Error("UNPRIVILEGED_LINUX_REQUIRED");
-	// This program as it was loaded: the desktops' instances must be the same (their units run this same file).
 	const programVersion = desktopStreamProgramVersion(fileURLToPath(import.meta.url));
 	if (!environment.CREDENTIALS_DIRECTORY) throw new Error("CODING_CREDENTIALS_REQUIRED");
 	const directory = environment.CREDENTIALS_DIRECTORY;
@@ -632,45 +553,32 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 	const config = parseCodingExecutorConfiguration(JSON.parse(await credential("qorpera-coding-executor-config")));
 	const machine = (await readFile("/etc/machine-id", "utf8")).trim();
 	if (!/^[0-9a-f]{32}$/.test(machine)) throw new Error("CODING_NODE_IDENTITY_INVALID");
+	const machineIdSha256 = createHash("sha256").update(machine).digest("hex");
 	const serviceRoleKey = await credential("qorpera-coding-registry");
 	const control = new CodingExecutorHttpControl({ supabaseUrl: config.supabaseUrl, serviceRoleKey });
 	const brokered = config.broker ? new BrokerRepositoryCredentials({ origin: config.broker.origin,
 		executorToken: await credential(config.broker.executorTokenCredential), executorOwner: config.owner }) : null;
-	// The same broker gives each command its session's vault environment (5j-4).
 	const commandSecrets = config.broker ? new CodingMachineCommandSecrets(new BrokerCodingEnvironment({ origin: config.broker.origin,
 		executorToken: await credential(config.broker.executorTokenCredential), executorOwner: config.owner })) : null;
 	const storage = createCodingNasStorage(config.storagePolicy);
 	const journalRoot = await storage.prepareControl();
 	const lxd = new LxdUnixClient();
 	const codeHosts = config.codeHost ? new LxdCodeHosts({ client: new LxdUnixClient(), policy: config.codeHost, log: logCodeHost }) : undefined;
-	// Each company's code host jobs, one at a time: its sessions' worktrees on the folder model.
 	const codeHostJobs = codeHosts ? new CodeHostJobs({ hosts: codeHosts, client: lxd, control, log: logCodeHost }) : undefined;
-	// The bundles of the repositories kept in Qorpera go beside the journals, on the NAS, under control/code-bundles.
-	// One store for nightly care, which writes them, and for a restore, which reads them: its uses of the storage stay
-	// in one line. It checks the storage through an object of its own: one runs a single check at a time, and the
-	// executor's is in use.
 	const codeBundles = codeHostJobs ? (() => {
 		const bundleStorage = createCodingNasStorage(config.storagePolicy);
 		return createCodeBundleStore({ root: posix.join(journalRoot, CODE_BUNDLE_FOLDER), assert: (signal) => bundleStorage.assertControl(signal) });
 	})() : undefined;
-	// Nightly care of the repositories kept in Qorpera (own code storage, step 2a): its jobs yield to a turn's.
 	const codeCare = codeHostJobs && codeBundles ? new CodeHostCare({
-		control, hosts: codeHostJobs, owner: config.owner, machineIdSha256: createHash("sha256").update(machine).digest("hex"),
+		control, hosts: codeHostJobs, owner: config.owner, machineIdSha256,
 		jobs: { check: checkCodeArea, fsck: fsckCodeArea, bundle: bundleCodeArea, collect: collectCodeGarbage, retire: retireCodeWorktrees },
 		bundles: codeBundles,
 		report: logCodeCare,
 	}) : undefined;
-	// The change record of the repositories kept in Qorpera (own code storage, step 2b): each change's file under
-	// code/<owner>/<name>/changes/ and the list, written inside a landing's or an undo's own job, and otherwise by a
-	// pass of its own. And the requests no coding turn carries: an agent's undo, a member's download of the code, an
-	// operator's restore, and an import of existing code (codeHostRequestsOf).
 	const codeRecords = codeHostJobs ? new CodeChangeRecords({
 		control, hosts: codeHostJobs, write: writeCodeChangeRecords, owner: config.owner,
-		machineIdSha256: createHash("sha256").update(machine).digest("hex"), report: logCodeRecord,
+		machineIdSha256, report: logCodeRecord,
 	}) : undefined;
-	// A repository's site (step 4): the tree its landing's checks left in the repository's storage, read in a job that
-	// yields to a turn's and uploaded as a version a member can put live from What's new.
-	const machineIdSha256 = createHash("sha256").update(machine).digest("hex");
 	const nativeEdge = config.webHosting
 		? {
 				routerInternalUrl: config.webHosting.routerInternalUrl,
@@ -708,7 +616,11 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 	const serializeRepoBuild = createRepoBuildSerializer();
 	const registeredAutoRedeploys = new Set<string>();
 	const recordAutoRedeploy = (changeKey: string) => {
-		if (registeredAutoRedeploys.size >= 200) registeredAutoRedeploys.clear();
+		if (registeredAutoRedeploys.has(changeKey)) registeredAutoRedeploys.delete(changeKey);
+		else if (registeredAutoRedeploys.size >= 200) {
+			const oldest = registeredAutoRedeploys.values().next().value;
+			if (oldest !== undefined) registeredAutoRedeploys.delete(oldest);
+		}
 		registeredAutoRedeploys.add(changeKey);
 	};
 	const codeSites = codeHostJobs ? new CodeSiteUploads({
@@ -746,48 +658,45 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 		// /var/tmp there (writable under ProtectSystem=strict, removed when it stops); /tmp may be a tmpfs, held in memory.
 		credentials: brokered, gitScratchRoot: "/var/tmp",
 	}) : undefined;
-	// WHY: Enable Realtime wake on all coding-worker nodes (not just nodes with memberScreens) using publishableKey when configured or serviceRoleKey otherwise.
 	const wakeKey =
 		config.memberScreens?.publishableKey ??
-		process.env.QORPERA_SUPABASE_PUBLISHABLE_KEY?.trim() ??
-		serviceRoleKey;
-	const requestWake = new RealtimeOrchestratorWake({
-		supabaseUrl: config.supabaseUrl,
-		publishableKey: wakeKey,
-		topic: () => `qorpera-code-requests-wake-${createHash("sha256").update(`qorpera.code-requests-wake/v1:${config.owner}:${machineIdSha256}`).digest("hex")}`,
-		onState: (state, reason) => console.log(JSON.stringify({ event: "code-request-wake", state, ...(reason ? { reason } : {}) })),
-	});
-	requestWake.subscribe(() => codeRequests?.wake());
+		config.supabasePublishableKey ??
+		(environment.QORPERA_SUPABASE_PUBLISHABLE_KEY?.trim() || undefined);
+	const requestWake = wakeKey
+		? new RealtimeOrchestratorWake({
+				supabaseUrl: config.supabaseUrl,
+				publishableKey: wakeKey,
+				topic: () => `qorpera-code-requests-wake-${createHash("sha256").update(`qorpera.code-requests-wake/v1:${config.owner}:${machineIdSha256}`).digest("hex")}`,
+				onState: (state, reason) => console.log(JSON.stringify({ event: "code-request-wake", state, ...(reason ? { reason } : {}) })),
+			})
+		: undefined;
+	if (!requestWake) {
+		console.log(JSON.stringify({ event: "code-request-wake", state: "polling", reason: "NO_PUBLISHABLE_KEY" }));
+	}
+	requestWake?.subscribe(() => codeRequests?.wake());
 	let folder: LxdCodingExecutorHostOptions["folder"];
 	if (config.folder) {
 		const agent = await readPinned(config.folder.agent), program = await readPinned(config.folder.program);
-		// The folder service refuses a coding view's save that holds one of its machine's secret values (5j-5 (a)): it
-		// gets them as keyed hashes, the key made here, from what this executor masks. Without a broker there are none.
 		const folderSecretKey = new CodingFolderSecretKey();
 		const omitted = new Map<string, number>();
 		const secrets = (machineId: string) => {
 			const values = commandSecrets ? commandSecrets.values(machineId) : [];
 			if (values === undefined) return undefined;
 			const { set, omitted: count } = folderSecretKey.set(values);
-			// How many no save is checked for, when that changes: a count, never a value.
 			if ((omitted.get(machineId) ?? 0) !== count) console.log(JSON.stringify({ event: "coding-folder-secrets-omitted", machineId, omitted: count }));
 			if (count) omitted.set(machineId, count);
 			else omitted.delete(machineId);
 			return set;
 		};
 		const folderControl = new CodingFolderControl({ ...(config.folder.controlSocket ? { path: config.folder.controlSocket } : {}), secrets });
-		// The views it holds are recorded beside its journals, on the NAS: a restarted executor still ends them.
 		const records = { root: posix.join(journalRoot, "folder-views"), assert: (signal: AbortSignal) => storage.assertControl(signal) };
 		folder = {
 			views: new CodingFolderViews({ control, folder: folderControl, client: lxd, agent, program, records }), control: folderControl, client: lxd,
-			// A landing is reported to the change record in its own job, and its record's files are written there.
 			...(codeHostJobs ? { repositories: new CodeHostRepositories(codeHostJobs, {
 				...(codeRecords ? { records: codeRecords } : {}), ...(codeSites ? { sites: codeSites } : {}), report: logCodeRecord }) } : {}),
 			onMount: (mount) => console.log(JSON.stringify({ event: "coding-folder-mount", ...mount })),
-			// A landing's checks, each command as it starts and ends, in the session's machine (own code storage, step 3).
 			report: logCodeRecord,
 		};
-		// Which model this executor runs, and with what: a proof reads it from the log.
 		console.log(JSON.stringify({ event: "coding-executor-folder", agentSha256: config.folder.agent.sha256, programSha256: config.folder.program.sha256,
 			repositories: codeHostJobs ? "code-host" : "none" }));
 	}
@@ -848,14 +757,10 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 				signal.throwIfAborted();
 				const entry = config.repositories.find((r) => JSON.stringify(r.repository) === JSON.stringify(repository));
 				if (!entry) throw new Error("CODING_REPOSITORY_CREDENTIAL_UNAVAILABLE");
-				// The product path: the company's GitHub connection, released by the
-				// company's broker for this leased session only. A broker refusal is
-				// final; it never falls back to a static file.
 				if (entry.credential === null) {
 					if (!brokered) throw new Error("CODING_REPOSITORY_CREDENTIAL_UNAVAILABLE");
 					return brokered.withRepositoryToken(scope, repository, use, signal);
 				}
-				// Proof-only: a static token file explicitly configured for this repository.
 				const token = await credential(entry.credential);
 				if (!REPOSITORY_TOKEN.test(token)) throw new Error("CODING_REPOSITORY_CREDENTIAL_INVALID");
 				signal.throwIfAborted();
@@ -933,9 +838,6 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 		...(config.machines.folderHelperSha256s ? { folderHelperSha256s: config.machines.folderHelperSha256s } : {}),
 		...(config.machines.folder ? { folder: new UnixFolderControl() } : {}),
 		...(machineStandbyPool ? { standbyPool: machineStandbyPool } : {}),
-		// Every watched desktop in a process of its own that systemd starts for each connection to the socket, in its own
-		// cgroup: it opens the relay itself, and no byte of the guest's is read in this process. Without the socket in
-		// the configuration, members' live pictures are refused here.
 		...(config.desktopStreams ? {
 			desktopStreams: (spec: DesktopRelaySpec, ended: () => void) => new InstanceDesktop(
 				(config.desktopStreams as { socket: string }).socket, spec, ended,
@@ -944,7 +846,6 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 	}) : undefined;
 	const accountFills = config.broker && machineHost ? new BrokerMachineAccountFill({ origin: config.broker.origin,
 		executorToken: await credential(config.broker.executorTokenCredential), executorOwner: config.owner }) : null;
-	// Members' looks are begun as the member, never with the executor's own key (20260930712000).
 	const memberControl = config.memberScreens
 		? new MemberMachineScreenControl({ supabaseUrl: config.supabaseUrl, publishableKey: config.memberScreens.publishableKey })
 		: undefined;
@@ -962,17 +863,12 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 		owner: config.owner, providerId: config.vmPolicy.providerId, peers: config.commandPeers, control, credential: peerCredential,
 		...(memberControl ? { memberBegin: (token: string, look: { companyId: string; machineId: string; confirmed: boolean },
 			signal: AbortSignal) => memberControl.begin(token, look, signal),
-		// A member's action (20260930713000) is begun as the member too, recorded without its text.
 		memberActBegin: (token: string, act: { companyId: string; machineId: string; action: MachineScreenAction; epoch: number;
 			seat: number }, signal: AbortSignal) => memberControl.act(token, act, signal),
-		// A member's shared action (20260930734000), on the desktop they share with the agent: no hold of theirs; under the
-		// lease generation its input was made under when the page sent one (20260930738000).
 		memberShareBegin: (token: string, share: { companyId: string; machineId: string; action: MachineScreenAction;
 			generation?: number }, signal: AbortSignal) => memberControl.share(token, share, signal),
-		// A member's start of the desktop (20260930714000) is begun as the member too.
 		memberStartBegin: (token: string, start: { companyId: string; machineId: string; open?: string }, signal: AbortSignal) =>
 			memberControl.start(token, start, signal),
-		// A member's pointer pass (20260930744000) is begun as the member too; its moves ask SQL nothing.
 		memberPointerBegin: (token: string, begin: { companyId: string; machineId: string;
 			hold: { generation: number } | { epoch: number; seat: number } }, signal: AbortSignal) =>
 			memberControl.pointer(token, begin, signal) } : {}),
@@ -985,9 +881,6 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 					command: request.input.command, timeoutMs: request.input.timeoutMs }
 					: request.action === "read" ? { action: "read", read: request.input } : { action: "cancel", commandId: request.input.commandId },
 				signal),
-			// The agent's home (slice 1): `codex exec-server` inside this node's machine, as the agent's account
-			// (qorpera-agent, which reaches root without a password, as a coding session's user does); for a channel of kind
-			// `sftp` (slice C1), OpenSSH's `sftp-server` as the same account.
 			execServerLocal: (authority, signal) => machineHost.execServer(authority, signal),
 			wakeLocal: localMachineWake(machineHost),
 			codingValueLocal: localMachineCodingValue(machineHost),
@@ -1020,8 +913,6 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 					await authorizeCodingCommand(control, request, checked);
 				}
 			}, signal, authority);
-			// F3 5g-5: the command service asks the folder model's transport what the receipt shows, after its final authorization,
-			// and only then answers what the transport held of the call.
 			return codingCommandExecution(transport, request.input.commandId, request.action === "start" ? transport.start(request.scope, request.input, signal) :
 				request.action === "read" ? transport.read(request.scope, request.input, signal) : transport.cancel(request.scope, request.input.commandId, signal));
 		},
@@ -1029,7 +920,6 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 	});
 	const commands = new HttpCloudCodingCommandService({
 		token: commandToken, port: config.commandPort,
-		// G2-6b: a guest's request proves its run's lease before anything else is asked about its binding.
 		proveBinding: (binding, holder, signal) => proveNativeBinding(control, binding, holder, signal),
 		consolidatedCodingAuth: true,
 		authorize: (request, signal, holder) => {
@@ -1038,8 +928,6 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 		},
 		execute: (request, signal, authority) => router.execute(request, signal, false, authority),
 		machines: machineCommandRoutes(machineRouter, control, false),
-		// The agent's home (slice 1): one channel per run, opened on this node's machine or forwarded to the peer that
-		// holds it, as a machine command is.
 		home: {
 			authorize: (request, signal) => authorizeHomeSession(control, request, signal),
 			open: (authority, request, signal) => machineRouter.execServer(authority, request, signal),
@@ -1051,14 +939,12 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 	});
 	const peerCommands = new HttpCloudCodingCommandService({
 		token: peerToken, port: config.peerCommandPort,
-		// Only executors hold the peer token, and the forwarding one proved the guest's holder at its own ingress.
 		proveBinding: null,
 		consolidatedCodingAuth: true,
 		authorize: (request, signal) =>
 			authorizeCodingCommandV2(control, request, null, host.localRunBinding(request.scope), signal),
 		execute: (request, signal, authority) => router.execute(request, signal, true, authority),
 		machines: machineCommandRoutes(machineRouter, control, true),
-		// A home channel a peer forwarded: SQL authorizes the same session again, and it opens only on this node.
 		home: {
 			authorize: (request, signal) => authorizeHomeSession(control, request, signal),
 			open: (authority, request, signal) => machineRouter.execServer(authority, request, signal, true),
@@ -1068,19 +954,14 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 			open: (authority, request, signal) => router.openChannel(authority, request, signal, true),
 		},
 	});
-	// The member listener: loopback only; a failed look is logged by its fixed code, never with the member's token.
 	const memberScreens = config.memberScreens ? new HttpCloudMemberMachineScreenService({
 		port: config.memberScreens.port,
 		look: (look, signal) => machineRouter.memberScreen(look, signal),
-		// A member's action (20260930713000): what they typed goes to the machine and nowhere else, never to a log.
 		act: (act, signal) => machineRouter.memberAct(act, signal),
-		// A member's start of the desktop (20260930714000).
 		start: (start, signal) => machineRouter.memberStart(start, signal),
-		// A member's pointer pass and moves (20260930744000): no move is logged.
 		pointer: (pointer, signal) => machineRouter.memberPointer(pointer, signal),
 		failed: (code) => console.error(JSON.stringify({ event: "member-machine-screen-error", code })),
 	}) : undefined;
-	// Members' live pictures (20260930745000): loopback only, behind node 1's own tunnel; nothing of a stream is logged.
 	const memberStreams = config.memberStreams ? new CloudMemberMachineStreamListener({
 		host: "127.0.0.1", port: config.memberStreams.port,
 		admit: (ticket, origin) => machineRouter.admitMemberStream(ticket, origin),
@@ -1138,20 +1019,22 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 			control,
 			host,
 			owner: config.owner,
-			wake: requestWake,
+			...(requestWake ? { wake: requestWake } : {}),
 			report: (stage, error) => console.error(JSON.stringify({ event: "coding-turn-error", stage, ...loggedError(error) })),
 		});
 		executor = running;
 		// WHY: Share one wake channel across machine starts, coding session claims, coding turn completion, and surface code host jobs.
-		requestWake.subscribe(() => machineHost?.wake());
-		requestWake.start();
+		requestWake?.subscribe(() => machineHost?.wake());
+		requestWake?.start();
 		const wakeableWait = () => {
 			let pending = false;
 			let release: (() => void) | undefined;
-			const unsubscribe = requestWake.subscribe(() => {
-				if (release) release();
-				else pending = true;
-			});
+			const unsubscribe = requestWake
+				? requestWake.subscribe(() => {
+						if (release) release();
+						else pending = true;
+					})
+				: () => undefined;
 			const wait = async (ms: number): Promise<boolean> => {
 				if (stop.signal.aborted) return false;
 				if (pending) {
@@ -1173,8 +1056,6 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 			};
 			return { wait, unsubscribe };
 		};
-		// Every claimable turn runs at once; the member machines and the node's
-		// capacity are the only bound.
 		const claiming = (async () => {
 			const claimWait = wakeableWait();
 			try {
@@ -1188,8 +1069,15 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 								(status) => console.log(JSON.stringify({ event: "coding-turn", status })),
 								(error) => console.error(JSON.stringify({ event: "coding-turn-error", stage: "turn", ...loggedError(error) })),
 							);
-					} catch {
-						if (!stop.signal.aborted) console.error("CODING_EXECUTOR_TICK_UNCONFIRMED");
+					} catch (error) {
+						if (!stop.signal.aborted)
+							console.error(
+								JSON.stringify({
+									event: "coding-claim-error",
+									reason: "CODING_EXECUTOR_TICK_UNCONFIRMED",
+									...loggedError(error),
+								}),
+							);
 					}
 					if (!claimed) await claimWait.wait(2000);
 				}
@@ -1197,12 +1085,6 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 				claimWait.unsubscribe();
 			}
 		})();
-		// The keeper renews every attached session (standing by or in a turn) in a
-		// pass every 10 s from the start of the last one, each machine within 15 s,
-		// so well inside the guest lease's 45 s: a session's commands run as long as
-		// this process keeps its attachment, and stop within a minute after it
-		// cannot. Released sessions (archived, revoked, lost) are taken off beside
-		// the passes.
 		const keeping = (async () => {
 			while (!stop.signal.aborted) {
 				const started = performance.now();
@@ -1219,10 +1101,6 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 				}).catch(() => undefined);
 			}
 		})();
-		// Housekeeping (quiet sessions archived, sleep, removal, release) runs beside
-		// claiming, at start and every 30 s after a pass: a long pass never holds up
-		// a turn. Every step is logged; a failed one as coding-machine-error, and
-		// recorded on the machine.
 		const housekeeping = (async () => {
 			while (!stop.signal.aborted) {
 				try {
@@ -1235,10 +1113,6 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 				await setTimeout(30_000, undefined, { signal: stop.signal }).catch(() => undefined);
 			}
 		})();
-		// Company machines: admission, lifecycle, guest leases and command ends,
-		// every 10 s after a pass, or at once when a run asks for a machine, a stop or a
-		// release frees room, or a starting guest's boot becomes usable. A failed step is
-		// logged and recorded on its machine.
 		const machines = machineHost?.run(stop.signal, (outcomes) => {
 			if (!Array.isArray(outcomes)) console.error(JSON.stringify({ event: "company-machine-error", code: outcomes.failed }));
 			else for (const outcome of outcomes)
@@ -1246,9 +1120,6 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 				else if ((outcome.state === "done" && outcome.step !== "commands") || (outcome.state === "not-now" && outcome.code) || outcome.folder)
 					console.log(JSON.stringify({ event: "company-machine", ...outcome }));
 		});
-		// Code hosts: once at start, every one an earlier executor left started
-		// stops, and one made under another policy goes; each starts again on its
-		// company's next job.
 		const hosting = (async () => {
 			if (!codeHosts) return;
 			try {
@@ -1257,13 +1128,10 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 				if (!stop.signal.aborted) console.error(JSON.stringify({ event: "code-host-error", step: "housekeep", code: errorCode(error) }));
 			}
 		})();
-		// Beside it, at start and every minute after a pass, the code hosts of
-		// companies being deleted go with their projects; one still in a job, or
-		// whose removal failed or ran out of time, goes on a later pass.
 		const deletions = (async () => {
 			if (!codeHosts) return;
 			const deleting = controlCodeHostDeletions({
-				control, owner: config.owner, machineIdSha256: createHash("sha256").update(machine).digest("hex"),
+				control, owner: config.owner, machineIdSha256,
 			});
 			while (!stop.signal.aborted) {
 				try {
@@ -1274,10 +1142,6 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 				await setTimeout(60_000, undefined, { signal: stop.signal }).catch(() => undefined);
 			}
 		})();
-		// Nightly care of the repositories kept in Qorpera: at start and every 5 minutes after a pass, the ones the
-		// kernel says are due (each night between 01:00 and 04:00 UTC, or 30 minutes after a run a turn put off), one at
-		// a time. Beside housekeeping, never inside it: a pass lasts as long as its bundles. A pass reports each
-		// repository itself (code-care, code-care-error) and ends the run it is in as busy when the executor stops.
 		const caring = (async () => {
 			if (!codeCare) return;
 			while (!stop.signal.aborted) {
@@ -1290,9 +1154,6 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 				await setTimeout(300_000, undefined, { signal: stop.signal }).catch(() => undefined);
 			}
 		})();
-		// The code requests: at start and every 5 s after a pass, what this executor may do now. A pass runs its undos to
-		// their finish (each a job in its company's line, as urgent as a landing); a download and a restore run on beside
-		// the passes, so an undo never waits behind one, and are counted in the pass after they ended.
 		const requesting = (async () => {
 			if (!codeRequests) return;
 			while (!stop.signal.aborted) {
@@ -1305,12 +1166,9 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 				} catch (error) {
 					if (!stop.signal.aborted) console.error(JSON.stringify({ event: "code-request-error", step: "pass", ...loggedError(error) }));
 				}
-				if (!worked) await codeRequests.wait(requestWake.listening ? 5_000 : 1_000, stop.signal);
+				if (!worked) await codeRequests.wait(requestWake?.listening ? 5_000 : 1_000, stop.signal);
 			}
 		})();
-		// The change record's files a landing's or an undo's own job did not write (a refused landing, a described
-		// change, a state that changed, a backfilled row, a restore, a write that failed): at start and every minute after
-		// a pass, each repository in a job of its own that yields to a turn's.
 		const recording = (async () => {
 			if (!codeRecords) return;
 			while (!stop.signal.aborted) {
@@ -1323,7 +1181,6 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 				await setTimeout(60_000, undefined, { signal: stop.signal }).catch(() => undefined);
 			}
 		})();
-		// The sites of changes that went in: at start, a minute after each pass, and at once when a landing made one.
 		const uploading = (async () => {
 			if (!codeSites) return;
 			while (!stop.signal.aborted) {
@@ -1377,12 +1234,16 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 				console.error(JSON.stringify({ event: "coding-executor-shutdown-error", stage, ...loggedError(error) }));
 			}
 		};
-		await closeStep("member-streams", closeMemberStreams);
-		await closeStep("executor-drain", () => executor?.drain());
 		await closeStep("code-requests-wake", () => {
 			requestWake?.stop();
 			return undefined;
 		});
+		await closeStep("member-streams", closeMemberStreams);
+		await closeStep("member-screens", () => memberScreens?.close());
+		await closeStep("git-http", () => gitHttp?.close());
+		await closeStep("commands", () => commands.close());
+		await closeStep("peer-commands", () => peerCommands.close());
+		await closeStep("executor-drain", () => executor?.drain());
 		await closeStep("code-requests", () => codeRequests?.settled());
 		await closeStep("machine-host", async () => {
 			await machineHost?.settled();
@@ -1398,10 +1259,6 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 		await closeStep("machine-standby-pool", () => machineStandbyPool?.close());
 		await closeStep("code-host-jobs", () => codeHostJobs?.close());
 		await closeStep("code-hosts", () => codeHosts?.close());
-		await closeStep("commands", () => commands.close());
-		await closeStep("peer-commands", () => peerCommands.close());
-		await closeStep("member-screens", () => memberScreens?.close());
-		await closeStep("git-http", () => gitHttp?.close());
 		process.off("SIGTERM", shutdown);
 		process.off("SIGINT", shutdown);
 	}

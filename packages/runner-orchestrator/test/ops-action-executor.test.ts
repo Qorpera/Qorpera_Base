@@ -132,4 +132,31 @@ describe("createOpsActionExecutor", () => {
 			errorDetail: "Unsupported ops action kind: custom.bad",
 		});
 	});
+
+	it("rejects empty approvedChanges and rethrows when aborted instead of returning failed", async () => {
+		const executor = createOpsActionExecutor({
+			controlPlane: {
+				executeSurfaceOpsAction: vi.fn((_input, sig) => {
+					return new Promise<never>((_, reject) => {
+						sig?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), {
+							once: true,
+						});
+					});
+				}),
+			},
+		});
+		const emptyJob: ClaimedSurfaceMergeJob = {
+			...makeOpsJob({ actionKind: "noop" }),
+			approvedChanges: [],
+		};
+		expect(await executor(emptyJob, new AbortController().signal)).toEqual({
+			status: "failed",
+			errorDetail: "No approved ops changes were provided",
+		});
+
+		const ac = new AbortController();
+		const pending = executor(makeOpsJob({ actionKind: "mail.archive", actionPayload: {} }), ac.signal);
+		ac.abort();
+		await expect(pending).rejects.toThrow(/Aborted/);
+	});
 });

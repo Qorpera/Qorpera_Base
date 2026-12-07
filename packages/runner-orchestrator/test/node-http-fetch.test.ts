@@ -1,4 +1,5 @@
 import { createServer, type RequestListener } from "node:http";
+import { type AddressInfo, createServer as createTcpServer } from "node:net";
 import { Request as NodeHttpRequest } from "@whatwg-node/node-fetch";
 import { afterEach, describe, expect, it } from "vitest";
 import { nodeHttpFetch } from "../src/node-http-fetch.ts";
@@ -181,5 +182,66 @@ describe("jitless Node HTTP transport", () => {
 		await expect(
 			nodeHttpFetch(`${baseUrl}/bad-redirect`, { redirect: "follow", signal: controller.signal }),
 		).rejects.toBeInstanceOf(TypeError);
+	});
+
+	it("rejects responses truncated mid-body before Content-Length completes", async () => {
+		const tcpServer = createTcpServer((socket) => {
+			socket.once("data", () => {
+				socket.write("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial");
+				socket.end();
+			});
+		});
+		await new Promise<void>((resolve) => tcpServer.listen(0, "127.0.0.1", () => resolve()));
+		try {
+			const address = tcpServer.address() as AddressInfo;
+			await expect(nodeHttpFetch(`http://127.0.0.1:${address.port}/truncated`)).rejects.toThrow(
+				/closed before completion|terminated prematurely|aborted|ECONNRESET/i,
+			);
+		} finally {
+			await new Promise<void>((resolve) => tcpServer.close(() => resolve()));
+		}
+	});
+
+	it("completes redirects cleanly even if the initial redirect socket resets immediately", async () => {
+		const target = await listen((_request, response) => {
+			setTimeout(() => {
+				response.writeHead(200, { "content-type": "application/json" });
+				response.end('{"redirected":true}');
+			}, 30);
+		});
+		const tcpRedirect = createTcpServer((socket) => {
+			socket.once("data", () => {
+				socket.write(`HTTP/1.1 302 Found\r\nLocation: ${target}/ok\r\nContent-Length: 500\r\n\r\n`);
+				socket.destroy();
+			});
+		});
+		await new Promise<void>((resolve) => tcpRedirect.listen(0, "127.0.0.1", () => resolve()));
+		try {
+			const address = tcpRedirect.address() as AddressInfo;
+			const res = await nodeHttpFetch(`http://127.0.0.1:${address.port}/go`, { redirect: "follow" });
+			expect(res.status).toBe(200);
+			expect(await res.json()).toEqual({ redirected: true });
+		} finally {
+			await new Promise<void>((resolve) => tcpRedirect.close(() => resolve()));
+		}
+	});
+
+	it("rejects immediately and destroys the request when a response exceeds MAX_RESPONSE_BYTES", async () => {
+		let closed = false;
+		const baseUrl = await listen((_request, response) => {
+			response.on("close", () => {
+				closed = true;
+			});
+			response.writeHead(200, { "content-type": "application/octet-stream" });
+			const chunk = Buffer.alloc(1024 * 1024, 0x61);
+			for (let i = 0; i < 6; i += 1) {
+				if (response.destroyed) break;
+				response.write(chunk);
+			}
+			response.end();
+		});
+		await expect(nodeHttpFetch(`${baseUrl}/oversized`)).rejects.toThrow("exceeded its byte limit");
+		await new Promise((resolve) => setTimeout(resolve, 25));
+		expect(closed).toBe(true);
 	});
 });

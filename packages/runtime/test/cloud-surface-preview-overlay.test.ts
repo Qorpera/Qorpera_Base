@@ -911,4 +911,83 @@ describe("surface preview overlay and lineage turn context", () => {
 		const optALookup = await targetedOptionOverlay!.lookup("identity/tokens.json", new AbortController().signal);
 		expect(optALookup?.kind === "file" ? optALookup.content : "").toBe('{"accent":"#d76f45"}\n');
 	});
+
+	it("forwards turnReadOverlay on executeTurn and applies single-change whole-file ops without reading oversized live files", async () => {
+		const readCalls: string[] = [];
+		const liveReader = {
+			async readText(path: string) {
+				readCalls.push(path);
+				if (path === "identity/large.bin") {
+					throw new CloudCompanyPathNotText("Company folder file is not text");
+				}
+				return null;
+			},
+		};
+		const c1 = randomUUID();
+		const overlay = createSurfaceFolderPreviewOverlay({
+			folderRoot: "identity",
+			previewBaseChanges: [
+				{
+					changeId: c1,
+					title: "Replace and delete binary assets",
+					summary: "Updates without reading live bytes",
+					kind: "folder_patch",
+					parentSha: null,
+					headSha: null,
+					affectedPaths: ["large.bin", "fresh.md"],
+					previewBaseChangeIds: [],
+					patchManifest: [
+						{ op: "delete", path: "large.bin" },
+						{ op: "write_text", path: "fresh.md", content: "# Fresh\n" },
+					],
+					baseFiles: null,
+				},
+			],
+			liveReader,
+		});
+		const signal = new AbortController().signal;
+		const status = await overlay!.prepare(signal);
+		expect(status).toEqual({ status: "ready", skippedPaths: [] });
+		expect(readCalls).not.toContain("identity/large.bin");
+		expect(await overlay!.lookup("identity/large.bin", signal)).toMatchObject({ kind: "deleted" });
+		expect(await overlay!.lookup("identity/fresh.md", signal)).toMatchObject({ kind: "file", content: "# Fresh\n" });
+
+		let receivedOverlay: unknown = null;
+		await runSurfaceSessionTurn(
+			{
+				sessionId: randomUUID(),
+				surfaceId: randomUUID(),
+				companyId: randomUUID(),
+				surfaceSlug: "identity",
+				surfaceTitle: "Identity",
+				sourceKind: "folder",
+				folderRoot: "identity",
+				prompt: "Inspect preview",
+				previewBaseChanges: [
+					{
+						changeId: c1,
+						title: "Fresh file",
+						summary: "Adds fresh.md",
+						kind: "folder_patch",
+						parentSha: null,
+						headSha: null,
+						affectedPaths: ["fresh.md"],
+						previewBaseChangeIds: [],
+						patchManifest: [{ op: "write_text", path: "fresh.md", content: "# Fresh\n" }],
+						baseFiles: null,
+					},
+				],
+			},
+			{
+				folder: liveReader,
+				surfaceTools: { stageSurfacePatch: vi.fn() },
+				executeTurn: async (req) => {
+					receivedOverlay = req.previewOverlay;
+					return { state: "ready", replyText: "Done" };
+				},
+				completeSessionTurn: vi.fn().mockResolvedValue(undefined),
+			},
+		);
+		expect(receivedOverlay).not.toBeNull();
+	});
 });

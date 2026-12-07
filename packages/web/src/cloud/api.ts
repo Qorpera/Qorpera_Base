@@ -139,9 +139,6 @@ import type {
 } from "./types.ts";
 import { listWaitingWork, type WaitingWork } from "./waiting-work.ts";
 
-/* Typed member surface over CLIENT-CONTRACT.md §2. One method per RPC the web
- * app uses; nothing here writes a table, runs an agent, or resolves a secret. */
-
 function requiredUuid(value: string, label: string): string {
 	if (!UUID_PATTERN.test(value)) throw new Error(`${label} must be a UUID`);
 	return value;
@@ -162,38 +159,32 @@ export class CloudApi {
 		return signal ? this.cloud.rpc(name, args, signal) : this.cloud.rpc(name, args);
 	}
 
-	// Accounts, profiles, membership
-
 	listProfiles(signal?: AbortSignal): Promise<HostedProfile[]> {
 		return signal
 			? this.cloud.rpc("qorpera_list_hosted_profiles", {}, signal).then(parseProfiles)
 			: this.cloud.rpc("qorpera_list_hosted_profiles").then(parseProfiles);
 	}
 
-	/** The company's good will: its months, invoices and the card that pays them. Any member may read it. */
 	getCompanyGoodWill(profileId: string): Promise<CompanyGoodWill> {
 		return readCompanyGoodWill(this.cloud, requiredUuid(profileId, "Profile id"));
 	}
 
-	/** The good will of each of the member's companies this year, and what the member's own card paid. */
 	getMyGoodWill(): Promise<MyGoodWill> {
 		return readMyGoodWill(this.cloud);
 	}
 
-	/** Stripe's page where a founder saves the card that pays the company's good will. */
 	startGoodWillCard(profileId: string): Promise<string> {
 		return startGoodWillCard(this.cloud, requiredUuid(profileId, "Profile id"));
 	}
 
-	/** Whether the company is out of computer hours, so new work waits until hours are added
-	 * (the zero rule; migration 20260928259280_company_waiting_for_hours). Any member may ask. */
-	companyWaitingForHours(profileId: string): Promise<boolean> {
-		return this.cloud
-			.rpc("qorpera_company_waiting_for_hours", { p_profile_id: requiredUuid(profileId, "Profile id") })
-			.then((value) => value === true);
+	companyWaitingForHours(profileId: string, signal?: AbortSignal): Promise<boolean> {
+		return this.#rpc(
+			"qorpera_company_waiting_for_hours",
+			{ p_profile_id: requiredUuid(profileId, "Profile id") },
+			signal,
+		).then((value) => value === true);
 	}
 
-	/** A worker's own run, which has no conversation: its state and whether this member may stop it (gap 4b). */
 	workerRunControl(runId: string): Promise<WorkerRunControl> {
 		const id = requiredUuid(runId, "Run id");
 		return this.cloud
@@ -201,7 +192,6 @@ export class CloudApi {
 			.then((value) => parseWorkerRunControl(value, id));
 	}
 
-	/** A member's Stop of a worker's own run: the thread run's stop, by run id (gap 4b). */
 	stopWorkerRun(runId: string): Promise<WorkerRunControl> {
 		const id = requiredUuid(runId, "Run id");
 		return this.cloud
@@ -225,8 +215,6 @@ export class CloudApi {
 		});
 	}
 
-	// Founding tables: the hub's two reads. A table's own calls are in company-founding.ts.
-
 	companyFoundingAvailable(): Promise<boolean> {
 		return new CompanyFoundingApi(this.cloud).available();
 	}
@@ -235,15 +223,10 @@ export class CloudApi {
 		return new CompanyFoundingApi(this.cloud).list();
 	}
 
-	// Friends. Company invitations only reach accounts you are already friends
-	// with, so this list is the account's address book (CLIENT-CONTRACT.md §2,
-	// "Members, presence, friends, feedback").
-
 	listFriends(): Promise<HostedFriend[]> {
 		return this.cloud.rpc("qorpera_list_friends").then(parseFriends);
 	}
 
-	/** The account that has confirmed exactly this address, or null when none has. */
 	findAccountByEmail(email: string): Promise<HostedAccountMatch | null> {
 		return this.cloud
 			.rpc("qorpera_find_account_by_email", { p_email: email.trim().toLowerCase() })
@@ -265,25 +248,17 @@ export class CloudApi {
 		await this.cloud.rpc("qorpera_remove_friend", { p_user_id: requiredUuid(userId, "Account id") });
 	}
 
-	/** Marks this account online now, for its friends' "last online". */
 	markOnline(): Promise<void> {
 		return markOnline(this.cloud);
 	}
 
-	/** This account, its friends, their companies and those companies' agents, this week. */
 	getFriendsLeaderboard(): Promise<Leaderboard> {
 		return readLeaderboard(this.cloud);
 	}
 
-	/** Leaves (or joins again) the leaderboards of this account's friends. */
 	setLeaderboardHidden(hidden: boolean): Promise<void> {
 		return setLeaderboardHidden(this.cloud, hidden);
 	}
-
-	// Member pictures: the photo a member chose for their account. The cloud
-	// returns only the pictures the caller may see (themselves, company
-	// colleagues, friends); the bytes are private storage objects the member
-	// uploads into their own folder.
 
 	listMemberPictures(userIds: readonly string[]): Promise<MemberPicture[]> {
 		if (userIds.length > 200) throw new Error("Ask for at most 200 pictures at a time.");
@@ -292,22 +267,18 @@ export class CloudApi {
 			.then(parseMemberPictures);
 	}
 
-	/** Resolves true when this call stored the object, false when those bytes were already there. */
 	async uploadMemberPicture(objectName: string, picture: Blob): Promise<boolean> {
 		if (!isMemberPictureName(objectName)) throw new Error("Invalid picture name.");
 		const { error } = await this.cloud.supabase.storage.from(MEMBER_PICTURE_BUCKET).upload(objectName, picture, {
 			contentType: picture.type,
-			// The name is the content's hash, so the bytes behind it never change.
 			cacheControl: "31536000",
 			upsert: false,
 		});
 		if (!error) return true;
-		// The same picture uploaded again already sits under its name.
 		if (error.statusCode === "409" || /already exists/i.test(error.message)) return false;
 		throw error;
 	}
 
-	/** Everything in the caller's own folder: the current picture and uploads never chosen. */
 	ownMemberPictureObjects(): Promise<MemberPictureObject[]> {
 		return this.cloud.rpc("qorpera_own_member_picture_objects").then(parseMemberPictureObjects);
 	}
@@ -325,9 +296,6 @@ export class CloudApi {
 		if (error) throw error;
 	}
 
-	// Company logos (migration 20260930696000): a PNG drawn from the company folder's QorperaOS/brand/logo.svg, which
-	// members, invitees and friends of members may see; a member who may write the folder publishes it.
-
 	listCompanyLogos(profileIds: readonly string[]): Promise<CompanyLogo[]> {
 		if (profileIds.length > 200) throw new Error("Ask for at most 200 logos at a time.");
 		return this.cloud
@@ -335,12 +303,10 @@ export class CloudApi {
 			.then(parseCompanyLogos);
 	}
 
-	/** Resolves true when this call stored the PNG, false when it was already there. */
 	async uploadCompanyLogo(objectName: string, picture: Blob): Promise<boolean> {
 		if (!isCompanyLogoName(objectName)) throw new Error("Invalid logo name.");
 		const { error } = await this.cloud.supabase.storage.from(COMPANY_LOGO_BUCKET).upload(objectName, picture, {
 			contentType: "image/png",
-			// The name is the SVG's hash, so the drawing behind it never changes.
 			cacheControl: "31536000",
 			upsert: false,
 		});
@@ -349,7 +315,6 @@ export class CloudApi {
 		throw error;
 	}
 
-	/** The PNGs a company's logo folder holds, for a member who may publish its logo (the others see none). */
 	async listCompanyLogoObjects(profileId: string): Promise<{ objectName: string; createdAt: number }[]> {
 		const folder = requiredUuid(profileId, "Company id").toLowerCase();
 		const { data, error } = await this.cloud.supabase.storage.from(COMPANY_LOGO_BUCKET).list(folder, { limit: 100 });
@@ -375,7 +340,6 @@ export class CloudApi {
 		if (error) throw error;
 	}
 
-	/** Makes the uploaded PNG the company's logo, or takes it away (`objectName` null) once the folder has none. */
 	publishCompanyLogo(profileId: string, objectName: string | null): Promise<CompanyLogoChange> {
 		if (objectName !== null && !isCompanyLogoName(objectName, profileId)) throw new Error("Invalid logo name.");
 		return this.cloud
@@ -403,9 +367,6 @@ export class CloudApi {
 		).then(parseTeam);
 	}
 
-	/** Hands in the time zone this member's app shows times in, for a company that has none (migration
-	 * 20260930739000): an owner, admin or contributor; taken only while the company has none. Answers the company's
-	 * zone either way. A name the cloud does not know is refused (22023). */
 	ensureCompanyTimeZone(profileId: string, timeZone: string): Promise<string> {
 		return this.cloud
 			.rpc("qorpera_ensure_company_time_zone", {
@@ -487,8 +448,6 @@ export class CloudApi {
 		await this.cloud.rpc("qorpera_delete_hosted_profile", { p_profile_id: requiredUuid(profileId, "Profile id") });
 	}
 
-	// Organization and staff
-
 	listStaff(profileId: string, signal?: AbortSignal): Promise<HostedStaffAgent[]> {
 		return this.#rpc(
 			"qorpera_list_profile_staff",
@@ -504,9 +463,6 @@ export class CloudApi {
 			signal,
 		).then(parseHostedCompanyOrganization);
 	}
-
-	// Shared drafts: a member's unsent message in a room, which the room's other
-	// members see and edit live (20260928000500). Only its owner sends it.
 
 	listRoomDrafts(roomId: string): Promise<RoomDraft[]> {
 		return listRoomDrafts(this.cloud, requiredUuid(roomId, "Room id").toLowerCase());
@@ -538,7 +494,6 @@ export class CloudApi {
 		return subscribeRoomDrafts(this.cloud, requiredUuid(roomId, "Room id").toLowerCase(), onDraft, onHealth);
 	}
 
-	/** Who has which conversation open, live (the company's presence channel). */
 	joinPresence(
 		profileId: string,
 		onMembers: (members: PresenceMember[]) => void,
@@ -547,37 +502,30 @@ export class CloudApi {
 		return joinCompanyPresence(this.cloud, requiredUuid(profileId, "Profile id"), onMembers, onHealth);
 	}
 
-	/** Who is at a founding table now and what they are writing, live (the table's presence topic). */
 	joinFoundingPresence(profileId: string, listener: FoundingPresenceListener): FoundingPresenceHandle {
 		return joinFoundingPresence(this.cloud, requiredUuid(profileId, "Profile id").toLowerCase(), listener);
 	}
 
-	/** The conversations where the signed-in member was mentioned and has not looked yet. */
-	listMemberMentions(profileId: string): Promise<MemberMentions[]> {
-		return listMemberMentions(this.cloud, requiredUuid(profileId, "Profile id"));
+	listMemberMentions(profileId: string, signal?: AbortSignal): Promise<MemberMentions[]> {
+		return listMemberMentions(this.cloud, requiredUuid(profileId, "Profile id"), signal);
 	}
 
 	markMentionsSeen(sessionId: string): Promise<void> {
 		return markMentionsSeen(this.cloud, requiredUuid(sessionId, "Session id"));
 	}
 
-	/** The approval cards that wait for the signed-in member's answer, by agent. */
-	listWaitingApprovals(profileId: string): Promise<WaitingApproval[]> {
-		return listWaitingApprovals(this.cloud, requiredUuid(profileId, "Profile id"));
+	listWaitingApprovals(profileId: string, signal?: AbortSignal): Promise<WaitingApproval[]> {
+		return listWaitingApprovals(this.cloud, requiredUuid(profileId, "Profile id"), signal);
 	}
 
-	/** What each agent's work waits on the signed-in member for: its open cards for them and the approval cards they
-	 * answer, by agent (20260930723000). */
-	listWaitingWork(profileId: string): Promise<WaitingWork[]> {
-		return listWaitingWork(this.cloud, requiredUuid(profileId, "Profile id"));
+	listWaitingWork(profileId: string, signal?: AbortSignal): Promise<WaitingWork[]> {
+		return listWaitingWork(this.cloud, requiredUuid(profileId, "Profile id"), signal);
 	}
 
-	/** Which agents use their desktop computers now (20260930742000). */
-	listScreensInUse(profileId: string): Promise<ScreensInUse> {
-		return listScreensInUse(this.cloud, requiredUuid(profileId, "Profile id"));
+	listScreensInUse(profileId: string, signal?: AbortSignal): Promise<ScreensInUse> {
+		return listScreensInUse(this.cloud, requiredUuid(profileId, "Profile id"), signal);
 	}
 
-	/** The question cards raised for the signed-in member in the company's agent threads that still wait for them. */
 	listOpenQuestions(profileId: string): Promise<OpenQuestion[]> {
 		return listOpenQuestions(this.cloud, requiredUuid(profileId, "Profile id"));
 	}
@@ -605,7 +553,6 @@ export class CloudApi {
 		);
 	}
 
-	/** The member's own arrangement of the apps drawer over the company's apps/groups.md (20260930728000). */
 	readMemberAppLayout(profileId: string, signal?: AbortSignal): Promise<MemberAppLayoutRead> {
 		return this.#rpc(
 			"qorpera_member_app_layout",
@@ -614,7 +561,6 @@ export class CloudApi {
 		).then(parseMemberAppLayoutRead);
 	}
 
-	/** Writes it whole; refused (QAL01) when another tab wrote since `expected`. */
 	setMemberAppLayout(
 		profileId: string,
 		layout: MemberAppLayout,
@@ -651,7 +597,6 @@ export class CloudApi {
 			.then(parseSurfaceRailLayoutRead);
 	}
 
-	/** Sections are the company's; pins and hidden agents are the signed-in member's. */
 	readCompanySidebar(profileId: string, signal?: AbortSignal): Promise<CompanySidebar> {
 		return this.#rpc(
 			"qorpera_read_company_sidebar",
@@ -679,14 +624,12 @@ export class CloudApi {
 		).then(parseStaffExecutionActivity);
 	}
 
-	getRunRecovery(runId: string): Promise<HostedRunRecovery> {
-		return this.cloud
-			.rpc("qorpera_get_execution_run_recovery", { p_run_id: requiredUuid(runId, "Run id") })
-			.then(parseRunRecovery);
+	getRunRecovery(runId: string, signal?: AbortSignal): Promise<HostedRunRecovery> {
+		return this.#rpc("qorpera_get_execution_run_recovery", { p_run_id: requiredUuid(runId, "Run id") }, signal).then(
+			parseRunRecovery,
+		);
 	}
 
-	/** The desktop's "discard": the run stops counting against the agent. Nothing
-	 * is re-run, and the member's own message stays marked failed. */
 	discardFailedRun(runId: string): Promise<void> {
 		const id = requiredUuid(runId, "Run id");
 		return this.cloud
@@ -694,9 +637,6 @@ export class CloudApi {
 			.then((value) => parseRunResolution(value, id, "discard"));
 	}
 
-	/** Dismiss: a member saw the failure. The run stops standing in for the agent;
-	 * nothing is discarded, replayed or changed, so this also settles a run whose
-	 * durable outcome is still unknown, which discard refuses. */
 	acknowledgeFailedRun(runId: string): Promise<void> {
 		const id = requiredUuid(runId, "Run id");
 		return this.cloud
@@ -704,7 +644,6 @@ export class CloudApi {
 			.then((value) => parseRunResolution(value, id, "acknowledge"));
 	}
 
-	/** Try again for a session turn: the cloud releases the run and queues its inputs again. */
 	retryFailedRun(runId: string): Promise<void> {
 		const id = requiredUuid(runId, "Run id");
 		return this.cloud
@@ -712,9 +651,6 @@ export class CloudApi {
 			.then((value) => parseRunResolution(value, id, "retry"));
 	}
 
-	/** Try again for a post into a room or agent thread (20260920080000): the member's
-	 * message stays as it is and wakes the same agent once more, on the account chosen
-	 * now. Only the author of the post may do this. */
 	retryRoomDelivery(runId: string, sponsorBindingId: string, sponsorVersion: number): Promise<void> {
 		const id = requiredUuid(runId, "Run id");
 		if (!Number.isSafeInteger(sponsorVersion) || sponsorVersion < 1) throw new Error("Model account is invalid.");
@@ -727,9 +663,6 @@ export class CloudApi {
 			.then((value) => parseRoomDeliveryRetry(value, id));
 	}
 
-	/** The member whose own login pays for a run waiting at its usage limit moves it to another of their logins that can
-	 * pay now (20260930703000): it goes on there at once, from where it stopped. The cloud checks the login is theirs and
-	 * can pay; the run never comes back on the old one. */
 	movePausedRun(runId: string, connectionId: string): Promise<void> {
 		const id = requiredUuid(runId, "Run id");
 		const connection = requiredUuid(connectionId, "Model account");
@@ -738,10 +671,6 @@ export class CloudApi {
 			.then((value) => parsePausedRunMove(value, id, connection));
 	}
 
-	// Conversations
-
-	/** Every conversation of the environment the member may read, least recently changed first;
-	 * with `since`, only those changed after it (the page's own updated_at, id cursor). */
 	listSessions(environmentId: string, signal?: AbortSignal, since?: PageCursor): Promise<HostedSession[]> {
 		return collectPages((cursor) => {
 			signal?.throwIfAborted();
@@ -775,7 +704,6 @@ export class CloudApi {
 			.then(parseStaffSessionHandle);
 	}
 
-	/** The agent's one shared thread (2026-09-17 amendment); the kernel binds it to the agent's room. */
 	agentThread(environmentId: string, staffAgentId: string): Promise<AgentThreadHandle> {
 		return this.cloud
 			.rpc("qorpera_agent_thread", {
@@ -802,9 +730,6 @@ export class CloudApi {
 		).then(parseEvents);
 	}
 
-	/** A conversation's erasure generation (`memory_generation`, 20260928509140): an erase of one of its messages raises
-	 * it, and rewrites that event's body in place without a new sequence. Read from the session row under the same read
-	 * policy that Realtime's session hints use; undefined when the row is not readable. */
 	async readSessionMemoryGeneration(sessionId: string, signal?: AbortSignal): Promise<number | undefined> {
 		const id = requiredUuid(sessionId, "Session id");
 		const query = this.cloud.supabase.from("qorpera_shared_sessions").select("memory_generation").eq("id", id);
@@ -817,9 +742,6 @@ export class CloudApi {
 			: undefined;
 	}
 
-	/** The newest `limit` events of a transcript, or the newest before `beforeSequence`, oldest
-	 * first as readSessionEvents returns them (migration 20260928279410; a cloud without it
-	 * answers with a missing RPC). Same authorization as the forward read, which it runs. */
 	readSessionEventsTail(
 		sessionId: string,
 		beforeSequence: number | undefined,
@@ -836,12 +758,6 @@ export class CloudApi {
 			signal,
 		).then(parseEvents);
 	}
-
-	// Coding sessions (Order 9): what the thread element renders. The list finds
-	// the sessions an agent dispatched from a conversation; the read follows one
-	// session's event stream; answer and delegate are the owner's only writes.
-
-	// Each copy of a session is stamped with when it was asked for (CodingSession.askedAt).
 
 	listCodingSessions(sessionId: string, signal?: AbortSignal): Promise<CodingSession[]> {
 		const asked = performance.now();
@@ -888,7 +804,6 @@ export class CloudApi {
 			.then((value) => parseCodingSession(value, asked));
 	}
 
-	/** The owner archives a session: what it runs stops and it leaves its machine; its files stay. */
 	archiveCodingSession(workerId: string, clientRequestId: string): Promise<CodingSession> {
 		const asked = performance.now();
 		return this.cloud
@@ -899,7 +814,6 @@ export class CloudApi {
 			.then((value) => parseCodingSession(value, asked));
 	}
 
-	/** The session's owner reads its login and the logins they may move it to (20260930551000). */
 	listCodingSessionLogins(workerId: string, signal?: AbortSignal): Promise<CodingSessionLogins> {
 		return this.#rpc(
 			"qorpera_list_coding_session_logins",
@@ -908,7 +822,6 @@ export class CloudApi {
 		).then(parseCodingSessionLogins);
 	}
 
-	/** The session's owner moves it to another of their logins; nothing moves a session by itself. */
 	chooseCodingSessionLogin(workerId: string, connectionId: string): Promise<CodingSession> {
 		const asked = performance.now();
 		return this.cloud
@@ -919,7 +832,6 @@ export class CloudApi {
 			.then((value) => parseCodingSession(value, asked));
 	}
 
-	/** The first page of the caller's open proposals of one agent: changes its runs saved that wait for review (P40c). */
 	listAgentProposals(environmentId: string, staffAgentId: string, signal?: AbortSignal): Promise<FolderProposalPage> {
 		return this.#rpc(
 			"qorpera_member_folder_agent_proposals",
@@ -932,7 +844,6 @@ export class CloudApi {
 		).then(parseFolderProposalPage);
 	}
 
-	/** The member discards a proposal; the answer is how it stands now (a decided one answers as it was decided). */
 	discardProposal(environmentId: string, proposalId: string): Promise<FolderProposalStatus> {
 		const id = requiredUuid(proposalId, "Proposal id");
 		return this.cloud
@@ -960,7 +871,6 @@ export class CloudApi {
 		).then(parsePendingSessionInputs);
 	}
 
-	/** The company's saved secrets (references only: never a value). */
 	listSecretConnections(
 		profileId: string,
 		environmentId: string,
@@ -976,9 +886,6 @@ export class CloudApi {
 		).then(parseSecretReferences);
 	}
 
-	/** A one-time ticket to put a secret into the company's cloud custody. The
-	 * value itself goes to the secret broker's origin (`captureSecret`), never
-	 * through this RPC. */
 	beginSecretCapture(input: {
 		profileId: string;
 		environmentId: string;
@@ -1003,12 +910,6 @@ export class CloudApi {
 			.then(parseSecretCaptureTicket);
 	}
 
-	/** Post the plaintext to the secret broker, the one place that may see it.
-	 * The ticket's capability is the only credential; nothing else identifies
-	 * the member, and the answer carries a reference, never the value. Several
-	 * companies' brokers can share one origin, each its own process: the company
-	 * id (not a secret) lets the origin's router pick the company's broker, and a
-	 * broker refuses a ticket of any other company. */
 	async captureSecret(
 		ticket: CloudSecretCaptureTicket,
 		value: string,
@@ -1051,11 +952,6 @@ export class CloudApi {
 		}
 	}
 
-	/** Answer a typed card the agent raised (kernel bundle v70). Never a secret
-	 * value: a secret card answers with its outcome only. The answer is delivered
-	 * the way a message there is and runs on the member's own model account,
-	 * which `sponsor` names: like a post in an agent's shared thread (bundle v100),
-	 * like a turn request in a plain conversation (bundle v105). */
 	answerInteraction(
 		sessionId: string,
 		clientInputId: string,
@@ -1081,10 +977,6 @@ export class CloudApi {
 			.then(parseSessionInputReceipt);
 	}
 
-	/** Answer an approval card of an agent's action (kernel bundle v130). Allow once,
-	 * Always allow (a built-in check's card only; saves `ruleText` as a company
-	 * Allow rule) or Deny. When the agent stopped waiting, the answer wakes it on
-	 * the member's own model account, which `sponsor` names. */
 	answerActionReview(
 		reviewId: string,
 		clientInputId: string,
@@ -1108,15 +1000,13 @@ export class CloudApi {
 			.then(parseActionReviewReceipt);
 	}
 
-	// Company File
-
-	getCompanyFile(environmentId: string): Promise<HostedCompanyFile> {
-		return this.cloud
-			.rpc("qorpera_get_company_file", { p_environment_id: requiredUuid(environmentId, "Environment id") })
-			.then(parseCompanyFile);
+	getCompanyFile(environmentId: string, signal?: AbortSignal): Promise<HostedCompanyFile> {
+		return this.#rpc(
+			"qorpera_get_company_file",
+			{ p_environment_id: requiredUuid(environmentId, "Environment id") },
+			signal,
+		).then(parseCompanyFile);
 	}
-
-	// Feedback
 
 	async submitFeedback(clientFeedbackId: string, category: string, details: string): Promise<void> {
 		await this.cloud.rpc("qorpera_submit_product_feedback", {
@@ -1173,7 +1063,6 @@ export class CloudApi {
 	}
 }
 
-/** A saved secret as the custody describes it: ids, names and owner, never a value. */
 export interface CloudSecretReference {
 	secretId: string;
 	version: number;

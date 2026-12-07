@@ -1,29 +1,4 @@
 #!/usr/bin/env bash
-# Qorpera agent exit (E1, E2, E3, E8b, E8c): builds, checks or removes the exit on one node. Run as root.
-#
-#   qorpera-agent-exit.sh check     parse the three rule files against the kernel; change nothing
-#   qorpera-agent-exit.sh up        create or repair, in place: rules first, then namespace links, addresses, routes
-#   qorpera-agent-exit.sh down      remove all of it; refused while an agent road machine is plugged in (no override)
-#   qorpera-agent-exit.sh dns       run dnsmasq in the exit, in the foreground (the dns unit)
-#   qorpera-agent-exit.sh log       run the connection logger in the foreground (the log unit)
-#   qorpera-agent-exit.sh plug      run the agent plug's reconciler in the foreground (the plug unit)
-#   qorpera-agent-exit.sh names     run the names reconciler in the foreground (the names unit, E8b)
-#   qorpera-agent-exit.sh resolver PORT   run one company's resolver in the exit, in the foreground (its unit, E8b)
-#   qorpera-agent-exit.sh sni       run the server name checker in the exit, in the foreground (the sni unit, E8c-2)
-#   qorpera-agent-exit.sh logs      tend the logs on the node once: seal, compress, count, keep under the cap (timer)
-#   qorpera-agent-exit.sh ship      copy the sealed logs to the NAS once, each read back and compared (timer)
-#   qorpera-agent-exit.sh verify    exit 0 only when every part is up, the logger is alive and the client map is true
-#   qorpera-agent-exit.sh health    write verify's answer to <run-dir>/health.json for the node observer
-#   qorpera-agent-exit.sh status    addresses, plugged-in machines and counters
-#   qorpera-agent-exit.sh counts [--from DAY] [--to DAY] [--json]   the line guard's counts per company (E7)
-#   qorpera-agent-exit.sh lookup --at TIME [--remote ADDR [--remote-port N]] [--agent ADDR] [--window S] [--days N]
-#                   [--json]        who used an address (one or both), on every node: companies, machines, names
-#   qorpera-agent-exit.sh database-url  the exit's database login (E8b) from stdin into its root-only file; prints the
-#                   file's mode, owner, size and sha256, never the login (only the rollout script runs it)
-#   qorpera-agent-exit.sh rules-start   enable and restart the rules reader; exit 0 once it has read the database
-#
-# Layout (README.md): namespace qexit; bridge qagent0 on the node with no address; veth qx-br (node, a port of
-# qagent0) / br0 (exit, 10.210.0.1/16); uplink veth qx-up (node, 10.209.255.1/30) / up0 (exit, 10.209.255.2/30).
 set -euo pipefail
 ((BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4))) || {
 	echo "qorpera-agent-exit: needs bash 4.4 or later" >&2
@@ -45,16 +20,10 @@ upstreams=${QORPERA_AGENT_EXIT_UPSTREAMS:-9.9.9.9 1.1.1.1}
 run_dir=${QORPERA_AGENT_EXIT_RUN_DIR:-/run/qorpera-agent-exit}
 state_dir=${QORPERA_AGENT_EXIT_STATE_DIR:-/var/lib/qorpera-agent-exit}
 log_dir=${QORPERA_AGENT_EXIT_LOG_DIR:-/var/log/qorpera-agent-exit}
-# The exit's database login (E8b): root's alone; the rules reader gets it as a systemd credential.
 login_dir=${QORPERA_AGENT_EXIT_LOGIN_DIR:-/etc/qorpera-agent-exit}
 rules_unit=qorpera-agent-exit-rules.service
 rules_status=${QORPERA_AGENT_EXIT_RULES_STATUS:-/run/qorpera-agent-exit-rules/status.json}
-# The companies' network rules as the rules reader writes them (root's alone; the names reconciler reads them).
 network_rules=${QORPERA_AGENT_EXIT_NETWORK_RULES:-$state_dir/rules/rules.json}
-# The logs may hold at most this many bytes of the node's disk, and leave at least this share of it free. A node may
-# set its own in /etc/default/qorpera-agent-exit, its NAS folder (E3) and the brake's levels (E7): KEY=number lines for
-# the numbers, KEY=/absolute/path for the folder, and the levels as written (the logger says what is wrong with one);
-# nothing else is read from it.
 settings=${QORPERA_AGENT_EXIT_SETTINGS:-/etc/default/qorpera-agent-exit}
 setting() {
 	[[ -r $settings ]] || return 0
@@ -68,13 +37,11 @@ log_cap=${QORPERA_AGENT_EXIT_LOG_CAP_BYTES:-$(setting QORPERA_AGENT_EXIT_LOG_CAP
 log_cap=${log_cap:-2147483648}
 log_floor=${QORPERA_AGENT_EXIT_LOG_FLOOR_PERCENT:-$(setting QORPERA_AGENT_EXIT_LOG_FLOOR_PERCENT)}
 log_floor=${log_floor:-10}
-# The NAS folder the logs go to (README.md, "The logs on the NAS"); empty: none, and `verify` fails.
 nas_dir=${QORPERA_AGENT_EXIT_NAS_DIR-$(path_setting QORPERA_AGENT_EXIT_NAS_DIR)}
 brake_setting() {
 	[[ -r $settings ]] || return 0
 	sed -n "s/^$1=\(.*\)\$/\1/p" "$settings" | tail -1
 }
-# The brake's levels (README.md, "The brake"); none set: the brake is off.
 brake_new=${QORPERA_AGENT_EXIT_BRAKE_NEW_10S-$(brake_setting QORPERA_AGENT_EXIT_BRAKE_NEW_10S)}
 brake_failed=${QORPERA_AGENT_EXIT_BRAKE_FAILED_60S-$(brake_setting QORPERA_AGENT_EXIT_BRAKE_FAILED_60S)}
 brake_slow=${QORPERA_AGENT_EXIT_BRAKE_SLOW_10S-$(brake_setting QORPERA_AGENT_EXIT_BRAKE_SLOW_10S)}
@@ -89,13 +56,31 @@ UP_EXIT=10.209.255.2
 EXIT_TABLE="inet qorpera_agent_exit"
 HOST_TABLE="inet qorpera_agent_exit_host"
 BRIDGE_TABLE="bridge qorpera_agent_exit_bridge"
-# Leases are short so an address the agent plug quarantines (15 minutes) is free again before it is reused.
 LEASE=10m
-# Machine creators in this group may plug machines in (qorpera-agent-plug.py plug); everyone else only reads.
 PLUG_GROUP=qorpera-agent-plug
 
 usage() {
-	sed -n '4,23p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2
+	cat <<'EOF' >&2
+  qorpera-agent-exit.sh check     parse the three rule files against the kernel; change nothing
+  qorpera-agent-exit.sh up        create or repair, in place: rules first, then namespace links, addresses, routes
+  qorpera-agent-exit.sh down      remove all of it; refused while an agent road machine is plugged in (no override)
+  qorpera-agent-exit.sh dns       run dnsmasq in the exit, in the foreground (the dns unit)
+  qorpera-agent-exit.sh log       run the connection logger in the foreground (the log unit)
+  qorpera-agent-exit.sh plug      run the agent plug's reconciler in the foreground (the plug unit)
+  qorpera-agent-exit.sh names     run the names reconciler in the foreground (the names unit, E8b)
+  qorpera-agent-exit.sh resolver PORT   run one company's resolver in the exit, in the foreground (its unit, E8b)
+  qorpera-agent-exit.sh sni       run the server name checker in the exit, in the foreground (the sni unit, E8c-2)
+  qorpera-agent-exit.sh logs      tend the logs on the node once: seal, compress, count, keep under the cap (timer)
+  qorpera-agent-exit.sh ship      copy the sealed logs to the NAS once, each read back and compared (timer)
+  qorpera-agent-exit.sh verify    exit 0 only when every part is up, the logger is alive and the client map is true
+  qorpera-agent-exit.sh health    write verify's answer to <run-dir>/health.json for the node observer
+  qorpera-agent-exit.sh status    addresses, plugged-in machines and counters
+  qorpera-agent-exit.sh counts [--from DAY] [--to DAY] [--json]   the line guard's counts per company (E7)
+  qorpera-agent-exit.sh lookup --at TIME [--remote ADDR [--remote-port N]] [--agent ADDR] [--window S] [--days N]
+                  [--json]        who used an address (one or both), on every node: companies, machines, names
+  qorpera-agent-exit.sh database-url  the exit's database login (E8b) from stdin into its root-only file
+  qorpera-agent-exit.sh rules-start   enable and restart the rules reader; exit 0 once it has read the database
+EOF
 	exit 64
 }
 
@@ -107,13 +92,9 @@ die() {
 in_exit() { ip netns exec "$NS" "$@"; }
 has_ns() { [[ -e /run/netns/$NS ]]; }
 has_link() { ip link show dev "$1" >/dev/null 2>&1; }
-# True when this process already runs in the exit's namespace (a unit with NetworkNamespacePath=).
 inside_exit() { has_ns && [[ $(stat -L -c %i /proc/self/ns/net) == $(stat -L -c %i "/run/netns/$NS") ]]; }
-# The server name check (E8c-2) runs only while the kernel has both queue modules loaded. The exit never loads them, and
-# never makes the kernel load them: a queue rule would load nft_queue, the checker's queue socket nfnetlink_queue.
 queue_loaded() { [[ -d /sys/module/nft_queue && -d /sys/module/nfnetlink_queue ]]; }
 
-# One nft batch per table: create it if missing, delete it, define it again. The kernel applies all or none.
 table_batch() {
 	local table=$1 file=$2
 	[[ -r $file ]] || die "cannot read $file"
@@ -122,8 +103,6 @@ table_batch() {
 	cat -- "$file" || die "cannot read $file"
 }
 
-# The bridge rules come with their sets filled from the client map, in the same transaction: a reload never leaves
-# a plugged machine without its address for a moment.
 bridge_batch() {
 	local elements
 	elements=$(python3 "$plug_tool" elements --state-dir "$state_dir" --run-dir "$run_dir" --log-dir "$log_dir") ||
@@ -132,15 +111,12 @@ bridge_batch() {
 	[[ -z $elements ]] || printf '%s\n' "$elements"
 }
 
-# The exit's rules likewise come with the names map filled (E8b): a reload never takes a machine's DNS away.
 exit_batch() {
 	local elements
 	elements=$(python3 "$names_tool" elements --state-dir "$state_dir" --run-dir "$run_dir" --rules "$network_rules") ||
 		die "cannot read the names map"
 	table_batch "$EXIT_TABLE" "$exit_rules"
 	[[ -z $elements ]] || printf '%s\n' "$elements"
-	# The sni chain (E8c-2) in the same transaction, while the queue modules are loaded; without them "only listed" goes
-	# by address alone.
 	if queue_loaded; then cat -- "$sni_rules" || die "cannot read $sni_rules"; fi
 }
 
@@ -157,16 +133,12 @@ load_tables() {
 	nft -f /dev/stdin <<<"$bridge_text"
 }
 
-# The node never routes into or out of the agents' bridge, never answers ARP there, and has no IPv6 on the exit's
-# links. Set on every up, not only when a link is created.
 host_link_settings() {
 	sysctl -qw "net.ipv4.conf.$BRIDGE.forwarding=0" "net.ipv4.conf.$BRIDGE.rp_filter=1" \
 		"net.ipv4.conf.$BRIDGE.arp_ignore=8" "net.ipv6.conf.$BRIDGE.disable_ipv6=1" \
 		net.ipv6.conf.qx-br.disable_ipv6=1 net.ipv6.conf.qx-up.disable_ipv6=1 net.ipv4.conf.qx-up.rp_filter=1
 }
 
-# The client map and the leases: creators in the plug group add files (setgid keeps the group, the sticky bit keeps
-# one creator from removing another's); only the reconciler, as root, removes them. dnsmasq reads the leases.
 state_dirs() {
 	install -d -m 0755 "$run_dir" "$state_dir" "$state_dir/quarantine" "$state_dir/seen" "$state_dir/verified" \
 		"$run_dir/plug-stopped" "$run_dir/plug-missing" "$run_dir/plug-unflushed" "$run_dir/plug-noted"
@@ -182,12 +154,10 @@ state_dirs() {
 	[[ -e $state_dir/plug.lock ]] || install -m 0644 /dev/null "$state_dir/plug.lock"
 }
 
-# Client map entries: every machine plugged in, running or asleep (a sleeping machine has no port on the bridge).
 clients() {
 	find "$state_dir/clients" -maxdepth 1 -name '*.json' -printf '%f\n' 2>/dev/null | sed 's/\.json$//' | sort -V || true
 }
 
-# The network namespace of a running unit's main process, or nothing.
 unit_netns() {
 	local pid
 	pid=$(systemctl show -p MainPID --value "$1" 2>/dev/null || true)
@@ -196,20 +166,13 @@ unit_netns() {
 
 up() {
 	state_dirs
-	# The exit starts before LXD, which would otherwise turn forwarding on. Turning it on resets every interface's own
-	# forwarding to 1, so the agents' bridge is set back to 0 below, after it.
 	[[ $(cat /proc/sys/net/ipv4/ip_forward) == 1 ]] || sysctl -qw net.ipv4.ip_forward=1
 	has_ns || ip netns add "$NS"
 	in_exit sysctl -qw net.ipv4.ip_forward=1 net.ipv6.conf.all.disable_ipv6=1 net.ipv6.conf.default.disable_ipv6=1
-	# Rules first: links, addresses and routes come up only behind them.
 	load_tables
 	in_exit sysctl -qw net.netfilter.nf_conntrack_acct=1
 	has_link "$BRIDGE" || ip link add "$BRIDGE" type bridge
-	# LLDP frames (01:80:c2:00:00:0e) would otherwise skip every bridge hook and reach the node's own stack on the
-	# machine's port device: forward them, so the bridge rules judge them like any other frame.
 	ip link set "$BRIDGE" type bridge group_fwd_mask 0x4000 no_linklocal_learn 1 stp_state 0
-	# A qx-br or qx-up whose peer is not in this namespace (left from an earlier one) is replaced, and the name and
-	# log services, which may still run in the old namespace, are restarted into the new one.
 	local rebuilt=0
 	if has_link qx-br && ! in_exit ip link show br0 >/dev/null 2>&1; then
 		ip link del qx-br
@@ -234,9 +197,6 @@ up() {
 	in_exit ip link set up0 up
 	in_exit ip route replace default via "$UP_NODE" dev up0
 	if command -v systemctl >/dev/null && [[ -d /run/systemd/system ]]; then
-		# The name service and the companies' resolvers live in the namespace they started in. If that is not this one
-		# (a rebuild now, or one an earlier, interrupted up made), they restart into this one. The logger checks its own
-		# reader (it exits when its reader watches an old namespace, and its unit restarts it).
 		local ns dns_ns unit
 		ns=$(stat -L -c %i "/run/netns/$NS")
 		dns_ns=$(unit_netns qorpera-agent-exit-dns.service)
@@ -250,14 +210,11 @@ up() {
 			fi
 		done
 		((rebuilt)) && { systemctl try-restart --no-block qorpera-agent-exit-log.service || true; }
-		# The server name checker (E8c-2) leaves an old namespace by itself, and its unit starts it again. While the queue
-		# modules are loaded the sni chain is in the rules, so it starts here too (modules loaded after the exit came up).
 		if queue_loaded; then systemctl start --no-block qorpera-agent-exit-sni.service || true; fi
 	fi
 	echo "qorpera-agent-exit: up"
 }
 
-# The companies' resolver units systemd has loaded (E8b).
 resolver_units() {
 	systemctl list-units --all --plain --no-legend --full 'qorpera-agent-exit-resolver@*.service' 2>/dev/null |
 		grep -o 'qorpera-agent-exit-resolver@[0-9]*\.service' || true
@@ -285,14 +242,11 @@ down() {
 		for pid in $(ip netns pids "$NS"); do kill -9 "$pid" 2>/dev/null || true; done
 	fi
 	if has_ns; then ip netns del "$NS"; fi
-	# The veths go with the namespace, a moment after it: wait for them, and never stop half way on one that vanished
-	# between the check and the delete (the bridge and the node's rules would stay).
 	for link in qx-br qx-up; do
 		for _ in $(seq 1 25); do has_link "$link" || break; sleep 0.2; done
 		if has_link "$link"; then ip link del "$link" 2>/dev/null || ! has_link "$link" || die "cannot remove $link"; fi
 	done
 	if has_link "$BRIDGE"; then ip link del "$BRIDGE"; fi
-	# The node's rules go last, after the links they guard.
 	if nft list table $HOST_TABLE >/dev/null 2>&1; then nft delete table $HOST_TABLE; fi
 	if nft list table $BRIDGE_TABLE >/dev/null 2>&1; then nft delete table $BRIDGE_TABLE; fi
 	echo "qorpera-agent-exit: down"
@@ -302,9 +256,6 @@ dns() {
 	local args=() server
 	has_ns || die "the exit is not up"
 	for server in $upstreams; do args+=("--server=$server"); done
-	# Static leases only: the agent plug (E2) writes one "mac,address" file per machine into dhcp-hosts and sends
-	# SIGHUP (the dns unit's reload) when it removes one. Machines' own names are ignored and never published, and so
-	# are their client ids: a lease is the MAC's alone, so no machine can reach another's lease by naming its id.
 	local command=(dnsmasq --keep-in-foreground --conf-file=/dev/null --pid-file=
 		--no-resolv --no-hosts --no-poll --bind-interfaces --interface=br0 --listen-address="$GATEWAY"
 		"${args[@]}"
@@ -313,15 +264,10 @@ dns() {
 		--dhcp-hostsdir="$state_dir/dhcp-hosts" --dhcp-leasefile="$run_dir/dnsmasq.leases"
 		--dhcp-option=option:router,"$GATEWAY" --dhcp-option=option:dns-server,"$GATEWAY"
 		--log-queries=extra --log-facility="$log_dir/dns.log" --log-async=50)
-	# dnsmasq stamps its log lines with the local time and no zone: UTC, whatever the node's zone, as the lookup reads
-	# them.
 	export TZ=UTC
 	if inside_exit; then exec "${command[@]}"; else exec ip netns exec "$NS" "${command[@]}"; fi
 }
 
-# The server name checker (E8c-2): reads queue 0 in the exit, where the sni chain sends the packets of each only-listed
-# port 443 flow until its ClientHello is judged. Without the queue modules it says so and ends (its unit does not even
-# start then); it never loads them.
 sni() {
 	has_ns || die "the exit is not up"
 	local command=(python3 "$sni_tool" check --state-dir "$state_dir" --run-dir "$run_dir" --rules "$network_rules"
@@ -329,12 +275,6 @@ sni() {
 	if inside_exit; then exec "${command[@]}"; else exec ip netns exec "$NS" "${command[@]}"; fi
 }
 
-# One company's resolver (E8b): answers "no such name" for its blocked names (the servers file the names reconciler
-# writes) and asks the upstreams for every other. No DHCP, no leases: the main dnsmasq keeps those. It logs to the same
-# file as the main one (each writes whole lines, appending). Without its servers file it does not start: dnsmasq would
-# run with no list at all. In "only listed" mode (E8c, the mode file says so) the servers file names the upstreams for
-# each allowed name and answers every other itself, so it gets no upstreams of its own, and it puts each address it
-# gives out for an allowed name in the company's set allow_<port>, which its machines' chain only_<port> lets through.
 resolver() {
 	local port=$1 args=() server servers mode=open
 	[[ $port =~ ^[1-9][0-9]{4}$ ]] && ((port >= 10001 && port <= 19999)) || die "resolver: not a resolver port: $port"
@@ -362,8 +302,6 @@ log() {
 	has_ns || die "the exit is not up"
 	install -d -m 0750 "$log_dir"
 	install -d -m 0755 "$run_dir"
-	# The brake's levels go with "=": one that looks like an option is a bad level (verify says so), not a logger that
-	# cannot start.
 	exec python3 "$logger" --netns "$NS" --log-dir "$log_dir" --heartbeat "$run_dir/logger.heartbeat" \
 		--pause-file "$run_dir/logger.pause" --failing-file "$run_dir/logger.failing" --cap-bytes "$log_cap" \
 		--floor-percent "$log_floor" --state-dir "$state_dir" --brake-status "$run_dir/brake.json" \
@@ -397,7 +335,7 @@ names() {
 }
 
 verify() {
-	local problems=() setting ns listing problem check_sni=0
+	local problems=() setting ns dns_ns listing problem check_sni=0
 	has_ns || problems+=("no namespace $NS")
 	has_link "$BRIDGE" || problems+=("no bridge $BRIDGE")
 	if has_link "$BRIDGE"; then
@@ -405,7 +343,6 @@ verify() {
 			[[ $(cat "/proc/sys/net/ipv4/conf/$BRIDGE/${setting%=*}" 2>/dev/null || true) == "${setting#*=}" ]] ||
 				problems+=("$BRIDGE ${setting%=*} is not ${setting#*=}")
 		done
-		# Ubuntu's sysctl.d sets rp_filter=2 on every interface (and on "all", which wins); either filter is fine.
 		[[ $(cat "/proc/sys/net/ipv4/conf/$BRIDGE/rp_filter" 2>/dev/null || echo 0) != 0 ]] || problems+=("$BRIDGE rp_filter is off")
 		[[ $(cat "/sys/class/net/$BRIDGE/bridge/group_fwd_mask" 2>/dev/null || true) == 0x4000 ]] ||
 			problems+=("$BRIDGE does not forward LLDP frames through its rules")
@@ -426,7 +363,7 @@ verify() {
 			case "$listing" in *" $2/30 "*) ;; *) echo "up0 lacks $2/30" ;; esac
 			listing=$(ip route show default 2>/dev/null) || true
 			case "$listing" in *"via $3 "*) ;; *) echo "no default route via $3" ;; esac
-			if ! rules=$(nft list table "$4" "$5" 2>/dev/null); then
+			if ! rules=$(nft -t list table "$4" "$5" 2>/dev/null); then
 				echo "exit rules not loaded"
 				rules=""
 			fi
@@ -443,7 +380,8 @@ verify() {
 			[[ -z $problem ]] || problems+=("$problem")
 		done <<< "$exit_checks"
 		ns=$(stat -L -c %i "/run/netns/$NS" 2>/dev/null || true)
-		[[ -z $ns || -z $(unit_netns qorpera-agent-exit-dns.service) || $(unit_netns qorpera-agent-exit-dns.service) == "$ns" ]] ||
+		dns_ns=$(unit_netns qorpera-agent-exit-dns.service)
+		[[ -z $ns || -z $dns_ns || $dns_ns == "$ns" ]] ||
 			problems+=("the name service runs in an old namespace")
 	elif [[ $check_sni == 1 ]]; then
 		problems+=("the sni chain is not in the rules (the queue modules came after the rules: reload the exit)")
@@ -514,7 +452,6 @@ if out:
 	echo "qorpera-agent-exit: healthy"
 }
 
-# verify's answer as JSON for the node observer, which has no capabilities and cannot run verify itself.
 health() {
 	local report healthy=true
 	report=$(verify 2>&1) || healthy=false
@@ -546,18 +483,12 @@ status() {
 	in_exit nft list counters table $EXIT_TABLE
 	in_exit nft list set $EXIT_TABLE new_by_client
 	in_exit nft list set $EXIT_TABLE refused_by_client
-	# The brake (E7): the machines braked now (with their company's number) and each number's dropped connections.
 	in_exit nft list map $EXIT_TABLE braked
 	in_exit nft list set $EXIT_TABLE dropped
 	[[ ! -e $run_dir/brake.json ]] || cat "$run_dir/brake.json"
-	# Each company's names (E8b): which resolver port each machine's DNS goes to.
 	in_exit nft list map $EXIT_TABLE dns_port
 }
 
-# The exit's database login (E8b), from stdin. Only the rollout script (rules-reader-login.py) runs this, through ssh
-# and the root helper, so the login is never an argument, in a log or in a shell's history. It is written all at once,
-# root-only (0400) and without a newline, so the printed sha256 is the login's own for the script to compare. A login
-# not in the one form the script makes is refused, and the old file stays.
 login_tmp=
 database_url() {
 	local url pattern file="$login_dir/database-url"
@@ -580,9 +511,6 @@ database_url() {
 	echo "$(stat -c '%n mode=%a owner=%U:%G bytes=%s' "$file") sha256=$(sha256sum <"$file" | cut -d' ' -f1)"
 }
 
-# After the login changed (rules-reader-login.py runs this): enable the rules reader and restart it, so it reads the
-# new login, and wait up to 30 seconds for a pass that read the database. A restart empties its runtime folder, so the
-# status read here is the new run's. Prints ok, or the reader's problem code; never the login.
 rules_start() {
 	local i answer last=
 	systemctl reset-failed "$rules_unit" 2>/dev/null || true
@@ -620,7 +548,6 @@ print(("read" if isinstance(status.get("readAt"), str) else "waiting") + code)
 
 case "${1:-}" in
 check)
-	# The sni chain only with the queue modules loaded: its queue rule would make the kernel load nft_queue (E8c-2).
 	[[ -r $sni_rules ]] || die "cannot read $sni_rules"
 	if queue_loaded; then
 		{ table_batch "$EXIT_TABLE" "$exit_rules"; cat -- "$sni_rules"; } | nft -c -f /dev/stdin

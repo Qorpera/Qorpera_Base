@@ -1,38 +1,27 @@
 import { isUuid, SHA256_HEX_PATTERN, type StudioBinaryRef } from "@qorpera/contracts";
-import type { RealtimeChannel, SupabaseClient } from "@supabase/supabase-js";
-import { CloudSha256, cloudFileBytesSha256 } from "./cloud-file-bytes.ts";
+import type { RealtimeChannel } from "@supabase/supabase-js";
+import { CloudSha256, cloudFileBytesSha256, EMPTY_BYTES_SHA256 } from "./cloud-file-bytes.ts";
 import { CloudRequestTimeoutError, readBoundedCloudResponse, withCloudDeadline } from "./cloud-request.ts";
-
-/*
- * A member's view of a folder-v2 company's folder (folder core C4, P27a and P27b;
- * deploy/first-node/RUNTIME-COMPANY-FOLDER-C4-MEMBERS.md §2). Reads go to the member functions over PostgREST with the
- * member's own token; bytes come from the object gateway's member folder route, one manifest or chunk at a time, each
- * checked against its hash. Every answer is parsed with closed key sets, the shapes test 834 pins on the real SQL.
- * A member's change set goes to the object gateway's member commit route (P34a, §5), which stages it and commits it as
- * the member; a change under QorperaOS/human-tasks/ waits for P31. Browser-safe.
- */
+import {
+	drainRealtimeChannelCleanup,
+	hasPendingRealtimeCleanup,
+	type RealtimeChannelClient,
+	removeRealtimeChannel,
+} from "./realtime-channel-teardown.ts";
 
 const SHA = SHA256_HEX_PATTERN;
 const MEDIA = /^[a-z0-9!#$&^_.+-]{1,127}\/[a-z0-9!#$&^_.+-]{1,127}$/;
-/** The manifest's bounds (C1D §2; `qorpera_folder_manifest`): at most 64 chunks of at most 4 MiB each, at most
- * 256 MiB in all, and a manifest of at most 32 KiB. */
 const CHUNK_BYTES = 4 * 1024 * 1024;
+const HASH_SLICE_BYTES = 512 * 1024;
 const MAX_CHUNKS = 64;
 const MAX_FILE_BYTES = MAX_CHUNKS * CHUNK_BYTES;
 const MAX_MANIFEST_BYTES = 32 * 1024;
-/** `readFilePieces`: the tries its manifest and each piece get, and the size up to which the file is also checked
- * whole against its hash. */
 const PIECE_TRIES = 3;
 const WHOLE_CHECK_BYTES = 8 * 1024 * 1024;
-/** The most entries or feed changes one call asks for. Each may hold a 4,096-byte path (its quotes escaped, twice the
- * bytes) and a link's 4,095-byte target (a control character escaped as `\u00XX`, six times the bytes): about 33 KB, so
- * a page of them fits `MAX_ANSWER_BYTES`. */
 export const CLOUD_MEMBER_FOLDER_PAGE = 200;
 const MAX_ANSWER_BYTES = 8 * 1024 * 1024;
 
 export class CloudMemberFolderError extends Error {
-	/** The HTTP status that refused the call, or null when no answer did. A change set answered 409 (a lock conflict)
-	 * is sent again with the same operation key; 423 means the company is paused or being deleted. */
 	readonly status: number | null;
 	constructor(message: string, status: number | null = null) {
 		super(message);
@@ -40,7 +29,6 @@ export class CloudMemberFolderError extends Error {
 	}
 }
 
-/** The database or the gateway refused this member (401 or 403): not an outage. */
 export class CloudMemberFolderAccessDenied extends CloudMemberFolderError {}
 
 function refusal(status: number, what: string): CloudMemberFolderError {
@@ -53,7 +41,6 @@ function invalid(what: string): never {
 	throw new CloudMemberFolderError(`Invalid company folder ${what}`);
 }
 
-/** Exactly `required`, plus any of `optional`. */
 function closed(value: unknown, required: readonly string[], optional: readonly string[], what: string) {
 	if (!value || typeof value !== "object" || Array.isArray(value)) invalid(what);
 	const keys = Object.keys(value);
@@ -65,7 +52,6 @@ function closed(value: unknown, required: readonly string[], optional: readonly 
 	return value as Record<string, unknown>;
 }
 
-/** A seq: 0 only where the folder may have none yet (asOfSeq, a feed position); a commit's is at least 1. */
 function seq(value: unknown, what: string, minimum = 0): number {
 	if (!Number.isSafeInteger(value) || (value as number) < minimum) invalid(what);
 	return value as number;
@@ -98,7 +84,6 @@ export interface CloudMemberFolderFile extends StudioBinaryRef {
 
 const FILE_KEYS = ["manifestSha256", "fileSha256", "bytes", "mediaType", "executable"] as const;
 
-/** The content fields of an entry or a version, all or none. */
 function file(value: Record<string, unknown>, required: boolean, what: string): CloudMemberFolderFile | null {
 	const present = FILE_KEYS.filter((key) => Object.hasOwn(value, key));
 	if (present.length === 0 && !required) return null;
@@ -125,12 +110,9 @@ function file(value: Record<string, unknown>, required: boolean, what: string): 
 	};
 }
 
-/** A file, a folder, or a link (`symlink`, LK1): a link holds its target and no bytes, and nothing is below it. */
 const KINDS = ["file", "folder", "symlink"] as const;
 export type CloudMemberFolderKind = (typeof KINDS)[number];
 
-/** A link's target where the row holds one, else none: 1 to 4,095 bytes of text, exactly as written. The folder never
- * follows it, so it may name any path, inside the company or not. */
 function target(value: Record<string, unknown>, holds: boolean, what: string): string | null {
 	if (!holds) {
 		if (Object.hasOwn(value, "target")) invalid(what);
@@ -152,7 +134,6 @@ export interface CloudMemberFolderEntry {
 	readonly seq: number;
 	readonly updatedAt: string;
 	readonly file: CloudMemberFolderFile | null;
-	/** A link's target; null for a file or a folder. */
 	readonly target: string | null;
 }
 
@@ -178,7 +159,6 @@ export interface CloudMemberFolderRead {
 }
 
 export function parseCloudMemberFolderRead(value: unknown): CloudMemberFolderRead {
-	// The SQL always sends `entry`: null when not found.
 	const read = closed(value, ["schema", "asOfSeq", "found", "entry"], [], "read");
 	if (
 		read.schema !== "qorpera.folder-read/v1" ||
@@ -201,7 +181,6 @@ export function parseCloudMemberFolderReadMany(value: unknown, count: number): C
 export interface CloudMemberFolderListPage {
 	readonly asOfSeq: number;
 	readonly entries: readonly CloudMemberFolderEntry[];
-	/** The path to pass as `after` for the next page; null on the last. */
 	readonly next: string | null;
 }
 
@@ -263,24 +242,19 @@ export interface CloudMemberFolderVersion {
 	readonly version: string;
 	readonly seq: number;
 	readonly op: CloudMemberFolderOp;
-	/** A link's write is a `write` of kind `symlink`. */
 	readonly kind: CloudMemberFolderKind;
 	readonly path: string;
 	readonly at: string;
 	readonly by: CloudMemberFolderBy;
-	/** Where a `move_in` came from, when the member may read it. */
 	readonly from: string | null;
-	/** Where a `move_out` went, when the member may read it. */
 	readonly to: string | null;
 	readonly file: CloudMemberFolderFile | null;
-	/** A link's target at this version; null for a file, a folder or a delete. */
 	readonly target: string | null;
 }
 
 export interface CloudMemberFolderPathHistory {
 	readonly asOfSeq: number;
 	readonly items: readonly CloudMemberFolderVersion[];
-	/** A version of this path to pass as `before` for an older page; null on the last. */
 	readonly next: string | null;
 }
 
@@ -324,21 +298,18 @@ export interface CloudMemberFolderChangeSet {
 	readonly seq: number;
 	readonly at: string;
 	readonly by: CloudMemberFolderBy;
-	/** At most 20 paths in it the member may read. */
 	readonly paths: readonly {
 		readonly path: string;
 		readonly op: CloudMemberFolderOp;
 		readonly kind: CloudMemberFolderKind;
 		readonly version: string;
 	}[];
-	/** It has others the member may read, or more than one call examined. */
 	readonly more: boolean;
 }
 
 export interface CloudMemberFolderHistory {
 	readonly asOfSeq: number;
 	readonly items: readonly CloudMemberFolderChangeSet[];
-	/** A seq to pass as `before` for an older page; null on the last. */
 	readonly next: number | null;
 }
 
@@ -391,7 +362,6 @@ export interface CloudMemberFolderChange {
 	readonly priorVersion: string | null;
 	readonly updatedAt: string | null;
 	readonly file: CloudMemberFolderFile | null;
-	/** A link's target; null for a file, a folder or a delete. */
 	readonly target: string | null;
 }
 
@@ -408,10 +378,8 @@ export type CloudMemberFolderEvent =
 
 export interface CloudMemberFolderChangesPage {
 	readonly asOfSeq: number;
-	/** The position can't be continued: read again from the top. */
 	readonly resync: boolean;
 	readonly events: readonly CloudMemberFolderEvent[];
-	/** Where to continue; null with `resync`. */
 	readonly next: CloudMemberFolderFeedPosition | null;
 	readonly more: boolean;
 }
@@ -508,8 +476,6 @@ function path(value: string): string {
 	return value;
 }
 
-/** The pieces a file's manifest names, in order, once the manifest is the entry's: the same file, size, type and
- * mode, within the manifest's bounds, its pieces adding up to the file. */
 function manifestPieces(reference: CloudMemberFolderFile, bytes: Uint8Array): { sha256: string; bytes: number }[] {
 	let value: unknown;
 	try {
@@ -549,7 +515,6 @@ function manifestPieces(reference: CloudMemberFolderFile, bytes: Uint8Array): { 
 	return pieces;
 }
 
-/** Waits, unless the caller stops first. */
 function pause(ms: number, signal: AbortSignal): Promise<void> {
 	if (signal.aborted) return Promise.reject(signal.reason);
 	return new Promise((resolve, reject) => {
@@ -565,10 +530,6 @@ function pause(ms: number, signal: AbortSignal): Promise<void> {
 	});
 }
 
-/** A member's client for one folder-v2 environment. */
-/** The live agents', group chats' and routines' files a member may read (P34a, P34r:
- * `qorpera_member_company_state_folders`). A folder is its file's parent. `routines` is null where the cloud does not
- * list routines' files yet (the web ships before the SQL): every routine then reads as read-only. */
 export interface CloudMemberCompanyStateFolders {
 	readonly agents: readonly { readonly staffAgentId: string; readonly file: string }[];
 	readonly groups: readonly { readonly roomId: string; readonly file: string }[];
@@ -609,11 +570,6 @@ export function parseCloudMemberCompanyStateFolders(value: unknown): CloudMember
 	};
 }
 
-/** One unit of a member's change set, as the member commit route takes it (P34a). Text is UTF-8, at most 64 KiB a
- * file and 512 KiB a change set; the route stages it and gives every state file its parse. A `write` may name a file
- * already in the folder instead, as an entry or a version gives it (a restore, LK6): nothing is staged, and the core
- * checks the member may read it. A `symlink` unit saves a link, its target 1 to 4,095 bytes kept exactly; with
- * `expectedVersion` a write or a link replaces that version of a file or link. */
 export type CloudMemberFolderUnit =
 	| { readonly op: "write"; readonly path: string; readonly text: string; readonly expectedVersion?: string }
 	| {
@@ -644,7 +600,6 @@ export type CloudMemberFolderUnit =
 export type CloudMemberFolderOutcome = "saved" | "conflict" | "refused" | "denied" | "waiting_for_review";
 const OUTCOMES: readonly CloudMemberFolderOutcome[] = ["saved", "conflict", "refused", "denied", "waiting_for_review"];
 
-/** A refusal's problems: a state file's parser codes, or the hook's rule codes, each `{line, key, code, message}`. */
 export interface CloudMemberFolderProblem {
 	readonly line: number | null;
 	readonly key: string | null;
@@ -663,8 +618,6 @@ export interface CloudMemberFolderUnitResult {
 	readonly problems: readonly CloudMemberFolderProblem[];
 }
 
-/** The core's answer to a change set (`qorpera.folder-commit/v1`): each unit saved or not on its own; `seq` null when
- * none was saved. */
 export interface CloudMemberFolderCommit {
 	readonly commitId: string;
 	readonly seq: number | null;
@@ -675,7 +628,6 @@ export interface CloudMemberFolderCommit {
 function problems(value: unknown): CloudMemberFolderProblem[] {
 	if (value === undefined) return [];
 	if (!Array.isArray(value) || value.length > 51) invalid("commit problems");
-	// The commit strips nulls from each outcome: a problem without a line or key comes back without those keys.
 	return value.map((item) => {
 		const problem = closed(item, ["code", "message"], ["line", "key"], "commit problem");
 		const line = problem.line ?? null;
@@ -736,10 +688,8 @@ export function parseCloudMemberFolderCommit(
 	return { commitId: idOf(input.commitId, "commit id"), seq: committed, replay: input.replay, units: results };
 }
 
-/** A member's change set's operation key: what makes a retry of the same change set a replay, never a second change. */
 const OPERATION_KEY = /^[A-Za-z0-9._:-]{1,128}$/;
 
-/** Waits for `pending`, or rejects as soon as `signal` ends. */
 function untilAborted<T>(pending: Promise<T>, signal: AbortSignal): Promise<T> {
 	if (signal.aborted) return Promise.reject(signal.reason);
 	return new Promise<T>((resolve, reject) => {
@@ -754,7 +704,6 @@ export class CloudMemberFolderFileCache {
 	readonly #held = new Map<string, Uint8Array>();
 	readonly #reading = new Map<string, { readonly promise: Promise<Uint8Array>; readonly ownerSignal: AbortSignal }>();
 	#bytes = 0;
-	/** Counts `clear()`s: a read begun before one keeps nothing when it ends. */
 	#generation = 0;
 
 	constructor(maxBytes = 64 * 1024 * 1024) {
@@ -762,7 +711,6 @@ export class CloudMemberFolderFileCache {
 		this.#max = maxBytes;
 	}
 
-	/** The bytes held now. */
 	get bytes(): number {
 		return this.#bytes;
 	}
@@ -774,21 +722,18 @@ export class CloudMemberFolderFileCache {
 		this.#bytes = 0;
 	}
 
-	/** The bytes of the version `key` names: held, being read, or read now with `load`. */
 	async read(
 		key: string,
 		signal: AbortSignal,
 		load: (signal: AbortSignal) => Promise<Uint8Array>,
 	): Promise<Uint8Array> {
 		signal.throwIfAborted();
-		// As this reader asked: a read it waits for or makes itself after a clear() keeps nothing.
 		const generation = this.#generation;
 		let lastPending: { readonly promise: Promise<Uint8Array>; readonly ownerSignal: AbortSignal } | undefined;
 		for (;;) {
 			signal.throwIfAborted();
 			const held = this.#held.get(key);
 			if (held) {
-				// The most recently read goes last, and so leaves last.
 				this.#held.delete(key);
 				this.#held.set(key, held);
 				return held.slice();
@@ -828,7 +773,6 @@ export class CloudMemberFolderFileCache {
 	}
 }
 
-/** At most this many of a file's chunks are asked for at once. */
 const CHUNKS_AT_ONCE = 4;
 const PIECES_AT_ONCE = 3;
 const UPLOAD_AHEAD_TRIES = 60;
@@ -877,13 +821,32 @@ export async function prepareCloudMemberFolderUpload(
 ): Promise<CloudMemberFolderUploadFile> {
 	if (file.size < 1 || file.size > MAX_FILE_BYTES)
 		throw new CloudMemberFolderError("Company folder file exceeds the upload limit", 413);
+	signal.throwIfAborted();
+	if (file.size <= CHUNK_BYTES) {
+		const bytes = new Uint8Array(await file.arrayBuffer());
+		signal.throwIfAborted();
+		const digest = await cloudFileBytesSha256(bytes);
+		signal.throwIfAborted();
+		return { bytes: file.size, fileSha256: digest, pieces: [digest] };
+	}
 	const whole = new CloudSha256();
 	const pieces: string[] = [];
+	let nextBuffer: Promise<ArrayBuffer> | null = file.slice(0, CHUNK_BYTES).arrayBuffer();
+	void nextBuffer.catch(() => undefined);
 	for (let start = 0; start < file.size; start += CHUNK_BYTES) {
 		signal.throwIfAborted();
-		const bytes = new Uint8Array(await file.slice(start, start + CHUNK_BYTES).arrayBuffer());
-		pieces.push(await cloudFileBytesSha256(bytes));
-		whole.update(bytes);
+		const buffer = await nextBuffer!;
+		const nextStart = start + CHUNK_BYTES;
+		nextBuffer = nextStart < file.size ? file.slice(nextStart, nextStart + CHUNK_BYTES).arrayBuffer() : null;
+		void nextBuffer?.catch(() => undefined);
+		signal.throwIfAborted();
+		const bytes = new Uint8Array(buffer);
+		const pieceDigest = cloudFileBytesSha256(bytes);
+		for (let offset = 0; offset < bytes.byteLength; offset += HASH_SLICE_BYTES) {
+			signal.throwIfAborted();
+			whole.update(bytes.subarray(offset, Math.min(offset + HASH_SLICE_BYTES, bytes.byteLength)));
+		}
+		pieces.push(await pieceDigest);
 	}
 	signal.throwIfAborted();
 	return { bytes: file.size, fileSha256: whole.hex(), pieces };
@@ -903,6 +866,14 @@ function parseUploadOpen(value: unknown, count: number): { uploadId: string; hav
 export interface CloudMemberFolderKeptObjects {
 	take(sha256: string, signal: AbortSignal): Promise<Uint8Array | undefined>;
 	keep(sha256: string, bytes: Uint8Array): void;
+}
+
+function keepObjectBestEffort(kept: CloudMemberFolderKeptObjects, sha256: string, bytes: Uint8Array): void {
+	try {
+		void Promise.resolve(kept.keep(sha256, bytes)).catch(() => undefined);
+	} catch {
+		return;
+	}
 }
 
 export class CloudMemberFolderClient {
@@ -925,9 +896,7 @@ export class CloudMemberFolderClient {
 		accessToken: (signal: AbortSignal) => Promise<string>;
 		fetch?: typeof fetch;
 		timeoutMs?: number;
-		/** `readFilePieces`: the pause before a piece is asked for a second time; twice it before the third. */
 		pieceRetryMs?: number;
-		/** `readFile`: bytes already read, kept across this member's clients of the same company. */
 		files?: CloudMemberFolderFileCache;
 		kept?: CloudMemberFolderKeptObjects;
 	}) {
@@ -965,8 +934,6 @@ export class CloudMemberFolderClient {
 		);
 	}
 
-	/** Several paths' reads in one call, each what `read` answers for it, in the order asked (1 to
-	 * CLOUD_MEMBER_FOLDER_READ_MANY). A database without the call answers 404: read each path alone then. */
 	readMany(paths: readonly string[], signal: AbortSignal): Promise<CloudMemberFolderRead[]> {
 		if (paths.length < 1 || paths.length > CLOUD_MEMBER_FOLDER_READ_MANY)
 			throw new CloudMemberFolderError("Invalid company folder reads");
@@ -975,7 +942,6 @@ export class CloudMemberFolderClient {
 		);
 	}
 
-	/** One folder's entries in folder-key order; `parent` null for the top. */
 	list(
 		parent: string | null,
 		after: string | null,
@@ -1011,7 +977,6 @@ export class CloudMemberFolderClient {
 		);
 	}
 
-	/** A path's versions, newest first. */
 	pathHistory(
 		pathValue: string,
 		before: string | null,
@@ -1027,14 +992,10 @@ export class CloudMemberFolderClient {
 		).then((value) => parseCloudMemberFolderPathHistory(value, limit));
 	}
 
-	/** The live agents' and group chats' files the member may read (P34a). */
 	stateFolders(signal: AbortSignal): Promise<CloudMemberCompanyStateFolders> {
 		return this.#call("qorpera_member_company_state_folders", {}, signal).then(parseCloudMemberCompanyStateFolders);
 	}
 
-	/** Commits `units` as the member through the object gateway (P34a): each unit saved, refused or in conflict on its
-	 * own. Send the same `operationKey` again to retry the same change set. A change under QorperaOS/human-tasks/ is refused
-	 * (access denied) until P31. */
 	commit(
 		operationKey: string,
 		units: readonly CloudMemberFolderUnit[],
@@ -1076,7 +1037,6 @@ export class CloudMemberFolderClient {
 		);
 	}
 
-	/** The change sets, newest first. */
 	history(before: number | null, limit: number, signal: AbortSignal): Promise<CloudMemberFolderHistory> {
 		if (
 			!Number.isSafeInteger(limit) ||
@@ -1090,7 +1050,6 @@ export class CloudMemberFolderClient {
 		);
 	}
 
-	/** The feed from a position: what changed, to refresh what is on screen after a hint. */
 	changes(
 		from: CloudMemberFolderFeedPosition,
 		limit: number,
@@ -1111,10 +1070,6 @@ export class CloudMemberFolderClient {
 		).then(parseCloudMemberFolderChanges);
 	}
 
-	/** A file's bytes: its manifest, then its chunks (a few at once), each checked against its hash, and the whole against
-	 * the file's. With `cached`, and the client's file cache, a version read before is answered from it with no fetch:
-	 * only for a caller that read the entry live just now, as the member, so the read's authority is still the folder's
-	 * (a reference kept from an earlier listing reads uncached, and the gateway decides). */
 	readFile(
 		reference: CloudMemberFolderFile,
 		signal: AbortSignal,
@@ -1139,6 +1094,21 @@ export class CloudMemberFolderClient {
 					reference,
 					await this.#object(reference.manifestSha256, MAX_MANIFEST_BYTES, requestSignal, live),
 				);
+				if (chunks.length === 0) {
+					if (reference.fileSha256 !== EMPTY_BYTES_SHA256)
+						throw new CloudMemberFolderError("Company folder bytes do not match their entry");
+					requestSignal.throwIfAborted();
+					return new Uint8Array(0);
+				}
+				if (chunks.length === 1) {
+					const chunk = chunks[0]!;
+					const part = await this.#object(chunk.sha256, chunk.bytes, requestSignal, live);
+					if (part.byteLength !== chunk.bytes) invalid("chunk");
+					if (chunk.sha256 !== reference.fileSha256)
+						throw new CloudMemberFolderError("Company folder bytes do not match their entry");
+					requestSignal.throwIfAborted();
+					return part;
+				}
 				const bytes = new Uint8Array(reference.bytes);
 				const offsets: number[] = [];
 				let offset = 0;
@@ -1157,7 +1127,6 @@ export class CloudMemberFolderClient {
 					}
 				};
 				await Promise.all(Array.from({ length: Math.min(CHUNKS_AT_ONCE, chunks.length) }, worker));
-				// The chunks are the manifest's; the manifest's fileSha256 is only its writer's word.
 				if ((await cloudFileBytesSha256(bytes)) !== reference.fileSha256)
 					throw new CloudMemberFolderError("Company folder bytes do not match their entry");
 				requestSignal.throwIfAborted();
@@ -1185,29 +1154,75 @@ export class CloudMemberFolderClient {
 				signal,
 			),
 		);
-		const whole = reference.bytes <= WHOLE_CHECK_BYTES;
-		const held: Uint8Array[] = [];
-		for (const [index, piece] of pieces.entries()) {
+		if (pieces.length === 0) {
+			if (reference.fileSha256 !== EMPTY_BYTES_SHA256)
+				throw new CloudMemberFolderError("Company folder bytes do not match their entry");
+			signal.throwIfAborted();
+			return;
+		}
+		if (pieces.length === 1) {
+			const piece = pieces[0]!;
 			const part = await this.#tried(
 				(requestSignal) => this.#object(piece.sha256, piece.bytes, requestSignal, live),
 				signal,
 			);
 			if (part.byteLength !== piece.bytes) invalid("chunk");
-			if (whole) held.push(part);
-			else onPiece(part, index, pieces.length);
+			if (piece.sha256 !== reference.fileSha256)
+				throw new CloudMemberFolderError("Company folder bytes do not match their entry");
+			signal.throwIfAborted();
+			onPiece(part, 0, 1);
+			return;
 		}
-		if (!whole) return;
-		const bytes = new Uint8Array(reference.bytes);
-		let offset = 0;
-		for (const part of held) {
-			bytes.set(part, offset);
-			offset += part.byteLength;
+		const windowSize = Math.min(CHUNKS_AT_ONCE, pieces.length);
+		const prefetch = new AbortController();
+		const onCallerAbort = (): void => prefetch.abort(signal.reason);
+		if (signal.aborted) onCallerAbort();
+		else signal.addEventListener("abort", onCallerAbort, { once: true });
+
+		const inflight = new Map<number, Promise<Uint8Array>>();
+		let nextLaunch = 0;
+		const fillWindow = (): void => {
+			while (nextLaunch < pieces.length && inflight.size < windowSize && !prefetch.signal.aborted) {
+				const index = nextLaunch++;
+				const piece = pieces[index]!;
+				const task = this.#tried(
+					(requestSignal) => this.#object(piece.sha256, piece.bytes, requestSignal, live),
+					prefetch.signal,
+				).then((part) => {
+					if (part.byteLength !== piece.bytes) invalid("chunk");
+					return part;
+				});
+				void task.catch(() => undefined);
+				inflight.set(index, task);
+			}
+		};
+
+		const whole = new CloudSha256();
+		const held: Uint8Array[] | null = reference.bytes <= WHOLE_CHECK_BYTES ? [] : null;
+		try {
+			fillWindow();
+			for (let index = 0; index < pieces.length; index++) {
+				const part = await inflight.get(index)!;
+				inflight.delete(index);
+				signal.throwIfAborted();
+				whole.update(part);
+				if (held) held.push(part);
+				else onPiece(part, index, pieces.length);
+				signal.throwIfAborted();
+				fillWindow();
+			}
+		} catch (error) {
+			prefetch.abort(error);
+			throw error;
+		} finally {
+			signal.removeEventListener("abort", onCallerAbort);
 		}
-		// The pieces are the manifest's; the manifest's fileSha256 is only its writer's word.
-		if ((await cloudFileBytesSha256(bytes)) !== reference.fileSha256)
+		if (whole.hex() !== reference.fileSha256)
 			throw new CloudMemberFolderError("Company folder bytes do not match their entry");
 		signal.throwIfAborted();
-		for (const [index, part] of held.entries()) onPiece(part, index, held.length);
+		if (held) {
+			for (const [index, part] of held.entries()) onPiece(part, index, held.length);
+		}
 	}
 
 	async uploadFile(
@@ -1415,7 +1430,6 @@ export class CloudMemberFolderClient {
 		}
 	}
 
-	/** One read under the client's deadline, tried up to three times. */
 	async #tried<T>(read: (signal: AbortSignal) => Promise<T>, signal: AbortSignal): Promise<T> {
 		for (let attempt = 1; ; attempt++) {
 			try {
@@ -1451,8 +1465,7 @@ export class CloudMemberFolderClient {
 		return withCloudDeadline(
 			async (requestSignal) => {
 				const token = await this.#token(requestSignal);
-				// No `cache` option: no browser stores the answer to a POST, and "no-store" would only make Chrome send the
-				// CORS preflight again on every call, one more round trip each time.
+				// WHY: Omit cache: "no-store" because browsers never cache POST and adding it triggers an extra Chrome CORS preflight per call.
 				const init: RequestInit = {
 					method: "POST",
 					headers: {
@@ -1481,7 +1494,6 @@ export class CloudMemberFolderClient {
 		);
 	}
 
-	/** One object through the member folder route, checked against its hash. */
 	async #object(sha256: string, maximum: number, signal: AbortSignal, live: boolean): Promise<Uint8Array> {
 		const kept = live ? this.#kept : undefined;
 		if (kept) {
@@ -1493,8 +1505,7 @@ export class CloudMemberFolderClient {
 			}
 		}
 		const token = await this.#token(signal);
-		// No `cache` option: the route answers "no-store" itself, and asking here too would only make Chrome send the CORS
-		// preflight again on every read, one more round trip each time.
+		// WHY: Omit cache: "no-store" because the route already sends no-store and adding it triggers an extra Chrome CORS preflight per read.
 		const init: RequestInit = {
 			method: "GET",
 			headers: { authorization: `Bearer ${token}` },
@@ -1513,21 +1524,16 @@ export class CloudMemberFolderClient {
 		const declared = response.headers.get("content-length");
 		if ((declared !== null && Number(declared) !== bytes.length) || (await cloudFileBytesSha256(bytes)) !== sha256)
 			throw new CloudMemberFolderError("Company folder object failed integrity verification");
-		if (kept)
-			void Promise.resolve(bytes)
-				.then((read) => kept.keep(sha256, read))
-				.catch(() => undefined);
+		if (kept) keepObjectBestEffort(kept, sha256, bytes);
 		return bytes;
 	}
 }
 
-/** The private Realtime topic of a folder-v2 company's hint (folder core C4, P30). */
 export function cloudMemberFolderHintTopic(environmentId: string): string {
 	if (!isUuid(environmentId)) throw new CloudMemberFolderError("Invalid company folder configuration");
 	return `qorpera-folder-${environmentId}`;
 }
 
-/** A hint's seq, or null for anything that is not exactly `{schema: "qorpera.folder-hint/v1", seq}`. */
 export function parseCloudMemberFolderHint(value: unknown): number | null {
 	if (!value || typeof value !== "object" || Array.isArray(value)) return null;
 	const hint = value as Record<string, unknown>;
@@ -1536,54 +1542,7 @@ export function parseCloudMemberFolderHint(value: unknown): number | null {
 	return (hint.seq as number) >= 1 ? (hint.seq as number) : null;
 }
 
-type FolderHintClient = Pick<SupabaseClient, "channel" | "removeChannel">;
-
-const pendingHintRemovals = new WeakMap<object, Map<string, Promise<unknown>>>();
-const abandonedHintChannels = new WeakMap<object, Map<string, Set<RealtimeChannel>>>();
 const activeHintTopics = new WeakMap<object, Map<string, SharedHintTopic>>();
-
-function markAbandonedHintChannel(client: FolderHintClient, topic: string, channel: RealtimeChannel): void {
-	let byTopic = abandonedHintChannels.get(client);
-	if (!byTopic) {
-		byTopic = new Map();
-		abandonedHintChannels.set(client, byTopic);
-	}
-	let channels = byTopic.get(topic);
-	if (!channels) {
-		channels = new Set();
-		byTopic.set(topic, channels);
-	}
-	channels.add(channel);
-}
-
-function clearAbandonedHintChannel(client: FolderHintClient, topic: string, channel: RealtimeChannel): void {
-	const byTopic = abandonedHintChannels.get(client);
-	const channels = byTopic?.get(topic);
-	if (!channels) return;
-	channels.delete(channel);
-	if (channels.size === 0) byTopic?.delete(topic);
-}
-
-function removeHintChannel(client: FolderHintClient, topic: string, channel: RealtimeChannel): Promise<unknown> {
-	let byTopic = pendingHintRemovals.get(client);
-	if (!byTopic) {
-		byTopic = new Map();
-		pendingHintRemovals.set(client, byTopic);
-	}
-	const previous = byTopic.get(topic);
-	const current = withCloudDeadline(() => client.removeChannel(channel), 2000)
-		.catch(() => "error")
-		.then((status) => {
-			if (status === "ok") clearAbandonedHintChannel(client, topic, channel);
-			else markAbandonedHintChannel(client, topic, channel);
-			return status;
-		});
-	const tracked = (previous ? Promise.allSettled([previous, current]) : current).finally(() => {
-		if (byTopic.get(topic) === tracked) byTopic.delete(topic);
-	});
-	byTopic.set(topic, tracked);
-	return current;
-}
 
 interface HintListener {
 	readonly onHint: (seq: number) => void;
@@ -1591,18 +1550,19 @@ interface HintListener {
 }
 
 class SharedHintTopic {
-	readonly #client: FolderHintClient;
+	readonly #client: RealtimeChannelClient;
 	readonly #topic: string;
 	readonly #listeners = new Set<HintListener>();
 	#channel: RealtimeChannel | undefined;
 	readonly #removing = new Set<RealtimeChannel>();
 	#retry: ReturnType<typeof setTimeout> | undefined;
+	#cleanupAttempts = 0;
 	#connected = false;
 	#joining = false;
 	#closed = false;
 	#closing: Promise<void> | undefined;
 
-	constructor(client: FolderHintClient, topic: string) {
+	constructor(client: RealtimeChannelClient, topic: string) {
 		this.#client = client;
 		this.#topic = topic;
 	}
@@ -1638,16 +1598,15 @@ class SharedHintTopic {
 			return this.#closing;
 		}
 		this.#closing = Promise.all(
-			toRemove.map((channel) => removeHintChannel(this.#client, this.#topic, channel)),
+			toRemove.map((channel) => removeRealtimeChannel(this.#client, this.#topic, channel)),
 		).then(() => undefined);
 		return this.#closing;
 	}
 
 	#join(): void {
 		if (this.#closed || this.#channel || this.#joining) return;
-		const pending = pendingHintRemovals.get(this.#client)?.get(this.#topic);
-		const abandoned = abandonedHintChannels.get(this.#client)?.get(this.#topic);
-		if (!pending && (!abandoned || abandoned.size === 0)) {
+		if (!hasPendingRealtimeCleanup(this.#client, this.#topic)) {
+			this.#cleanupAttempts = 0;
 			this.#openChannel();
 			return;
 		}
@@ -1656,26 +1615,30 @@ class SharedHintTopic {
 	}
 
 	async #joinAfterCleanup(): Promise<void> {
+		let clean = false;
 		try {
-			while (!this.#closed) {
-				const pending = pendingHintRemovals.get(this.#client)?.get(this.#topic);
-				if (pending) {
-					await pending;
-					continue;
-				}
-				const byTopic = abandonedHintChannels.get(this.#client);
-				const abandoned = byTopic?.get(this.#topic);
-				if (!abandoned || abandoned.size === 0) break;
-				const stale = [...abandoned];
-				abandoned.clear();
-				byTopic?.delete(this.#topic);
-				await Promise.all(stale.map((each) => removeHintChannel(this.#client, this.#topic, each)));
-				break;
-			}
+			clean = await drainRealtimeChannelCleanup(this.#client, this.#topic, () => this.#closed);
 		} finally {
 			this.#joining = false;
 		}
 		if (this.#closed || this.#channel) return;
+		if (!clean) {
+			const delay = Math.max(
+				1,
+				Math.round(
+					Math.min(30_000, 1_000 * 2 ** Math.min(this.#cleanupAttempts, 5)) * (0.75 + Math.random() * 0.25),
+				),
+			);
+			this.#cleanupAttempts += 1;
+			clearTimeout(this.#retry);
+			this.#retry = setTimeout(() => {
+				this.#retry = undefined;
+				this.#join();
+			}, delay);
+			if (typeof this.#retry === "object") this.#retry.unref?.();
+			return;
+		}
+		this.#cleanupAttempts = 0;
 		this.#openChannel();
 	}
 
@@ -1707,7 +1670,7 @@ class SharedHintTopic {
 	// WHY: Remove the dead channel before rejoining so Supabase does not hand back the same unsubscribed channel instance.
 	async #rejoin(old: RealtimeChannel): Promise<void> {
 		this.#removing.add(old);
-		const removed = await removeHintChannel(this.#client, this.#topic, old);
+		const removed = await removeRealtimeChannel(this.#client, this.#topic, old);
 		if (removed === "ok") this.#removing.delete(old);
 		if (this.#closed) return;
 		// WHY: Jitter rejoin timers across [0.75x, 1.0x] to prevent synchronized reconnect storms across tabs.
@@ -1717,7 +1680,7 @@ class SharedHintTopic {
 	}
 }
 
-function acquireHintTopic(client: FolderHintClient, topic: string): SharedHintTopic {
+function acquireHintTopic(client: RealtimeChannelClient, topic: string): SharedHintTopic {
 	let byTopic = activeHintTopics.get(client);
 	if (!byTopic) {
 		byTopic = new Map();
@@ -1743,7 +1706,7 @@ export class CloudMemberFolderHints {
 
 	constructor(options: {
 		environmentId: string;
-		client: FolderHintClient;
+		client: RealtimeChannelClient;
 		signal: AbortSignal;
 		onHint(seq: number): void;
 		onState?(connected: boolean): void;

@@ -1,4 +1,3 @@
-/** Modern Supabase secret keys authenticate through apikey, not a JWT bearer. */
 export function supabaseServiceHeaders(serviceKey: string): Record<string, string> {
 	const headers: Record<string, string> = { apikey: serviceKey };
 	if (serviceKey.startsWith("eyJ") && serviceKey.split(".").length === 3)
@@ -7,13 +6,21 @@ export function supabaseServiceHeaders(serviceKey: string): Record<string, strin
 }
 
 export class CloudRequestTimeoutError extends Error {
-	constructor() {
-		super("Cloud service did not respond before the request deadline. Retry when the service recovers.");
+	constructor(
+		message = "Cloud service did not respond before the request deadline. Retry when the service recovers.",
+	) {
+		super(message);
 		this.name = "CloudRequestTimeoutError";
 	}
 }
 
-/** Bounds the entire operation, including token acquisition and response bodies. */
+export class CloudResponseLimitError extends Error {
+	constructor() {
+		super("Cloud response exceeds its byte limit");
+		this.name = "CloudResponseLimitError";
+	}
+}
+
 export async function withCloudDeadline<T>(
 	operation: (signal: AbortSignal) => Promise<T>,
 	timeoutMs: number,
@@ -33,6 +40,7 @@ export async function withCloudDeadline<T>(
 		combined.addEventListener("abort", rejectAbort, { once: true });
 	});
 	const timer = setTimeout(() => controller.abort(new CloudRequestTimeoutError()), timeoutMs);
+	(timer as { unref?: () => void }).unref?.();
 	try {
 		return await Promise.race([
 			Promise.resolve().then(() => {
@@ -51,9 +59,6 @@ export async function withCloudDeadline<T>(
 	}
 }
 
-/** Stream a finite response under a caller-owned deadline; never buffer an
- * unbounded body before checking its size. Cancellation does not await a
- * remote stream's cleanup, and no response bytes are included in errors. */
 export async function readBoundedCloudResponse(
 	response: Response,
 	maximumBytes: number,
@@ -64,7 +69,7 @@ export async function readBoundedCloudResponse(
 	const declared = response.headers.get("content-length");
 	if (declared !== null && (!/^\d+$/.test(declared) || Number(declared) > maximumBytes)) {
 		void response.body?.cancel().catch(() => undefined);
-		throw new Error("Cloud response exceeds its byte limit");
+		throw new CloudResponseLimitError();
 	}
 	const reader = response.body?.getReader();
 	if (!reader) {
@@ -77,16 +82,22 @@ export async function readBoundedCloudResponse(
 	signal.addEventListener("abort", cancel, { once: true });
 	const chunks: Uint8Array[] = [];
 	let length = 0;
+	let finished = false;
 	try {
 		for (;;) {
 			signal.throwIfAborted();
 			const next = await reader.read();
 			signal.throwIfAborted();
-			if (next.done) break;
+			if (next.done) {
+				finished = true;
+				break;
+			}
 			length += next.value.byteLength;
-			if (length > maximumBytes) throw new Error("Cloud response exceeds its byte limit");
+			if (length > maximumBytes) throw new CloudResponseLimitError();
 			chunks.push(next.value);
 		}
+		if (chunks.length === 0) return new Uint8Array();
+		if (chunks.length === 1) return chunks[0]!;
 		const bytes = new Uint8Array(length);
 		let offset = 0;
 		for (const chunk of chunks) {
@@ -96,7 +107,7 @@ export async function readBoundedCloudResponse(
 		return bytes;
 	} finally {
 		signal.removeEventListener("abort", cancel);
-		cancel();
+		if (!finished) cancel();
 		reader.releaseLock();
 	}
 }

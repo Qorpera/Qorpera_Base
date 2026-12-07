@@ -141,6 +141,48 @@ export function compiledTokensCssFrom(
 	return files[IDENTITY_TOKENS_CSS_PATH] ?? (cleanRoot ? files[`${cleanRoot}/tokens.css`] : undefined) ?? fallbackCss;
 }
 
+export interface HtmlLocalAsset {
+	readonly kind: "stylesheet" | "script" | "media";
+	readonly path: string;
+}
+
+const LOCAL_MEDIA_SELECTOR = "img[src], image[href], video[src], video[poster], audio[src], source[src], track[src]";
+
+function mediaAttributesFor(localName: string): readonly string[] {
+	if (localName === "video") return ["poster", "src"];
+	if (localName === "image") return ["href"];
+	return ["src"];
+}
+
+export function collectHtmlLocalAssets(html: string, htmlPath: string, folderRoot?: string | null): HtmlLocalAsset[] {
+	const root = cleanRootFolder(folderRoot);
+	const assets: HtmlLocalAsset[] = [];
+	const seen = new Set<string>();
+	const push = (kind: HtmlLocalAsset["kind"], raw: string | null) => {
+		if (!raw) return;
+		const resolved = resolveRelativeStudioPath(htmlPath, raw, root);
+		if (!resolved) return;
+		const key = `${kind}\0${resolved}`;
+		if (seen.has(key)) return;
+		seen.add(key);
+		assets.push({ kind, path: resolved });
+	};
+	const { doc } = parseHtmlInert(html);
+	for (const link of doc.querySelectorAll("link[href]")) {
+		const rel = (link.getAttribute("rel") ?? "").toLowerCase().split(/\s+/);
+		if (rel.includes("stylesheet")) push("stylesheet", link.getAttribute("href"));
+	}
+	for (const script of doc.querySelectorAll("script[src]")) {
+		push("script", script.getAttribute("src"));
+	}
+	for (const element of doc.querySelectorAll(LOCAL_MEDIA_SELECTOR)) {
+		for (const attr of mediaAttributesFor(element.localName)) {
+			push("media", element.getAttribute(attr));
+		}
+	}
+	return assets;
+}
+
 export function studioHtmlDependencyChanged(
 	html: string,
 	htmlPath: string,
@@ -152,33 +194,39 @@ export function studioHtmlDependencyChanged(
 	baseBinaries?: Readonly<Record<string, StudioBinaryRef>>,
 	folderRoot?: string | null,
 ): boolean {
-	for (const match of html.matchAll(/<link\b[^>]*>/gi)) {
-		const tag = match[0];
-		if (!/\brel\s*=\s*(?:"[^"]*\bstylesheet\b[^"]*"|'[^']*\bstylesheet\b[^']*'|stylesheet\b)/i.test(tag)) continue;
-		const href = tag.match(/\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i);
-		const rawHref = href?.[1] ?? href?.[2] ?? href?.[3] ?? "";
-		const resolved = resolveRelativeStudioPath(htmlPath, rawHref, folderRoot);
-		if (!resolved) continue;
-		if (TOKEN_STYLESHEET_RE.test(resolved)) {
-			const nextCss = previewTokensCss || files[resolved] || files[IDENTITY_TOKENS_CSS_PATH] || "";
-			const prevCss = baseTokensCss || baseFiles[resolved] || baseFiles[IDENTITY_TOKENS_CSS_PATH] || "";
-			if (nextCss !== prevCss) return true;
-		} else if (/\.css$/i.test(resolved)) {
-			if ((files[resolved] ?? "") !== (baseFiles[resolved] ?? "")) return true;
-		}
-	}
-	for (const match of html.matchAll(/<(?:img|video|audio|source)\b[^>]*>/gi)) {
-		for (const attr of ["src", "poster"]) {
-			const hit = match[0].match(new RegExp(`\\b${attr}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, "i"));
-			const rawSrc = hit?.[1] ?? hit?.[2] ?? hit?.[3] ?? "";
-			if (!rawSrc) continue;
-			const resolved = resolveRelativeStudioPath(htmlPath, rawSrc, folderRoot);
-			if (!resolved) continue;
-			if (SVG_FILE_RE.test(resolved)) {
+	for (const asset of collectHtmlLocalAssets(html, htmlPath, folderRoot)) {
+		const resolved = asset.path;
+		if (asset.kind === "stylesheet") {
+			if (TOKEN_STYLESHEET_RE.test(resolved)) {
+				const nextCss = previewTokensCss || files[resolved] || files[IDENTITY_TOKENS_CSS_PATH] || "";
+				const prevCss = baseTokensCss || baseFiles[resolved] || baseFiles[IDENTITY_TOKENS_CSS_PATH] || "";
+				if (nextCss !== prevCss) return true;
+			} else if (/\.css$/i.test(resolved)) {
 				if ((files[resolved] ?? "") !== (baseFiles[resolved] ?? "")) return true;
-			} else if (binaries || baseBinaries) {
-				if (binaries?.[resolved]?.fileSha256 !== baseBinaries?.[resolved]?.fileSha256) return true;
 			}
+			continue;
+		}
+		if (asset.kind === "script") {
+			if (SCRIPT_FILE_RE.test(resolved) && (files[resolved] ?? "") !== (baseFiles[resolved] ?? "")) return true;
+			continue;
+		}
+		if (SVG_FILE_RE.test(resolved)) {
+			if ((files[resolved] ?? "") !== (baseFiles[resolved] ?? "")) return true;
+		} else if (binaries || baseBinaries) {
+			if (binaries?.[resolved]?.fileSha256 !== baseBinaries?.[resolved]?.fileSha256) return true;
+			if (
+				!binaries?.[resolved] &&
+				!baseBinaries?.[resolved] &&
+				(Object.hasOwn(files, resolved) || Object.hasOwn(baseFiles, resolved)) &&
+				(files[resolved] ?? "") !== (baseFiles[resolved] ?? "")
+			) {
+				return true;
+			}
+		} else if (
+			(Object.hasOwn(files, resolved) || Object.hasOwn(baseFiles, resolved)) &&
+			(files[resolved] ?? "") !== (baseFiles[resolved] ?? "")
+		) {
+			return true;
 		}
 	}
 	return false;
@@ -243,14 +291,8 @@ export function prepareStudioHtmlPreview(
 		modified = true;
 	}
 	if (binaries) {
-		for (const element of [
-			...doc.querySelectorAll(
-				"img[src], image[href], video[src], video[poster], audio[src], source[src], track[src]",
-			),
-		]) {
-			const attributes =
-				element.localName === "video" ? ["poster", "src"] : element.localName === "image" ? ["href"] : ["src"];
-			for (const attribute of attributes) {
+		for (const element of [...doc.querySelectorAll(LOCAL_MEDIA_SELECTOR)]) {
+			for (const attribute of mediaAttributesFor(element.localName)) {
 				const raw = element.getAttribute(attribute);
 				if (!raw) continue;
 				const resolved = resolveRelativeStudioPath(htmlPath, raw, root);

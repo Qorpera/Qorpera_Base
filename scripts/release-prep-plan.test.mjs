@@ -21,8 +21,44 @@ test("isReleaseDerivedOnly accepts strictly derived bundle files and docs", () =
 		true,
 	);
 	assert.equal(isReleaseDerivedPath("supabase/migrations/20260930822000_thread_run_wakes.sql"), false);
+	assert.equal(isReleaseDerivedPath("packages/runtime/skills/identity-studio/SKILL.md"), false);
+	assert.equal(isReleaseDerivedPath("packages/runtime/kits/model/KIT.md"), false);
 	assert.equal(isReleaseDerivedOnly(["packages/runtime/src/cloud-native-company-context.ts"]), false);
+	assert.equal(isReleaseDerivedOnly(["packages/runtime/skills/identity-studio/SKILL.md"]), false);
+	assert.equal(isReleaseDerivedOnly(["packages/runtime/kits/model/KIT.md"]), false);
 	assert.equal(isReleaseDerivedOnly([]), false);
+});
+
+test("embedded runtime SKILL.md and KIT.md diffs require a runtime release and never classify as no-release or sql-only", () => {
+	for (const asset of [
+		"packages/runtime/skills/identity-studio/SKILL.md",
+		"packages/runtime/kits/model/KIT.md",
+	]) {
+		const single = classifyReleaseDiff([asset]);
+		assert.equal(single.noRelease, false, asset);
+		assert.equal(single.sqlOnly, false, asset);
+		assert.equal(single.runtimeJsChanged, true, asset);
+		const plan = buildReleasePrepPlan(single, { thinRuntimeEnabled: true });
+		assert.equal(plan.mode, "thin-runtime", asset);
+		assert.equal(plan.needsBundleBump, true, asset);
+		assert.equal(plan.needsNodeRelease, true, asset);
+		assert.equal(plan.needsBaseImageRebuild, false, asset);
+		assert.deepEqual(plan.provers, ["scripts/prove-home-channel.mjs", "scripts/prove-hire-team.mjs"], asset);
+	}
+
+	const withMigration = classifyReleaseDiff([
+		"packages/runtime/skills/identity-studio/SKILL.md",
+		"supabase/migrations/20260930822000_thread_run_wakes.sql",
+		"supabase/tests/1311_thread_run_wakes.test.sql",
+	]);
+	assert.equal(withMigration.noRelease, false);
+	assert.equal(withMigration.sqlOnly, false);
+	assert.equal(withMigration.runtimeJsChanged, true);
+	assert.deepEqual(withMigration.migrations, ["supabase/migrations/20260930822000_thread_run_wakes.sql"]);
+	const withMigrationPlan = buildReleasePrepPlan(withMigration, { thinRuntimeEnabled: true });
+	assert.equal(withMigrationPlan.mode, "thin-runtime");
+	assert.equal(withMigrationPlan.needsBundleBump, true);
+	assert.deepEqual(withMigrationPlan.provers, ["scripts/prove-home-channel.mjs", "scripts/prove-hire-team.mjs"]);
 });
 
 test("SQL-only plus web-only diff produces sql-only mode with zero image rebuild, C4c, or idle watches", () => {

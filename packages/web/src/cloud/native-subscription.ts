@@ -23,6 +23,7 @@ import type { ChatGptPlanReturn, ChatGptPlanSignIn } from "./chatgpt-plan-sign-i
 import { type Cloud, CloudRpcError } from "./client.ts";
 import { parseCloudConfig } from "./deployment-config.ts";
 import { UUID_PATTERN } from "./parse.ts";
+import { parseScopedCloudOrigin, postScopedCloudRpc } from "./scoped-rpc.ts";
 
 export interface WebNativeProviderLoginInput {
 	provider: "openai" | "anthropic";
@@ -39,9 +40,6 @@ export interface WebNativeProviderLogin {
 	interactionUrl?: string;
 	userCode?: string;
 	expiresAt: string;
-	/** A Claude sign-in (20260930564000): sends the code Anthropic showed the member, once. Resolves `completed` when
-	 * the vault saved the login, `saving` when it is still saving it (the member's list shows it soon); throws
-	 * `ClaudeCodeError` when Claude Code refused the code. */
 	submitCode?: (code: string, signal?: AbortSignal) => Promise<"completed" | "saving">;
 }
 
@@ -57,7 +55,6 @@ export interface WebClaudeLogin {
 	lastReset?: WebClaudeLastReset;
 }
 export interface WebClaudeLogins {
-	/** Whether this member may sign in with Claude in this company now. */
 	signInOpen: boolean;
 	readable?: boolean;
 	logins: readonly WebClaudeLogin[];
@@ -222,14 +219,12 @@ export class ClaudeReadNotStarted extends Error {
 	}
 }
 
-/** Claude Code did not take the code (or it was not one): the member signs in again. */
 export class ClaudeCodeError extends Error {
 	constructor() {
 		super("The code was not accepted.");
 	}
 }
 
-/** The pages Claude Code's own sign-in sends a member to. */
 const CLAUDE_SIGN_IN_HOSTS = new Set(["claude.com", "claude.ai", "platform.claude.com"]);
 
 function parseClaudeLogins(value: unknown): WebClaudeLogins {
@@ -272,11 +267,6 @@ function parseClaudeLogins(value: unknown): WebClaudeLogins {
 	return { signInOpen: input.signInOpen === true, readable: input.readable === true, logins };
 }
 
-/** A member's connection with what the web reads beside the SDK's fields (migration
- * 20260929970000): the login's kind (absent for a node login), whether its member turned
- * on work while away for this version, and when the member's first-routine card was shown;
- * and (migration 20260930559000) its recent turns: whether the provider refused its last three
- * runs (the newest in six hours) and whether it completed a run this week, which order a first choice. */
 export type WebMemberConnection = NativeMemberConnection & {
 	loginKind?: "codex" | "chatgpt_plan";
 	allowAutonomous?: boolean;
@@ -287,24 +277,18 @@ export type WebMemberConnection = NativeMemberConnection & {
 export interface WebExecutionConnections extends NativeExecutionConnections {
 	connections: readonly WebMemberConnection[];
 }
-/** A member's account model login (20260930548000): one sign-in, used in every company of theirs that the shared
- * vault serves. `connectionIds` are its connections in this company. */
 export interface WebAccountLogin {
 	loginId: string;
 	status: "active" | "needs_sign_in";
 	providerAccountEmail?: string;
-	/** How many companies use it now. */
 	companies: number;
 	connectionIds: readonly string[];
 }
 export interface WebAccountLogins {
-	/** Whether sign-ins here are account sign-ins (the switch is on, the shared vault serves this company and the
-	 * company takes sign-ins in the vault: 20260930554000). */
 	enabled: boolean;
 	logins: readonly WebAccountLogin[];
 }
 
-/** The member's account logins from the cloud's answer; anything malformed reads as none. */
 export function parseAccountLogins(value: unknown): WebAccountLogins {
 	const input = value && typeof value === "object" ? (value as Record<string, unknown>) : {};
 	if (input.schema !== "qorpera.account-model-logins/v1" || !Array.isArray(input.logins))
@@ -341,20 +325,14 @@ function sessionCount(value: unknown): number {
 	return value;
 }
 
-/** A ChatGPT plan login: its member alone turns on work while away (Sign in with ChatGPT). */
 export const planLogin = (connection: WebMemberConnection): boolean => connection.loginKind === "chatgpt_plan";
 
 export interface WebNativeSubscription {
 	readonly onboardingAvailable: boolean;
 	beginProviderLogin(input: WebNativeProviderLoginInput, signal?: AbortSignal): Promise<WebNativeProviderLogin>;
 	listConnections(signal?: AbortSignal): Promise<WebExecutionConnections>;
-	/** Resolves once account usage is current. `force` asks for a new observation
-	 * even inside the window of a completed attempt: the member pressed Refresh.
-	 * `known`: the accounts as the caller read them just now, so they are not read again. */
 	refreshAccountMetadata?(signal?: AbortSignal, force?: boolean, known?: NativeExecutionConnections): Promise<void>;
 	selectSessionAccount?(sessionId: string, signal?: AbortSignal): Promise<string | undefined>;
-	/** The member picks a conversation's login by hand (20260930059000): the only way a
-	 * conversation moves to another login, offered once its own login was disconnected. */
 	chooseSessionAccount?(sessionId: string, connectionId: string, signal?: AbortSignal): Promise<string>;
 	countSessionsOnAccount?(connectionId: string, signal?: AbortSignal): Promise<number>;
 	chooseSessionsAccount?(fromConnectionId: string, connectionId: string, signal?: AbortSignal): Promise<number>;
@@ -363,35 +341,26 @@ export interface WebNativeSubscription {
 		input: Omit<CreateMemberSponsorInput, "profileId"> & { planLogin?: boolean },
 		signal?: AbortSignal,
 	): Promise<{ bindingId: string; version: number }>;
-	/** The member's own choice for their ChatGPT plan: work while they are away, or not. */
 	setWorkWhileAway?(connectionId: string, on: boolean, signal?: AbortSignal): Promise<void>;
-	/** Records that the member was shown the first-routine card (once per member and company). */
 	recordRoutineOffer?(connectionId: string, signal?: AbortSignal): Promise<string>;
-	/** Whether the company may use ChatGPT plan logins now (both switches on). */
 	chatGptPlanAvailable?(signal?: AbortSignal): Promise<boolean>;
-	/** The member's Claude login and whether they may sign in with Claude here (20260930564000). */
 	listClaudeLogins?(signal?: AbortSignal): Promise<WebClaudeLogins>;
-	/** Ends the member's Claude login; its sealed files are wiped. */
 	signOutClaude?(loginId: string, signal?: AbortSignal, nextLoginId?: string): Promise<void>;
 	useClaude?(loginId: string, signal?: AbortSignal): Promise<void>;
 	readClaude?(
 		options: { loginId: string; force?: boolean; reset?: WebClaudeResetKind },
 		signal?: AbortSignal,
 	): Promise<string>;
-	/** Begins "Continue with ChatGPT": OpenAI's address to send the browser to, and what this tab keeps. */
 	beginChatGptPlanSignIn?(
 		displayName: string,
 		signal?: AbortSignal,
 	): Promise<{ url: string; signIn: Omit<ChatGptPlanSignIn, "returnRoute"> }>;
-	/** Finishes it with the callback's one-time confirmation id. */
 	finishChatGptPlanSignIn?(outcome: ChatGptPlanReturn, signal?: AbortSignal): Promise<void>;
 	revokeConnection(
 		input: Omit<RevokeNativeProviderConnectionInput, "profileId">,
 		signal?: AbortSignal,
 	): Promise<{ connectionId: string; status: "revoked" }>;
-	/** The member's account logins, and which of this company's connections use them. */
 	listAccountLogins?(signal?: AbortSignal): Promise<WebAccountLogins>;
-	/** Ends an account login in every company (the per-company Disconnect only stops using it here). */
 	signOutEverywhere?(loginId: string, signal?: AbortSignal): Promise<void>;
 }
 
@@ -408,12 +377,6 @@ export function loginsAUsageRefreshReads<T extends NativeMemberConnection>(accou
 			account.authorizationState === "active",
 	);
 }
-/** The same rule as the server's admission: usage observed within the last
- * minute whose windows have not reset needs no new observation. Requesting one
- * anyway records an attempt, and a stale one boots a login guest. Inside the
- * window of an attempt that already completed (`held`), only a reset that has
- * passed since justifies another: usage that attempt could not observe, or
- * that has merely aged, would not be observed by asking again. */
 function usageStale(account: NativeMemberConnection, now: number, held: boolean): boolean {
 	const usage = account.providerAccountUsage;
 	if (!usage) return !held;
@@ -424,9 +387,6 @@ function usageStale(account: NativeMemberConnection, now: number, held: boolean)
 	return usage.windows.some((window) => window.resetAt !== undefined && Date.parse(window.resetAt) <= now);
 }
 
-/** Why a ChatGPT plan sign-in did not start or finish: the switches are off, the member has a
- * usable plan already, or the callback's reason (state_unknown, expired, declined, provider_error,
- * busy). */
 export class ChatGptPlanSignInError extends Error {
 	readonly reason: string;
 	constructor(reason: string) {
@@ -436,16 +396,12 @@ export class ChatGptPlanSignInError extends Error {
 }
 const CONFIRM_DEADLINE_MS = 45_000;
 
-/** The plan's switch waited too long for a lock, or lost a deadlock (55P03, 20260929985000): nothing changed,
- * and the member can press it again. */
 export class PlanSwitchBusyError extends Error {
 	constructor() {
 		super("The ChatGPT plan switch is busy.");
 	}
 }
 
-/** The plan fields of one connection version, from the list's own answer; anything malformed
- * reads as absent (a Codex or node login). */
 function withPlanFields(connection: NativeMemberConnection, answer: unknown): WebMemberConnection {
 	const entries =
 		answer && typeof answer === "object" && Array.isArray((answer as { connections?: unknown }).connections)
@@ -477,9 +433,6 @@ function withPlanFields(connection: NativeMemberConnection, answer: unknown): We
 	};
 }
 
-/** The SDK owns admission and provenance contracts. This host only supplies
- * member authentication, profile selection and cancellable browser transport.
- * Callers retain mutation request IDs before submission for explicit recovery. */
 export function createWebNativeSubscription(
 	cloud: Cloud,
 	profileId: string,
@@ -487,103 +440,56 @@ export function createWebNativeSubscription(
 	companySignal: AbortSignal,
 	current: (sessionId?: string) => void,
 ): WebNativeSubscription {
-	const origin = new URL(cloud.config.projectUrl);
-	if (
-		origin.protocol !== "https:" ||
-		origin.username ||
-		origin.password ||
-		origin.pathname !== "/" ||
-		origin.search ||
-		origin.hash
-	)
-		throw new Error("Invalid cloud execution configuration.");
+	const origin = parseScopedCloudOrigin(
+		cloud.config.projectUrl,
+		() => new Error("Invalid cloud execution configuration."),
+	);
 	const loginBase =
 		cloud.config.nativeProviderLoginUrl === undefined
 			? undefined
 			: parseCloudConfig(cloud.config).nativeProviderLoginUrl;
-	const rpc = (method: string, args: Readonly<Record<string, unknown>>, signal?: AbortSignal, sessionId?: string) => {
-		// Snapshot SDK arguments before authentication can yield to another UI action.
-		const body = JSON.stringify(args);
-		return withScopedCloudDeadline(
-			[companySignal, signal],
-			async (deadline) => {
-				const check = () => {
-					deadline.throwIfAborted();
-					current(sessionId);
-				};
-				check();
-				const { data, error } = await cloud.supabase.auth.getSession();
-				check();
-				if (
-					error ||
-					!data.session ||
-					data.session.user.id !== memberId ||
-					!/^[A-Za-z0-9._~-]{1,8192}$/.test(data.session.access_token)
-				)
-					throw new Error("Sign in again to manage cloud execution.");
-				// No `cache` option: no browser stores the answer to a POST, and "no-store" would only make Chrome send the CORS preflight again on every call, one more round trip each time.
-				const response = await fetch(`${origin.origin}/rest/v1/rpc/${method}`, {
-					method: "POST",
-					headers: {
-						authorization: `Bearer ${data.session.access_token}`,
-						apikey: cloud.config.publishableKey,
-						"content-type": "application/json",
-					},
-					body,
-					signal: deadline,
-					redirect: "error",
-					credentials: "omit",
-				});
-				cloud.noticeResponse?.(`${origin.origin}/rest/v1/rpc/${method}`, data.session.access_token, response);
-				try {
-					check();
-					if (response.status === 401 || response.status === 403)
+	const rpc = (method: string, args: Readonly<Record<string, unknown>>, signal?: AbortSignal, sessionId?: string) =>
+		postScopedCloudRpc({
+			cloud,
+			origin,
+			memberId,
+			method,
+			args,
+			signals: [companySignal, signal],
+			timeoutMs: 10000,
+			checkCurrent: () => current(sessionId),
+			authErrorMessage: "Sign in again to manage cloud execution.",
+			onStatus: async (response, readError) => {
+				if (response.status === 401 || response.status === 403)
+					throw new CloudRpcError(
+						method,
+						{ message: "You do not have permission to manage this cloud execution.", code: "42501" },
+						response.status,
+					);
+				if (method === "qorpera_begin_native_account_refresh") {
+					const failure = await readError();
+					if (failure.code === "55000")
 						throw new CloudRpcError(
 							method,
-							{ message: "You do not have permission to manage this cloud execution.", code: "42501" },
+							{ message: "Account refresh is in progress", code: "55000" },
 							response.status,
 						);
-					if (response.status !== 200) {
-						if (method === "qorpera_begin_native_account_refresh") {
-							const failure: unknown = JSON.parse(
-								new TextDecoder().decode(await readBoundedCloudResponse(response, 64 * 1024, deadline)),
-							);
-							if (failure && typeof failure === "object" && "code" in failure && failure.code === "55000")
-								throw new CloudRpcError(
-									method,
-									{ message: "Account refresh is in progress", code: "55000" },
-									response.status,
-								);
-						}
-						if (method === "qorpera_begin_claude_login_read") {
-							const failure = JSON.parse(
-								new TextDecoder().decode(await readBoundedCloudResponse(response, 64 * 1024, deadline)),
-							) as { code?: unknown; message?: unknown } | null;
-							if (typeof failure?.code === "string" && /^[0-9A-Z]{5}$/.test(failure.code))
-								throw new CloudRpcError(
-									method,
-									{
-										message: typeof failure.message === "string" ? failure.message.slice(0, 200) : "",
-										code: failure.code,
-									},
-									response.status,
-								);
-						}
-						throw new Error("Cloud execution response was unavailable.");
-					}
-					const value: unknown = JSON.parse(
-						new TextDecoder("utf-8", { fatal: true }).decode(
-							await readBoundedCloudResponse(response, 1024 * 1024, deadline),
-						),
-					);
-					check();
-					return value;
-				} finally {
-					if (!response.body?.locked) void response.body?.cancel().catch(() => undefined);
 				}
+				if (method === "qorpera_begin_claude_login_read") {
+					const failure = await readError();
+					if (failure.code && /^[0-9A-Z]{5}$/.test(failure.code))
+						throw new CloudRpcError(
+							method,
+							{
+								message: (failure.message ?? "").slice(0, 200),
+								code: failure.code,
+							},
+							response.status,
+						);
+				}
+				throw new Error("Cloud execution response was unavailable.");
 			},
-			10000,
-		).catch((error: unknown) => {
+		}).catch((error: unknown) => {
 			if (
 				error instanceof CloudRpcError &&
 				(error.denied ||
@@ -593,29 +499,39 @@ export function createWebNativeSubscription(
 				throw error;
 			throw new Error("Cloud execution could not be confirmed. Refresh its status before trying again.");
 		});
-	};
 	const client = (signal?: AbortSignal, sessionId?: string) =>
 		new NativeSubscriptionControlPlane({ rpc: (method, args) => rpc(method, args, signal, sessionId) });
-	/** A Codex login's consent, or (`plan`) a ChatGPT plan's through its member's own switch, which the
-	 * kernel requires for a plan (20260929980000). */
-	const consent = async (connectionId: string, allow: boolean, plan = false): Promise<number> => {
+	const callCloud = (name: string, args: Record<string, unknown>, signal?: AbortSignal) =>
+		signal ? cloud.rpc(name, args, signal) : cloud.rpc(name, args);
+	const consent = async (
+		connectionId: string,
+		allow: boolean,
+		plan = false,
+		signal?: AbortSignal,
+	): Promise<number> => {
 		const value = (
 			plan
-				? await cloud
-						.rpc("qorpera_set_chatgpt_plan_work_while_away", {
+				? await callCloud(
+						"qorpera_set_chatgpt_plan_work_while_away",
+						{
 							p_profile_id: profileId,
 							p_connection_id: connectionId,
 							p_on: allow,
-						})
-						.catch((error: unknown) => {
-							if (error instanceof CloudRpcError && error.code === "55P03") throw new PlanSwitchBusyError();
-							throw error;
-						})
-				: await cloud.rpc("qorpera_consent_provider_connection_autonomous", {
-						p_profile_id: profileId,
-						p_connection_id: connectionId,
-						p_allow_autonomous: allow,
+						},
+						signal,
+					).catch((error: unknown) => {
+						if (error instanceof CloudRpcError && error.code === "55P03") throw new PlanSwitchBusyError();
+						throw error;
 					})
+				: await callCloud(
+						"qorpera_consent_provider_connection_autonomous",
+						{
+							p_profile_id: profileId,
+							p_connection_id: connectionId,
+							p_allow_autonomous: allow,
+						},
+						signal,
+					)
 		) as { connection_id?: unknown; version?: unknown; allow_autonomous?: unknown } | null;
 		if (
 			value?.connection_id !== connectionId ||
@@ -646,8 +562,6 @@ export function createWebNativeSubscription(
 	return {
 		onboardingAvailable: loginBase !== undefined,
 		beginProviderLogin: (input, signal) => {
-			// Admission creates its capability inside the SDK. Calling admission again
-			// with the same IDs would create different authority, so never retry it.
 			const request = { ...input };
 			return withScopedCloudDeadline(
 				[companySignal, signal],
@@ -720,7 +634,6 @@ export function createWebNativeSubscription(
 							const { data, error } = await cloud.supabase.auth.getSession();
 							checkBridge();
 							if (error || data.session?.user.id !== memberId) throw new Error("Native login account changed.");
-							// The bridge supplies only the scoped capability, never the member JWT.
 							const response = await fetch(endpoint, {
 								...init,
 								credentials: "omit",
@@ -745,8 +658,6 @@ export function createWebNativeSubscription(
 					);
 					let prompt = await bridge.beginLogin(authorization);
 					check();
-					// The node answers `preparing` while it boots or recovers the login
-					// machine (up to a few minutes); the same login is posted again.
 					while (prompt.status === "preparing") {
 						await new Promise<void>((resolve, reject) => {
 							const interrupted = () => {
@@ -769,8 +680,6 @@ export function createWebNativeSubscription(
 							clientConnectionId: request.clientConnectionId,
 							expiresAt: authorization.expiresAt,
 						};
-					// Claude: Anthropic's own sign-in page, then the code it shows the member, sent once to the vault with the
-					// sign-in's capability (never the member's token, never kept).
 					if (
 						prompt.status === "awaiting_member" &&
 						(!prompt.interactionUrl || !CLAUDE_SIGN_IN_HOSTS.has(new URL(prompt.interactionUrl).hostname))
@@ -805,14 +714,12 @@ export function createWebNativeSubscription(
 									);
 									if (read && typeof read === "object") value = read as Record<string, unknown>;
 								} catch {
-									// An unreadable answer is a failed code.
 								} finally {
 									if (!response.body?.locked) void response.body?.cancel?.().catch(() => undefined);
 								}
 								current();
 								if (response.status === 403 && value.schema === "qorpera.claude-sign-in-code-failed/v1")
 									throw new ClaudeCodeError();
-								// `preparing`: Claude Code is still saving the login; the page sees it in the member's list.
 								if (
 									response.status !== 200 ||
 									value.login_id !== authorization.loginId ||
@@ -847,7 +754,6 @@ export function createWebNativeSubscription(
 				});
 		},
 		listConnections: async (signal) => {
-			// The SDK reads the fields it knows; the plan fields come from the same answer.
 			let answer: unknown;
 			const listed = await new NativeSubscriptionControlPlane({
 				rpc: async (method, args) => {
@@ -869,15 +775,11 @@ export function createWebNativeSubscription(
 							const accounts = known ?? (await client(deadline).listConnections(profileId));
 							const eligible = loginsAUsageRefreshReads(accounts);
 							if (!accounts.computeIdentity || !eligible.length) return;
-							// A completed attempt keeps its authority until it expires: at most one
-							// attempt per expiry window, however often views ask, unless a reset
-							// passed in the meantime or the member asked.
 							const held = metadataAdmission?.completed === true && metadataAdmission.expiresAt > Date.now();
 							if (!force) {
 								const now = Date.now();
 								if (!eligible.some((account) => usageStale(account, now, held))) return;
 							}
-							// An attempt that did not complete keeps its authority for a retry.
 							const admission =
 								!metadataAdmission || held || metadataAdmission.expiresAt <= Date.now()
 									? admit()
@@ -912,11 +814,6 @@ export function createWebNativeSubscription(
 								).join(""),
 							};
 							let authority: NativeAccountRefreshDescription;
-							// Another attempt of this member may be pending (another tab, or one an earlier page left
-							// behind), and begin answers 55000 until it settles or expires: a server error in the browser's
-							// console at each company open. So the read goes first: a pending attempt is watched with the
-							// read, and begin is asked only when none is pending. If begin still answers busy (two pages
-							// asked at once), it is asked again only after a pause: a steady retry is an error storm.
 							let wait = 2000;
 							let watched = false;
 							let busy = false;
@@ -936,15 +833,10 @@ export function createWebNativeSubscription(
 									)
 										throw new Error("Account refresh authority changed");
 									if (Date.parse(observed.expiresAt) > Date.now()) {
-										// The attempt this page waited for has completed. One that had completed before
-										// this page looked is admission's to judge: it knows whether it is still fresh.
 										if (observed.status === "completed" && watched) {
 											settle(observed.expiresAt);
 											return;
 										}
-										// A pending attempt that is this page's own (an uncertain guest answer left it so) is
-										// admission's to answer again: it answers the same request, never busy, and the page
-										// asks the guest again. Only another's pending attempt is watched.
 										pending = observed.status !== "completed" && observed.requestId !== admission.requestId;
 									}
 								}
@@ -962,7 +854,6 @@ export function createWebNativeSubscription(
 									break;
 								} catch (error) {
 									if (!(error instanceof CloudRpcError) || error.code !== "55000") throw error;
-									// Busy means an attempt is pending: the next read may already show it completed.
 									watched = true;
 									busy = true;
 								}
@@ -982,7 +873,6 @@ export function createWebNativeSubscription(
 							}
 							const request: NativeAccountRefreshRequest = { ...authority, capability: admission.capability };
 							const body = JSON.stringify(nativeAccountRefreshBody(request));
-							// The host answers "preparing" while the refresh machine boots; ask less often as it takes longer.
 							let poll = 1000;
 							for (;;) {
 								deadline.throwIfAborted();
@@ -1089,15 +979,10 @@ export function createWebNativeSubscription(
 			);
 		},
 		requestSessionTurn: (input, signal) => client(signal, input.sessionId).requestSessionTurn(input),
-		// Unattended use is the default (founder decision 2026-09-20), not a setting: binding an account
-		// records its owner's consent first and binds the consented version, so routines, coworker wakes
-		// and first runs can use the account while nobody is online. A ChatGPT plan is the exception
-		// (founder decision 2026-10-01): it is bound for the member's own messages only, and works while
-		// they are away once they turn that on themselves.
 		createMemberSponsor: async ({ planLogin: plan, ...input }, signal) => {
 			signal?.throwIfAborted();
 			if (plan) return client(signal).createMemberSponsor({ ...input, allowAutonomous: false, profileId });
-			const version = await consent(input.providerConnectionId, true);
+			const version = await consent(input.providerConnectionId, true, false, signal);
 			return client(signal).createMemberSponsor({
 				...input,
 				providerConnectionVersion: version,
@@ -1107,9 +992,7 @@ export function createWebNativeSubscription(
 		},
 		setWorkWhileAway: async (connectionId, on, signal) => {
 			signal?.throwIfAborted();
-			const version = await consent(connectionId, on, true);
-			// The new version is bound at once: turned on, for work while away; turned off, for the
-			// member's own messages only (they never wait for a later read).
+			const version = await consent(connectionId, on, true, signal);
 			await client(signal).createMemberSponsor({
 				providerConnectionId: connectionId,
 				providerConnectionVersion: version,
@@ -1120,19 +1003,22 @@ export function createWebNativeSubscription(
 		chatGptPlanAvailable: async (signal) => {
 			signal?.throwIfAborted();
 			try {
-				return (await cloud.rpc("qorpera_chatgpt_plan_available", { p_profile_id: profileId })) === true;
+				return (await callCloud("qorpera_chatgpt_plan_available", { p_profile_id: profileId }, signal)) === true;
 			} catch (error) {
-				// A deployment without plan logins has no such function: they are off.
 				if (error instanceof CloudRpcError && error.missing) return false;
 				throw error;
 			}
 		},
 		recordRoutineOffer: async (connectionId, signal) => {
 			signal?.throwIfAborted();
-			const value = (await cloud.rpc("qorpera_record_chatgpt_plan_routine_offer", {
-				p_profile_id: profileId,
-				p_connection_id: connectionId,
-			})) as { connection_id?: unknown; shown_at?: unknown } | null;
+			const value = (await callCloud(
+				"qorpera_record_chatgpt_plan_routine_offer",
+				{
+					p_profile_id: profileId,
+					p_connection_id: connectionId,
+				},
+				signal,
+			)) as { connection_id?: unknown; shown_at?: unknown } | null;
 			if (
 				value?.connection_id !== connectionId ||
 				typeof value.shown_at !== "string" ||
@@ -1180,13 +1066,17 @@ export function createWebNativeSubscription(
 					const clientConnectionId = crypto.randomUUID();
 					let begun: Record<string, unknown> | null;
 					try {
-						begun = (await cloud.rpc("qorpera_begin_chatgpt_plan_sign_in", {
-							p_profile_id: profileId,
-							p_client_login_id: clientLoginId,
-							p_client_connection_id: clientConnectionId,
-							p_compute_identity_id: identity.computeIdentityId,
-							p_capability_sha256: Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join(""),
-						})) as Record<string, unknown> | null;
+						begun = (await cloud.rpc(
+							"qorpera_begin_chatgpt_plan_sign_in",
+							{
+								p_profile_id: profileId,
+								p_client_login_id: clientLoginId,
+								p_client_connection_id: clientConnectionId,
+								p_compute_identity_id: identity.computeIdentityId,
+								p_capability_sha256: Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join(""),
+							},
+							deadline,
+						)) as Record<string, unknown> | null;
 					} catch (error) {
 						if (error instanceof CloudRpcError && error.code === "55000")
 							throw new ChatGptPlanSignInError(
@@ -1218,7 +1108,6 @@ export function createWebNativeSubscription(
 						expiresAt: begun.expires_at,
 					};
 					const endpoint = new URL("login", loginBase).href;
-					// The vault answers OpenAI's address for the capability alone; no member token goes there.
 					const prompt = await new HttpNativeProviderIdentityBridge(
 						loginBase,
 						async (url, init) => {
@@ -1256,7 +1145,6 @@ export function createWebNativeSubscription(
 			await withAbortScopes(
 				[companySignal, signal],
 				async (checked) => {
-					// The capability is the bearer; the confirmation id works once.
 					const response = await fetch(new URL("chatgpt-plan-confirm", loginBase).href, {
 						method: "POST",
 						headers: { authorization: `Bearer ${signIn.capability}`, "content-type": "application/json" },
@@ -1277,7 +1165,6 @@ export function createWebNativeSubscription(
 						);
 						if (read && typeof read === "object") value = read as Record<string, unknown>;
 					} catch {
-						// An unreadable answer is a failed confirm.
 					} finally {
 						if (!response.body?.locked) void response.body?.cancel?.().catch(() => undefined);
 					}
@@ -1403,7 +1290,6 @@ export function createWebNativeSubscription(
 			} | null;
 			if (value?.loginId !== loginId || value.status !== "revoked") throw new Error("Invalid cloud response");
 		},
-		// Account logins are the member's own: read and ended through the member's own calls, like the connections.
 		listAccountLogins: async (signal) =>
 			parseAccountLogins(await rpc("qorpera_list_account_model_logins", { p_profile_id: profileId }, signal)),
 		signOutEverywhere: async (loginId, signal) => {

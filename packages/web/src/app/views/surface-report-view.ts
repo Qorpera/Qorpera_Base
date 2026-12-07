@@ -17,9 +17,7 @@ import {
 	effectiveStudioBaseBinaries,
 	effectiveStudioBaseFiles,
 	isLocalSurfaceId,
-	isOpenChange,
 	isStandaloneHtmlDeliverablePath,
-	normalizeStudioPatchOps,
 	type SurfacesStore,
 	type SurfaceUpdatePhase,
 	surfaceDocSlug,
@@ -37,6 +35,15 @@ import {
 	studioAssetMimeType,
 	studioFrameBase,
 } from "./surface-studio-html.ts";
+import {
+	collectOrderedStudioChanges,
+	MemoizedRecordMerge,
+	type PendingRetryTarget,
+	resolveStudioReconciliation,
+	sameDeps,
+	sameOrderedChanges,
+	updatingLabel,
+} from "./surface-studio-shared.ts";
 
 export interface SurfaceReportOptions {
 	readonly store: SurfacesStore;
@@ -49,12 +56,6 @@ export interface SurfaceReportOptions {
 	readonly embedded?: boolean;
 	readonly timeSlice?: boolean;
 	readonly include?: (path: string) => boolean;
-}
-
-function updatingLabel(phase: SurfaceUpdatePhase): string {
-	if (phase === "publishing") return t("Publishing…");
-	if (phase === "merging") return t("Applying…");
-	return t("Updating…");
 }
 
 interface ReportMarkdownDoc {
@@ -209,16 +210,20 @@ export class SurfaceReportView {
 	readonly #options: SurfaceReportOptions;
 	readonly #lifetime = new AbortController();
 	#baseFiles: Readonly<Record<string, string>>;
+	readonly #mergedBaseFiles = new MemoizedRecordMerge<string>();
+	readonly #mergedBaseBinaries = new MemoizedRecordMerge<StudioBinaryRef>();
 	#loading = false;
 	#showingSkeleton = false;
-	#pendingRetryTarget: { readonly changeIds: readonly string[]; readonly paths: readonly string[] } | null = null;
+	#pendingRetryTarget: PendingRetryTarget | null = null;
 	#activeSlug = "";
+	#shownActiveSlug: string | undefined;
 	#lastStoreSlug: string | undefined;
 	#shownDeps: readonly unknown[] | undefined;
 	#shownOrdered: readonly StudioPatchChange[] | undefined;
 	#wasUpdating = false;
 	#settleTimer: ReturnType<typeof setTimeout> | undefined;
 	#renderSeq = 0;
+	#parked = false;
 	readonly #htmlFrames: AppFrame[] = [];
 	readonly #pdfs: SurfacePdfViewer;
 	#postPage: AbortController | null = null;
@@ -226,7 +231,11 @@ export class SurfaceReportView {
 	constructor(options: SurfaceReportOptions) {
 		this.#options = options;
 		if (options.embedded) this.el.classList.add("is-embedded");
-		this.#baseFiles = options.baseFiles ? { ...options.baseFiles } : {};
+		this.#baseFiles = options.embedded
+			? (options.baseFiles ?? {})
+			: options.baseFiles
+				? { ...options.baseFiles }
+				: {};
 		this.#pdfs = new SurfacePdfViewer(
 			(file, signal) => options.store.readStudioBinary(file, signal),
 			this.#lifetime.signal,
@@ -310,19 +319,43 @@ export class SurfaceReportView {
 		return frame.frame;
 	}
 
-	deactivate(): void {
-		this.#renderSeq++;
-		this.#disposeLiveParts();
-	}
-
-	dispose(): void {
-		this.#renderSeq++;
-		this.#disposeLiveParts();
-		this.#pdfs.dispose();
+	#clearSettleTimer(): void {
 		if (this.#settleTimer) {
 			clearTimeout(this.#settleTimer);
 			this.#settleTimer = undefined;
 		}
+	}
+
+	park(): void {
+		if (this.#parked || this.#lifetime.signal.aborted) return;
+		this.#parked = true;
+		this.#renderSeq++;
+		this.#clearSettleTimer();
+		this.#disposeLiveParts();
+	}
+
+	activate(): void {
+		if (this.#lifetime.signal.aborted || !this.#parked) return;
+		this.#parked = false;
+		this.#shownDeps = undefined;
+		this.#shownActiveSlug = undefined;
+		this.#shownOrdered = undefined;
+		this.update();
+	}
+
+	deactivate(): void {
+		this.#parked = false;
+		this.#renderSeq++;
+		this.#clearSettleTimer();
+		this.#disposeLiveParts();
+	}
+
+	dispose(): void {
+		this.#parked = false;
+		this.#renderSeq++;
+		this.#disposeLiveParts();
+		this.#pdfs.dispose();
+		this.#clearSettleTimer();
 		this.#lifetime.abort();
 	}
 
@@ -346,40 +379,30 @@ export class SurfaceReportView {
 	}
 
 	#orderedChanges(folderRoot: string | null | undefined): StudioPatchChange[] {
-		const store = this.#options.store;
-		const state = store.state;
-		if (state.mode === "live") return [];
-		const ordered: StudioPatchChange[] = [];
-		for (const session of store.activePreviewSessions(this.#options.surface.id)) {
-			for (const change of session.changes) {
-				if (change.kind !== "folder_patch" || !isOpenChange(change) || !store.isChangeShown(change.id)) continue;
-				const ops = this.#options.patches?.[change.id] ?? state.studioPatches[change.id];
-				if (ops?.length)
-					ordered.push({
-						changeId: change.id,
-						ops: normalizeStudioPatchOps(ops, folderRoot),
-						...(change.baseFiles ? { baseFiles: change.baseFiles } : {}),
-						...(change.previewBaseChangeIds?.length ? { previewBaseChangeIds: change.previewBaseChangeIds } : {}),
-					});
-			}
-		}
-		return ordered;
+		return collectOrderedStudioChanges(
+			this.#options.store,
+			this.#options.surface.id,
+			folderRoot,
+			this.#options.patches,
+		);
 	}
 
 	#effectiveBaseFiles(surfaceId: string): Readonly<Record<string, string>> {
 		const state = this.#options.store.state;
 		const storeBase = effectiveStudioBaseFiles(state, surfaceId);
 		if (!storeBase) return this.#baseFiles;
-		return this.#options.baseFiles ? { ...this.#baseFiles, ...storeBase } : storeBase;
+		return this.#options.baseFiles ? this.#mergedBaseFiles.merge(this.#baseFiles, storeBase) : storeBase;
 	}
 
 	#effectiveBaseBinaries(surfaceId: string): Readonly<Record<string, StudioBinaryRef>> {
 		const storeBase = effectiveStudioBaseBinaries(this.#options.store.state, surfaceId);
-		return this.#options.baseBinaries ? { ...this.#options.baseBinaries, ...storeBase } : storeBase;
+		return this.#options.baseBinaries
+			? this.#mergedBaseBinaries.merge(this.#options.baseBinaries, storeBase)
+			: storeBase;
 	}
 
 	update(): void {
-		if (this.#lifetime.signal.aborted) return;
+		if (this.#lifetime.signal.aborted || this.#parked) return;
 		const store = this.#options.store;
 		const state = store.state;
 		const surface = state.surfaces.find((item) => item.id === this.#options.surface.id) ?? this.#options.surface;
@@ -413,7 +436,6 @@ export class SurfaceReportView {
 			updatingPhase,
 			state.mode,
 			state.activeReportSlug,
-			this.#activeSlug,
 			this.#baseFiles,
 			this.#options.baseBinaries,
 			state.cloudSurfaceFiles[surface.id],
@@ -427,22 +449,14 @@ export class SurfaceReportView {
 			workspace?.reconciliations,
 			state.reconciliationRequests,
 		];
-		const sameDeps =
-			this.#shownDeps !== undefined &&
-			this.#shownDeps.length === deps.length &&
-			deps.every((value, index) => Object.is(this.#shownDeps![index], value));
-		const sameOrdered =
-			this.#shownOrdered !== undefined &&
-			this.#shownOrdered.length === ordered.length &&
-			ordered.every(
-				(item, index) =>
-					this.#shownOrdered![index]!.changeId === item.changeId &&
-					this.#shownOrdered![index]!.ops === item.ops &&
-					this.#shownOrdered![index]!.baseFiles === item.baseFiles &&
-					this.#shownOrdered![index]!.previewBaseChangeIds === item.previewBaseChangeIds,
-			);
-		if (sameDeps && sameOrdered) return;
+		if (
+			this.#shownActiveSlug === this.#activeSlug &&
+			sameDeps(this.#shownDeps, deps) &&
+			sameOrderedChanges(this.#shownOrdered, ordered)
+		)
+			return;
 		this.#shownDeps = deps;
+		this.#shownActiveSlug = this.#activeSlug;
 		this.#shownOrdered = ordered;
 		const seq = ++this.#renderSeq;
 
@@ -454,6 +468,7 @@ export class SurfaceReportView {
 			ordered.length === 0 &&
 			state.mode !== "compare"
 		) {
+			this.#disposeLiveParts();
 			this.#showingSkeleton = true;
 			this.el.replaceChildren(surfaceSkeleton(t("Opening studio…"), "report"));
 			return;
@@ -642,64 +657,16 @@ export class SurfaceReportView {
 					? activeReportSlug
 					: items[0]!.slug;
 		}
+		this.#shownActiveSlug = this.#activeSlug;
 		const activeItem = items.find((item) => item.slug === this.#activeSlug) ?? items[0];
 
-		let reconciliationFailed = false;
-		let reconcilingPreview = false;
-		if (composition.status === "conflicted") {
-			const conflictIds = composition.conflictReport.changeIds;
-			const conflictPaths = composition.conflictReport.paths;
-			const existingRec = this.#options.store.reconciliationFor(surface.id, conflictIds);
-			const reqState = this.#options.store.reconciliationRequestState(surface.id, conflictIds);
-			if (reqState === "pending" || existingRec?.status === "queued" || existingRec?.status === "running") {
-				reconcilingPreview = true;
-				this.#pendingRetryTarget = null;
-			} else if (existingRec?.status === "failed" || existingRec?.status === "ready" || reqState === "failed") {
-				reconciliationFailed = true;
-				this.#pendingRetryTarget = { changeIds: conflictIds, paths: conflictPaths };
-			} else if (!existingRec && this.#options.store.canEnsureReconciliation(surface.id)) {
-				void this.#options.store.ensureReconciliation(surface.id, conflictIds, conflictPaths);
-				reconcilingPreview = true;
-				this.#pendingRetryTarget = null;
-			} else {
-				this.#pendingRetryTarget = null;
-			}
-		} else {
-			const selectedIds = params.ordered.map((item) => item.changeId);
-			const lineageTarget = this.#options.store.lineageReconciliationTarget(surface.id, selectedIds);
-			if (lineageTarget) {
-				const existingRec = this.#options.store.reconciliationFor(surface.id, lineageTarget.changeIds);
-				const reqState = this.#options.store.reconciliationRequestState(surface.id, lineageTarget.changeIds);
-				if (reqState === "pending" || existingRec?.status === "queued" || existingRec?.status === "running") {
-					reconcilingPreview = true;
-					this.#pendingRetryTarget = null;
-				} else if (existingRec?.status === "failed" || (!existingRec && reqState === "failed")) {
-					reconciliationFailed = true;
-					this.#pendingRetryTarget = {
-						changeIds: lineageTarget.changeIds,
-						paths: lineageTarget.conflictPaths,
-					};
-				} else if (!existingRec && reqState === undefined) {
-					if (this.#options.store.canEnsureReconciliation(surface.id)) {
-						void this.#options.store.ensureReconciliation(
-							surface.id,
-							lineageTarget.changeIds,
-							lineageTarget.conflictPaths,
-						);
-						reconcilingPreview = true;
-					}
-					this.#pendingRetryTarget = null;
-				} else {
-					this.#pendingRetryTarget = null;
-				}
-			} else {
-				const activeRec = this.#options.store.activeReconciliationFor(surface.id, selectedIds);
-				if (activeRec?.status === "queued" || activeRec?.status === "running") {
-					reconcilingPreview = true;
-				}
-				this.#pendingRetryTarget = null;
-			}
-		}
+		const { reconcilingPreview, reconciliationFailed, retryTarget } = resolveStudioReconciliation(
+			this.#options.store,
+			surface.id,
+			composition,
+			params.ordered,
+		);
+		this.#pendingRetryTarget = retryTarget;
 
 		const effectiveUpdatingPhase = updatingPhase ?? (reconcilingPreview ? "updating" : null);
 		const updatingText =

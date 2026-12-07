@@ -10,7 +10,7 @@ import {
 	unavailableCloudAgentMemory,
 } from "@qorpera/runtime/cloud-memory-tools";
 import { CloudNativeToolRun } from "@qorpera/runtime/cloud-native-tool-authority";
-import { CloudNativeToolBoundary } from "@qorpera/runtime/cloud-native-tool-boundary";
+import { CloudNativeToolBoundary, CloudToolArgumentRefusal } from "@qorpera/runtime/cloud-native-tool-boundary";
 import { describe, expect, it, vi } from "vitest";
 import { nativeToolAuthorityFixture } from "./fixtures/native-tool-authority-fixture.ts";
 
@@ -631,5 +631,88 @@ describe("composed agent memory", () => {
 		expect(logReadAborted).toBe(true);
 		f.boundary.close();
 		f.run.close();
+	});
+
+	it("returns proposed when folder creation is proposed instead of writing into a missing folder", async () => {
+		const f = await fixture();
+		try {
+			const origMutate = f.store.mutate.getMockImplementation()!;
+			f.store.mutate.mockImplementation(async (operation, input, signal, observation) => {
+				if (operation === "mkdir") {
+					return {
+						schema: "qorpera.company-path-result/v1",
+						operationKey: input.operationKey,
+						path: input.path,
+						state: "proposed",
+						version: null,
+						snapshotId: null,
+						receiptId: randomUUID(),
+						proposalId: randomUUID(),
+					};
+				}
+				return origMutate(operation, input, signal, observation);
+			});
+			const res = await f.boundary.invoke("prop_1", "qorpera", "update_memory", {
+				action: "write",
+				fact: "Proposed parent test.",
+			});
+			expect(res.success).toBe(true);
+			expect(f.receipt(res)).toMatchObject({ state: "proposed" });
+			expect(f.store.mutate).toHaveBeenCalledTimes(1);
+			expect(f.store.mutate.mock.calls[0]?.[0]).toBe("mkdir");
+		} finally {
+			f.run.close();
+		}
+	});
+
+	it("throws CloudToolArgumentRefusal on invalid update_memory and recall_memory arguments", () => {
+		const { gateway } = companyFile();
+		const identity = nativeToolAuthorityFixture().authority.identity;
+		const [update, recall] = cloudMemoryTools(gateway, identity, PLACE);
+		expect(() => update!.parseArguments({ action: "write", fact: "bad\nfact" })).toThrow(CloudToolArgumentRefusal);
+		expect(() => recall!.parseArguments({ query: "ok", limit: 999 })).toThrow(CloudToolArgumentRefusal);
+	});
+
+	it("aborts sibling monthly reads in composeCloudAgentMemory when profile read fails", async () => {
+		const agent = randomUUID();
+		const store = companyFile();
+		let siblingAborted = false;
+		store.readTrusted.mockImplementation(async (path, signal) => {
+			if (path.endsWith("/profile.md")) {
+				await new Promise((resolve) => setTimeout(resolve, 10));
+				throw new Error("profile read failed");
+			}
+			return await new Promise((_resolve, reject) => {
+				signal.addEventListener(
+					"abort",
+					() => {
+						siblingAborted = true;
+						reject(signal.reason ?? new Error("aborted"));
+					},
+					{ once: true },
+				);
+			});
+		});
+		await expect(
+			composeCloudAgentMemory(store.gateway, `QorperaOS/agents/${agent}`, NOW, new AbortController().signal),
+		).rejects.toThrow("profile read failed");
+		expect(siblingAborted).toBe(true);
+	});
+
+	it("reuses version-cached monthly log files across repeated memory tool calls", async () => {
+		const f = await fixture({
+			"QorperaOS/agents/nora/memory/profile.md": "# Profile\n- (2026-07-01) Prefers concise notes.\n",
+			"QorperaOS/agents/nora/memory/log/2026-08.md": "- (2026-08-05) Archive fact.\n",
+		});
+		try {
+			await f.boundary.invoke("r1", "qorpera", "recall_memory", { query: "Archive" });
+			const firstReads = f.store.readTrusted.mock.calls.filter(([path]) => path.endsWith("2026-08.md")).length;
+			expect(firstReads).toBe(1);
+			await f.boundary.invoke("r2", "qorpera", "recall_memory", { query: "Archive" });
+			const secondReads = f.store.readTrusted.mock.calls.filter(([path]) => path.endsWith("2026-08.md")).length;
+			expect(secondReads).toBe(1);
+		} finally {
+			f.run.close();
+		}
 	});
 });

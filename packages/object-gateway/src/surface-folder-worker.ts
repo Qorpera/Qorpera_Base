@@ -8,6 +8,7 @@ import {
 	normalizeStudioFolderRoot,
 	parseStudioPatchOps,
 	resolveStudioFolderPath,
+	SHA256_HEX_PATTERN as SHA256_HEX,
 	type StudioPatchOp,
 } from "@qorpera/contracts";
 import { withAbortScopes } from "./abort-scope.ts";
@@ -32,7 +33,6 @@ const DISALLOWED_JSON_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const CAS_CONFLICT_REASONS = new Set(["conflict", "version_mismatch", "stale_version", "exists", "not_found"]);
 const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const UTF8_ENCODER = new TextEncoder();
-const SHA256_HEX = /^[0-9a-f]{64}$/;
 
 interface ClaimedFolderApprovedChange {
 	readonly changeId: string;
@@ -295,17 +295,21 @@ type CommittedRpcResult<T> =
 
 async function retryCommittedRpc<T>(
 	fn: (attemptSignal: AbortSignal) => Promise<T>,
-	shutdownSignal: AbortSignal | undefined,
+	callerSignal: AbortSignal | undefined,
 	delaysMs: readonly number[],
 	options?: { readonly treatNotRunningAsDoneOnRetry?: boolean },
 ): Promise<CommittedRpcResult<T>> {
+	let sawUncertainError = false;
 	let lastError: unknown;
 	for (let attempt = 0; attempt <= delaysMs.length; attempt += 1) {
 		try {
-			const value = await withAbortScopes([], fn, 15_000);
+			const value = await withAbortScopes(callerSignal ? [callerSignal] : [], fn, 15_000);
 			return { outcome: "confirmed", value };
 		} catch (error) {
-			if (attempt > 0 && options?.treatNotRunningAsDoneOnRetry) {
+			if (!sawUncertainError && (isDefiniteCommitRejection(error) || isExplicitNotRunningError(error))) {
+				throw error;
+			}
+			if (sawUncertainError && options?.treatNotRunningAsDoneOnRetry) {
 				if (isExplicitNotRunningError(error)) {
 					return { outcome: "already_completed" };
 				}
@@ -313,10 +317,13 @@ async function retryCommittedRpc<T>(
 					return { outcome: "unconfirmed_423" };
 				}
 			}
+			if (!isLockConflictRollback(error)) {
+				sawUncertainError = true;
+			}
 			lastError = error;
 			const delayMs = delaysMs[attempt];
-			if (delayMs === undefined || shutdownSignal?.aborted) break;
-			await delayWithAbort(delayMs, shutdownSignal);
+			if (delayMs === undefined || callerSignal?.aborted) break;
+			await delayWithAbort(delayMs, callerSignal);
 		}
 	}
 	throw lastError;

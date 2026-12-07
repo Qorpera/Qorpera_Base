@@ -388,3 +388,44 @@ it("claims a sign-in for its client before waiting for Codex, and frees the clai
 	await expect(first).rejects.toThrow();
 	await expect(vault.beginSignIn(overlapping, signal())).rejects.toThrow();
 });
+
+it("serializes concurrent sign-in replacement for the same identity without leaking processes or directories", async () => {
+	const temporaryRoot = await temporary("qorpera-sign-in-concurrent-");
+	const cancelled: string[] = [];
+	const started: string[] = [];
+	const service = new CodexSignIns({
+		driver: {
+			beginLogin: async (_harness, root) => {
+				started.push(root);
+				await new Promise((resolve) => setTimeout(resolve, 25));
+				return {
+					prompt: Promise.resolve({
+						interactionUrl: "https://auth.openai.com/codex/device",
+						userCode: "RACE-1234",
+					}),
+					completed: new Promise(() => undefined),
+					cancel: async () => {
+						cancelled.push(root);
+					},
+				};
+			},
+		},
+		temporaryRoot,
+		limit: 2,
+		companyLimit: 1,
+		promptWaitMs: 500,
+	});
+	closers.push(() => service.close());
+	const first = binding();
+	const second = binding({ companyId: first.companyId, computeIdentityId: first.computeIdentityId });
+	const [r1, r2] = await Promise.all([service.beginSignIn(first, signal()), service.beginSignIn(second, signal())]);
+	expect(r1.status).toBe("preparing");
+	expect(r2.status).toBe("awaiting_member");
+	expect(await service.readSignIn({ signInId: first.signInId, companyId: first.companyId }, signal())).toEqual({
+		status: "unknown",
+	});
+	expect(started).toHaveLength(1);
+	await service.close();
+	expect(cancelled).toHaveLength(1);
+	expect(await readdir(temporaryRoot)).toEqual([]);
+});

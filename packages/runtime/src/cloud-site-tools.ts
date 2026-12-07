@@ -30,58 +30,21 @@ import {
 import { type CloudNativeToolOperations, cloudNativeToolOperationEnvelope } from "./cloud-native-tool-operations.ts";
 import type { CloudRuntimeToolOperation } from "./cloud-runtime-observability.ts";
 
-/*
- * - publish_site reads the source with the run's own view of the folder: a folder (its index.html is the home page) or
- *   one HTML file (published as index.html). Only web files go out (the database's list, `qorpera_site_content_type`);
- *   hidden files, links and other types are left out and named in the answer.
- * - Before the automatic review (`prepare`) it lists the files, takes their manifest and asks the database whether
- *   the slug makes a new site or updates one of the company's live sites. The review reads that, not the bare
- *   arguments: its card names the link, the files and their size. A new site is a built-in access check
- *   (cloud-action-review.ts), so an owner or admin approves it on a card; an update is reviewed as any outside effect.
- * - After the review it lists and reads the files again, refuses if they changed, then publishes in three steps: begin
- *   (the site with a new password on its first publish, and a new version naming every file; bytes the live version
- *   already has are copied in the database), the missing bytes in batches of at most 10 MiB, and finish, which switches
- *   the site to the new version at once. The same call again (its call id) continues or answers its own version.
- * - A source under code/ is refused before anything (own code storage, step 4): a repository kept in Qorpera goes live
- *   only when an owner or admin puts a version its checks made live (What's new, or the card under the agent's thread).
- * - share_app (private app links, v195; migration 20260930562000, deploy/sites/APP-PREVIEW.md) shares one port of one
- *   of the company's always-on machines at https://<slug>-preview.qorpera.com/, behind a site's password: an app site
- *   is a company site of kind 'app'. Before the automatic review it asks the database whether the machine can serve
- *   one (refused at once if not, as is a machine that is not running), whether the slug makes a new app link or
- *   updates one, its link, and whether that needs a review (a new link, or one moved to another machine or port: a
- *   built-in access check, cloud-action-review.ts). Then the share issues a one-time claim, and the platform starts the
- *   link program with it on that machine, as machine_run starts a command (no time limit, no notify); the tool's answer
- *   never holds the claim. The claim is a word of that command, so it shows on the machine and, cut to its first 300
- *   characters, in the members' command list; the program spends it within seconds for its connection key, and only
- *   the program that spent it can use it again.
- */
-
 const SLUG = /^[a-z0-9][a-z0-9-]{1,46}[a-z0-9]$/;
-/** A machine's name, as machine_start gives one (cloud-machine-tools.ts). */
 const MACHINE = /^[a-z0-9][a-z0-9-]{0,39}$/;
-/** The words the link program's command is made of: each is checked to be one shell word that needs no quoting (the
- * claim as base64 or base64url, the program's address on an app host, the host suffix as the database's settings
- * allow it, qorpera_site_settings.app_host_suffix). */
 const CLAIM = /^[A-Za-z0-9_+/=-]{16,256}$/;
 const CLIENT_URL = /^https:\/\/[a-z0-9][a-z0-9.-]{0,252}\/\.qorpera\/client\.mjs$/;
 const HOST_SUFFIX = /^-[a-z0-9-]{0,14}(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$/;
-/** A site path segment, as the database stores it: no hidden file, no '..', no character a link would escape. */
 const SEGMENT = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,199}$/;
 export const SITE_MAX_FILES = 500;
 export const SITE_MAX_BYTES = 25 * 1024 * 1024;
 export const SITE_MAX_FILE_BYTES = 10 * 1024 * 1024;
-/** One upload call's bytes, so a call stays well inside the database's statement budget; a larger file (up to 10
- * MiB) goes alone. */
 const PUT_BYTES = 4 * 1024 * 1024;
-/** A source folder holds at most this many entries (folders, links and other files included). */
 const MAX_LISTED = 2000;
-/** The platform's own top folders, which never go out as a website. */
 const PLATFORM_TOPS = new Set(["qorperaos", "hooks", "digital-post", "bank", "members"]);
-/** Printable ASCII and Latin-1 letters, as the boundary relays a refusal. */
 const PLAIN = /^[ -~À-ÿ]*$/;
 const UPLOAD_MS = 60_000;
 
-/** The extensions a site serves, as the database maps them (qorpera_site_content_type). */
 const WEB_EXTENSIONS = new Set([
 	"html",
 	"htm",
@@ -156,7 +119,6 @@ export const CLOUD_MANAGE_SITE_TOOL_DESCRIPTION = [
 	"- action app_stop: stop the supervised app unit on its machine.",
 ].join("\n");
 
-/** One file a site will serve: its path in the site and the folder entry it is read from. */
 interface SiteFile {
 	readonly path: string;
 	readonly entry: CloudCompanyFolderFileEntry;
@@ -171,7 +133,6 @@ interface CollectedSite {
 	readonly skipped: readonly string[];
 }
 
-/** What the review and the effect read in place of the arguments (`prepare`). */
 interface PreparedPublish {
 	readonly slug: string;
 	readonly source: string;
@@ -179,29 +140,24 @@ interface PreparedPublish {
 	readonly kind: "folder" | "file";
 	readonly mode: "new" | "update";
 	readonly url: string;
-	/** The live site's source folder, for an update; null for a new site. */
 	readonly liveSource: string | null;
 	readonly files: number;
 	readonly bytes: number;
 	readonly manifestSha256: string;
-	/** The site's paths, as many as fit 16 KiB. */
 	readonly paths: readonly string[];
 	readonly pathsOmitted: number;
 	readonly skipped: readonly string[];
 	readonly skippedOmitted: number;
 }
 
-/** What share_app's review and effect read in place of the arguments (`prepare`). */
 interface PreparedShare {
 	readonly slug: string;
 	readonly title: string | null;
 	readonly machine: string;
 	readonly port: number;
 	readonly mode: "new" | "update";
-	/** A new app link, or one moved to another machine or port: a built-in access check. Otherwise no review runs. */
 	readonly needsReview: boolean;
 	readonly url: string;
-	/** The live link's machine and port, for an update; null for a new link (or a machine that was deleted). */
 	readonly liveMachine: string | null;
 	readonly livePort: number | null;
 }
@@ -209,7 +165,6 @@ interface PreparedShare {
 const isPort = (value: unknown): value is number =>
 	typeof value === "number" && Number.isSafeInteger(value) && value >= 1 && value <= 65535;
 
-/** An app link as the database gives it: https, the slug's own host, nothing after its slash. */
 function appUrl(value: unknown, slug: string): string | undefined {
 	if (typeof value !== "string") return undefined;
 	let url: URL;
@@ -237,7 +192,6 @@ function plain(text: string): string {
 	return PLAIN.test(text) ? text : text.replace(/[^ -~À-ÿ]/g, "?");
 }
 
-/** A refusal before anything began, with plain words only. */
 function refuse(text: string): never {
 	throw new CloudToolRefusal(plain(text).slice(0, 1000));
 }
@@ -246,7 +200,6 @@ function machineMissing(name: string): string {
 	return `APP_MACHINE_NOT_FOUND: the company has no machine named ${name}; start an always-on one with machine_start (lifetime always-on), or name one from machine_list`;
 }
 
-/** The database's refusal of a call that began nothing (a check, a publish's begin, a share), as the tool's answer. */
 function relayed(error: unknown, unavailableText = "NOT_AVAILABLE: publishing is not available now"): never {
 	if (error instanceof CloudControlRpcRefused || error instanceof CloudCompanyPathRpcRefusal) {
 		const detail = error.detail.replace(/→/g, "->");
@@ -256,14 +209,13 @@ function relayed(error: unknown, unavailableText = "NOT_AVAILABLE: publishing is
 }
 
 function manifestOf(files: readonly { path: string; sha256: string; bytes: number }[]): string {
-	// Paths are ASCII: code-unit order is the database's byte order (collate "C").
+	// WHY: Code-unit order on ASCII paths matches Postgres COLLATE "C" manifest ordering.
 	const lines = [...files]
 		.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
 		.map((file) => `${file.path}\t${file.sha256}\t${file.bytes}`);
 	return createHash("sha256").update(lines.join("\n"), "utf8").digest("hex");
 }
 
-/** The site path a folder entry gets, or why it is left out (null: not a web file, or hidden). */
 function sitePath(relative: string): { path: string } | { skip: true } | { bad: true } {
 	const segments = relative.split("/");
 	if (segments.some((segment) => segment.startsWith("."))) return { skip: true };
@@ -278,18 +230,12 @@ function sitePath(relative: string): { path: string } | { skip: true } | { bad: 
 	return { path: relative };
 }
 
-/** The name rule in one sentence, as every refusal of a site's name says it: the kernel's SITE_NAME_INVALID of
- * publish_site, share_app and unpublish_site (`qorpera_site_name_words()`, migration 20260930756000) and the coding
- * executor's for a checks file's `site.name`, byte for byte (cloud-site-tools.test.ts reads the migration's text). */
 export const SITE_NAME_RULE =
 	"A site's name is 3 to 48 characters of a to z, 0 to 9 and single hyphens, starts and ends with a letter or digit, does not end in -preview, does not contain qorpera, and is not a reserved name (such as app, api, mail, shop, login).";
 
-/** What publish_site's and share_app's slug field says: the address the name makes, then the name rule (Codex sends no
- * pattern, so the rule reaches the model only in words). */
 const slugField = (address: string) => `The name in its address, ${address}. ${SITE_NAME_RULE}`;
 
 function parseSlug(value: unknown): string {
-	// A slug of the wrong shape, refused here; one the kernel's rule refuses gets these same words from the kernel.
 	if (typeof value !== "string" || !SLUG.test(value))
 		throw new CloudToolArgumentRefusal(`SITE_NAME_INVALID: ${SITE_NAME_RULE}`);
 	return value;
@@ -317,14 +263,11 @@ function args(value: JsonValue, tool: string, required: readonly string[], optio
 	return value as Record<string, JsonValue>;
 }
 
-/** The site tools for a company agent's run (never a worker's): publish_site, unpublish_site and share_app. */
 export function cloudSiteTools(options: {
 	binding: CloudNativeToolBinding;
 	identity: CloudNativeToolIdentity;
 	control: CloudCompanyPathControl;
 	folder: CloudCompanyFolderClient;
-	/** The run's machine command gateway and operations, as its machine tools have them: share_app starts the link
-	 * program with them. Absent when the run has no machines: share_app then refuses before anything happens. */
 	machines?: {
 		gateway: CloudMachineCommandGateway;
 		operations: Pick<CloudNativeToolOperations, "execute">;
@@ -363,7 +306,6 @@ export function cloudSiteTools(options: {
 			timeoutMs,
 		);
 
-	/** The files a source would publish, read with the run's own view of the folder. */
 	const collect = async (source: string, signal: AbortSignal): Promise<CollectedSite> => {
 		let found: Awaited<ReturnType<CloudCompanyFolderClient["read"]>>["entry"];
 		try {
@@ -438,7 +380,6 @@ export function cloudSiteTools(options: {
 		};
 	};
 
-	/** The company's machine of this name, which must be running: share_app starts its link program on it at once. */
 	const runningMachine = async (name: string, signal: AbortSignal): Promise<{ machineId: string }> => {
 		let listed: Record<string, unknown>;
 		try {
@@ -500,16 +441,12 @@ export function cloudSiteTools(options: {
 				throw new CloudToolArgumentRefusal(
 					"source must be the company's own work, not a platform folder (QorperaOS, hooks, digital-post, bank, members)",
 				);
-			// Own code storage, step 4: a repository kept in Qorpera goes live only when an owner or admin puts it live,
-			// never through this tool; refused here, before the review and any card (SQL refuses it again in begin).
 			if (top === "code")
 				throw new CloudToolArgumentRefusal(
 					"source must not be under code/: a repository kept in Qorpera goes live only when an owner or admin puts it live",
 				);
 			return { slug, source, title: parseTitle(input.title) };
 		},
-		// Everything the publish sends out, for the reviewer: every path the prepare listed (bounded there), and what it
-		// leaves out.
 		reviewContents(parsed) {
 			const prepared = parsed as unknown as PreparedPublish;
 			return {
@@ -575,7 +512,6 @@ export function cloudSiteTools(options: {
 		async execute(value, context) {
 			assertContext(context);
 			const prepared = value as unknown as PreparedPublish;
-			// Read again after the review: the files must be the ones it saw.
 			const site = await collect(prepared.source, context.signal);
 			if (site.manifestSha256 !== prepared.manifestSha256)
 				refuse(
@@ -607,7 +543,6 @@ export function cloudSiteTools(options: {
 					"Site publish differs",
 				);
 			} catch (error) {
-				// The begin is the publish's first effect: its refusal means nothing happened.
 				return relayed(error);
 			}
 			let receipt = checkedReceipt(begun, prepared.slug);
@@ -693,12 +628,8 @@ export function cloudSiteTools(options: {
 						prepared.slug,
 					);
 				} catch (error) {
-					// After the begin something exists (a new site's name and password, an open upload), so a refusal is
-					// told as it is, never as a call that changed nothing.
 					if (!(error instanceof CloudControlRpcRefused || error instanceof CloudCompanyPathRpcRefusal))
 						throw error;
-					// Qorpera took the site down meanwhile (step 5.1): its own words, which the agent passes on, and never
-					// the site's link.
 					if (error.detail.startsWith("SITE_TAKEN_DOWN: ") && PLAIN.test(error.detail)) refuse(error.detail);
 					return {
 						kind: "text",
@@ -834,7 +765,6 @@ export function cloudSiteTools(options: {
 			} catch (error) {
 				return relayed(error, "NOT_AVAILABLE: sharing apps is not available now");
 			}
-			// A share the database would refuse for its machine is refused here, before any card asks for approval.
 			if (checked.state === "refused") {
 				if (checked.reason === "APP_MACHINE_NOT_FOUND") refuse(machineMissing(input.machine));
 				if (checked.reason === "APP_MACHINE_NOT_ALWAYS_ON")
@@ -859,8 +789,6 @@ export function cloudSiteTools(options: {
 				refuse(
 					"APP_NAME_TAKEN: another site already has this name, or it is one of the company's websites from publish_site (an app link never replaces one); choose another slug",
 				);
-			// The link program starts as soon as the share is made: a machine that is not running is refused now, before
-			// any card.
 			await runningMachine(input.machine, context.signal);
 			const prepared: PreparedShare = {
 				slug: input.slug,
@@ -868,8 +796,6 @@ export function cloudSiteTools(options: {
 				machine: input.machine,
 				port: input.port,
 				mode: checked.state as "new" | "update",
-				// The database's say: a new link, or a live one shared from another machine or port (qorpera_site_share_app
-				// requires the approval of exactly those).
 				needsReview: checked.needsReview,
 				url,
 				liveMachine: liveMachine as string | null,
@@ -882,7 +808,6 @@ export function cloudSiteTools(options: {
 			const prepared = value as unknown as PreparedShare;
 			const machines = options.machines;
 			if (!machines) throw new Error("App link machines unavailable");
-			// Read again after the review: the program starts on the machine as it runs now.
 			const machine = await runningMachine(prepared.machine, context.signal);
 			let shared: Record<string, unknown>;
 			try {
@@ -905,11 +830,8 @@ export function cloudSiteTools(options: {
 					"App share differs",
 				);
 			} catch (error) {
-				// The share is the call's first effect: its refusal means nothing happened.
 				return relayed(error, "NOT_AVAILABLE: sharing apps is not available now");
 			}
-			// Every word of the command is checked to be what it should be, so it runs as one plain shell line; the link is
-			// the one the review named, and the program comes from its own host.
 			const url = appUrl(shared.url, prepared.slug);
 			const suffix = url ? new URL(url).hostname.slice(prepared.slug.length) : "";
 			if (
@@ -927,16 +849,12 @@ export function cloudSiteTools(options: {
 				new URL(shared.clientUrl).host !== new URL(url).host
 			)
 				throw new Error("App share differs");
-			// One file a link, written whole before it runs.
 			const file = `/root/.qorpera-app-link-${prepared.slug}.mjs`;
 			const command = `curl -fsS ${shared.clientUrl} -o ${file}.tmp && mv -f ${file}.tmp ${file} && exec node ${file} ${prepared.slug} ${prepared.port} ${shared.claim} ${suffix}`;
 			const operationKey = `share-app.${createHash("sha256").update(context.callId).digest("hex").slice(0, 32)}`;
-			// The command's receipt; why it did not start; or undefined when whether it started is not known.
 			let started: CloudMachineCommandReceipt | string | undefined;
 			try {
 				const content = await machines.operations.execute({
-					// A command on the machine, as machine_run starts one (its receipt is the command's authority), with no time
-					// limit and no notify: the link works while it runs.
 					operation: {
 						tool: "machine_run",
 						toolVersion: CLOUD_MACHINE_TOOL_VERSION,
@@ -965,7 +883,6 @@ export function cloudSiteTools(options: {
 							);
 							return { content: { kind: "json", value: receipt as unknown as JsonValue } };
 						} catch (error) {
-							// The executor refused before anything started.
 							const refusal = cloudMachineCommandRefusal(error);
 							if (refusal === "MACHINE_NOT_RUNNING" || refusal === "MACHINE_COMMAND_ENDED")
 								return { content: { kind: "json", value: { refused: refusal } } };
@@ -1010,7 +927,6 @@ export function cloudSiteTools(options: {
 					reason: `The link is shared, but its link program did not start: ${started}.`,
 					next: `Check machine_list: if ${prepared.machine} is not running, wake it with machine_start. Then call share_app again; until a link program runs, the link says the app is not running.`,
 				});
-			// Whether the program started is not known: it may run, so the agent looks before it shares again.
 			if (started === undefined || started.state === "unconfirmed")
 				return reply("program_unconfirmed", {
 					...(started ? { linkProgram: { commandId: started.commandId, state: started.state } } : {}),

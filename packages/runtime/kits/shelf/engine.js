@@ -1,14 +1,7 @@
-// The shelf kit's engine: "How do our things stand?"
-// The company's real things side by side on one shelf, each as a big picture with one level behind it: a soft colour
-// block whose height is the level, the number that matters under it (warm when it is low), and an agent's one-line note
-// on the thing that needs one. Without levels it is a gallery: finished things, framed, with the maker's figure. A
-// member taps a thing to see it larger, with its note, its source and a button for a note to the app's owner.
-// The agent writes only shelf.json (see KIT.md). Plain ES2020, one IIFE, no network, colours only from --q-* tokens.
 (() => {
 	"use strict";
 
 	const KIT = window.QORPERA_KIT || {};
-	// A concept's page is the thing itself: no title block (kitPage says so, never the data).
 	const BARE = KIT.concept === true;
 	const D = document;
 	const MAX = { title: 40, line: 60, name: 24, unit: 12, note: 60, by: 24, word: 40, things: 8 };
@@ -19,7 +12,6 @@
 		close: "Close",
 		source: "Source",
 		empty: "Nothing to show yet.",
-		// a note to the app's owner: the button's label, naming the agent ("Ask Luna"), and what it says once sent
 		tell: "",
 		told: "",
 	};
@@ -28,7 +20,6 @@
 	const reduceMQ = window.matchMedia ? window.matchMedia("(prefers-reduced-motion: reduce)") : { matches: false };
 	const still = () => reduceMQ.matches;
 
-	// ---------------------------------------------------------------- style
 	const CSS = `
 body{margin:0}
 .sh{position:relative;box-sizing:border-box;min-height:100vh;padding:clamp(16px,2.6vw,36px);background:var(--q-bg);color:var(--q-text);font-family:var(--q-font);display:flex;flex-direction:column;-webkit-tap-highlight-color:transparent;overflow-x:hidden;
@@ -79,7 +70,6 @@ body{margin:0}
 .sh-maker{display:flex;align-items:center;justify-content:center;gap:8px;margin-top:8px;font-size:14px;color:var(--q-muted)}
 .sh-row.gallery .sh-num{margin-top:18px}
 .sh-quiet{margin:0;font-size:15px;color:var(--q-muted)}
-/* a thing opened */
 .sh-sheet{position:fixed;inset:0;z-index:20;display:grid;place-items:center;padding:clamp(12px,4vw,40px);background:color-mix(in srgb,var(--q-bg) 72%,transparent);-webkit-backdrop-filter:blur(6px);backdrop-filter:blur(6px);opacity:0;transition:opacity .25s var(--sh-ease)}
 .sh-sheet.is-open{opacity:1}
 .sh-card{position:relative;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);width:min(860px,100%);max-height:calc(100vh - 32px);overflow:auto;border-radius:24px;background:var(--q-bg);box-shadow:0 0 0 1px color-mix(in srgb,var(--q-text) 8%,transparent),0 30px 80px -30px var(--sh-shade);transform:translateY(10px) scale(.985);transition:transform .35s var(--sh-ease)}
@@ -133,7 +123,6 @@ body{margin:0}
 @media (prefers-reduced-motion:reduce){.sh *,.sh *::before,.sh *::after{transition:none!important;animation:none!important}}
 `;
 
-	// ---------------------------------------------------------------- helpers
 	const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 	const list = (v) => (Array.isArray(v) ? v : []);
 	const text = (v) => (typeof v === "string" ? v : typeof v === "number" && Number.isFinite(v) ? String(v) : "");
@@ -141,7 +130,6 @@ body{margin:0}
 		const chars = Array.from(text(v).replace(/\s+/g, " ").trim());
 		return chars.length <= n ? chars.join("") : `${chars.slice(0, n - 1).join("").trimEnd()}…`;
 	}
-	// a number is a number: a text is shown as written (a live value arrives as a number)
 	const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
 	function h(tag, cls, attrs, ...kids) {
 		const el = D.createElement(tag);
@@ -184,14 +172,11 @@ body{margin:0}
 		return first ? h("span", "sh-fig ini", { "aria-hidden": "true" }, first.toUpperCase()) : null;
 	}
 
-	// The page's own element: it takes the place of the one before and leaves the rest of the body (the pictures the
-	// page names in #kit-media) where it is.
 	function show(main) {
 		for (const old of D.querySelectorAll("body > main.sh")) old.remove();
 		D.body.append(main);
 	}
 
-	// ---------------------------------------------------------------- data
 	function normalize(raw) {
 		if (!isObj(raw)) throw new Error("not an object");
 		const lang = typeof raw.lang === "string" && /^[a-z]{2,3}(?:-[A-Za-z]{2})?$/.test(raw.lang) ? raw.lang : "en";
@@ -213,7 +198,6 @@ body{margin:0}
 			let level = num(t.level);
 			if (level !== null) level = Math.max(0, Math.min(1, level > 1 && level <= 100 ? level / 100 : level));
 			else if (value !== null && max !== null && max > 0) level = Math.max(0, Math.min(1, value / max));
-			// a level is drawn where the thing has one; one whose number is not known yet is a hole in the shelf
 			const hasLevel = t.level !== undefined || t.max !== undefined;
 			const lowAt = num(t.low);
 			const low = t.low === true || (lowAt !== null && value !== null && value <= lowAt);
@@ -238,22 +222,20 @@ body{margin:0}
 			});
 		}
 		if (!things.length) throw new Error("no things");
-		return { lang, words, title: cut(raw.title, MAX.title), line: cut(raw.line, MAX.line), things };
+		return { lang, words, title: cut(raw.title, MAX.title), line: cut(raw.line, MAX.line), things, fmt: null };
 	}
-	function formatter(lang) {
+	function formatter(m) {
+		if (m.fmt) return m.fmt;
 		let nf;
 		try {
-			nf = new Intl.NumberFormat(lang, { maximumFractionDigits: 1 });
+			nf = new Intl.NumberFormat(m.lang, { maximumFractionDigits: 1 });
 		} catch {
 			nf = new Intl.NumberFormat("en", { maximumFractionDigits: 1 });
 		}
-		return (v) => nf.format(v);
+		m.fmt = (v) => nf.format(v);
+		return m.fmt;
 	}
 
-	// ---------------------------------------------------------------- a note to the app's owner
-	// qorpera.tell (RUNTIME-INTERFACE-APPS.md §3b and §5): one quiet button at the foot of an opened thing, drawn only
-	// where the bridge has `tell` (an older web, or the page opened outside Qorpera, has none). It asks from a press on
-	// it alone, once per press; the member writes the note on Qorpera's bar above the page.
 	const TELL_AT = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$/;
 	const TOLD = new Map();
 	const QUIET = new Map();
@@ -263,7 +245,6 @@ body{margin:0}
 		tick: '<path d="M5 12.5l4.5 4.5L19 7.5"/>',
 		x: '<path d="M6 6l12 12M18 6L6 18"/>',
 	};
-	// a closed thing keeps no reason: it is gone at once
 	function hushTold() {
 		for (const [key, st] of TOLD)
 			if (st.why) {
@@ -276,6 +257,10 @@ body{margin:0}
 		if (!canTell() || !about) return null;
 		const at = TELL_AT.test(id || "") ? id : null;
 		const key = `${id}\n${about}`;
+		if ((TOLD.get(key) || {}).why) {
+			clearTimeout(QUIET.get(key));
+			TOLD.delete(key);
+		}
 		const b = h("button", "sh-tell-b", { type: "button" });
 		const why = h("p", "sh-tell-why", { role: "status", "aria-live": "polite" });
 		const paint = () => {
@@ -303,7 +288,6 @@ body{margin:0}
 			const settle = (next) => {
 				clearTimeout(QUIET.get(key));
 				TOLD.set(key, next);
-				// most often the reason is the member's own "not now" of a moment ago: it goes by itself
 				if (next.why) QUIET.set(key, setTimeout(() => TOLD.get(key) === next && settle({}), 6000));
 				for (const x of D.querySelectorAll(".sh-tell-b")) if (x.__tell && x.__tell.key === key) x.__tell.paint();
 			};
@@ -319,15 +303,20 @@ body{margin:0}
 		return h("div", "sh-tell", null, b, h("div", "sh-tell-c", null, why));
 	}
 
-	// ---------------------------------------------------------------- drawing
-	const ui = { model: null, root: null, open: null, sheet: null, opener: null, width: 0, height: 0, shown: false, count: 0 };
+	const ui = { model: null, root: null, open: null, sheet: null, opener: null, width: 0, height: 0, shown: false, introTimer: 0, countFrames: [] };
 	let style = null;
 	function ensureStyle() {
 		if (style) return;
 		style = h("style", null, { "data-kit": "shelf" }, CSS);
 		D.head.append(style);
 	}
+	function cancelCounts() {
+		for (const id of ui.countFrames) cancelAnimationFrame(id);
+		ui.countFrames = [];
+	}
 	function quiet(line) {
+		clearTimeout(ui.introTimer);
+		cancelCounts();
 		ensureStyle();
 		show(h("main", `sh${BARE ? " sh--bare" : ""}`, null, h("p", "sh-quiet", null, line)));
 		ui.root = null;
@@ -356,19 +345,20 @@ body{margin:0}
 		const rows = Math.ceil(n / cols);
 		const gap = Math.max(12, Math.min(40, W * 0.024));
 		const w = Math.floor(Math.min(300, (inner - gap * (cols - 1)) / cols));
-		const head = BARE ? 0 : 70;
 		const labels = 112;
 		const H = window.innerHeight || 800;
-		const avail = (H - pad * 2 - head - 40) / rows - labels - (rows > 1 ? 40 : 0);
+		const avail = (H - pad * 2 - 40) / rows - labels - (rows > 1 ? 40 : 0);
 		const scene = Math.round(Math.max(W < 600 ? 170 : 200, Math.min(avail, w * 1.7, 470)));
 		return { W, pad, cols, w, scene };
 	}
 
 	function render(intro) {
 		const m = ui.model;
+		clearTimeout(ui.introTimer);
+		cancelCounts();
 		ensureStyle();
 		D.documentElement.lang = m.lang;
-		const fmt = formatter(m.lang);
+		const fmt = formatter(m);
 		const root = h("main", `sh${BARE ? " sh--bare" : ""}${intro && !still() ? " intro" : ""}`, { lang: m.lang });
 		root.append(h("header", "sh-head", null, h("h1", "sh-title", null, m.title || ""), m.line ? h("p", "sh-line", null, m.line) : null));
 		const shelf = h("div", "sh-shelf");
@@ -391,7 +381,7 @@ body{margin:0}
 		}
 		if (intro && !still()) {
 			for (const b of root.querySelectorAll(".sh-num b[data-n]")) countUp(b, Number(b.dataset.n), fmt);
-			setTimeout(() => root.classList.remove("intro"), 2400);
+			ui.introTimer = setTimeout(() => root.classList.remove("intro"), 2400);
 		}
 		if (ui.open) {
 			const t = m.things.find((x) => x.id === ui.open);
@@ -423,7 +413,6 @@ body{margin:0}
 		const name = h("span", "sh-name", null, t.name);
 		if (t.low && !t.note) name.append(h("span", "sh-tag low", null, words.low));
 		b.append(name);
-		// a gallery thing names its maker under it
 		if (!t.hasLevel && !t.note && (t.by || t.figure)) b.append(h("span", "sh-maker", null, figureEl(t.figure, t.by), t.by || ""));
 		const label = [t.name, t.value !== null ? `${fmt(t.value)}${t.unit ? ` ${t.unit}` : ""}` : t.valueText, t.low ? words.low : "", t.note].filter(Boolean).join(", ");
 		b.setAttribute("aria-label", label);
@@ -438,28 +427,30 @@ body{margin:0}
 	function countUp(el, to, fmt) {
 		const t0 = performance.now();
 		let frames = 0;
-		// by the clock, and never longer than about 100 frames, so a page whose frames come slowly still ends there
+		const slot = ui.countFrames.length;
 		const step = (t) => {
 			const k = Math.min(1, Math.max((t - t0) / 900, ++frames / 96));
 			const e = 1 - (1 - k) ** 3;
 			el.textContent = fmt(k >= 1 ? to : Math.round(to * e));
-			if (k < 1) requestAnimationFrame(step);
+			if (k < 1) ui.countFrames[slot] = requestAnimationFrame(step);
+			else ui.countFrames[slot] = 0;
 		};
 		el.textContent = fmt(0);
-		requestAnimationFrame(step);
+		ui.countFrames.push(requestAnimationFrame(step));
 	}
 
-	// ---------------------------------------------------------------- a thing opened
 	function openSheet(t, again) {
 		const m = ui.model;
-		const fmt = formatter(m.lang);
+		const fmt = formatter(m);
 		const words = m.words;
 		if (!again) {
 			hushTold();
 			ui.opener = t.id;
 		}
-		// one sheet at a time: one still fading out goes at once
-		for (const old of ui.root.querySelectorAll(".sh-sheet")) old.remove();
+		for (const old of ui.root.querySelectorAll(".sh-sheet")) {
+			clearTimeout(old.__closeTimer);
+			old.remove();
+		}
 		ui.open = t.id;
 		for (const b of ui.root.querySelectorAll(".sh-thing")) b.setAttribute("aria-expanded", String(b.dataset.id === t.id));
 		const close = h("button", "sh-x", { type: "button", "aria-label": words.close }, svg(ICON.x));
@@ -490,7 +481,7 @@ body{margin:0}
 		ui.root.append(sheet);
 		ui.sheet = sheet;
 		if (!again) {
-			requestAnimationFrame(() => sheet.classList.add("is-open"));
+			if (!still()) void sheet.offsetWidth;
 			sheet.classList.add("is-open");
 			close.focus({ preventScroll: true });
 		}
@@ -507,7 +498,7 @@ body{margin:0}
 		sheet.setAttribute("inert", "");
 		sheet.setAttribute("aria-hidden", "true");
 		if (still() || quietly) sheet.remove();
-		else setTimeout(() => sheet.remove(), 260);
+		else sheet.__closeTimer = setTimeout(() => sheet.remove(), 260);
 		if (!quietly && was && ui.root) {
 			const back = ui.root.querySelector(`.sh-thing[data-id="${esc(was)}"]`);
 			if (back) back.focus({ preventScroll: true });
@@ -520,7 +511,6 @@ body{margin:0}
 		}
 	});
 
-	// ---------------------------------------------------------------- size changes
 	let resizeFrame = 0;
 	window.addEventListener("resize", () => {
 		cancelAnimationFrame(resizeFrame);
@@ -532,31 +522,37 @@ body{margin:0}
 		});
 	});
 
-	// ---------------------------------------------------------------- loading
 	let lastRead = 0;
 	let pending = 0;
 	let lastText = null;
+	let loads = 0;
+	let latest = 0;
 	async function load() {
+		const seq = ++loads;
 		lastRead = Date.now();
 		let txt;
 		let raw = null;
 		try {
 			const bridge = window.qorpera;
 			if (!bridge || typeof bridge.read !== "function") throw new Error("no bridge");
-			// the page puts the company's live values in place of the data's bindings
 			const res = await (typeof KIT.load === "function" ? KIT.load() : bridge.read(`apps/${KIT.app || ""}/${KIT.data || "shelf.json"}`));
+			if (seq < latest) return;
 			txt = typeof res === "string" ? res : res && (res.text ?? (res.content && res.content.text) ?? res.content);
 			if (typeof txt !== "string") throw new Error("no text");
-			if (txt === lastText && ui.root) return;
+			if (txt === lastText && ui.root) {
+				latest = seq;
+				return;
+			}
 			raw = JSON.parse(txt);
+			latest = seq;
 			ui.model = normalize(raw);
 			lastText = txt;
 			const first = !ui.shown;
 			render(first);
 			ui.shown = true;
 		} catch {
+			if (seq < latest) return;
 			if (!ui.root) quiet((raw && isObj(raw.words) && cut(raw.words.empty, 60)) || WORDS.empty);
-			// a read that gave no text: keep what is shown, and read again ten seconds later, until a read works
 			if (typeof txt !== "string") {
 				clearTimeout(pending);
 				pending = setTimeout(load, 10000);
@@ -570,12 +566,11 @@ body{margin:0}
 	function start() {
 		ensureStyle();
 		load();
-		// a live value that moved: read again at once
 		if (typeof KIT.onLive === "function") KIT.onLive(load);
 		try {
 			if (window.qorpera && typeof window.qorpera.onChange === "function") window.qorpera.onChange(onChange);
-		} catch {
-			/* the frame may not offer it */
+		} catch (err) {
+			if (err) console.warn(err);
 		}
 	}
 	if (D.readyState === "loading") D.addEventListener("DOMContentLoaded", start, { once: true });

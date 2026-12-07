@@ -46,7 +46,12 @@ import {
 	surfaceHasDeliverables,
 } from "../surfaces-store.ts";
 import { AppWorkbenchView } from "./app-workbench-view.ts";
-import { type AddressMark, SurfaceAddress, type SurfaceSiteHosting } from "./surface-address-sheet.ts";
+import {
+	type AddressMark,
+	SurfaceAddress,
+	type SurfaceSiteHosting,
+	surfaceAddressBindings,
+} from "./surface-address-sheet.ts";
 import { SurfaceAgentsWindow } from "./surface-agents-window.ts";
 import type { SurfaceLiveHosts } from "./surface-blocks/live.ts";
 import { SurfaceComposerImages } from "./surface-composer-images.ts";
@@ -427,6 +432,7 @@ export class SurfaceView {
 	#mount: SurfaceMount | undefined;
 	#mountParked = false;
 	#attachedReport: SurfaceReportView | undefined;
+	#attachedReportParked = false;
 	#localHost: HTMLElement | undefined;
 	#localFrame: HTMLIFrameElement | undefined;
 	#localCover: HTMLElement | undefined;
@@ -462,6 +468,12 @@ export class SurfaceView {
 	readonly #autoPublishOffOwed = new Map<string, { tries: number; at: SurfaceSummary | undefined }>();
 	#viewportResizeObserver: ResizeObserver | undefined;
 	#notchResizeObserver: ResizeObserver | undefined;
+	#viewportWidth = 0;
+	#viewportHeight = 0;
+	#viewportMeasured = false;
+	#phoneViewportWasMobile = false;
+	#lastPhoneSyncKey = "";
+	#lastPhoneCornersKey = "";
 
 	constructor(host: SurfaceViewHost, slug: string) {
 		this.#host = host;
@@ -495,11 +507,7 @@ export class SurfaceView {
 			},
 			isPassUsable: (previewId, pass) => host.store.isPreviewPassUsable(previewId, pass),
 			onPassSent: (previewId, pass) => host.store.markPreviewPassConsumed(previewId, pass),
-			onNeedFreshPass: (previewId, stalePass) => {
-				if (this.#deactivated || this.#parked) return Promise.resolve(false);
-				const surface = this.surface;
-				return surface ? host.store.remintPreviewPass(surface.id, previewId, stalePass) : Promise.resolve(false);
-			},
+			onNeedFreshPass: (previewId, stalePass) => this.#needFreshPass(previewId, stalePass),
 		});
 		this.#topSlot.append(this.#banner);
 		this.#phoneSizer.append(
@@ -547,29 +555,7 @@ export class SurfaceView {
 				if (!surface) return;
 				host.store.noteSiteSlug(surface.id, slug, url);
 			},
-			codeSource: () => {
-				const surface = this.surface;
-				if (!surface || surface.sourceKind !== "code_repo") return undefined;
-				return {
-					repositoryKey: surface.repositoryKey,
-					repositorySubpath: surface.repositorySubpath ?? null,
-					defaultBranch: surface.defaultBranch ?? "main",
-					listRepositories: (signal) => host.store.listCodeRepositories(signal),
-					save: async (input) => Boolean(await host.store.bindSurfaceRepository(surface.id, input)),
-					lastError: () => host.store.state.error,
-				};
-			},
-			runtimeConfig: () => {
-				const surface = this.surface;
-				if (!surface || surface.sourceKind !== "code_repo" || !host.siteHosting?.(surface)) return undefined;
-				return {
-					load: (signal) => host.store.getSurfaceAppRuntimeConfig(surface.id, signal),
-					saveConfig: (input) => host.store.setSurfaceAppRuntimeConfig(surface.id, input),
-					grantSecret: (input) => host.store.grantSurfaceAppSecret(input),
-					revokeGrant: (grantId) => host.store.revokeSurfaceAppSecretGrant(grantId),
-					...(host.createCompanySecret ? { createSecret: host.createCompanySecret } : {}),
-				};
-			},
+			...surfaceAddressBindings(host, () => this.surface),
 			signal: lifetimeSignal,
 		});
 		this.#stage.append(this.#canvas, this.#drawer.el);
@@ -684,13 +670,27 @@ export class SurfaceView {
 		else this.#scheduleContentReady();
 	}
 
+	#needFreshPass(previewId: string, stalePass?: string): Promise<boolean> {
+		if (this.#deactivated || this.#parked || this.#disposed) return Promise.resolve(false);
+		const surface = this.surface;
+		return surface ? this.#host.store.remintPreviewPass(surface.id, previewId, stalePass) : Promise.resolve(false);
+	}
+
 	#attachObservers(): void {
 		if (typeof ResizeObserver === "undefined") return;
-		this.#viewportResizeObserver ??= new ResizeObserver(() => this.#syncPhoneViewport());
+		this.#viewportResizeObserver ??= new ResizeObserver((entries) => {
+			const rect = entries[0]?.contentRect;
+			if (rect) {
+				this.#viewportWidth = rect.width;
+				this.#viewportHeight = rect.height;
+				this.#viewportMeasured = true;
+			}
+			this.#syncPhoneViewport(true);
+		});
 		this.#viewportResizeObserver.observe(this.#viewport);
 		this.#notchResizeObserver ??= new ResizeObserver(() => {
 			this.el.style.setProperty("--surface-drawer-shown", `${this.#drawer.el.offsetWidth}px`);
-			this.#fitNotch();
+			this.#fitNotch(true);
 		});
 		for (const box of [this.#bar, this.#notchPill, this.#notchBar, this.#drawer.el])
 			this.#notchResizeObserver.observe(box);
@@ -721,7 +721,7 @@ export class SurfaceView {
 			},
 			{ signal },
 		);
-		window.addEventListener("resize", () => this.#syncPhoneViewport(), { signal });
+		window.addEventListener("resize", () => this.#syncPhoneViewport(true), { signal });
 		window.addEventListener(
 			"message",
 			(event: MessageEvent) => {
@@ -785,6 +785,7 @@ export class SurfaceView {
 		if (!this.#attachedReport) return;
 		this.#attachedReport.dispose();
 		this.#attachedReport = undefined;
+		this.#attachedReportParked = false;
 		this.#reportSlot.replaceChildren();
 	}
 
@@ -855,7 +856,7 @@ export class SurfaceView {
 		window.dispatchEvent(new Event("qorpera-rail-resize"));
 	}
 
-	#fitNotch(): void {
+	#fitNotch(measured = false): void {
 		if (this.#hasNotch && !this.#panelsHidden) {
 			const layer = this.#notch.classList.contains("is-open") ? this.#notchBar : this.#notchPill;
 			const width = layer.offsetWidth;
@@ -870,7 +871,7 @@ export class SurfaceView {
 			this.#notch.style.removeProperty("width");
 			this.#notch.style.removeProperty("height");
 		}
-		if (this.#fitPhoneCorners()) this.#syncPhoneViewport();
+		if (this.#fitPhoneCorners(true)) this.#syncPhoneViewport(measured);
 	}
 
 	#markNotchCut(): void {
@@ -920,6 +921,9 @@ export class SurfaceView {
 		this.#viewportResizeObserver = undefined;
 		this.#notchResizeObserver?.disconnect();
 		this.#notchResizeObserver = undefined;
+		this.#viewportMeasured = false;
+		this.#lastPhoneSyncKey = "";
+		this.#lastPhoneCornersKey = "";
 		this.#primaryDoor.clear();
 		for (const entry of this.#compareDoors.values()) entry.stage.clear();
 		if (this.#localFrame && this.#localHost) {
@@ -933,6 +937,10 @@ export class SurfaceView {
 		if (this.#mount?.park) {
 			this.#mount.park();
 			this.#mountParked = true;
+		}
+		if (this.#attachedReport) {
+			this.#attachedReport.park();
+			this.#attachedReportParked = true;
 		}
 		this.#active.abort();
 		const ownSurfaceId = this.#lastSurfaceId || this.surface?.id;
@@ -963,15 +971,28 @@ export class SurfaceView {
 		this.#deactivated = true;
 		this.#parked = false;
 		this.#mountParked = false;
+		this.#attachedReportParked = false;
 		this.#cancelReady?.();
 		this.#cancelReady = undefined;
 		this.#workbench?.deactivate();
 		this.#address.close();
+		if (this.#pointing) this.#setPointing(false);
 		this.#clearLocalLoadTimer();
 		this.#viewportResizeObserver?.disconnect();
 		this.#viewportResizeObserver = undefined;
 		this.#notchResizeObserver?.disconnect();
 		this.#notchResizeObserver = undefined;
+		this.#viewportMeasured = false;
+		this.#primaryDoor.clear();
+		this.#clearCompare();
+		if (this.#localFrame && this.#localHost) {
+			this.#localHost.replaceChildren();
+			this.#localFrame = undefined;
+			this.#localCover = undefined;
+			this.#localHost.classList.remove("is-opening", "is-shown");
+		}
+		this.#localSiteShown = "";
+		this.#framesShown = "";
 		this.#mount?.deactivate?.();
 		this.#attachedReport?.deactivate();
 		this.#active.abort();
@@ -1201,7 +1222,11 @@ export class SurfaceView {
 						surface,
 						signal: this.#lifetime.signal,
 					});
+					this.#attachedReportParked = false;
 					this.#reportSlot.replaceChildren(this.#attachedReport.el);
+				} else if (this.#attachedReportParked) {
+					this.#attachedReportParked = false;
+					this.#attachedReport.activate();
 				}
 				this.#attachedReport.update();
 			} else if (remoteCompare || showPrimary) {
@@ -1256,19 +1281,22 @@ export class SurfaceView {
 					: supportsViewportSplit(surface, look)
 						? state.device
 						: "desktop";
-		this.#viewport.dataset.device = effectiveDevice;
+		if (this.#viewport.dataset.device !== effectiveDevice) this.#viewport.dataset.device = effectiveDevice;
 		const websiteZoom =
 			surface.archetype === "live_build" && !reportMode && effectiveDevice === "desktop"
 				? clampSurfaceZoom(state.websiteZoom)
 				: DEFAULT_SURFACE_ZOOM;
 		if (websiteZoom !== DEFAULT_SURFACE_ZOOM) {
-			this.#viewport.dataset.siteZoomed = "true";
-			this.#viewport.style.setProperty("--site-zoom", String(websiteZoom));
-		} else {
+			if (this.#viewport.dataset.siteZoomed !== "true") this.#viewport.dataset.siteZoomed = "true";
+			const zoomStr = String(websiteZoom);
+			if (this.#viewport.style.getPropertyValue("--site-zoom") !== zoomStr) {
+				this.#viewport.style.setProperty("--site-zoom", zoomStr);
+			}
+		} else if (this.#viewport.dataset.siteZoomed !== undefined) {
 			delete this.#viewport.dataset.siteZoomed;
 			this.#viewport.style.removeProperty("--site-zoom");
 		}
-		this.#syncPhoneViewport();
+		this.#syncPhoneViewport(false);
 	}
 
 	#buildZoomControl(target: "website" | "phone", zoom: number, groupLabel?: string): HTMLElement {
@@ -1326,11 +1354,19 @@ export class SurfaceView {
 		);
 	}
 
-	#syncPhoneViewport(): void {
+	#syncPhoneViewport(measure = false): void {
 		const isMobile = this.#viewport.dataset.device === "mobile";
-		this.#phoneModelCorner.hidden = !isMobile;
-		this.#phoneZoomCorner.hidden = !isMobile;
 		if (!isMobile) {
+			if (!this.#phoneViewportWasMobile) {
+				if (!this.#phoneModelCorner.hidden) this.#phoneModelCorner.hidden = true;
+				if (!this.#phoneZoomCorner.hidden) this.#phoneZoomCorner.hidden = true;
+				return;
+			}
+			this.#phoneViewportWasMobile = false;
+			this.#lastPhoneSyncKey = "";
+			this.#lastPhoneCornersKey = "";
+			this.#phoneModelCorner.hidden = true;
+			this.#phoneZoomCorner.hidden = true;
 			this.#viewport.removeAttribute("data-phone-cutout");
 			this.#bar.classList.remove("has-phone-corners", "is-phone-stacked", "is-phone-tight", "is-phone-covered");
 			delete this.#viewport.dataset.phoneStacked;
@@ -1346,22 +1382,36 @@ export class SurfaceView {
 			this.#lastPhoneZoom = DEFAULT_SURFACE_ZOOM;
 			return;
 		}
+		const enteredMobile = !this.#phoneViewportWasMobile;
+		this.#phoneViewportWasMobile = true;
+		this.#phoneModelCorner.hidden = false;
+		this.#phoneZoomCorner.hidden = false;
 		this.#bar.classList.add("has-phone-corners");
 		const model = phoneModelById(this.#phoneModelId);
 		this.#drawPhoneCorners(model);
-		this.#fitPhoneCorners();
+		this.#fitPhoneCorners(measure || enteredMobile);
 		const stacked = this.#viewport.dataset.phoneStacked === "true";
-		const rect = this.#viewport.getBoundingClientRect();
+		if (measure || enteredMobile || !this.#viewportResizeObserver || !this.#viewportMeasured) {
+			const rect = this.#viewport.getBoundingClientRect();
+			this.#viewportWidth = rect.width;
+			this.#viewportHeight = rect.height;
+			this.#viewportMeasured = true;
+		}
 		const ui = uiScale();
 		const padX = Math.ceil(64 * ui);
 		const padY = Math.ceil((stacked ? 224 : 188) * ui);
 		const body = PHONE_BODY_EDGE * 2;
-		const availW = rect.width > 0 ? Math.max(220, rect.width - padX) : model.width + body;
-		const availH = rect.height > 0 ? Math.max(260, rect.height - padY) : model.height + body;
+		const availW = this.#viewportWidth > 0 ? Math.max(220, this.#viewportWidth - padX) : model.width + body;
+		const availH = this.#viewportHeight > 0 ? Math.max(260, this.#viewportHeight - padY) : model.height + body;
 		const fitScale = Math.min(PHONE_RESTING_SCALE, availW / (model.width + body), availH / (model.height + body));
 		const phoneZoom = clampSurfaceZoom(this.#host.store.state.phoneZoom);
 		const scale = fitScale * phoneZoom;
-		const wasOverflowX = this.#viewportBody.scrollWidth > this.#viewportBody.clientWidth + 1;
+		const scaleStr = scale.toFixed(4);
+		const syncKey = `${model.id}:${phoneZoom}:${stacked}:${scaleStr}`;
+		if (syncKey === this.#lastPhoneSyncKey && phoneZoom === this.#lastPhoneZoom) return;
+		this.#lastPhoneSyncKey = syncKey;
+		const zoomChanged = phoneZoom !== this.#lastPhoneZoom;
+		const wasOverflowX = zoomChanged ? this.#viewportBody.scrollWidth > this.#viewportBody.clientWidth + 1 : false;
 		this.#viewport.dataset.phoneCutout = model.cutout;
 		if (phoneZoom !== DEFAULT_SURFACE_ZOOM) this.#viewport.dataset.phoneZoomed = "true";
 		else delete this.#viewport.dataset.phoneZoomed;
@@ -1371,8 +1421,8 @@ export class SurfaceView {
 		this.#viewport.style.setProperty("--phone-status", `${model.status}px`);
 		if (model.notch) this.#viewport.style.setProperty("--phone-notch", `${model.notch}px`);
 		else this.#viewport.style.removeProperty("--phone-notch");
-		this.#viewport.style.setProperty("--phone-scale", scale.toFixed(4));
-		if (phoneZoom !== this.#lastPhoneZoom) {
+		this.#viewport.style.setProperty("--phone-scale", scaleStr);
+		if (zoomChanged) {
 			this.#lastPhoneZoom = phoneZoom;
 			const overflowX = this.#viewportBody.scrollWidth - this.#viewportBody.clientWidth;
 			if (overflowX > 1 && !wasOverflowX) {
@@ -1411,15 +1461,18 @@ export class SurfaceView {
 		if (focusIn) restoreBarFocus(focusIn, focusKey);
 	}
 
-	#fitPhoneCorners(): boolean {
+	#fitPhoneCorners(measure = false): boolean {
 		if (!this.#bar.classList.contains("has-phone-corners")) return false;
+		const notchShown = this.#hasNotch && !this.#panelsHidden;
+		const cornersKey = `${this.#phoneBarShown}:${notchShown}:${this.#barPinned}:${this.#notch.style.width}:${uiScale()}`;
+		if (!measure && this.#notchResizeObserver && cornersKey === this.#lastPhoneCornersKey) return false;
+		this.#lastPhoneCornersKey = cornersKey;
 		const style = getComputedStyle(this.#bar);
 		const inner =
 			this.#bar.clientWidth - (parseFloat(style.paddingLeft) || 0) - (parseFloat(style.paddingRight) || 0);
 		const start = this.#phoneModelCorner.offsetWidth;
 		const end = this.#phoneZoomCorner.offsetWidth;
 		const gap = Math.ceil(12 * uiScale());
-		const notchShown = this.#hasNotch && !this.#panelsHidden;
 		let stacked = false;
 		let tight = false;
 		let covered = false;
@@ -1477,7 +1530,7 @@ export class SurfaceView {
 			/* WHY: Local browser storage is optional in private/sandboxed contexts. */
 		}
 		this.#phoneBarShown = "";
-		this.#syncPhoneViewport();
+		this.#syncPhoneViewport(true);
 	}
 
 	#drawBar(surface: SurfaceSummary): void {
@@ -2272,10 +2325,13 @@ export class SurfaceView {
 					const abort = new AbortController();
 					const head = buildHead();
 					const stage = new SurfaceDoorStage(abort.signal, {
-						onRetry: () => void store.retryPreview(surface.id),
+						onRetry: () => {
+							if (this.#deactivated || this.#parked || this.#disposed) return;
+							void store.retryPreview(surface.id);
+						},
 						isPassUsable: (previewId, pass) => store.isPreviewPassUsable(previewId, pass),
 						onPassSent: (previewId, pass) => store.markPreviewPassConsumed(previewId, pass),
-						onNeedFreshPass: (previewId, stalePass) => store.remintPreviewPass(surface.id, previewId, stalePass),
+						onNeedFreshPass: (previewId, stalePass) => this.#needFreshPass(previewId, stalePass),
 					});
 					stage.setIdentityTokens(store.companyIdentityTokens());
 					const column = h("div", { class: "surface-compare-column" }, head, stage.el);
@@ -2671,17 +2727,19 @@ export class SurfaceView {
 		const surface = this.surface;
 		const text = this.#input.value.trim();
 		if (!surface || !text || this.#input.disabled || this.#images.problem) return;
+		const surfaceId = surface.id;
 		const target = this.#target;
 		const options: StartSurfaceSessionOptions = target
 			? { target, originKind: "point_to_change", originLabel: targetOriginLabel(target) }
 			: {};
 		const files = this.#images.files;
-		const instead = this.#host.store.insteadOf(surface.id);
+		const instead = this.#host.store.insteadOf(surfaceId);
 		this.#input.value = "";
 		growToText(this.#input);
 		this.#images.set([]);
-		const session = await this.#host.store.startSession(surface.id, text, options, files);
+		const session = await this.#host.store.startSession(surfaceId, text, options, files);
 		if (session && instead) void this.#host.store.discardExploration(instead);
+		if (this.#disposed || this.#deactivated || this.#parked || this.surface?.id !== surfaceId) return;
 		if (!session) {
 			if (!this.#input.value) {
 				this.#input.value = text;
@@ -2693,7 +2751,8 @@ export class SurfaceView {
 		}
 		if (target) {
 			this.#target = undefined;
-			this.#drawChrome(surface);
+			const current = this.surface;
+			if (current) this.#drawChrome(current);
 		}
 	}
 

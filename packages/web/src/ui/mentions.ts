@@ -1,16 +1,5 @@
 import { foldQuotes, type MessageQuote } from "../cloud/quotes.ts";
 
-/* Mentions: "@" and a member's or agent's name in a message. The cloud reads the
- * same rule from the text (qorpera_room_text_mentions, 20260928010000): an agent
- * named in a group chat answers, the others stay quiet; a member named is told.
- * The rule, shared with the SQL: "@" at the start or after a space or an opening
- * bracket or quote, then the name, then the end or a space or punctuation. Letters
- * A-Z match in either case and every Unicode space counts as a space (mentionFold,
- * qorpera_mention_fold), so both sides read the same whatever the locale. Longer
- * names win: "@Bo Jensen" names Bo Jensen, not Bo. Everyone who shares a name
- * named is named. A name inside a quote of outside content names nobody
- * (20260928459100): the text is read with each quote as its placeholder. */
-
 export interface MentionTarget {
 	kind: "member" | "agent";
 	id: string;
@@ -28,19 +17,79 @@ const AFTER = /[ \t\n\r\f\v.,!?;:)\]}"'”’]/;
 const SPACES = /[\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]/g;
 const EDGES = /^[ \t\n\r\f\v]+|[ \t\n\r\f\v]+$/g;
 
-/** Text as the rule reads it: A-Z in lower case, every Unicode space a plain space, the length
- * unchanged (qorpera_mention_fold). Other letters keep their case; names go in as written. */
+interface TargetGroup {
+	readonly needle: string;
+	readonly targets: MentionTarget[];
+}
+
+interface PreparedTargets {
+	readonly items: readonly MentionTarget[];
+	readonly names: readonly string[];
+	readonly groups: readonly TargetGroup[];
+	readonly byFirst: ReadonlyMap<string, readonly TargetGroup[]>;
+	readonly hasAtInName: boolean;
+}
+
+const preparedCache = new WeakMap<readonly MentionTarget[], PreparedTargets>();
+
+function sameTargets(cached: PreparedTargets, targets: readonly MentionTarget[]): boolean {
+	if (cached.items.length !== targets.length) return false;
+	for (let i = 0; i < targets.length; i++) {
+		const target = targets[i]!;
+		if (cached.items[i] !== target || cached.names[i] !== target.name) return false;
+	}
+	return true;
+}
+
+function prepareTargets(targets: readonly MentionTarget[]): PreparedTargets {
+	const cached = preparedCache.get(targets);
+	if (cached && sameTargets(cached, targets)) return cached;
+	const grouped = new Map<string, TargetGroup>();
+	let hasAtInName = false;
+	for (const target of targets) {
+		const name = mentionFold(target.name).replace(EDGES, "");
+		if (!name) continue;
+		if (name.includes("@")) hasAtInName = true;
+		const needle = `@${name}`;
+		let group = grouped.get(needle);
+		if (!group) {
+			group = { needle, targets: [] };
+			grouped.set(needle, group);
+		}
+		group.targets.push(target);
+	}
+	const groups = [...grouped.values()].sort((a, b) => b.needle.length - a.needle.length);
+	const byFirst = new Map<string, TargetGroup[]>();
+	for (const group of groups) {
+		const first = group.needle[1]!;
+		let bucket = byFirst.get(first);
+		if (!bucket) {
+			bucket = [];
+			byFirst.set(first, bucket);
+		}
+		bucket.push(group);
+	}
+	const prepared: PreparedTargets = {
+		items: [...targets],
+		names: targets.map((target) => target.name),
+		groups,
+		byFirst,
+		hasAtInName,
+	};
+	preparedCache.set(targets, prepared);
+	return prepared;
+}
+
 export function mentionFold(text: string): string {
 	return text.replace(/[A-Z]/g, (letter) => letter.toLowerCase()).replace(SPACES, " ");
 }
 
-/** Every mention in a text, in order. A name inside a quote of outside content names nobody: the text is read with
- * each quote folded to its placeholder first, as the cloud reads it (cloud/quotes.ts, foldQuotes). */
 export function findMentions(
 	text: string,
 	targets: readonly MentionTarget[],
 	quotes: readonly MessageQuote[] = [],
 ): Mention[] {
+	if (!targets.length || !text.includes("@")) return [];
 	if (quotes.length) {
 		const own = foldQuotes(text, quotes);
 		return findMentions(own.text, targets).map((mention) => ({
@@ -50,40 +99,60 @@ export function findMentions(
 		}));
 	}
 	const folded = mentionFold(text);
-	// Which name took each letter: a shorter name cannot use them, the same name can.
-	const taken = new Array<string | undefined>(text.length).fill(undefined);
+	const atOffsets: number[] = [];
+	for (let from = 0; ; ) {
+		const start = folded.indexOf("@", from);
+		if (start < 0) break;
+		from = start + 1;
+		if (from < folded.length && (start === 0 || BEFORE.test(folded[start - 1]!))) atOffsets.push(start);
+	}
+	if (!atOffsets.length) return [];
+	const prepared = prepareTargets(targets);
+	if (!prepared.groups.length) return [];
 	const found: Mention[] = [];
-	const named = targets
-		.map((target) => ({ target, name: mentionFold(target.name).replace(EDGES, "") }))
-		.filter((item) => item.name)
-		.sort((a, b) => b.name.length - a.name.length);
-	for (const { target, name } of named) {
-		const needle = `@${name}`;
-		let from = 0;
-		for (;;) {
-			const start = folded.indexOf(needle, from);
-			if (start < 0) break;
-			from = start + 1;
+	if (!prepared.hasAtInName) {
+		for (const start of atOffsets) {
+			const bucket = prepared.byFirst.get(folded[start + 1]!);
+			if (!bucket) continue;
+			for (const group of bucket) {
+				const end = start + group.needle.length;
+				if (end > folded.length || !folded.startsWith(group.needle, start)) continue;
+				if (end < folded.length && !AFTER.test(folded[end]!)) continue;
+				for (const target of group.targets) found.push({ target, start, end });
+				break;
+			}
+		}
+		return found;
+	}
+	const taken = new Array<string | undefined>(folded.length).fill(undefined);
+	for (const group of prepared.groups) {
+		const { needle } = group;
+		for (const start of atOffsets) {
 			const end = start + needle.length;
-			const before = start === 0 || BEFORE.test(folded[start - 1]!);
-			const after = end === folded.length || AFTER.test(folded[end]!);
-			if (!before || !after || taken.slice(start, end).some((name) => name !== undefined && name !== needle))
-				continue;
+			if (end > folded.length || !folded.startsWith(needle, start)) continue;
+			if (end < folded.length && !AFTER.test(folded[end]!)) continue;
+			let conflict = false;
+			for (let i = start; i < end; i++) {
+				const occupant = taken[i];
+				if (occupant !== undefined && occupant !== needle) {
+					conflict = true;
+					break;
+				}
+			}
+			if (conflict) continue;
 			taken.fill(needle, start, end);
-			found.push({ target, start, end });
+			for (const target of group.targets) found.push({ target, start, end });
 		}
 	}
 	return found.sort((a, b) => a.start - b.start);
 }
 
-/** One mention as shown: its letters once, and everyone they name (a shared name names several). */
 export interface MentionPart {
 	start: number;
 	end: number;
 	targets: MentionTarget[];
 }
 
-/** A text as plain parts and mentions, for showing a message. */
 export function mentionParts(
 	text: string,
 	targets: readonly MentionTarget[],
@@ -105,17 +174,14 @@ export function mentionParts(
 	return parts;
 }
 
-/** The mention being typed at the caret: "Ask @so|" → { start: 4, query: "so" }. */
 export function mentionQuery(text: string, caret: number): { start: number; query: string } | undefined {
 	const before = text.slice(0, caret);
-	// One word, or two ("@Sofie L"); a space right after a name ends the mention.
 	const match = /(?:^|[\s(["'“‘])@([^\s@]{0,32}(?: [^\s@]{1,32})?)$/u.exec(before);
 	if (!match) return undefined;
 	const query = match[1]!;
 	return { start: caret - query.length - 1, query };
 }
 
-/** Letters as a keyboard without them types them: "Søren" is found by "so", "Æble" by "ae". */
 const PLAIN: Record<string, string> = { ø: "o", æ: "ae", ß: "ss", đ: "d", ł: "l", œ: "oe" };
 
 function fold(value: string): string {
@@ -126,7 +192,6 @@ function fold(value: string): string {
 		.replace(/[øæßđłœ]/g, (letter) => PLAIN[letter] ?? letter);
 }
 
-/** Who a query can mean: the start of the name or of any word in it, accents aside. Agents first. */
 export function matchTargets(query: string, targets: readonly MentionTarget[], limit = 6): MentionTarget[] {
 	const wanted = fold(query.trim());
 	return targets

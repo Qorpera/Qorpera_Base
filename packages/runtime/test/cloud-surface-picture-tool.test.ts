@@ -15,6 +15,7 @@ import {
 	STUDIO_MAKE_PICTURE_SCHEMA,
 } from "@qorpera/runtime/cloud-surface-picture-tool";
 import { describe, expect, it, vi } from "vitest";
+import { CloudControlRpcRefused } from "../src/cloud-control-errors.ts";
 import { createStageSurfacePatchTool, createSurfacePatchSessionTracker } from "../src/cloud-surface-tools.ts";
 import { pngFile, pngHeader, pngRows } from "./fixtures/png-fixture.ts";
 
@@ -317,5 +318,79 @@ describe("cloud-surface-picture-tool", () => {
 		expect(recordedPatches[3]?.title).not.toContain(".png");
 		expect(recordedPatches[3]?.summary).not.toContain("/");
 		expect(recordedPatches[3]?.summary).not.toContain(".png");
+	});
+
+	it("accepts open changes with empty summary and relays CloudControlRpcRefused as CloudToolRefusal", async () => {
+		const png = samplePng();
+		const pngSha = createHash("sha256").update(png).digest("hex");
+		const existingChangeId = randomUUID();
+		const tracker = createSurfacePatchSessionTracker({
+			openChanges: [
+				{
+					changeId: existingChangeId,
+					seq: 1,
+					status: "open",
+					title: "Empty summary change",
+					summary: "",
+					kind: "folder_patch",
+					actionKind: null,
+					parentSha: null,
+					headSha: null,
+					affectedPaths: ["overview.json"],
+					previewBaseChangeIds: [],
+					patchManifest: null,
+					baseFiles: null,
+				},
+			],
+			replyChangeId: existingChangeId,
+			folderRoot: "product",
+		});
+		const staged: { readonly summary: string }[] = [];
+		const pictures = new CloudPictureChannel();
+		pictures.attach(async () => ({ png, revisedPrompt: "Minimal ceramic", transparent: false }));
+		const tool = createStudioPictureTool({
+			sessionId: randomUUID(),
+			folderRoot: "product",
+			stageBytes: async (bytes, mediaType) => ({
+				manifestSha256: "m".repeat(64),
+				fileSha256: pngSha,
+				bytes: bytes.byteLength,
+				mediaType,
+			}),
+			surfacePatch: {
+				stageSurfacePatch: async (_sid, req) => {
+					staged.push({ summary: req.summary });
+					return { changeId: existingChangeId, seq: 1, openChangeCount: 1, updated: true };
+				},
+			},
+			pictures,
+			patchTracker: tracker,
+		});
+
+		const parsed = tool.parseArguments({ path: "pictures/hero.png", prompt: "Minimal ceramic" });
+		await tool.execute(parsed, makeContext());
+		expect(staged[0]?.summary.trim().length).toBeGreaterThan(0);
+
+		const refusingTool = createStudioPictureTool({
+			sessionId: randomUUID(),
+			folderRoot: "product",
+			stageBytes: async (bytes, mediaType) => ({
+				manifestSha256: "m".repeat(64),
+				fileSha256: pngSha,
+				bytes: bytes.byteLength,
+				mediaType,
+			}),
+			surfacePatch: {
+				stageSurfacePatch: async () => {
+					throw new CloudControlRpcRefused("P0001", "SESSION_CLOSED");
+				},
+			},
+			pictures,
+		});
+		const refusal = await refusingTool
+			.execute(refusingTool.parseArguments({ path: "pictures/hero.png", prompt: "Minimal ceramic" }), makeContext())
+			.catch((err: unknown) => err);
+		expect(refusal).toBeInstanceOf(CloudToolRefusal);
+		expect((refusal as Error).message).toContain("SESSION_CLOSED");
 	});
 });

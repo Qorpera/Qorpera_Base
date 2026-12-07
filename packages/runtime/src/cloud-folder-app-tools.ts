@@ -1,35 +1,3 @@
-/*
- * The interface app tools of a folder-v2 run (deploy/first-node/RUNTIME-INTERFACE-APPS.md §3; Jonas, 5 November 2026):
- * an agent makes a small web page, kept as files in `apps/<name>/` of the Company File, to show members a part of the
- * company as it stands, and members open it as a page of its own.
- * - `save_app` creates an app (its folder, its `app.toml` and its files) or changes its manifest and files, in one
- *   change set under the call's receipt. It applies at once (review class internal): the files are the agent's own work.
- *   It checks the name, the manifest, each file's kind and size and the app's totals before anything is written; it
- *   sets `owner` and `posted = false` on a new app and never changes either after.
- *   Its answer carries `look`: what a quick read of the saved entry page found (`appLookNotes`), as advice. A save of
- *   an owed view (`OWED_APPS`, not a concept, not icons alone) adds to it, last, the line that says so (`owedAppNote`):
- *   a line to know, which asks for no fix, so `next` asks for a fix only when another note stands.
- *   An app made from a kit (`manifest.kit`, §3a and §3b) gets the kit's own files from this call: for an explainer the
- *   engine and the page, beside the agent's `scenes.js`, whose quick read is the `look` (cloud-app-kit-explainer.ts);
- *   for a data kit (model, board, path, object, curve, stack, shelf, map, ring, flow) the kit's engine and a page
- *   that names the pictures its data refers to, beside the agent's `<kit>.json`, whose read is the `look`
- *   (cloud-app-kits.ts).
- *   An app's own icons (`icons/<id>.svg`, @qorpera/cloud-client/app-icons), which members pick for their drawer, are
- *   read here as the web draws them, and an app keeps at most `APP_ICONS_MAX`.
- * - `post_app` sets `posted`, which shows the app in every member's apps drawer or takes it away: delegation, which the
- *   automatic review sees (cloud-action-review.ts). It rewrites that one line of `app.toml`, every other byte as written.
- * - `app_guide` answers how one part of an app is made (cloud-app-guides.ts): the look every app is held to, what a
- *   kit's one file holds, how a page written by hand is styled, reads the company's live data and lets a member act,
- *   and how an app's own icons are drawn. It reads nothing of the company and changes nothing. `save_app` saves a
- *   kit's file only in a run that has read the kit's guide: until 14 November 2026 the guides were the descriptions of
- *   save_app's fields, which no model ever received (cloud-app-guides.ts says why), so nothing is left to a
- *   description being read.
- * `company_write` and `company_edit` check an `app.toml` the same way and refuse a change of `posted`
- * (cloud-folder-file-tools.ts, `appManifestCheck`).
- * An interface a member retired (`apps/retired.md`, cloud-folder-app-retired.ts) is refused by `save_app` and
- * `post_app`, as by the file tools and `make_picture`, until a member brings it back.
- */
-
 import { createHash } from "node:crypto";
 import { APP_GROUPS_PATH, isAppGroupId } from "@qorpera/cloud-client/app-groups";
 import { APP_ICONS_FOLDER, APP_ICONS_MAX, appIconIdOf, parseAppIcon } from "@qorpera/cloud-client/app-icons";
@@ -124,31 +92,28 @@ import {
 import type { CloudNativeToolOperations } from "./cloud-native-tool-operations.ts";
 import type { CloudRuntimeToolOperation } from "./cloud-runtime-observability.ts";
 
-/** Files one save_app call writes, at most. */
 const FILES_PER_CALL = 32;
-async function listWhole(
+const APP_FILES_MAX = 5_000;
+
+async function listAppEntries(
 	folder: CloudCompanyFolderClient,
 	root: string,
 	signal: AbortSignal,
 ): Promise<CloudCompanyFolderEntry[]> {
-	const entries: CloudCompanyFolderEntry[] = [];
-	let after: string | undefined;
-	for (;;) {
-		const page = await folder.list(root, { recursive: true, ...(after === undefined ? {} : { after }) }, signal);
-		entries.push(...page.entries);
-		if (page.next === null) return entries;
-		after = page.next;
+	try {
+		return (await folder.listAll(root, { recursive: true, maxEntries: APP_FILES_MAX }, signal)).entries;
+	} catch (error) {
+		if (error instanceof Error && /more entries than its bound/.test(error.message))
+			throw new CloudToolRefusal(
+				`APP_TOO_MANY_FILES: ${root} has more than ${APP_FILES_MAX} entries, more than save_app reads`,
+			);
+		return unavailable(error, "saved");
 	}
 }
 
-/** What save_app says of `manifest.emblem`: the schema's enum lists the pictures (24 since 12 November 2026). */
 const SAVE_APP_EMBLEM =
 	"The app's own picture in the apps drawer, drawn in its colour; page when the app has none. Members may pick another for their own drawer, or one of the app's own icons (app_guide icons says how to draw those).";
 
-/**
- * What app_guide tells the agent, as a contract (track 3, T3-5): what it answers, when to call it, and what it changes.
- * The guides stood on save_app's fields until 14 November 2026 (#1804, cloud-app-guides.ts says why no model read them).
- */
 const APP_GUIDE_DESCRIPTION = [
 	"Read the guide to one or several parts of an interface app before you make it with save_app (pass a topic name or a list of topics in about). It reads nothing of the company and changes nothing.",
 	"- look: the bar every app's look is held to, with screens to follow and screens to avoid. Read it before your first app.",
@@ -172,12 +137,9 @@ interface ManifestInput {
 	readonly colour: AppManifest["colour"];
 	readonly entry: string | null;
 	readonly reads: AppManifest["reads"] | null;
-	/** Null keeps what the app has (nothing for a new app). */
 	readonly writes: AppManifest["writes"] | null;
-	/** Null keeps what the app has (false for a new app). */
 	readonly concept: boolean | null;
 	readonly cover: string | null;
-	/** Null keeps what the app has (no kit for a new app). */
 	readonly kit: AppManifest["kit"];
 }
 
@@ -186,20 +148,14 @@ interface SaveRequest {
 	readonly operationKey: string;
 	readonly manifest: ManifestInput | null;
 	readonly files: readonly AppFile[];
-	/** A group of apps/groups.md the app is put in, last, when the file does not list it yet (APP-GROUPS-SPEC §3). */
 	readonly group?: string;
 }
 
-/** Where save_app put the app in the drawer's layout. */
 interface Grouped {
 	readonly group: string;
 	readonly placed: "added" | "already_listed";
 }
 
-/**
- * What save_app's schema says of `group` (APP-GROUPS-SPEC §3): the drawer's groups are organize_apps' work, and a new app
- * goes into one as it is made. On the field because the description holds 4096 bytes.
- */
 const SAVE_APP_GROUP =
 	"The id of a group of the apps drawer (organize_apps list shows them) to put this app in, last, as it is saved. Give it when you make an app that belongs to a group: to a product, a customer or a piece of work the drawer already groups. An app the layout already lists stays where it stands: organize_apps move moves it. Leave it out to leave the app loose. A group that does not exist is refused and nothing is saved; a concept never goes in a group, it shows inside Concepts.";
 
@@ -294,15 +250,8 @@ function parseManifest(value: JsonValue | undefined): ManifestInput | null {
 	};
 }
 
-/** Whether a path of an app's folder is in its icons folder, in any case: such a file must be an icon. */
 const inIcons = (relative: string): boolean => relative.toLowerCase().startsWith(`${APP_ICONS_FOLDER}/`);
 
-/**
- * Refuses a save that would leave an app more than `APP_ICONS_MAX` icons: what members pick from stays a short row, and
- * a new icon takes an old one's id (a change of that file) or an old one is deleted first; save_app removes nothing.
- * `held` are the files the app's icons folder holds now, by lowercase path. A save that adds none leaves the app as
- * it is, however many it holds.
- */
 function refuseTooManyIcons(files: readonly AppFile[], held: ReadonlyMap<string, CloudCompanyFolderEntry>): void {
 	const added = files.filter((file) => inIcons(file.path) && !held.has(file.path.toLowerCase())).length;
 	if (added === 0 || held.size + added <= APP_ICONS_MAX) return;
@@ -333,7 +282,6 @@ function parseFiles(value: JsonValue | undefined): AppFile[] {
 			);
 		if (relative.toLowerCase() === APP_MANIFEST)
 			throw new CloudToolArgumentRefusal("app.toml is written from manifest, not as a file");
-		// The web draws an icon from icons/<id>.svg (appIconPath): any other file there would be no icon.
 		const icon = inIcons(relative);
 		const iconName = relative.slice(APP_ICONS_FOLDER.length + 1);
 		if (
@@ -360,7 +308,6 @@ function parseFiles(value: JsonValue | undefined): AppFile[] {
 	});
 }
 
-/** The folders a set of relative file paths needs, parents first. */
 function foldersOf(paths: readonly string[]): string[] {
 	const folders = new Set<string>();
 	for (const path of paths) {
@@ -370,7 +317,6 @@ function foldersOf(paths: readonly string[]): string[] {
 	return [...folders].sort((a, b) => a.split("/").length - b.split("/").length || a.localeCompare(b));
 }
 
-/** The files a kit writes itself, which an agent's call may not name. */
 const KIT_FILES: Readonly<Record<NonNullable<AppManifest["kit"]>, readonly string[]>> = {
 	explainer: [EXPLAINER_ENGINE, EXPLAINER_PAGE],
 	model: [KIT_ENGINE, KIT_PAGE],
@@ -386,42 +332,27 @@ const KIT_FILES: Readonly<Record<NonNullable<AppManifest["kit"]>, readonly strin
 	program: [],
 };
 
-/** The one file of a kit's app that its maker writes: an explainer's scenes, a data kit's data. */
 const kitOwnFile = (kit: NonNullable<AppManifest["kit"]>): string =>
 	kit === "explainer" ? EXPLAINER_SCENES : kit === "program" ? PROGRAM_FILE : kitDataFile(kit);
 
-/** A data kit's data, read from its file's text; a file that does not read as the kit's data is refused, with why. */
 function kitData(kit: DataKit, text: string): Readonly<Record<string, unknown>> {
 	const parsed = parseKitData(kit, text);
 	if ("problem" in parsed) throw new CloudToolRefusal(`APP_DATA_INVALID: ${parsed.problem}`);
 	return parsed.data;
 }
 
-/** What the answer's look says when save_app added `data` to a kit app's reads. */
 const DATA_READ_ADDED =
 	"data was added to the app's reads: its data names a question of the company's databases, which the page reads live.";
-/** What the answer's look says when save_app gave a stack's page the open questions and their answers. */
 const STACK_ASKS_ADDED =
 	"questions was added to the app's reads and answers to its writes: a stack's buttons answer the open questions that point at the app.";
-/** What the answer's look says when save_app gave a stack's page the open questions only. */
 const STACK_QUESTIONS_ADDED =
 	"questions was added to the app's reads: a stack's cards show the open questions that point at the app.";
-/** What the answer's look says when save_app gave a stack's page the answers only. */
 const STACK_ANSWERS_ADDED =
 	"answers was added to the app's writes: a stack's buttons answer the open questions that point at the app.";
-/** What the answer's look says when save_app gave a map's page the company's reading. */
 const MAP_READING_ADDED =
 	"reading was added to the app's reads: a map's page reads the company's reading of itself and its agents' figures live.";
-/** What the answer's look says when a stack's writes are full and hold no `answers`, which save_app cannot add. */
 const STACK_WRITES_FULL = `answers could not be added to the app's writes, which already hold ${APP_WRITES_MAX} entries: a stack's buttons cannot answer the open questions that point at the app until answers replaces one of them.`;
 
-/**
- * A kit app's manifest with what its page needs and its maker may not think of, and the look's line for each: `data`
- * in reads where its data names a question of the company's databases, and for a stack `questions` in reads and
- * `answers` in writes, since its cards' buttons answer the open questions that point at the app; for a map `reading` in
- * reads, when its first layer is the company's reading or a thing names an agent, whose figure the page finds there.
- * Never taken away: when `writes` is full without `answers`, a look line tells the agent to make room.
- */
 function kitNeeds(
 	kit: DataKit,
 	data: Readonly<Record<string, unknown>>,
@@ -446,7 +377,6 @@ function kitNeeds(
 		if (addQuestions && addAnswers) notes.push(STACK_ASKS_ADDED);
 		else if (addQuestions) notes.push(STACK_QUESTIONS_ADDED);
 		else if (addAnswers) notes.push(STACK_ANSWERS_ADDED);
-		// writes are full without answers: the agent must make room, since save_app never takes an entry away
 		if (!hasAnswers && !addAnswers) notes.push(STACK_WRITES_FULL);
 	}
 	if (kit === "map" && !out.reads.includes("reading") && mapReadsReading(data)) {
@@ -456,7 +386,6 @@ function kitNeeds(
 	return { manifest: out, notes };
 }
 
-/** A map whose first layer is the company's reading, or one of whose things names an agent. */
 function mapReadsReading(data: Readonly<Record<string, unknown>>): boolean {
 	if (data.top === "reading") return true;
 	const names = (layer: unknown) =>
@@ -474,7 +403,6 @@ function mapReadsReading(data: Readonly<Record<string, unknown>>): boolean {
 	return names(data.top) || layers.some(names);
 }
 
-/** Refuses a call that writes a file of the app's kit: the kit's files are Qorpera's, the same in every such app. */
 function refuseKitFiles(kit: NonNullable<AppManifest["kit"]>, files: readonly AppFile[]): void {
 	const own = files.find((file) => KIT_FILES[kit].includes(file.path.toLowerCase()));
 	if (own)
@@ -488,14 +416,10 @@ const contentOf = (path: string, text: string) => ({
 	mediaType: APP_FILE_TYPES[appFileKind(path)] ?? "text/plain",
 });
 
-/** A page past this many words a member would read is a document. */
 const LOOK_WORDS = 250;
-/** A page of more words than this with nothing to look at gets a note. */
 const LOOK_WORDS_UNSHOWN = 80;
-/** This many folded sections hide what the page is for. */
 const LOOK_FOLDED = 3;
 
-/** `text` without each block from `open` to `close` (to the end when one is never closed), in one pass. */
 function withoutBlocks(text: string, open: RegExp, close: RegExp): string {
 	let out = "";
 	let at = 0;
@@ -511,11 +435,6 @@ function withoutBlocks(text: string, open: RegExp, close: RegExp): string {
 	}
 }
 
-/**
- * Whether a link in an app's page opens when a member clicks it, by the form of its address: a quick mirror of the
- * web's check (packages/web/src/app/interface-apps.ts `appLink`), which is the one that decides. A jump inside the page
- * is the page's own. A `javascript:` address opens nothing: the browser runs none in an app's frame.
- */
 function linkOpens(href: string): boolean {
 	if (href.startsWith("#") || /^https?:/i.test(href) || appLinkName(href) !== undefined) return true;
 	if (!href.startsWith("folder:")) return false;
@@ -527,18 +446,6 @@ function linkOpens(href: string): boolean {
 	}
 }
 
-/**
- * What a quick read of an app's entry page finds, told to the agent after a save: advice, never a refusal (Jonas,
- * 10 November 2026, on a company whose seven agent-made apps held 68 links that open nothing, 36 folded sections and
- * about 6,000 words, and six of them no picture, chart or diagram). It reads the page's text alone, so a replayed save
- * answers the same notes, and in one pass over the page, whatever an agent wrote into it:
- * - links that open nothing: the web opens an `app:`, `folder:` or web link when a member clicks it (`linkOpens`), and
- *   nothing else; a jump inside the page (`#`) is the page's own;
- * - folded sections (`<details>`), which hide what a member came to see;
- * - the words a member would read, outside scripts and styles;
- * - a page of text with nothing to look at: no picture, drawing, canvas or video, in the markup or made by a script.
- * How the page looks stays the agent's to check, on a machine (save_app's description).
- */
 export function appLookNotes(html: string): string[] {
 	const page = withoutBlocks(html, /<!--/g, /-->/g);
 	const markup = withoutBlocks(withoutBlocks(page, /<script\b/gi, /<\/script\s*>/gi), /<style\b/gi, /<\/style\s*>/gi);
@@ -583,8 +490,6 @@ export function appLookNotes(html: string): string[] {
 	return notes;
 }
 
-/** What a quick read of what a call wrote finds: of an explainer its scenes, of any other app its entry page; nothing
- * when the call wrote neither. */
 function lookNotes(files: readonly AppFile[], kit: AppManifest["kit"], entry: string): string[] {
 	const path = kit === "explainer" ? EXPLAINER_SCENES : entry.toLowerCase();
 	const written = files.find((file) => file.path.toLowerCase() === path)?.text;
@@ -592,7 +497,6 @@ function lookNotes(files: readonly AppFile[], kit: AppManifest["kit"], entry: st
 	return kit === "explainer" ? explainerNotes(written) : appLookNotes(written);
 }
 
-/** Where the app stands in the drawer's layout after the commit, by the layout unit's own outcome. */
 function groupPlaced(grouped: Grouped, units: readonly CloudCompanyFolderUnitResult[]): string {
 	if (grouped.placed === "already_listed")
 		return "not moved: the drawer's layout already lists it; organize_apps move moves it";
@@ -602,17 +506,11 @@ function groupPlaced(grouped: Grouped, units: readonly CloudCompanyFolderUnitRes
 		: `not placed (${unit?.reason ?? unit?.outcome ?? "not saved"}): organize_apps move puts it in the group`;
 }
 
-/** The look's line for an app at one of the folders of the views the company is owed (`OWED_APPS`; company views
- * step 4, lanes/company-views-20261114/DESIGN-4.md): the web shows it first in the apps drawer. A concept is none: it
- * shows inside Concepts. */
 export function owedAppNote(name: string, concept: boolean): string | null {
 	const owed = OWED_APPS.find((each) => each === name);
 	return owed && !concept ? `This is the company's ${owed} view: members find it first in the apps drawer.` : null;
 }
 
-/** What the model is told after a commit, by each unit's outcome. `notes` is what a quick read of what this call
- * wrote found (`lookNotes`); `owed` is the line of an owed view (`owedAppNote`), told beside them and nothing to fix.
- * A call that wrote icons alone answers where the member picks one. */
 function savedText(
 	request: { name: string; operationKey: string; files: readonly AppFile[] },
 	receiptId: string,
@@ -656,9 +554,6 @@ function savedText(
 	});
 }
 
-/** The interface app tools of a folder-v2 run. `operations` takes the receipts of their changes. They are made once
- * for a run's attempt and hold which guides it has read: a run that goes on in a new attempt reads a kit's guide again
- * before it writes the kit's file, as it does when its context no longer holds the guide. */
 export function cloudAppTools(options: {
 	folder: CloudCompanyFolderClient;
 	operations: CloudNativeToolOperations;
@@ -694,13 +589,7 @@ export function cloudAppTools(options: {
 			readonly stored: ManifestRead;
 		}
 	>();
-	// The guides this run has read (app_guide).
 	const guided = new Set<AppGuide>();
-	// A kit's own file is saved only in a run that has read the kit's guide: its fields, their bounds and its example
-	// are nowhere else, and a file written without them passes the few checks a save can make and draws an empty or
-	// broken page (14 November 2026). Thrown before the call began anything, and it speaks of this call alone: a call
-	// an earlier attempt of the run completed is refused here too, in an attempt that has not read the guide, and made
-	// again after the read it replays its receipt, as any repeated call does.
 	const refuseUnread = (kit: AppManifest["kit"], files: readonly AppFile[]): void => {
 		if (kit === null || guided.has(kit)) return;
 		const own = kitOwnFile(kit);
@@ -709,7 +598,6 @@ export function cloudAppTools(options: {
 				`APP_GUIDE_UNREAD: this call saved nothing. Read the ${kit} kit's guide first: it says what ${own} holds and gives an example. Call app_guide with about ${kit}, check ${own} against it, then make this call again.`,
 			);
 	};
-	// A commit no one can complete would fence this run's later operations: refuse before writing anything.
 	const writable = () => {
 		if (!operations.completesFolderCommits) throw new Error("This run cannot complete folder writes");
 	};
@@ -730,7 +618,6 @@ export function cloudAppTools(options: {
 				target: { path: appFolder(request.name) as string },
 				requiresCompanyRevision: true,
 			},
-			// The folder core decides at the commit, under this call's receipt.
 			authorize: async () => {},
 			refused: cloudFolderRefusal,
 			perform: async (_operation, { receiptId, signal }) => {
@@ -751,8 +638,6 @@ export function cloudAppTools(options: {
 		if (content.kind !== "text") throw new Error("An app change answered no text");
 		return content.value;
 	};
-	// After the receipt the change is made or settled, so an answer that cannot be released is unconfirmed, never a
-	// refusal (which says nothing happened): the model repeats the same call, and its replay answers.
 	const showCommitted = async (
 		context: CloudToolContext,
 		value: string,
@@ -771,8 +656,6 @@ export function cloudAppTools(options: {
 		name: "save_app" satisfies CloudRuntimeToolOperation,
 		source: "company_file",
 		maxArgumentBytes: MAX_TOOL_ARGUMENT_BYTES,
-		// Its fields say a line each since #1804 (the guides are app_guide's answers), so its schema stays under the 5,000
-		// bytes past which Codex sends no field description (T3-5's probe); what a call needs stands here.
 		description: [
 			"Make or change an interface app: a small web page in apps/<name>/ that lets members see and handle one thing of the company (an object to turn, a model to try, an app to use, a video to watch), opened as a page of its own. Text to read stays a file. It applies at once.",
 			`- name: the app's folder (lowercase letters, digits and hyphens). manifest: title, and optionally about, emblem, colour, kit, entry (the page that opens, ${APP_DEFAULT_ENTRY} by default), reads, writes, concept and cover; null keeps the manifest. A new app needs a manifest and its entry, which a kit writes. group: a group of the apps drawer (organize_apps list) to put a new app in, last; a concept goes in none.`,
@@ -841,7 +724,6 @@ export function cloudAppTools(options: {
 			},
 		},
 		parseArguments(value) {
-			// group is the one field a call may leave out.
 			const given = value !== null && typeof value === "object" && !Array.isArray(value) ? value : null;
 			const { group, ...rest } = given ?? {};
 			const input = args(given === null ? value : rest, "save_app", ["name", "operationKey", "manifest", "files"]);
@@ -856,8 +738,6 @@ export function cloudAppTools(options: {
 				throw new CloudToolArgumentRefusal("give a manifest, files, or both");
 			return request as unknown as JsonValue;
 		},
-		// Another agent's app, or a member's, is changed only after the automatic review (review r2, H-1): the panel names
-		// its owner to members. Read before the review, so its effect class is the one that runs.
 		async prepare(value, context) {
 			const request = value as unknown as SaveRequest;
 			// WHY: Read retired.md and app.toml concurrently while keeping retired refusal precedence.
@@ -872,7 +752,10 @@ export function cloudAppTools(options: {
 			const parsed = stored !== null && stored !== "unreadable" ? parseAppManifest(stored.text) : null;
 			const foreign = parsed?.ok === true && parsed.manifest.owner !== owner;
 			if (!foreign) {
-				if (preparedSaves.size >= 64) preparedSaves.clear();
+				if (preparedSaves.size >= 64) {
+					const oldest = preparedSaves.keys().next().value;
+					if (oldest !== undefined) preparedSaves.delete(oldest);
+				}
 				preparedSaves.set(context.callId, {
 					name: request.name,
 					operationKey: request.operationKey,
@@ -929,8 +812,6 @@ export function cloudAppTools(options: {
 				files: request.files.map((file) => ({ path: file.path, textSha256: sha256hex(file.text) })),
 				...(request.group ? { group: request.group } : {}),
 			};
-			// The app's place in the drawer's layout, read and checked before anything is written; its unit goes in the
-			// same commit as the app's own.
 			const place = async (concept: boolean): Promise<Grouped | null> => {
 				if (!request.group) return null;
 				if (concept)
@@ -944,7 +825,6 @@ export function cloudAppTools(options: {
 			};
 			const groupUnits: CloudCompanyFolderUnit[] = [];
 			if (at === null) {
-				// A new app: its whole folder in one unit, the apps folder with it when the company has none yet.
 				if (request.manifest === null)
 					throw new CloudToolRefusal("APP_NOT_FOUND: no app has that name; give a manifest to make it");
 				let manifest: AppManifest = {
@@ -962,7 +842,6 @@ export function cloudAppTools(options: {
 					kit: request.manifest.kit,
 				};
 				refuseUnread(manifest.kit, request.files);
-				// A kit's own files go in with the agent's: for an explainer the engine and the page, around its scenes.
 				let files = request.files;
 				if (manifest.kit === "explainer") {
 					refuseKitFiles(manifest.kit, files);
@@ -976,8 +855,6 @@ export function cloudAppTools(options: {
 						{ path: EXPLAINER_PAGE, text: explainerPage(manifest.name, []) },
 					];
 				}
-				// For a data kit the engine and the page, around its data: a new app's folder holds no picture yet, so the
-				// page names the pictures this call writes (an .svg), and the look says which the data names beyond them.
 				let look: string[] | null = null;
 				if (isDataKit(manifest.kit)) {
 					const kit = manifest.kit;
@@ -1032,10 +909,28 @@ export function cloudAppTools(options: {
 						content: contentOf(file.path, file.text),
 					})),
 				];
-				const apps = await read("apps", context.signal);
+				const [appsResult, placedResult] = await Promise.allSettled([
+					read("apps", context.signal),
+					request.group && !manifest.concept
+						? placeAppInGroup(folder, request.name, request.group, context.signal)
+						: Promise.resolve(null),
+				]);
+				if (appsResult.status === "rejected") throw appsResult.reason;
+				const apps = appsResult.value;
 				if (apps !== null) reads.push(apps);
 				if (apps !== null && apps.kind !== "folder")
 					throw new CloudToolRefusal("APP_NOT_A_FOLDER: apps is not a folder, so no app can be made");
+				if (request.group && manifest.concept)
+					throw new CloudToolRefusal(
+						"APP_GROUP_CONCEPT: a concept shows inside Concepts in the drawer, never in a group; leave group out",
+					);
+				if (placedResult.status === "rejected") throw placedResult.reason;
+				let grouped: Grouped | null = null;
+				if (request.group && placedResult.value) {
+					reads.push(placedResult.value.read);
+					if (placedResult.value.unit) groupUnits.push(placedResult.value.unit);
+					grouped = { group: request.group, placed: placedResult.value.placed };
+				}
 				const unit: CloudCompanyFolderUnit =
 					apps === null
 						? {
@@ -1047,7 +942,6 @@ export function cloudAppTools(options: {
 								],
 							}
 						: { op: "new_folder", path: root, contents };
-				const grouped = await place(manifest.concept);
 				const answer = await commit(
 					"save_app",
 					request,
@@ -1068,20 +962,21 @@ export function cloudAppTools(options: {
 				return showCommitted(context, answer, reads);
 			}
 			reads.push(at);
-			// A change: the manifest kept or rewritten with its owner and posted as stored, and each file written over the
-			// version read now (a file another call changed in between is a conflict).
 			const manifestPath = `${root}/${APP_MANIFEST}`;
-			const stored = handoff ? handoff.stored : await manifestText(manifestPath, context.signal);
+			const [storedResult, listedResult] = await Promise.allSettled([
+				handoff ? Promise.resolve(handoff.stored) : manifestText(manifestPath, context.signal),
+				listAppEntries(folder, root, context.signal),
+			]);
+			if (storedResult.status === "rejected") throw storedResult.reason;
+			const stored = storedResult.value;
 			const units: CloudCompanyFolderUnit[] = [];
 			let entry = APP_DEFAULT_ENTRY;
 			if (stored !== null && stored !== "unreadable") reads.push(stored.entry);
 			const storedParse = stored !== null && stored !== "unreadable" ? parseAppManifest(stored.text) : null;
 			const before = storedParse?.ok ? storedParse.manifest : null;
-			// The kit and the title the app has after this call: the kit's page is written from them below.
 			let kit = before?.kit ?? null;
 			let title = before?.name ?? request.name;
 			let concept = before?.concept ?? false;
-			// The manifest this call writes: the one given, or the stored one when its kit's data names a question below.
 			let manifestOut: AppManifest | null = null;
 			if (request.manifest !== null) {
 				const manifest: AppManifest = {
@@ -1117,8 +1012,8 @@ export function cloudAppTools(options: {
 					`APP_MANIFEST_INVALID: ${manifestPath} is missing or has problems; give a manifest to write it again`,
 				);
 			refuseUnread(kit, request.files);
-			// The app's totals, with this call's files in place of the ones they replace.
-			const listed = await listWhole(folder, root, context.signal).catch((error) => unavailable(error, "saved"));
+			if (listedResult.status === "rejected") throw listedResult.reason;
+			const listed = listedResult.value;
 			const inApp = new Map(listed.map((item) => [item.path.slice(root.length + 1).toLowerCase(), item]));
 			const drawnOn = new Set<CloudCompanyFolderEntry>();
 			const byKey = {
@@ -1134,9 +1029,6 @@ export function cloudAppTools(options: {
 					return byKey.get(key) !== undefined;
 				},
 			};
-			// A kit's own files, written where the folder holds none or other text: the engine of this runtime, and the
-			// page with the title as it is now and the voice clips the folder holds. A save of scenes.js alone leaves
-			// them as they are.
 			let files = request.files;
 			if (kit === "explainer") {
 				refuseKitFiles(kit, files);
@@ -1164,9 +1056,6 @@ export function cloudAppTools(options: {
 					if (found?.kind !== "file" || found.file.fileSha256 !== sha256hex(file.text)) files = [...files, file];
 				}
 			}
-			// A data kit's own files, the same way: the engine of this runtime, and the page with the title as it is now
-			// and every picture the data names that the folder holds. The data is this call's, or the folder's when the
-			// call gives none, so a save after a machine wrote the pictures names them in the page.
 			let look: string[] | null = null;
 			if (isDataKit(kit)) {
 				refuseKitFiles(kit, files);
@@ -1193,8 +1082,6 @@ export function cloudAppTools(options: {
 						return found?.kind === "file" ? found.file.bytes : undefined;
 					}),
 				);
-				// Data that names a question reads the company's databases, and a stack answers questions: what the page
-				// needs joins the manifest, never leaves it.
 				const reading = manifestOut ?? before;
 				if (reading !== null) {
 					const needs = kitNeeds(kit, data, reading);
@@ -1331,9 +1218,6 @@ export function cloudAppTools(options: {
 			if (typeof input.posted !== "boolean") throw new CloudToolArgumentRefusal("posted must be true or false");
 			return { name: appName(input.name), operationKey: operationKey(input.operationKey), posted: input.posted };
 		},
-		// Its own app posts at once; another agent's or a member's goes through the automatic review. Read before the
-		// review, so its effect class is the one that runs, and bound to that read: the post writes only the manifest
-		// version read here, so an app made or changed in between is refused, never posted under the wrong class.
 		async prepare(value, context) {
 			const request = value as unknown as { name: string };
 			// WHY: Read retired.md and app.toml concurrently while keeping retired refusal precedence.
@@ -1345,7 +1229,6 @@ export function cloudAppTools(options: {
 			if (storedResult.status === "rejected") throw storedResult.reason;
 			const stored = storedResult.value;
 			const parsed = stored !== null && stored !== "unreadable" ? parseAppManifest(stored.text) : null;
-			// A manifest that cannot be read or does not parse names no owner: it is reviewed as another's.
 			const foreign = parsed === null ? stored === "unreadable" : !parsed.ok || parsed.manifest.owner !== owner;
 			return {
 				...(value as Record<string, JsonValue>),
@@ -1372,7 +1255,6 @@ export function cloudAppTools(options: {
 			if (storedResult.status === "rejected") throw storedResult.reason;
 			const retired = retiredResult.value;
 			const stored = storedResult.value;
-			// The review judged the manifest read in prepare: one made or changed since is not the one it judged.
 			if (
 				request.checkedVersion !== undefined &&
 				(stored === null || stored === "unreadable" ? null : stored.entry.version) !== request.checkedVersion

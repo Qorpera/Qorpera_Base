@@ -1261,4 +1261,35 @@ describe("company_search", () => {
 				CloudToolArgumentRefusal,
 			);
 	});
+
+	it("handles unicode property escapes, braced \\u{...}, named groups under smart_case and propagates abort cancellation", async () => {
+		const V2 = { version: 2, regex: true };
+		const n = await node(() => found({ hits: [], searched: 1, reads: [] }), V2);
+		const f = folder();
+		const s = tool(n.path, f.client);
+
+		for (const [index, [query, expectedSensitive]] of (
+			[
+				["\\p{Lu}+", false],
+				["\\p{L}+", false],
+				["\\P{N}+", false],
+				["\\u{1f}a", false],
+				["\\u{1F}a", false],
+				["\\u{1f}A", true],
+				["(?<Word>foo)", false],
+				["(?P<Word>foo)", false],
+				["(?<Word>Foo)", true],
+			] as const
+		).entries()) {
+			await s.execute(s.parseArguments({ query, regex: true, smart_case: true }), context(`sc-${index}`));
+			expect(n.searches[index]?.caseSensitive, query).toBe(expectedSensitive);
+		}
+
+		const abort = new AbortController();
+		const reason = new DOMException("Run cancelled", "AbortError");
+		abort.abort(reason);
+		await expect(
+			s.execute(s.parseArguments({ query: "plan" }), { ...context("aborted"), signal: abort.signal }),
+		).rejects.toBe(reason);
+	});
 });

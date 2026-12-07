@@ -21,7 +21,14 @@ struct OciInitSpec {
 }
 
 mod dhcp_proto {
+    use std::collections::HashSet;
+    #[cfg(any(target_os = "linux", test))]
+    use std::fs;
+    #[cfg(any(target_os = "linux", test))]
+    use std::io;
     use std::net::Ipv4Addr;
+    #[cfg(any(target_os = "linux", test))]
+    use std::path::Path;
 
     pub const DHCP_MAGIC: [u8; 4] = [99, 130, 83, 99];
     pub const DHCP_DISCOVER: u8 = 1;
@@ -30,6 +37,129 @@ mod dhcp_proto {
     pub const DHCP_ACK: u8 = 5;
     pub const DHCP_NAK: u8 = 6;
     pub const DEFAULT_LEASE_TIME_SEC: u32 = 3600;
+    pub const DEFAULT_PATH: &str =
+        "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+    #[cfg(any(target_os = "linux", test))]
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct SockFilter {
+        pub code: u16,
+        pub jt: u8,
+        pub jf: u8,
+        pub k: u32,
+    }
+
+    // WHY: AF_PACKET/SOCK_DGRAM strips Ethernet headers so offsets start at IPv4 byte 0; filter IPv4 UDP dst port 68 in kernel.
+    #[cfg(any(target_os = "linux", test))]
+    pub const DHCP_UDP68_BPF: [SockFilter; 12] = [
+        SockFilter { code: 0x30, jt: 0, jf: 0, k: 0 },
+        SockFilter { code: 0x54, jt: 0, jf: 0, k: 0xf0 },
+        SockFilter { code: 0x15, jt: 0, jf: 7, k: 0x40 },
+        SockFilter { code: 0x30, jt: 0, jf: 0, k: 9 },
+        SockFilter { code: 0x15, jt: 0, jf: 5, k: 17 },
+        SockFilter { code: 0x28, jt: 0, jf: 0, k: 6 },
+        SockFilter { code: 0x45, jt: 3, jf: 0, k: 0x1fff },
+        SockFilter { code: 0xb1, jt: 0, jf: 0, k: 0 },
+        SockFilter { code: 0x48, jt: 0, jf: 0, k: 2 },
+        SockFilter { code: 0x15, jt: 1, jf: 0, k: 68 },
+        SockFilter { code: 0x06, jt: 0, jf: 0, k: 0 },
+        SockFilter { code: 0x06, jt: 0, jf: 0, k: 0x0004_0000 },
+    ];
+
+    #[cfg(any(target_os = "linux", test))]
+    pub fn write_resolv_conf_atomic(path: &Path, dns: &[Ipv4Addr]) -> io::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut content = String::new();
+        for ns in dns {
+            content.push_str(&format!("nameserver {ns}\n"));
+        }
+        let file_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("resolv.conf");
+        let tmp_name = format!(".{file_name}.qorpera.tmp.{}", std::process::id());
+        let tmp_path = match path.parent() {
+            Some(parent) => parent.join(tmp_name),
+            None => Path::new(&tmp_name).to_path_buf(),
+        };
+        fs::write(&tmp_path, content)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o644));
+        }
+        if let Err(err) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub fn build_child_env_additions(
+        spec_env: &[String],
+        existing_keys: &HashSet<String>,
+        home_fallback: Option<&str>,
+    ) -> Vec<(String, String)> {
+        let mut seen: HashSet<String> = existing_keys.clone();
+        let mut additions = Vec::new();
+        for kv in spec_env {
+            if let Some((k, v)) = kv.split_once('=') {
+                if !k.is_empty() && seen.insert(k.to_string()) {
+                    additions.push((k.to_string(), v.to_string()));
+                }
+            }
+        }
+        if seen.insert("PATH".to_string()) {
+            additions.push(("PATH".to_string(), DEFAULT_PATH.to_string()));
+        }
+        if let Some(home) = home_fallback {
+            if seen.insert("HOME".to_string()) {
+                additions.push(("HOME".to_string(), home.to_string()));
+            }
+        }
+        additions
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct DhcpLease {
+        pub ip: Ipv4Addr,
+        pub mask: Ipv4Addr,
+        pub router: Option<Ipv4Addr>,
+        pub server_id: Option<Ipv4Addr>,
+        pub dns: Vec<Ipv4Addr>,
+        pub lease_time_sec: u32,
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct LeaseApplyDiff {
+        pub set_ip: bool,
+        pub set_mask: bool,
+        pub set_router: bool,
+        pub write_dns: bool,
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub fn compute_lease_apply_diff(
+        previous: Option<&DhcpLease>,
+        next: &DhcpLease,
+    ) -> LeaseApplyDiff {
+        let set_ip = previous.is_none_or(|p| p.ip != next.ip);
+        let set_mask = previous.is_none_or(|p| p.mask != next.mask);
+        let set_router = next.router.is_some()
+            && (set_ip || set_mask || previous.is_none_or(|p| p.router != next.router));
+        let write_dns = !next.dns.is_empty() && previous.is_none_or(|p| p.dns != next.dns);
+        LeaseApplyDiff {
+            set_ip,
+            set_mask,
+            set_router,
+            write_dns,
+        }
+    }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct ParsedDhcp {
@@ -175,22 +305,28 @@ mod dhcp_proto {
 #[cfg(target_os = "linux")]
 mod linux_net {
     use super::dhcp_proto::{
-        build_dhcp_packet, parse_dhcp_reply, renewal_retry_sleep_secs, renewal_sleep_secs,
+        build_dhcp_packet, compute_lease_apply_diff, parse_dhcp_reply, renewal_retry_sleep_secs,
+        renewal_sleep_secs, write_resolv_conf_atomic, DhcpLease, ParsedDhcp, SockFilter,
         DEFAULT_LEASE_TIME_SEC, DHCP_ACK, DHCP_DISCOVER, DHCP_NAK, DHCP_OFFER, DHCP_REQUEST,
+        DHCP_UDP68_BPF,
     };
     use std::fs;
     use std::mem;
     use std::net::Ipv4Addr;
+    use std::path::Path;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-    #[derive(Clone)]
-    struct DhcpLease {
-        ip: Ipv4Addr,
-        mask: Ipv4Addr,
-        router: Option<Ipv4Addr>,
-        server_id: Option<Ipv4Addr>,
-        dns: Vec<Ipv4Addr>,
-        lease_time_sec: u32,
+    const DHCP_RECV_DEADLINE: Duration = Duration::from_millis(600);
+
+    #[repr(C)]
+    struct SockFprog {
+        len: u16,
+        filter: *const SockFilter,
+    }
+
+    pub struct DhcpRenewerConfig {
+        mac: [u8; 6],
+        lease: DhcpLease,
     }
 
     fn make_ifreq(ifname: &str) -> libc::ifreq {
@@ -286,10 +422,10 @@ mod linux_net {
     }
 
     fn set_recv_timeout(fd: libc::c_int, timeout: Duration) {
-        let clamped = timeout.max(Duration::from_millis(1));
+        let bounded = timeout.max(Duration::from_millis(1));
         let tv = libc::timeval {
-            tv_sec: clamped.as_secs() as libc::time_t,
-            tv_usec: clamped.subsec_micros() as libc::suseconds_t,
+            tv_sec: bounded.as_secs() as libc::time_t,
+            tv_usec: bounded.subsec_micros() as libc::suseconds_t,
         };
         unsafe {
             libc::setsockopt(
@@ -308,69 +444,31 @@ mod linux_net {
         if ifindex == 0 {
             return None;
         }
-        let eth_p_ip_be = (libc::ETH_P_IP as u16).to_be() as libc::c_int;
-        let fd = unsafe { libc::socket(libc::AF_PACKET, libc::SOCK_DGRAM, eth_p_ip_be) };
+        // WHY: Create with protocol 0 so no packets enter the receive queue before SO_ATTACH_FILTER and bind attach ETH_P_IP.
+        let fd = unsafe { libc::socket(libc::AF_PACKET, libc::SOCK_DGRAM, 0) };
         if fd < 0 {
             return None;
         }
-        let mut bpf = [
-            libc::sock_filter {
-                code: (libc::BPF_LD | libc::BPF_B | libc::BPF_ABS) as u16,
-                jt: 0,
-                jf: 0,
-                k: 9,
-            },
-            libc::sock_filter {
-                code: (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16,
-                jt: 0,
-                jf: 4,
-                k: 17,
-            },
-            libc::sock_filter {
-                code: (libc::BPF_LDX | libc::BPF_B | libc::BPF_MSH) as u16,
-                jt: 0,
-                jf: 0,
-                k: 0,
-            },
-            libc::sock_filter {
-                code: (libc::BPF_LD | libc::BPF_H | libc::BPF_IND) as u16,
-                jt: 0,
-                jf: 0,
-                k: 2,
-            },
-            libc::sock_filter {
-                code: (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16,
-                jt: 0,
-                jf: 1,
-                k: 68,
-            },
-            libc::sock_filter {
-                code: (libc::BPF_RET | libc::BPF_K) as u16,
-                jt: 0,
-                jf: 0,
-                k: 0xffff_ffff,
-            },
-            libc::sock_filter {
-                code: (libc::BPF_RET | libc::BPF_K) as u16,
-                jt: 0,
-                jf: 0,
-                k: 0,
-            },
-        ];
-        let prog = libc::sock_fprog {
-            len: bpf.len() as u16,
-            filter: bpf.as_mut_ptr(),
+        let prog = SockFprog {
+            len: DHCP_UDP68_BPF.len() as u16,
+            filter: DHCP_UDP68_BPF.as_ptr(),
         };
-        unsafe {
+        let bpf_rc = unsafe {
             libc::setsockopt(
                 fd,
                 libc::SOL_SOCKET,
                 libc::SO_ATTACH_FILTER,
-                &prog as *const libc::sock_fprog as *const libc::c_void,
-                mem::size_of::<libc::sock_fprog>() as libc::socklen_t,
+                &prog as *const SockFprog as *const libc::c_void,
+                mem::size_of::<SockFprog>() as libc::socklen_t,
+            )
+        };
+        if bpf_rc != 0 {
+            eprintln!(
+                "qorpera-oci-init: SO_ATTACH_FILTER failed ({}); falling back to deadline recv",
+                std::io::Error::last_os_error()
             );
         }
-        set_recv_timeout(fd, Duration::from_millis(150));
+        set_recv_timeout(fd, DHCP_RECV_DEADLINE);
         let mut bind_addr: libc::sockaddr_ll = unsafe { mem::zeroed() };
         bind_addr.sll_family = libc::AF_PACKET as u16;
         bind_addr.sll_protocol = (libc::ETH_P_IP as u16).to_be();
@@ -392,7 +490,7 @@ mod linux_net {
     }
 
     enum RecvDhcpOutcome {
-        Reply(super::dhcp_proto::ParsedDhcp),
+        Reply(ParsedDhcp),
         Nak,
         Timeout,
     }
@@ -414,7 +512,13 @@ mod linux_net {
             }
             set_recv_timeout(fd, remaining);
             let n = unsafe { libc::recv(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
-            if n <= 0 {
+            if n < 0 {
+                if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                return RecvDhcpOutcome::Timeout;
+            }
+            if n == 0 {
                 return RecvDhcpOutcome::Timeout;
             }
             if let Some(payload) = extract_udp_dhcp_payload(&buf[..n as usize]) {
@@ -581,110 +685,124 @@ mod linux_net {
         result
     }
 
-    fn apply_lease(sock_fd: libc::c_int, ifname: &str, lease: &DhcpLease) {
-        let mut req = make_ifreq(ifname);
-        req.ifr_ifru.ifru_addr = make_sockaddr_in(lease.ip);
-        if unsafe { libc::ioctl(sock_fd, libc::SIOCSIFADDR as _, &mut req) } != 0 {
-            eprintln!("qorpera-oci-init: SIOCSIFADDR failed on {ifname}");
+    fn apply_lease(
+        sock_fd: libc::c_int,
+        ifname: &str,
+        lease: &DhcpLease,
+        previous: Option<&DhcpLease>,
+    ) {
+        let diff = compute_lease_apply_diff(previous, lease);
+        if diff.set_ip {
+            let mut req = make_ifreq(ifname);
+            req.ifr_ifru.ifru_addr = make_sockaddr_in(lease.ip);
+            if unsafe { libc::ioctl(sock_fd, libc::SIOCSIFADDR as _, &mut req) } != 0 {
+                eprintln!("qorpera-oci-init: SIOCSIFADDR failed on {ifname}");
+            }
         }
-
-        let mut mask_req = make_ifreq(ifname);
-        mask_req.ifr_ifru.ifru_netmask = make_sockaddr_in(lease.mask);
-        if unsafe { libc::ioctl(sock_fd, libc::SIOCSIFNETMASK as _, &mut mask_req) } != 0 {
-            eprintln!("qorpera-oci-init: SIOCSIFNETMASK failed on {ifname}");
+        if diff.set_mask {
+            let mut mask_req = make_ifreq(ifname);
+            mask_req.ifr_ifru.ifru_netmask = make_sockaddr_in(lease.mask);
+            if unsafe { libc::ioctl(sock_fd, libc::SIOCSIFNETMASK as _, &mut mask_req) } != 0 {
+                eprintln!("qorpera-oci-init: SIOCSIFNETMASK failed on {ifname}");
+            }
         }
-
-        if let Some(gw) = lease.router {
-            let mut rt: libc::rtentry = unsafe { mem::zeroed() };
-            rt.rt_dst = make_sockaddr_in(Ipv4Addr::UNSPECIFIED);
-            rt.rt_genmask = make_sockaddr_in(Ipv4Addr::UNSPECIFIED);
-            rt.rt_gateway = make_sockaddr_in(gw);
-            rt.rt_flags = (libc::RTF_UP | libc::RTF_GATEWAY) as u16;
-            let mut dev_bytes: Vec<libc::c_char> = ifname.bytes().map(|b| b as libc::c_char).collect();
-            dev_bytes.push(0);
-            rt.rt_dev = dev_bytes.as_mut_ptr();
-            if unsafe { libc::ioctl(sock_fd, libc::SIOCADDRT as _, &mut rt) } != 0 {
-                let mut del_rt: libc::rtentry = unsafe { mem::zeroed() };
-                del_rt.rt_dst = make_sockaddr_in(Ipv4Addr::UNSPECIFIED);
-                del_rt.rt_genmask = make_sockaddr_in(Ipv4Addr::UNSPECIFIED);
-                del_rt.rt_flags = libc::RTF_UP as u16;
-                del_rt.rt_dev = dev_bytes.as_mut_ptr();
-                let _ = unsafe { libc::ioctl(sock_fd, libc::SIOCDELRT as _, &mut del_rt) };
+        if diff.set_router {
+            if let Some(gw) = lease.router {
+                let mut rt: libc::rtentry = unsafe { mem::zeroed() };
+                rt.rt_dst = make_sockaddr_in(Ipv4Addr::UNSPECIFIED);
+                rt.rt_genmask = make_sockaddr_in(Ipv4Addr::UNSPECIFIED);
+                rt.rt_gateway = make_sockaddr_in(gw);
+                rt.rt_flags = (libc::RTF_UP | libc::RTF_GATEWAY) as u16;
+                let mut dev_bytes: Vec<libc::c_char> =
+                    ifname.bytes().map(|b| b as libc::c_char).collect();
+                dev_bytes.push(0);
+                rt.rt_dev = dev_bytes.as_mut_ptr();
                 if unsafe { libc::ioctl(sock_fd, libc::SIOCADDRT as _, &mut rt) } != 0 {
-                    eprintln!("qorpera-oci-init: SIOCADDRT failed for gw {gw} on {ifname}");
-                }
-            }
-        }
-
-        if !lease.dns.is_empty() {
-            let _ = fs::create_dir_all("/etc");
-            if fs::symlink_metadata("/etc/resolv.conf")
-                .map(|m| m.file_type().is_symlink())
-                .unwrap_or(false)
-            {
-                let _ = fs::remove_file("/etc/resolv.conf");
-            }
-            let mut content = String::new();
-            for ns in &lease.dns {
-                content.push_str(&format!("nameserver {ns}\n"));
-            }
-            let tmp = "/etc/.resolv.conf.tmp";
-            if fs::write(tmp, &content).is_ok() {
-                if fs::rename(tmp, "/etc/resolv.conf").is_err() {
-                    let _ = fs::remove_file(tmp);
-                    let _ = fs::write("/etc/resolv.conf", content);
-                }
-            }
-        }
-    }
-
-    fn spawn_dhcp_renewer(mac: [u8; 6], mut lease: DhcpLease) {
-        let _ = std::thread::Builder::new()
-            .name("dhcp-renew".to_string())
-            .spawn(move || {
-                let mut failed_attempts: u32 = 0;
-                loop {
-                    let sleep_secs = if failed_attempts == 0 {
-                        renewal_sleep_secs(lease.lease_time_sec)
-                    } else {
-                        renewal_retry_sleep_secs(failed_attempts)
-                    };
-                    std::thread::sleep(Duration::from_secs(sleep_secs));
-                    let next = renew_dhcp_lease("eth0", mac, &lease)
-                        .or_else(|| obtain_dhcp_lease("eth0", mac));
-                    if let Some(renewed) = next {
-                        let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
-                        if fd >= 0 {
-                            apply_lease(fd, "eth0", &renewed);
-                            unsafe {
-                                libc::close(fd);
-                            }
-                        }
-                        lease = renewed;
-                        failed_attempts = 0;
-                    } else {
-                        failed_attempts = failed_attempts.saturating_add(1);
+                    let mut del_rt: libc::rtentry = unsafe { mem::zeroed() };
+                    del_rt.rt_dst = make_sockaddr_in(Ipv4Addr::UNSPECIFIED);
+                    del_rt.rt_genmask = make_sockaddr_in(Ipv4Addr::UNSPECIFIED);
+                    del_rt.rt_flags = libc::RTF_UP as u16;
+                    del_rt.rt_dev = dev_bytes.as_mut_ptr();
+                    let _ = unsafe { libc::ioctl(sock_fd, libc::SIOCDELRT as _, &mut del_rt) };
+                    if unsafe { libc::ioctl(sock_fd, libc::SIOCADDRT as _, &mut rt) } != 0 {
+                        eprintln!("qorpera-oci-init: SIOCADDRT failed for gw {gw} on {ifname}");
                     }
                 }
-            });
+            }
+        }
+        if diff.write_dns {
+            if write_resolv_conf_atomic(Path::new("/etc/resolv.conf"), &lease.dns).is_err() {
+                let mut content = String::new();
+                for ns in &lease.dns {
+                    content.push_str(&format!("nameserver {ns}\n"));
+                }
+                let _ = fs::write("/etc/resolv.conf", content);
+            }
+        }
     }
 
-    pub fn configure_network() {
+    pub fn start_dhcp_renewer(config: Option<DhcpRenewerConfig>) {
+        let Some(DhcpRenewerConfig { mac, mut lease }) = config else {
+            return;
+        };
+        // WHY: Mask termination signals across thread spawn so the renewer inherits them blocked and signals always hit PID 1 main.
+        unsafe {
+            let mut block_set: libc::sigset_t = mem::zeroed();
+            let mut prev_set: libc::sigset_t = mem::zeroed();
+            libc::sigemptyset(&mut block_set);
+            libc::sigaddset(&mut block_set, libc::SIGTERM);
+            libc::sigaddset(&mut block_set, libc::SIGINT);
+            libc::sigaddset(&mut block_set, libc::SIGHUP);
+            let masked = libc::pthread_sigmask(libc::SIG_BLOCK, &block_set, &mut prev_set) == 0;
+            let _ = std::thread::Builder::new()
+                .name("dhcp-renew".to_string())
+                .spawn(move || {
+                    let mut failed_attempts: u32 = 0;
+                    loop {
+                        let sleep_secs = if failed_attempts == 0 {
+                            renewal_sleep_secs(lease.lease_time_sec)
+                        } else {
+                            renewal_retry_sleep_secs(failed_attempts)
+                        };
+                        std::thread::sleep(Duration::from_secs(sleep_secs));
+                        let next = renew_dhcp_lease("eth0", mac, &lease)
+                            .or_else(|| obtain_dhcp_lease("eth0", mac));
+                        if let Some(renewed) = next {
+                            let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0);
+                            if fd >= 0 {
+                                apply_lease(fd, "eth0", &renewed, Some(&lease));
+                                libc::close(fd);
+                            }
+                            lease = renewed;
+                            failed_attempts = 0;
+                        } else {
+                            failed_attempts = failed_attempts.saturating_add(1);
+                        }
+                    }
+                });
+            if masked {
+                libc::pthread_sigmask(libc::SIG_SETMASK, &prev_set, std::ptr::null_mut());
+            }
+        }
+    }
+
+    pub fn configure_network() -> Option<DhcpRenewerConfig> {
         let _ = fs::create_dir_all("/etc");
-        if !std::path::Path::new("/etc/hosts").exists() {
+        if !Path::new("/etc/hosts").exists() {
             let _ = fs::write("/etc/hosts", "127.0.0.1 localhost\n::1 localhost\n");
         }
 
         let sock_fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
         if sock_fd < 0 {
-            return;
+            return None;
         }
+        let mut renewer = None;
         let _ = bring_interface_up(sock_fd, "lo");
         if bring_interface_up(sock_fd, "eth0") {
             if let Some(mac) = get_mac(sock_fd, "eth0") {
                 if let Some(lease) = obtain_dhcp_lease("eth0", mac) {
-                    apply_lease(sock_fd, "eth0", &lease);
-                    spawn_dhcp_renewer(mac, lease);
+                    apply_lease(sock_fd, "eth0", &lease, None);
+                    renewer = Some(DhcpRenewerConfig { mac, lease });
                 } else {
                     eprintln!("qorpera-oci-init: dhcp lease on eth0 timed out; continuing");
                 }
@@ -693,12 +811,18 @@ mod linux_net {
         unsafe {
             libc::close(sock_fd);
         }
+        renewer
     }
 }
 
 #[cfg(not(target_os = "linux"))]
 mod linux_net {
-    pub fn configure_network() {}
+    pub struct DhcpRenewerConfig;
+    pub fn configure_network() -> Option<DhcpRenewerConfig> {
+        None
+    }
+    #[cfg(unix)]
+    pub fn start_dhcp_renewer(_config: Option<DhcpRenewerConfig>) {}
 }
 
 mod user_spec {
@@ -781,10 +905,14 @@ mod user_spec {
 
 #[cfg(unix)]
 mod unix_exec {
+    use super::dhcp_proto::build_child_env_additions;
+    use super::linux_net::{start_dhcp_renewer, DhcpRenewerConfig};
     use super::user_spec::resolve_user_spec_from;
     use super::OciInitSpec;
+    use std::collections::HashSet;
     use std::ffi::OsStr;
     use std::fs;
+    use std::mem;
     use std::os::unix::process::CommandExt;
     use std::process::{self, Command};
     use std::sync::atomic::{AtomicI32, Ordering};
@@ -793,16 +921,33 @@ mod unix_exec {
     static PENDING_SIGNAL: AtomicI32 = AtomicI32::new(0);
 
     extern "C" fn handle_signal(sig: libc::c_int) {
-        PENDING_SIGNAL.store(sig, Ordering::SeqCst);
         let pid = CHILD_PID.load(Ordering::SeqCst);
         if pid > 0 {
             unsafe {
                 libc::kill(pid, sig);
             }
+        } else {
+            PENDING_SIGNAL.store(sig, Ordering::SeqCst);
         }
     }
 
-    pub fn run_child(spec: &OciInitSpec, argv: &[String], workdir: &str) -> ! {
+    fn install_signal_handler(sig: libc::c_int) {
+        unsafe {
+            let mut sa: libc::sigaction = mem::zeroed();
+            sa.sa_sigaction = handle_signal as *const () as libc::sighandler_t;
+            libc::sigemptyset(&mut sa.sa_mask);
+            sa.sa_flags = 0;
+            libc::sigaction(sig, &sa, std::ptr::null_mut());
+        }
+    }
+
+    pub fn run_child(
+        spec: &OciInitSpec,
+        argv: &[String],
+        workdir: &str,
+        existing_env_keys: &HashSet<String>,
+        renewer_cfg: Option<DhcpRenewerConfig>,
+    ) -> ! {
         let passwd_text = fs::read_to_string("/etc/passwd").ok();
         let group_text = fs::read_to_string("/etc/group").ok();
         let creds = match resolve_user_spec_from(
@@ -816,21 +961,21 @@ mod unix_exec {
                 process::exit(126);
             }
         };
-        if let Some((_, _, Some(ref home))) = creds {
-            if std::env::var_os("HOME").is_none() {
-                std::env::set_var("HOME", home);
-            }
-        }
+        let home_fallback = creds.as_ref().and_then(|(_, _, home)| home.as_deref());
+        let env_additions =
+            build_child_env_additions(&spec.env, existing_env_keys, home_fallback);
 
-        unsafe {
-            libc::signal(libc::SIGTERM, handle_signal as *const () as libc::sighandler_t);
-            libc::signal(libc::SIGINT, handle_signal as *const () as libc::sighandler_t);
-            libc::signal(libc::SIGHUP, handle_signal as *const () as libc::sighandler_t);
-        }
+        install_signal_handler(libc::SIGTERM);
+        install_signal_handler(libc::SIGINT);
+        install_signal_handler(libc::SIGHUP);
+        start_dhcp_renewer(renewer_cfg);
 
         let mut cmd = Command::new(OsStr::new(&argv[0]));
         cmd.args(&argv[1..]);
         cmd.current_dir(workdir);
+        for (k, v) in &env_additions {
+            cmd.env(k, v);
+        }
         if let Some((uid, gid, _)) = creds {
             unsafe {
                 cmd.pre_exec(move || {
@@ -884,12 +1029,6 @@ mod unix_exec {
             if waited < 0 {
                 let err = std::io::Error::last_os_error();
                 if err.raw_os_error() == Some(libc::EINTR) {
-                    let sig = PENDING_SIGNAL.swap(0, Ordering::SeqCst);
-                    if sig != 0 {
-                        unsafe {
-                            libc::kill(child_pid, sig);
-                        }
-                    }
                     continue;
                 }
                 if err.raw_os_error() == Some(libc::ECHILD) {
@@ -902,7 +1041,7 @@ mod unix_exec {
 }
 
 fn main() {
-    linux_net::configure_network();
+    let renewer_cfg = linux_net::configure_network();
 
     let raw = match fs::read_to_string("/etc/qorpera-oci-init.json") {
         Ok(s) => s,
@@ -919,19 +1058,9 @@ fn main() {
         }
     };
 
-    for kv in &spec.env {
-        if let Some((k, v)) = kv.split_once('=') {
-            if !k.is_empty() && env::var_os(k).is_none() {
-                env::set_var(k, v);
-            }
-        }
-    }
-    if env::var_os("PATH").is_none() {
-        env::set_var(
-            "PATH",
-            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-        );
-    }
+    let existing_env_keys: std::collections::HashSet<String> = env::vars_os()
+        .filter_map(|(k, _)| k.into_string().ok())
+        .collect();
 
     let mut argv = Vec::with_capacity(spec.entrypoint.len() + spec.cmd.len());
     argv.extend(spec.entrypoint.iter().cloned());
@@ -948,13 +1077,18 @@ fn main() {
     };
 
     #[cfg(unix)]
-    unix_exec::run_child(&spec, &argv, workdir);
+    unix_exec::run_child(&spec, &argv, workdir, &existing_env_keys, renewer_cfg);
 
     #[cfg(not(unix))]
     {
-        let status = Command::new(&argv[0])
-            .args(&argv[1..])
-            .current_dir(workdir)
+        let _ = renewer_cfg;
+        let additions = dhcp_proto::build_child_env_additions(&spec.env, &existing_env_keys, None);
+        let mut cmd = Command::new(&argv[0]);
+        cmd.args(&argv[1..]).current_dir(workdir);
+        for (k, v) in &additions {
+            cmd.env(k, v);
+        }
+        let status = cmd
             .status()
             .map(|s| s.code().unwrap_or(1))
             .unwrap_or(127);
@@ -1038,6 +1172,150 @@ mod tests {
         );
         assert!(resolve_user_spec_from("ghost", Some(passwd), Some(group)).is_err());
         assert!(resolve_user_spec_from("node:missinggrp", Some(passwd), Some(group)).is_err());
+    }
+
+    fn eval_cbpf(prog: &[SockFilter], pkt: &[u8]) -> u32 {
+        let mut a: u32 = 0;
+        let mut x: u32 = 0;
+        let mut pc: usize = 0;
+        while pc < prog.len() {
+            let ins = prog[pc];
+            match ins.code {
+                0x30 => {
+                    let off = ins.k as usize;
+                    if off >= pkt.len() {
+                        return 0;
+                    }
+                    a = pkt[off] as u32;
+                    pc += 1;
+                }
+                0x28 => {
+                    let off = ins.k as usize;
+                    if off + 2 > pkt.len() {
+                        return 0;
+                    }
+                    a = u16::from_be_bytes([pkt[off], pkt[off + 1]]) as u32;
+                    pc += 1;
+                }
+                0x48 => {
+                    let off = (x as usize).saturating_add(ins.k as usize);
+                    if off + 2 > pkt.len() {
+                        return 0;
+                    }
+                    a = u16::from_be_bytes([pkt[off], pkt[off + 1]]) as u32;
+                    pc += 1;
+                }
+                0xb1 => {
+                    let off = ins.k as usize;
+                    if off >= pkt.len() {
+                        return 0;
+                    }
+                    x = ((pkt[off] & 0x0f) as u32) * 4;
+                    pc += 1;
+                }
+                0x54 => {
+                    a &= ins.k;
+                    pc += 1;
+                }
+                0x15 => {
+                    pc += 1 + if a == ins.k { ins.jt as usize } else { ins.jf as usize };
+                }
+                0x45 => {
+                    pc += 1 + if (a & ins.k) != 0 { ins.jt as usize } else { ins.jf as usize };
+                }
+                0x06 => return ins.k,
+                other => panic!("unexpected bpf opcode 0x{other:x}"),
+            }
+        }
+        0
+    }
+
+    #[test]
+    fn dhcp_bpf_matches_only_unfragmented_ipv4_udp_dst_68() {
+        let mut valid = vec![0u8; 28];
+        valid[0] = 0x45;
+        valid[9] = 17;
+        valid[20..22].copy_from_slice(&67u16.to_be_bytes());
+        valid[22..24].copy_from_slice(&68u16.to_be_bytes());
+        assert!(eval_cbpf(&DHCP_UDP68_BPF, &valid) > 0);
+
+        let mut with_opts = vec![0u8; 32];
+        with_opts[0] = 0x46;
+        with_opts[9] = 17;
+        with_opts[26..28].copy_from_slice(&68u16.to_be_bytes());
+        assert!(eval_cbpf(&DHCP_UDP68_BPF, &with_opts) > 0);
+
+        let mut wrong_port = valid.clone();
+        wrong_port[22..24].copy_from_slice(&53u16.to_be_bytes());
+        assert_eq!(eval_cbpf(&DHCP_UDP68_BPF, &wrong_port), 0);
+
+        let mut tcp = valid.clone();
+        tcp[9] = 6;
+        assert_eq!(eval_cbpf(&DHCP_UDP68_BPF, &tcp), 0);
+
+        let mut fragment = valid.clone();
+        fragment[6..8].copy_from_slice(&0x0001u16.to_be_bytes());
+        assert_eq!(eval_cbpf(&DHCP_UDP68_BPF, &fragment), 0);
+
+        let mut ipv6 = valid.clone();
+        ipv6[0] = 0x60;
+        assert_eq!(eval_cbpf(&DHCP_UDP68_BPF, &ipv6), 0);
+
+        assert_eq!(eval_cbpf(&DHCP_UDP68_BPF, &valid[..10]), 0);
+    }
+
+    #[test]
+    fn lease_apply_diff_skips_unchanged_fields_and_writes_resolv_atomically() {
+        let lease1 = DhcpLease {
+            ip: Ipv4Addr::new(10, 209, 0, 10),
+            mask: Ipv4Addr::new(255, 255, 255, 0),
+            router: Some(Ipv4Addr::new(10, 209, 0, 1)),
+            server_id: Some(Ipv4Addr::new(10, 209, 0, 1)),
+            dns: vec![Ipv4Addr::new(10, 209, 0, 1)],
+            lease_time_sec: 3600,
+        };
+        let initial = compute_lease_apply_diff(None, &lease1);
+        assert!(initial.set_ip && initial.set_mask && initial.set_router && initial.write_dns);
+
+        let same = compute_lease_apply_diff(Some(&lease1), &lease1);
+        assert!(!same.set_ip && !same.set_mask && !same.set_router && !same.write_dns);
+
+        let mut dns_changed = lease1.clone();
+        dns_changed.dns = vec![Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8)];
+        let dns_diff = compute_lease_apply_diff(Some(&lease1), &dns_changed);
+        assert!(!dns_diff.set_ip && !dns_diff.set_mask && !dns_diff.set_router && dns_diff.write_dns);
+
+        let dir = std::env::temp_dir().join(format!("qorpera-resolv-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("resolv.conf");
+        write_resolv_conf_atomic(&target, &dns_changed.dns).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "nameserver 1.1.1.1\nnameserver 8.8.8.8\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_child_env_additions_preserves_existing_and_adds_defaults() {
+        let mut existing = std::collections::HashSet::new();
+        existing.insert("EXISTING".to_string());
+        let spec_env = vec![
+            "EXISTING=ignored".to_string(),
+            "APP_ENV=prod".to_string(),
+            "APP_ENV=duplicate".to_string(),
+            "=emptykey".to_string(),
+        ];
+        let added = build_child_env_additions(&spec_env, &existing, Some("/home/node"));
+        assert_eq!(
+            added,
+            vec![
+                ("APP_ENV".to_string(), "prod".to_string()),
+                ("PATH".to_string(), DEFAULT_PATH.to_string()),
+                ("HOME".to_string(), "/home/node".to_string()),
+            ]
+        );
     }
 
     #[test]

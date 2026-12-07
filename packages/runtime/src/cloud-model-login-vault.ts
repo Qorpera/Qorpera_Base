@@ -13,36 +13,21 @@ import type {
 	CloudSecretKeyring,
 	CloudSecretMemberEnvelopeIdentity,
 } from "./cloud-secret-crypto.ts";
+import { cloudVaultDatabaseBusy } from "./cloud-vault-database-failure.ts";
 import { chatGptPlanAccountIdentity, nativeProviderAccountIdentity } from "./native-provider-account.ts";
-
-/**
- * Model logins in the vault (Stateless Compute step 1).
- *
- * The broker keeps each member's Codex login (`auth.json`) as immutable, envelope-encrypted
- * versions. A live run receives a copy without the renewal token: it can use the login but
- * never renew it, and it never writes a login back. Only the vault renews, one renewal at a
- * time per login (a lock row the database hands to one caller), through a renewer that runs
- * the official Codex. Refresh tokens are single use, so a second renewer could revoke the
- * login; the lock is what prevents that.
- *
- * A ChatGPT plan login (Sign in with ChatGPT, built switched off) is kept the same way under the same
- * lock. The vault renews it itself with OpenAI's token endpoint (no Codex), hands a run only its access
- * token, and ends it at OpenAI once nothing uses it.
- *
- * An account login (founder, 3 November 2026) is a member's Codex login kept once by the shared vault and used in
- * every company of the member that the vault serves: the run's answer names its member, the vault opens it with that
- * member's key, and only the shared vault's own calls (its principal) save or give back its renewal.
- */
 
 const SHA = /^[0-9a-f]{64}$/;
 const KEY_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const JWT = /^[A-Za-z0-9_-]+\.([A-Za-z0-9_-]+)\.[A-Za-z0-9_-]*$/;
 const MAX_AUTH_JSON_BYTES = 32 * 1024;
-/** The renewer gets at most this long, inside the broker route's minute. */
 const RENEWAL_BUDGET_MS = 35_000;
-/** Saving a renewed version or giving the lock back gets its own deadline. */
 const SAVE_DEADLINE_MS = 15_000;
-/** The one envelope field that holds a login. */
+const DEFAULT_BUSY_COMMIT_RETRY_DELAYS_MS: readonly number[] = [250, 1_000, 2_500, 5_000];
+
+function jitteredDelayMs(baseMs: number): number {
+	if (baseMs <= 0) return 0;
+	return Math.max(1, Math.round(baseMs * (0.75 + Math.random() * 0.5)));
+}
 export const MODEL_LOGIN_FIELD = "codex_auth_json";
 const BINDING_KEYS = [
 	"assignmentId",
@@ -54,7 +39,6 @@ const BINDING_KEYS = [
 	"runnerId",
 ] as const;
 
-/** A live run's exact native lease, as the host received it. */
 export interface ModelLoginRunBinding {
 	readonly leaseId: string;
 	readonly runId: string;
@@ -67,12 +51,9 @@ export interface ModelLoginRunBinding {
 
 export interface ModelLoginIssueRequest {
 	readonly binding: ModelLoginRunBinding;
-	/** The version the host already holds; null at run start. */
 	readonly knownVersion: number | null;
 }
 
-/** What a run's host receives for a Codex login. `authJson` is null when the host already holds
- * `version`. Exactly these keys: hosts parse them strictly. */
 export interface ModelLoginCodexIssue {
 	readonly schema: "qorpera.model-login/v1";
 	readonly version: number;
@@ -80,8 +61,6 @@ export interface ModelLoginCodexIssue {
 	readonly authJson: string | null;
 }
 
-/** What a run's host receives for a ChatGPT plan login: the access token alone (null when the host
- * already holds `version`), never the refresh token. */
 export interface ModelLoginPlanIssue {
 	readonly schema: "qorpera.model-login/v1";
 	readonly loginKind: "chatgpt_plan";
@@ -116,21 +95,17 @@ export interface ModelLoginAuthority {
 		release: { loginId: string; token: string; baseVersion: number; permanent: boolean; reason: string },
 		signal: AbortSignal,
 	): Promise<unknown>;
-	/** Takes the renewal lock of this broker's most urgent idle login, with its current version. */
 	takeIdleModelLoginRenewal(signal: AbortSignal): Promise<unknown>;
-	/** This broker's logins with no recorded ChatGPT account yet, with their current versions. */
 	listModelLoginsWithoutAccount(signal: AbortSignal): Promise<unknown>;
 	recordModelLoginAccount(
 		account: { loginId: string; accountIdentity: string },
 		signal: AbortSignal,
 	): Promise<unknown>;
-	/** One pass switching off members' old node logins that a vault login of the same account replaced. */
 	switchOffReplacedNodeLogins(signal: AbortSignal): Promise<unknown>;
 	commitChatGptPlanRenewal(
 		renewal: Parameters<ModelLoginAuthority["commitModelLoginRenewal"]>[0] & { renewNotBefore: string | null },
 		signal: AbortSignal,
 	): Promise<unknown>;
-	/** Takes, under its renewal lock, one plan login nothing uses any longer, with its current version. */
 	takeChatGptPlanRevocation(signal: AbortSignal): Promise<unknown>;
 	finishChatGptPlanRevocation(
 		revocation: { loginId: string; token: string; baseVersion: number },
@@ -138,8 +113,6 @@ export interface ModelLoginAuthority {
 	): Promise<unknown>;
 }
 
-/** The shared vault's own side of account logins (its principal): their renewals, the idle pass, their accounts and
- * the switch-off of the logins they replaced. */
 export interface AccountModelLoginAuthority {
 	commitAccountModelLoginRenewal(
 		renewal: Parameters<ModelLoginAuthority["commitModelLoginRenewal"]>[0],
@@ -149,26 +122,21 @@ export interface AccountModelLoginAuthority {
 		release: Parameters<ModelLoginAuthority["releaseModelLoginRenewal"]>[0],
 		signal: AbortSignal,
 	): Promise<unknown>;
-	/** Takes the renewal lock of the vault's most urgent idle account login that is still used somewhere. */
 	takeIdleAccountModelLoginRenewal(signal: AbortSignal): Promise<unknown>;
 	listAccountModelLoginsWithoutAccount(signal: AbortSignal): Promise<unknown>;
 	recordAccountModelLoginAccount(
 		account: { loginId: string; accountIdentity: string },
 		signal: AbortSignal,
 	): Promise<unknown>;
-	/** One pass switching off members' older logins of the same account in the companies an account login is linked into. */
 	switchOffReplacedByAccountLogins(signal: AbortSignal): Promise<unknown>;
 }
 
-/** What one switch-off pass did: old node logins switched off, still in use, or not movable yet. */
 export interface ModelLoginSwitchOff {
 	readonly switchedOff: number;
 	readonly waiting: number;
 	readonly refused: number;
 }
 
-/** Runs the official Codex against a full login to renew it. `refused` means the provider
- * rejected the renewal token (the member must sign in again); `transient` may be retried. */
 export type ModelLoginRenewal =
 	| { readonly outcome: "renewed"; readonly authJson: string }
 	| { readonly outcome: "refused" | "transient"; readonly reason: string };
@@ -180,10 +148,8 @@ export interface ModelLoginRenewer {
 interface IssueResult {
 	loginId: string;
 	loginKind: "codex" | "chatgpt_plan";
-	/** A company login's company and identity; a run's account login names the run's company and identity too. */
 	companyId?: string;
 	computeIdentityId?: string;
-	/** An account login's member: the vault opens it with that member's key. */
 	ownerUserId?: string;
 	version: number;
 	accessExpiresAt: string;
@@ -193,20 +159,17 @@ interface IssueResult {
 }
 
 interface CodexLogin {
-	/** The whole login, renewal token included. Never leaves the vault. */
 	readonly text: string;
 	readonly accountId: string;
 	readonly accessIssuedAt: string;
 	readonly accessExpiresAt: string;
 }
 
-/** A stored login opened: the envelope's one field says which kind it is. */
 type OpenedLogin =
 	| { readonly kind: "codex"; readonly codex: CodexLogin }
 	| { readonly kind: "chatgpt_plan"; readonly plan: ChatGptPlanLogin };
 
 function loginKind(value: unknown): "codex" | "chatgpt_plan" {
-	// A database before plan logins names no kind: every login was a Codex login.
 	if (value === undefined || value === "codex") return "codex";
 	if (value === "chatgpt_plan") return value;
 	throw new Error("Model login kind is invalid");
@@ -246,12 +209,9 @@ function jwtClaims(token: string): Record<string, unknown> {
 	);
 }
 
-/** The only fields a stored login may carry (Codex 0.155.1 `auth.json` for a ChatGPT login);
- * anything else, such as an agent identity record, is refused rather than handed on. */
 const LOGIN_FIELDS = new Set(["auth_mode", "OPENAI_API_KEY", "tokens", "last_refresh"]);
 const TOKEN_FIELDS = new Set(["id_token", "access_token", "refresh_token", "account_id"]);
 
-/** Reads a stored Codex ChatGPT login. Its pass times come from the access token itself. */
 export function parseCodexLogin(text: string): CodexLogin {
 	if (Buffer.byteLength(text, "utf8") > MAX_AUTH_JSON_BYTES) throw new Error("Codex login is too large");
 	const login = parseRecord(JSON.parse(text), "Codex login");
@@ -285,9 +245,6 @@ export function parseCodexLogin(text: string): CodexLogin {
 	});
 }
 
-/** The copy a run receives: the login's known fields with an empty renewal token. Codex then
- * uses the pass and, near its end, re-reads the file (which the host keeps fresh) instead of
- * renewing. */
 export function accessOnlyCodexLogin(text: string): string {
 	parseCodexLogin(text);
 	const login = JSON.parse(text) as {
@@ -312,7 +269,6 @@ export function accessOnlyCodexLogin(text: string): string {
 	)}\n`;
 }
 
-/** A stored version's envelope, checked against its digest. */
 function parseEnvelope(input: Record<string, unknown>): { keyId: string; bytes: Uint8Array } {
 	if (
 		typeof input.encryptedEnvelopeBase64 !== "string" ||
@@ -331,7 +287,6 @@ function parseEnvelope(input: Record<string, unknown>): { keyId: string; bytes: 
 	return { keyId: input.keyId, bytes };
 }
 
-/** The renewal lock a caller was handed, taken on exactly the version it names. */
 function parseRenewal(value: unknown, versionNumber: number): NonNullable<IssueResult["renewal"]> {
 	const renewal = parseRecord(value, "Model login renewal");
 	if (typeof renewal.keyId !== "string" || !KEY_ID.test(renewal.keyId))
@@ -360,7 +315,6 @@ function parseIssue(value: unknown, binding: ModelLoginRunBinding, knownVersion:
 	};
 	if (result.computeIdentityId !== binding.computeIdentityId) throw new Error("Model login names another identity");
 	if (input.scope !== undefined) {
-		// An account login (20260930548000): a Codex login of one member, opened with that member's key.
 		if (input.scope !== "account" || result.loginKind !== "codex") throw new Error("Model login issue is invalid");
 		result.ownerUserId = parseUuid(input.ownerUserId, "Model login member");
 	} else if (input.ownerUserId !== undefined) throw new Error("Model login issue is invalid");
@@ -376,7 +330,6 @@ function parseIssue(value: unknown, binding: ModelLoginRunBinding, knownVersion:
 	return result;
 }
 
-/** An idle login the vault took to renew, or null when none is due. */
 function parseIdleRenewal(value: unknown): IssueResult | null {
 	const input = parseRecord(value, "Model login idle renewal");
 	if (input.schema !== "qorpera.model-login-idle-renewal/v1") throw new Error("Model login idle renewal is invalid");
@@ -398,7 +351,6 @@ function parseIdleRenewal(value: unknown): IssueResult | null {
 	return result;
 }
 
-/** The shared vault's idle account login, or null when none is due. */
 function parseIdleAccountRenewal(value: unknown): IssueResult | null {
 	const input = parseRecord(value, "Account model login idle renewal");
 	if (input.schema !== "qorpera.account-model-login-idle-renewal/v1")
@@ -421,11 +373,8 @@ function parseIdleAccountRenewal(value: unknown): IssueResult | null {
 	return result;
 }
 
-/** Whose login an envelope holds: a company login's company, Compute Identity and login, or an account login's
- * member and login. */
 type LoginOwner = Pick<IssueResult, "loginId" | "companyId" | "computeIdentityId" | "ownerUserId">;
 
-/** The envelope identity of a company login; an account login has a member identity instead. */
 function sealedIdentity(
 	owner: LoginOwner,
 	versionNumber: number,
@@ -448,21 +397,20 @@ function sealedIdentity(
 
 export class CloudModelLoginVault {
 	readonly #authority: ModelLoginAuthority | undefined;
-	/** The shared vault's own calls for account logins; absent, an account login is never handed out here. */
 	readonly #account: AccountModelLoginAuthority | undefined;
 	readonly #keys: CloudSecretKeyring;
 	readonly #renewer: ModelLoginRenewer | undefined;
 
-	/** OpenAI's side of ChatGPT plan logins; absent (no plan client configured), none is renewed or ended. */
 	readonly #plan: ChatGptPlanOAuth | undefined;
+	readonly #commitRetryDelaysMs: readonly number[];
 
 	constructor(options: {
-		/** A company's broker authority; absent for the shared vault's own account pass. */
 		authority?: ModelLoginAuthority;
 		accountAuthority?: AccountModelLoginAuthority;
 		keyring: CloudSecretKeyring;
 		renewer?: ModelLoginRenewer;
 		chatGptPlan?: ChatGptPlanOAuth;
+		commitRetryDelaysMs?: readonly number[];
 	}) {
 		if (!options.authority && !options.accountAuthority) throw new Error("Model login vault needs an authority");
 		this.#authority = options.authority;
@@ -470,6 +418,7 @@ export class CloudModelLoginVault {
 		this.#keys = options.keyring;
 		this.#renewer = options.renewer;
 		this.#plan = options.chatGptPlan;
+		this.#commitRetryDelaysMs = options.commitRetryDelaysMs ?? DEFAULT_BUSY_COMMIT_RETRY_DELAYS_MS;
 	}
 
 	get #company(): ModelLoginAuthority {
@@ -477,13 +426,9 @@ export class CloudModelLoginVault {
 		return this.#authority;
 	}
 
-	/** Hands a live run its login: the current version, renewed first when it is due and this call
-	 * wins the renewal lock. Never the renewal token. */
 	async issue(request: ModelLoginIssueRequest, signal: AbortSignal): Promise<ModelLoginIssue> {
 		const binding = parseModelLoginRunBinding(request.binding);
 		const knownVersion = request.knownVersion === null ? null : version(request.knownVersion, "Known login version");
-		// The database decides whether the login is due; a lock this vault cannot use for the login's kind
-		// is given back at once.
 		const canRenew = this.#renewer !== undefined || this.#plan !== undefined;
 		const answer = await this.#company.issueModelLogin(binding, knownVersion, canRenew, signal);
 		let issue: IssueResult;
@@ -542,16 +487,11 @@ export class CloudModelLoginVault {
 		};
 	}
 
-	/** Renews this broker's most urgent idle login: a Codex login past half its pass that no starting
-	 * run renewed, or a plan login whose tokens are a week old. It takes the same lock and saves the same
-	 * way as a run's renewal. `none` when no login is due, or when this vault renews nothing. */
 	async renewIdle(signal: AbortSignal): Promise<"renewed" | "failed" | "none"> {
 		if (!this.#renewer && !this.#plan) return "none";
 		return this.#renewTaken(await this.#company.takeIdleModelLoginRenewal(signal), parseIdleRenewal);
 	}
 
-	/** The shared vault's one idle pass over its account logins: renews the most urgent idle account login still used
-	 * in some company, under the same lock a run's renewal takes. `none` when none is due or nothing renews here. */
 	async renewIdleAccount(signal: AbortSignal): Promise<"renewed" | "failed" | "none"> {
 		const account = this.#account;
 		if (!account || !this.#renewer) return "none";
@@ -585,9 +525,6 @@ export class CloudModelLoginVault {
 		return renewed && renewed.version > issue.version ? "renewed" : "failed";
 	}
 
-	/** Ends one plan login nothing uses any longer (its member disconnected or left) at OpenAI, then marks
-	 * it revoked. `none` when there is none, or when this vault has no plan client; `failed` leaves the
-	 * login to a later pass (its lock lapses). */
 	async revokeUnused(signal: AbortSignal): Promise<"revoked" | "failed" | "none"> {
 		const plan = this.#plan;
 		if (!plan) return "none";
@@ -633,11 +570,6 @@ export class CloudModelLoginVault {
 		return "revoked";
 	}
 
-	/** Records the ChatGPT account of each login this broker keeps that has none yet, read from its
-	 * current version: a Codex login's account (the digest nodes and the vault record for usage), a plan
-	 * login's verified OpenAI subject (20260930059000), so a member who signs in again with the same one
-	 * keeps what they started. Returns how many it recorded; a login it cannot read is tried again at the
-	 * next pass. */
 	async recordAccounts(signal: AbortSignal): Promise<number> {
 		const input = parseRecord(await this.#company.listModelLoginsWithoutAccount(signal), "Model login accounts");
 		if (input.schema !== "qorpera.model-login-accounts/v1" || !Array.isArray(input.logins) || input.logins.length > 8)
@@ -666,8 +598,6 @@ export class CloudModelLoginVault {
 		return recorded;
 	}
 
-	/** The shared vault's account logins with no recorded ChatGPT account yet, as recordAccounts does for a company's
-	 * logins: the switch-off pass pairs a member's older logins of the same account with them. */
 	async recordAccountLogins(signal: AbortSignal): Promise<number> {
 		const account = this.#account;
 		if (!account) return 0;
@@ -702,13 +632,10 @@ export class CloudModelLoginVault {
 		return recorded;
 	}
 
-	/** One pass switching off members' old node logins that a vault login of the same ChatGPT account
-	 * replaced (the database moves their pins first and waits for their work to finish). */
 	async switchOffReplacedNodeLogins(signal: AbortSignal): Promise<ModelLoginSwitchOff> {
 		return parseSwitchOff(await this.#company.switchOffReplacedNodeLogins(signal));
 	}
 
-	/** The same pass for account logins, across the companies the shared vault serves. */
 	async switchOffReplacedByAccountLogins(signal: AbortSignal): Promise<ModelLoginSwitchOff> {
 		const account = this.#account;
 		if (!account) return { switchedOff: 0, waiting: 0, refused: 0 };
@@ -746,30 +673,52 @@ export class CloudModelLoginVault {
 			: this.#keys.seal(fields, identity.company);
 	}
 
-	/** Whether this vault can seal the login's next version under the lock's key: an account login needs the shared
-	 * vault's master key (its member's key is derived from it). */
 	#canSeal(owner: LoginOwner, keyId: string): boolean {
 		return owner.ownerUserId !== undefined ? this.#keys.hasMemberKey(keyId) : this.#keys.has(keyId);
 	}
 
-	/** Renews under the lock this call holds. Every way out gives the lock back: a refused
-	 * renewal, or one the provider made but the vault could not save (its old renewal token is
-	 * spent), also marks the login for a new sign-in. This run keeps the newest pass it has. */
+	async #commitWithRetry(
+		expectedVersion: number,
+		commit: (signal: AbortSignal) => Promise<unknown>,
+	): Promise<boolean> {
+		const busyDelays = this.#commitRetryDelaysMs;
+		const maxNonBusyAttempts = 3;
+		const maxBusyAttempts = busyDelays.length + 1;
+		let sawBusy = false;
+		for (let attempt = 0; ; attempt += 1) {
+			try {
+				const saved = parseRecord(
+					await withAbortScopes([], (signal) => commit(signal), SAVE_DEADLINE_MS),
+					"Model login renewal",
+				);
+				if (saved.schema !== "qorpera.model-login-renewal/v1" || saved.version !== expectedVersion)
+					throw new Error("Model login renewal was not saved");
+				return true;
+			} catch (error) {
+				const busy = cloudVaultDatabaseBusy(error);
+				if (busy) sawBusy = true;
+				const maxAttempts = sawBusy ? maxBusyAttempts : maxNonBusyAttempts;
+				if (attempt + 1 >= maxAttempts) return false;
+				if (busy) {
+					const delayMs = jitteredDelayMs(busyDelays[Math.min(attempt, busyDelays.length - 1)] ?? 0);
+					if (delayMs > 0) await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
+				}
+			}
+		}
+	}
+
 	async #renew(
 		issue: IssueResult,
 		renewal: NonNullable<IssueResult["renewal"]>,
 		current: CodexLogin,
 	): Promise<{ login: CodexLogin; version: number } | undefined> {
 		const renewer = this.#renewer;
-		// A key the broker cannot seal with would strand a renewal the provider already made.
 		if (!renewer || !this.#canSeal(issue, renewal.keyId)) {
 			await this.#release(issue, renewal, false, renewer ? "renewal_key_unavailable" : "renewer_unavailable");
 			return undefined;
 		}
 		let result: ModelLoginRenewal;
 		try {
-			// Once asked, a renewal runs to its own budget whatever the caller does: the provider may
-			// already have spent the old token, and only this call can save the new one.
 			result = await withAbortScopes([], (deadline) => renewer.renew(current.text, deadline), RENEWAL_BUDGET_MS);
 		} catch {
 			result = { outcome: "transient", reason: "renewer_failed" };
@@ -791,10 +740,6 @@ export class CloudModelLoginVault {
 			return undefined;
 		}
 		const next = renewal.baseVersion + 1;
-		// The provider has already spent the old renewal token: this version is the only copy of
-		// the new one. Saving has its own deadline, apart from the caller's, and a repeated save
-		// after a lost answer finds its version saved. If it is still not saved, this run keeps
-		// the new pass and the login asks for a new sign-in.
 		try {
 			const envelope = this.#seal(issue, { [MODEL_LOGIN_FIELD]: renewed.text }, next, renewal.keyId);
 			const envelopeSha256 = createHash("sha256").update(envelope).digest("hex");
@@ -808,28 +753,17 @@ export class CloudModelLoginVault {
 				accessIssuedAt: renewed.accessIssuedAt,
 				accessExpiresAt: renewed.accessExpiresAt,
 			};
-			for (let attempt = 0; attempt < 3; attempt += 1) {
-				try {
-					const saved = parseRecord(
-						await withAbortScopes(
-							[],
-							(signal) =>
-								issue.ownerUserId !== undefined
-									? this.#accountAuthority.commitAccountModelLoginRenewal(commit, signal)
-									: this.#company.commitModelLoginRenewal(commit, signal),
-							SAVE_DEADLINE_MS,
-						),
-						"Model login renewal",
-					);
-					if (saved.schema !== "qorpera.model-login-renewal/v1" || saved.version !== next)
-						throw new Error("Model login renewal was not saved");
-					return { login: renewed, version: next };
-				} catch {
-					// Try again: the database answer may have been lost after the save.
-				}
+			if (
+				await this.#commitWithRetry(next, (signal) =>
+					issue.ownerUserId !== undefined
+						? this.#accountAuthority.commitAccountModelLoginRenewal(commit, signal)
+						: this.#company.commitModelLoginRenewal(commit, signal),
+				)
+			) {
+				return { login: renewed, version: next };
 			}
 		} catch {
-			// Sealing failed: fall through to give the lock back.
+			// WHY: sealing failure falls through to release the renewal lock.
 		}
 		await this.#release(issue, renewal, true, "renewal_unsaved");
 		return { login: renewed, version: renewal.baseVersion };
@@ -840,29 +774,22 @@ export class CloudModelLoginVault {
 		return this.#account;
 	}
 
-	/** Renews a plan login under the lock this call holds, with OpenAI's token endpoint. As with a Codex
-	 * login, every way out gives the lock back, and a renewal OpenAI made but the vault could not save (the
-	 * old refresh token is spent) marks the login for a new sign-in; this run keeps the newest pass. */
 	async #renewPlan(
 		issue: IssueResult,
 		renewal: NonNullable<IssueResult["renewal"]>,
 		current: ChatGptPlanLogin,
 	): Promise<{ login: ChatGptPlanLogin; version: number } | undefined> {
 		const plan = this.#plan;
-		// A plan login is a company login only.
 		if (!plan || issue.ownerUserId !== undefined || !this.#keys.has(renewal.keyId)) {
 			await this.#release(issue, renewal, false, plan ? "renewal_key_unavailable" : "renewer_unavailable");
 			return undefined;
 		}
-		// Once asked, a renewal runs to its own budget whatever the caller does.
 		const result = await withAbortScopes([], (deadline) => plan.refresh(current, deadline), RENEWAL_BUDGET_MS);
 		if (result.outcome !== "renewed") {
 			await this.#release(issue, renewal, result.outcome === "refused", result.reason);
 			return undefined;
 		}
 		const renewed = result.login;
-		// OpenAI already spent the old refresh token: a pass the database would refuse (not later than the one
-		// it holds) cannot be saved, so the login asks for a new sign-in and the new token is ended.
 		if (Date.parse(renewed.accessExpiresAt) <= Date.parse(current.accessExpiresAt)) {
 			await withAbortScopes([], (deadline) => plan.revoke(renewed.refreshToken, deadline), SAVE_DEADLINE_MS).catch(
 				() => undefined,
@@ -879,46 +806,29 @@ export class CloudModelLoginVault {
 				renewal.keyId,
 			);
 			const envelopeSha256 = createHash("sha256").update(envelope).digest("hex");
-			for (let attempt = 0; attempt < 3; attempt += 1) {
-				try {
-					const saved = parseRecord(
-						await withAbortScopes(
-							[],
-							(deadline) =>
-								this.#company.commitChatGptPlanRenewal(
-									{
-										loginId: issue.loginId,
-										token: renewal.token,
-										baseVersion: renewal.baseVersion,
-										keyId: renewal.keyId,
-										encryptedEnvelope: envelope,
-										envelopeSha256,
-										accessIssuedAt: renewed.accessIssuedAt,
-										accessExpiresAt: renewed.accessExpiresAt,
-										renewNotBefore: renewed.renewNotBefore,
-									},
-									deadline,
-								),
-							SAVE_DEADLINE_MS,
-						),
-						"Model login renewal",
-					);
-					if (saved.schema !== "qorpera.model-login-renewal/v1" || saved.version !== next)
-						throw new Error("Model login renewal was not saved");
-					return { login: renewed, version: next };
-				} catch {
-					// Try again: the database answer may have been lost after the save.
-				}
+			const commit = {
+				loginId: issue.loginId,
+				token: renewal.token,
+				baseVersion: renewal.baseVersion,
+				keyId: renewal.keyId,
+				encryptedEnvelope: envelope,
+				envelopeSha256,
+				accessIssuedAt: renewed.accessIssuedAt,
+				accessExpiresAt: renewed.accessExpiresAt,
+				renewNotBefore: renewed.renewNotBefore,
+			};
+			if (
+				await this.#commitWithRetry(next, (deadline) => this.#company.commitChatGptPlanRenewal(commit, deadline))
+			) {
+				return { login: renewed, version: next };
 			}
 		} catch {
-			// Sealing failed: fall through to give the lock back.
+			// WHY: sealing failure falls through to release the renewal lock.
 		}
 		await this.#release(issue, renewal, true, "renewal_unsaved");
 		return { login: renewed, version: renewal.baseVersion };
 	}
 
-	/** An answer this vault could not read may still carry a renewal lock: give it back, to the shared vault for an
-	 * account login. */
 	async #releaseUnread(answer: unknown): Promise<void> {
 		const input =
 			answer && typeof answer === "object" && !Array.isArray(answer) ? (answer as Record<string, unknown>) : {};

@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { inflateSync } from "node:zlib";
 import {
+	convertImageBytesToPng,
 	exifOrientation,
 	FolderImageRefusal,
 	type FolderImageView,
@@ -701,8 +702,26 @@ it("fast-paths clean bounded 8-bit RGB PNGs when requested and falls back on uns
 	expect(stripped.png.includes(Buffer.from("secret"))).toBe(false);
 	const rgba = pngFile(pngHeader(8, 8, 8, 6), pngRows(new Array(8).fill(new Array(8 * 4).fill(255))));
 	const fromRgba = folderImageView(rgba, { fastPathValidPng: true });
-	expect(fromRgba.png.equals(rgba)).toBe(false);
-	expect(fromRgba.png[25]).toBe(2);
+	expect(fromRgba.png.equals(rgba)).toBe(true);
+	expect(fromRgba.png[25]).toBe(6);
+	const customBoundsFit = folderImageView(rgba, {
+		fastPathValidPng: true,
+		maxWidth: 16,
+		maxHeight: 16,
+		maxBytes: 64 * 1024,
+	});
+	expect(customBoundsFit.png.equals(rgba)).toBe(true);
+	const customBoundsResize = folderImageView(rgba, { fastPathValidPng: true, maxWidth: 4, maxHeight: 4 });
+	expect(customBoundsResize.shownWidth).toBe(4);
+	expect(customBoundsResize.png.equals(rgba)).toBe(false);
+	const gray = pngFile(pngHeader(8, 8, 8, 0), pngRows(new Array(8).fill(new Array(8).fill(120))));
+	const fromGray = folderImageView(gray, { fastPathValidPng: true });
+	expect(fromGray.png.equals(gray)).toBe(false);
+	expect(fromGray.png[25]).toBe(2);
+	const badFilter = pngFile(pngHeader(2, 2, 8, 2), Buffer.from([9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+	expect(() => convertImageBytesToPng(badFilter)).toThrow(FolderImageRefusal);
+	const bomb16Bit = pngFile(pngHeader(5000, 5000, 16, 6), Buffer.from([0]));
+	expect(() => folderImageView(bomb16Bit)).toThrow(FolderImageRefusal);
 	const badCrc = Buffer.from(raw);
 	badCrc[badCrc.byteLength - 1] ^= 0xff;
 	expect(() => folderImageView(badCrc, { fastPathValidPng: true })).toThrow(FolderImageRefusal);

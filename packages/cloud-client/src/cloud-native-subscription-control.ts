@@ -53,7 +53,6 @@ export interface NativeProviderAccountUsage {
 
 export interface NativeMemberConnection {
 	connectionId: string;
-	/** Correlates this server-owned connection with the member's sign-in attempt. */
 	clientConnectionId: string;
 	connectionVersion: number;
 	provider: string;
@@ -93,7 +92,6 @@ export interface NativeProviderLoginAuthorization {
 	computeIdentityOwnerScopeKey?: string;
 	provider: string;
 	nativeHarness: NativeProviderHarness;
-	/** Job-scoped login capability. This is not a provider credential. */
 	capability: string;
 	expiresAt: string;
 }
@@ -235,7 +233,6 @@ function parseAccountCredits(value: unknown): NativeProviderAccountCredits | und
 	};
 }
 
-/** Display telemetry is optional and never changes connection authority. */
 function parseAccountUsage(value: unknown): NativeProviderAccountUsage | undefined {
 	if (value === null || value === undefined) return undefined;
 	try {
@@ -369,8 +366,6 @@ function nullable(value: string | number | readonly string[] | JsonValue | undef
 	return value as JsonValue;
 }
 
-/** Product-facing client for native provider login, explicit sponsorship and
- * per-turn execution. It never accepts or returns provider OAuth material. */
 export class NativeSubscriptionControlPlane {
 	readonly #transport: NativeSubscriptionControlTransport;
 
@@ -481,7 +476,6 @@ export class NativeSubscriptionControlPlane {
 	}
 
 	async requestSessionTurn(input: RequestSponsoredSessionTurnInput): Promise<SessionTurnRequestResult> {
-		// A member's login pays only for that member's own work (2026-09-28): nobody is asked to pay.
 		if (input.sponsorMode === "sponsorship_request")
 			throw new Error("A turn is paid by the member who sends it or by a company account");
 		const value = controlRecord(
@@ -546,6 +540,21 @@ export class NativeSubscriptionControlPlane {
 				) {
 					throw new Error("Native subscription control returned invalid connection authority");
 				}
+				const usageLimitResetAt =
+					connection.usage_limit_reset_at === null || connection.usage_limit_reset_at === undefined
+						? undefined
+						: timestamp(connection.usage_limit_reset_at, "usage limit reset time");
+				const providerAccountReference = optionalText(
+					connection.provider_account_reference,
+					"provider account reference",
+				);
+				const providerAccountEmail = optionalText(connection.provider_account_email, "provider account email", 254);
+				const sponsorBindingId = optionalUuid(connection.sponsor_binding_id, "member sponsor binding id");
+				const sponsorVersion =
+					connection.sponsor_version === null || connection.sponsor_version === undefined
+						? undefined
+						: integer(connection.sponsor_version, "member sponsor version");
+				const disabledReason = optionalText(policy.disabled_reason, "provider disabled reason", 1000);
 				return {
 					connectionId: controlUuid(connection.connection_id, "native connection id"),
 					clientConnectionId: controlUuid(connection.client_connection_id, "native client connection id"),
@@ -554,44 +563,21 @@ export class NativeSubscriptionControlPlane {
 					nativeHarness: parseHarness(connection.native_harness),
 					authorizationState: connection.authorization_state,
 					...(usage ? { providerAccountUsage: usage } : {}),
-					...(connection.usage_limit_reset_at === null || connection.usage_limit_reset_at === undefined
-						? {}
-						: { usageLimitResetAt: timestamp(connection.usage_limit_reset_at, "usage limit reset time") }),
+					...(usageLimitResetAt ? { usageLimitResetAt } : {}),
 					maxNativeConcurrency: integer(connection.max_native_concurrency, "native concurrency"),
-					...(optionalText(connection.provider_account_reference, "provider account reference")
-						? {
-								providerAccountReference: optionalText(
-									connection.provider_account_reference,
-									"provider account reference",
-								),
-							}
-						: {}),
+					...(providerAccountReference ? { providerAccountReference } : {}),
 					billingSource: text(connection.billing_source, "native billing source", 120),
-					...(optionalText(connection.provider_account_email, "provider account email", 254)
-						? {
-								providerAccountEmail: optionalText(
-									connection.provider_account_email,
-									"provider account email",
-									254,
-								),
-							}
-						: {}),
+					...(providerAccountEmail ? { providerAccountEmail } : {}),
 					consentVersion: text(connection.consent_version, "native consent version", 120),
 					consentedAt: timestamp(connection.consented_at, "native consent time"),
 					connectionStatus: connection.connection_status,
-					...(optionalUuid(connection.sponsor_binding_id, "member sponsor binding id")
-						? { sponsorBindingId: controlUuid(connection.sponsor_binding_id, "member sponsor binding id") }
-						: {}),
-					...(connection.sponsor_version === null || connection.sponsor_version === undefined
-						? {}
-						: { sponsorVersion: integer(connection.sponsor_version, "member sponsor version") }),
+					...(sponsorBindingId ? { sponsorBindingId } : {}),
+					...(sponsorVersion !== undefined ? { sponsorVersion } : {}),
 					policy: {
 						implementationStatus: policy.implementation_status,
 						enablementStatus: policy.enablement_status,
 						policyVersion: integer(policy.policy_version, "provider policy version"),
-						...(optionalText(policy.disabled_reason, "provider disabled reason", 1000)
-							? { disabledReason: optionalText(policy.disabled_reason, "provider disabled reason", 1000) }
-							: {}),
+						...(disabledReason ? { disabledReason } : {}),
 					},
 				} satisfies NativeMemberConnection;
 			}),

@@ -1,7 +1,5 @@
-import { SHA256_HEX_PATTERN as SHA, UUID_PATTERN as UUID } from "./wire-values.ts";
+import { hasExactKeys, isRecord, SHA256_HEX_PATTERN as SHA, UUID_PATTERN as UUID } from "./wire-values.ts";
 
-/** Deployment-bound NAS identity. These descriptors carry no storage credential
- * and parsing them does not grant attachment or writer authority. */
 export interface CloudCodingNasPolicy {
 	readonly schema: "qorpera.coding-nas-policy/v1";
 	readonly mountPoint: string;
@@ -10,10 +8,6 @@ export interface CloudCodingNasPolicy {
 	readonly rootPath: string;
 }
 
-/** One session's NAS volume. `dataTarget` and `custodyTarget` name the guest
- * roots; a member's coding machine mounts the session beneath them at
- * `<root>/<workerId>` (cloudCodingSessionLayout), so the binding and its marker
- * on the NAS are the same for every machine the session ever runs on. */
 export interface CloudCodingStorageBinding {
 	readonly schema: "qorpera.coding-storage/v1";
 	readonly volumeId: string;
@@ -29,15 +23,25 @@ export interface CloudCodingStorageBinding {
 	readonly custodyTarget: "/var/lib/qorpera-coding";
 }
 
+const NAS_POLICY_KEYS = /* @__PURE__ */ Object.freeze(["schema", "mountPoint", "source", "serverAddress", "rootPath"]);
+const STORAGE_BINDING_KEYS = /* @__PURE__ */ Object.freeze([
+	"schema",
+	"volumeId",
+	"workerId",
+	"companyId",
+	"environmentId",
+	"writerGeneration",
+	"machineIdSha256",
+	"policy",
+	"dataSource",
+	"custodySource",
+	"dataTarget",
+	"custodyTarget",
+]);
+
 function object(value: unknown, keys: readonly string[]): Record<string, unknown> {
-	if (
-		!value ||
-		typeof value !== "object" ||
-		Array.isArray(value) ||
-		Object.keys(value).sort().join() !== [...keys].sort().join()
-	)
-		throw new Error("INVALID_CODING_STORAGE");
-	return value as Record<string, unknown>;
+	if (!isRecord(value) || !hasExactKeys(value, keys)) throw new Error("INVALID_CODING_STORAGE");
+	return value;
 }
 
 function path(value: unknown): string {
@@ -56,11 +60,9 @@ function path(value: unknown): string {
 }
 
 export function parseCloudCodingNasPolicy(value: unknown): Readonly<CloudCodingNasPolicy> {
-	const p = object(value, ["schema", "mountPoint", "source", "serverAddress", "rootPath"]);
-	const mountPoint = path(p.mountPoint),
-		rootPath = path(p.rootPath);
-	// Keep the first backend deliberately explicit: NFSv4 over a pinned IPv4
-	// address. Other transports need their own version and physical verifier.
+	const p = object(value, NAS_POLICY_KEYS);
+	const mountPoint = path(p.mountPoint);
+	const rootPath = path(p.rootPath);
 	if (
 		p.schema !== "qorpera.coding-nas-policy/v1" ||
 		typeof p.serverAddress !== "string" ||
@@ -82,20 +84,7 @@ export function parseCloudCodingNasPolicy(value: unknown): Readonly<CloudCodingN
 }
 
 export function parseCloudCodingStorageBinding(value: unknown): Readonly<CloudCodingStorageBinding> {
-	const b = object(value, [
-		"schema",
-		"volumeId",
-		"workerId",
-		"companyId",
-		"environmentId",
-		"writerGeneration",
-		"machineIdSha256",
-		"policy",
-		"dataSource",
-		"custodySource",
-		"dataTarget",
-		"custodyTarget",
-	]);
+	const b = object(value, STORAGE_BINDING_KEYS);
 	const policy = parseCloudCodingNasPolicy(b.policy);
 	if (
 		b.schema !== "qorpera.coding-storage/v1" ||

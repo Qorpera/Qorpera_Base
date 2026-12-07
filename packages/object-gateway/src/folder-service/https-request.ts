@@ -33,6 +33,7 @@ export interface BufferedRequest {
 	readonly method: "GET" | "POST";
 	readonly headers: Record<string, string>;
 	readonly body?: string;
+	readonly idempotent?: boolean;
 }
 
 export type Transport = (
@@ -65,6 +66,17 @@ function sendNodeRequestOnce(
 		const body = init.body === undefined ? undefined : Buffer.from(init.body, "utf8");
 		const headers = { ...init.headers, ...(body ? { "content-length": String(body.byteLength) } : {}) };
 		let responded = false;
+		let settled = false;
+		const succeed = (result: BufferedResponse): void => {
+			if (settled) return;
+			settled = true;
+			resolve(result);
+		};
+		const fail = (error: unknown): void => {
+			if (settled) return;
+			settled = true;
+			reject(error);
+		};
 		const req =
 			url.protocol === "https:"
 				? httpsRequest(
@@ -80,28 +92,51 @@ function sendNodeRequestOnce(
 				: httpRequest(url, { method: init.method, headers, ...(agent !== undefined ? { agent } : {}) }, onResponse);
 		function onResponse(response: IncomingMessage): void {
 			responded = true;
+			const declared = response.headers["content-length"];
+			const declaredText = Array.isArray(declared) ? declared[0] : declared;
+			if (declaredText !== undefined) {
+				const trimmed = declaredText.trim();
+				if (/^\d+$/.test(trimmed) && Number(trimmed) > maxBytes) {
+					fail(new ResponseTooLargeError());
+					response.destroy();
+					return;
+				}
+			}
 			const chunks: Buffer[] = [];
 			let bytes = 0;
 			response.on("data", (chunk: Buffer) => {
 				bytes += chunk.byteLength;
-				if (bytes > maxBytes) response.destroy(new ResponseTooLargeError());
-				else chunks.push(chunk);
+				if (bytes > maxBytes) {
+					fail(new ResponseTooLargeError());
+					response.destroy();
+				} else chunks.push(chunk);
 			});
-			response.once("error", reject);
-			response.once("end", () => resolve({ status: response.statusCode ?? 0, body: Buffer.concat(chunks, bytes) }));
+			response.once("error", fail);
+			response.once("close", () => {
+				if (!response.complete) fail(new Error("Upstream closed before completing response"));
+			});
+			response.once("end", () => succeed({ status: response.statusCode ?? 0, body: Buffer.concat(chunks, bytes) }));
 		}
 		const abort = (): void => {
 			req.destroy(signal.reason instanceof Error ? signal.reason : new Error("Aborted"));
 		};
 		signal.addEventListener("abort", abort, { once: true });
 		req.once("error", (error) => {
-			if (!responded && !signal.aborted && init.method === "GET" && isReusedSocketReset(req, error)) {
-				reject(new ReusedSocketResetError(error));
+			if (
+				!responded &&
+				!signal.aborted &&
+				(init.method === "GET" || init.idempotent === true) &&
+				isReusedSocketReset(req, error)
+			) {
+				fail(new ReusedSocketResetError(error));
 				return;
 			}
-			reject(error);
+			fail(error);
 		});
-		req.once("close", () => signal.removeEventListener("abort", abort));
+		req.once("close", () => {
+			signal.removeEventListener("abort", abort);
+			if (!responded) fail(new Error("Connection closed before response"));
+		});
 		req.end(body);
 	});
 }
@@ -119,7 +154,7 @@ async function sendNodeRequest(
 	try {
 		return await sendNodeRequestOnce(url, init, maxBytes, signal, agent, ca);
 	} catch (error) {
-		// WHY: retry idempotent GET once on a fresh socket when an idle keep-alive socket was closed by the peer.
+		// WHY: retry GET or explicitly idempotent requests once on a fresh socket when an idle keep-alive socket was closed by the peer.
 		if (!(error instanceof ReusedSocketResetError) || signal.aborted) {
 			throw error instanceof ReusedSocketResetError ? error.original : error;
 		}

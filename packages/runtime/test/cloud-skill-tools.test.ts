@@ -10,7 +10,11 @@ import {
 } from "@qorpera/runtime/cloud-company-path-refusal";
 import type { CloudFolderNotebookGateway } from "@qorpera/runtime/cloud-folder-notebooks";
 import { CloudNativeToolRun } from "@qorpera/runtime/cloud-native-tool-authority";
-import { CloudNativeToolBoundary, MAX_CLOUD_TOOL_RESULT_BYTES } from "@qorpera/runtime/cloud-native-tool-boundary";
+import {
+	CloudNativeToolBoundary,
+	cloudToolJsonText,
+	MAX_CLOUD_TOOL_RESULT_BYTES,
+} from "@qorpera/runtime/cloud-native-tool-boundary";
 import { CLOUD_PLATFORM_SKILLS } from "@qorpera/runtime/cloud-platform-skills";
 import {
 	cloudReadOnlySkillTools,
@@ -952,5 +956,64 @@ describe("the platform's skills through the skill tools", () => {
 		} finally {
 			full.run.close();
 		}
+	});
+});
+
+describe("skill metadata LRU cache and tool JSON canonicalization (RT-10)", () => {
+	it("skips redundant flat-skill reads when version is unchanged and invalidates on version bump", async () => {
+		const f = await fixture({
+			"QorperaOS/skills/quick-audit.md": "---\ndescription: First version.\n---\n\nSteps v1.\n",
+		});
+		try {
+			const first = await f.compose();
+			expect(first.company.skills).toEqual([{ name: "quick-audit", description: "First version." }]);
+			const readsAfterFirst = f.store.gateway.readTrusted.mock.calls.length;
+			expect(readsAfterFirst).toBe(1);
+
+			const second = await f.compose();
+			expect(second.company.skills).toEqual([{ name: "quick-audit", description: "First version." }]);
+			expect(f.store.gateway.readTrusted.mock.calls.length).toBe(readsAfterFirst);
+
+			f.store.files.set("QorperaOS/skills/quick-audit.md", {
+				version: randomUUID(),
+				text: "---\ndescription: Second version.\n---\n\nSteps v2.\n",
+			});
+			const third = await f.compose();
+			expect(third.company.skills).toEqual([{ name: "quick-audit", description: "Second version." }]);
+			expect(f.store.gateway.readTrusted.mock.calls.length).toBe(readsAfterFirst + 1);
+		} finally {
+			f.run.close();
+		}
+	});
+
+	it("preserves exact security, UTF-8 byte bounds, and canonical key sorting in cloudToolJsonText", () => {
+		expect(cloudToolJsonText({ b: 1, a: [true, false, null, -0, "ok", 'æøå"\\'] })).toBe(
+			'{"a":[true,false,null,0,"ok","æøå\\"\\\\"],"b":1}',
+		);
+		expect(() => cloudToolJsonText({ text: "æøå" }, 10)).toThrow("Tool JSON exceeds its byte limit");
+		expect(cloudToolJsonText({ text: "æøå" }, 20)).toBe('{"text":"æøå"}');
+
+		const withGetter = Object.defineProperty({}, "x", {
+			enumerable: true,
+			get() {
+				throw new Error("getter must not be invoked");
+			},
+		});
+		expect(() => cloudToolJsonText(withGetter)).toThrow("Invalid tool JSON");
+
+		const withSetter = Object.defineProperty({}, "x", { enumerable: true, set() {} });
+		expect(() => cloudToolJsonText(withSetter)).toThrow("Invalid tool JSON");
+
+		const sparse: unknown[] = [];
+		sparse[1] = "a";
+		expect(() => cloudToolJsonText(sparse)).toThrow("Invalid tool JSON");
+
+		const taggedArray = [1, 2] as unknown as Record<string, unknown>;
+		taggedArray.extra = true;
+		expect(() => cloudToolJsonText(taggedArray)).toThrow("Invalid tool JSON");
+
+		const cyclic: Record<string, unknown> = {};
+		cyclic.self = cyclic;
+		expect(() => cloudToolJsonText(cyclic)).toThrow("Invalid tool JSON");
 	});
 });

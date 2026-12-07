@@ -1,34 +1,9 @@
-/* An HTML page from the Company File (an agent's prototype: one file with its styles and scripts inline), shown live
- * and locked down. Each frame loads public/page-preview/, a fixed document under a policy of its own (its meta tag and
- * public/_headers), and the page is handed to it once it is ready:
- * - the sandbox lets scripts run but gives the frame no origin, so the page reaches none of this app's cookies,
- *   storage or sign-in; it can't open windows or dialogs, send forms, start downloads or move this app's page;
- * - its policy lets inline styles and scripts and data: and blob: pictures and fonts in, and nothing from the network:
- *   no request, connection or frame of another site;
- * - no browser lets a policy stop WebRTC, so the frame document takes its interfaces away before the page runs, and
- *   takes out any frame put into the page before it loads (a frame would be a window of its own, with them);
- *   A frame in a shadow tree counts too: the frame document watches every shadow root the page's scripts make, and
- *   a page is handed over only once it is checked to declare none (framePage);
- * - link hints that make the browser look up a name or open a connection (dns-prefetch, preconnect) obey no policy
- *   either: the page's own are taken out before it is handed over (framePage). A hint the page's script adds while
- *   it runs still reaches the network: nothing in a page can stop the browser acting on it. What it can carry out is
- *   what the frame holds: the page itself and what the member types into it, nothing of the app;
- * - this app's own policy (default-src 'self', so frame-src 'self') keeps the frame on this site, and every page of
- *   this site but the frame document refuses to be framed (frame-ancestors 'none').
- * The app's policy also governs a srcdoc or blob: frame, whose inline styles and scripts it would block: that is why
- * the frame is a document of its own. Proven in Chromium with the site's headers by scripts/test-web-page-frame-browser.mjs. */
-
-/** The frame document, beside index.html. */
 export const PAGE_FRAME_URL = "./page-preview/";
-/** The frame's word that it is ready, and this app's answer carrying the page (public/page-preview/index.html). */
 export const PAGE_READY = "qorpera-page-ready";
 export const PAGE_CONTENT = "qorpera-page";
-/** The frame's word that Escape was pressed in the page and the page left it alone. */
 export const PAGE_ESCAPE = "qorpera-page-escape";
-/** Link hints the browser acts on without asking the page's policy. */
 const NETWORK_HINTS = new Set(["dns-prefetch", "preconnect"]);
 
-/** Template attributes that make the parser attach a shadow root (the second is the older spelling). */
 const DECLARATIVE_SHADOW_ROOT = ["shadowrootmode", "shadowroot"];
 const LETTER = /[a-z]/i;
 const SPACE = /[\t\n\f\r ]/;
@@ -44,6 +19,40 @@ export interface InertHtmlParse {
 function past(html: string, end: string, from: number): number {
 	const found = html.indexOf(end, from);
 	return found === -1 ? html.length : found + end.length;
+}
+
+// WHY: HTML5 closes comments on abrupt <!--> / <!---> and --!>, not just -->; desyncing skips inline style neutralization.
+function pastHtmlComment(html: string, open: number): number {
+	let at = open + 4;
+	if (at >= html.length) return html.length;
+	if (html[at] === ">") return at + 1;
+	let state = 0;
+	if (html[at] === "-") {
+		at += 1;
+		if (at >= html.length) return html.length;
+		if (html[at] === ">") return at + 1;
+		if (html[at] === "-") {
+			at += 1;
+			state = 2;
+		}
+	}
+	while (at < html.length) {
+		const ch = html[at++]!;
+		if (state === 0) {
+			if (ch === "-") state = 1;
+		} else if (state === 1) {
+			state = ch === "-" ? 2 : 0;
+		} else if (state === 2) {
+			if (ch === ">") return at;
+			if (ch === "!") state = 3;
+			else if (ch !== "-") state = 0;
+		} else if (ch === ">") {
+			return at;
+		} else {
+			state = ch === "-" ? 1 : 0;
+		}
+	}
+	return html.length;
 }
 
 function readTag(
@@ -112,7 +121,7 @@ function neutralizeStyles(
 		if (open === -1) break;
 		const after = html[open + 1] ?? "";
 		const closing = after === "/" && LETTER.test(html[open + 2] ?? "");
-		if (html.startsWith("<!--", open)) at = past(html, "-->", open + 4);
+		if (html.startsWith("<!--", open)) at = pastHtmlComment(html, open);
 		else if (after === "!" || after === "?" || (after === "/" && !closing)) at = past(html, ">", open + 2);
 		else if (!closing && !LETTER.test(after)) at = open + 1;
 		else {
@@ -180,11 +189,6 @@ function isHint(link: Element): boolean {
 		.some((token) => NETWORK_HINTS.has(token));
 }
 
-/** What the page may not bring into the frame: a declarative shadow root (the frame document watches only the roots
- * the page's scripts make), a dns-prefetch or preconnect link, and noscript. The frame parses the page with scripting
- * on, this check with it off, and noscript is the only thing that differs between the two (a noscript's content is
- * text there, markup here): with none, the frame's parse is the one checked here. Template contents count, as
- * scripts can bring them in. */
 function unfit(page: Document): Element[] {
 	const found: Element[] = [];
 	const scopes: ParentNode[] = [page];

@@ -115,15 +115,76 @@ import { type AppLook, appLook } from "./shell.ts";
 import { ThreadReady } from "./thread-ready.ts";
 import { ThreadSites } from "./thread-sites.ts";
 
-let preloadedAgentDetails: typeof import("./agent-details.ts").AgentDetails | undefined;
-let preloadedGroupDetails: typeof import("./group-details.ts").GroupDetails | undefined;
+let preloadedAgentDetails: typeof AgentDetails | undefined;
+let preloadedGroupDetails: typeof GroupDetails | undefined;
 
 export function registerLazyConversationModules(modules: {
-	readonly AgentDetails?: typeof import("./agent-details.ts").AgentDetails;
-	readonly GroupDetails?: typeof import("./group-details.ts").GroupDetails;
+	readonly AgentDetails?: typeof AgentDetails;
+	readonly GroupDetails?: typeof GroupDetails;
 }): void {
 	if (modules.AgentDetails) preloadedAgentDetails = modules.AgentDetails;
 	if (modules.GroupDetails) preloadedGroupDetails = modules.GroupDetails;
+}
+
+const EMPTY_QUOTE_PIECES: readonly QuotePiece[] = [];
+const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
+const MAX_ERASE_STATUS_RETRIES = 10;
+
+const listFormatters = new Map<string, Intl.ListFormat>();
+function listFormat(locale: string): Intl.ListFormat {
+	let formatter = listFormatters.get(locale);
+	if (!formatter) {
+		formatter = new Intl.ListFormat(locale, { style: "long", type: "conjunction" });
+		listFormatters.set(locale, formatter);
+	}
+	return formatter;
+}
+
+const tableTitleCache = new WeakMap<
+	NonNullable<ReturnType<CompanyController["store"]["get"]>["interfaceFolder"]>["tables"],
+	Map<string, string | undefined>
+>();
+
+function tableTitleMap(
+	tables: NonNullable<ReturnType<CompanyController["store"]["get"]>["interfaceFolder"]>["tables"] | undefined,
+): Map<string, string | undefined> | undefined {
+	if (!tables) return undefined;
+	let map = tableTitleCache.get(tables);
+	if (!map) {
+		map = new Map();
+		for (const [table, read] of tables) map.set(companyPathKey(table), read.table?.name);
+		tableTitleCache.set(tables, map);
+	}
+	return map;
+}
+
+function sameQuotePieces(a: readonly QuotePiece[], b: readonly QuotePiece[]): boolean {
+	if (a === b) return true;
+	if (a.length !== b.length) return false;
+	for (let index = 0; index < a.length; index++) {
+		if (a[index]!.from !== b[index]!.from || a[index]!.to !== b[index]!.to) return false;
+	}
+	return true;
+}
+
+function sameTranscriptItems(a: readonly TranscriptItem[], b: readonly TranscriptItem[]): boolean {
+	if (a === b) return true;
+	if (a.length !== b.length) return false;
+	for (let index = 0; index < a.length; index++) {
+		const left = a[index]!;
+		const right = b[index]!;
+		if (left !== right && cachedTranscriptItemJson(left) !== cachedTranscriptItemJson(right)) return false;
+	}
+	return true;
+}
+
+function sameMentionOptions(a: readonly MentionTarget[], b: readonly MentionTarget[]): boolean {
+	if (a.length !== b.length) return false;
+	for (let index = 0; index < a.length; index++) {
+		if (a[index]!.id !== b[index]!.id || a[index]!.name !== b[index]!.name || a[index]!.kind !== b[index]!.kind)
+			return false;
+	}
+	return true;
 }
 
 const transcriptItemJsonCache = new WeakMap<TranscriptItem, string>();
@@ -372,13 +433,26 @@ export class ConversationView {
 	/** Names to mention, shown while "@" and the start of a name are typed. */
 	readonly #mentionPicker: HTMLElement;
 	#mention: { start: number; end: number; options: MentionTarget[]; active: number } | undefined;
-	/** In a group chat, which agents will answer the message being written. */
+	#mentionRendered:
+		| { options: readonly MentionTarget[]; locale: string; nodes: HTMLDivElement[]; active: number }
+		| undefined;
 	readonly #mentionNote = h("p", { class: "composer-mention-note", role: "status", hidden: true });
-	/** While the draft holds quotes of outside content: that they travel as quoted, never as the member's words. */
 	readonly #quoteNote = h("p", { class: "composer-quote-note", role: "status", hidden: true });
-	/** The quotes the field's copy last set apart, so a change in them alone redraws it. */
-	#piecesShown = "[]";
-	/** What each edit of the composer replaced, and its own undo history (composer-quotes.ts). */
+	#piecesShown: readonly QuotePiece[] = EMPTY_QUOTE_PIECES;
+	#quotePiecesCache:
+		| {
+				readonly value: string;
+				readonly draft: string;
+				readonly records: ConversationState["quoteRecords"];
+				readonly pieces: readonly QuotePiece[];
+		  }
+		| undefined;
+	#draftOnlyInput = false;
+	#lastCanWrite = false;
+	#lastExecutionCanSend = true;
+	#lastAttachmentIssue: string | undefined;
+	#lastSessionIsRoomScope = false;
+	#lastNeedsText = false;
 	readonly #edits: FieldEdits;
 	readonly #history: FieldHistory;
 	/** The draft change (ConversationState.draftEpoch) the history last started from. */
@@ -400,37 +474,44 @@ export class ConversationView {
 	readonly #lifetime = new AbortController();
 	/** The other members who have this conversation open right now. */
 	readonly #here = h("div", { class: "thread-presence", role: "group", hidden: true });
-	#hereKey = "";
+	#lastHere: readonly { readonly userId: string; readonly name: string }[] | undefined;
+	#lastHereLocale = "";
 	readonly #navigation: HTMLButtonElement;
 	readonly #body: HTMLElement;
 	readonly #conversationPane: HTMLElement;
 	readonly #notificationSignal: AbortSignal;
 	readonly #actions: WorkspaceActions;
-	/** Each message drawn in the thread: what it is and who wrote it, for its right-click menu. */
 	readonly #messageItems = new WeakMap<Element, { item: TranscriptMessage; author: string; mine: boolean }>();
-	/** What opens the next message menu: "key" after Shift+F10 or the menu key in the thread, else the type of the
-	 * pointer last pressed there ("mouse", "pen", "touch"). */
 	#menuInput = "";
-	/** Why the last Copy from a message's menu failed, said above the composer until a Copy works. */
 	#copyFailure: string | undefined;
-	/** The member's erases of messages here, one line each, oldest first, each read until it is done or fails (summary
-	 * trees M3c). */
 	#erases: EraseLine[] = [];
 	readonly #run: SessionRunView | undefined;
 	readonly #execution: SessionExecutionView | undefined;
 	#details: AgentDetails | GroupDetails | undefined;
-	/** The company's open computers; this thread shows its agent's while the member is here. */
+	#detailsLoading = false;
 	readonly #panels: ComputerPanelsLike;
 	readonly #ownPanels: boolean;
 	#panel: ComputerPanel | undefined;
-	/** The transcript of this agent and a coworker, laid over the thread from a chip. */
 	#pair: PairTranscriptView | undefined;
-	/** What stands beside the thread: a page of the Company File (views/app-panel.ts). */
 	#beside: { readonly el: HTMLElement; dispose(): void; focus(): void } | undefined;
-	/** The chip that opened the transcript; focus returns there when it closes. */
 	#pairOpener: HTMLElement | undefined;
 	#headerKey = "";
-	#renderedKey = "";
+	#headerSnap:
+		| {
+				readonly session: HostedSession | undefined;
+				readonly agent: HostedStaffAgent | undefined;
+				readonly loading: boolean;
+				readonly groups: ReturnType<CompanyController["store"]["get"]>["groups"];
+				readonly staff: ReturnType<CompanyController["store"]["get"]>["staff"];
+				readonly team: ReturnType<CompanyController["store"]["get"]>["team"];
+				readonly accessLost: ReturnType<CompanyController["store"]["get"]>["accessLost"];
+				readonly aborted: boolean;
+				readonly detailsOpen: boolean;
+				readonly locale: string;
+		  }
+		| undefined;
+	#renderedMetaKey = "";
+	#renderedItems: readonly TranscriptItem[] | undefined;
 	readonly #phoneCallControllers = new Map<string, PhoneCallCardController>();
 	#memberPhoneNumber: string | null | undefined;
 	#memberPhoneRequested = false;
@@ -501,6 +582,25 @@ export class ConversationView {
 		| undefined;
 	#autosizeLast: { overflowY: string; shellHeight: string } | undefined;
 	#statusKey = "";
+	#statusSnap:
+		| {
+				readonly error: string | undefined;
+				readonly sendError: string | undefined;
+				readonly interactionError: string | undefined;
+				readonly loading: boolean | undefined;
+				readonly canWrite: boolean;
+				readonly isRoom: boolean;
+				readonly sessionStatus: string | undefined;
+				readonly accessLost: unknown;
+				readonly team: ReturnType<CompanyController["store"]["get"]>["team"];
+				readonly waitingForHours: unknown;
+				readonly erases: readonly EraseLine[];
+				readonly erasesVersion: number;
+				readonly copyFailure: string | undefined;
+				readonly locale: string;
+		  }
+		| undefined;
+	#erasesVersion = 0;
 	/** A failed run, shown as one line right above the composer, in the same band as the company notices. */
 	readonly #runNotification = h("div", { class: "thread-run-failure", hidden: true });
 	#runNotificationKey = "";
@@ -632,7 +732,13 @@ export class ConversationView {
 				const before = company.conversation(sessionId).get().draft ?? "";
 				const caret = composer.selectionStart === composer.selectionEnd ? composer.selectionEnd : undefined;
 				const edit = this.#edits.take(event);
-				const kept = company.editDraft(sessionId, composer.value, caret, edit);
+				this.#draftOnlyInput = true;
+				let kept: ReturnType<CompanyController["editDraft"]>;
+				try {
+					kept = company.editDraft(sessionId, composer.value, caret, edit);
+				} finally {
+					this.#draftOnlyInput = false;
+				}
 				if (kept.text !== composer.value) {
 					composer.value = kept.text;
 					if (kept.caret !== undefined) composer.setSelectionRange(kept.caret, kept.caret);
@@ -678,7 +784,8 @@ export class ConversationView {
 			// redraw, so the marks land with the messages (the live log reads nothing twice) and the
 			// thread stays pinned to its end if a name re-wraps a line.
 			listed: () => {
-				this.#renderedKey = "";
+				this.#renderedMetaKey = "";
+				this.#renderedItems = undefined;
 				this.#messagesSnap = undefined;
 				this.update();
 			},
@@ -1017,7 +1124,9 @@ export class ConversationView {
 		);
 		company.setOpenSession(sessionId);
 		this.#unsubscribe.push(
-			company.conversation(sessionId).subscribe(() => this.update()),
+			company.conversation(sessionId).subscribe(() => {
+				if (!this.#draftOnlyInput) this.update();
+			}),
 			company.store.subscribe(() => this.update()),
 		);
 		this.update();
@@ -1305,18 +1414,20 @@ export class ConversationView {
 			this.#details.dialog.close();
 			return;
 		}
-		if (this.#company.signal.aborted || state.accessLost || !state.team?.capabilities.read) return;
+		if (this.#detailsLoading || this.#company.signal.aborted || state.accessLost || !state.team?.capabilities.read)
+			return;
 		if (!agent && !isGroupChat(session)) return;
 		this.#identity.setAttribute("aria-expanded", "true");
 		const closed = () => {
 			this.#details = undefined;
 			this.#identity.setAttribute("aria-expanded", "false");
 		};
-		const openDetails = (
-			LoadedAgent?: typeof import("./agent-details.ts").AgentDetails,
-			LoadedGroup?: typeof import("./group-details.ts").GroupDetails,
-		) => {
-			if (this.#disposed || this.#lifetime.signal.aborted || this.#details) return;
+		const openDetails = (LoadedAgent?: typeof AgentDetails, LoadedGroup?: typeof GroupDetails) => {
+			this.#detailsLoading = false;
+			if (this.#disposed || this.#lifetime.signal.aborted || this.#company.signal.aborted || this.#details) {
+				if (!this.#disposed && !this.#details) this.#identity.setAttribute("aria-expanded", "false");
+				return;
+			}
 			this.#details =
 				agent && LoadedAgent
 					? new LoadedAgent(this.#company, agent, this.#actions, closed, this.#identity, this.#lifetime.signal, {
@@ -1336,22 +1447,34 @@ export class ConversationView {
 						: undefined;
 			if (!this.#details) this.#identity.setAttribute("aria-expanded", "false");
 		};
+		const onLoadFailed = () => {
+			this.#detailsLoading = false;
+			if (!this.#disposed && !this.#details) this.#identity.setAttribute("aria-expanded", "false");
+		};
 		if (agent) {
 			const cached = preloadedAgentDetails;
 			if (cached) openDetails(cached, undefined);
-			else
-				void import("./lazy-ops.ts").then(({ agentDetails: { AgentDetails: Loaded } }) => {
-					preloadedAgentDetails = Loaded;
-					openDetails(Loaded, undefined);
-				});
+			else {
+				this.#detailsLoading = true;
+				void import("./lazy-ops.ts")
+					.then(({ agentDetails: { AgentDetails: Loaded } }) => {
+						preloadedAgentDetails = Loaded;
+						openDetails(Loaded, undefined);
+					})
+					.catch(onLoadFailed);
+			}
 		} else {
 			const cached = preloadedGroupDetails;
 			if (cached) openDetails(undefined, cached);
-			else
-				void import("./lazy-quick.ts").then(({ groupDetails: { GroupDetails: Loaded } }) => {
-					preloadedGroupDetails = Loaded;
-					openDetails(undefined, Loaded);
-				});
+			else {
+				this.#detailsLoading = true;
+				void import("./lazy-quick.ts")
+					.then(({ groupDetails: { GroupDetails: Loaded } }) => {
+						preloadedGroupDetails = Loaded;
+						openDetails(undefined, Loaded);
+					})
+					.catch(onLoadFailed);
+			}
 		}
 	}
 
@@ -1689,6 +1812,7 @@ export class ConversationView {
 		if (!erases || signal.aborted) return;
 		const line: EraseLine = { messageId: item.id, what };
 		this.#erases = [...this.#erases.filter((other) => other.messageId !== item.id && !eraseSettled(other)), line];
+		this.#erasesVersion++;
 		this.update();
 		const followed = () => !signal.aborted && this.#erases.includes(line);
 		let erase: MessageErase;
@@ -1697,31 +1821,33 @@ export class ConversationView {
 		} catch (error) {
 			if (!followed()) return;
 			line.failure = failure(error);
+			this.#erasesVersion++;
 			this.update();
 			return;
 		}
-		// Read again after 1, 2, 4… seconds, then every 30 seconds, until it is done or refused.
 		let reread = item.erased === true;
+		let statusFailures = 0;
 		for (let wait = 1000; ; wait = Math.min(wait * 2, 30_000)) {
 			if (!followed()) return;
-			// From `open` on the message is blank in the cloud: a full read draws it as "(erased)".
 			if (!reread && erase.state !== "pending" && erase.state !== "refused") {
 				reread = true;
 				void this.#company.loadConversation(this.#sessionId);
 			}
 			line.erase = erase;
+			this.#erasesVersion++;
 			this.update();
 			if (erase.state === "done" || erase.state === "refused") return;
 			await pause(wait, signal);
 			if (!followed()) return;
 			try {
 				erase = await erases.status(erase, signal);
+				statusFailures = 0;
 			} catch (error) {
 				const status = error instanceof MessageEraseError ? error.status : null;
-				// Refused or gone for this member: say so once. Anything else is read again at the next turn.
-				if (status === 401 || status === 403 || status === 404) {
+				if (status === 401 || status === 403 || status === 404 || ++statusFailures >= MAX_ERASE_STATUS_RETRIES) {
 					if (!followed()) return;
 					line.failure = t("Could not read how the erase of the message from {author} at {time} is going.", what);
+					this.#erasesVersion++;
 					this.update();
 					return;
 				}
@@ -1920,13 +2046,13 @@ export class ConversationView {
 		acknowledgements: ReadonlyMap<string, RunAcknowledgement>,
 		runAtWork: string | undefined,
 		still: boolean,
-	): string[] {
+	): ReadonlySet<string> {
 		clearTimeout(this.#firstWordsTimer);
 		this.#firstWordsTimer = undefined;
-		if (still) return [];
+		if (still) return EMPTY_STRING_SET;
 		const now = Date.now();
 		const through = this.#firstWordsThrough;
-		const held: string[] = [];
+		let held: Set<string> | undefined;
 		let next = Number.POSITIVE_INFINITY;
 		let newest = through ?? 0;
 		for (const item of items) {
@@ -1951,17 +2077,18 @@ export class ConversationView {
 			if (entry.since === undefined) continue;
 			const until = entry.since + FIRST_WORDS_WAIT_MS;
 			if (until <= now) continue;
-			held.push(item.id);
+			held ??= new Set();
+			held.add(item.id);
 			next = Math.min(next, until);
 		}
 		this.#firstWordsThrough = newest;
 		for (const id of this.#firstWords.keys()) if (!acknowledgements.has(id)) this.#firstWords.delete(id);
-		if (held.length)
+		if (held && held.size > 0)
 			this.#firstWordsTimer = setTimeout(() => {
 				this.#messagesSnap = undefined;
 				this.update();
 			}, next - now);
-		return held;
+		return held ?? EMPTY_STRING_SET;
 	}
 
 	/** One button: it sends a draft, and with nothing to send it stops the run the agent is on. */
@@ -2017,57 +2144,79 @@ export class ConversationView {
 		this.#renderMention();
 	}
 
+	#mentionOptionId(index: number): string {
+		return `${this.#mentionPicker.id}-${index}`;
+	}
+
+	#syncMentionActive(): void {
+		const mention = this.#mention;
+		const rendered = this.#mentionRendered;
+		if (!mention || !rendered) return;
+		if (rendered.active !== mention.active) {
+			rendered.nodes[rendered.active]?.setAttribute("aria-selected", "false");
+			rendered.nodes[mention.active]?.setAttribute("aria-selected", "true");
+			rendered.active = mention.active;
+		}
+		this.#composer.setAttribute("aria-activedescendant", this.#mentionOptionId(mention.active));
+	}
+
 	#renderMention(): void {
 		const mention = this.#mention;
 		if (!mention) return;
-		const optionId = (index: number) => `${this.#mentionPicker.id}-${index}`;
-		replace(
-			this.#mentionPicker,
-			...mention.options.map((option, index) =>
-				h(
-					"div",
-					{
-						class: "mention-option",
-						role: "option",
-						id: optionId(index),
-						"aria-selected": String(index === mention.active),
-						// The composer keeps the keyboard: a click chooses without taking focus.
-						onmousedown: (event: MouseEvent) => {
-							event.preventDefault();
-							this.#chooseMention(index);
+		const locale = presentationLocale();
+		const rendered = this.#mentionRendered;
+		if (rendered && rendered.locale === locale && sameMentionOptions(rendered.options, mention.options)) {
+			this.#syncMentionActive();
+		} else {
+			const nodes = mention.options.map(
+				(option, index) =>
+					h(
+						"div",
+						{
+							class: "mention-option",
+							role: "option",
+							id: this.#mentionOptionId(index),
+							"aria-selected": String(index === mention.active),
+							onmousedown: (event: MouseEvent) => {
+								event.preventDefault();
+								this.#chooseMention(index);
+							},
+							onmousemove: () => {
+								if (this.#mention && this.#mention.active !== index) {
+									this.#mention.active = index;
+									this.#syncMentionActive();
+								}
+							},
 						},
-						onmousemove: () => {
-							if (this.#mention && this.#mention.active !== index) {
-								this.#mention.active = index;
-								this.#renderMention();
-							}
-						},
-					},
-					option.kind === "agent"
-						? agentFigure(this.#company.staffById(option.id), option.name, { size: 26 })
-						: personAvatar(option.name, option.id),
-					h("span", { class: "mention-name" }, option.name),
-					h("small", null, option.kind === "agent" ? t("Agent") : t("Member")),
-				),
-			),
-		);
+						option.kind === "agent"
+							? agentFigure(this.#company.staffById(option.id), option.name, { size: 26 })
+							: personAvatar(option.name, option.id),
+						h("span", { class: "mention-name" }, option.name),
+						h("small", null, option.kind === "agent" ? t("Agent") : t("Member")),
+					) as HTMLDivElement,
+			);
+			replace(this.#mentionPicker, ...nodes);
+			this.#mentionRendered = { options: mention.options, locale, nodes, active: mention.active };
+			this.#composer.setAttribute("aria-activedescendant", this.#mentionOptionId(mention.active));
+		}
 		this.#skills.close();
-		this.#mentionPicker.hidden = false;
-		this.#composer.setAttribute("aria-autocomplete", "list");
-		this.#composer.setAttribute("aria-controls", this.#mentionPicker.id);
-		this.#composer.setAttribute("aria-activedescendant", optionId(mention.active));
+		if (this.#mentionPicker.hidden) this.#mentionPicker.hidden = false;
+		if (this.#composer.getAttribute("aria-autocomplete") !== "list")
+			this.#composer.setAttribute("aria-autocomplete", "list");
+		if (this.#composer.getAttribute("aria-controls") !== this.#mentionPicker.id)
+			this.#composer.setAttribute("aria-controls", this.#mentionPicker.id);
 	}
 
 	#closeMention(): void {
 		if (!this.#mention && this.#mentionPicker.hidden) return;
 		this.#mention = undefined;
+		this.#mentionRendered = undefined;
 		this.#mentionPicker.hidden = true;
 		replace(this.#mentionPicker);
 		for (const name of ["aria-activedescendant", "aria-controls", "aria-autocomplete"])
 			this.#composer.removeAttribute(name);
 	}
 
-	/** Keys while names are shown: arrows choose, Enter or Tab puts the name in, Escape closes. */
 	#mentionKey(event: KeyboardEvent): boolean {
 		const mention = this.#mention;
 		if (!mention || event.isComposing) return false;
@@ -2075,7 +2224,7 @@ export class ConversationView {
 		if (step) {
 			event.preventDefault();
 			mention.active = (mention.active + step + mention.options.length) % mention.options.length;
-			this.#renderMention();
+			this.#syncMentionActive();
 			return true;
 		}
 		if ((matchesKey(event, "accept") || event.key === "Tab") && !event.shiftKey) {
@@ -2113,23 +2262,85 @@ export class ConversationView {
 		this.#composer.dispatchEvent(new Event("input", { bubbles: true }));
 	}
 
-	/** After an edit of the composer, or an undo or redo: its height, the shared draft, the names and the quote note. */
 	#edited(): void {
+		this.#updateDraftOnly();
 		this.#autosize();
 		this.#sharedDrafts.input();
 		this.#updateMention();
+		this.#skills.refresh();
 		this.#renderQuoteNote();
 	}
 
-	/** The draft as the composer holds it now, with its records. */
+	#updateDraftOnly(): void {
+		if (this.#disposed) return;
+		const conversation = this.#company.conversation(this.#sessionId).get();
+		if (conversation.retrySend) this.#execution?.update();
+		const needsText =
+			this.#lastSessionIsRoomScope && Boolean(conversation.attachments?.length) && !conversation.draft?.trim();
+		if (needsText !== this.#lastNeedsText && conversation.attachments?.length) {
+			this.#lastNeedsText = needsText;
+			const noImages = this.#noImages;
+			this.#attachments.sync(
+				conversation.attachments,
+				!this.#lastCanWrite || conversation.sending,
+				noImages
+					? t("Images are not supported in group chats. Use Company File.")
+					: this.#actions.sendMessage
+						? this.#lastAttachmentIssue
+							? t("Attachments stay on this device. {issue}", { issue: this.#lastAttachmentIssue })
+							: conversation.sending
+								? t("Uploading images and sending message…")
+								: needsText
+									? t("Add a message to send with the images.")
+									: t("Images stay on this device until you send. Up to 5 images, 8 MiB total.")
+						: undefined,
+			);
+		}
+		const executionCanSend = this.#execution
+			? conversation.retrySend
+				? this.#execution.canSend
+				: this.#lastExecutionCanSend
+			: true;
+		const hasQuotes = Boolean(conversation.quoteRecords?.length);
+		this.#cannotSend =
+			!this.#actions.sendMessage ||
+			this.#models.pending ||
+			!executionCanSend ||
+			!this.#lastCanWrite ||
+			conversation.sending ||
+			(!conversation.draft?.trim() && !this.#attachments.count) ||
+			needsText ||
+			Boolean(this.#lastAttachmentIssue) ||
+			(hasQuotes &&
+				(this.#company.draftQuotes(this.#sessionId).length > QUOTES_MAX ||
+					this.#company.draftBroken(this.#sessionId)));
+		this.#syncSend();
+		this.#flushSendSoon(conversation);
+		this.#piecesShown = this.#quotePieces();
+	}
+
+	#flushSendSoon(conversation: ConversationState): void {
+		if (!this.#sendSoon || this.#send.disabled) return;
+		const soon = this.#sendSoon;
+		this.#sendSoon = undefined;
+		const files = conversation.attachments ?? [];
+		if (
+			soon.text === this.#composer.value &&
+			soon.answering === conversation.answering &&
+			soon.retry === conversation.retrySend &&
+			soon.files.length === files.length &&
+			soon.files.every((file, index) => file === files[index]) &&
+			Date.now() <= soon.until
+		)
+			queueMicrotask(() => this.#submit(soon.login));
+	}
+
 	#fieldState(): FieldState {
 		const conversation = this.#company.conversation(this.#sessionId).get();
 		const caret = this.#composer.selectionEnd;
 		return { text: conversation.draft ?? "", caret, records: conversation.quoteRecords ?? [] };
 	}
 
-	/** The draft changed from outside the member's own edits (the controller says so: draftReplaced): the undo
-	 * history starts again from it. */
 	#followHistory(): void {
 		const epoch = this.#company.conversation(this.#sessionId).get().draftEpoch ?? 0;
 		if (epoch === this.#historyEpoch) return;
@@ -2137,8 +2348,6 @@ export class ConversationView {
 		this.#history.restart(this.#fieldState());
 	}
 
-	/** Undo or redo from the composer's own history. A state it held needs no quote rules: its quotes are whole, and
-	 * its records come back with it. */
 	#stepHistory(which: HistoryStep): void {
 		this.#followHistory();
 		const store = this.#company.conversation(this.#sessionId);
@@ -2146,31 +2355,51 @@ export class ConversationView {
 		const state = this.#history.step(which, current);
 		const composer = this.#composer;
 		if (!state) {
-			// Nothing to undo or redo: the field keeps the text the composer holds (a browser may have changed it).
 			if (composer.value !== current.text) composer.value = current.text;
 			return;
 		}
 		composer.value = state.text;
 		composer.setSelectionRange(state.caret, state.caret);
-		store.set({ draft: state.text, quoteRecords: state.records });
+		this.#draftOnlyInput = true;
+		try {
+			store.set({ draft: state.text, quoteRecords: state.records });
+		} finally {
+			this.#draftOnlyInput = false;
+		}
 		this.#edited();
 	}
 
-	/** The quotes of outside content in the text the composer shows: the draft's, while the field shows the draft. */
 	#composerQuotes(): MessageQuote[] {
-		const draft = this.#company.conversation(this.#sessionId).get().draft ?? "";
+		const conversation = this.#company.conversation(this.#sessionId).get();
+		if (!conversation.quoteRecords?.length) return [];
+		const draft = conversation.draft ?? "";
 		return draft === this.#composer.value ? this.#company.draftQuotes(this.#sessionId) : [];
 	}
 
-	#quotePieces(): QuotePiece[] {
-		return quotePieces(this.#composer.value, this.#composerQuotes());
+	#quotePieces(): readonly QuotePiece[] {
+		const conversation = this.#company.conversation(this.#sessionId).get();
+		const records = conversation.quoteRecords;
+		if (!records?.length) return EMPTY_QUOTE_PIECES;
+		const value = this.#composer.value;
+		const draft = conversation.draft ?? "";
+		const cached = this.#quotePiecesCache;
+		if (cached && cached.value === value && cached.draft === draft && cached.records === records)
+			return cached.pieces;
+		const quotes = draft === value ? this.#company.draftQuotes(this.#sessionId) : [];
+		const pieces = quotes.length ? quotePieces(value, quotes) : EMPTY_QUOTE_PIECES;
+		this.#quotePiecesCache = { value, draft, records, pieces };
+		return pieces;
 	}
 
-	/** While the draft holds quotes: that they go as quoted, when there are more than a message carries, and when one
-	 * has lost a mark (it is neither saved nor sent then). */
 	#renderQuoteNote(): void {
+		const conversation = this.#company.conversation(this.#sessionId).get();
+		if (!conversation.quoteRecords?.length) {
+			if (!this.#quoteNote.hidden) this.#quoteNote.hidden = true;
+			if (this.#quoteNote.textContent !== "") this.#quoteNote.textContent = "";
+			return;
+		}
 		const count = this.#composerQuotes().length;
-		const shown = this.#composer.value === (this.#company.conversation(this.#sessionId).get().draft ?? "");
+		const shown = this.#composer.value === (conversation.draft ?? "");
 		const text =
 			shown && this.#company.draftBroken(this.#sessionId)
 				? t("A quote is missing one of its « » marks. Remove it, or put the mark back.")
@@ -2183,8 +2412,6 @@ export class ConversationView {
 		if (this.#quoteNote.textContent !== text) this.#quoteNote.textContent = text;
 	}
 
-	/** In a group chat the agents a message names answer and the others stay quiet: say so as it is written. A name
-	 * inside a quote names nobody. */
 	#renderMentionNote(): void {
 		const targets = this.#company.mentionTargets(this.#sessionId);
 		const named =
@@ -2199,7 +2426,7 @@ export class ConversationView {
 				: [];
 		const text = named.length
 			? t("Only {names} will answer", {
-					names: new Intl.ListFormat(presentationLocale(), { style: "long", type: "conjunction" }).format(named),
+					names: listFormat(presentationLocale()).format(named),
 				})
 			: "";
 		this.#mentionNote.hidden = !text;
@@ -2312,12 +2539,11 @@ export class ConversationView {
 		this.#siteCards?.update();
 	}
 
-	/** Draws the thread's items again, after the update that asked for it: a card came or went, or the company's sites
-	 * changed what a message's links show. */
 	#redrawItems(): void {
 		queueMicrotask(() => {
 			if (this.#disposed) return;
-			this.#renderedKey = "";
+			this.#renderedMetaKey = "";
+			this.#renderedItems = undefined;
 			this.#messagesSnap = undefined;
 			this.update();
 		});
@@ -2501,12 +2727,12 @@ export class ConversationView {
 			noImages && conversation.attachments?.length
 				? t("Images are not supported in group chats. Use Company File.")
 				: problem && attachmentProblemText(problem);
-		// A post into a room (an agent's thread or a group chat) carries text: the cloud
-		// refuses images without a message, so they wait for one.
-		const needsText =
-			typeof session?.executionScope?.roomId === "string" &&
-			Boolean(conversation.attachments?.length) &&
-			!conversation.draft?.trim();
+		const isRoomScope = typeof session?.executionScope?.roomId === "string";
+		const needsText = isRoomScope && Boolean(conversation.attachments?.length) && !conversation.draft?.trim();
+		this.#lastCanWrite = canWrite;
+		this.#lastSessionIsRoomScope = isRoomScope;
+		this.#lastAttachmentIssue = attachmentIssue;
+		this.#lastNeedsText = needsText;
 		this.#attachments.sync(
 			conversation.attachments ?? [],
 			!canWrite || conversation.sending,
@@ -2522,7 +2748,6 @@ export class ConversationView {
 								: t("Images stay on this device until you send. Up to 5 images, 8 MiB total.")
 					: undefined,
 		);
-		// The agent's run is watched quietly; a change in who is working re-reads it.
 		const activity = room ? undefined : this.#company.activityFor(session?.staffAgentId);
 		const activityKey = `${activity?.runId ?? ""}:${activity?.activity ?? ""}`;
 		if (activityKey !== this.#activityKey) {
@@ -2547,50 +2772,36 @@ export class ConversationView {
 		this.#renderStatus(conversation, canWrite, session);
 		this.#composer.disabled = !canWrite || conversation.sending;
 		if (this.#composer.disabled) this.#skills.close();
+		const executionCanSend = this.#execution ? this.#execution.canSend : true;
+		this.#lastExecutionCanSend = executionCanSend;
+		const hasQuotes = Boolean(conversation.quoteRecords?.length);
 		this.#cannotSend =
 			!this.#actions.sendMessage ||
 			this.#models.pending ||
-			(this.#execution !== undefined && !this.#execution.canSend) ||
+			!executionCanSend ||
 			!canWrite ||
 			conversation.sending ||
 			(!conversation.draft?.trim() && !this.#attachments.count) ||
 			needsText ||
 			Boolean(attachmentIssue) ||
-			// More quotes than a message carries, or a quote with a mark gone: the note under the field says so.
-			this.#company.draftQuotes(this.#sessionId).length > QUOTES_MAX ||
-			this.#company.draftBroken(this.#sessionId);
+			(hasQuotes &&
+				(this.#company.draftQuotes(this.#sessionId).length > QUOTES_MAX ||
+					this.#company.draftBroken(this.#sessionId)));
 		this.#syncSend();
-		if (this.#sendSoon && !this.#send.disabled) {
-			const soon = this.#sendSoon;
-			this.#sendSoon = undefined;
-			const files = conversation.attachments ?? [];
-			if (
-				soon.text === this.#composer.value &&
-				soon.answering === conversation.answering &&
-				soon.retry === conversation.retrySend &&
-				soon.files.length === files.length &&
-				soon.files.every((file, index) => file === files[index]) &&
-				Date.now() <= soon.until
-			)
-				queueMicrotask(() => this.#submit(soon.login));
-		}
+		this.#flushSendSoon(conversation);
 		this.#attach.disabled = this.#composer.disabled || noImages;
 		this.#attachNote.hidden = !noImages;
 		this.#more.disabled = this.#composer.disabled;
 		this.#dictation.disabled = this.#composer.disabled;
 		if (this.#composer.disabled && this.#menuOpen) this.#setMenu(false, false);
 		this.#composerWrap.hidden = !canWrite;
-		const drawn = JSON.stringify([
-			conversation.answering ?? null,
-			this.#answerApp(conversation.answering)?.key ?? null,
-		]);
+		const drawn = `${conversation.answering ?? ""}\u0000${this.#answerApp(conversation.answering)?.key ?? ""}`;
 		if (conversation.answering !== this.#answerShown || drawn !== this.#answerDrawn) {
 			this.#answerShown = conversation.answering;
 			this.#answerDrawn = drawn;
 			this.#showAnswering(conversation.answering);
 			this.#autosize();
 		}
-		// Until the company says who may write here, the composer's place holds a placeholder.
 		const opening = company.loading && (!company.team || !session);
 		if (opening && !this.#composerPlaceholder) {
 			this.#composerPlaceholder = composerSkeleton();
@@ -2600,21 +2811,16 @@ export class ConversationView {
 			this.#composerPlaceholder = undefined;
 		}
 		if (this.#composer.value !== (conversation.draft ?? "")) {
-			// The text changed under any open menu (a send, another tab's draft): it closes.
 			this.#skills.close();
 			this.#composer.value = conversation.draft ?? "";
 			this.#autosize();
 		}
 		this.#followHistory();
-		// The same text can come to hold a quote it did not (a teammate's draft brought its record): the copy follows.
-		const pieces = JSON.stringify(this.#quotePieces());
-		if (pieces !== this.#piecesShown) this.#skills.sync();
+		const pieces = this.#quotePieces();
+		if (!sameQuotePieces(pieces, this.#piecesShown)) this.#skills.sync();
 		this.#piecesShown = pieces;
 		if (this.#composer.disabled) this.#closeMention();
-		// A teammate's words can land in this composer (shared drafts) while names are shown:
-		// where the name being typed now starts is read again, or the names close.
 		else if (this.#mention && document.activeElement === this.#composer) this.#updateMention();
-		// The same for an open skill menu.
 		this.#skills.refresh();
 		this.#renderMentionNote();
 		this.#renderQuoteNote();
@@ -2622,19 +2828,49 @@ export class ConversationView {
 	}
 
 	#renderHeader(session: HostedSession | undefined, agent: HostedStaffAgent | undefined): void {
+		const state = this.#company.store.get();
+		const locale = presentationLocale();
+		const detailsOpen = Boolean(this.#details);
+		const aborted = this.#company.signal.aborted;
+		const snap = this.#headerSnap;
+		if (
+			snap &&
+			snap.session === session &&
+			snap.agent === agent &&
+			snap.loading === state.loading &&
+			snap.groups === state.groups &&
+			snap.staff === state.staff &&
+			snap.team === state.team &&
+			snap.accessLost === state.accessLost &&
+			snap.aborted === aborted &&
+			snap.detailsOpen === detailsOpen &&
+			snap.locale === locale
+		) {
+			if (!this.#panel && agent) {
+				const open = this.#panels.get(agent.id);
+				if (open && !open.attached) this.#showPanel(agent);
+			}
+			return;
+		}
+		this.#headerSnap = {
+			session,
+			agent,
+			loading: state.loading,
+			groups: state.groups,
+			staff: state.staff,
+			team: state.team,
+			accessLost: state.accessLost,
+			aborted,
+			detailsOpen,
+			locale,
+		};
 		const title = agent?.displayName ?? session?.title ?? t("Conversation");
 		const group = isGroupChat(session);
 		const groupAgents = group ? this.#company.groupAgents(this.#sessionId) : [];
-		const state = this.#company.store.get();
-		// A conversation the company has not listed yet shows its header as a placeholder.
 		const opening = !session && state.loading;
 		const key = JSON.stringify([title, group, agent?.id, agent?.appearance, groupAgents, opening]);
 		this.#identity.disabled =
-			(!agent && !group) ||
-			!state.team?.capabilities.read ||
-			Boolean(state.accessLost) ||
-			this.#company.signal.aborted;
-		// An agent's own chat and a group chat have no header on a wide screen: the rail names them, and their card is there.
+			(!agent && !group) || !state.team?.capabilities.read || Boolean(state.accessLost) || aborted;
 		this.#header.classList.toggle("is-agent", Boolean(agent));
 		this.#header.classList.toggle("is-group", group);
 		this.#identity.title = opening ? "" : title;
@@ -2644,7 +2880,7 @@ export class ConversationView {
 		);
 		if (agent || group) {
 			this.#identity.setAttribute("aria-haspopup", "dialog");
-			this.#identity.setAttribute("aria-expanded", String(Boolean(this.#details)));
+			this.#identity.setAttribute("aria-expanded", String(detailsOpen));
 		} else {
 			this.#identity.removeAttribute("aria-haspopup");
 			this.#identity.removeAttribute("aria-expanded");
@@ -2652,7 +2888,6 @@ export class ConversationView {
 		if (key !== this.#headerKey) {
 			this.#headerKey = key;
 			if (this.#panel && this.#panel.agentId !== agent?.id) {
-				// The thread changed hands: the old agent's computer does not belong here.
 				const focused = this.#panel.el.contains(document.activeElement);
 				this.#panels.close(this.#panel.agentId);
 				this.#panel = undefined;
@@ -2671,31 +2906,34 @@ export class ConversationView {
 					agent || group ? icon("chevron") : null,
 				);
 		}
-		// A computer left open in another of this agent's threads shows here without a click.
 		if (!this.#panel && agent) {
 			const open = this.#panels.get(agent.id);
 			if (open && !open.attached) this.#showPanel(agent);
 		}
 	}
 
-	/** Faces of the other members looking at this conversation now, newest arrival last. */
 	#renderHere(): void {
 		const here = this.#company.presentIn(this.#sessionId);
-		const key = JSON.stringify(here);
-		if (key === this.#hereKey) return;
-		this.#hereKey = key;
+		const locale = presentationLocale();
+		const prev = this.#lastHere;
+		if (
+			prev &&
+			this.#lastHereLocale === locale &&
+			prev.length === here.length &&
+			here.every((member, index) => member.userId === prev[index]!.userId && member.name === prev[index]!.name)
+		)
+			return;
+		this.#lastHere = here.map((member) => ({ userId: member.userId, name: member.name }));
+		this.#lastHereLocale = locale;
 		this.#here.hidden = !here.length;
 		if (!here.length) {
 			replace(this.#here);
 			return;
 		}
-		const names = new Intl.ListFormat(presentationLocale(), { style: "long", type: "conjunction" }).format(
-			here.map((member) => member.name),
-		);
+		const names = listFormat(locale).format(here.map((member) => member.name));
 		const label = here.length === 1 ? t("{name} is here", { name: names }) : t("{names} are here", { names });
 		this.#here.setAttribute("aria-label", label);
 		this.#here.title = label;
-		// Faces already shown stay put (a renamed member's is drawn anew); a new one grows in.
 		const kept = new Map(
 			[...this.#here.querySelectorAll<HTMLElement>(".person-avatar[data-user]")].map((face) => [
 				`${face.dataset.user}:${face.dataset.name}`,
@@ -2718,9 +2956,24 @@ export class ConversationView {
 		}
 	}
 
-	/** The clock, window focus, a language or zone change: every separator reads its day again, and
-	 * travel can add or remove a midnight between two messages. Message nodes stay; the reader's
-	 * place in the thread stays too. (A redraw places and labels separators itself.) */
+	#firstTimestampRowInView(viewportTop: number): TimestampRow | undefined {
+		const rows = this.#timestampRows;
+		if (!rows.length) return undefined;
+		let low = 0;
+		let high = rows.length - 1;
+		let first = -1;
+		while (low <= high) {
+			const mid = (low + high) >> 1;
+			if (rows[mid]!.node.getBoundingClientRect().bottom > viewportTop) {
+				first = mid;
+				high = mid - 1;
+			} else {
+				low = mid + 1;
+			}
+		}
+		return first >= 0 ? rows[first] : undefined;
+	}
+
 	#refreshTimestamps(): void {
 		if (this.#disposed) return;
 		const now = new Date();
@@ -2733,10 +2986,7 @@ export class ConversationView {
 		const regroup = groups.some(({ row, separated }) => Boolean(row.separator) !== separated);
 		const scrollTop = this.#messages.scrollTop;
 		const viewportTop = regroup && !this.#stickToBottom ? this.#messages.getBoundingClientRect().top : 0;
-		const anchor =
-			regroup && !this.#stickToBottom
-				? this.#timestampRows.find(({ node }) => node.getBoundingClientRect().bottom > viewportTop)?.node
-				: undefined;
+		const anchor = regroup && !this.#stickToBottom ? this.#firstTimestampRowInView(viewportTop)?.node : undefined;
 		const anchorTop = anchor?.getBoundingClientRect().top ?? 0;
 		this.#timestampClock = this.#clock();
 		for (const { row, separated } of groups) {
@@ -2790,7 +3040,7 @@ export class ConversationView {
 		const prevSnap = this.#messagesSnap;
 		if (
 			prevSnap !== undefined &&
-			this.#renderedKey !== "" &&
+			this.#renderedMetaKey !== "" &&
 			this.#firstWordsTimer === undefined &&
 			nowMs < prevSnap.nextExpiryAt &&
 			prevSnap.projection === conversation.projection &&
@@ -2872,15 +3122,10 @@ export class ConversationView {
 			const staff = this.#company.staffById(staffId);
 			return [staff?.id, staff?.displayName, staff?.appearance, staff?.templateId];
 		};
-		// An agent's interface change names each table by its title as the folder has it now (a folder's name is one
-		// name in any case). An interface is named by its folder: the folder's QorperaOS/interfaces/ is not read
-		// (Interfaces C6a).
-		const folder = companyState.interfaceFolder;
+		const folderTables = tableTitleMap(companyState.interfaceFolder?.tables);
 		const titleOf = (subject: InterfaceChangeSubject) => {
-			if (subject.kind === "interface") return undefined;
-			const name = companyPathKey(subject.name);
-			for (const [table, read] of folder?.tables ?? []) if (companyPathKey(table) === name) return read.table?.name;
-			return undefined;
+			if (subject.kind === "interface" || !folderTables) return undefined;
+			return folderTables.get(companyPathKey(subject.name));
 		};
 		const changeLines = new Map(
 			items.flatMap((item) =>
@@ -2889,7 +3134,6 @@ export class ConversationView {
 		);
 		const acknowledgements = runAcknowledgements(items, !conversation.hasEarlier, room);
 		const heldWords = this.#holdFirstWords(items, acknowledgements, runAtWork, room || conversation.loading === true);
-		// Approval cards of agents' actions (auto-review, v130) show their own outcome.
 		const reviews = new Map<string, ActionReviewCard>();
 		const requests = new Set<string>();
 		let nextExpiryAt = Number.POSITIVE_INFINITY;
@@ -2910,8 +3154,7 @@ export class ConversationView {
 			? new Map<string, UnaskedGroup>()
 			: unaskedGroups(items, (item) => {
 					const first = acknowledgements.get(item.id);
-					if (first !== undefined)
-						return first.followed || heldWords.includes(item.id) || first.runId === runAtWork;
+					if (first !== undefined) return first.followed || heldWords.has(item.id) || first.runId === runAtWork;
 					if (item.kind === "interaction" || item.kind === "authorization_request")
 						return this.#decisions?.shows(item.id) === true;
 					if (item.kind !== "authorization_decision") return false;
@@ -2921,7 +3164,7 @@ export class ConversationView {
 		const foldOf = new Map<string, string>();
 		for (const [first, group] of folds) for (const id of group.items) foldOf.set(id, first);
 		for (const first of this.#openFolds) if (!folds.has(first)) this.#openFolds.delete(first);
-		const key = `${items.map(cachedTranscriptItemJson).join("\0")}\x01${JSON.stringify([
+		const metaKey = JSON.stringify([
 			mentionTargets,
 			proposals,
 			moreProposals,
@@ -2944,7 +3187,7 @@ export class ConversationView {
 			conversation.error,
 			this.#agentState,
 			runAtWork,
-			heldWords,
+			[...heldWords],
 			[...folds].map(([first, group]) => [first, group.items, this.#openFolds.has(first)]),
 			computerShown,
 			this.#waitingRun,
@@ -2957,11 +3200,12 @@ export class ConversationView {
 			skillNames,
 			items.flatMap((item) => (item.kind === "peer_link" ? [coworker(item.counterpartStaffId)] : [])),
 			[...changeLines.values()],
-			// A sent message learns its input id: the element passes on by it (see `handedOver`).
 			conversation.optimistic.map((item) => item.inputId ?? null),
 			this.#ready?.shown,
 			this.#siteCards?.key,
-		])}`;
+			conversation.phoneCalls,
+			this.#memberPhoneNumber,
+		]);
 		this.#messagesSnap = {
 			projection: conversation.projection,
 			optimistic: conversation.optimistic,
@@ -2997,8 +3241,14 @@ export class ConversationView {
 			siteCardsKey: this.#siteCards?.key,
 			nextExpiryAt,
 		};
-		if (key === this.#renderedKey) return;
-		this.#renderedKey = key;
+		if (
+			metaKey === this.#renderedMetaKey &&
+			this.#renderedItems !== undefined &&
+			sameTranscriptItems(this.#renderedItems, items)
+		)
+			return;
+		this.#renderedMetaKey = metaKey;
+		this.#renderedItems = items;
 		const itemsById = new Map<string, TranscriptItem>();
 		const interactionCards = new Map<string, TranscriptInteraction>();
 		const decisions = new Map<string, TranscriptCard>();
@@ -3193,7 +3443,7 @@ export class ConversationView {
 			if (liveStart === undefined && (liveFrom === undefined || (!waiting(item) && item.sequence >= liveFrom)))
 				liveStart = nodes.length;
 			const acknowledgement = acknowledgements.get(item.id);
-			if (acknowledgement?.followed || heldWords.includes(item.id)) continue;
+			if (acknowledgement?.followed || heldWords.has(item.id)) continue;
 			if (acknowledgement && acknowledgement.runId === runAtWork) {
 				words = markdown(acknowledgement.text).textContent?.replace(/\s+/gu, " ").trim() ?? "";
 				continue;
@@ -3999,13 +4249,32 @@ export class ConversationView {
 		this.#pinToBottom();
 	}
 
-	/** The first item of the thread in view: a message, card or line. Not the "Show earlier" row, which
-	 * stays first when older items come in, nor a day separator, which may move to the new page. */
 	#firstInView(): Element | undefined {
 		const top = this.#messages.getBoundingClientRect().top;
-		for (const child of [...this.#older.children, ...this.#log.children])
-			if (!child.matches("time.conversation-timestamp") && child.getBoundingClientRect().bottom > top) return child;
-		return undefined;
+		const findIn = (container: HTMLElement): Element | undefined => {
+			const children = container.children;
+			if (!children.length) return undefined;
+			let low = 0;
+			let high = children.length - 1;
+			let first = -1;
+			while (low <= high) {
+				const mid = (low + high) >> 1;
+				if (children[mid]!.getBoundingClientRect().bottom > top) {
+					first = mid;
+					high = mid - 1;
+				} else {
+					low = mid + 1;
+				}
+			}
+			if (first < 0) return undefined;
+			for (let index = first; index < children.length; index++) {
+				const child = children[index]!;
+				if (!child.matches("time.conversation-timestamp") && child.getBoundingClientRect().bottom > top)
+					return child;
+			}
+			return undefined;
+		};
+		return findIn(this.#older) ?? findIn(this.#log);
 	}
 
 	/** Whether an item's element still stands in the thread (a card may have replaced itself). */
@@ -4109,14 +4378,50 @@ export class ConversationView {
 	#renderStatus(conversation: ConversationState, canWrite: boolean, session: HostedSession | undefined): void {
 		const company = this.#company.store.get();
 		this.#renderRunNotification(session);
-		// Rebuilt only when something shown changes, so a focused button survives polling.
+		const isRoom = this.#isRoom;
+		const locale = presentationLocale();
+		const snap = this.#statusSnap;
+		if (
+			snap &&
+			snap.error === conversation.error &&
+			snap.sendError === conversation.sendError &&
+			snap.interactionError === conversation.interactionError &&
+			snap.loading === conversation.loading &&
+			snap.canWrite === canWrite &&
+			snap.isRoom === isRoom &&
+			snap.sessionStatus === session?.status &&
+			snap.accessLost === company.accessLost &&
+			snap.team === company.team &&
+			snap.waitingForHours === company.waitingForHours &&
+			snap.erases === this.#erases &&
+			snap.erasesVersion === this.#erasesVersion &&
+			snap.copyFailure === this.#copyFailure &&
+			snap.locale === locale
+		)
+			return;
+		this.#statusSnap = {
+			error: conversation.error,
+			sendError: conversation.sendError,
+			interactionError: conversation.interactionError,
+			loading: conversation.loading,
+			canWrite,
+			isRoom,
+			sessionStatus: session?.status,
+			accessLost: company.accessLost,
+			team: company.team,
+			waitingForHours: company.waitingForHours,
+			erases: this.#erases,
+			erasesVersion: this.#erasesVersion,
+			copyFailure: this.#copyFailure,
+			locale,
+		};
 		const key = JSON.stringify([
 			conversation.error,
 			conversation.sendError,
 			conversation.interactionError,
 			conversation.loading,
 			canWrite,
-			this.#isRoom,
+			isRoom,
 			session?.status,
 			company.accessLost,
 			company.team?.role,
@@ -4124,6 +4429,7 @@ export class ConversationView {
 			company.waitingForHours,
 			this.#erases.map(({ what, erase, failure }) => [what, erase?.state, erase?.copies, failure]),
 			this.#copyFailure,
+			locale,
 		]);
 		if (key === this.#statusKey) return;
 		this.#statusKey = key;
@@ -4170,7 +4476,10 @@ export class ConversationView {
 			? (document.activeElement as HTMLElement).dataset.action
 			: undefined;
 		replace(this.#status, ...children);
-		if (refocus) this.#status.querySelector<HTMLElement>(`[data-action="${refocus}"]`)?.focus();
+		if (refocus)
+			[...this.#status.querySelectorAll<HTMLElement>("[data-action]")]
+				.find((element) => element.dataset.action === refocus)
+				?.focus();
 	}
 
 	/** Messages with coworkers in a row: "Messaged (figure) Nova and (figure) Ada · 3 messages", one
@@ -4201,7 +4510,7 @@ export class ConversationView {
 						: t("Messages from {names}")
 					: t("Talked with {names}")
 		).split("{names}");
-		const list = new Intl.ListFormat(presentationLocale(), { style: "long", type: "conjunction" });
+		const list = listFormat(presentationLocale());
 		const names = coworkers.map(({ name }) => name);
 		const count = run.length > coworkers.length ? t("{count} messages", { count: run.length }) : "";
 		const compact = coworkers.length > 2;
@@ -4431,22 +4740,26 @@ export class ConversationView {
 		if (focused) this.#refocusRunNotification(Boolean(hidden), focusedAction, focusedLogin);
 	}
 
-	/** Focus stays on the card's line after a redraw: on the same button (the same login's "Continue with …"), else its
-	 * first one; when the line went away, on what holds focus next. */
 	#refocusRunNotification(hidden: boolean, focusedAction: string | undefined, focusedLogin: string | undefined): void {
-		if (!hidden)
-			(
-				(focusedAction && focusedLogin
-					? this.#runNotification.querySelector<HTMLElement>(
-							`[data-action="${focusedAction}"][data-connection-id="${focusedLogin}"]`,
-						)
-					: null) ??
-				(focusedAction
-					? this.#runNotification.querySelector<HTMLElement>(`[data-action="${focusedAction}"]`)
-					: null) ??
-				this.#runNotification.querySelector<HTMLElement>(".run-failure-primary, a, button")
-			)?.focus({ preventScroll: true });
-		else if (this.#conversationPane.inert || this.#panel?.el.classList.contains("is-entered")) this.#panel?.focus();
+		if (!hidden) {
+			let target: HTMLElement | null = null;
+			if (focusedAction && focusedLogin) {
+				target =
+					[...this.#runNotification.querySelectorAll<HTMLElement>("[data-action][data-connection-id]")].find(
+						(element) =>
+							element.dataset.action === focusedAction && element.dataset.connectionId === focusedLogin,
+					) ?? null;
+			}
+			if (!target && focusedAction) {
+				target =
+					[...this.#runNotification.querySelectorAll<HTMLElement>("[data-action]")].find(
+						(element) => element.dataset.action === focusedAction,
+					) ?? null;
+			}
+			(target ?? this.#runNotification.querySelector<HTMLElement>(".run-failure-primary, a, button"))?.focus({
+				preventScroll: true,
+			});
+		} else if (this.#conversationPane.inert || this.#panel?.el.classList.contains("is-entered")) this.#panel?.focus();
 		else if (!this.#composer.disabled && !this.#composerWrap.hidden) this.#composer.focus({ preventScroll: true });
 		else if (!this.#identity.disabled) this.#identity.focus({ preventScroll: true });
 		else {

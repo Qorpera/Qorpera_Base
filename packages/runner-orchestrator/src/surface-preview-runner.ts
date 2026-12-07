@@ -56,6 +56,12 @@ export type PreviewBuildCode =
 export const PREVIEW_BUILD_DETAIL_CHARS = 1000;
 const INVALID_PROBLEMS_SHOWN = 5;
 
+export function formatSurfaceErrorDetail(error: unknown, fallback: string): string {
+	const raw = error instanceof Error ? error.message : typeof error === "string" ? error : fallback;
+	const cleaned = raw.replace(/\0/g, "").trim().slice(0, PREVIEW_BUILD_DETAIL_CHARS).trim();
+	return cleaned.length > 0 ? cleaned : fallback;
+}
+
 export function previewBuildDetail(code: PreviewBuildCode, text: string): string {
 	const whole = `${code}\n${text}`;
 	return [...whole].length <= PREVIEW_BUILD_DETAIL_CHARS
@@ -379,7 +385,7 @@ export async function buildCompositeSurfacePreview(
 		if ((error instanceof CodeHostJobFailure && error.code === "CODE_HOST_JOB_YIELDED") || job.signal.aborted) {
 			throw error;
 		}
-		const detail = error instanceof Error ? error.message.slice(0, 1000) : "Preview build failed";
+		const detail = formatSurfaceErrorDetail(error, "Preview build failed");
 		const completion: SurfacePreviewBuildCompletion = {
 			status: "failed",
 			errorDetail: detail,

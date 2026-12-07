@@ -140,4 +140,25 @@ describe("hover glide in menus", () => {
 		expect(list.querySelector(".hover-glide-tint")).toBeNull();
 		list.remove();
 	});
+
+	it("short-circuits pointermove inside the active target without re-querying item()", () => {
+		const list = h("div", { class: "custom-list" });
+		list.getBoundingClientRect = () => new DOMRect(10, 100, 220, 200);
+		const row = h("button", { class: "custom-row" }, h("span", {}, "Label"));
+		row.getBoundingClientRect = () => new DOMRect(16, 106, 200, 32);
+		list.append(row);
+		document.body.append(list);
+		const itemSpy = vi.fn((node: Element) => node.closest<HTMLElement>(".custom-row") ?? undefined);
+		const local = new AbortController();
+		new HoverGlide(list, { signal: local.signal, tintClass: "hover-glide-tint", item: itemSpy });
+
+		point(row, "pointerover");
+		expect(itemSpy).toHaveBeenCalledTimes(1);
+		const child = row.firstElementChild!;
+		for (let i = 0; i < 20; i++) point(child, "pointermove");
+		expect(itemSpy).toHaveBeenCalledTimes(1);
+
+		local.abort();
+		list.remove();
+	});
 });

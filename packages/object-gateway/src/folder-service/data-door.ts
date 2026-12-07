@@ -5,6 +5,7 @@ export type DoorAnswer = { readonly status: number; readonly body: Buffer } | "t
 
 export interface DataDoor {
 	call(verb: DataVerb, body: Buffer, signal: AbortSignal): Promise<DoorAnswer>;
+	close?(): void;
 }
 
 // WHY: node:https, never fetch: the unit runs `node --jitless`, and fetch needs WebAssembly, which it removes.
@@ -36,6 +37,16 @@ export function httpsDataDoor(options: { url: string; ca: string; token: string 
 			new Promise((resolve, reject) => {
 				if (signal.aborted) return reject(new Error("The company data door call ended"));
 				let settled = false;
+				const succeed = (answer: DoorAnswer): void => {
+					if (settled) return;
+					settled = true;
+					resolve(answer);
+				};
+				const fail = (error: unknown): void => {
+					if (settled) return;
+					settled = true;
+					reject(error);
+				};
 				const outgoing = httpsRequest(
 					{
 						host,
@@ -52,21 +63,32 @@ export function httpsDataDoor(options: { url: string; ca: string; token: string 
 						agent,
 					},
 					(response) => {
+						const declared = response.headers["content-length"];
+						const declaredText = Array.isArray(declared) ? declared[0] : declared;
+						if (declaredText !== undefined) {
+							const trimmed = declaredText.trim();
+							if (/^\d+$/.test(trimmed) && Number(trimmed) > DATA_MAX_PAYLOAD) {
+								succeed("too_large");
+								response.destroy();
+								return;
+							}
+						}
 						const chunks: Buffer[] = [];
 						let bytes = 0;
 						response.on("data", (chunk: Buffer) => {
 							bytes += chunk.byteLength;
 							if (bytes <= DATA_MAX_PAYLOAD) chunks.push(chunk);
-							else if (!settled) {
-								settled = true;
-								resolve("too_large");
+							else {
+								succeed("too_large");
 								response.destroy();
 							}
 						});
-						response.once("error", reject);
+						response.once("error", fail);
+						response.once("close", () => {
+							if (!response.complete) fail(new Error("The company data door closed the connection"));
+						});
 						response.once("end", () => {
-							settled = true;
-							resolve({ status: response.statusCode ?? 0, body: Buffer.concat(chunks, bytes) });
+							succeed({ status: response.statusCode ?? 0, body: Buffer.concat(chunks, bytes) });
 						});
 					},
 				);
@@ -76,10 +98,13 @@ export function httpsDataDoor(options: { url: string; ca: string; token: string 
 				signal.addEventListener("abort", end, { once: true });
 				outgoing.once("close", () => {
 					signal.removeEventListener("abort", end);
-					if (!settled) reject(new Error("The company data door closed the connection"));
+					fail(new Error("The company data door closed the connection"));
 				});
-				outgoing.once("error", reject);
+				outgoing.once("error", fail);
 				outgoing.end(body);
 			}),
+		close: () => {
+			agent.destroy();
+		},
 	};
 }

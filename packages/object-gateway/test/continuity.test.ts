@@ -1085,14 +1085,17 @@ describe("cloud object outage continuity", () => {
 
 		expect(await replication.status()).toEqual({ pending: 0, blocked: 1, degraded: true });
 		const readSpy = vi.spyOn(smallJournal, "read");
+		const listSpy = vi.spyOn(smallJournal, "list");
+		expect(await replication.status()).toEqual({ pending: 0, blocked: 1, degraded: true });
 		const page = await replication.blockedEntries(undefined, 10);
 		expect(page).toEqual({
 			objects: [{ profileId, sha256: blockedHash, bytes: blockedBody.length }],
 			next: undefined,
 		});
-		expect(readSpy.mock.calls.map((call) => call[0])).toEqual([blockedKey]);
-		expect(readSpy.mock.calls[0]?.[1]).toEqual({ skipDirectoryCheck: true });
+		expect(readSpy).not.toHaveBeenCalled();
+		expect(listSpy).not.toHaveBeenCalled();
 		readSpy.mockRestore();
+		listSpy.mockRestore();
 
 		await replication.reconcile();
 		expect(await smallJournal.list("pending")).toEqual([blockedKey]);

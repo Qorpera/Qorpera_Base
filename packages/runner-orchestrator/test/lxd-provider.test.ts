@@ -770,7 +770,11 @@ describe("LXD cloud runner provider", () => {
 		await backend.deliver(runner, delivery(work()));
 		await backend.stop(runner, "idle");
 		const path = join(settings.stateRoot, runId, "journal.json");
-		const { capacityReleased: _released, ...journal } = JSON.parse(await readFile(path, "utf-8"));
+		const {
+			capacityReleased: _released,
+			deletionConfirmed: _deleted,
+			...journal
+		} = JSON.parse(await readFile(path, "utf-8"));
 		await writeFile(
 			path,
 			JSON.stringify({ ...journal, ...crashed, ...(released ? { capacityReleased: true } : {}) }),
@@ -799,9 +803,14 @@ describe("LXD cloud runner provider", () => {
 		const lxdCalls = [vi.spyOn(f.lxd, "getInstance"), vi.spyOn(f.lxd, "getStorageVolume")];
 		const calls = () => lxdCalls.reduce((sum, spy) => sum + spy.mock.calls.length, 0);
 		await backend.reconcile();
+		expect(calls()).toBe(0);
+		for (let pass = 0; pass < 3; pass++) await backend.reconcile();
+		expect(calls()).toBe(0);
+		const fresh = new LxdCloudRunnerProviderBackend(config(f.stateRoot), f.lxd, f.guest, f.fetchImplementation);
+		await fresh.reconcile();
 		const settledCalls = calls();
 		expect(settledCalls).toBeGreaterThan(0);
-		for (let pass = 0; pass < 3; pass++) await backend.reconcile();
+		for (let pass = 0; pass < 3; pass++) await fresh.reconcile();
 		expect(calls()).toBe(settledCalls);
 		expect((await readdir(f.stateRoot)).sort()).toEqual([runId]);
 
@@ -2346,12 +2355,20 @@ describe("LXD cloud runner provider", () => {
 				}
 				return getInstance(project, name);
 			});
-			const originalTimeout = AbortSignal.timeout.bind(AbortSignal);
-			const timeout = vi
-				.spyOn(AbortSignal, "timeout")
-				.mockImplementation((ms) =>
-					outcome === "timeout" && ms === 120_000 ? retirementTimeout.signal : originalTimeout(ms),
-				);
+			const realSetTimeout = globalThis.setTimeout;
+			const timeout = vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+				fn: (...args: unknown[]) => void,
+				ms?: number,
+				...args: unknown[]
+			) => {
+				if (outcome === "timeout" && ms === 120_000) {
+					const onAbort = () => fn(...args);
+					if (retirementTimeout.signal.aborted) onAbort();
+					else retirementTimeout.signal.addEventListener("abort", onAbort, { once: true });
+					return realSetTimeout(() => undefined, 60_000);
+				}
+				return realSetTimeout(fn, ms, ...args);
+			}) as typeof setTimeout);
 			try {
 				const pending = backend.acquire(runId, { ...work(), attempt: 2 }, caller.signal);
 				if (outcome === "shutdown") {
@@ -3525,5 +3542,81 @@ describe("LXD cloud runner provider", () => {
 		const next = await backend.acquire(runId, { ...work(), attempt: 2 }, new AbortController().signal);
 		expect(next.runnerId).toBeTruthy();
 		await backend.stop(next, "idle");
+	});
+
+	it("retires a running zombie VM under a lost journal during reconcile and preserves deletionConfirmed + stopReason", async () => {
+		const stateRoot = join(await root(), "state");
+		const lxd = new FakeLxd();
+		const requests: Array<{ url: string; body: Record<string, unknown> }> = [];
+		const settings = governedConfig(stateRoot);
+		const fetcher = fetchProvisioner(requests);
+		const backend = new LxdCloudRunnerProviderBackend(settings, lxd, new FakeGuest(), fetcher);
+		await backend.acquire(runId, work(), new AbortController().signal);
+		expect(lxd.instance?.status).toBe("Running");
+
+		const journalPath = join(stateRoot, runId, "journal.json");
+		const current = JSON.parse(await readFile(journalPath, "utf-8"));
+		await writeFile(
+			journalPath,
+			JSON.stringify({ ...current, physicalState: "lost", stopReason: "delivery_failed" }),
+			{ mode: 0o600 },
+		);
+
+		const restarted = new LxdCloudRunnerProviderBackend(settings, lxd, new FakeGuest(), fetcher);
+		await restarted.reconcile();
+		expect(lxd.instance).toBeUndefined();
+		expect(lxd.powerCalls).toContain("stop");
+		expect(lxd.deleteCalls).toContain(current.instanceName);
+		const persisted = JSON.parse(await readFile(journalPath, "utf-8"));
+		expect(persisted).toMatchObject({
+			physicalState: "lost",
+			deletionConfirmed: true,
+			capacityReleased: true,
+			stopReason: "delivery_failed",
+		});
+	});
+
+	it("preserves deletionConfirmed and stopReason across stop(), retirePoweredOff, and reconcile(stopping), and deduplicates bind RPC + host reads per boot", async () => {
+		const stateRoot = join(await root(), "state");
+		const lxd = new FakeLxd();
+		const requests: Array<{ url: string; body: Record<string, unknown> }> = [];
+		const settings = governedConfig(stateRoot);
+		const baseFetcher = fetchProvisioner(requests);
+		let bindCalls = 0;
+		const fetcher: typeof fetch = (input, init) => {
+			if (String(input).includes("qorpera_bind_native_identity_credential")) bindCalls += 1;
+			return baseFetcher(input, init);
+		};
+		vi.mocked(readRuntimeNodeHost).mockClear();
+		const backend = new LxdCloudRunnerProviderBackend(settings, lxd, new FakeGuest(), fetcher);
+		const runner = await backend.acquire(runId, work(), new AbortController().signal);
+		expect(bindCalls).toBe(1);
+		expect(vi.mocked(readRuntimeNodeHost)).toHaveBeenCalledTimes(1);
+
+		await backend.stop(runner, "revoked");
+		const stoppedJournal = JSON.parse(await readFile(join(stateRoot, runId, "journal.json"), "utf-8"));
+		expect(stoppedJournal).toMatchObject({
+			physicalState: "stopped",
+			deletionConfirmed: true,
+			capacityReleased: true,
+			stopReason: "revoked",
+		});
+
+		const run2 = "20000000-0000-4000-8000-000000000077";
+		const lxd2 = new FakeLxd();
+		const backend2 = new LxdCloudRunnerProviderBackend(settings, lxd2, new FakeGuest(), fetcher);
+		await backend2.acquire(run2, { ...work(), runId: run2 }, new AbortController().signal);
+		const j2Path = join(stateRoot, run2, "journal.json");
+		const j2 = JSON.parse(await readFile(j2Path, "utf-8"));
+		await writeFile(j2Path, JSON.stringify({ ...j2, physicalState: "stopping", stopReason: "idle" }), {
+			mode: 0o600,
+		});
+		await new LxdCloudRunnerProviderBackend(settings, lxd2, new FakeGuest(), fetcher).reconcile();
+		expect(JSON.parse(await readFile(j2Path, "utf-8"))).toMatchObject({
+			physicalState: "stopped",
+			deletionConfirmed: true,
+			capacityReleased: true,
+			stopReason: "idle",
+		});
 	});
 });

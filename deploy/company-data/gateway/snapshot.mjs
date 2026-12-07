@@ -391,21 +391,36 @@ export function splitSqlStatements(sql) {
 }
 
 function stripLeadingSqlComments(stmt) {
-	let s = stmt.trimStart();
+	let i = 0;
+	const len = stmt.length;
 	for (;;) {
-		if (s.startsWith("--")) {
-			const nl = s.indexOf("\n");
-			s = nl === -1 ? "" : s.slice(nl + 1).trimStart();
-		} else if (s.startsWith("/*")) {
-			const end = s.indexOf("*/");
-			s = end === -1 ? "" : s.slice(end + 2).trimStart();
+		while (i < len && /\s/.test(stmt[i])) i++;
+		if (i + 1 < len && stmt[i] === "-" && stmt[i + 1] === "-") {
+			const nl = stmt.indexOf("\n", i + 2);
+			if (nl === -1) return "";
+			i = nl + 1;
+		} else if (i + 1 < len && stmt[i] === "/" && stmt[i + 1] === "*") {
+			let depth = 1;
+			i += 2;
+			while (i < len && depth > 0) {
+				if (stmt[i] === "/" && stmt[i + 1] === "*") {
+					depth++;
+					i += 2;
+				} else if (stmt[i] === "*" && stmt[i + 1] === "/") {
+					depth--;
+					i += 2;
+				} else {
+					i++;
+				}
+			}
+			if (depth > 0) return "";
 		} else {
-			return s;
+			return stmt.slice(i);
 		}
 	}
 }
 
-function classifySchemaSql(rawSchema) {
+export function classifySchemaSql(rawSchema) {
 	const preData = [];
 	const postData = [];
 	const materializedViews = [];
@@ -424,7 +439,11 @@ function classifySchemaSql(rawSchema) {
 			continue;
 		}
 		const isPostData =
+			/^CREATE\s+(?:UNIQUE\s+)?INDEX\b/i.test(core) ||
+			/^ALTER\s+INDEX\b/i.test(core) ||
+			/^COMMENT\s+ON\s+INDEX\b/i.test(core) ||
 			/^ALTER\s+TABLE\s+(?:ONLY\s+)?[\s\S]+\bADD\s+CONSTRAINT\b[\s\S]+\bFOREIGN\s+KEY\b/i.test(core) ||
+			/^ALTER\s+TABLE\s+(?:ONLY\s+)?[\s\S]+\b(?:CLUSTER\s+ON|REPLICA\s+IDENTITY\s+USING\s+INDEX)\b/i.test(core) ||
 			/^CREATE\s+(?:CONSTRAINT\s+)?TRIGGER\b/i.test(core) ||
 			/^CREATE\s+POLICY\b/i.test(core) ||
 			/^ALTER\s+TABLE\s+(?:ONLY\s+)?[\s\S]+\b(?:ENABLE|FORCE)\s+ROW\s+LEVEL\s+SECURITY\b/i.test(core);
@@ -556,27 +575,26 @@ async function computeTableCuts(client, schema, table, partBytes) {
 	if (!table.pkCols || table.pkCols.length === 0) return [];
 	if (table.heapBytes <= partBytes) return [];
 	const rel = `${quoted(schema)}.${quoted(table.name)}`;
-	const countRes = await client.query(`select count(*)::bigint as n from ${rel}`);
-	const totalRows = Number(countRes.rows[0]?.n ?? 0);
-	if (totalRows <= 0) return [];
-	const rowsPerPart = Math.max(1_000, Math.round(partBytes / Math.max(1, table.heapBytes / totalRows)));
-	if (totalRows <= rowsPerPart) return [];
 	const keyExprs = table.pkCols.map(quoted);
 	const orderBy = keyExprs.join(", ");
-	if (table.pkCols.length === 1) {
-		const keyCol = keyExprs[0];
-		const cutRes = await client.query(
-			`select ${keyCol}::text as k from (select ${keyCol}, row_number() over (order by ${keyCol}) as rn from ${rel}) s
-			where rn % ${rowsPerPart} = 0 order by ${keyCol}`,
-		);
-		return cutRes.rows.map((r) => r.k);
-	}
-	const selectCols = keyExprs.map((col, idx) => `${col}::text as k${idx}`).join(", ");
 	const innerCols = keyExprs.join(", ");
+	const selectCols = table.pkCols.length === 1 ? `${keyExprs[0]}::text as k` : keyExprs.map((col, idx) => `${col}::text as k${idx}`).join(", ");
 	const cutRes = await client.query(
-		`select ${selectCols} from (select ${innerCols}, row_number() over (order by ${orderBy}) as rn from ${rel}) s
-		where rn % ${rowsPerPart} = 0 order by ${orderBy}`,
+		`with ranked as (
+			select ${innerCols}, row_number() over (order by ${orderBy}) as rn, count(*) over () as total_rows
+			from ${rel}
+		), sized as (
+			select ${innerCols}, rn, total_rows,
+				greatest(1000, round($1::numeric / greatest(1::numeric, $2::numeric / greatest(total_rows, 1))))::bigint as rows_per_part
+			from ranked
+		)
+		select ${selectCols}
+		from sized
+		where total_rows > rows_per_part and rn % rows_per_part = 0
+		order by ${orderBy}`,
+		[partBytes, table.heapBytes],
 	);
+	if (table.pkCols.length === 1) return cutRes.rows.map((r) => r.k);
 	return cutRes.rows.map((row) => table.pkCols.map((_, idx) => row[`k${idx}`]));
 }
 
@@ -956,7 +974,11 @@ export async function exportDatabaseSnapshot({
 		if (movedPrev) {
 			try {
 				rmSync(backupDir, { recursive: true, force: true });
-			} catch {}
+			} catch (error) {
+				if (error?.code !== "ENOENT") {
+					process.stderr.write(`snapshot: failed removing previous backup ${backupDir}: ${error instanceof Error ? error.message : String(error)}\n`);
+				}
+			}
 		}
 		return {
 			manifest,
@@ -981,6 +1003,7 @@ export async function restoreDatabaseSnapshot({
 	password = store.logins.admin,
 	applySchema = true,
 	verifyHashes = true,
+	allowNonReplica = false,
 }) {
 	if (!DATABASE_NAME.test(schema)) throw new Error(`Invalid database schema name: ${schema}`);
 	const manifest = JSON.parse(readFileSync(safeChildPath(snapshotDir, "snapshot.json"), "utf8"));
@@ -1030,8 +1053,14 @@ export async function restoreDatabaseSnapshot({
 			await client.query("set local session_replication_role = 'replica'");
 			await client.query("release savepoint sp_rep");
 			replicaMode = true;
-		} catch {
+		} catch (error) {
 			await client.query("rollback to savepoint sp_rep");
+			if (error?.code !== "42501" || !allowNonReplica) {
+				throw new Error(
+					`Snapshot restore requires superuser privileges for session_replication_role = 'replica' (role "${user}" failed with ${error?.code ?? "error"}: ${error instanceof Error ? error.message : String(error)}); pass a superuser role or allowNonReplica: true`,
+					{ cause: error },
+				);
+			}
 		}
 
 		const restoredRows = {};

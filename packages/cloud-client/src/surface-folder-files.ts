@@ -1,4 +1,5 @@
 import { STUDIO_BINARY_MAX_BYTES, STUDIO_BINARY_MEDIA_TYPES, type StudioBinaryRef } from "@qorpera/contracts";
+import { CLOUD_MEMBER_FOLDER_PAGE } from "./cloud-member-folder.ts";
 
 export interface SurfaceFolderReadableFile {
 	readonly bytes: number;
@@ -16,7 +17,7 @@ export interface SurfaceFolderReader<TFile extends SurfaceFolderReadableFile = S
 		after: string | null,
 		limit: number,
 		signal: AbortSignal,
-	): Promise<{ readonly entries: readonly SurfaceFolderEntry<TFile>[] }>;
+	): Promise<{ readonly entries: readonly SurfaceFolderEntry<TFile>[]; readonly next?: string | null }>;
 	readFile(
 		file: TFile,
 		signal: AbortSignal,
@@ -55,6 +56,7 @@ const STUDIO_MAX_FILE_BYTES = 256 * 1024;
 const STUDIO_MAX_TOTAL_BYTES = 1024 * 1024;
 const STUDIO_MAX_FILES = 32;
 const STUDIO_MAX_SUBFOLDERS = 32;
+const STUDIO_MAX_FOLDER_ENTRIES = 1_000;
 const STUDIO_FOLDER_DEPTH = 3;
 const STUDIO_LIST_CONCURRENCY = 4;
 const STUDIO_READ_CONCURRENCY = 6;
@@ -89,9 +91,22 @@ export async function readSurfaceFolderFiles<TFile extends SurfaceFolderReadable
 	const uniqueRoots = [...new Set(roots.map((root) => root.replace(/^\/+|\/+$/g, "")).filter(Boolean))];
 	if (!uniqueRoots.length || signal.aborted) return EMPTY_FOLDER;
 	const listFolder = async (parent: string): Promise<readonly SurfaceFolderEntry<TFile>[]> => {
+		const collected: SurfaceFolderEntry<TFile>[] = [];
+		let after: string | null = null;
 		try {
-			return (await folder.list(parent, null, 100, signal)).entries;
+			while (!signal.aborted && collected.length < STUDIO_MAX_FOLDER_ENTRIES) {
+				const page = await folder.list(parent, after, CLOUD_MEMBER_FOLDER_PAGE, signal);
+				for (const entry of page.entries) {
+					collected.push(entry);
+					if (collected.length >= STUDIO_MAX_FOLDER_ENTRIES) break;
+				}
+				const next = page.next ?? null;
+				if (next === null || next === after || page.entries.length === 0) break;
+				after = next;
+			}
+			return collected;
 		} catch {
+			if (signal.aborted) return [];
 			unread?.(parent);
 			return [];
 		}

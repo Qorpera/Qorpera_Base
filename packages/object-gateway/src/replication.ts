@@ -31,16 +31,13 @@ export interface ObjectGatewayReplicationOptions {
 interface PendingObject extends LegacyObjectMigrationItem {
 	state: "unconfirmed" | "replicate" | "delete" | "deleted" | "blocked";
 	authorizationId?: string;
-	/** Folder GC (C1D §9.9): when a blocked entry's folder-v2 object was first found with no catalog row. */
 	missingSince?: string;
 }
 
-/** An entry the reconcile gave up on (`blocked`), for folder GC's check of bytes with no catalog row. */
 export interface BlockedObject extends LegacyObjectMigrationItem {
 	missingSince?: string;
 }
 
-/** Stored objects' audit lines kept for one later sync. At this many an upload writes them itself. */
 const MAX_STORED_LINES = 1000;
 const RECONCILE_CONCURRENCY = 4;
 const STATUS_CONCURRENCY = 16;
@@ -87,7 +84,6 @@ function verify(bytes: Uint8Array, object: LegacyObjectMigrationItem): VerifiedO
 	}
 }
 
-/** Cloud-owned reconciliation. A pending intent is never a canonical company mutation or public message. */
 export class ObjectGatewayReplication {
 	readonly #journal: ObjectGatewayJournal;
 	readonly #store: FileSystemObjectStore;
@@ -101,10 +97,13 @@ export class ObjectGatewayReplication {
 	#storedLinesRefused = false;
 	readonly #pendingAudit: AuditWaiter[] = [];
 	#auditInFlight = false;
+	#indexHydrated = false;
+	#hydrationInFlight: Promise<{ pending: number; blocked: number; degraded: boolean }> | undefined;
+	readonly #hydrationBuffers = new Set<Map<string, { value: unknown }>>();
+	readonly #activeKeys = new Set<string>();
+	readonly #blockedEntries = new Map<string, BlockedObject>();
 	readonly #deletedKeys = new Set<string>();
-	readonly #keyVersions = new Map<string, number>();
-	#mutationEpoch = 0;
-	#statusInFlight: Promise<{ pending: number; blocked: number; degraded: boolean }> | undefined;
+	readonly #invalidKeys = new Map<string, Error>();
 	readonly #nasGate: MaintenanceGate;
 	readonly #verifyReplicaReadBack: boolean;
 	readonly #onPendingPressure: (() => void) | undefined;
@@ -130,9 +129,11 @@ export class ObjectGatewayReplication {
 			1,
 			options.pressureThreshold ?? Math.min(256, Math.floor(journal.maxRecords / 4)),
 		);
+		if (typeof journal.onMutation === "function") {
+			journal.onMutation((name, value) => this.#onJournalMutation(name, value));
+		}
 	}
 
-	/** Callbacks belong to the trusted gateway, never to a request body. */
 	async uploadWithAuthority(
 		profileId: string,
 		sha256: string,
@@ -157,9 +158,7 @@ export class ObjectGatewayReplication {
 			const prior = await this.#journal.read(key(object));
 			if (prior !== undefined && pendingObject(prior, key(object)).state === "delete")
 				throw new ObjectDependencyError(409);
-			this.#invalidateDeleted(key(object));
 			await this.#journal.write(key(object), { ...object, state: "unconfirmed" });
-			this.#statusInFlight = undefined;
 			const result = await this.#store.put(profileId, sha256, bytes, proven);
 			await authority.confirm();
 			this.#storedLines.push({
@@ -176,15 +175,10 @@ export class ObjectGatewayReplication {
 		});
 	}
 
-	/** Writes the stored objects' audit lines waiting, with one sync, after any write already going. */
 	flushStoredLines(): Promise<void> {
 		return this.#append([]);
 	}
 
-	/** Appends `events` after the stored objects' lines waiting, in one write with one sync, one call at a time. So an
-	 * object's stored line comes before any later line about that object: its upload and whoever writes that line hold
-	 * the object's lock in turn. A refused write keeps the lines waiting and refuses uploads until a later try writes
-	 * them. A write whose sync failed may have landed, so that try can repeat its lines, same text and time. */
 	#append(events: readonly Record<string, unknown>[]): Promise<void> {
 		return new Promise<void>((resolve, reject) => {
 			this.#pendingAudit.push({ events, resolve, reject });
@@ -208,16 +202,12 @@ export class ObjectGatewayReplication {
 				}
 				try {
 					await this.#journal.audit(...events);
-					if (this.#storedLinesRefused) {
-						this.#storedLinesRefused = false;
-						this.#statusInFlight = undefined;
-					}
+					if (this.#storedLinesRefused) this.#storedLinesRefused = false;
 					for (const item of batch) item.resolve();
 				} catch (error) {
 					if (lines.length > 0) {
 						this.#storedLines.unshift(...lines);
 						this.#storedLinesRefused = true;
-						this.#statusInFlight = undefined;
 					}
 					for (const item of batch) item.reject(error);
 				}
@@ -227,71 +217,42 @@ export class ObjectGatewayReplication {
 		}
 	}
 
-	/** Runs `operation` under the object's lock: the one its upload, replication, cleanup and folder GC's lane take. */
 	async exclusive<T>(profileId: string, sha256: string, operation: () => Promise<T>): Promise<T> {
 		return this.#journal.exclusive(key({ profileId, sha256, bytes: 0 }), operation);
 	}
 
-	/** Folder GC (C1D §9.8), with the object's lock held: the reconcile copies the object's replica again. An entry of
-	 * the deleted-company lane (`delete`, `deleted`) is left alone. */
 	async requeueLocked(object: LegacyObjectMigrationItem): Promise<void> {
 		const name = key(object);
 		const prior = await this.#journal.read(name);
 		if (prior !== undefined && ["delete", "deleted"].includes(pendingObject(prior, name).state)) return;
-		this.#invalidateDeleted(name);
 		await this.#journal.write(name, { ...object, state: "replicate" });
-		this.#statusInFlight = undefined;
 	}
 
-	/** Folder GC, with the object's lock held: the object is gone, so its entry goes, unless it is the deleted-company
-	 * lane's. */
 	async forgetLocked(profileId: string, sha256: string): Promise<void> {
 		const name = key({ profileId, sha256, bytes: 0 });
 		const prior = await this.#journal.read(name);
 		if (prior === undefined || ["delete", "deleted"].includes(pendingObject(prior, name).state)) return;
-		this.#invalidateDeleted(name);
 		await this.#journal.remove(name);
-		this.#statusInFlight = undefined;
 	}
 
-	/** Up to `limit` blocked entries, by name after `after`, reading at most 500 entries. `next` is where the next call
-	 * goes on from, or undefined once the list has been read to its end. */
 	async blockedEntries(
 		after: string | undefined,
 		limit: number,
 	): Promise<{ objects: BlockedObject[]; next: string | undefined }> {
-		const names = (await this.#journal.list("pending")).filter((name) => after === undefined || name > after);
+		await this.#ensureIndex();
+		const names = [...this.#blockedEntries.keys()].filter((name) => after === undefined || name > after).sort();
 		const objects: BlockedObject[] = [];
-		let read = 0;
 		let last: string | undefined;
 		for (const name of names) {
-			if (objects.length >= limit || read >= 500) return { objects, next: last };
-			if (this.#deletedKeys.has(name)) {
-				last = name;
-				continue;
-			}
-			read++;
+			if (objects.length >= limit) return { objects, next: last };
+			const entry = this.#blockedEntries.get(name);
+			if (!entry) continue;
 			last = name;
-			const version = this.#keyVersions.get(name);
-			const stored = await this.#journal.read(name, { skipDirectoryCheck: true });
-			if (stored === undefined) continue;
-			const entry = pendingObject(stored, name);
-			if (entry.state === "deleted") {
-				this.#rememberDeletedIfUnchanged(name, version);
-				continue;
-			}
-			if (entry.state !== "blocked") continue;
-			objects.push({
-				profileId: entry.profileId,
-				sha256: entry.sha256,
-				bytes: entry.bytes,
-				...(entry.missingSince === undefined ? {} : { missingSince: entry.missingSince }),
-			});
+			objects.push({ ...entry });
 		}
 		return { objects, next: undefined };
 	}
 
-	/** With the object's lock held: its entry, if it is blocked. */
 	async blockedLocked(profileId: string, sha256: string): Promise<BlockedObject | undefined> {
 		const name = key({ profileId, sha256, bytes: 0 });
 		const stored = await this.#journal.read(name);
@@ -306,11 +267,8 @@ export class ObjectGatewayReplication {
 		};
 	}
 
-	/** With the object's lock held: a blocked entry notes when its object was first found with no catalog row, or,
-	 * with no time, forgets it. */
 	async markMissingLocked(object: LegacyObjectMigrationItem, since?: string): Promise<void> {
 		const name = key(object);
-		this.#invalidateDeleted(name);
 		await this.#journal.write(name, {
 			profileId: object.profileId,
 			sha256: object.sha256,
@@ -318,7 +276,6 @@ export class ObjectGatewayReplication {
 			state: "blocked",
 			...(since === undefined ? {} : { missingSince: since }),
 		});
-		this.#statusInFlight = undefined;
 	}
 
 	audit(event: Record<string, unknown>): Promise<void> {
@@ -329,72 +286,125 @@ export class ObjectGatewayReplication {
 		const object: PendingObject = { profileId, sha256, bytes, state: "delete", authorizationId };
 		const name = key(object);
 		await this.#journal.exclusive(name, async () => {
-			this.#invalidateDeleted(name);
 			await this.#journal.write(name, object);
-			this.#statusInFlight = undefined;
 			await this.#delete(object, false);
 		});
 	}
 
-	#invalidateDeleted(name: string): void {
-		this.#deletedKeys.delete(name);
-		this.#keyVersions.set(name, ++this.#mutationEpoch);
-		this.#statusInFlight = undefined;
-	}
-
-	#rememberDeletedIfUnchanged(name: string, versionBeforeRead: number | undefined): void {
-		// WHY: Reject stale unlocked reads that raced with an upload or revive invalidating the same key.
-		if (this.#keyVersions.get(name) === versionBeforeRead) this.#deletedKeys.add(name);
-	}
-
-	#pruneDeletedCache(names: readonly string[]): void {
-		if (this.#deletedKeys.size === 0 && this.#keyVersions.size === 0) return;
-		const present = new Set(names);
-		for (const cached of this.#deletedKeys) {
-			if (!present.has(cached)) this.#deletedKeys.delete(cached);
+	#onJournalMutation(name: string, value: unknown): void {
+		if (!name.startsWith("pending/")) return;
+		this.#hydrationInFlight = undefined;
+		for (const buffer of this.#hydrationBuffers) buffer.set(name, { value });
+		if (this.#indexHydrated) {
+			this.#applyEntry(name, value, this.#activeKeys, this.#blockedEntries, this.#deletedKeys, this.#invalidKeys);
 		}
-		for (const key of this.#keyVersions.keys()) {
-			if (!present.has(key)) this.#keyVersions.delete(key);
+	}
+
+	#applyEntry(
+		name: string,
+		value: unknown,
+		active: Set<string>,
+		blocked: Map<string, BlockedObject>,
+		deleted: Set<string>,
+		invalid: Map<string, Error>,
+	): void {
+		active.delete(name);
+		blocked.delete(name);
+		deleted.delete(name);
+		invalid.delete(name);
+		if (value === undefined) return;
+		try {
+			const entry = pendingObject(value, name);
+			if (entry.state === "deleted") deleted.add(name);
+			else if (entry.state === "blocked") {
+				blocked.set(name, {
+					profileId: entry.profileId,
+					sha256: entry.sha256,
+					bytes: entry.bytes,
+					...(entry.missingSince === undefined ? {} : { missingSince: entry.missingSince }),
+				});
+			} else {
+				active.add(name);
+			}
+		} catch (error) {
+			invalid.set(name, error instanceof Error ? error : new Error("Replication intent is invalid"));
+		}
+	}
+
+	async #ensureIndex(): Promise<void> {
+		if (this.#indexHydrated) return;
+		await this.#startOrJoinHydration();
+	}
+
+	async #startOrJoinHydration(): Promise<{ pending: number; blocked: number; degraded: boolean }> {
+		if (this.#hydrationInFlight) return this.#hydrationInFlight;
+		// WHY: Coalesce overlapping initial hydration scans while invalidating on mutations so post-mutation callers observe fresh state.
+		const pending = this.#hydrate();
+		this.#hydrationInFlight = pending;
+		try {
+			return await pending;
+		} finally {
+			if (this.#hydrationInFlight === pending) this.#hydrationInFlight = undefined;
+		}
+	}
+
+	async #hydrate(): Promise<{ pending: number; blocked: number; degraded: boolean }> {
+		const mutations = new Map<string, { value: unknown }>();
+		this.#hydrationBuffers.add(mutations);
+		try {
+			const names = await this.#journal.list("pending");
+			const active = new Set<string>();
+			const blocked = new Map<string, BlockedObject>();
+			const deleted = new Set<string>();
+			const invalid = new Map<string, Error>();
+			let cursor = 0;
+			const worker = async (): Promise<void> => {
+				while (cursor < names.length) {
+					const name = names[cursor++]!;
+					const stored = await this.#journal.read(name, { skipDirectoryCheck: true });
+					this.#applyEntry(name, stored, active, blocked, deleted, invalid);
+				}
+			};
+			await Promise.all(Array.from({ length: Math.min(STATUS_CONCURRENCY, names.length) }, () => worker()));
+			const snapshot = {
+				pending: active.size,
+				blocked: blocked.size,
+				degraded: this.#lastError || this.#storedLinesRefused || active.size > 0 || blocked.size > 0,
+			};
+			const snapshotError = invalid.values().next().value;
+			if (!this.#indexHydrated) {
+				for (const [name, change] of mutations) {
+					this.#applyEntry(name, change.value, active, blocked, deleted, invalid);
+				}
+				this.#activeKeys.clear();
+				this.#blockedEntries.clear();
+				this.#deletedKeys.clear();
+				this.#invalidKeys.clear();
+				for (const name of active) this.#activeKeys.add(name);
+				for (const [name, item] of blocked) this.#blockedEntries.set(name, item);
+				for (const name of deleted) this.#deletedKeys.add(name);
+				for (const [name, error] of invalid) this.#invalidKeys.set(name, error);
+				this.#indexHydrated = true;
+			}
+			if (snapshotError) throw snapshotError;
+			return snapshot;
+		} finally {
+			this.#hydrationBuffers.delete(mutations);
 		}
 	}
 
 	async status(): Promise<{ pending: number; blocked: number; degraded: boolean }> {
-		if (this.#statusInFlight) return this.#statusInFlight;
-		// WHY: Coalesce overlapping /healthz and /readyz journal scans while invalidating on any state mutation.
-		const pending = this.#scanStatus();
-		this.#statusInFlight = pending;
-		try {
-			return await pending;
-		} finally {
-			if (this.#statusInFlight === pending) this.#statusInFlight = undefined;
+		if (this.#indexHydrated) {
+			if (this.#invalidKeys.size > 0) throw this.#invalidKeys.values().next().value!;
+			const pending = this.#activeKeys.size;
+			const blocked = this.#blockedEntries.size;
+			return {
+				pending,
+				blocked,
+				degraded: this.#lastError || this.#storedLinesRefused || pending > 0 || blocked > 0,
+			};
 		}
-	}
-
-	async #scanStatus(): Promise<{ pending: number; blocked: number; degraded: boolean }> {
-		const names = await this.#journal.list("pending");
-		this.#pruneDeletedCache(names);
-		const toRead = names.filter((name) => !this.#deletedKeys.has(name));
-		let pending = 0;
-		let blocked = 0;
-		let cursor = 0;
-		const worker = async (): Promise<void> => {
-			while (cursor < toRead.length) {
-				const name = toRead[cursor++]!;
-				const version = this.#keyVersions.get(name);
-				const stored = await this.#journal.read(name, { skipDirectoryCheck: true });
-				if (stored === undefined) continue;
-				const entry = pendingObject(stored, name);
-				if (entry.state === "deleted") this.#rememberDeletedIfUnchanged(name, version);
-				else if (entry.state === "blocked") blocked++;
-				else pending++;
-			}
-		};
-		await Promise.all(Array.from({ length: Math.min(STATUS_CONCURRENCY, toRead.length) }, () => worker()));
-		return {
-			pending,
-			blocked,
-			degraded: this.#lastError || this.#storedLinesRefused || pending > 0 || blocked > 0,
-		};
+		return this.#startOrJoinHydration();
 	}
 
 	async reconcile(limit = 50): Promise<void> {
@@ -403,44 +413,21 @@ export class ObjectGatewayReplication {
 		if (this.#running) return;
 		this.#running = true;
 		this.#pendingSinceReconcile = 0;
-		if (this.#lastError) {
-			this.#lastError = false;
-			this.#statusInFlight = undefined;
-		}
+		if (this.#lastError) this.#lastError = false;
 		try {
 			await this.flushStoredLines().catch(() => {
 				this.#lastError = true;
-				this.#statusInFlight = undefined;
 			});
-			const names = await this.#journal.list("pending");
-			this.#pruneDeletedCache(names);
+			await this.#ensureIndex();
+			if (this.#invalidKeys.size > 0) this.#lastError = true;
+			const activeNames = [...this.#activeKeys].sort();
 			const ordered = this.#pendingCursor
 				? [
-						...names.filter((name) => name > this.#pendingCursor!),
-						...names.filter((name) => name <= this.#pendingCursor!),
+						...activeNames.filter((name) => name > this.#pendingCursor!),
+						...activeNames.filter((name) => name <= this.#pendingCursor!),
 					]
-				: names;
-			const candidates = ordered.filter((name) => !this.#deletedKeys.has(name));
-			const selected: string[] = [];
-			for (let offset = 0; offset < candidates.length && selected.length < limit; offset += STATUS_CONCURRENCY) {
-				const slice = candidates.slice(offset, offset + STATUS_CONCURRENCY);
-				const versions = slice.map((name) => this.#keyVersions.get(name));
-				const records = await Promise.all(
-					slice.map((name) => this.#journal.read(name, { skipDirectoryCheck: true })),
-				);
-				for (let i = 0; i < slice.length && selected.length < limit; i++) {
-					const name = slice[i]!;
-					const stored = records[i];
-					if (stored === undefined) continue;
-					const initial = pendingObject(stored, name);
-					if (initial.state === "deleted") {
-						this.#rememberDeletedIfUnchanged(name, versions[i]);
-						continue;
-					}
-					if (initial.state === "blocked") continue;
-					selected.push(name);
-				}
-			}
+				: activeNames;
+			const selected = ordered.slice(0, limit);
 			this.#pendingCursor = selected.length >= limit ? selected.at(-1) : undefined;
 			let pendingIndex = 0;
 			let pendingAborted = false;
@@ -449,8 +436,11 @@ export class ObjectGatewayReplication {
 					const name = selected[pendingIndex++]!;
 					try {
 						await this.#journal.exclusive(name, async () => {
-							const stored = await this.#journal.read(name);
-							if (stored === undefined) return;
+							const stored = await this.#journal.read(name, { skipDirectoryCheck: true });
+							if (stored === undefined) {
+								this.#activeKeys.delete(name);
+								return;
+							}
 							const object = pendingObject(stored, name);
 							try {
 								if (object.state === "delete") await this.#delete(object, true);
@@ -458,11 +448,8 @@ export class ObjectGatewayReplication {
 									await this.#replicate(object);
 							} catch (error) {
 								this.#lastError = true;
-								this.#statusInFlight = undefined;
 								if (error instanceof ObjectDependencyError && !error.unavailable && object.state !== "delete") {
-									this.#invalidateDeleted(name);
 									await this.#journal.write(name, { ...object, state: "blocked" });
-									this.#statusInFlight = undefined;
 									await this.audit({
 										event: "replication_blocked",
 										at: new Date().toISOString(),
@@ -475,7 +462,6 @@ export class ObjectGatewayReplication {
 					} catch {
 						pendingAborted = true;
 						this.#lastError = true;
-						this.#statusInFlight = undefined;
 					}
 				}
 			};
@@ -483,7 +469,6 @@ export class ObjectGatewayReplication {
 				Array.from({ length: Math.min(RECONCILE_CONCURRENCY, selected.length) }, () => pendingWorker()),
 			);
 			if (pendingAborted) return;
-			// The durable catalog discovers Supabase-first writes even if a client died before mirroring.
 			const discovered = await this.#authority.listLegacyObjects(this.#scanCursor, limit);
 			let discoveredIndex = 0;
 			let discoveredAborted = false;
@@ -496,24 +481,18 @@ export class ObjectGatewayReplication {
 							const prior = await this.#journal.read(name);
 							if (prior !== undefined) {
 								if (!["deleted", "blocked"].includes(pendingObject(prior, name).state)) return;
-								// A new, currently authorized upload of the same immutable hash
-								// must not be stranded behind an older cleanup tombstone.
 								await this.#authority.authorizeReplication(object.profileId, object.sha256, object.bytes);
 							}
-							this.#invalidateDeleted(name);
 							await this.#journal.write(name, { ...object, state: "unconfirmed" });
-							this.#statusInFlight = undefined;
 							try {
 								await this.#replicate({ ...object, state: "unconfirmed" });
 							} catch {
 								this.#lastError = true;
-								this.#statusInFlight = undefined;
 							}
 						});
 					} catch {
 						discoveredAborted = true;
 						this.#lastError = true;
-						this.#statusInFlight = undefined;
 					}
 				}
 			};
@@ -523,30 +502,23 @@ export class ObjectGatewayReplication {
 			if (!discoveredAborted) {
 				this.#scanCursor = discovered.length < limit ? undefined : discovered.at(-1);
 				// WHY: Prune legacy state="deleted" tombstones so pending/ cannot lock out at MAX_RECORDS.
-				const staleDeleted = names
-					.filter((name) => this.#deletedKeys.has(name))
-					.slice(0, MAX_LEGACY_TOMBSTONE_PRUNE);
+				const staleDeleted = [...this.#deletedKeys].sort().slice(0, MAX_LEGACY_TOMBSTONE_PRUNE);
 				let pruneIndex = 0;
 				const pruneWorker = async (): Promise<void> => {
 					while (pruneIndex < staleDeleted.length) {
 						const name = staleDeleted[pruneIndex++]!;
 						await this.#journal
 							.exclusive(name, async () => {
-								const stored = await this.#journal.read(name);
+								const stored = await this.#journal.read(name, { skipDirectoryCheck: true });
 								if (stored === undefined) {
 									this.#deletedKeys.delete(name);
-									this.#keyVersions.delete(name);
 									return;
 								}
 								if (pendingObject(stored, name).state !== "deleted") return;
 								await this.#journal.remove(name);
-								this.#deletedKeys.delete(name);
-								this.#keyVersions.delete(name);
-								this.#statusInFlight = undefined;
 							})
 							.catch(() => {
 								this.#lastError = true;
-								this.#statusInFlight = undefined;
 							});
 					}
 				};
@@ -556,14 +528,12 @@ export class ObjectGatewayReplication {
 			}
 		} catch {
 			this.#lastError = true;
-			this.#statusInFlight = undefined;
 		} finally {
 			this.#running = false;
 		}
 	}
 
 	async #replicate(object: PendingObject): Promise<void> {
-		// Never recreate a missing/deleted catalog row from an old upload intent.
 		await this.#authority.authorizeReplication(object.profileId, object.sha256, object.bytes);
 		let bytes: Uint8Array;
 		try {
@@ -588,7 +558,6 @@ export class ObjectGatewayReplication {
 			bytes: object.bytes,
 		});
 		await this.#journal.remove(key(object));
-		this.#statusInFlight = undefined;
 	}
 
 	async #delete(object: PendingObject, gated: boolean): Promise<void> {
@@ -614,8 +583,5 @@ export class ObjectGatewayReplication {
 			authorizationId: object.authorizationId,
 		});
 		await this.#journal.remove(name);
-		this.#deletedKeys.delete(name);
-		this.#keyVersions.delete(name);
-		this.#statusInFlight = undefined;
 	}
 }

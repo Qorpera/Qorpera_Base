@@ -61,6 +61,14 @@ function stageModel(block: SurfaceStage3dBlock, ctx: SurfaceBlockContext): Studi
 	return pickStudioModel(ctx.files, ctx.binaries, ctx.folderRoot);
 }
 
+export function hasStageModel(
+	block: SurfaceStage3dBlock,
+	ctx: SurfaceBlockContext,
+	legacy: LegacyStudioModel | undefined,
+): boolean {
+	return Boolean(stageModel(block, ctx) || (legacy && isPlainRecord(legacy.value)));
+}
+
 export class SurfaceStages {
 	readonly #read: StudioBinaryReader;
 	readonly #signal: AbortSignal;
@@ -168,5 +176,24 @@ export class SurfaceStages {
 	setColorway(key: string, index: number, value: string | undefined): void {
 		this.#stages.get(key)?.setColorway(value);
 		this.#viewers.get(key)?.setColorway(index);
+	}
+
+	pause(): void {
+		for (const stage of this.#stages.values()) stage.pause();
+	}
+
+	pauseExcept(activeKeys: ReadonlySet<string>): void {
+		for (const [key, stage] of this.#stages) {
+			if (activeKeys.has(key)) stage.resume();
+			else stage.pause();
+		}
+	}
+
+	resume(): void {
+		for (const stage of this.#stages.values()) stage.resume();
+	}
+
+	deactivate(): void {
+		this.keep(new Set());
 	}
 }

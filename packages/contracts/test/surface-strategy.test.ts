@@ -75,6 +75,52 @@ describe("economics expression engine and document parser", () => {
 		expect(evaluateEconomicsExpression("constructor()", scope)).toBeNull();
 	});
 
+	it("evaluates if() lazily across multi-operator untaken branches and blocks prototype lookups", () => {
+		expect(
+			evaluateEconomicsExpression("if(revenue == 0, 0, profit / revenue * 100)", { revenue: 0, profit: 100 }),
+		).toBe(0);
+		expect(
+			evaluateEconomicsExpression("if(revenue == 0, 0, profit / revenue * 100)", { revenue: 200, profit: 50 }),
+		).toBe(25);
+		expect(evaluateEconomicsExpression("if(x > 0, a / x + 1 + 2, 0)", { x: 0, a: 10 })).toBe(0);
+		expect(evaluateEconomicsExpression("if(x > 0, a / x + 1 + 2, 0)", { x: 2, a: 10 })).toBe(8);
+		expect(evaluateEconomicsExpression("if(a == 0, if(b == 0, 42, 10 / b + 1), 100 / a * 2)", { a: 0, b: 0 })).toBe(
+			42,
+		);
+		expect(evaluateEconomicsExpression("if(a == 0, if(b == 0, 42, 10 / b + 1), 100 / a * 2)", { a: 0, b: 5 })).toBe(
+			3,
+		);
+		expect(evaluateEconomicsExpression("toString", {})).toBeNull();
+		expect(evaluateEconomicsExpression("constructor", {})).toBeNull();
+		expect(evaluateEconomicsExpression("__proto__", {})).toBeNull();
+		expect(evaluateEconomicsExpression("if(1, 5, toString + 1)", {})).toBe(5);
+
+		const guardedDoc = parseEconomicsDocument({
+			inputs: [
+				{ id: "__proto__", label: "Bad", value: 1, min: 0, max: 10, tier: "hypothesis" },
+				{ id: "revenue", label: "Revenue", value: 0, min: 0, max: 100, tier: "hypothesis" },
+				{ id: "profit", label: "Profit", value: 50, min: 0, max: 100, tier: "hypothesis" },
+			],
+			computed: [
+				{ id: "constructor", expr: "1" },
+				{ id: "forward_ref", expr: "margin + 1" },
+				{ id: "margin", expr: "if(revenue == 0, 0, profit / revenue * 100)" },
+			],
+			curve: { xInput: "revenue", yOutput: "margin", xMin: 0, xMax: 100, steps: 10 },
+		});
+		expect(guardedDoc).not.toBeNull();
+		expect(guardedDoc?.inputs.map((item) => item.id)).toEqual(["revenue", "profit"]);
+		expect(guardedDoc?.computed.map((item) => item.id)).toEqual(["forward_ref", "margin"]);
+		const evalAtZero = evaluateEconomicsModel(guardedDoc!);
+		expect(evalAtZero.values.margin).toBe(0);
+		expect(evalAtZero.values.forward_ref).toBeNull();
+		const curve = evaluateEconomicsCurve(guardedDoc!);
+		expect(curve?.currentX).toBe(0);
+		expect(curve?.currentY).toBe(0);
+		expect(curve?.points[0]).toEqual({ x: 0, y: 0 });
+		expect(curve?.points.at(-1)).toEqual({ x: 100, y: 50 });
+	});
+
 	it("computes model values, constraints, and break-even plus capacity ceiling on curves", () => {
 		const doc = parseEconomicsDocument({
 			title: "Dealer Subscription",

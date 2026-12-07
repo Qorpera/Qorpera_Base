@@ -34,7 +34,6 @@ describe("Company File bounded control transport", () => {
 		[403, { code: "42501", message: "PRIVATE_DENIAL", details: {}, hint: null }, false],
 		[403, { code: "42501", message: "PRIVATE_DENIAL", details: null, hint: null, extra: true }, false],
 		[403, { code: "OTHER", message: "PRIVATE_DENIAL", details: null, hint: null }, false],
-		// A request on the publishable key: PostgREST answers 42501 with 401 (G2-2, qorpera_native_host_call).
 		[401, { code: "42501", message: "PRIVATE_DENIAL", details: null, hint: null }, true],
 		[401, { code: "OTHER", message: "PRIVATE_DENIAL", details: null, hint: null }, false],
 		[500, { code: "42501", message: "PRIVATE_DENIAL", details: null, hint: null }, false],
@@ -60,7 +59,6 @@ describe("Company File bounded control transport", () => {
 
 	it.each([
 		"qorpera_record_runtime_observation_batch",
-		"qorpera_begin_native_company_execution_v2",
 		"qorpera_begin_native_company_execution_v3",
 		"qorpera_bind_native_company_context",
 		"qorpera_memory_events_run",
@@ -159,7 +157,6 @@ describe("Company File bounded control transport", () => {
 			.call("qorpera_find_agent_mail", {}, new AbortController().signal)
 			.catch((error: unknown) => error);
 		expect(error instanceof CloudCompanyPathRpcPrecondition).toBe(precondition);
-		// Either way the diagnostic category stays what it was, and no database text leaks.
 		if (status === 412) expect((error as CloudRuntimeDiagnosticError).category).toBe("stale_version");
 		expect(String(error)).not.toContain("PRIVATE_DIAGNOSTIC");
 		expect(transport).toHaveBeenCalledOnce();
@@ -256,7 +253,6 @@ describe("Company File bounded control transport", () => {
 		const fenced = control.call("qorpera_fence_native_context", {}, new AbortController().signal);
 		const read = control.call("qorpera_assert_company_path_reads", {}, new AbortController().signal);
 		const readRejected = expect(read).rejects.toThrow("unavailable");
-		// The run cuts the fence's attempt at 10 s at first and gives the next twice as long: 12 s here is not a cut.
 		await vi.advanceTimersByTimeAsync(12_000);
 		await readRejected;
 		vi.useRealTimers();
@@ -265,8 +261,6 @@ describe("Company File bounded control transport", () => {
 	});
 
 	it("waits a caller's own budget instead of its 3 s stop, and still cuts the call at that budget (16 Oct 2026)", async () => {
-		// Two TESTCO runs (62cd3036, 5ca8ded9) failed their run-start reads at 3 s, while the database had them waiting
-		// up to 4 s in line for the run's job row: the caller's 10 s never applied.
 		vi.useFakeTimers();
 		let answer: (response: Response) => void = () => undefined;
 		const transport = vi.fn<typeof fetch>(async (input) =>
@@ -280,16 +274,13 @@ describe("Company File bounded control transport", () => {
 		const context = control.call("qorpera_describe_company_run_context", {}, new AbortController().signal, 10_000);
 		const wake = control.call("qorpera_read_native_wake", {}, new AbortController().signal, 10_000);
 		const wakeRejected = expect(wake).rejects.toMatchObject({ category: "timeout" });
-		// The same read with no budget of its own still stops at 3 s.
 		const unbudgeted = control.call("qorpera_read_native_wake", {}, new AbortController().signal);
 		const unbudgetedRejected = expect(unbudgeted).rejects.toMatchObject({ category: "timeout" });
 		await vi.advanceTimersByTimeAsync(3001);
 		await unbudgetedRejected;
-		// 4 s in, the run lock's longest wait: the budgeted calls are still waiting, and one answers.
 		await vi.advanceTimersByTimeAsync(1000);
 		answer(Response.json({ context: true }));
 		await expect(context).resolves.toEqual({ context: true });
-		// The one that never answers is cut at its budget, not before.
 		await vi.advanceTimersByTimeAsync(5998);
 		let settled = false;
 		void wake.then(
@@ -392,7 +383,6 @@ describe("Company File bounded control transport", () => {
 		expect(transport).not.toHaveBeenCalled();
 	});
 
-	// A lock wait that ran out of its budget (20260928339380): PostgREST returns SQLSTATE 55P03 as HTTP 500.
 	it.each([
 		"qorpera_describe_company_run_context",
 		"qorpera_assert_company_path_reads",
@@ -459,11 +449,9 @@ describe("the folder core's entry points (core C3)", () => {
 		"qorpera_folder_archive_coding_worker",
 		"qorpera_folder_manage_hook",
 		"qorpera_folder_note_interface_changes",
-		// The company's code kept in Qorpera (20260930720000).
 		"qorpera_folder_request_code_undo",
 		"qorpera_folder_code_request",
 		"qorpera_folder_describe_code_change",
-		// Existing code brought in (20260930736000).
 		"qorpera_folder_request_code_import",
 		"qorpera_folder_code_import",
 		"qorpera_folder_code_status",
@@ -523,7 +511,6 @@ describe("the folder core's entry points (core C3)", () => {
 	});
 
 	it.each([
-		// The commit's authority check, raised through PostgREST with its own status and code.
 		[409, "QRC01", "Company folder authority changed", "folder_authority_changed"],
 		[500, "55000", "Company execution is paused", null],
 		[403, "42501", "Run is unavailable", null],
@@ -541,7 +528,6 @@ describe("the folder core's entry points (core C3)", () => {
 				.catch((error: unknown) => error);
 			expect(error).toBeInstanceOf(CloudCompanyFolderRpcError);
 			expect(error).toMatchObject({ code, detail: message });
-			// The SQL's words stay out of the error's text; only the folder client reads them.
 			expect(String(error)).not.toContain(message);
 		}
 	});
@@ -580,7 +566,6 @@ describe("the folder core's entry points (core C3)", () => {
 		expect(missing).toBeInstanceOf(CloudCompanyFolderRpcError);
 		expect(missing).toMatchObject({ code: "PGRST202", category: "invalid_arguments" });
 		const page = "<html><body>504 Gateway Time-out</body></html>";
-		// PostgREST's connection errors are lost answers, not requests it refused; its service-key errors are authority.
 		for (const [status, code, category] of [
 			[503, "PGRST000", "transport_unavailable"],
 			[503, "PGRST001", "transport_unavailable"],
@@ -601,7 +586,6 @@ describe("the folder core's entry points (core C3)", () => {
 			[500, page, "qorpera_folder_list", "transport_unavailable"],
 			[504, page, "qorpera_folder_commit", "transport_unavailable"],
 			[502, "x".repeat(5000), "qorpera_folder_record_release", "transport_unavailable"],
-			// Any call's unreadable 5xx is a lost answer (control calls, 4 Oct 2026); only checks of a run ask again.
 			[504, page, "qorpera_find_agent_mail", "transport_unavailable"],
 			[400, page, "qorpera_folder_commit", "invalid_response"],
 		] as const) {
@@ -624,7 +608,6 @@ describe("the folder core's entry points (core C3)", () => {
 				.call("qorpera_assert_company_path_reads", {}, new AbortController().signal)
 				.catch((error: unknown) => error);
 		const postgrest = (code: string) => ({ code, message: "x", details: null, hint: null });
-		// The database gave up the lock wait or the statement, or PostgREST never began it (its pool wait): ended.
 		for (const [status, body] of [
 			[500, postgrest("55P03")],
 			[500, postgrest("57014")],
@@ -636,7 +619,6 @@ describe("the folder core's entry points (core C3)", () => {
 			expect(cloudControlRetryable(error)).toBe(true);
 			expect(cloudControlEnded(error)).toBe(true);
 		}
-		// A lost connection, PostgREST's other connection errors, a proxy's page or a cut body: nothing said it ended.
 		for (const [status, body] of [
 			[503, postgrest("08006")],
 			[503, postgrest("PGRST000")],
@@ -650,7 +632,6 @@ describe("the folder core's entry points (core C3)", () => {
 			expect(cloudControlRetryable(error)).toBe(true);
 			expect(cloudControlEnded(error)).toBe(false);
 		}
-		// A refusal stays a refusal, never asked again.
 		const refused = await answer(500, postgrest("55000"));
 		expect(refused).toBeInstanceOf(CloudControlRpcRefused);
 		expect(cloudControlRetryable(refused)).toBe(false);

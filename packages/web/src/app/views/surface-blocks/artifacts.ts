@@ -105,19 +105,19 @@ export function svgDataUrl(svg: string): string {
 	return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
 }
 
+function decodeNumericEntity(code: number): string {
+	if (!Number.isInteger(code) || code < 0 || code > 0x10ffff) return "\uFFFD";
+	if (code >= 0xd800 && code <= 0xdfff) return "\uFFFD";
+	return String.fromCodePoint(code);
+}
+
 export function htmlDocumentTitle(html: string, fallbackPath: string): string {
 	const match = html.match(/<title\b[^>]*>([\s\S]{1,200}?)<\/title>/i);
 	if (!match) return readableName(fallbackPath);
 	const title = match[1]!
 		.replace(/&(?:#x([0-9a-f]+)|#([0-9]+)|([a-z]+));/gi, (full, hex, dec, named) => {
-			if (hex) {
-				const code = Number.parseInt(hex, 16);
-				return Number.isFinite(code) ? String.fromCodePoint(code) : full;
-			}
-			if (dec) {
-				const code = Number.parseInt(dec, 10);
-				return Number.isFinite(code) ? String.fromCodePoint(code) : full;
-			}
+			if (hex) return decodeNumericEntity(Number.parseInt(hex, 16));
+			if (dec) return decodeNumericEntity(Number.parseInt(dec, 10));
 			return NAMED_HTML_ENTITIES[String(named).toLowerCase()] ?? full;
 		})
 		.trim()
@@ -290,6 +290,34 @@ function renderJsonCard(card: JsonCard, signal: AbortSignal, fullscreen: StudioF
 export interface SurfaceArtifactsPlace {
 	readonly claimed: ReadonlySet<string>;
 	readonly alone: boolean;
+}
+
+export function hasArtifacts(
+	block: SurfaceArtifactsBlock,
+	ctx: SurfaceBlockContext,
+	claimed: ReadonlySet<string>,
+	includePdfs: boolean,
+): boolean {
+	for (const { path } of ctx.matching(block.match, block.skip)) {
+		if (claimed.has(path)) continue;
+		if (PDF_FILE_RE.test(path)) {
+			if (includePdfs && ctx.binary(path).value) return true;
+			continue;
+		}
+		const text = ctx.text(path);
+		if (text.value !== undefined) {
+			if (JSON_FILE_RE.test(path)) {
+				if (!OWN_BLOCK_JSON_RE.test(path) && jsonCard(path, text.value, text.base)) return true;
+			} else if (SVG_FILE_RE.test(path)) {
+				if (/<svg[\s>]/i.test(text.value.trim())) return true;
+			} else if (MARKDOWN_FILE_RE.test(path) || PROSE_TEXT_FILE_RE.test(path) || HTML_FILE_RE.test(path)) {
+				return true;
+			}
+			continue;
+		}
+		if (IMAGE_FILE_RE.test(path) && ctx.binary(path).value?.mediaType.startsWith("image/")) return true;
+	}
+	return false;
 }
 
 export function prepareArtifacts(

@@ -1,6 +1,3 @@
-/* Minimal observable store. Views read `get()` and the app re-renders on
- * `subscribe`. Updates are coalesced into one notification per microtask. */
-
 export class Store<T extends object> {
 	#value: T;
 	readonly #listeners = new Set<(value: T) => void>();
@@ -60,17 +57,36 @@ export class Store<T extends object> {
 	}
 }
 
-export function debounce<A extends unknown[]>(fn: (...args: A) => void, waitMs: number): (...args: A) => void {
-	let timer: ReturnType<typeof setTimeout> | undefined;
-	return (...args) => {
-		if (timer) clearTimeout(timer);
-		timer = setTimeout(() => fn(...args), waitMs);
-	};
+export interface CancellableDebounce<A extends unknown[]> {
+	(...args: A): void;
+	cancel(): void;
 }
 
-/** Runs at once, then at most once every `intervalMs`: calls in between run together at the end
- * of the interval. */
-export function throttle(fn: () => void, intervalMs: number): () => void {
+export interface CancellableThrottle {
+	(): void;
+	cancel(): void;
+	reset(): void;
+}
+
+export function debounce<A extends unknown[]>(fn: (...args: A) => void, waitMs: number): CancellableDebounce<A> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const call = (...args: A) => {
+		if (timer !== undefined) clearTimeout(timer);
+		timer = setTimeout(() => {
+			timer = undefined;
+			fn(...args);
+		}, waitMs);
+	};
+	const cancel = () => {
+		if (timer !== undefined) {
+			clearTimeout(timer);
+			timer = undefined;
+		}
+	};
+	return Object.assign(call, { cancel });
+}
+
+export function throttle(fn: () => void, intervalMs: number): CancellableThrottle {
 	let last = Number.NEGATIVE_INFINITY;
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	const run = () => {
@@ -78,10 +94,21 @@ export function throttle(fn: () => void, intervalMs: number): () => void {
 		last = Date.now();
 		fn();
 	};
-	return () => {
-		if (timer) return;
+	const call = () => {
+		if (timer !== undefined) return;
 		const wait = last + intervalMs - Date.now();
 		if (wait <= 0) run();
 		else timer = setTimeout(run, wait);
 	};
+	const cancel = () => {
+		if (timer !== undefined) {
+			clearTimeout(timer);
+			timer = undefined;
+		}
+	};
+	const reset = () => {
+		cancel();
+		last = Number.NEGATIVE_INFINITY;
+	};
+	return Object.assign(call, { cancel, reset });
 }

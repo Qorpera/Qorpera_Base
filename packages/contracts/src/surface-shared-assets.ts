@@ -1,4 +1,5 @@
 import type { SurfaceKind } from "./surfaces.ts";
+import { isRecord } from "./wire-values.ts";
 
 export const IDENTITY_TOKENS_JSON_PATH = "identity/tokens.json";
 export const IDENTITY_TOKENS_CSS_PATH = "identity/tokens.css";
@@ -89,8 +90,10 @@ export const SHARED_SURFACE_ASSET_LINKS: readonly SharedSurfaceAssetLink[] = [
 
 const TOKEN_KEY_RE = /^[a-zA-Z][a-zA-Z0-9_-]{0,47}$/;
 const SAFE_COLOR_RE =
-	/^(?:#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})|(?:rgb|rgba|hsl|hsla|oklch)\([0-9.,%\s/a-zA-Z-]{1,64}\))$/;
-const SAFE_FONT_RE = /^[A-Za-z0-9\s,'"-]{1,120}$/;
+	/^(?:#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})|(?:rgb|rgba|hsl|hsla|oklch)\([0-9.,% /a-zA-Z-]{1,64}\))$/;
+const SAFE_FONT_RE = /^[A-Za-z0-9 ,'"-]{1,120}$/;
+const FONT_FAMILY_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9 -]{0,63}$/;
+const FONT_BARE_IDENT_RE = /^-?[A-Za-z0-9][A-Za-z0-9-]{0,63}$/;
 const SAFE_LENGTH_RE = /^(?:0|[0-9]{1,4}(?:\.[0-9]{1,3})?(?:px|rem|em|%|vw|vh))$/;
 const CSS_DANGEROUS_RE = /[;{}<>\\]|url\s*\(|expression\s*\(|@import|\/\*|\*\//i;
 
@@ -102,24 +105,48 @@ function toKebab(key: string): string {
 		.toLowerCase();
 }
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-	return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
-
 function sanitizeColor(value: unknown): string | null {
 	if (typeof value !== "string") return null;
+	if (value.includes("\n") || value.includes("\r") || value.includes("\t")) return null;
 	const trimmed = value.trim();
 	if (!trimmed || CSS_DANGEROUS_RE.test(trimmed)) return null;
 	return SAFE_COLOR_RE.test(trimmed) ? trimmed : null;
 }
 
+function sanitizeFontToken(rawToken: string): string | null {
+	const token = rawToken.trim();
+	if (!token) return null;
+	const first = token[0];
+	const last = token[token.length - 1];
+	if (first === '"' || first === "'") {
+		if (token.length < 3 || last !== first) return null;
+		const inner = token.slice(1, -1).trim();
+		if (!inner || inner.includes('"') || inner.includes("'") || !FONT_FAMILY_NAME_RE.test(inner)) return null;
+		return `"${inner}"`;
+	}
+	if (token.includes('"') || token.includes("'")) return null;
+	if (token.includes(" ")) {
+		if (!FONT_FAMILY_NAME_RE.test(token)) return null;
+		return `"${token}"`;
+	}
+	return FONT_BARE_IDENT_RE.test(token) ? token : null;
+}
+
 function sanitizeFont(value: unknown): string | null {
 	if (typeof value !== "string") return null;
+	if (value.includes("\n") || value.includes("\r") || value.includes("\t")) return null;
 	const trimmed = value.trim();
 	if (!trimmed || CSS_DANGEROUS_RE.test(trimmed) || !SAFE_FONT_RE.test(trimmed)) return null;
-	if (trimmed.includes(",")) return trimmed;
-	const quoted = /\s/.test(trimmed) && !/^["'].*["']$/.test(trimmed) ? `"${trimmed.replace(/"/g, "")}"` : trimmed;
-	return `${quoted}, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+	const parts = trimmed.split(",");
+	const clean: string[] = [];
+	for (const part of parts) {
+		const sanitized = sanitizeFontToken(part);
+		if (!sanitized) return null;
+		clean.push(sanitized);
+	}
+	if (clean.length === 0) return null;
+	if (clean.length > 1) return clean.join(", ");
+	return `${clean[0]!}, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
 }
 
 function sanitizeLength(value: unknown): string | null {
@@ -141,7 +168,7 @@ function collectColors(source: Record<string, unknown>, prefix: string, out: Map
 		if (typeof value === "string") {
 			const safe = sanitizeColor(value);
 			if (safe) out.set(key, safe);
-		} else if (isPlainRecord(value)) {
+		} else if (isRecord(value)) {
 			if (typeof value.hex === "string") {
 				const safe = sanitizeColor(value.hex);
 				if (safe) out.set(key, safe);
@@ -168,7 +195,7 @@ export function compileIdentityTokens(tokensJsonText: string): CompiledIdentityT
 	} catch {
 		return { css: ":root {\n}\n", vars: {} };
 	}
-	if (!isPlainRecord(parsed)) {
+	if (!isRecord(parsed)) {
 		return { css: ":root {\n}\n", vars: {} };
 	}
 
@@ -176,7 +203,7 @@ export function compileIdentityTokens(tokensJsonText: string): CompiledIdentityT
 	const colors = new Map<string, string>();
 	for (const group of ["colors", "palette", "color"]) {
 		const raw = parsed[group];
-		if (isPlainRecord(raw)) collectColors(raw, "", colors);
+		if (isRecord(raw)) collectColors(raw, "", colors);
 	}
 	for (const [key, value] of Object.entries(parsed)) {
 		if (typeof value === "string" && TOKEN_KEY_RE.test(key)) {
@@ -197,11 +224,7 @@ export function compileIdentityTokens(tokensJsonText: string): CompiledIdentityT
 	if (surface) vars.set("--brand-surface", surface);
 	if (muted) vars.set("--brand-muted", muted);
 
-	const typography = isPlainRecord(parsed.typography)
-		? parsed.typography
-		: isPlainRecord(parsed.fonts)
-			? parsed.fonts
-			: null;
+	const typography = isRecord(parsed.typography) ? parsed.typography : isRecord(parsed.fonts) ? parsed.fonts : null;
 	if (typography) {
 		for (const [rawKey, rawValue] of Object.entries(typography)) {
 			if (!TOKEN_KEY_RE.test(rawKey)) continue;
@@ -209,7 +232,7 @@ export function compileIdentityTokens(tokensJsonText: string): CompiledIdentityT
 			const fontCandidate =
 				typeof rawValue === "string"
 					? rawValue
-					: isPlainRecord(rawValue) && typeof rawValue.family === "string"
+					: isRecord(rawValue) && typeof rawValue.family === "string"
 						? rawValue.family
 						: null;
 			const safe = sanitizeFont(fontCandidate);
@@ -228,7 +251,7 @@ export function compileIdentityTokens(tokensJsonText: string): CompiledIdentityT
 		["space", "--q-space-"],
 	] as const) {
 		const raw = parsed[group];
-		if (!isPlainRecord(raw)) continue;
+		if (!isRecord(raw)) continue;
 		for (const [rawKey, rawValue] of Object.entries(raw)) {
 			if (!TOKEN_KEY_RE.test(rawKey)) continue;
 			const safe = sanitizeLength(rawValue);

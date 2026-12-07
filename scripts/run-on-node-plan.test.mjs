@@ -1130,6 +1130,50 @@ test("parallelCommands and concurrent readOnlyAlone steps run in parallel and pr
 	}
 });
 
+test("concurrent readOnlyAlone workers fail closed when killed or unable to write their result", () => {
+	const cwd = mkdtempSync(join(tmpdir(), "plan-ro-killed-"));
+	try {
+		const steps = [
+			{ name: "lint", commands: [], alone: ["echo lint-ok"], readOnlyAlone: true },
+			{
+				name: "typecheck",
+				commands: [],
+				alone: ["sh -c 'kill -9 $(ps -o ppid= -p $PPID)'", "true"],
+				readOnlyAlone: true,
+			},
+			{
+				name: "checks",
+				commands: [],
+				alone: ['mkdir "$out/2.end.tmp"', "echo checks-ran"],
+				readOnlyAlone: true,
+			},
+		];
+		const out = spawnSync("bash", ["-c", planScript(steps, { cores: 4 })], {
+			cwd,
+			encoding: "utf8",
+			env: env(),
+			timeout: 15_000,
+		});
+		assert.equal(out.signal, null, out.stdout);
+		assert.equal(out.status, 1, out.stdout);
+		assert.match(out.stdout, /== changed: lint\nlint-ok\n== changed: lint passed in \d+ s\n/);
+		assert.match(
+			out.stdout,
+			/== changed: typecheck\n== changed: typecheck: its worker ended \(exit 137\) without a result\n== changed: typecheck FAILED after \d+ s\n/,
+		);
+		assert.match(
+			out.stdout,
+			/== changed: checks\nchecks-ran\n== changed: checks: its worker ended \(exit 1\) without a result\n== changed: checks FAILED after \d+ s\n/,
+		);
+		assert.deepEqual(
+			readFileSync(join(cwd, ".run-on-node-status"), "utf8").trim().split("=")[1].split(",").sort(),
+			["checks", "typecheck"],
+		);
+	} finally {
+		rmSync(cwd, { recursive: true, force: true });
+	}
+});
+
 test("planReleaseCheck runs the fast enforced release subset when only derived files differ from master and falls back otherwise", () => {
 	const derived = [
 		"scripts/generate-cloud-runtime-bundle.mjs",
@@ -1212,4 +1256,22 @@ test("planReleaseCheck runs the fast enforced release subset when only derived f
 			.find((step) => step.name === "web-1")
 			.alone.some((command) => command.includes("QORPERA_ENFORCE_RUNTIME_BUNDLE=1 node packages/web/scripts/build.mjs --release")),
 	);
+
+	for (const asset of [
+		"packages/runtime/skills/identity-studio/SKILL.md",
+		"packages/runtime/kits/model/KIT.md",
+	]) {
+		const embeddedFallback = planReleaseCheck([...derived, asset]);
+		assert.equal(embeddedFallback.derivedOnly, false, asset);
+		assert.ok(embeddedFallback.steps.some((step) => step.name === "runtime-1"), asset);
+		assert.ok(embeddedFallback.steps.some((step) => step.name === "runtime-2"), asset);
+	}
+
+	const embeddedPlusSql = planReleaseCheck(derived, [
+		"packages/runtime/skills/identity-studio/SKILL.md",
+		"supabase/migrations/20260930822000_thread_run_wakes.sql",
+		"supabase/tests/1311_thread_run_wakes.test.sql",
+	]);
+	assert.equal(embeddedPlusSql.derivedOnly, true);
+	assert.ok(embeddedPlusSql.steps.some((step) => step.name === "release-provers"));
 });

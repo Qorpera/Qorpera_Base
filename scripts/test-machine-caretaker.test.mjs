@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import {
+	acquireLock,
 	buildClearCaretakerCloseSshArgs,
 	buildCloseForSleepSshArgs,
 	buildJumpClearMarkerSshArgs,
@@ -22,7 +23,9 @@ import {
 	parseCliArgs,
 	parseTelemetryOutput,
 	reconcileStrandedCaretakerState,
+	releaseLock,
 	shouldConsultLlm,
+	stopRemoteVm,
 	telemetryScript,
 } from "./test-machine-caretaker.mjs";
 
@@ -319,4 +322,168 @@ test("running marker-less VM with a stranded caretaker-sleep close is detected a
 	} finally {
 		rmSync(tmp, { recursive: true, force: true });
 	}
+});
+
+test("telemetryScript ignores stale arriving markers (>10m) and unlocked dead queue tickets", () => {
+	const tmp = mkdtempSync(join(tmpdir(), "caretaker-stale-"));
+	try {
+		const binDir = join(tmp, "bin");
+		const locksDir = join(tmp, "locks");
+		const cpuQueue = join(locksDir, "qorpera-test-machine-queue");
+		const quickQueue = join(locksDir, "qorpera-test-machine-quick-queue");
+		const homeDir = join(tmp, "home");
+		const arrivingDir = join(homeDir, "arriving");
+		const historyDir = join(homeDir, "run-history");
+		for (const dir of [binDir, cpuQueue, quickQueue, arrivingDir, historyDir]) {
+			mkdirSync(dir, { recursive: true });
+		}
+		const fakeFlock = join(binDir, "flock");
+		writeFileSync(
+			fakeFlock,
+			'#!/bin/sh\ncontent=$(cat <&"$2" 2>/dev/null || true)\n[ "$content" = "held" ] && exit 1\nexit 0\n',
+		);
+		chmodSync(fakeFlock, 0o755);
+
+		writeFileSync(join(cpuQueue, "stale-ticket"), "stale");
+		writeFileSync(join(quickQueue, "stale-quick"), "stale");
+		const oldArriving = join(arrivingDir, "20260101T000000-1-aaaa");
+		writeFileSync(oldArriving, "");
+		const twentyMinAgo = new Date(Date.now() - 20 * 60 * 1000);
+		utimesSync(oldArriving, twentyMinAgo, twentyMinAgo);
+
+		const script = telemetryScript({ locksDir, homeDir, historyDir, psArgsCmd: "true", psUserCmd: "true" });
+		const staleRun = spawnSync("bash", ["-c", script], {
+			encoding: "utf8",
+			env: { ...process.env, PATH: `${binDir}:${process.env.PATH}` },
+		});
+		assert.equal(staleRun.status, 0, staleRun.stderr);
+		const staleState = parseTelemetryOutput(staleRun.stdout, sampleMachine, {
+			vmName: "qorpera-testvm-node02",
+			wakeable: true,
+		});
+		assert.equal(staleState.waiting, 0);
+		assert.equal(staleState.quickWaiting, 0);
+		assert.equal(staleState.arriving, 0);
+		assert.equal(isMachineBusy(staleState), false);
+
+		writeFileSync(join(cpuQueue, "held-ticket"), "held");
+		writeFileSync(join(quickQueue, "held-quick"), "held");
+		writeFileSync(join(arrivingDir, "20261206T000000-2-bbbb"), "");
+		const liveRun = spawnSync("bash", ["-c", script], {
+			encoding: "utf8",
+			env: { ...process.env, PATH: `${binDir}:${process.env.PATH}` },
+		});
+		assert.equal(liveRun.status, 0, liveRun.stderr);
+		const liveState = parseTelemetryOutput(liveRun.stdout, sampleMachine, {
+			vmName: "qorpera-testvm-node02",
+			wakeable: true,
+		});
+		assert.equal(liveState.waiting, 1);
+		assert.equal(liveState.quickWaiting, 1);
+		assert.equal(liveState.arriving, 1);
+		assert.equal(isMachineBusy(liveState), true);
+	} finally {
+		rmSync(tmp, { recursive: true, force: true });
+	}
+});
+
+test("acquireLock uses O_CREAT|O_EXCL, respects live/EPERM holders, reclaims ESRCH safely, and guards release", () => {
+	const tmp = mkdtempSync(join(tmpdir(), "caretaker-lock-"));
+	try {
+		const lockPath = join(tmp, "state", "caretaker.lock");
+		assert.equal(acquireLock(lockPath, { pid: 1001, isPidAlive: () => true }), true);
+		assert.equal(readFileSync(lockPath, "utf8").trim(), "1001");
+
+		assert.equal(acquireLock(lockPath, { pid: 1002, isPidAlive: () => true }), false);
+
+		const epermAlive = (pid) => {
+			const err = Object.assign(new Error("EPERM"), { code: "EPERM" });
+			try {
+				if (pid === 1001) throw err;
+				return false;
+			} catch (e) {
+				if (e.code === "ESRCH") return false;
+				return true;
+			}
+		};
+		assert.equal(acquireLock(lockPath, { pid: 1002, isPidAlive: epermAlive }), false);
+
+		releaseLock(lockPath, { pid: 9999 });
+		assert.equal(readFileSync(lockPath, "utf8").trim(), "1001");
+
+		assert.equal(acquireLock(lockPath, { pid: 1003, isPidAlive: () => false }), true);
+		assert.equal(readFileSync(lockPath, "utf8").trim(), "1003");
+
+		writeFileSync(lockPath, "");
+		assert.equal(acquireLock(lockPath, { pid: 1004, isPidAlive: () => false, nowMs: () => Date.now() }), false);
+		assert.equal(
+			acquireLock(lockPath, { pid: 1004, isPidAlive: () => false, nowMs: () => Date.now() + 10_000 }),
+			true,
+		);
+		assert.equal(readFileSync(lockPath, "utf8").trim(), "1004");
+
+		releaseLock(lockPath, { pid: 1004 });
+		assert.equal(acquireLock(lockPath, { pid: 1005, isPidAlive: () => true }), true);
+		releaseLock(lockPath, { pid: 1005 });
+	} finally {
+		rmSync(tmp, { recursive: true, force: true });
+	}
+});
+
+test("stopRemoteVm aborts sleep and reopens machine when post-tidy idleMinutes drops below minIdleMinutes", async () => {
+	let cleared = 0;
+	let stopped = 0;
+	const recentResult = await stopRemoteVm(sampleMachine, "/tmp/key", {
+		minIdleMinutes: 5,
+		delayMs: 0,
+		closeForSleep: () => ({ status: 0 }),
+		recheckTelemetry: () => idleMachine({ idleMinutes: 2 }),
+		clearCaretakerClose: () => {
+			cleared += 1;
+			return { status: 0 };
+		},
+		jumpStop: () => {
+			stopped += 1;
+			return { status: 0, stdout: "" };
+		},
+	});
+	assert.equal(recentResult.ok, false);
+	assert.equal(cleared, 1);
+	assert.equal(stopped, 0);
+
+	const nullIdleResult = await stopRemoteVm(sampleMachine, "/tmp/key", {
+		minIdleMinutes: 5,
+		delayMs: 0,
+		closeForSleep: () => ({ status: 0 }),
+		recheckTelemetry: () => idleMachine({ idleMinutes: null }),
+		clearCaretakerClose: () => {
+			cleared += 1;
+			return { status: 0 };
+		},
+		jumpStop: () => {
+			stopped += 1;
+			return { status: 0, stdout: "" };
+		},
+	});
+	assert.equal(nullIdleResult.ok, false);
+	assert.equal(cleared, 2);
+	assert.equal(stopped, 0);
+
+	const okResult = await stopRemoteVm(sampleMachine, "/tmp/key", {
+		minIdleMinutes: 5,
+		delayMs: 0,
+		closeForSleep: () => ({ status: 0 }),
+		recheckTelemetry: () => idleMachine({ idleMinutes: 8 }),
+		clearCaretakerClose: () => {
+			cleared += 1;
+			return { status: 0 };
+		},
+		jumpStop: () => {
+			stopped += 1;
+			return { status: 0, stdout: "stopped" };
+		},
+	});
+	assert.equal(okResult.ok, true);
+	assert.equal(cleared, 2);
+	assert.equal(stopped, 1);
 });

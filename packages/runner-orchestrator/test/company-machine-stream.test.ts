@@ -1635,4 +1635,159 @@ describe("a desktop's live picture (20260930745000)", () => {
 		expect(await watch2).toBe("closed");
 		await vi.waitFor(() => expect(stream.ended).toBe("idle"), { timeout: 2000 });
 	});
+
+	it("keeps ZRLE and Zlib sliding dictionaries synchronized across an in-update DesktopSize (-223) resize and enforces decode backpressure", async () => {
+		const compress = (def: ReturnType<typeof createDeflate>, chunk: Buffer): Promise<Buffer> =>
+			new Promise((resolve, reject) => {
+				const out: Buffer[] = [];
+				const onData = (d: Buffer) => out.push(d);
+				const onErr = (err: Error) => {
+					def.off("data", onData);
+					reject(err);
+				};
+				def.on("data", onData);
+				def.once("error", onErr);
+				def.write(chunk);
+				def.flush(constants.Z_SYNC_FLUSH, () => {
+					def.off("data", onData);
+					def.off("error", onErr);
+					resolve(Buffer.concat(out));
+				});
+			});
+		const compressedRect = (
+			x: number,
+			y: number,
+			w: number,
+			h: number,
+			encoding: number,
+			payload: Buffer,
+		): Buffer => {
+			const head = Buffer.alloc(16);
+			head.writeUInt16BE(x, 0);
+			head.writeUInt16BE(y, 2);
+			head.writeUInt16BE(w, 4);
+			head.writeUInt16BE(h, 6);
+			head.writeInt32BE(encoding, 8);
+			head.writeUInt32BE(payload.byteLength, 12);
+			return Buffer.concat([head, payload]);
+		};
+		const desktopSize = (w: number, h: number): Buffer => {
+			const head = Buffer.alloc(12);
+			head.writeUInt16BE(w, 4);
+			head.writeUInt16BE(h, 6);
+			head.writeInt32BE(-223, 8);
+			return head;
+		};
+
+		const zrleDef = createDeflate();
+		const zlibDef = createDeflate();
+		const preZrle = await compress(zrleDef, Buffer.concat([Buffer.from([0]), Buffer.alloc(2 * 2 * 3, 0x33)]));
+		const preZlib = await compress(zlibDef, Buffer.alloc(2 * 2 * 4, 0x44));
+		const postZrle = await compress(zrleDef, Buffer.concat([Buffer.from([0]), Buffer.alloc(2 * 2 * 3, 0x33)]));
+		const postZlib = await compress(zlibDef, Buffer.alloc(2 * 2 * 4, 0x44));
+		zrleDef.close();
+		zlibDef.close();
+
+		let emit: (chunk: Buffer) => void = () => {};
+		const stream = new DesktopStream({
+			cycleEveryMs: 0,
+			maxPendingDecodeUpdates: 4,
+			run: async (stdout, stdin, signal) => {
+				emit = stdout;
+				for (const piece of serverHello(4, 4)) stdout(piece);
+				const read = (async () => {
+					for await (const _chunk of stdin) {
+						if (signal.aborted) break;
+					}
+				})();
+				await new Promise<void>((resolve) => {
+					if (signal.aborted) resolve();
+					else signal.addEventListener("abort", () => resolve(), { once: true });
+				});
+				await read.catch(() => undefined);
+				return 0;
+			},
+		});
+
+		const messages: Buffer[] = [];
+		const stop = new AbortController();
+		const watching = stream.watch(async () => "ok", { send: async (msg) => void messages.push(msg) }, stop.signal);
+		await vi.waitFor(() => expect(messages.some((m) => m[0] === STREAM_SIZE)).toBe(true));
+
+		emit(
+			update(
+				compressedRect(0, 0, 2, 2, RFB_ENCODING_ZRLE, preZrle),
+				compressedRect(2, 0, 2, 2, RFB_ENCODING_ZLIB, preZlib),
+				desktopSize(8, 8),
+			),
+		);
+		await vi.waitFor(() =>
+			expect(messages.some((m) => m[0] === STREAM_SIZE && m.readUInt16BE(1) === 8 && m.readUInt16BE(3) === 8)).toBe(
+				true,
+			),
+		);
+		expect(messages.filter((m) => m[0] === STREAM_RECTS)).toHaveLength(0);
+
+		emit(
+			update(
+				compressedRect(0, 0, 2, 2, RFB_ENCODING_ZRLE, postZrle),
+				compressedRect(2, 0, 2, 2, RFB_ENCODING_ZLIB, postZlib),
+			),
+		);
+		await vi.waitFor(() => expect(messages.filter((m) => m[0] === STREAM_RECTS)).toHaveLength(1));
+		expect(stream.ended).toBeNull();
+
+		const burstDef = createDeflate();
+		const burstPayloads: Buffer[] = [];
+		for (let i = 0; i < 20; i += 1) {
+			burstPayloads.push(await compress(burstDef, Buffer.from([1, i, i, i])));
+		}
+		burstDef.close();
+		let maxObservedPending = 0;
+		const batch = Buffer.concat(burstPayloads.map((p) => update(compressedRect(0, 0, 2, 2, RFB_ENCODING_ZRLE, p))));
+		const burstStream = new DesktopStream({
+			cycleEveryMs: 0,
+			maxPendingDecodeUpdates: 3,
+			run: async (stdout, stdin, signal) => {
+				for (const piece of serverHello(4, 4)) stdout(piece);
+				setTimeout(() => {
+					stdout(batch);
+				}, 5);
+				const read = (async () => {
+					for await (const _chunk of stdin) {
+						if (signal.aborted) break;
+					}
+				})();
+				await new Promise<void>((resolve) => {
+					if (signal.aborted) resolve();
+					else signal.addEventListener("abort", () => resolve(), { once: true });
+				});
+				await read.catch(() => undefined);
+				return 0;
+			},
+		});
+		const burstStop = new AbortController();
+		let burstRects = 0;
+		const burstWatch = burstStream.watch(
+			async () => {
+				maxObservedPending = Math.max(maxObservedPending, burstStream.pendingDecode.updates);
+				return "ok";
+			},
+			{
+				send: async (msg) => {
+					maxObservedPending = Math.max(maxObservedPending, burstStream.pendingDecode.updates);
+					if (msg[0] === STREAM_RECTS) burstRects += msg.readUInt16BE(1);
+				},
+			},
+			burstStop.signal,
+		);
+		await vi.waitFor(() => expect(burstRects).toBeGreaterThan(0));
+		await vi.waitFor(() => expect(burstStream.pendingDecode.updates).toBe(0));
+		expect(maxObservedPending).toBeLessThanOrEqual(3);
+		expect(burstStream.ended).toBeNull();
+
+		stop.abort();
+		burstStop.abort();
+		await Promise.all([watching, burstWatch]);
+	});
 });

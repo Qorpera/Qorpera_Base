@@ -236,6 +236,56 @@ describe("sanitizeMailHtml", () => {
 			true,
 		);
 	});
+
+	it("blocks HTML5 abrupt comment desyncs, CSS escape bypasses, @font-face brace-in-string, tracking pixel CSS backgrounds, SVG external paint URLs, and sticky overlays", () => {
+		const abruptEmpty =
+			'<!--><div style="background-image:url(https://tracker.evil/px.png);position:fixed;inset:0">Phish</div>-->';
+		const abruptDash =
+			'<!---><div style="background-image:url(https://tracker.evil/d.png);position:sticky;top:0">Sticky</div>-->';
+		const bangClose =
+			"<!--x--!><style>.a{background:url(https://tracker.evil/b.png);position:sticky}</style><p>Bang</p>-->";
+		const escapedFuncs = [
+			"<style>",
+			'.a { background-image: image\\-set("https://tracker.evil/is.png" 1x); }',
+			'.b { background-image: -webkit\\-image\\-set("https://tracker.evil/wis.png" 1x); }',
+			'.c { background-image: im\\61 ge("https://tracker.evil/img.png"); }',
+			'.d { background-image: cross\\-fade("https://tracker.evil/cf.png", white); }',
+			'.e { background-image: sr\\63 ("https://tracker.evil/src.png"); }',
+			".f { pos\\69 tion: fix\\65 d !important; }",
+			".g { position: sticky !important; }",
+			".h { --p: fixed; position: var(--p); }",
+			'@font-face { font-family: "}"; src: url("https://fonts.evil/a.woff2"); }',
+			"</style>",
+			'<img width="1" height="1" style="background:url(https://tracker.evil/bg.png)" background="https://tracker.evil/attr.png">',
+			'<svg><rect fill="url(https://tracker.evil/paint.svg#g)" stroke="url(#ok)" filter="url(https://tracker.evil/f.svg#x)"/></svg>',
+		].join("");
+
+		for (const sample of [abruptEmpty, abruptDash, bangClose]) {
+			const blocked = sanitizeMailHtml(sample, { allowRemoteImages: false });
+			const all = `${blocked.styles.join("\n")}\n${blocked.bodyHtml}`;
+			expect(all).not.toContain("https://tracker.evil");
+			expect(all).not.toMatch(/position\s*:\s*(?:fixed|sticky)/i);
+			expect(all).toMatch(/position\s*:\s*static/);
+		}
+
+		const blockedEscaped = sanitizeMailHtml(escapedFuncs, { allowRemoteImages: false });
+		const joinedBlocked = `${blockedEscaped.styles.join("\n")}\n${blockedEscaped.bodyHtml}`;
+		expect(joinedBlocked).not.toContain("https://tracker.evil");
+		expect(joinedBlocked).not.toContain("https://fonts.evil");
+		expect(joinedBlocked).not.toMatch(/position\s*:\s*(?:fixed|sticky|var\()/i);
+		expect(joinedBlocked).toContain('stroke="url(#ok)"');
+		expect(joinedBlocked).not.toContain("paint.svg");
+		expect(joinedBlocked).not.toContain("f.svg");
+
+		const allowedEscaped = sanitizeMailHtml(escapedFuncs, { allowRemoteImages: true });
+		const joinedAllowed = `${allowedEscaped.styles.join("\n")}\n${allowedEscaped.bodyHtml}`;
+		expect(joinedAllowed).not.toContain("https://tracker.evil/bg.png");
+		expect(joinedAllowed).not.toContain("https://tracker.evil/attr.png");
+		expect(joinedAllowed).not.toContain("https://fonts.evil");
+		expect(joinedAllowed).not.toContain("https://tracker.evil/is.png");
+		expect(joinedAllowed).not.toContain("https://tracker.evil/img.png");
+		expect(allowedEscaped.remoteImageCount).toBe(0);
+	});
 });
 
 describe("mailHtmlToText and safeMailHref", () => {

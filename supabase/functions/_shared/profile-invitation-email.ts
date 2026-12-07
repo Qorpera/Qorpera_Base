@@ -267,6 +267,7 @@ export async function deliverProfileInvitationBatch(
 		deferred: 0,
 	};
 	for (const lease of unusable) {
+		if (deadline !== undefined && now() >= deadline) break;
 		try {
 			await store.fail(lease, lease.message.slice(0, 1000), false);
 			result.failed += 1;
@@ -274,16 +275,21 @@ export async function deliverProfileInvitationBatch(
 			result.completionPending += 1;
 		}
 	}
+	let lastSendAt: number | undefined;
 	for (const [index, job] of jobs.entries()) {
 		if (deadline !== undefined && now() >= deadline) {
 			result.deferred = jobs.length - index;
 			break;
 		}
-		if (index > 0 && paceMs > 0) await sleep(paceMs);
+		if (lastSendAt !== undefined && paceMs > 0) {
+			const waitMs = Math.max(0, paceMs - (now() - lastSendAt));
+			if (waitMs > 0) await sleep(waitMs);
+		}
 		if (deadline !== undefined && now() >= deadline) {
 			result.deferred = jobs.length - index;
 			break;
 		}
+		lastSendAt = now();
 		let providerMessageId: string;
 		try {
 			const email = buildProfileInvitationEmail(job, invitationUrlBase);
@@ -305,8 +311,7 @@ export async function deliverProfileInvitationBatch(
 			await store.complete(job, providerMessageId);
 			result.delivered += 1;
 		} catch {
-			// Keep the lease unresolved. After it expires, the same provider
-			// idempotency key safely reconciles an ambiguous remote commit.
+			// WHY: Leave ambiguous delivery leases unresolved so lease expiry reconciles via provider idempotency key.
 			result.completionPending += 1;
 		}
 	}

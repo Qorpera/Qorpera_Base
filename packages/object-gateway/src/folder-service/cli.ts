@@ -99,124 +99,137 @@ function config(): Config {
 const log = (line: string): void => {
 	process.stderr.write(`${line}\n`);
 };
-const settings = config();
-const runtime = process.env.RUNTIME_DIRECTORY;
-if (!runtime || runtime.includes(":"))
-	throw new Error("RUNTIME_DIRECTORY is not one folder: run under systemd with RuntimeDirectory=");
-// Taken, and removed, before anything is served: a crash of this run leaves no note.
-const vouched = takeCleanStop(runtime, log);
-const supabaseCa = optionalCredential("qorpera-folder-supabase-ca");
-const gatewayCa = optionalCredential("qorpera-folder-gateway-ca");
-const serviceKey = credential("qorpera-supabase-service-key");
-const core = new SupabaseFolderCore({
-	projectUrl: settings.supabaseUrl,
-	secretKey: serviceKey,
-	...(supabaseCa !== undefined ? { ca: supabaseCa } : {}),
-});
-// WHY: Subscribe mounted environments to qorpera_folder_hint_internal Realtime broadcasts so /company mounts wake immediately instead of backing off to 5s.
-const hints = new RealtimeFolderHints({
-	supabaseUrl: settings.supabaseUrl,
-	apiKey: serviceKey,
-	...(supabaseCa !== undefined ? { ca: supabaseCa } : {}),
-});
-const FOLDER_PROGRAM = "/opt/qorpera-folder-service/qorpera-folder";
-const folderProgram = existsSync(FOLDER_PROGRAM) ? FOLDER_PROGRAM : undefined;
-const objects = new NasObjects({ root: settings.storageRoot, cacheBytes: (settings.cacheMiB ?? 1024) * 1024 * 1024 });
-const service = new FolderService({
-	core,
-	objects,
-	hints,
-	...(folderProgram ? { folderProgram } : {}),
-	...(settings.gatewayUrl
-		? {
-				staging: new FolderStaging(
-					core,
-					new GatewayUploads({
-						url: settings.gatewayUrl,
-						token: credential("qorpera-folder-gateway-token"),
-						...(gatewayCa !== undefined ? { ca: gatewayCa } : {}),
-					}),
-					objects,
-					new SaveChecks(folderProgram ? { folderProgram } : {}),
-				),
-			}
-		: {}),
-	grants: new MountGrants(
-		parseOperatorMounts(settings.mounts),
-		Array.isArray(settings.runBoxHosts) ? settings.runBoxHosts.map(parseMachineRef) : [],
-		Array.isArray(settings.companyMachineProjects) ? settings.companyMachineProjects.map(parseMachineProject) : [],
-		Array.isArray(settings.codingMachineProjects) ? settings.codingMachineProjects.map(parseMachineProject) : [],
-		// A project listed here and as an office or coding project too stops the service at its start.
-		Array.isArray(settings.testMachineProjects) ? settings.testMachineProjects.map(parseMachineProject) : [],
-	),
-	vouched,
-	log,
-	...(settings.companyDataUrl
-		? {
-				dataDoor: httpsDataDoor({
-					url: settings.companyDataUrl,
-					token: credential("qorpera-folder-company-data-token"),
-					ca: credential("qorpera-folder-company-data-ca"),
-				}),
-			}
-		: {}),
-});
 
-/** Socket activation: systemd passes the listening sockets from fd 3 on, named by the units' FileDescriptorName=, and
- * sets their owners, groups and modes. The control socket is `control`; the other is the folder socket. */
-function listenFds(): { readonly folder: number; readonly control?: number } {
-	const count = Number(process.env.LISTEN_FDS);
-	if (process.env.LISTEN_PID !== String(process.pid) || (count !== 1 && count !== 2))
-		throw new Error("Start through qorpera-folder-service.socket (expected one or two sockets from systemd)");
-	const names = (process.env.LISTEN_FDNAMES ?? "").split(":");
-	const fds = Array.from({ length: count }, (_, index) => 3 + index);
-	const control = fds.filter((_, index) => names[index] === "control");
-	const folder = fds.filter((_, index) => names[index] !== "control");
-	if (folder.length !== 1 || control.length > 1)
-		throw new Error("Expected the folder socket and at most one socket named control from systemd");
-	return { folder: folder[0] as number, ...(control.length === 1 ? { control: control[0] as number } : {}) };
-}
-
-const fds = listenFds();
-const server = createFolderServer(service, log);
-server.listen({ fd: fds.folder }, () => log("folder-service: serving on the socket from systemd"));
-let control: ReturnType<typeof createControlServer> | undefined;
-if (fds.control !== undefined) {
-	if (settings.codingExecutorUid === undefined)
-		log("folder-service: codingExecutorUid is not configured; the control socket refuses every connection");
-	control = createControlServer({
-		target: service,
-		path: CONTROL_SOCKET,
-		executorUid: settings.codingExecutorUid,
+function startFolderService(): void {
+	const settings = config();
+	const runtime = process.env.RUNTIME_DIRECTORY;
+	if (!runtime || runtime.includes(":"))
+		throw new Error("RUNTIME_DIRECTORY is not one folder: run under systemd with RuntimeDirectory=");
+	// Taken, and removed, before anything is served: a crash of this run leaves no note.
+	const vouched = takeCleanStop(runtime, log);
+	const supabaseCa = optionalCredential("qorpera-folder-supabase-ca");
+	const gatewayCa = optionalCredential("qorpera-folder-gateway-ca");
+	const serviceKey = credential("qorpera-supabase-service-key");
+	const core = new SupabaseFolderCore({
+		projectUrl: settings.supabaseUrl,
+		secretKey: serviceKey,
+		...(supabaseCa !== undefined ? { ca: supabaseCa } : {}),
+	});
+	// WHY: Subscribe mounted environments to qorpera_folder_hint_internal Realtime broadcasts so /company mounts wake immediately instead of backing off to 5s.
+	const hints = new RealtimeFolderHints({
+		supabaseUrl: settings.supabaseUrl,
+		apiKey: serviceKey,
+		...(supabaseCa !== undefined ? { ca: supabaseCa } : {}),
+	});
+	const FOLDER_PROGRAM = "/opt/qorpera-folder-service/qorpera-folder";
+	const folderProgram = existsSync(FOLDER_PROGRAM) ? FOLDER_PROGRAM : undefined;
+	const objects = new NasObjects({
+		root: settings.storageRoot,
+		cacheBytes: (settings.cacheMiB ?? 1024) * 1024 * 1024,
+	});
+	const service = new FolderService({
+		core,
+		objects,
+		hints,
+		...(folderProgram ? { folderProgram } : {}),
+		...(settings.gatewayUrl
+			? {
+					staging: new FolderStaging(
+						core,
+						new GatewayUploads({
+							url: settings.gatewayUrl,
+							token: credential("qorpera-folder-gateway-token"),
+							...(gatewayCa !== undefined ? { ca: gatewayCa } : {}),
+						}),
+						objects,
+						new SaveChecks(folderProgram ? { folderProgram } : {}),
+					),
+				}
+			: {}),
+		grants: new MountGrants(
+			parseOperatorMounts(settings.mounts),
+			Array.isArray(settings.runBoxHosts) ? settings.runBoxHosts.map(parseMachineRef) : [],
+			Array.isArray(settings.companyMachineProjects) ? settings.companyMachineProjects.map(parseMachineProject) : [],
+			Array.isArray(settings.codingMachineProjects) ? settings.codingMachineProjects.map(parseMachineProject) : [],
+			// A project listed here and as an office or coding project too stops the service at its start.
+			Array.isArray(settings.testMachineProjects) ? settings.testMachineProjects.map(parseMachineProject) : [],
+		),
+		vouched,
 		log,
+		...(settings.companyDataUrl
+			? {
+					dataDoor: httpsDataDoor({
+						url: settings.companyDataUrl,
+						token: credential("qorpera-folder-company-data-token"),
+						ca: credential("qorpera-folder-company-data-ca"),
+					}),
+				}
+			: {}),
 	});
-	control.listen({ fd: fds.control }, () => log("folder-service: serving the control socket from systemd"));
+
+	/** Socket activation: systemd passes the listening sockets from fd 3 on, named by the units' FileDescriptorName=, and
+	 * sets their owners, groups and modes. The control socket is `control`; the other is the folder socket. */
+	function listenFds(): { readonly folder: number; readonly control?: number } {
+		const count = Number(process.env.LISTEN_FDS);
+		if (process.env.LISTEN_PID !== String(process.pid) || (count !== 1 && count !== 2))
+			throw new Error("Start through qorpera-folder-service.socket (expected one or two sockets from systemd)");
+		const names = (process.env.LISTEN_FDNAMES ?? "").split(":");
+		const fds = Array.from({ length: count }, (_, index) => 3 + index);
+		const control = fds.filter((_, index) => names[index] === "control");
+		const folder = fds.filter((_, index) => names[index] !== "control");
+		if (folder.length !== 1 || control.length > 1)
+			throw new Error("Expected the folder socket and at most one socket named control from systemd");
+		return { folder: folder[0] as number, ...(control.length === 1 ? { control: control[0] as number } : {}) };
+	}
+
+	const fds = listenFds();
+	const server = createFolderServer(service, log);
+	server.listen({ fd: fds.folder }, () => log("folder-service: serving on the socket from systemd"));
+	let control: ReturnType<typeof createControlServer> | undefined;
+	if (fds.control !== undefined) {
+		if (settings.codingExecutorUid === undefined)
+			log("folder-service: codingExecutorUid is not configured; the control socket refuses every connection");
+		control = createControlServer({
+			target: service,
+			path: CONTROL_SOCKET,
+			executorUid: settings.codingExecutorUid,
+			log,
+		});
+		control.listen({ fd: fds.control }, () => log("folder-service: serving the control socket from systemd"));
+	}
+	service.start();
+	/** The unit's TimeoutStopSec= is 60s: a clean stop has 45 of them to release and publish its machines' views. */
+	const STOP_DEADLINE_MS = 45_000;
+	let stopping = false;
+	for (const signal of ["SIGINT", "SIGTERM"] as const)
+		process.on(signal, () => {
+			if (stopping) return;
+			stopping = true;
+			server.close();
+			control?.close();
+			const deadline = new Promise<false>((resolve) => setTimeout(() => resolve(false), STOP_DEADLINE_MS));
+			void Promise.race([service.stopCleanly(), deadline])
+				.catch((error: unknown) => {
+					log(`folder-service: the clean stop failed: ${(error as Error).message}`);
+					return false;
+				})
+				.then((clean) => {
+					service.stop();
+					if (!clean) log("folder-service: stopped without a clean stop");
+					else
+						try {
+							leaveCleanStop(runtime, service.vouched());
+						} catch (error) {
+							log(`folder-service: the clean-stop note was not left: ${(error as Error).message}`);
+						}
+					process.exit(0);
+				});
+		});
 }
-service.start();
-/** The unit's TimeoutStopSec= is 60s: a clean stop has 45 of them to release and publish its machines' views. */
-const STOP_DEADLINE_MS = 45_000;
-let stopping = false;
-for (const signal of ["SIGINT", "SIGTERM"] as const)
-	process.on(signal, () => {
-		if (stopping) return;
-		stopping = true;
-		server.close();
-		control?.close();
-		const deadline = new Promise<false>((resolve) => setTimeout(() => resolve(false), STOP_DEADLINE_MS));
-		void Promise.race([service.stopCleanly(), deadline])
-			.catch((error: unknown) => {
-				log(`folder-service: the clean stop failed: ${(error as Error).message}`);
-				return false;
-			})
-			.then((clean) => {
-				service.stop();
-				if (!clean) log("folder-service: stopped without a clean stop");
-				else
-					try {
-						leaveCleanStop(runtime, service.vouched());
-					} catch (error) {
-						log(`folder-service: the clean-stop note was not left: ${(error as Error).message}`);
-					}
-				process.exit(0);
-			});
-	});
+
+try {
+	startFolderService();
+} catch (error) {
+	log(error instanceof Error ? (error.stack ?? error.message) : String(error));
+	process.exit(1);
+}

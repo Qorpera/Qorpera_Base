@@ -198,4 +198,74 @@ describe("process cloud runner provider", () => {
 		});
 		await backend.stop(runner, "idle");
 	});
+
+	it("reserves the acquisition slot synchronously so concurrent acquire calls cannot race", async () => {
+		const directory = await root();
+		const runnerModule = join(directory, "runner.mjs");
+		const nativeProviderModule = join(directory, "native-provider.mjs");
+		const nativeProviderMasterKeyFile = join(directory, "native-provider-master-key");
+		await writeFile(runnerModule, "setInterval(() => {}, 1000);\n", "utf-8");
+		await writeFile(nativeProviderModule, "setInterval(() => {}, 1000);\n", "utf-8");
+		await writeFile(nativeProviderMasterKeyFile, `${"b".repeat(43)}\n`, { mode: 0o600 });
+		let releaseRpc!: () => void;
+		const rpcGate = new Promise<void>((resolve) => {
+			releaseRpc = resolve;
+		});
+		const fetchImplementation = vi.fn(async (input: string | URL | Request) => {
+			const url = String(input);
+			if (url.includes("/rest/v1/rpc/qorpera_provision_execution_runner")) {
+				await rpcGate;
+				return new Response(
+					JSON.stringify({
+						runner_id: runnerId,
+						runner_kind: "qorpera_computer",
+						status: "pending",
+						provider_adapter: "process",
+						compute_identity_id: work().computeIdentityId,
+						logical_computer_id: null,
+						worker_class: "managed_sandbox",
+						template_key: "qorpera-member-linux",
+						template_version: "v1",
+						compute_policy_sha256: "f".repeat(64),
+						capabilities: ["agent_turn"],
+					}),
+					{ status: 200 },
+				);
+			}
+			if (url.endsWith("/healthz")) return new Response('{"ok":true}', { status: 200 });
+			return new Response(null, { status: 404 });
+		});
+		const backend = new ProcessCloudRunnerProviderBackend(
+			{
+				adapterId: "process",
+				supabaseUrl: "https://example.supabase.co",
+				supabaseServiceKey: "sb_secret_private",
+				supabasePublishableKey: "publishable-key",
+				runnerModulePath: runnerModule,
+				nativeProviderModulePath: nativeProviderModule,
+				stateRoot: join(directory, "state"),
+				temporaryRoot: join(directory, "temporary"),
+				image: `registry.example/qorpera@sha256:${"a".repeat(64)}`,
+				podmanPath: join(directory, "podman"),
+				entrypoint: "/opt/qorpera/run-job",
+				nativeProviderMasterKeyFile,
+				nativeExecutionBoundary: "virtual_machine",
+				codexPath: "codex",
+				claudePath: "claude",
+				platform: "linux",
+				runnerVersion: "test",
+			},
+			fetchImplementation,
+		);
+		const firstWork = work();
+		const secondRunId = "20000000-0000-4000-8000-000000000001";
+		const secondWork = { ...firstWork, runId: secondRunId };
+		const first = backend.acquire(firstWork.runId, firstWork, new AbortController().signal);
+		await expect(backend.acquire(secondRunId, secondWork, new AbortController().signal)).rejects.toThrow(
+			"already running another acquisition",
+		);
+		releaseRpc();
+		const runner = await first;
+		await backend.stop(runner, "idle");
+	});
 });

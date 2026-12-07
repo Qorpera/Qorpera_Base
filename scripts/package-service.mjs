@@ -1,5 +1,6 @@
 import { createHash, X509Certificate } from "node:crypto";
 import { chmod, copyFile, lstat, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { availableParallelism } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
@@ -43,40 +44,50 @@ export async function bundleNodeEntries({
 	external,
 	extraOptions,
 	root = REPOSITORY_ROOT,
+	concurrency = Math.max(1, Math.min(entries.length, availableParallelism())),
 }) {
 	const plugins = [...(extraOptions?.plugins ?? []), runtimeAssetsPlugin(root)];
-	for (const entry of entries) {
-		const [source, file, overrides = {}] = Array.isArray(entry) ? entry : [entry.source, entry.file, entry.options ?? {}];
-		await build({
-			absWorkingDir: root,
-			entryPoints: [resolve(root, source)],
-			outfile: resolve(outputRoot, file),
-			bundle: true,
-			platform: "node",
-			format,
-			target,
-			minifyWhitespace: true,
-			minifySyntax: true,
-			...(banner ? { banner } : {}),
-			...(external ? { external } : {}),
-			...extraOptions,
-			...overrides,
-			plugins: [...plugins, ...(overrides.plugins ?? [])],
-			legalComments: "none",
-			logLevel: "silent",
-		});
-	}
+	let nextIndex = 0;
+	const worker = async () => {
+		while (nextIndex < entries.length) {
+			const entry = entries[nextIndex++];
+			const [source, file, overrides = {}] = Array.isArray(entry)
+				? entry
+				: [entry.source, entry.file, entry.options ?? {}];
+			await build({
+				absWorkingDir: root,
+				entryPoints: [resolve(root, source)],
+				outfile: resolve(outputRoot, file),
+				bundle: true,
+				platform: "node",
+				format,
+				target,
+				minifyWhitespace: true,
+				minifySyntax: true,
+				...(banner ? { banner } : {}),
+				...(external ? { external } : {}),
+				...extraOptions,
+				...overrides,
+				plugins: [...plugins, ...(overrides.plugins ?? [])],
+				legalComments: "none",
+				logLevel: "silent",
+			});
+		}
+	};
+	await Promise.all(Array.from({ length: Math.max(1, Math.min(concurrency, entries.length)) }, worker));
 }
 
 export async function copyPackageFiles(copies, outputRoot, root = REPOSITORY_ROOT) {
-	for (const entry of copies) {
-		const [source, destName, mode] = Array.isArray(entry)
-			? entry
-			: [entry, entry.split("/").at(-1), undefined];
-		const target = join(outputRoot, destName);
-		await copyFile(resolve(root, source), target);
-		if (mode !== undefined) await chmod(target, mode);
-	}
+	await Promise.all(
+		copies.map(async (entry) => {
+			const [source, destName, mode] = Array.isArray(entry)
+				? entry
+				: [entry, entry.split("/").at(-1), undefined];
+			const target = join(outputRoot, destName);
+			await copyFile(resolve(root, source), target);
+			if (mode !== undefined) await chmod(target, mode);
+		}),
+	);
 }
 
 export function sha256Hex(bytes) {
@@ -84,12 +95,12 @@ export function sha256Hex(bytes) {
 }
 
 export async function hashPackageFiles(files, outputRoot) {
-	const artifacts = [];
-	for (const file of files) {
-		const bytes = await readFile(join(outputRoot, file));
-		artifacts.push({ file, bytes: bytes.byteLength, sha256: sha256Hex(bytes) });
-	}
-	return artifacts;
+	return Promise.all(
+		files.map(async (file) => {
+			const bytes = await readFile(join(outputRoot, file));
+			return { file, bytes: bytes.byteLength, sha256: sha256Hex(bytes) };
+		}),
+	);
 }
 
 export async function writeManifest(outputRoot, manifest, options) {

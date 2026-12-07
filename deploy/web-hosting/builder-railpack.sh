@@ -18,6 +18,75 @@ if [ ! -d "$SOURCE_DIR" ]; then
 	exit 3
 fi
 
+canonical_path() {
+	local target="$1"
+	if realpath -e "$target" 2>/dev/null; then
+		return 0
+	fi
+	if [ -e "$target" ]; then
+		realpath "$target" 2>/dev/null
+		return $?
+	fi
+	return 1
+}
+
+if ! SOURCE_REAL="$(canonical_path "$SOURCE_DIR")" || [ ! -d "$SOURCE_REAL" ]; then
+	echo "Failed to resolve source directory: $SOURCE_DIR" >&2
+	exit 3
+fi
+
+assert_source_regular_file() {
+	local target="$1"
+	local label="$2"
+	if [ -L "$target" ]; then
+		echo "Symlink not allowed for ${label}: $target" >&2
+		exit 4
+	fi
+	if [ ! -f "$target" ]; then
+		echo "${label} not found: $target" >&2
+		exit 4
+	fi
+	local resolved
+	if ! resolved="$(canonical_path "$target")"; then
+		echo "Failed to resolve ${label}: $target" >&2
+		exit 4
+	fi
+	case "$resolved" in
+		"${SOURCE_REAL}/"*)
+			;;
+		*)
+			echo "Path escapes source directory for ${label}: $target" >&2
+			exit 4
+			;;
+	esac
+}
+
+has_source_regular_file() {
+	local target="$1"
+	local label="$2"
+	if [ -L "$target" ]; then
+		echo "Symlink not allowed for ${label}: $target" >&2
+		exit 4
+	fi
+	if [ ! -f "$target" ]; then
+		return 1
+	fi
+	local resolved
+	if ! resolved="$(canonical_path "$target")"; then
+		echo "Failed to resolve ${label}: $target" >&2
+		exit 4
+	fi
+	case "$resolved" in
+		"${SOURCE_REAL}/"*)
+			return 0
+			;;
+		*)
+			echo "Path escapes source directory for ${label}: $target" >&2
+			exit 4
+			;;
+	esac
+}
+
 if [ -z "${HOME:-}" ]; then
 	HOME="$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6 || true)"
 	if [ -z "$HOME" ]; then
@@ -34,35 +103,53 @@ trap cleanup EXIT
 
 generate_node_dockerfile() {
 	local out_file="$1"
+	local pkg_json="${SOURCE_REAL}/package.json"
+	assert_source_regular_file "$pkg_json" "package.json"
+	local pkg_manager="npm"
+	if has_source_regular_file "${SOURCE_REAL}/pnpm-lock.yaml" "pnpm-lock.yaml"; then
+		pkg_manager="pnpm"
+	elif has_source_regular_file "${SOURCE_REAL}/yarn.lock" "yarn.lock"; then
+		pkg_manager="yarn"
+	elif has_source_regular_file "${SOURCE_REAL}/package-lock.json" "package-lock.json"; then
+		pkg_manager="npm-ci"
+	fi
+	local run_pm="npm"
+	if [ "$pkg_manager" = "pnpm" ]; then
+		run_pm="pnpm"
+	elif [ "$pkg_manager" = "yarn" ]; then
+		run_pm="yarn"
+	fi
 	local has_build="0"
-	local start_cmd='["npm", "start"]'
+	local start_cmd="[\"${run_pm}\", \"start\"]"
 	if command -v node >/dev/null 2>&1; then
-		has_build="$(node -e 'const p=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));process.stdout.write(p.scripts&&p.scripts.build?"1":"0")' "${SOURCE_DIR}/package.json" 2>/dev/null || echo 0)"
+		has_build="$(node -e 'const p=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));process.stdout.write(p.scripts&&p.scripts.build?"1":"0")' "$pkg_json" 2>/dev/null || echo 0)"
 		start_cmd="$(node -e '
 const fs=require("fs");
 const p=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));
 const dir=process.argv[2];
-if (p.scripts && p.scripts.start) { process.stdout.write(JSON.stringify(["npm","start"])); }
+const pm=process.argv[3];
+const isRegular=(name)=>{try{return fs.lstatSync(dir+"/"+name).isFile();}catch{return false;}};
+if (p.scripts && p.scripts.start) { process.stdout.write(JSON.stringify([pm,"start"])); }
 else if (p.main) { process.stdout.write(JSON.stringify(["node", String(p.main)])); }
-else if (fs.existsSync(dir+"/server.js")) { process.stdout.write(JSON.stringify(["node","server.js"])); }
-else if (fs.existsSync(dir+"/index.js")) { process.stdout.write(JSON.stringify(["node","index.js"])); }
-else { process.stdout.write(JSON.stringify(["npm","start"])); }
-' "${SOURCE_DIR}/package.json" "$SOURCE_DIR" 2>/dev/null || echo '["npm", "start"]')"
+else if (isRegular("server.js")) { process.stdout.write(JSON.stringify(["node","server.js"])); }
+else if (isRegular("index.js")) { process.stdout.write(JSON.stringify(["node","index.js"])); }
+else { process.stdout.write(JSON.stringify([pm,"start"])); }
+' "$pkg_json" "$SOURCE_REAL" "$run_pm" 2>/dev/null || printf '["%s", "start"]' "$run_pm")"
 	fi
 
 	{
 		echo "FROM docker.io/library/node:24-slim"
 		echo "ARG PORT=3000"
 		echo "WORKDIR /app"
-		if [ -f "${SOURCE_DIR}/pnpm-lock.yaml" ]; then
+		if [ "$pkg_manager" = "pnpm" ]; then
 			echo "RUN corepack enable"
 			echo "COPY package.json pnpm-lock.yaml ./"
 			echo "RUN pnpm install --frozen-lockfile"
-		elif [ -f "${SOURCE_DIR}/yarn.lock" ]; then
+		elif [ "$pkg_manager" = "yarn" ]; then
 			echo "RUN corepack enable"
 			echo "COPY package.json yarn.lock ./"
 			echo "RUN yarn install --frozen-lockfile"
-		elif [ -f "${SOURCE_DIR}/package-lock.json" ]; then
+		elif [ "$pkg_manager" = "npm-ci" ]; then
 			echo "COPY package.json package-lock.json ./"
 			echo "RUN npm ci --no-audit --no-fund"
 		else
@@ -71,7 +158,7 @@ else { process.stdout.write(JSON.stringify(["npm","start"])); }
 		fi
 		echo "COPY . ."
 		if [ "$has_build" = "1" ]; then
-			echo "RUN npm run build"
+			echo "RUN ${run_pm} run build"
 		fi
 		echo "ENV NODE_ENV=production"
 		echo "ENV HOST=0.0.0.0"
@@ -83,23 +170,36 @@ else { process.stdout.write(JSON.stringify(["npm","start"])); }
 
 generate_python_dockerfile() {
 	local out_file="$1"
+	local has_app="0"
+	if has_source_regular_file "${SOURCE_REAL}/app.py" "app.py"; then
+		has_app="1"
+	fi
 	local start_cmd='["python3", "app.py"]'
-	if [ -f "${SOURCE_DIR}/main.py" ] && [ ! -f "${SOURCE_DIR}/app.py" ]; then
+	if [ "$has_app" = "0" ] && has_source_regular_file "${SOURCE_REAL}/main.py" "main.py"; then
 		start_cmd='["python3", "main.py"]'
-	elif [ -f "${SOURCE_DIR}/server.py" ] && [ ! -f "${SOURCE_DIR}/app.py" ]; then
+	elif [ "$has_app" = "0" ] && has_source_regular_file "${SOURCE_REAL}/server.py" "server.py"; then
 		start_cmd='["python3", "server.py"]'
+	fi
+
+	local has_requirements="0"
+	local has_pyproject="0"
+	if has_source_regular_file "${SOURCE_REAL}/requirements.txt" "requirements.txt"; then
+		has_requirements="1"
+	fi
+	if has_source_regular_file "${SOURCE_REAL}/pyproject.toml" "pyproject.toml"; then
+		has_pyproject="1"
 	fi
 
 	{
 		echo "FROM docker.io/library/python:3.12-slim"
 		echo "ARG PORT=3000"
 		echo "WORKDIR /app"
-		if [ -f "${SOURCE_DIR}/requirements.txt" ]; then
+		if [ "$has_requirements" = "1" ]; then
 			echo "COPY requirements.txt ./"
 			echo "RUN pip install --no-cache-dir -r requirements.txt"
 		fi
 		echo "COPY . ."
-		if [ -f "${SOURCE_DIR}/pyproject.toml" ] && [ ! -f "${SOURCE_DIR}/requirements.txt" ]; then
+		if [ "$has_pyproject" = "1" ] && [ "$has_requirements" = "0" ]; then
 			echo "RUN pip install --no-cache-dir ."
 		fi
 		echo "ENV HOST=0.0.0.0"
@@ -143,19 +243,16 @@ if [ -n "$DOCKERFILE_REL" ]; then
 			exit 4
 			;;
 	esac
-	DOCKERFILE_PATH="${SOURCE_DIR}/${DOCKERFILE_REL}"
-	if [ ! -f "$DOCKERFILE_PATH" ]; then
-		echo "Dockerfile not found: $DOCKERFILE_PATH" >&2
-		exit 4
-	fi
-elif [ -f "${SOURCE_DIR}/Dockerfile" ]; then
-	DOCKERFILE_PATH="${SOURCE_DIR}/Dockerfile"
+	DOCKERFILE_PATH="${SOURCE_REAL}/${DOCKERFILE_REL}"
+	assert_source_regular_file "$DOCKERFILE_PATH" "Dockerfile"
+elif has_source_regular_file "${SOURCE_REAL}/Dockerfile" "Dockerfile"; then
+	DOCKERFILE_PATH="${SOURCE_REAL}/Dockerfile"
 elif command -v railpack >/dev/null 2>&1 && command -v docker >/dev/null 2>&1; then
 	USE_RAILPACK="1"
-elif [ -f "${SOURCE_DIR}/package.json" ]; then
+elif has_source_regular_file "${SOURCE_REAL}/package.json" "package.json"; then
 	DOCKERFILE_PATH="${WORK_DIR}/Dockerfile.generated"
 	generate_node_dockerfile "$DOCKERFILE_PATH"
-elif [ -f "${SOURCE_DIR}/requirements.txt" ] || [ -f "${SOURCE_DIR}/pyproject.toml" ]; then
+elif has_source_regular_file "${SOURCE_REAL}/requirements.txt" "requirements.txt" || has_source_regular_file "${SOURCE_REAL}/pyproject.toml" "pyproject.toml"; then
 	DOCKERFILE_PATH="${WORK_DIR}/Dockerfile.generated"
 	generate_python_dockerfile "$DOCKERFILE_PATH"
 else
@@ -163,7 +260,12 @@ else
 	exit 5
 fi
 
-IMAGE_REPO="${IMAGE_TAG%:*}"
+IMAGE_LAST_SEGMENT="${IMAGE_TAG##*/}"
+if [[ "$IMAGE_LAST_SEGMENT" == *:* ]]; then
+	IMAGE_REPO="${IMAGE_TAG%:*}"
+else
+	IMAGE_REPO="$IMAGE_TAG"
+fi
 
 if command -v buildah >/dev/null 2>&1 && [ "$USE_RAILPACK" = "0" ]; then
 	BUILDAH_NET="${QORPERA_BUILDAH_NETWORK:-}"
@@ -204,11 +306,12 @@ if command -v buildah >/dev/null 2>&1 && [ "$USE_RAILPACK" = "0" ]; then
 	else
 		STORAGE_ROOT="${HOME}/.local/share/containers/storage"
 	fi
-	mkdir -p "$STORAGE_ROOT" "${HOME}/.config/containers" "${WORK_DIR}/run"
+	STORAGE_RUNROOT="${QORPERA_BUILDAH_RUNROOT:-${WORK_DIR}/run}"
+	mkdir -p "$STORAGE_ROOT" "$STORAGE_RUNROOT" "${HOME}/.config/containers"
 
 	BUILDAH_ARGS=(
 		--root "$STORAGE_ROOT"
-		--runroot "${WORK_DIR}/run"
+		--runroot "$STORAGE_RUNROOT"
 		--storage-driver overlay
 		--storage-opt overlay.ignore_chown_errors=true
 	)
@@ -229,6 +332,7 @@ if command -v buildah >/dev/null 2>&1 && [ "$USE_RAILPACK" = "0" ]; then
 	fi
 
 	HAVE_FLOCK="0"
+	BUILDAH_CLEANED="0"
 	LOCK_FILE="${STORAGE_ROOT}/.buildah.lock"
 	if command -v flock >/dev/null 2>&1; then
 		HAVE_FLOCK="1"
@@ -240,11 +344,31 @@ if command -v buildah >/dev/null 2>&1 && [ "$USE_RAILPACK" = "0" ]; then
 	fi
 	touch "${STORAGE_ROOT}/.last-used" 2>/dev/null || true
 
+	buildah_cleanup() {
+		if [ "${BUILDAH_CLEANED:-0}" = "0" ]; then
+			buildah "${BUILDAH_ARGS[@]}" rmi "$IMAGE_TAG" >/dev/null 2>&1 || true
+			if [ "${BUILDAH_LAYERS:-0}" = "0" ]; then
+				if [ "${HAVE_FLOCK:-0}" = "1" ]; then
+					flock -u 9 >/dev/null 2>&1 || true
+					if flock -n -x 9 2>/dev/null; then
+						buildah "${BUILDAH_ARGS[@]}" rmi --prune >/dev/null 2>&1 || true
+					fi
+				else
+					buildah "${BUILDAH_ARGS[@]}" rmi --prune >/dev/null 2>&1 || true
+				fi
+			fi
+		fi
+		if [ "${HAVE_FLOCK:-0}" = "1" ]; then
+			exec 9>&- 2>/dev/null || true
+		fi
+		rm -rf "$WORK_DIR"
+	}
+	trap buildah_cleanup EXIT
 	timeout --kill-after=30s "$BUILD_TIMEOUT_SEC" buildah "${BUILDAH_ARGS[@]}" bud \
 		"${BUILDAH_BUD_ARGS[@]}" \
 		-f "$DOCKERFILE_PATH" \
 		-t "$IMAGE_TAG" \
-		"$SOURCE_DIR" >&2
+		"$SOURCE_REAL" >&2
 
 	PUSH_ARGS=()
 	case "$IMAGE_TAG" in
@@ -334,15 +458,22 @@ if command -v buildah >/dev/null 2>&1 && [ "$USE_RAILPACK" = "0" ]; then
 	else
 		buildah "${BUILDAH_ARGS[@]}" rmi "$IMAGE_TAG" >/dev/null 2>&1 || true
 		if [ "$HAVE_FLOCK" = "1" ]; then
+			flock -u 9 || true
+			if flock -n -x 9; then
+				buildah "${BUILDAH_ARGS[@]}" rmi --prune >/dev/null 2>&1 || true
+			fi
 			exec 9>&-
+		else
+			buildah "${BUILDAH_ARGS[@]}" rmi --prune >/dev/null 2>&1 || true
 		fi
 	fi
+	BUILDAH_CLEANED="1"
 	DIGEST_REF="${IMAGE_REPO}@${DIGEST}"
 elif command -v docker >/dev/null 2>&1; then
 	if [ "$USE_RAILPACK" = "1" ]; then
-		timeout --kill-after=30s "$BUILD_TIMEOUT_SEC" railpack build "$SOURCE_DIR" --name "$IMAGE_TAG" --env "PORT=${APP_PORT}" >&2
+		timeout --kill-after=30s "$BUILD_TIMEOUT_SEC" railpack build "$SOURCE_REAL" --name "$IMAGE_TAG" --env "PORT=${APP_PORT}" >&2
 	else
-		timeout --kill-after=30s "$BUILD_TIMEOUT_SEC" docker build --pull=false --build-arg "PORT=${APP_PORT}" -f "$DOCKERFILE_PATH" -t "$IMAGE_TAG" "$SOURCE_DIR" >&2
+		timeout --kill-after=30s "$BUILD_TIMEOUT_SEC" docker build --pull=false --build-arg "PORT=${APP_PORT}" -f "$DOCKERFILE_PATH" -t "$IMAGE_TAG" "$SOURCE_REAL" >&2
 	fi
 	AUTH_FILE="$(resolve_registry_auth_file || true)"
 	if [ -n "$AUTH_FILE" ]; then

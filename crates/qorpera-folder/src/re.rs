@@ -1627,17 +1627,12 @@ pub struct Regex {
 	required_exact_literals: Vec<String>,
 	exact_finders: Vec<Finder<'static>>,
 	folded_finders: Vec<Finder<'static>>,
+	extra_icase_literals: Vec<String>,
+	has_non_ascii_required: bool,
+	meta_accelerated: bool,
+	meta_ascii_accelerated: bool,
 	run_on_folded: bool,
 	has_text_anchor: bool,
-}
-
-#[derive(Debug, Default)]
-pub struct ExecScratch;
-
-impl ExecScratch {
-	pub fn new() -> Self {
-		Self
-	}
 }
 
 impl Regex {
@@ -1656,6 +1651,8 @@ impl Regex {
 		} else {
 			None
 		};
+		let meta_accelerated = meta.is_accelerated();
+		let meta_ascii_accelerated = meta_ascii_icase.as_ref().map_or(meta_accelerated, MetaRegex::is_accelerated);
 		let info = analyze(&expr);
 		let required_folded_literals: Vec<String> = info
 			.required
@@ -1671,14 +1668,24 @@ impl Regex {
 				.filter(|s| s.len() >= 2)
 				.collect()
 		};
-		let exact_finders = required_exact_literals
+		let has_non_ascii_required = required_folded_literals.iter().any(|s| !s.is_ascii());
+		let exact_finders: Vec<Finder<'static>> = required_exact_literals
 			.iter()
 			.map(|s| Finder::new(s.as_bytes()).into_owned())
 			.collect();
-		let folded_finders = required_folded_literals
-			.iter()
-			.map(|s| Finder::new(s.as_bytes()).into_owned())
-			.collect();
+		let folded_finders: Vec<Finder<'static>> = if run_on_folded && !meta_accelerated {
+			required_folded_literals
+				.iter()
+				.map(|s| Finder::new(s.as_bytes()).into_owned())
+				.collect()
+		} else {
+			Vec::new()
+		};
+		let extra_icase_literals: Vec<String> = if !run_on_folded && exact_finders.is_empty() && !meta_accelerated {
+			required_folded_literals.iter().filter(|s| s.is_ascii()).cloned().collect()
+		} else {
+			Vec::new()
+		};
 		Ok(Self {
 			meta,
 			meta_ascii_icase,
@@ -1687,6 +1694,10 @@ impl Regex {
 			required_exact_literals,
 			exact_finders,
 			folded_finders,
+			extra_icase_literals,
+			has_non_ascii_required,
+			meta_accelerated,
+			meta_ascii_accelerated,
 			run_on_folded,
 			has_text_anchor,
 		})
@@ -1712,8 +1723,8 @@ impl Regex {
 		self.run_on_folded
 	}
 
-	pub fn find_in_folded(&self, folded_text: &str, _scratch: &mut ExecScratch) -> Option<usize> {
-		if self.run_on_folded {
+	pub fn find_in_folded(&self, folded_text: &str) -> Option<usize> {
+		if self.run_on_folded && !self.folded_finders.is_empty() {
 			let bytes = folded_text.as_bytes();
 			for finder in &self.folded_finders {
 				if finder.find(bytes).is_none() {
@@ -1736,13 +1747,15 @@ impl Regex {
 		}
 	}
 
-	pub fn find_in_ascii_folded(&self, ascii_bytes: &[u8], _scratch: &mut ExecScratch) -> Option<usize> {
-		for lit in &self.required_folded_literals {
-			if !lit.is_ascii() {
-				return None;
-			}
-			if find_subslice_ascii_icase(ascii_bytes, lit.as_bytes()).is_none() {
-				return None;
+	pub fn find_in_ascii_folded(&self, ascii_bytes: &[u8]) -> Option<usize> {
+		if self.has_non_ascii_required {
+			return None;
+		}
+		if !self.meta_ascii_accelerated {
+			for lit in &self.required_folded_literals {
+				if find_subslice_ascii_icase(ascii_bytes, lit.as_bytes()).is_none() {
+					return None;
+				}
 			}
 		}
 		if let Some(ref meta_ascii) = self.meta_ascii_icase {
@@ -1752,27 +1765,31 @@ impl Regex {
 		}
 	}
 
-	pub fn find_in_text(&self, text: &str, scratch: &mut ExecScratch) -> Option<usize> {
+	pub fn find_in_text(&self, text: &str) -> Option<usize> {
 		if !self.run_on_folded {
-			let bytes = text.as_bytes();
-			for finder in &self.exact_finders {
-				if finder.find(bytes).is_none() {
-					return None;
-				}
+			if text.is_ascii() && self.has_non_ascii_required {
+				return None;
 			}
-			if text.is_ascii() {
-				for lit in &self.required_folded_literals {
-					if !lit.is_ascii() || find_subslice_ascii_icase(bytes, lit.as_bytes()).is_none() {
+			let bytes = text.as_bytes();
+			if !self.exact_finders.is_empty() {
+				for finder in &self.exact_finders {
+					if finder.find(bytes).is_none() {
+						return None;
+					}
+				}
+			} else if !self.meta_accelerated && text.is_ascii() {
+				for lit in &self.extra_icase_literals {
+					if find_subslice_ascii_icase(bytes, lit.as_bytes()).is_none() {
 						return None;
 					}
 				}
 			}
 			self.meta.find(text).map(|m| m.start())
 		} else if text.is_ascii() {
-			self.find_in_ascii_folded(text.as_bytes(), scratch)
+			self.find_in_ascii_folded(text.as_bytes())
 		} else {
 			let folded = fold_text(text);
-			self.find_in_folded(&folded, scratch)
+			self.find_in_folded(&folded)
 		}
 	}
 }
@@ -1784,14 +1801,12 @@ mod tests {
 
 	fn matches(pattern: &str, subject: &str, case_sensitive: bool) -> bool {
 		let re = Regex::compile(pattern, case_sensitive).expect("pattern compiles");
-		let mut scratch = ExecScratch::new();
-		re.find_in_text(subject, &mut scratch).is_some()
+		re.find_in_text(subject).is_some()
 	}
 
 	fn find_idx(pattern: &str, subject: &str, case_sensitive: bool) -> Option<usize> {
 		let re = Regex::compile(pattern, case_sensitive).expect("pattern compiles");
-		let mut scratch = ExecScratch::new();
-		re.find_in_text(subject, &mut scratch)
+		re.find_in_text(subject)
 	}
 
 	#[test]
@@ -1890,10 +1905,9 @@ mod tests {
 	#[test]
 	fn executes_pathological_redos_patterns_in_linear_time() {
 		let re = Regex::compile("(a|aa)*(a*)*b", false).unwrap();
-		let mut scratch = ExecScratch::new();
 		let subject = "a".repeat(200_000);
 		let started = Instant::now();
-		assert_eq!(re.find_in_text(&subject, &mut scratch), None);
+		assert_eq!(re.find_in_text(&subject), None);
 		assert!(started.elapsed().as_millis() < 1000, "took {:?}", started.elapsed());
 	}
 
@@ -1936,10 +1950,10 @@ mod tests {
 		let re = Regex::compile("export\\s+function\\s+searchView\\w+", true).unwrap();
 		assert!(re.required_exact_literals().iter().any(|s| s == "searchView"));
 		assert!(re.required_exact_literals().iter().any(|s| s == "export"));
-		let mut scratch = ExecScratch::new();
+		assert!(re.extra_icase_literals.is_empty());
 		let subject = "const x = 12345;\n".repeat(100_000);
 		let started = Instant::now();
-		assert_eq!(re.find_in_text(&subject, &mut scratch), None);
+		assert_eq!(re.find_in_text(&subject), None);
 		assert!(started.elapsed().as_millis() < 200, "took {:?}", started.elapsed());
 	}
 
@@ -1975,5 +1989,25 @@ mod tests {
 		assert!(Regex::compile("(?-m)^foo", true).unwrap().has_text_anchor());
 		assert!(Regex::compile("(?-m)foo$", true).unwrap().has_text_anchor());
 		assert!(!Regex::compile("^foo$", true).unwrap().has_text_anchor());
+	}
+
+	#[test]
+	fn skips_redundant_icase_prefilter_when_exact_finders_or_meta_prefilter_cover_literals() {
+		let cs = Regex::compile("export\\s+function\\s+searchView\\w+", true).unwrap();
+		assert!(!cs.exact_finders.is_empty());
+		assert!(cs.extra_icase_literals.is_empty());
+		assert_eq!(cs.find_in_text("export function searchViewMain() {}"), Some(0));
+		assert_eq!(cs.find_in_text("EXPORT FUNCTION SEARCHVIEWMAIN() {}"), None);
+
+		let mixed = Regex::compile("foo(?i:bar)baz", true).unwrap();
+		assert!(!mixed.exact_finders.is_empty());
+		assert!(mixed.extra_icase_literals.is_empty());
+		assert_eq!(mixed.find_in_text("xxfooBARbazyy"), Some(2));
+		assert_eq!(mixed.find_in_text("xxFOObarbazyy"), None);
+
+		let non_ascii = Regex::compile("café", false).unwrap();
+		assert!(non_ascii.has_non_ascii_required);
+		assert_eq!(non_ascii.find_in_text("pure ascii line without accents"), None);
+		assert_eq!(non_ascii.find_in_text("a CAFÉ here"), Some(2));
 	}
 }

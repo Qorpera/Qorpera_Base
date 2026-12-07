@@ -136,6 +136,7 @@ describe("email delivery notification recovery", () => {
 				p_action: "send",
 				p_content: ready.content,
 			}),
+			expect.any(AbortSignal),
 		);
 		expect(f.answer).toHaveBeenLastCalledWith(
 			session.sessionId,
@@ -326,10 +327,14 @@ describe("email drafts in a live conversation", () => {
 	it("loads the trusted sender for a read-only thread viewer without enabling writes", async () => {
 		const f = setup({ reader: true });
 		await settle();
-		expect(f.cloud.rpc).toHaveBeenCalledExactlyOnceWith("qorpera_get_email_draft", {
-			p_session_id: session.sessionId,
-			p_interaction_id: draft.id,
-		});
+		expect(f.cloud.rpc).toHaveBeenCalledExactlyOnceWith(
+			"qorpera_get_email_draft",
+			{
+				p_session_id: session.sessionId,
+				p_interaction_id: draft.id,
+			},
+			expect.any(AbortSignal),
+		);
 		expect(f.view.el.querySelector(".email-draft-from")?.textContent).toBe(ready.from);
 		expect(body(f.view).readOnly).toBe(true);
 		expect(f.view.el.querySelector(".email-draft-actions")).toBeNull();

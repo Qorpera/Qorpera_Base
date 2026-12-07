@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { chmod, lstat, mkdir, open, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { isIP } from "node:net";
 import { isAbsolute, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -92,19 +92,11 @@ export interface LxdCloudRunnerProviderConfig {
 	codexPath: string;
 	claudePath: string;
 	guestBootstrapService?: string;
-	/** Host path of the company's one live tree (a NAS mount). When present
-	 * and healthy it is passed into ordinary turn runner VMs as a read/write
-	 * disk, and the guest works on it directly instead of copying the company
-	 * file in and out per turn. Proposal reviews remain copy-isolated. */
 	liveCompanyRoot?: string;
-	/** Profile the live tree belongs to; the guest refuses the mount for any
-	 * other profile's job. Required together with liveCompanyRoot. */
 	liveCompanyProfileId?: string;
-	/** Separate, explicitly enrolled path-authorized runtime. Never mounts the company tree. */
 	nativeCompanyRuntime?: LxdNativeCompanyRuntimeConfig;
 }
 
-/** Where the live company tree appears inside a runner VM. */
 export const LXD_LIVE_COMPANY_GUEST_PATH = "/qorpera/company-live";
 
 export interface LxdGuestTransport {
@@ -128,7 +120,6 @@ export interface LxdGuestTransport {
 interface LxdProviderJournal {
 	schema: typeof JOURNAL_SCHEMA | typeof COMPANY_JOURNAL_SCHEMA;
 	acquisitionId: string;
-	/** Absent only in retained journals created before attempt separation. */
 	runId?: string;
 	attempt?: number;
 	workSha256: string;
@@ -136,19 +127,11 @@ interface LxdProviderJournal {
 	instanceName: string;
 	runner: CloudRunnerInstance;
 	physicalState: LxdProviderPhysicalState;
-	/** Durable proof that the exact VM deletion completed before capacity RPC cleanup. */
 	deletionConfirmed?: true;
-	/** Whether this journal may have asked LXD to create its guest: false from its first write, true from just before
-	 * each create request (3 Nov 2026). A journal an older build wrote has neither and is not known either way. */
 	createRequested?: boolean;
-	/** Written only after the control plane confirms this physical allocation. */
 	capacityRegistered?: true;
-	/** Written only after the control plane confirms the exact release; the release is never sent again. */
 	capacityReleased?: true;
-	/** Written by a settled journal's archive before it deletes the run's recovery volume, which is then no longer
-	 * demanded back (session-buildup audit gap 7). */
 	recoveryVolumeRetired?: true;
-	/** Exact node binding retained after the node reservation commits. */
 	nodeCapacity?: NativeNodePlacement;
 	guestAddress?: string;
 	assignmentId?: string;
@@ -165,8 +148,6 @@ interface LxdProviderJournal {
 		rootDiskSize: string;
 		bootstrapSha256: string;
 		policySha256: string;
-		/** Stateless Compute step 1: the vault keeps this run's login. The guest mounts no
-		 * identity volume; `identityVolume` only names the one it would have had. */
 		loginCustody?: "vault";
 		companyRuntime?: {
 			mode: "company-path-v1";
@@ -182,7 +163,6 @@ interface LxdProviderJournal {
 		activationSha256: string;
 		assignmentSha256: string;
 		nativeBridgeSha256: string;
-		/** G2-3: the guest's identity credential, bound to its machine allocation as a job guest. */
 		nativeIdentitySha256: string;
 	};
 	createdAt: string;
@@ -224,44 +204,6 @@ function liveCompanyAuthority(config: LxdCloudRunnerProviderConfig, jobType: str
 	return { root: config.liveCompanyRoot, profileId: config.liveCompanyProfileId };
 }
 
-/** True when a journal still answers to this provider's governed runtime.
- * While the guest can run, the recorded authority must equal the configured
- * one exactly, office credential digest included. A retired guest holds no
- * authority: its mode, company, retained volume and office route must still
- * match, but a later configuration or credential (an office credential is
- * replaced with every computer generation) does not make its journal
- * unreadable. Otherwise one rotation strands every kept journal, reconcile and
- * the capacity inventory refuse, and the node stops taking work. The coding
- * command route is node configuration, not company routing: a retired guest
- * that was given none (every journal kept from before a node turned coding on)
- * or another one stays readable. */
-function sameCompanyRuntimeAuthority(
-	config: LxdCloudRunnerProviderConfig,
-	journal: LxdProviderJournal,
-	acquisitionId: string,
-): boolean {
-	const recorded = journal.lxd.companyRuntime;
-	const expected = companyRuntimeAuthority(
-		config,
-		acquisitionId,
-		recorded?.profileId,
-		recorded?.office?.environmentId,
-	);
-	if (JSON.stringify(canonical(recorded)) === JSON.stringify(canonical(expected))) return true;
-	if (!recorded || !expected || (journal.physicalState !== "stopped" && journal.physicalState !== "lost"))
-		return false;
-	const route = (value: NonNullable<typeof recorded>) =>
-		JSON.stringify(
-			canonical({
-				...value,
-				configurationSha256: undefined,
-				office: value.office ? { environmentId: value.office.environmentId, url: value.office.url } : undefined,
-				codingCommand: undefined,
-			}),
-		);
-	return route(recorded) === route(expected);
-}
-
 const RUNTIME_CONFIG_SHA256 = new WeakMap<LxdNativeCompanyRuntimeConfig, string>();
 
 function runtimeConfigurationSha256(runtime: LxdNativeCompanyRuntimeConfig): string {
@@ -273,33 +215,27 @@ function runtimeConfigurationSha256(runtime: LxdNativeCompanyRuntimeConfig): str
 	return digest;
 }
 
-function companyRuntimeAuthority(
-	config: LxdCloudRunnerProviderConfig,
-	acquisitionId: string,
-	profileId?: string,
-	environmentId?: string,
-): LxdProviderJournal["lxd"]["companyRuntime"] {
-	const runtime = config.nativeCompanyRuntime;
-	if (!runtime) return undefined;
-	if (!profileId || !UUID_ANY_CASE_PATTERN.test(profileId))
-		throw new Error("Governed runtime company authority is missing");
-	const office = runtime.offices?.find(
-		(route) => route.companyId === profileId && route.environmentId === environmentId,
-	);
-	return {
-		mode: "company-path-v1",
-		profileId,
-		recoveryVolume: `${runtime.recoveryVolumePrefix}${acquisitionId}`,
-		recoveryVolumeSize: runtime.recoveryVolumeSize,
-		configurationSha256: runtimeConfigurationSha256(runtime),
-		...(office
-			? { office: { environmentId: office.environmentId, url: office.url, tokenSha256: sha256Hex(office.token) } }
-			: {}),
-		...(runtime.codingCommand
-			? { codingCommand: { url: runtime.codingCommand.origin, tokenSha256: sha256Hex(runtime.codingCommand.token) } }
-			: {}),
-	};
+interface PrecomputedOfficeAuthority {
+	readonly environmentId: string;
+	readonly url: string;
+	readonly token: string;
+	readonly tokenSha256: string;
 }
+
+interface CachedRuntimeHost {
+	readonly host: Awaited<ReturnType<typeof readRuntimeNodeHost>>;
+	readonly expiresAt: number;
+}
+
+interface CachedJournalEntry {
+	readonly mtimeNs: bigint;
+	readonly ctimeNs: bigint;
+	readonly size: bigint;
+	readonly ino: bigint;
+	readonly journal: LxdProviderJournal;
+}
+
+const RUNTIME_NODE_HOST_CACHE_MS = 5_000;
 
 function bootstrapSha256(files: readonly LxdGuestBootstrapFile[]): string {
 	return sha256Hex(
@@ -837,7 +773,6 @@ export class HttpLxdGuestTransport implements LxdGuestTransport {
 	}
 }
 
-/** The step an acquisition is at; the provider service logs it when the acquisition fails. */
 interface AcquireStep {
 	stage:
 		| "inventory"
@@ -858,8 +793,6 @@ interface AcquireStep {
 		| "ready";
 }
 
-/** The step a reconcile pass is at for one journal; the provider's log names it when the journal fails. A journal
- * whose guest is still starting goes through its acquisition's own steps. */
 interface ReconcileStep {
 	stage:
 		| AcquireStep["stage"]
@@ -872,9 +805,6 @@ interface ReconcileStep {
 		| "retire_confirm";
 }
 
-/** A journal's failure as the provider's log may name it: its step's fixed name and, for a failed database call or an
- * admission answer, their fixed codes. Never the error's own text, which may hold a raw LXD answer, a host path or a
- * credential. */
 function reconcileFailure(stage: string, failure: unknown): string {
 	if (failure instanceof ProviderStepFailed) {
 		return [
@@ -896,8 +826,6 @@ function reconcileFailure(stage: string, failure: unknown): string {
 	return `stage=${stage}`;
 }
 
-/** The company ceiling or the node chooser refused or deferred a machine start. The
- * orchestrator releases its claim without spending an infrastructure retry on it. */
 export class LxdMachineAdmissionRefused extends ProviderAdmissionRefused {
 	constructor(state: "refused" | "deferred", reason: string) {
 		super(state, reason, "Machine start was not admitted by the company ceiling");
@@ -915,36 +843,20 @@ async function present(path: string): Promise<boolean> {
 	}
 }
 
-/** A reserving journal is advanced only by the orchestrator's acquire; after this long without
- * progress the acquisition is retired instead of being re-tried by every reconcile pass. */
 const RESERVING_RETIREMENT_MS = 10 * 60_000;
-/** A lost journal whose guest may have been asked for (or whose journal does not say) and that LXD has not shown for
- * this long since the journal last changed has no create still pending: LXD records a guest within moments of taking
- * its create, and the acquisition that sent it gave the journal up before it was marked lost. Its capacity is then
- * released (see #guestGoneForGood). */
 const LOST_GUEST_SETTLE_MS = 15 * 60_000;
-/** Settled journals move here, inside the state root, out of every scan. */
 const JOURNAL_ARCHIVE = "archive";
 const SETTLED_JOURNAL_RETENTION_MS = 24 * 60 * 60_000;
-/** A settled journal whose recovery volume cannot be retired yet is tried again at most this often, and named in the
- * log at most once an hour (company delete D4's identity retirement keeps the same minute). */
 const RECOVERY_RETIREMENT_RETRY_MS = 60_000;
 const RECOVERY_RETIREMENT_REPORT_MS = 60 * 60_000;
-/** A journal that never starts again and whose guest is gone, but which reconcile cannot finish (see #reconcileEntry),
- * is named in the log at most this often. */
 const DEAD_JOURNAL_REPORT_MS = 60 * 60_000;
-/** Journals one reconcile pass works on side by side. */
 const RECONCILE_CONCURRENCY = 8;
-/** A guest waiting this long for (or on) its one assignment is asked about at most once per
- * ENDED_RUNNER_CHECK_MS: whether its run's job has ended (see #retireEndedRunners). */
 const ENDED_RUNNER_GRACE_MS = 2 * 60_000;
 const ENDED_RUNNER_CHECK_MS = 60_000;
 
-/** Serializes work on one key; work on different keys runs side by side. */
 class KeyedLock {
 	readonly #tails = new Map<string, Promise<void>>();
 
-	/** Runs `action` once every earlier holder of `key` has finished. */
 	async run<T>(key: string, action: () => Promise<T>): Promise<T> {
 		const previous = this.#tails.get(key);
 		let release = (): void => undefined;
@@ -961,48 +873,36 @@ class KeyedLock {
 		}
 	}
 
-	/** Whether `key` is held or awaited right now. */
 	held(key: string): boolean {
 		return this.#tails.has(key);
 	}
 }
 
-/** One journal per acquisition, each under its own lock: acquisitions, deliveries, stops and reconcile
- * passes on different journals run side by side, so one VM's boot (about 17 s, up to the readiness
- * timeout) never holds up another run's start, delivery or retirement. Nothing process-wide needs a
- * lock. The provider keeps no slot count: what bounds concurrent starts is the node ceiling, which the
- * database admits for each allocation under the node row's lock (qorpera_reserve_runtime_node_machine)
- * right before every create and start. The capacity inventory check before a new start only reads
- * journals, each written by one atomic rename. Lock waits are not abortable, as the old process-wide
- * lock's were not: a caller that gave up still gets its turn once the journal is free and stops at its
- * first call that takes its signal (a stop has by then marked its guest for retirement, as it asked). */
 export class LxdCloudRunnerProviderBackend implements CloudRunnerProviderServiceBackend {
 	readonly #registeredCapacity = new Set<string>();
 	readonly #releasedCapacity = new Set<string>();
+	readonly #confirmedDeletions = new Set<string>();
+	readonly #boundIdentityCredentials = new Map<string, string>();
 	readonly #registeredNodeCapacity = new Map<string, NativeNodePlacement>();
-	/** Acquisitions this process asked LXD to create a guest for: no later write of an older copy of the journal may
-	 * say it never did. */
 	readonly #requestedCreates = new Set<string>();
-	/** Journals of finished runs stay on disk. Once one is stopped or lost, its guest gone and its capacity
-	 * settled, reconcile has nothing left to do for it: it is skipped for the rest of the process and archived
-	 * a day after its last change (23 Sep 2026: node 1 re-read 76 of them, three LXD calls each, every pass). */
 	readonly #settled = new Map<string, { readonly settledAt: number; readonly runId: string }>();
-	/** When each settled journal whose recovery volume could not be retired was last tried, and last named in the log. */
+	readonly #journalCache = new Map<string, CachedJournalEntry>();
 	readonly #retirementTried = new Map<string, number>();
 	readonly #retirementReported = new Map<string, number>();
-	/** When each dead journal reconcile cannot finish was last named in the log. */
 	readonly #deadReported = new Map<string, number>();
 	readonly #runnerAcquisition = new Map<string, string>();
 	readonly #acquisitionRunner = new Map<string, string>();
+	#cachedRuntimeHost: CachedRuntimeHost | undefined;
 	#endedRunnersCheckedAt = 0;
 	readonly adapterId: string;
 	readonly #config: LxdCloudRunnerProviderConfig;
+	readonly #runtimeConfigSha256: string | undefined;
+	readonly #codingCommandTokenSha256: string | undefined;
+	readonly #officesByKey: ReadonlyMap<string, PrecomputedOfficeAuthority>;
 	readonly #lxd: LxdClient;
 	readonly #guest: LxdGuestTransport;
 	readonly #fetch: ServiceHttpFetch;
-	/** Per acquisition id; every read-modify-write of a journal and its guest holds it. */
 	readonly #journals = new KeyedLock();
-	/** Per Compute Identity volume, which runs of one identity share: held while it is looked up or created. */
 	readonly #identityVolumes = new KeyedLock();
 
 	constructor(
@@ -1018,22 +918,82 @@ export class LxdCloudRunnerProviderBackend implements CloudRunnerProviderService
 			stateRoot: resolve(config.stateRoot),
 			...(config.nativeCompanyRuntime ? { nativeCompanyRuntime: structuredClone(config.nativeCompanyRuntime) } : {}),
 		};
+		const runtime = this.#config.nativeCompanyRuntime;
+		this.#runtimeConfigSha256 = runtime ? runtimeConfigurationSha256(runtime) : undefined;
+		this.#codingCommandTokenSha256 = runtime?.codingCommand ? sha256Hex(runtime.codingCommand.token) : undefined;
+		const offices = new Map<string, PrecomputedOfficeAuthority>();
+		for (const route of runtime?.offices ?? []) {
+			const key = `${route.companyId}\0${route.environmentId}`;
+			if (!offices.has(key)) {
+				offices.set(key, {
+					environmentId: route.environmentId,
+					url: route.url,
+					token: route.token,
+					tokenSha256: sha256Hex(route.token),
+				});
+			}
+		}
+		this.#officesByKey = offices;
 		this.#lxd = lxd;
 		this.#guest = guest;
 		this.#fetch = fetchImplementation;
 	}
 
-	/** Every journal is reconciled on every pass until it is settled (see #settled), up to
-	 * RECONCILE_CONCURRENCY at a time, each under its own lock. A journal that an acquisition, delivery
-	 * or stop holds is theirs to move. It is looked at again at the end of the pass once they have let
-	 * it go (an acquisition its caller just cancelled marks its guest for retirement and lets go within
-	 * moments), and otherwise, as for a boot in progress, on the next pass. One journal that cannot make
-	 * progress (for example a reserving acquisition the node ceiling refuses while another guest still
-	 * holds the slot, or an unreadable one) must not stop the retirement of finished guests beside it,
-	 * or the slot is never released and the provider livelocks. Failures are still reported after the
-	 * pass, each named in the log by its acquisition and step; an abort stops it. A failed pass stops the
-	 * node's claims, so a journal that never starts again and whose guest is gone never fails it (see
-	 * #reportJournalFailure). */
+	#companyRuntimeAuthority(
+		acquisitionId: string,
+		profileId?: string,
+		environmentId?: string,
+	): LxdProviderJournal["lxd"]["companyRuntime"] {
+		const runtime = this.#config.nativeCompanyRuntime;
+		if (!runtime) return undefined;
+		if (!profileId || !UUID_ANY_CASE_PATTERN.test(profileId))
+			throw new Error("Governed runtime company authority is missing");
+		const office = environmentId ? this.#officesByKey.get(`${profileId}\0${environmentId}`) : undefined;
+		return {
+			mode: "company-path-v1",
+			profileId,
+			recoveryVolume: `${runtime.recoveryVolumePrefix}${acquisitionId}`,
+			recoveryVolumeSize: runtime.recoveryVolumeSize,
+			configurationSha256: this.#runtimeConfigSha256!,
+			...(office
+				? { office: { environmentId: office.environmentId, url: office.url, tokenSha256: office.tokenSha256 } }
+				: {}),
+			...(runtime.codingCommand
+				? { codingCommand: { url: runtime.codingCommand.origin, tokenSha256: this.#codingCommandTokenSha256! } }
+				: {}),
+		};
+	}
+
+	#sameCompanyRuntimeAuthority(journal: LxdProviderJournal, acquisitionId: string): boolean {
+		const recorded = journal.lxd.companyRuntime;
+		const expected = this.#companyRuntimeAuthority(
+			acquisitionId,
+			recorded?.profileId,
+			recorded?.office?.environmentId,
+		);
+		if (recorded === undefined && expected === undefined) return true;
+		if (!recorded || !expected) return false;
+		if (
+			recorded.mode !== expected.mode ||
+			recorded.profileId !== expected.profileId ||
+			recorded.recoveryVolume !== expected.recoveryVolume ||
+			recorded.recoveryVolumeSize !== expected.recoveryVolumeSize ||
+			Boolean(recorded.office) !== Boolean(expected.office) ||
+			recorded.office?.environmentId !== expected.office?.environmentId ||
+			recorded.office?.url !== expected.office?.url
+		)
+			return false;
+		if (
+			recorded.configurationSha256 === expected.configurationSha256 &&
+			recorded.office?.tokenSha256 === expected.office?.tokenSha256 &&
+			Boolean(recorded.codingCommand) === Boolean(expected.codingCommand) &&
+			recorded.codingCommand?.url === expected.codingCommand?.url &&
+			recorded.codingCommand?.tokenSha256 === expected.codingCommand?.tokenSha256
+		)
+			return true;
+		return journal.physicalState === "stopped" || journal.physicalState === "lost";
+	}
+
 	async reconcile(signal?: AbortSignal): Promise<void> {
 		await mkdir(this.#config.stateRoot, { recursive: true, mode: 0o700 });
 		await chmod(this.#config.stateRoot, 0o700);
@@ -1074,7 +1034,6 @@ export class LxdCloudRunnerProviderBackend implements CloudRunnerProviderService
 		if (failures.length > 1) throw new AggregateError(failures, "LXD provider reconcile failed for several journals");
 	}
 
-	/** One journal's share of a reconcile pass; the caller holds its lock. */
 	async #reconcileEntry(acquisitionId: string, signal?: AbortSignal): Promise<void> {
 		const step: ReconcileStep = { stage: "journal" };
 		try {
@@ -1098,8 +1057,6 @@ export class LxdCloudRunnerProviderBackend implements CloudRunnerProviderService
 		}
 		const settled = this.#settled.get(acquisitionId);
 		if (settled === undefined || Date.now() - settled.settledAt < SETTLED_JOURNAL_RETENTION_MS) return;
-		// Housekeeping never fails the pass (a failed pass stops the node's claims): a volume that is in use or drifted
-		// keeps its journal for an operator, named in the log at most once an hour, and is tried again each minute.
 		const triedAt = this.#retirementTried.get(acquisitionId);
 		if (triedAt !== undefined && Date.now() - triedAt < RECOVERY_RETIREMENT_RETRY_MS) return;
 		const retirement: ReconcileStep = { stage: "journal" };
@@ -1126,12 +1083,6 @@ export class LxdCloudRunnerProviderBackend implements CloudRunnerProviderService
 		}
 	}
 
-	/** A journal that failed its share of a reconcile pass (or the retirement of its ended runner). A failed pass stops
-	 * the node's claims, so a journal that never starts again and whose guest is gone (see #deadJournal) never fails it:
-	 * its failure is named in the log at most once an hour, the journal stays as it is for an operator, and the next pass
-	 * tries it again (4–6 Oct 2026: two stopped journals from before the 3 Oct wipe, their guests and recovery volumes
-	 * gone, kept node 1 from claiming any run for two and a half days). Any other failure is named in the log and thrown
-	 * for the pass to report. Either line holds the acquisition and the failed step's fixed name, never the error's text. */
 	async #reportJournalFailure(
 		acquisitionId: string,
 		stage: string,
@@ -1153,10 +1104,6 @@ export class LxdCloudRunnerProviderBackend implements CloudRunnerProviderService
 		throw failure;
 	}
 
-	/** Whether a journal is dead: it never starts again (stopping, stopped or lost), it names this acquisition's own
-	 * guest, and LXD has no such guest. It is read as plain JSON, so a journal this build can no longer read (one written
-	 * before G2-3bc's identity credential, or bound to an office route that has since moved) is still known for what it
-	 * is. Any doubt (an unreadable file, a field out of shape, an LXD that does not answer) answers no. */
 	async #deadJournal(acquisitionId: string, signal?: AbortSignal): Promise<Record<string, unknown> | undefined> {
 		try {
 			const journal = parseRecord(
@@ -1180,9 +1127,6 @@ export class LxdCloudRunnerProviderBackend implements CloudRunnerProviderService
 		}
 	}
 
-	/** A journal a scan outside reconcile (the capacity inventory before a start, a stop's runner lookup) reads. A dead
-	 * journal this build cannot read is passed over: its guest is gone and never comes back, and reconcile names it in
-	 * the log. Any other unreadable journal still stops the scan. */
 	async #scanJournal(acquisitionId: string, signal?: AbortSignal): Promise<LxdProviderJournal | undefined> {
 		try {
 			return await this.#readJournal(acquisitionId);
@@ -1193,7 +1137,6 @@ export class LxdCloudRunnerProviderBackend implements CloudRunnerProviderService
 	}
 
 	async acquire(runId: string, work: CloudRunnerWork, signal: AbortSignal): Promise<CloudRunnerInstance> {
-		// The step an acquisition stopped at, for the provider service's error line.
 		const step: AcquireStep = { stage: "inventory" };
 		try {
 			return await this.#acquire(runId, work, signal, step);
@@ -1223,7 +1166,6 @@ export class LxdCloudRunnerProviderBackend implements CloudRunnerProviderService
 		const acquisitionId = this.#config.nativeCompanyRuntime
 			? runAttemptAcquisitionId(work.runId, work.attempt)
 			: runId;
-		// Held through the boot: only a replay, delivery, stop or reconcile of this same acquisition waits.
 		return this.#journals.run(acquisitionId, async () => {
 			const digest = workSha256(work);
 			let current = await this.#readJournal(acquisitionId);
@@ -1231,10 +1173,7 @@ export class LxdCloudRunnerProviderBackend implements CloudRunnerProviderService
 				throw new Error("LXD provider acquisition is archived and cannot be replayed");
 			if (!current && this.#config.nativeCompanyRuntime && work.attempt > 1) {
 				step.stage = "prior_attempt";
-				// A sponsor handoff is recorded before the old one-run guest finishes
-				// shutting down. Keep this acquisition (and its renewed dispatch claim)
-				// pending instead of exhausting infrastructure retries during shutdown.
-				await withAbortScopes([signal, AbortSignal.timeout(120_000)], async (retirementSignal) => {
+				await withTimeoutScope(signal, 120_000, async (retirementSignal) => {
 					await mkdir(this.#config.stateRoot, { recursive: true, mode: 0o700 });
 					for (const entry of await readdir(this.#config.stateRoot, { withFileTypes: true })) {
 						if (!entry.isDirectory() || !UUID_ANY_CASE_PATTERN.test(entry.name) || entry.name === acquisitionId)
@@ -1245,7 +1184,6 @@ export class LxdCloudRunnerProviderBackend implements CloudRunnerProviderService
 						try {
 							prior = await this.#readJournal(entry.name);
 						} catch (error) {
-							// A dead journal this build cannot read has no guest to wait for; only its attempt still counts.
 							const dead = await this.#deadJournal(entry.name, retirementSignal);
 							if (!dead) throw error;
 							const attempt = dead.attempt ?? 1;
@@ -1261,10 +1199,8 @@ export class LxdCloudRunnerProviderBackend implements CloudRunnerProviderService
 							throw new Error("LXD provider refuses an older run attempt");
 						for (;;) {
 							retirementSignal.throwIfAborted();
-							// Each look holds the prior attempt's own lock, never across the wait between looks.
 							const retired = await this.#journals.run(entry.name, async () => {
 								const latest = await this.#readJournal(entry.name);
-								// A settled journal moves to the archive: its guest is gone and its capacity released.
 								if (!latest && (await present(join(this.#config.stateRoot, JOURNAL_ARCHIVE, entry.name))))
 									return undefined;
 								if (!latest) throw new Error("LXD prior run attempt lost its journal");
@@ -1285,8 +1221,6 @@ export class LxdCloudRunnerProviderBackend implements CloudRunnerProviderService
 							if (!instance || !["registered", "assigned"].includes(journal.physicalState)) {
 								throw new Error("LXD prior run attempt has not retired its guest");
 							}
-							// Reconciliation validates physical and retained-volume authority on
-							// every poll. Never stop a still-running prior attempt here.
 							await delay(250, undefined, { signal: retirementSignal });
 						}
 					}
@@ -1329,7 +1263,6 @@ export class LxdCloudRunnerProviderBackend implements CloudRunnerProviderService
 				work,
 				this.adapterId,
 			);
-			// Decided once per acquisition and sealed into the journal and the bootstrap digest.
 			step.stage = "login_custody";
 			const vaultLogin =
 				this.#config.nativeCompanyRuntime !== undefined &&
@@ -1376,8 +1309,7 @@ export class LxdCloudRunnerProviderBackend implements CloudRunnerProviderService
 					...(vaultLogin ? { loginCustody: "vault" as const } : {}),
 					...(this.#config.nativeCompanyRuntime
 						? {
-								companyRuntime: companyRuntimeAuthority(
-									this.#config,
+								companyRuntime: this.#companyRuntimeAuthority(
 									acquisitionId,
 									work.profileId,
 									work.environmentId,
@@ -1456,45 +1388,63 @@ export class LxdCloudRunnerProviderBackend implements CloudRunnerProviderService
 		const found = await this.#findJournalByRunner(runner.runnerId, signal);
 		if (!found) return;
 		await this.#journals.run(found.acquisitionId, async () => {
-			// Read again under the lock: an acquisition, delivery or reconcile pass may have moved it meanwhile.
 			const current = await this.#readJournal(found.acquisitionId);
 			if (current?.runner.runnerId === runner.runnerId) await this.#stopJournal(current, reason, signal);
 		});
 	}
 
-	/** The caller holds the journal's lock. */
 	async #stopJournal(
 		current: LxdProviderJournal,
 		reason: "delivery_failed" | "idle" | "revoked",
 		signal?: AbortSignal,
 	): Promise<void> {
 		if (current.physicalState === "stopped" || current.physicalState === "lost") return;
-		await this.#writeJournal({ ...current, physicalState: "stopping", stopReason: reason });
-		const instance = await this.#lxd.getInstance(current.lxd.project, current.instanceName, signal);
+		let journal = await this.#writeJournal({ ...current, physicalState: "stopping", stopReason: reason });
+		const instance = await this.#lxd.getInstance(journal.lxd.project, journal.instanceName, signal);
 		if (!instance) {
-			if (current.physicalState === "reserving" || this.#guestGoneForGood(current)) {
-				await this.#writeJournal({ ...current, physicalState: "stopping", deletionConfirmed: true });
-				await this.#releaseMachine(current, signal);
+			const gone = current.physicalState === "reserving" || this.#guestGoneForGood(current);
+			if (gone) {
+				journal = await this.#writeJournal({ ...journal, physicalState: "stopping", deletionConfirmed: true });
+				await this.#releaseMachine(journal, signal);
 			}
-			await this.#writeJournal({ ...current, physicalState: "lost", stopReason: reason });
+			const finalJournal = await this.#writeJournal({
+				...journal,
+				physicalState: "lost",
+				stopReason: reason,
+				...(gone ? { deletionConfirmed: true as const } : {}),
+			});
+			if (
+				gone &&
+				(!(finalJournal.capacityRegistered || finalJournal.nodeCapacity) || this.#capacityReleased(finalJournal))
+			) {
+				this.#settled.set(finalJournal.acquisitionId, {
+					settledAt: Date.parse(finalJournal.updatedAt),
+					runId: finalJournal.runId ?? finalJournal.acquisitionId,
+				});
+			}
 			return;
 		}
-		this.#assertInstanceAuthority(current, instance);
-		await this.#retire(current, instance.status, signal);
-		await this.#writeJournal({ ...current, physicalState: "stopped", stopReason: reason });
+		this.#assertInstanceAuthority(journal, instance);
+		journal = await this.#retire(journal, instance.status, signal);
+		const stopped = await this.#writeJournal({
+			...journal,
+			physicalState: "stopped",
+			stopReason: reason,
+			deletionConfirmed: true,
+		});
+		if (!(stopped.capacityRegistered || stopped.nodeCapacity) || this.#capacityReleased(stopped)) {
+			this.#settled.set(stopped.acquisitionId, {
+				settledAt: Date.parse(stopped.updatedAt),
+				runId: stopped.runId ?? stopped.acquisitionId,
+			});
+		}
 	}
 
-	/** A guest serves one run. When an assignment or its delivery ends with an unknown outcome the
-	 * guest stays up for a replay, but a job that ended (cancelled, failed, or its company deleted,
-	 * 29 Sep 2026) is never replayed: the guest would wait on its inbox forever and keep its machine.
-	 * Once a guest has waited ENDED_RUNNER_GRACE_MS, the control plane is asked whether its job
-	 * ended; if so it is retired like any stopped runner. A database without the check answers 404. */
 	async #retireEndedRunners(signal?: AbortSignal): Promise<void> {
 		if (Date.now() - this.#endedRunnersCheckedAt < ENDED_RUNNER_CHECK_MS) return;
 		const waiting: LxdProviderJournal[] = [];
 		for (const entry of await readdir(this.#config.stateRoot, { withFileTypes: true })) {
 			if (!entry.isDirectory() || !UUID_ANY_CASE_PATTERN.test(entry.name) || this.#settled.has(entry.name)) continue;
-			// An unreadable journal is the pass's own failure, already reported; it must not stop this check.
 			const current = await this.#readJournal(entry.name).catch(() => undefined);
 			if (
 				current &&
@@ -1504,7 +1454,6 @@ export class LxdCloudRunnerProviderBackend implements CloudRunnerProviderService
 				waiting.push(current);
 		}
 		this.#endedRunnersCheckedAt = Date.now();
-		// The database answers at most 512 ids per call.
 		const asked = waiting.slice(0, 512);
 		if (asked.length === 0) return;
 		let ended: ReadonlySet<string>;
@@ -1528,7 +1477,6 @@ export class LxdCloudRunnerProviderBackend implements CloudRunnerProviderService
 			while (next < targets.length) {
 				signal?.throwIfAborted();
 				const journal = targets[next++]!;
-				// A journal an acquisition, delivery or stop holds is theirs to move; the next check sees it again.
 				if (this.#journals.held(journal.acquisitionId)) continue;
 				try {
 					await this.#journals.run(journal.acquisitionId, async () => {
@@ -1588,12 +1536,7 @@ export class LxdCloudRunnerProviderBackend implements CloudRunnerProviderService
 		});
 	}
 
-	/** A job guest serves exactly one run. Once it is done the guest has no further
-	 * purpose: the canonical transcript and the provider session live in the cloud
-	 * and on the identity host, so the guest is deleted rather than left behind.
-	 * Retained custom volumes (identity, recovery) are devices and survive; a run's recovery volume goes with its
-	 * journal's archive (#retireRecoveryVolume). */
-	async #retire(current: LxdProviderJournal, status: string, signal?: AbortSignal): Promise<void> {
+	async #retire(current: LxdProviderJournal, status: string, signal?: AbortSignal): Promise<LxdProviderJournal> {
 		if (status !== "Stopped") {
 			await this.#lxd.setInstancePower(current.lxd.project, current.instanceName, "stop", signal);
 		}
@@ -1601,16 +1544,18 @@ export class LxdCloudRunnerProviderBackend implements CloudRunnerProviderService
 		if (await this.#lxd.getInstance(current.lxd.project, current.instanceName, signal)) {
 			throw new Error("Machine capacity remains occupied until physical deletion is confirmed");
 		}
-		await this.#writeJournal({ ...current, physicalState: "stopping", deletionConfirmed: true });
-		await this.#releaseMachine(current, signal);
+		this.#confirmedDeletions.add(current.acquisitionId);
+		const confirmed = await this.#writeJournal({ ...current, physicalState: "stopping", deletionConfirmed: true });
+		await this.#releaseMachine(confirmed, signal);
+		return (await this.#readJournal(current.acquisitionId)) ?? confirmed;
 	}
 
 	async #retirePoweredOff(current: LxdProviderJournal, signal?: AbortSignal): Promise<void> {
 		const stopReason =
 			current.physicalState === "registered" || current.physicalState === "assigned" ? "idle" : "delivery_failed";
-		await this.#writeJournal({ ...current, physicalState: "stopping", stopReason });
-		await this.#retire(current, "Stopped", signal);
-		await this.#writeJournal({ ...current, physicalState: "stopped", stopReason });
+		const stopping = await this.#writeJournal({ ...current, physicalState: "stopping", stopReason });
+		const retired = await this.#retire(stopping, "Stopped", signal);
+		await this.#writeJournal({ ...retired, physicalState: "stopped", stopReason, deletionConfirmed: true });
 	}
 
 	async #ensureReady(
@@ -1647,17 +1592,12 @@ export class LxdCloudRunnerProviderBackend implements CloudRunnerProviderService
 			}
 			const admitted = await this.#reserveMachine(current, signal);
 			admitted.throwIfAborted();
-			// Durable before the request leaves: until then a missing guest is proof none will appear (3 Nov 2026).
 			this.#requestedCreates.add(current.acquisitionId);
 			current = { ...current, createRequested: true };
 			await this.#writeJournal(current);
 			try {
 				await this.#lxd.createInstance(current.lxd.project, this.#createRequest(current), signal, admitted);
 			} catch (error) {
-				// LXD says the create failed: no guest will appear for this journal. With none there, the
-				// capacity it reserved is released now, so the run's next attempt does not wait on it; a
-				// failed release is retried by reconcile (deletion confirmed). Any other failure leaves the
-				// outcome unknown, and the journal as it is.
 				if (
 					error instanceof LxdOperationFailed &&
 					!(await this.#lxd.getInstance(current.lxd.project, current.instanceName, signal))
@@ -1677,8 +1617,6 @@ export class LxdCloudRunnerProviderBackend implements CloudRunnerProviderService
 			await this.#retirePoweredOff(current, signal);
 			throw new Error("LXD provider acquisition has powered off and cannot be replayed");
 		}
-		// A refused start has no physical intent. Keep the created, stopped VM
-		// and its charged allocation retryable until a fresh admission succeeds.
 		step.stage = "start";
 		const startAdmission = instance.status === "Stopped" ? await this.#reserveMachine(current, signal) : undefined;
 		let address: string;
@@ -1699,8 +1637,6 @@ export class LxdCloudRunnerProviderBackend implements CloudRunnerProviderService
 			if (current.physicalState === "creating" || current.physicalState === "starting") {
 				step.stage = "bootstrap";
 				await this.#prepareBootstrap(current, credentials, signal);
-				// Record the one-shot activation intent before invoking systemd. After
-				// a provider crash, observe readiness without starting the unit again.
 				current = { ...current, physicalState: "bootstrapping" };
 				await this.#writeJournal(current);
 				await this.#lxd.execInstance(
@@ -1723,8 +1659,6 @@ export class LxdCloudRunnerProviderBackend implements CloudRunnerProviderService
 				current.physicalState === "starting" ||
 				current.physicalState === "bootstrapping"
 			) {
-				// The caller may already have cancelled. Persist cleanup without its
-				// signal so reconciliation cannot revive the failed acquisition.
 				await this.#writeJournal({ ...current, physicalState: "stopping", stopReason: "delivery_failed" });
 			}
 			throw error;
@@ -1813,12 +1747,6 @@ export class LxdCloudRunnerProviderBackend implements CloudRunnerProviderService
 							},
 						}
 					: {}),
-				/* No uid shifting: idmapped mounts are unreliable over NFS. The
-				 * NAS export squashes every writer to one owner and the tree
-				 * carries open modes, so guest uids need no translation. No
-				 * fallback either: a configured live tree whose host mount is
-				 * gone fails instance creation loudly (founder ruling — the
-				 * copy model must not silently come back). */
 				...(liveCompany
 					? {
 							"company-live": {
@@ -1865,9 +1793,10 @@ export class LxdCloudRunnerProviderBackend implements CloudRunnerProviderService
 	#bootstrapFiles(authority: LxdGuestBootstrapAuthority, credentials: ProviderCredentials): LxdGuestBootstrapFile[] {
 		const liveCompany = liveCompanyAuthority(this.#config, authority.jobType);
 		const runtime = this.#config.nativeCompanyRuntime;
-		const office = runtime?.offices?.find(
-			(route) => route.companyId === authority.profileId && route.environmentId === authority.environmentId,
-		);
+		const office =
+			authority.profileId && authority.environmentId
+				? this.#officesByKey.get(`${authority.profileId}\0${authority.environmentId}`)
+				: undefined;
 		if (office && Object.values(credentials).includes(office.token))
 			throw new Error("Governed native office credential must be independent");
 		const coding = runtime?.codingCommand;
@@ -1933,12 +1862,12 @@ export class LxdCloudRunnerProviderBackend implements CloudRunnerProviderService
 											office: {
 												environment_id: office.environmentId,
 												url: office.url,
-												token_sha256: sha256Hex(office.token),
+												token_sha256: office.tokenSha256,
 											},
 										}
 									: {}),
 								...(coding
-									? { coding_command: { url: coding.origin, token_sha256: sha256Hex(coding.token) } }
+									? { coding_command: { url: coding.origin, token_sha256: this.#codingCommandTokenSha256! } }
 									: {}),
 								...(authority.loginCustody === "vault" ? { login_custody: "vault" } : {}),
 								...(runtime.surfaceFirst ? { surface_first: true } : {}),
@@ -2000,22 +1929,17 @@ export class LxdCloudRunnerProviderBackend implements CloudRunnerProviderService
 				content: `${credentials.nativeBridgeToken}\n`,
 			},
 			{
-				// G2-3: the guest's identity credential, for its native host's calls between jobs.
 				path: "/var/lib/qorpera-bootstrap/credentials/qorpera-native-identity",
 				content: `${nativeIdentityCredentialFile(authority.computeIdentityId, credentials.nativeIdentityToken, this.#config.supabasePublishableKey)}\n`,
 			},
-			// G2-5: no service key; the guest's bootstrap refuses one.
 			...(runtime
 				? [
 						{
 							path: "/var/lib/qorpera-bootstrap/credentials/qorpera-office-native",
-							// An unconfigured route has no authority. The fixed systemd
-							// credential source still exists and contains zero bytes.
 							content: office ? `${office.token}\n` : "",
 						},
 						{
 							path: "/var/lib/qorpera-bootstrap/credentials/qorpera-coding-command",
-							// Same shape as the office route: present, empty without a gateway.
 							content: coding ? `${coding.token}\n` : "",
 						},
 						{
@@ -2168,24 +2092,13 @@ export class LxdCloudRunnerProviderBackend implements CloudRunnerProviderService
 			throw new Error("Journaled LXD guest is missing Compute Identity authority");
 		}
 		if (current.physicalState === "reserving") {
-			// Only the orchestrator's acquire advances a reserving journal. Reconcile no longer re-runs
-			// a reservation the ceiling or the chooser refused (16 Sep 2026: refused journals of
-			// terminal runs were re-tried on every pass); a stale one is retired.
 			if (Date.now() - Date.parse(current.updatedAt) < RESERVING_RETIREMENT_MS) return;
-			// Released whatever the journal knows (3 Nov 2026): a reservation whose answer was lost may have committed
-			// although this journal never recorded it, and the release answers for an allocation that was never made
-			// too. A reserving journal never asked for a guest in any build, so its guest's absence is final. It is
-			// marked lost first: a release the database does not answer is a dead journal, tried on every pass (from
-			// its deletion proof) without failing the pass, and the journal settles only once the release is confirmed.
 			step.stage = "journal";
 			await this.#writeJournal({ ...current, physicalState: "lost", stopReason: "idle", deletionConfirmed: true });
 			step.stage = "release";
 			await this.#releaseMachine(current, signal);
 			return;
 		}
-		// A run that never starts again needs no identity volume: stopped or lost, or its guest's
-		// deletion or capacity release already recorded. A deleted company's volume may be retired
-		// (company delete D4) while its journal is kept for a day.
 		step.stage = "identity_volume";
 		if (
 			current.lxd.loginCustody !== "vault" &&
@@ -2197,19 +2110,10 @@ export class LxdCloudRunnerProviderBackend implements CloudRunnerProviderService
 			await this.#ensureIdentityVolume(current, current.runner.computeIdentityId, signal);
 		step.stage = "instance";
 		const instance = await this.#lxd.getInstance(current.lxd.project, current.instanceName, signal);
-		// A run that never starts again (stopping, stopped or lost) needs no recovery volume once its guest is gone:
-		// nothing mounts it again. A missing one is no fault there (the run was lost before its first start, or the
-		// volume went with its guest, as in the 3 Oct 2026 wipe; 4–6 Oct node 1 claimed nothing over two such stopped
-		// journals). A journal whose guest exists, or that may start again, still has to name its retained volume.
 		step.stage = "recovery_volume";
 		if (instance || !["stopping", "stopped", "lost"].includes(current.physicalState))
 			await this.#ensureRecoveryVolume(current, signal);
 		if (!instance) {
-			// The guest is gone or never came: the run never starts again. Its capacity is released once its absence is
-			// final (#guestGoneForGood), and retried on every pass until the release is confirmed (a journal is settled
-			// only then). The journal is marked lost first, so a failed release names a dead journal in the log instead
-			// of failing the pass (29 Oct 2026: two creating journals whose guest was never asked for were marked lost
-			// without a release, and their allocations stayed reserved until an operator released them on 3 Nov).
 			const gone = this.#guestGoneForGood(current);
 			step.stage = "journal";
 			if (current.physicalState !== "stopped" && current.physicalState !== "lost") {
@@ -2228,22 +2132,31 @@ export class LxdCloudRunnerProviderBackend implements CloudRunnerProviderService
 		if (current.physicalState === "stopped") {
 			step.stage = "retire";
 			if (instance.status !== "Stopped") throw new Error("Stopped LXD journal names a running guest");
-			// A guest left behind by an earlier provider build is removed on sight.
 			await this.#lxd.deleteInstance(current.lxd.project, current.instanceName, signal);
+			if (await this.#lxd.getInstance(current.lxd.project, current.instanceName, signal)) {
+				throw new Error("Machine capacity remains occupied until physical deletion is confirmed");
+			}
+			this.#confirmedDeletions.add(current.acquisitionId);
+			const confirmed = await this.#writeJournal({ ...current, physicalState: "stopped", deletionConfirmed: true });
 			step.stage = "release";
-			await this.#releaseMachine(current, signal);
+			await this.#releaseMachine(confirmed, signal);
 			return;
 		}
 		if (current.physicalState === "stopping") {
 			step.stage = "retire";
-			await this.#retire(current, instance.status, signal);
+			const retired = await this.#retire(current, instance.status, signal);
 			step.stage = "journal";
-			await this.#writeJournal({ ...current, physicalState: "stopped" });
+			await this.#writeJournal({ ...retired, physicalState: "stopped", deletionConfirmed: true });
+			return;
+		}
+		if (current.physicalState === "lost") {
+			step.stage = "retire";
+			const retired = await this.#retire(current, instance.status, signal);
+			step.stage = "journal";
+			await this.#writeJournal({ ...retired, physicalState: "lost", deletionConfirmed: true });
 			return;
 		}
 		if (instance.status === "Stopped" && current.physicalState !== "creating") {
-			// Only a guest with no start intent can be started. A one-run guest
-			// that powered off before registration has still used its one attempt.
 			step.stage = "retire";
 			await this.#retirePoweredOff(current, signal);
 			return;
@@ -2269,7 +2182,6 @@ export class LxdCloudRunnerProviderBackend implements CloudRunnerProviderService
 		else if (!current.nodeCapacity) await this.#reserveNodeMachine(current, signal);
 	}
 
-	/** Runs of one Compute Identity share its volume: two of them starting together must not both create it. */
 	async #ensureIdentityVolume(
 		journal: LxdProviderJournal,
 		computeIdentityId: string,
@@ -2316,7 +2228,6 @@ export class LxdCloudRunnerProviderBackend implements CloudRunnerProviderService
 		});
 	}
 
-	/** The configuration a run's recovery volume is created with; only a volume carrying all of it is the run's. */
 	#recoveryVolumeAuthority(
 		journal: LxdProviderJournal,
 		company: NonNullable<LxdProviderJournal["lxd"]["companyRuntime"]>,
@@ -2360,7 +2271,6 @@ export class LxdCloudRunnerProviderBackend implements CloudRunnerProviderService
 			signal,
 		);
 		if (!volume) {
-			// The settled run's archive retired it (#retireRecoveryVolume): the run never starts again.
 			if (journal.recoveryVolumeRetired) return;
 			if (journal.physicalState !== "creating") {
 				throw new Error("Native recovery volume is missing; execution cannot restart with empty recovery state");
@@ -2393,19 +2303,11 @@ export class LxdCloudRunnerProviderBackend implements CloudRunnerProviderService
 		}
 	}
 
-	/** A settled run never starts again, and its recovery volume (the guest's runner home) is read by nothing once
-	 * its guest is gone: it goes when its journal is archived, a day after the run settles (session-buildup audit
-	 * gap 7, 3 Oct 2026: every overflow run left one on its node until an operator removed it). Only a volume with
-	 * exactly this run's authority is deleted; one that drifted or that LXD will not delete (in use) stays for an
-	 * operator, and so does its journal (the caller logs it and goes on). The journal records the retirement before
-	 * the delete, so a provider that stops between the two does not demand the volume back. Answers whether the
-	 * journal may be archived: not while it is no longer settled (its guest exists again, say). */
 	async #retireRecoveryVolume(acquisitionId: string, step: ReconcileStep, signal?: AbortSignal): Promise<boolean> {
 		step.stage = "journal";
 		const journal = await this.#readJournal(acquisitionId);
 		const company = journal?.lxd.companyRuntime;
 		if (!journal || !company) return true;
-		// Still settled: stopped or lost, its capacity released, and no guest (one LXD call, as when it settled).
 		step.stage = "settle";
 		if ((await this.#settledAt(acquisitionId, signal)) === undefined) {
 			this.#settled.delete(acquisitionId);
@@ -2483,33 +2385,58 @@ export class LxdCloudRunnerProviderBackend implements CloudRunnerProviderService
 	}
 
 	async #readJournal(acquisitionId: string): Promise<LxdProviderJournal | undefined> {
+		const path = this.#journalPath(acquisitionId);
 		try {
-			const journal = journalFromJson(
-				JSON.parse(await readFile(this.#journalPath(acquisitionId), "utf-8")) as unknown,
-			);
+			const info = await stat(path, { bigint: true });
+			const cached = this.#journalCache.get(acquisitionId);
 			if (
-				journal.acquisitionId !== acquisitionId ||
-				!sameCompanyRuntimeAuthority(this.#config, journal, acquisitionId)
+				cached &&
+				cached.mtimeNs === info.mtimeNs &&
+				cached.ctimeNs === info.ctimeNs &&
+				cached.size === info.size &&
+				cached.ino === info.ino
 			) {
+				return cached.journal;
+			}
+			const journal = journalFromJson(JSON.parse(await readFile(path, "utf-8")) as unknown);
+			if (journal.acquisitionId !== acquisitionId || !this.#sameCompanyRuntimeAuthority(journal, acquisitionId)) {
 				throw new Error(
 					"LXD journal cannot switch runtime mode or governed configuration; use a separate rollout lane",
 				);
 			}
+			if (journal.deletionConfirmed === true) this.#confirmedDeletions.add(journal.acquisitionId);
+			this.#journalCache.set(acquisitionId, {
+				mtimeNs: info.mtimeNs,
+				ctimeNs: info.ctimeNs,
+				size: info.size,
+				ino: info.ino,
+				journal,
+			});
 			this.#runnerAcquisition.set(journal.runner.runnerId, journal.acquisitionId);
 			this.#acquisitionRunner.set(journal.acquisitionId, journal.runner.runnerId);
 			return journal;
 		} catch (error) {
-			if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined;
+			if (error instanceof Error && "code" in error && error.code === "ENOENT") {
+				this.#journalCache.delete(acquisitionId);
+				return undefined;
+			}
 			throw error;
 		}
 	}
 
-	async #writeJournal(journal: LxdProviderJournal): Promise<void> {
+	async #writeJournal(journal: LxdProviderJournal): Promise<LxdProviderJournal> {
 		const root = join(this.#config.stateRoot, journal.acquisitionId);
 		await mkdir(root, { recursive: true, mode: 0o700 });
 		await chmod(root, 0o700);
+		if (journal.deletionConfirmed === true) this.#confirmedDeletions.add(journal.acquisitionId);
+		const deletionConfirmed =
+			(journal.deletionConfirmed === true || this.#confirmedDeletions.has(journal.acquisitionId)) &&
+			(journal.physicalState === "stopping" ||
+				journal.physicalState === "stopped" ||
+				journal.physicalState === "lost");
 		const updated: LxdProviderJournal = {
 			...journal,
+			...(deletionConfirmed ? { deletionConfirmed: true as const } : {}),
 			...(this.#requestedCreates.has(journal.acquisitionId) ? { createRequested: true } : {}),
 			...(this.#registeredCapacity.has(journal.acquisitionId) ? { capacityRegistered: true as const } : {}),
 			...(this.#releasedCapacity.has(journal.acquisitionId) ? { capacityReleased: true as const } : {}),
@@ -2535,12 +2462,19 @@ export class LxdCloudRunnerProviderBackend implements CloudRunnerProviderService
 		} finally {
 			await directory.close();
 		}
+		const info = await stat(path, { bigint: true });
+		this.#journalCache.set(updated.acquisitionId, {
+			mtimeNs: info.mtimeNs,
+			ctimeNs: info.ctimeNs,
+			size: info.size,
+			ino: info.ino,
+			journal: updated,
+		});
 		this.#runnerAcquisition.set(updated.runner.runnerId, updated.acquisitionId);
 		this.#acquisitionRunner.set(updated.acquisitionId, updated.runner.runnerId);
+		return updated;
 	}
 
-	/** When a journal needs no further reconciliation (stopped or lost, no guest, capacity never registered or
-	 * its release confirmed), the time of its last change. */
 	async #settledAt(
 		acquisitionId: string,
 		signal?: AbortSignal,
@@ -2555,9 +2489,6 @@ export class LxdCloudRunnerProviderBackend implements CloudRunnerProviderService
 		};
 	}
 
-	/** Moves a settled journal out of the scanned state root and deletes its credentials: the run is over, so its
-	 * activation, assignment and bridge tokens are dead, and the journal keeps their hashes. An acquire of its id
-	 * is refused like a replay of a stopped one. */
 	async #archive(acquisitionId: string): Promise<void> {
 		const archive = join(this.#config.stateRoot, JOURNAL_ARCHIVE);
 		await mkdir(archive, { recursive: true, mode: 0o700 });
@@ -2575,9 +2506,12 @@ export class LxdCloudRunnerProviderBackend implements CloudRunnerProviderService
 			}
 		}
 		this.#settled.delete(acquisitionId);
+		this.#journalCache.delete(acquisitionId);
 		// WHY: Evict per-acquisition tracking maps on archive so long-running providers do not grow unboundedly.
 		this.#registeredCapacity.delete(acquisitionId);
 		this.#releasedCapacity.delete(acquisitionId);
+		this.#confirmedDeletions.delete(acquisitionId);
+		this.#boundIdentityCredentials.delete(acquisitionId);
 		this.#registeredNodeCapacity.delete(acquisitionId);
 		this.#requestedCreates.delete(acquisitionId);
 		this.#retirementTried.delete(acquisitionId);
@@ -2622,10 +2556,6 @@ export class LxdCloudRunnerProviderBackend implements CloudRunnerProviderService
 		return `qorpera-${acquisitionId.replaceAll("-", "")}`;
 	}
 
-	/** Before a new start, every journal whose guest may still exist must have its machine allocation and
-	 * node demand on record. It only reads, so it holds no lock: a journal written meanwhile is either a
-	 * new one, still reserving (both are reserved before any guest is created), or one moving towards
-	 * registered or deleted. */
 	async #assertCapacityInventory(signal: AbortSignal): Promise<void> {
 		await mkdir(this.#config.stateRoot, { recursive: true, mode: 0o700 });
 		for (const entry of await readdir(this.#config.stateRoot, { withFileTypes: true })) {
@@ -2666,7 +2596,6 @@ export class LxdCloudRunnerProviderBackend implements CloudRunnerProviderService
 	}
 
 	async #reserveMachine(current: LxdProviderJournal, signal?: AbortSignal): Promise<AbortSignal> {
-		// A confirmed release is final: it is never sent again, so nothing may charge this allocation anew.
 		if (this.#capacityReleased(current)) throw new Error("Released machine capacity cannot be reserved again");
 		const identity = this.#machineIdentity(current);
 		const result = parseRecord(
@@ -2700,18 +2629,27 @@ export class LxdCloudRunnerProviderBackend implements CloudRunnerProviderService
 		const alreadyRegistered = current.capacityRegistered || this.#registeredCapacity.has(current.acquisitionId);
 		this.#registeredCapacity.add(current.acquisitionId);
 		if (!alreadyRegistered) await this.#writeJournal(current);
-		// G2-3: the guest's identity credential is bound to this allocation before the guest can start (idempotent on
-		// a re-reservation); only its hash leaves the node host.
-		await this.#rpc(
-			"qorpera_bind_native_identity_credential",
-			{ ...identity, p_holder_kind: "job_guest", p_credential_sha256: current.credentials.nativeIdentitySha256 },
-			signal,
-		);
+		if (this.#boundIdentityCredentials.get(current.acquisitionId) !== current.credentials.nativeIdentitySha256) {
+			await this.#rpc(
+				"qorpera_bind_native_identity_credential",
+				{ ...identity, p_holder_kind: "job_guest", p_credential_sha256: current.credentials.nativeIdentitySha256 },
+				signal,
+			);
+			this.#boundIdentityCredentials.set(current.acquisitionId, current.credentials.nativeIdentitySha256);
+		}
 		return this.#reserveNodeMachine(current, signal);
 	}
 
+	async #readCachedRuntimeNodeHost(caller?: AbortSignal): Promise<Awaited<ReturnType<typeof readRuntimeNodeHost>>> {
+		const now = Date.now();
+		if (this.#cachedRuntimeHost && now < this.#cachedRuntimeHost.expiresAt) return this.#cachedRuntimeHost.host;
+		const host = await withTimeoutScope(caller, 5000, (checked) => readRuntimeNodeHost(checked));
+		this.#cachedRuntimeHost = { host, expiresAt: Date.now() + RUNTIME_NODE_HOST_CACHE_MS };
+		return host;
+	}
+
 	async #reserveNodeMachine(current: LxdProviderJournal, caller?: AbortSignal): Promise<AbortSignal> {
-		const host = await withTimeoutScope(caller, 5000, (checked) => readRuntimeNodeHost(checked)),
+		const host = await this.#readCachedRuntimeNodeHost(caller),
 			{ policy, policySha256 } = lxdNativeNodePolicy(this.#config, host.machineIdSha256);
 		const prior = current.nodeCapacity ?? this.#registeredNodeCapacity.get(current.acquisitionId);
 		if (
@@ -2737,9 +2675,6 @@ export class LxdCloudRunnerProviderBackend implements CloudRunnerProviderService
 			{ call: (method, args, checked) => this.#rpc(method, args, checked) },
 			caller ?? new AbortController().signal,
 		);
-		// A node refusal (capacity, observation, policy) is an admission answer, not an
-		// infrastructure fault: the control plane defers the job instead of counting a
-		// failed attempt. The allocation and its demand row are kept for the next try.
 		if (admission.state === "refused") throw new LxdMachineAdmissionRefused("refused", admission.reason);
 		if (prior && prior.nodeId !== admission.nodeId) throw new Error("LXD node placement cannot be changed");
 		const alreadyNodeRegistered = Boolean(
@@ -2761,8 +2696,6 @@ export class LxdCloudRunnerProviderBackend implements CloudRunnerProviderService
 		if (await this.#lxd.getInstance(current.lxd.project, current.instanceName, signal)) {
 			throw new Error("Machine capacity remains occupied until physical deletion is confirmed");
 		}
-		// Retained journals of finished runs are reconciled on every pass (19 Sep 2026: 79 stopped
-		// journals sent eight release calls a second). A confirmed release is sent exactly once.
 		if (this.#capacityReleased(current)) return;
 		const identity = this.#machineIdentity(current);
 		const result = parseRecord(
@@ -2777,8 +2710,6 @@ export class LxdCloudRunnerProviderBackend implements CloudRunnerProviderService
 		) {
 			throw new Error("Machine capacity release was not confirmed");
 		}
-		// Callers hold the journal as it was before their own writes; record the confirmation on the
-		// durable one. A journal from an older build has no mark, is released once more, and is marked here.
 		this.#releasedCapacity.add(current.acquisitionId);
 		await this.#writeJournal((await this.#readJournal(current.acquisitionId)) ?? current);
 	}
@@ -2787,12 +2718,6 @@ export class LxdCloudRunnerProviderBackend implements CloudRunnerProviderService
 		return current.capacityReleased === true || this.#releasedCapacity.has(current.acquisitionId);
 	}
 
-	/** Whether LXD's answer that a journal's guest is missing is final, so that its machine capacity may be released:
-	 * its deletion was confirmed; it was fully registered or retired; the journal says it never asked LXD for a guest
-	 * (the caller holds its lock, so no request is in flight); or it is lost and LXD has not shown its guest for
-	 * LOST_GUEST_SETTLE_MS since, which also covers journals of older builds. Anything else may still have a create
-	 * pending in LXD, and a guest that appears without its allocation would make the node observer refuse the node.
-	 * A missing answer is never assumed: an LXD that does not answer throws before this is asked. */
 	#guestGoneForGood(current: LxdProviderJournal): boolean {
 		return (
 			current.deletionConfirmed === true ||
@@ -2802,9 +2727,6 @@ export class LxdCloudRunnerProviderBackend implements CloudRunnerProviderService
 		);
 	}
 
-	/** Stateless Compute step 1: whether the vault, not a node volume, keeps this identity's login.
-	 * A database without the check (this build reached a node before its migration) answers 404:
-	 * the login is then on a node, as before. */
 	async #identityLoginInVault(computeIdentityId: string, signal?: AbortSignal): Promise<boolean> {
 		return withTimeoutScope(signal, 30_000, async (checked) => {
 			const response = await this.#fetch(

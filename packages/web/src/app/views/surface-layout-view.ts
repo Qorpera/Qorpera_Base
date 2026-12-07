@@ -1,4 +1,10 @@
 import {
+	isSurfaceAskSource,
+	parseEconomicsDocument,
+	parseStrategyHypothesesDocument,
+	parseStrategyLandscapeDocument,
+	parseStrategyPlaysDocument,
+	parseSurfaceChartDocument,
 	readSurfaceLayout,
 	resolveSurfaceColors,
 	STUDIO_TOUR_PATH,
@@ -20,7 +26,7 @@ import {
 import { h } from "../../ui/dom.ts";
 import { t } from "../../ui/preferences.ts";
 import type { SurfacesStore } from "../surfaces-store.ts";
-import { prepareArtifacts, type StudioHtmlPages } from "./surface-blocks/artifacts.ts";
+import { hasArtifacts, prepareArtifacts, type StudioHtmlPages, SVG_FILE_RE } from "./surface-blocks/artifacts.ts";
 import { SurfacePictures } from "./surface-blocks/brand-mark.ts";
 import { prepareCards } from "./surface-blocks/cards.ts";
 import { prepareChart } from "./surface-blocks/chart.ts";
@@ -30,6 +36,7 @@ import {
 	createBlockContext,
 	folderRelative,
 	isPlainRecord,
+	isShownScalar,
 	type StudioSectionTask,
 	type SurfaceBlockContext,
 	type SurfaceBlockPrepared,
@@ -39,7 +46,7 @@ import {
 	surfaceGlobFinds,
 } from "./surface-blocks/context.ts";
 import { type EconomicsPick, prepareEconomics } from "./surface-blocks/economics.ts";
-import { explainerClaimedPaths, SurfaceExplainers } from "./surface-blocks/explainer.ts";
+import { explainerClaimedPaths, explainerHasItems, SurfaceExplainers } from "./surface-blocks/explainer.ts";
 import { prepareFacts } from "./surface-blocks/facts.ts";
 import { StudioFullscreen } from "./surface-blocks/fullscreen.ts";
 import { prepareHypotheses } from "./surface-blocks/hypotheses.ts";
@@ -52,7 +59,7 @@ import { SurfacePdfViewer } from "./surface-blocks/pdf.ts";
 import { preparePlays } from "./surface-blocks/plays.ts";
 import { reportFiles, SurfaceReports } from "./surface-blocks/report.ts";
 import { prepareSpecList, prepareTable } from "./surface-blocks/specs.ts";
-import { type LegacyStudioModel, SurfaceStages } from "./surface-blocks/stage.ts";
+import { hasStageModel, type LegacyStudioModel, SurfaceStages } from "./surface-blocks/stage.ts";
 import { SurfaceTalks } from "./surface-blocks/talks.ts";
 import { prepareTitle } from "./surface-blocks/title.ts";
 import { prepareTypeSpecimen } from "./surface-blocks/type-specimen.ts";
@@ -333,8 +340,9 @@ export class SurfaceLayoutView {
 		const read = text === undefined ? undefined : readSurfaceLayout(text);
 		const own = read && "layout" in read ? read.layout : undefined;
 		const layout: SurfaceLayoutRead = own ?? starterSurfaceLayout(input.starter);
+		const currentTab = layout.tabs.find((tab) => tab.id === input.tab) ?? layout.tabs[0]!;
 		const asked = new Set<string>();
-		this.#whys.begin(input.tab);
+		this.#whys.begin(currentTab.id);
 		const ctx = createBlockContext({
 			surface: input.surface,
 			files: input.files,
@@ -380,8 +388,21 @@ export class SurfaceLayoutView {
 				files: (path: string) => !claimed.has(path) && files.some((hold) => hold(path)),
 			};
 		});
-		const tabs = layout.tabs.map((tab) => ({ tab, nodes: this.#prepareTab(tab, ctx, input, claimed, stageKeys) }));
-		this.#stages.keep(stageKeys);
+		const layoutStageKeys = new Set<string>();
+		for (const tab of layout.tabs) {
+			tab.blocks.forEach((node, index) => {
+				if (node.type === "row") {
+					node.blocks.forEach((block, slot) => {
+						if (block.type === "stage_3d") layoutStageKeys.add(nodeKey(block, `${tab.id}/${index}.${slot}`));
+					});
+				} else if (node.type === "stage_3d") {
+					layoutStageKeys.add(nodeKey(node, `${tab.id}/${index}`));
+				}
+			});
+		}
+		const currentNodes = this.#prepareTab(currentTab, ctx, input, claimed, stageKeys);
+		this.#stages.keep(layoutStageKeys);
+		this.#stages.pauseExcept(stageKeys);
 		this.#asks.keep(asked);
 		const placed = new Set(
 			layout.tabs.flatMap((tab) =>
@@ -394,46 +415,48 @@ export class SurfaceLayoutView {
 		);
 		this.#libraries.keep(placed);
 		this.#talks.keep(placed);
-		const current = tabs.find((item) => item.tab.id === input.tab) ?? tabs[0]!;
 		const activeExplainers = new Set<string>();
 		const activeTalks = new Set<string>();
-		current.tab.blocks.forEach((node, index) => {
+		currentTab.blocks.forEach((node, index) => {
 			if (node.type === "row") {
 				node.blocks.forEach((block, slot) => {
 					if (block.type === "explainer")
-						activeExplainers.add(nodeKey(block, `${current.tab.id}/${index}.${slot}`));
-					if (block.type === "talks") activeTalks.add(nodeKey(block, `${current.tab.id}/${index}.${slot}`));
+						activeExplainers.add(nodeKey(block, `${currentTab.id}/${index}.${slot}`));
+					if (block.type === "talks") activeTalks.add(nodeKey(block, `${currentTab.id}/${index}.${slot}`));
 				});
 			} else if (node.type === "explainer") {
-				activeExplainers.add(nodeKey(node, `${current.tab.id}/${index}`));
+				activeExplainers.add(nodeKey(node, `${currentTab.id}/${index}`));
 			} else if (node.type === "talks") {
-				activeTalks.add(nodeKey(node, `${current.tab.id}/${index}`));
+				activeTalks.add(nodeKey(node, `${currentTab.id}/${index}`));
 			}
 		});
 		this.#explainers.keep(activeExplainers);
 		this.#talks.shown(activeTalks);
+		const currentFilled = currentNodes.some(nodeFilled);
 		const tabBar =
-			tabs.length > 1
+			layout.tabs.length > 1
 				? h(
 						"div",
 						{ class: "studio-tabs", role: "tablist", "aria-label": t("Studio views") },
-						...tabs.map((item) =>
-							h(
+						...layout.tabs.map((tab) => {
+							const active = tab === currentTab;
+							const filled = active ? currentFilled : this.#isTabFilled(tab, ctx, input.legacyModel, claimed);
+							return h(
 								"button",
 								{
 									type: "button",
 									role: "tab",
-									class: `studio-tab${item === current ? " is-on" : ""}${item.nodes.some(nodeFilled) ? "" : " is-empty"}`,
-									"aria-selected": String(item === current),
+									class: `studio-tab${active ? " is-on" : ""}${filled ? "" : " is-empty"}`,
+									"aria-selected": String(active),
 									"data-act": "studio-tab",
-									"data-tab": item.tab.id,
+									"data-tab": tab.id,
 								},
-								ctx.words(item.tab.title),
-							),
-						),
+								ctx.words(tab.title),
+							);
+						}),
 					)
 				: null;
-		const tasks = this.#tasks(current.nodes);
+		const tasks = this.#tasks(currentNodes);
 		const last = tasks.at(-1);
 		if (last)
 			tasks[tasks.length - 1] = {
@@ -445,7 +468,113 @@ export class SurfaceLayoutView {
 				},
 			};
 		else this.#whys.built();
-		return { tab: current.tab.id, tabBar, tasks };
+		return { tab: currentTab.id, tabBar, tasks };
+	}
+
+	#isTabFilled(
+		tab: SurfaceTab<SurfaceReadNode>,
+		ctx: SurfaceBlockContext,
+		legacyModel: LegacyStudioModel | undefined,
+		claimed: ReadonlySet<string>,
+	): boolean {
+		for (const node of tab.blocks) {
+			if (node.type === "row") {
+				if (node.blocks.some((block) => this.#isBlockFilled(block, ctx, legacyModel, claimed))) return true;
+			} else if (this.#isBlockFilled(node, ctx, legacyModel, claimed)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	#isBlockFilled(
+		block: SurfaceReadBlock,
+		ctx: SurfaceBlockContext,
+		legacyModel: LegacyStudioModel | undefined,
+		claimed: ReadonlySet<string>,
+	): boolean {
+		switch (block.type) {
+			case "title":
+				return true;
+			case "stage_3d":
+				return hasStageModel(block, ctx, legacyModel);
+			case "swatch_row":
+				return readSwatches(block, ctx).length > 0;
+			case "palette":
+				return preparePalette(block, ctx).filled;
+			case "brand_mark": {
+				const path = ctx.companyPath(block.from);
+				if (!path) return false;
+				if (SVG_FILE_RE.test(path)) {
+					const trimmed = ctx.text(path).value?.trim();
+					if (trimmed && /<svg[\s>]/i.test(trimmed)) return true;
+				}
+				return Boolean(ctx.binary(path).value);
+			}
+			case "type_specimen":
+				return prepareTypeSpecimen(block, ctx).filled;
+			case "facts": {
+				if (!("items" in block) && isSurfaceAskSource(block.from)) return true;
+				if ("items" in block) {
+					return block.items.some((item) => {
+						if (isSurfaceAskSource(item.from)) return true;
+						const read = ctx.read(item.from);
+						return read.found && isShownScalar(read.value);
+					});
+				}
+				return prepareFacts(block, ctx).filled;
+			}
+			case "spec_list":
+				return prepareSpecList(block, ctx).filled;
+			case "table": {
+				if (isSurfaceAskSource(block.from)) return true;
+				const read = ctx.read(block.from);
+				return Array.isArray(read.value) && read.value.some(isPlainRecord);
+			}
+			case "cards":
+				return prepareCards(block, ctx).filled;
+			case "report": {
+				const { include } = reportFiles(block, ctx, this.#apart);
+				return Object.keys(ctx.files).some(include) || Object.keys(ctx.binaries).some(include);
+			}
+			case "library":
+				return Object.keys(ctx.files).some(this.#libraries.holds(block, ctx, this.#apart));
+			case "talks":
+				return this.#talks.claimed(block, ctx).length > 0;
+			case "explainer":
+				return explainerHasItems(block, ctx);
+			case "artifacts":
+				return hasArtifacts(block, ctx, claimed, true);
+			case "module": {
+				const folder = moduleFolder(block, ctx);
+				if (!folder) return false;
+				const html = ctx.files[`${folder}/index.html`];
+				return html !== undefined && html.trim() !== "";
+			}
+			case "plays": {
+				const read = ctx.read(block.from);
+				return read.found && parseStrategyPlaysDocument(read.value) !== null;
+			}
+			case "economics": {
+				const read = ctx.read(block.from);
+				return read.found && parseEconomicsDocument(read.value) !== null;
+			}
+			case "hypotheses": {
+				const read = ctx.read(block.from);
+				return read.found && parseStrategyHypothesesDocument(read.value) !== null;
+			}
+			case "landscape": {
+				const read = ctx.read(block.from);
+				return read.found && parseStrategyLandscapeDocument(read.value) !== null;
+			}
+			case "chart": {
+				if (isSurfaceAskSource(block.from)) return true;
+				const read = ctx.read(block.from);
+				return read.found && parseSurfaceChartDocument(read.value) !== null;
+			}
+			default:
+				return false;
+		}
 	}
 
 	#prepareTab(
@@ -673,9 +802,26 @@ export class SurfaceLayoutView {
 		return true;
 	}
 
+	park(): void {
+		this.#abortRender();
+		this.#fullscreen.close(false);
+		this.#asks.pause();
+		this.#stages.pause();
+		this.#reports.park();
+		this.#explainers.deactivate();
+	}
+
+	activate(): void {
+		this.#asks.resume();
+		this.#stages.resume();
+		this.#reports.activate();
+	}
+
 	deactivate(): void {
 		this.#abortRender();
 		this.#fullscreen.close(false);
+		this.#asks.deactivate();
+		this.#stages.deactivate();
 		this.#reports.deactivate();
 		this.#libraries.deactivate();
 		this.#talks.deactivate();
@@ -686,6 +832,7 @@ export class SurfaceLayoutView {
 	dispose(): void {
 		this.#abortRender();
 		this.#fullscreen.close(false);
+		this.#stages.deactivate();
 		this.#reports.dispose();
 		this.#libraries.deactivate();
 		this.#talks.deactivate();

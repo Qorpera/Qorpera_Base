@@ -1,9 +1,3 @@
-/** Qorpera's library of interfaces (RUNTIME-INTERFACES.md §8): the files of Mailbox and Members with the areas table,
- * which the platform copies into a new company's folder (step I6) and the web draws its two pages from. Pulse, its
- * numbers table and the cards table are no longer seeded (Jonas, 21 October 2026; the 2026-10-17 scope reset): they
- * stay here as examples of the format, which tests read. Every file parses with ./interfaces.ts; the tests hold them to
- * it. The ids are the library's; a copy gets fresh ones (`interfaceLibraryFiles`). */
-
 import { osPath } from "./company-state-shared.ts";
 import { writeInterfaceOrderFile } from "./interfaces.ts";
 
@@ -300,22 +294,17 @@ export interface InterfaceLibraryEntry {
 	readonly tables: Readonly<Record<string, string>>;
 }
 
-/** The two pages a company may show, in the Interfaces tab's order, each with the tables a new company gets for it.
- * Members still names the cards table, which the web leaves out of the page; no company is seeded with it. */
 export const INTERFACE_LIBRARY: readonly InterfaceLibraryEntry[] = Object.freeze<InterfaceLibraryEntry[]>([
 	{ name: "mailbox", interface: MAILBOX_INTERFACE, tables: {} },
 	{ name: "members", interface: MEMBERS_INTERFACE, tables: { areas: AREAS_TABLE } },
 ]);
 
-/** The header line each table's rows file starts with. */
 function rowsHeader(table: string): string {
 	const names: string[] = [];
 	for (const match of table.matchAll(/^\[\[column\]\]\nname = "([a-z][a-z0-9_]*)"$/gm)) names.push(match[1] ?? "");
 	return `${names.join(",")}\n`;
 }
 
-/** The files a new company gets (path → text): each interface and table with fresh ids, empty rows files, and
- * `QorperaOS/interfaces/order.md`. `newId` makes a uuid. */
 export function interfaceLibraryFiles(newId: () => string): Record<string, string> {
 	const files: Record<string, string> = {};
 	const order: string[] = [];

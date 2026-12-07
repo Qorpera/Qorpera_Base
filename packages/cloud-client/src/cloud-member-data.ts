@@ -1,39 +1,22 @@
 import { isUuid } from "@qorpera/contracts";
 import { cloudFileBytesSha256 } from "./cloud-file-bytes.ts";
-import { readBoundedCloudResponse, withCloudDeadline } from "./cloud-request.ts";
-
-/*
- * A member's questions to the company's databases (deploy/first-node/RUNTIME-COMPANY-DATABASES.md §3 and §5): named
- * reads kept as files, `data/<database>/queries/<question>.sql`, asked through the member gateway with the member's own
- * token. The data gateway reads each question's entry as the member, so the member's rights decide. When it does not
- * hold a question's text yet it names the file and its hash (`need`): the file is read here as the member, checked
- * against that hash, and the call is sent once more with it. Every answer is parsed with closed key sets. A watch is
- * held by the gateway until an answer differs from the one the caller holds, or for 20 s. Browser-safe.
- */
+import { CloudResponseLimitError, readBoundedCloudResponse, withCloudDeadline } from "./cloud-request.ts";
 
 export const CLOUD_MEMBER_DATA_DATABASE = /^[a-z][a-z0-9_]{0,39}$/;
 export const CLOUD_MEMBER_DATA_QUESTION = /^(?=.{1,60}$)[a-z0-9]+(?:-[a-z0-9]+)*$/;
-/** Questions one watch call holds, at most: the gateway's limit. */
 export const CLOUD_MEMBER_DATA_WATCHES = 24;
-/** A question's file, at most. */
 export const CLOUD_MEMBER_DATA_TEXT_BYTES = 16 * 1024;
-/** How long the gateway holds a watch call, in seconds, and how long the client waits for it: past the 30 s the member
- * gateway gives the route. */
 const WATCH_WAIT_S = 20;
 const WATCH_DEADLINE_MS = 35_000;
 const QUERY_DEADLINE_MS = 15_000;
-/** A question's answer, at most; a watch call's answers together, at most (each question's rows are at most 256 KiB at
- * the gateway and a call holds up to 24, and the member gateway passes at most 8 MiB); a refusal's body, at most. */
 const MAX_ANSWER_BYTES = 1024 * 1024;
 const MAX_WATCH_BYTES = 8 * 1024 * 1024;
 const MAX_REFUSAL_BYTES = 16 * 1024;
-/** Calls sent again with the texts the gateway asked for, at most. */
 const NEED_ROUNDS = 2;
 const SHA = /^[0-9a-f]{64}$/;
 const ETAG = /^[A-Za-z0-9_-]{1,128}$/;
 
 export class CloudMemberDataError extends Error {
-	/** The HTTP status that refused the call, or null when no answer did. */
 	readonly status: number | null;
 	readonly code: string | undefined;
 	readonly row: CloudMemberDataRow | null | undefined;
@@ -272,12 +255,10 @@ export interface CloudMemberDataChanged {
 	readonly asOf: string;
 }
 
-/** A question with the answer's etag the caller holds. */
 export interface CloudMemberDataWatch extends CloudMemberDataQuestion {
 	readonly etag: string;
 }
 
-/** An answer: rows are arrays in the columns' order. */
 export interface CloudMemberDataAnswer {
 	readonly columns: readonly string[];
 	readonly rows: readonly (readonly unknown[])[];
@@ -286,8 +267,6 @@ export interface CloudMemberDataAnswer {
 	readonly asOf: string;
 }
 
-/** `partial`: the call reached its deadline before it asked every question; the answers it has are good, and the next
- * call for the same questions goes on from the first one it did not reach. */
 export type CloudMemberDataWatchAnswer =
 	| {
 			readonly changed: readonly { readonly index: number; readonly answer: CloudMemberDataAnswer }[];
@@ -307,8 +286,6 @@ export type CloudMemberDataWatchedAnswer =
 	  }
 	| { readonly same: true; readonly partial?: true };
 
-/** A company file's text, read as the member, with the sha256 of its bytes; null when the member may not read it or
- * it is not there or not text. */
 export type CloudMemberDataTextReader = (
 	path: string,
 	maximumBytes: number,
@@ -319,7 +296,6 @@ function invalid(): never {
 	throw new CloudMemberDataError("The company's databases gave an answer this page does not know");
 }
 
-/** Exactly `keys`. */
 function closed(value: unknown, keys: readonly string[]): Record<string, unknown> {
 	if (!value || typeof value !== "object" || Array.isArray(value)) invalid();
 	const own = Object.keys(value);
@@ -345,7 +321,13 @@ export function parseCloudMemberDataAnswer(value: unknown): CloudMemberDataAnswe
 	return { columns: columns as string[], rows: rows as unknown[][], more, etag, asOf };
 }
 
-function parseWatchAnswer(value: unknown, count: number): CloudMemberDataWatchAnswer {
+function parseWatchResult<T>(
+	value: unknown,
+	count: number,
+	parseItem: (index: number, raw: unknown) => T,
+):
+	| { readonly changed: readonly { readonly index: number; readonly answer: T }[]; readonly partial?: true }
+	| { readonly same: true; readonly partial?: true } {
 	const partial = !!value && typeof value === "object" && Object.hasOwn(value, "partial");
 	if (partial && (value as Record<string, unknown>).partial !== true) invalid();
 	const more = partial ? (["partial"] as const) : ([] as const);
@@ -368,7 +350,7 @@ function parseWatchAnswer(value: unknown, count: number): CloudMemberDataWatchAn
 			)
 				invalid();
 			seen.add(index as number);
-			return { index: index as number, answer: parseCloudMemberDataAnswer(one.answer) };
+			return { index: index as number, answer: parseItem(index as number, one.answer) };
 		}),
 		...(partial ? { partial: true as const } : {}),
 	};
@@ -684,50 +666,12 @@ function parseEdited(value: unknown): CloudMemberDataEdited {
 	return { columns, key, row: edited.row === null ? null : parseRow(edited.row, columns.length), asOf: edited.asOf };
 }
 
-function parseWatchedAnswer(value: unknown, watches: readonly CloudMemberDataWatched[]): CloudMemberDataWatchedAnswer {
-	const partial = !!value && typeof value === "object" && Object.hasOwn(value, "partial");
-	if (partial && (value as Record<string, unknown>).partial !== true) invalid();
-	const more = partial ? (["partial"] as const) : ([] as const);
-	if (value && typeof value === "object" && Object.hasOwn(value, "same")) {
-		if (closed(value, ["same", ...more]).same !== true) invalid();
-		return partial ? { same: true, partial: true } : { same: true };
-	}
-	const changed = closed(value, ["changed", ...more]).changed;
-	if (!Array.isArray(changed) || changed.length === 0 || changed.length > watches.length) invalid();
-	const seen = new Set<number>();
-	return {
-		changed: changed.map((item) => {
-			const one = closed(item, ["index", "answer"]);
-			const index = one.index;
-			if (
-				!Number.isSafeInteger(index) ||
-				(index as number) < 0 ||
-				(index as number) >= watches.length ||
-				seen.has(index as number)
-			)
-				invalid();
-			seen.add(index as number);
-			const watched = watches[index as number];
-			return {
-				index: index as number,
-				answer:
-					watched && "table" in watched
-						? parseCloudMemberDataPage(one.answer)
-						: parseCloudMemberDataAnswer(one.answer),
-			};
-		}),
-		...(partial ? { partial: true as const } : {}),
-	};
-}
-
-/** The files the gateway asked for, each a question of this call: `{ path, sha256 }`. */
 function parseNeed(value: unknown, paths: ReadonlySet<string>): { path: string; sha256: string }[] {
 	const need = closed(value, ["need"]).need;
 	if (!Array.isArray(need) || need.length === 0 || need.length > CLOUD_MEMBER_DATA_WATCHES) invalid();
 	return need.map((item) => {
 		const one = closed(item, ["path", "sha256"]);
 		if (typeof one.sha256 !== "string" || !SHA.test(one.sha256)) invalid();
-		// Only a question's own file of this call is read and sent: never another path the gateway names.
 		if (typeof one.path !== "string" || !paths.has(one.path))
 			throw new CloudMemberDataError("The company's databases asked for a file that is not this call's question");
 		return { path: one.path, sha256: one.sha256 };
@@ -884,8 +828,6 @@ export class CloudMemberData {
 	readonly #fetch: typeof fetch;
 	readonly #readText: CloudMemberDataTextReader;
 
-	/** `gatewayUrl`: the member gateway, an origin or the URL of the member gateway's function; calls go to
-	 * `<gatewayUrl>/v1/company-data/<environmentId>/…`. `readText` reads a question's file as the member. */
 	constructor(options: {
 		environmentId: string;
 		gatewayUrl: string;
@@ -944,9 +886,10 @@ export class CloudMemberData {
 			})),
 			wait: WATCH_WAIT_S,
 		};
-		return parseWatchAnswer(
+		return parseWatchResult(
 			await this.#ask("watch", body, watches.map(pathOf), WATCH_DEADLINE_MS, signal),
 			watches.length,
+			(_index, raw) => parseCloudMemberDataAnswer(raw),
 		);
 	}
 
@@ -1059,7 +1002,10 @@ export class CloudMemberData {
 			MAX_WATCH_BYTES,
 			signal,
 		);
-		return parseWatchedAnswer(answer, watches);
+		return parseWatchResult(answer, watches.length, (index, raw) => {
+			const watched = watches[index];
+			return watched && "table" in watched ? parseCloudMemberDataPage(raw) : parseCloudMemberDataAnswer(raw);
+		});
 	}
 
 	async #askFolder(
@@ -1144,7 +1090,6 @@ export class CloudMemberData {
 		}
 	}
 
-	/** A question's file, read as the member, when its bytes are the ones the gateway named. */
 	async #text(wanted: { path: string; sha256: string }, signal: AbortSignal): Promise<string> {
 		const read = await this.#readText(wanted.path, CLOUD_MEMBER_DATA_TEXT_BYTES, signal);
 		signal.throwIfAborted();
@@ -1152,7 +1097,6 @@ export class CloudMemberData {
 		const bytes = new TextEncoder().encode(read.text);
 		if (bytes.byteLength > CLOUD_MEMBER_DATA_TEXT_BYTES)
 			throw new CloudMemberDataError(`${wanted.path} is larger than 16 KiB`);
-		// The reader's word and the bytes themselves: both must be the file the gateway named.
 		if (read.sha256 !== wanted.sha256 || (await cloudFileBytesSha256(bytes)) !== wanted.sha256)
 			throw new CloudMemberDataError(`${wanted.path} changed while it was asked: try again`);
 		return read.text;
@@ -1195,7 +1139,7 @@ export class CloudMemberData {
 					bytes = await readBoundedCloudResponse(response, maximumBytes, requestSignal);
 				} catch (error) {
 					requestSignal.throwIfAborted();
-					if (error instanceof Error && /byte limit/.test(error.message))
+					if (error instanceof CloudResponseLimitError)
 						throw new CloudMemberDataError(`The answer is larger than ${maximumBytes / 1024 / 1024} MiB`);
 					throw error;
 				}
@@ -1227,7 +1171,6 @@ function refusedDetail(said: Record<string, unknown>): {
 	return { ...(code ? { code } : {}), ...(row !== undefined ? { row } : {}) };
 }
 
-/** A refusal in plain words: the gateway's own for a 4xx, sign in again for a 401. */
 async function refusal(response: Response, signal: AbortSignal): Promise<CloudMemberDataError> {
 	const status = response.status;
 	if (status === 401) {

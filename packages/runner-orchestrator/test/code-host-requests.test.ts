@@ -1904,5 +1904,65 @@ describe("CodeHostRequests", () => {
 			await expect(t.whole()).resolves.toEqual({ ...NONE, busy: 1 });
 			expect(t.finishes()).toEqual([finishOf(R1, T1, { schema: SCHEMA, state: "busy" })]);
 		});
+
+		it("caps concurrent beside jobs with a semaphore and applies backpressure in claim kinds", async () => {
+			const gates = [held(), held(), held(), held()];
+			let active = 0;
+			let maxActive = 0;
+			let started = 0;
+			const outcome: CodeRequestOutcome = {
+				schema: SCHEMA,
+				state: "done",
+				result: "synced",
+				githubRepo: "acme/shop",
+				remoteBranch: "main",
+				remoteSha: AFTER,
+				mainSha: MAIN,
+				ahead: 0,
+				behind: 0,
+				diverged: false,
+			};
+			const t = setup({
+				maxBeside: 2,
+				githubSync: {
+					run: async () => {
+						const gate = gates[started++]!;
+						active += 1;
+						maxActive = Math.max(maxActive, active);
+						try {
+							await gate.turn;
+							return outcome;
+						} finally {
+							active -= 1;
+						}
+					},
+				},
+			});
+			const batch = [
+				{ ...GH_SYNC, requestId: R1, token: T1 },
+				{ ...GH_SYNC, requestId: R2, token: T2 },
+				{ ...GH_SYNC, requestId: R3, token: T3 },
+				{
+					...GH_SYNC,
+					requestId: "aaaaaaaa-0000-4000-8000-000000000004",
+					token: "bbbbbbbb-0000-4000-8000-000000000004",
+				},
+			];
+			t.kernel.claims = [batch, [], []];
+			await t.pass();
+			expect(maxActive).toBe(2);
+			expect(active).toBe(2);
+			await t.pass();
+			const claims = t.calls.filter((call) => call.method === "qorpera_code_requests_claim");
+			expect(claims[0]?.args.p_kinds).toEqual([...KINDS, "github_sync"]);
+			expect(claims[1]?.args.p_kinds).toEqual(["undo"]);
+			for (const gate of gates) gate.give();
+			await t.requests.settled();
+			expect(maxActive).toBe(2);
+			const finalCounts = await t.pass();
+			expect(finalCounts).toEqual({ ...NONE, done: 4 });
+			const claimsAfter = t.calls.filter((call) => call.method === "qorpera_code_requests_claim");
+			expect(claimsAfter[2]?.args.p_kinds).toEqual([...KINDS, "github_sync"]);
+		});
 	});
 });

@@ -1,12 +1,4 @@
 #!/bin/bash
-# The gateway's run door on this machine (README.md, "The run door"). Runs as root, from any folder.
-#   run-door.sh status   read only: whether DATA_RUN_LISTEN is set, how many of the door's three secrets are there,
-#                        whether the gateway's port 8481 is published, and the gateway's own last word on its door:
-#                        "run door: on", or "run door: off (<why>)". Exit 0 when on, 1 when off.
-#   run-door.sh make     makes what is missing in secrets/run-door (lib.sh make_run_door): the token only if there is
-#                        none (never made again), the key and cert when either is missing (a cert without its key is
-#                        no cert). Then `compose.sh up -d data-gateway`.
-# Prints names, counts and yes/no; never a secret.
 set -euo pipefail
 . "$(dirname "$0")/lib.sh"
 case ${1:-} in
@@ -15,7 +7,6 @@ make)
 	make_run_door
 	;;
 status)
-	# A machine whose kit came before the run door has no such folder: that is 0 of 3, not a reason to stop.
 	secrets=0
 	if [ -d "$L/secrets/run-door" ]; then
 		secrets=$(find "$L/secrets/run-door" -type f \( -name token -o -name door.key -o -name door.crt \) | wc -l | tr -d ' ')
@@ -35,7 +26,11 @@ status)
 	exit 1
 	;;
 *)
-	sed -n '2,8p' "$0"
+	cat >&2 <<'EOF'
+Usage:
+  run-door.sh status   check DATA_RUN_LISTEN, secrets, published port 8481, and gateway startup logs
+  run-door.sh make     create missing run-door token, key, and certificate under secrets/run-door
+EOF
 	exit 2
 	;;
 esac

@@ -50,6 +50,8 @@ const DEFAULT_POLL_MS = 250;
 const MAX_POLL_MS = 1000;
 const DEFAULT_TIMEOUT_GRACE_MS = 5000;
 const CANCEL_ON_ABORT_MS = 5000;
+const CLEANUP_ON_ABORT_MS = 15_000;
+const AUTHORITY_COALESCE_TTL_MS = 3_000;
 const TAIL_READ_BYTES = 8192;
 
 const SITE_EXTENSIONS_JSON = JSON.stringify([
@@ -543,6 +545,7 @@ export async function runCodingPreflightChecks(options: {
 		suffix: string,
 		command: string,
 		timeoutMs: number,
+		signal: AbortSignal = context.signal,
 	): Promise<CloudCodingCommandReceipt> => {
 		const subKey = preflightSubOperationKey(request.operationKey, suffix);
 		const subArgs = { operationKey: subKey, command, timeoutMs };
@@ -559,7 +562,7 @@ export async function runCodingPreflightChecks(options: {
 					target,
 					requiresCompanyRevision: false,
 				},
-				authorize: (_operation, admitted, signal) => gateway.authorize(scope, admitted, signal),
+				authorize: (_operation, admitted, authSignal) => gateway.authorize(scope, admitted, authSignal),
 				perform: async (_operation, receipt) => {
 					const started = checkedReceipt(
 						await gateway.start(
@@ -573,15 +576,38 @@ export async function runCodingPreflightChecks(options: {
 					if (started.state === "running") startedRunningId = started.commandId;
 					return { content: { kind: "text", value: cloudToolJsonText(started) } };
 				},
-				signal: context.signal,
+				signal,
 				...(childObservation ? { observation: childObservation } : {}),
 			});
 		} catch (error) {
-			if (context.signal.aborted && startedRunningId !== null) await cancelOnAbort(suffix, startedRunningId);
+			if (signal.aborted && startedRunningId !== null) await cancelOnAbort(suffix, startedRunningId);
 			throw error;
 		}
 		if (content.kind !== "text") throw new Error("Coding command result differs");
 		return parseCloudCodingCommandReceipt(JSON.parse(content.value));
+	};
+
+	const authorityTtlMs = Math.min(AUTHORITY_COALESCE_TTL_MS, Math.max(basePollMs * 3, 250));
+	let lastAuthorityCheckedAt = 0;
+	let authorityInFlight: Promise<void> | undefined;
+	const checkAuthorityCoalesced = async (force = false): Promise<void> => {
+		if (!force && lastAuthorityCheckedAt > 0 && Date.now() - lastAuthorityCheckedAt < authorityTtlMs) return;
+		if (authorityInFlight) return authorityInFlight;
+		const pendingCheck = checkAuthority(context).then(
+			() => {
+				lastAuthorityCheckedAt = Date.now();
+			},
+			(error) => {
+				lastAuthorityCheckedAt = 0;
+				throw error;
+			},
+		);
+		authorityInFlight = pendingCheck;
+		try {
+			await pendingCheck;
+		} finally {
+			if (authorityInFlight === pendingCheck) authorityInFlight = undefined;
+		}
 	};
 
 	const readReceipt = async (
@@ -631,14 +657,16 @@ export async function runCodingPreflightChecks(options: {
 		initial: CloudCodingCommandReceipt,
 		timeoutMs: number,
 		stopSignal: AbortSignal,
+		execSignal: AbortSignal = context.signal,
+		skipAuthority = false,
 	): Promise<{ receipt: CloudCodingCommandReceipt; timedOut: boolean; cancelledByWave: boolean }> => {
 		let current = initial;
 		const deadline = Date.now() + timeoutMs + timeoutGraceMs;
 		let delay = basePollMs;
 		while (current.state === "running") {
-			if (context.signal.aborted) {
+			if (execSignal.aborted) {
 				await cancelOnAbort(suffix, current.commandId);
-				context.signal.throwIfAborted();
+				execSignal.throwIfAborted();
 			}
 			if (stopSignal.aborted) {
 				const cancelled = await cancelBestEffort(suffix, current.commandId);
@@ -660,7 +688,7 @@ export async function runCodingPreflightChecks(options: {
 			try {
 				await cloudControlPause(Math.min(delay, remaining), stopSignal);
 			} catch (error) {
-				if (context.signal.aborted) {
+				if (execSignal.aborted) {
 					await cancelOnAbort(suffix, current.commandId);
 					throw error;
 				}
@@ -673,14 +701,10 @@ export async function runCodingPreflightChecks(options: {
 			}
 			delay = Math.min(maxPollMs, Math.max(basePollMs, Math.round(delay * 1.5)));
 			try {
-				await checkAuthority(context);
-				current = await readReceipt(
-					current.commandId,
-					{ offset: current.log.totalBytes, limit: 4 },
-					context.signal,
-				);
+				if (!skipAuthority) await checkAuthorityCoalesced();
+				current = await readReceipt(current.commandId, { offset: current.log.totalBytes, limit: 4 }, execSignal);
 			} catch (error) {
-				if (context.signal.aborted) await cancelOnAbort(suffix, current.commandId);
+				if (execSignal.aborted) await cancelOnAbort(suffix, current.commandId);
 				throw error;
 			}
 		}
@@ -688,32 +712,53 @@ export async function runCodingPreflightChecks(options: {
 	};
 
 	const finish = async (text: string): Promise<CloudToolContent> => {
-		await checkAuthority(context);
+		await checkAuthorityCoalesced(true);
 		return { kind: "text", value: text };
 	};
 
 	const cleanHash = request.cleanCopy
 		? createHash("sha256").update(request.operationKey, "utf8").digest("hex").slice(0, 16)
 		: undefined;
+	let cleanSetupStarted = false;
 	let cleanWorkDir: string | undefined;
 	let cleanCopyMeta: { readonly commit: string; readonly uncommittedChangesIgnored: boolean } | undefined;
 
 	const cleanupCleanCopy = async (): Promise<void> => {
-		if (!cleanHash || cleanWorkDir === undefined || context.signal.aborted) return;
+		if (!cleanHash || (!cleanSetupStarted && cleanWorkDir === undefined)) return;
+		const cleanupController = new AbortController();
+		const timer = setTimeout(
+			() => cleanupController.abort(new DOMException("Clean copy cleanup timed out", "TimeoutError")),
+			CLEANUP_ON_ABORT_MS,
+		);
+		timer.unref?.();
+		const signal = context.signal.aborted
+			? cleanupController.signal
+			: AbortSignal.any([context.signal, cleanupController.signal]);
 		try {
 			const dropped = await startSubCommand(
 				"clean-drop",
 				buildCleanCopyDropCommand(cleanHash),
-				READ_CHECKS_TIMEOUT_MS,
+				Math.min(READ_CHECKS_TIMEOUT_MS, CLEANUP_ON_ABORT_MS),
+				signal,
 			);
-			await waitUntilDone("clean-drop", dropped, READ_CHECKS_TIMEOUT_MS, context.signal);
+			await waitUntilDone(
+				"clean-drop",
+				dropped,
+				Math.min(READ_CHECKS_TIMEOUT_MS, CLEANUP_ON_ABORT_MS),
+				signal,
+				signal,
+				context.signal.aborted,
+			);
 		} catch {
 			return;
+		} finally {
+			clearTimeout(timer);
 		}
 	};
 
 	try {
 		if (cleanHash) {
+			cleanSetupStarted = true;
 			const setupStarted = await startSubCommand(
 				"clean-setup",
 				buildCleanCopySetupCommand(cleanHash),
@@ -1060,22 +1105,30 @@ export async function runCodingPreflightChecks(options: {
 						}
 					}
 					if (!activeExclusive) {
-						for (const name of [...pending]) {
-							if (stoppedByFailure || waveAbort.signal.aborted) break;
+						let readyExclusive: CodePreflightCheck | undefined;
+						const readyBatch: CodePreflightCheck[] = [];
+						for (const name of pending) {
 							const deps = depsByName.get(name) ?? [];
 							if (!deps.every((dep) => outcomes.get(dep)?.status === "passed")) continue;
 							const check = checkByName.get(name)!;
 							if (check.exclusive === true) {
-								if (running.size === 0) {
-									pending.delete(name);
-									await startCheck(check);
-									break;
-								}
-								continue;
+								readyExclusive ??= check;
+							} else if (!readyExclusive && running.size + readyBatch.length < maxConcurrent) {
+								readyBatch.push(check);
 							}
-							if (running.size >= maxConcurrent) break;
-							pending.delete(name);
-							await startCheck(check);
+						}
+						if (readyExclusive) {
+							if (running.size === 0) {
+								pending.delete(readyExclusive.name);
+								await startCheck(readyExclusive);
+							}
+						} else if (readyBatch.length > 0) {
+							for (const check of readyBatch) pending.delete(check.name);
+							const started = await Promise.allSettled(readyBatch.map((check) => startCheck(check)));
+							const failedStart = started.find(
+								(entry): entry is PromiseRejectedResult => entry.status === "rejected",
+							);
+							if (failedStart) throw failedStart.reason;
 						}
 					}
 				}

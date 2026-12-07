@@ -6,12 +6,12 @@ import type {
 import { withScopedCloudDeadline } from "./abort-scope.ts";
 import { SESSION_PROMPT_SCHEMA } from "./api.ts";
 import type { Cloud } from "./client.ts";
-import { createWebNativeSubscription } from "./native-subscription.ts";
+import { createWebNativeSubscription, type WebNativeSubscription } from "./native-subscription.ts";
 import { UUID_PATTERN } from "./parse.ts";
 import { type MessageQuote, parseQuotes } from "./quotes.ts";
-import { createWebRoomMessages } from "./room-messages.ts";
+import { createWebRoomMessages, type WebRoomMessages } from "./room-messages.ts";
+import { parseScopedCloudOrigin } from "./scoped-rpc.ts";
 import { createWebSessionAttachments, sessionAttachmentIssue } from "./session-attachments.ts";
-/** A user-selected, observed member sponsorship. Scalars are retained for exact replay. */
 export interface SessionExecutionSponsor {
 	readonly connectionId: string;
 	readonly provider: string;
@@ -61,9 +61,7 @@ export function selectSessionExecutionSponsor(
 export interface RoomMessageTarget {
 	readonly roomId: string;
 	readonly environmentId: string;
-	/** True for an agent's shared thread (one bound agent). */
 	readonly agentThread: boolean;
-	/** Whether the room takes images: an agent's thread always, a group chat since 20260928030000. */
 	readonly images: boolean;
 }
 
@@ -75,11 +73,9 @@ export type SessionInputWriter = (
 	files?: readonly File[],
 	executionSponsor?: SessionExecutionSponsor,
 	roomTarget?: RoomMessageTarget,
-	/** The text's quotes of outside content (cloud/quotes.ts); a message without any leaves them out. */
 	quotes?: readonly MessageQuote[],
 ) => Promise<Pick<SessionTurnRequestResult, "inputId">>;
 
-/** Only queues member input. A tab never executes the resulting staff work. */
 export function createWebSessionInputWriter(
 	cloud: Cloud,
 	memberId: string,
@@ -87,21 +83,13 @@ export function createWebSessionInputWriter(
 	current: (sessionId: string) => void,
 	profileId: string,
 ): SessionInputWriter {
-	const origin = new URL(cloud.config.projectUrl);
-	if (
-		origin.protocol !== "https:" ||
-		origin.username ||
-		origin.password ||
-		origin.pathname !== "/" ||
-		origin.search ||
-		origin.hash ||
-		!UUID_PATTERN.test(memberId) ||
-		!UUID_PATTERN.test(profileId)
-	)
+	parseScopedCloudOrigin(cloud.config.projectUrl, () => new Error("Invalid member input configuration."));
+	if (!UUID_PATTERN.test(memberId) || !UUID_PATTERN.test(profileId))
 		throw new Error("Invalid member input configuration.");
+	let roomMessages: WebRoomMessages | undefined;
+	let nativeSubscription: WebNativeSubscription | undefined;
 	return (sessionId, clientInputId, text, signal, files = [], executionSponsor, roomTarget, quotes = []) => {
 		const room = roomTarget ? { ...roomTarget } : undefined;
-		// Checked as the cloud checks them, and copied: a retry sends exactly these.
 		const quoted = quotes.length
 			? parseQuotes(
 					quotes.map((quote) => ({ ...quote })),
@@ -162,7 +150,8 @@ export function createWebSessionInputWriter(
 					images.push(...uploaded);
 				}
 				if (room) {
-					return createWebRoomMessages(cloud, profileId, memberId, companySignal, () => check()).post(
+					roomMessages ??= createWebRoomMessages(cloud, profileId, memberId, companySignal, current);
+					return roomMessages.post(
 						{
 							roomId: room.roomId,
 							environmentId: room.environmentId,
@@ -178,13 +167,20 @@ export function createWebSessionInputWriter(
 						deadline,
 					);
 				}
-				const control = createWebNativeSubscription(cloud, profileId, memberId, companySignal, () => check());
-				const receipt = await control.requestSessionTurn(
+				nativeSubscription ??= createWebNativeSubscription(
+					cloud,
+					profileId,
+					memberId,
+					companySignal,
+					(activeSessionId) => {
+						if (activeSessionId !== undefined) current(activeSessionId);
+					},
+				);
+				const receipt = await nativeSubscription.requestSessionTurn(
 					{
 						sessionId,
 						clientInputId,
 						clientRequestId: clientInputId,
-						// A quoted message carries no displayText (the web never sends one).
 						body: { schema: SESSION_PROMPT_SCHEMA, text, images, ...(quoted ? { quotes: quoted } : {}) },
 						sponsorMode: "member_connection",
 						sponsorBindingId: sponsor.sponsorBindingId,

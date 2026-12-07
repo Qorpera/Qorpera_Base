@@ -7,15 +7,27 @@ import {
 } from "node:http";
 import { createServer as createHttpsServer, type Server as HttpsServer } from "node:https";
 import { isIP } from "node:net";
-import { isUuidAnyCase, parseRecord, SURFACE_SOURCE_KINDS, type SurfaceSourceKind } from "@qorpera/contracts";
+import { performance } from "node:perf_hooks";
+import {
+	formatServerTiming,
+	isUuidAnyCase,
+	parseRecord,
+	QORPERA_TRACE_ID_HEADER,
+	SERVER_TIMING_HEADER,
+	TRACEPARENT_HEADER,
+	TraceRecorder,
+} from "@qorpera/contracts";
 import { withAbortScope } from "./abort-scope.ts";
 import { NODE_OBSERVATIONS_PATH, type ProviderNodeObservability } from "./node-observability.ts";
 import type { CloudRunnerAssignmentDelivery, CloudRunnerInstance, CloudRunnerWork } from "./orchestrator.ts";
 import { validateCloudRunnerWork } from "./orchestrator.ts";
-import type { ClaimedSurfaceSessionJob, ClaimedSurfaceSessionSponsor } from "./surface-worker-loop.ts";
+import { parseClaimedSurfaceSessionJobWire } from "./orchestrator-surface-wire.ts";
+import type { ClaimedSurfaceSessionJob } from "./surface-worker-loop.ts";
+import { runWithOrchestratorIncomingTrace } from "./trace-context.ts";
 
 const REQUEST_SCHEMA = "qorpera.runner-provider/v1";
 const REQUEST_PATH = "/v1/qorpera-runner-provider";
+const PROVIDER_TRACES_PATH = "/v1/traces";
 const ADAPTER_PATTERN = /^[a-z][a-z0-9_-]{0,63}$/;
 const MAX_REQUEST_BYTES = 256 * 1024;
 const DEFAULT_MAX_CONCURRENT_SURFACE_DELIVERIES = 32;
@@ -61,206 +73,6 @@ type ProviderRequest =
 			machineId: string;
 			session: ClaimedSurfaceSessionJob;
 	  };
-
-const SURFACE_SOURCE_KIND_SET: ReadonlySet<string> = new Set(SURFACE_SOURCE_KINDS);
-
-function optionalBoundedString(value: unknown, label: string, maximum: number): string | null {
-	if (value === null || value === undefined) return null;
-	if (typeof value !== "string" || value.length > maximum || value.includes("\0")) {
-		throw new Error(`${label} is invalid`);
-	}
-	return value;
-}
-
-function parseSurfaceSession(value: unknown): ClaimedSurfaceSessionJob {
-	const input = parseRecord(value, "Surface session");
-	exactKeys(
-		input,
-		[
-			"sessionId",
-			"surfaceId",
-			"profileId",
-			"state",
-			"prompt",
-			"originKind",
-			"originRef",
-			"repositoryKey",
-			"folderRoot",
-			"surfaceSlug",
-			"surfaceTitle",
-			"surfaceArchetype",
-			"surfaceSourceKind",
-			"surfaceKind",
-			"explorationId",
-			"explorationVariantLabel",
-			"siteSlug",
-			"identityFolderRoot",
-			"productFolderRoots",
-			"briefSummary",
-			"retryCount",
-			"sponsor",
-			"leaseToken",
-			"placement",
-		],
-		"Surface session",
-	);
-	if (input.state !== "queued" && input.state !== "reconciling") {
-		throw new Error("Surface session state is invalid");
-	}
-	if (typeof input.prompt !== "string" || input.prompt.length > 32_000 || input.prompt.includes("\0")) {
-		throw new Error("Surface session prompt is invalid");
-	}
-	if (
-		typeof input.originKind !== "string" ||
-		input.originKind.trim().length < 1 ||
-		input.originKind.length > 64 ||
-		/[\0\r\n]/.test(input.originKind)
-	) {
-		throw new Error("Surface session origin kind is invalid");
-	}
-	const placement = parseRecord(input.placement, "Surface session placement");
-	exactKeys(placement, ["strategy", "machineId", "activeTurns", "targetDensity"], "Surface session placement");
-	if (
-		(placement.strategy !== "reuse_machine" && placement.strategy !== "spawn_overflow_machine") ||
-		!Number.isSafeInteger(placement.activeTurns) ||
-		(placement.activeTurns as number) < 0 ||
-		(placement.activeTurns as number) > 100_000 ||
-		!Number.isSafeInteger(placement.targetDensity) ||
-		(placement.targetDensity as number) < 1 ||
-		(placement.targetDensity as number) > 10_000
-	) {
-		throw new Error("Surface session placement is invalid");
-	}
-	const placementMachineId =
-		placement.machineId === null || placement.machineId === undefined
-			? null
-			: providerUuid(placement.machineId, "Placement machine id");
-	let surfaceSourceKind: SurfaceSourceKind | undefined;
-	if (input.surfaceSourceKind !== undefined && input.surfaceSourceKind !== null) {
-		if (typeof input.surfaceSourceKind !== "string" || !SURFACE_SOURCE_KIND_SET.has(input.surfaceSourceKind)) {
-			throw new Error("Surface source kind is invalid");
-		}
-		surfaceSourceKind = input.surfaceSourceKind as SurfaceSourceKind;
-	}
-	const explorationId =
-		input.explorationId === undefined
-			? undefined
-			: input.explorationId === null
-				? null
-				: providerUuid(input.explorationId, "Surface exploration id");
-	let retryCount: number | undefined;
-	if (input.retryCount !== undefined && input.retryCount !== null) {
-		if (
-			!Number.isSafeInteger(input.retryCount) ||
-			(input.retryCount as number) < 0 ||
-			(input.retryCount as number) > 10_000
-		) {
-			throw new Error("Surface session retry count is invalid");
-		}
-		retryCount = input.retryCount as number;
-	}
-	let sponsor: ClaimedSurfaceSessionSponsor | null | undefined;
-	if (input.sponsor !== undefined) {
-		if (input.sponsor === null) {
-			sponsor = null;
-		} else {
-			const rawSponsor = parseRecord(input.sponsor, "Surface session sponsor");
-			exactKeys(rawSponsor, ["sponsorBindingId", "sponsorVersion"], "Surface session sponsor");
-			if (
-				!Number.isSafeInteger(rawSponsor.sponsorVersion) ||
-				(rawSponsor.sponsorVersion as number) < 1 ||
-				(rawSponsor.sponsorVersion as number) > 1_000_000
-			) {
-				throw new Error("Surface session sponsor version is invalid");
-			}
-			sponsor = {
-				sponsorBindingId: providerUuid(rawSponsor.sponsorBindingId, "Surface sponsor binding id"),
-				sponsorVersion: rawSponsor.sponsorVersion as number,
-			};
-		}
-	}
-	const folderRoot =
-		input.folderRoot === undefined ? undefined : optionalBoundedString(input.folderRoot, "Surface folder root", 256);
-	const surfaceSlug =
-		input.surfaceSlug === undefined || input.surfaceSlug === null
-			? undefined
-			: (optionalBoundedString(input.surfaceSlug, "Surface slug", 64) ?? undefined);
-	const surfaceTitle =
-		input.surfaceTitle === undefined || input.surfaceTitle === null
-			? undefined
-			: (optionalBoundedString(input.surfaceTitle, "Surface title", 160) ?? undefined);
-	const surfaceArchetype =
-		input.surfaceArchetype === undefined || input.surfaceArchetype === null
-			? undefined
-			: (optionalBoundedString(input.surfaceArchetype, "Surface archetype", 32) ?? undefined);
-	const surfaceKind =
-		input.surfaceKind === undefined || input.surfaceKind === null
-			? undefined
-			: (optionalBoundedString(input.surfaceKind, "Surface kind", 64) ?? undefined);
-	const explorationVariantLabel =
-		input.explorationVariantLabel === undefined
-			? undefined
-			: optionalBoundedString(input.explorationVariantLabel, "Surface exploration variant label", 120);
-	const siteSlug =
-		input.siteSlug === undefined ? undefined : optionalBoundedString(input.siteSlug, "Surface site slug", 64);
-	const identityFolderRoot =
-		input.identityFolderRoot === undefined
-			? undefined
-			: optionalBoundedString(input.identityFolderRoot, "Surface identity folder root", 256);
-	let productFolderRoots: string[] | undefined;
-	if (input.productFolderRoots !== undefined && input.productFolderRoots !== null) {
-		if (!Array.isArray(input.productFolderRoots) || input.productFolderRoots.length > 32) {
-			throw new Error("Surface product folder roots are invalid");
-		}
-		productFolderRoots = input.productFolderRoots.map((item) => {
-			if (typeof item !== "string" || item.trim().length < 1 || item.length > 256 || /[\0\r\n]/.test(item)) {
-				throw new Error("Surface product folder roots are invalid");
-			}
-			return item;
-		});
-	}
-	const briefSummary =
-		input.briefSummary === undefined
-			? undefined
-			: optionalBoundedString(input.briefSummary, "Surface brief summary", 4000);
-	const leaseToken =
-		input.leaseToken === undefined
-			? undefined
-			: input.leaseToken === null
-				? null
-				: providerUuid(input.leaseToken, "Surface lease token");
-	return {
-		sessionId: providerUuid(input.sessionId, "Surface session id"),
-		surfaceId: providerUuid(input.surfaceId, "Surface id"),
-		profileId: providerUuid(input.profileId, "Surface profile id"),
-		state: input.state,
-		prompt: input.prompt,
-		originKind: input.originKind,
-		originRef: input.originRef === undefined ? null : structuredClone(input.originRef),
-		repositoryKey: optionalBoundedString(input.repositoryKey, "Surface repository key", 200),
-		...(folderRoot !== undefined ? { folderRoot } : {}),
-		...(surfaceSlug !== undefined ? { surfaceSlug } : {}),
-		...(surfaceTitle !== undefined ? { surfaceTitle } : {}),
-		...(surfaceArchetype !== undefined ? { surfaceArchetype } : {}),
-		...(surfaceSourceKind !== undefined ? { surfaceSourceKind } : {}),
-		...(surfaceKind !== undefined ? { surfaceKind } : {}),
-		...(explorationId !== undefined ? { explorationId } : {}),
-		...(explorationVariantLabel !== undefined ? { explorationVariantLabel } : {}),
-		...(siteSlug !== undefined ? { siteSlug } : {}),
-		...(identityFolderRoot !== undefined ? { identityFolderRoot } : {}),
-		...(productFolderRoots !== undefined ? { productFolderRoots } : {}),
-		...(briefSummary !== undefined ? { briefSummary } : {}),
-		...(retryCount !== undefined ? { retryCount } : {}),
-		...(sponsor !== undefined ? { sponsor } : {}),
-		...(leaseToken !== undefined ? { leaseToken } : {}),
-		placement: {
-			strategy: placement.strategy,
-			machineId: placementMachineId,
-			activeTurns: placement.activeTurns as number,
-			targetDensity: placement.targetDensity as number,
-		},
-	};
-}
 
 function exactKeys(input: Record<string, unknown>, allowed: readonly string[], label: string): void {
 	const allowedKeys = new Set(allowed);
@@ -448,7 +260,7 @@ function parseRequest(value: unknown, adapterId: string): ProviderRequest {
 			return {
 				action: "surface_session",
 				machineId: providerUuid(input.machine_id, "Machine id"),
-				session: parseSurfaceSession(input.session),
+				session: parseClaimedSurfaceSessionJobWire(input.session, { exactKeys: true }),
 			};
 		}
 		default:
@@ -467,8 +279,6 @@ function sourceMatches(expected: string, received: string | undefined): boolean 
 	return received === expected || received === `::ffff:${expected}`;
 }
 
-/** A typed admission refusal (ceiling or node chooser) carries only a fixed reason code; anything
- * else stays an opaque rejection so backend exceptions never reach the journal or the caller. */
 function admissionRefusal(error: unknown): { state: "refused" | "deferred"; reason: string } | undefined {
 	if (typeof error !== "object" || error === null) return undefined;
 	const candidate = error as { category?: unknown; state?: unknown; reason?: unknown };
@@ -482,7 +292,6 @@ function admissionRefusal(error: unknown): { state: "refused" | "deferred"; reas
 	return { state: candidate.state, reason: candidate.reason };
 }
 
-/** The step a failed request stopped at, as fixed names and codes only (see ProviderStepFailed). */
 function stepFailure(error: unknown): Record<string, string | number> | undefined {
 	if (typeof error !== "object" || error === null) return undefined;
 	const candidate = error as {
@@ -525,6 +334,7 @@ export class HttpCloudRunnerProviderService {
 	readonly #nodeObservations?: ProviderNodeObservability;
 	readonly #maxConcurrentSurfaceDeliveries: number;
 	readonly #surfaceDeliveries = new Set<Promise<void>>();
+	readonly #traces = new TraceRecorder(200);
 	#surfaceController = new AbortController();
 	#nodeObservationsStarted = false;
 	#server?: HttpServer | HttpsServer;
@@ -589,7 +399,7 @@ export class HttpCloudRunnerProviderService {
 			this.#nodeObservations?.start();
 			this.#nodeObservationsStarted = this.#nodeObservations !== undefined;
 		} catch {
-			// Optional diagnostics must never turn a working provider into an outage.
+			// WHY: Optional diagnostics must never turn a working provider into an outage.
 			this.#nodeObservationsStarted = false;
 		}
 		return address.port;
@@ -602,9 +412,7 @@ export class HttpCloudRunnerProviderService {
 		this.#surfaceController.abort(new Error("Provider service stopping"));
 		try {
 			this.#nodeObservations?.stop();
-		} catch {
-			// No raw diagnostic error (or error-derived digest) is exported or logged.
-		}
+		} catch {}
 		if (!server) return;
 		await new Promise<void>((resolve, reject) => {
 			server.close((error) => (error ? reject(error) : resolve()));
@@ -614,138 +422,196 @@ export class HttpCloudRunnerProviderService {
 	}
 
 	async #handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
-		response.setHeader("cache-control", "no-store");
-		if (this.#trustedSource && !sourceMatches(this.#trustedSource, request.socket.remoteAddress)) {
-			response.writeHead(403).end();
-			return;
-		}
-		if (request.method === "GET" && request.url === "/healthz") {
-			response.writeHead(200, { "content-type": "application/json" }).end('{"ok":true}\n');
-			return;
-		}
-		if (request.method === "GET" && request.url === NODE_OBSERVATIONS_PATH) {
+		const startedAtMs = performance.now();
+		return runWithOrchestratorIncomingTrace(request.headers[TRACEPARENT_HEADER], async (trace) => {
+			response.setHeader("cache-control", "no-store");
+			response.setHeader(QORPERA_TRACE_ID_HEADER, trace.traceId);
+			const stampTiming = (): void => {
+				if (!response.headersSent) {
+					response.setHeader(
+						SERVER_TIMING_HEADER,
+						formatServerTiming([{ name: "provider", durationMs: Math.max(0, performance.now() - startedAtMs) }]),
+					);
+				}
+			};
+			if (this.#trustedSource && !sourceMatches(this.#trustedSource, request.socket.remoteAddress)) {
+				stampTiming();
+				response.writeHead(403).end();
+				return;
+			}
+			if (request.method === "GET" && request.url === "/healthz") {
+				stampTiming();
+				response.writeHead(200, { "content-type": "application/json" }).end('{"ok":true}\n');
+				return;
+			}
+			if (request.method === "GET" && request.url === PROVIDER_TRACES_PATH) {
+				if (!tokenMatches(this.#token, request.headers.authorization)) {
+					stampTiming();
+					response.writeHead(401).end();
+					return;
+				}
+				stampTiming();
+				const encoded = `${JSON.stringify({
+					schema: "qorpera.service-traces/v1",
+					service: "runner-provider",
+					stats: this.#traces.stats(),
+					operations: this.#traces.operations(),
+					spans: this.#traces.snapshot(),
+				})}\n`;
+				response.writeHead(200, { "content-type": "application/json" }).end(encoded);
+				return;
+			}
+			if (request.method === "GET" && request.url === NODE_OBSERVATIONS_PATH) {
+				if (!tokenMatches(this.#token, request.headers.authorization)) {
+					stampTiming();
+					response.writeHead(401).end();
+					return;
+				}
+				try {
+					if (!this.#nodeObservations || !this.#nodeObservationsStarted)
+						throw new Error("Observations unavailable");
+					const encoded = `${JSON.stringify(this.#nodeObservations.snapshot())}\n`;
+					stampTiming();
+					response.writeHead(200, { "content-type": "application/json" }).end(encoded);
+				} catch {
+					stampTiming();
+					response.writeHead(503, { "content-type": "application/json" }).end(
+						`${JSON.stringify({
+							schema: "qorpera.node-observation-error/v1",
+							status: this.#nodeObservations ? "unavailable" : "unknown",
+							reason: this.#nodeObservations ? "observation_failed" : "not_configured",
+						})}\n`,
+					);
+				}
+				return;
+			}
+			if (request.method !== "POST" || request.url !== REQUEST_PATH) {
+				stampTiming();
+				response.writeHead(404).end();
+				return;
+			}
 			if (!tokenMatches(this.#token, request.headers.authorization)) {
+				stampTiming();
 				response.writeHead(401).end();
 				return;
 			}
+			const controller = new AbortController();
+			const abort = (): void => controller.abort(new Error("Provider request disconnected"));
+			const responseClosed = (): void => {
+				if (!response.writableFinished) abort();
+			};
+			request.once("aborted", abort);
+			response.once("close", responseClosed);
+			let action: ProviderRequest["action"] | "validation" = "validation";
+			const span = this.#traces.startSpan({
+				trace,
+				service: "runner-provider",
+				name: "provider_request",
+				stage: "parse",
+			});
 			try {
-				if (!this.#nodeObservations || !this.#nodeObservationsStarted) throw new Error("Observations unavailable");
-				const encoded = `${JSON.stringify(this.#nodeObservations.snapshot())}\n`;
-				response.writeHead(200, { "content-type": "application/json" }).end(encoded);
-			} catch {
-				response.writeHead(503, { "content-type": "application/json" }).end(
-					`${JSON.stringify({
-						schema: "qorpera.node-observation-error/v1",
-						status: this.#nodeObservations ? "unavailable" : "unknown",
-						reason: this.#nodeObservations ? "observation_failed" : "not_configured",
-					})}\n`,
-				);
-			}
-			return;
-		}
-		if (request.method !== "POST" || request.url !== REQUEST_PATH) {
-			response.writeHead(404).end();
-			return;
-		}
-		if (!tokenMatches(this.#token, request.headers.authorization)) {
-			response.writeHead(401).end();
-			return;
-		}
-		const controller = new AbortController();
-		const abort = (): void => controller.abort(new Error("Provider request disconnected"));
-		const responseClosed = (): void => {
-			if (!response.writableFinished) abort();
-		};
-		request.once("aborted", abort);
-		response.once("close", responseClosed);
-		let action: ProviderRequest["action"] | "validation" = "validation";
-		try {
-			const chunks: Buffer[] = [];
-			let totalBytes = 0;
-			for await (const chunk of request) {
-				const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf-8");
-				totalBytes += buf.byteLength;
-				if (totalBytes > MAX_REQUEST_BYTES) throw new Error("Provider request is too large");
-				chunks.push(buf);
-			}
-			const encoded =
-				chunks.length === 0
-					? ""
-					: chunks.length === 1
-						? chunks[0]!.toString("utf-8")
-						: Buffer.concat(chunks, totalBytes).toString("utf-8");
-			const parsed = parseRequest(JSON.parse(encoded) as unknown, this.#backend.adapterId);
-			action = parsed.action;
-			if (parsed.action === "surface_session") {
-				const deliver = this.#backend.deliverSurfaceSession;
-				if (!deliver) {
-					response
-						.writeHead(501, { "content-type": "application/json" })
-						.end(`${JSON.stringify({ error: "Surface session execution is not enabled on this provider" })}\n`);
+				const chunks: Buffer[] = [];
+				let totalBytes = 0;
+				for await (const chunk of request) {
+					const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf-8");
+					totalBytes += buf.byteLength;
+					if (totalBytes > MAX_REQUEST_BYTES) throw new Error("Provider request is too large");
+					chunks.push(buf);
+				}
+				const encoded =
+					chunks.length === 0
+						? ""
+						: chunks.length === 1
+							? chunks[0]!.toString("utf-8")
+							: Buffer.concat(chunks, totalBytes).toString("utf-8");
+				const parsed = parseRequest(JSON.parse(encoded) as unknown, this.#backend.adapterId);
+				action = parsed.action;
+				span.setStage(action);
+				if (parsed.action === "surface_session") {
+					const deliver = this.#backend.deliverSurfaceSession;
+					if (!deliver) {
+						span.end({ status: "error", statusCode: 501, error: "surface_session_disabled" });
+						stampTiming();
+						response
+							.writeHead(501, { "content-type": "application/json" })
+							.end(
+								`${JSON.stringify({ error: "Surface session execution is not enabled on this provider" })}\n`,
+							);
+						return;
+					}
+					if (this.#surfaceDeliveries.size >= this.#maxConcurrentSurfaceDeliveries) {
+						span.end({ status: "error", statusCode: 429, error: "surface_capacity_reached" });
+						stampTiming();
+						response
+							.writeHead(429, { "content-type": "application/json", "retry-after": "5" })
+							.end(`${JSON.stringify({ error: "Provider surface session capacity reached" })}\n`);
+						return;
+					}
+					// WHY: Acknowledge delivery immediately with 202 so a long surface turn never stalls orchestrator claim ticks.
+					const deliverySignal = this.#surfaceController.signal;
+					const delivery = Promise.resolve()
+						.then(() =>
+							withAbortScope(deliverySignal, (scoped) => deliver(parsed.session, parsed.machineId, scoped)),
+						)
+						.catch((error) => {
+							if (deliverySignal.aborted) return;
+							console.error(
+								JSON.stringify({
+									schema: "qorpera.provider-surface-error/v1",
+									providerAdapter: this.#backend.adapterId,
+									sessionId: parsed.session.sessionId,
+									errorCategory: error instanceof Error ? error.name : "unknown",
+								}),
+							);
+						})
+						.finally(() => {
+							this.#surfaceDeliveries.delete(delivery);
+						});
+					this.#surfaceDeliveries.add(delivery);
+					span.end({ status: "ok", statusCode: 202 });
+					stampTiming();
+					response.writeHead(202, { "content-type": "application/json" }).end('{"ok":true}\n');
 					return;
 				}
-				if (this.#surfaceDeliveries.size >= this.#maxConcurrentSurfaceDeliveries) {
-					response
-						.writeHead(429, { "content-type": "application/json", "retry-after": "5" })
-						.end(`${JSON.stringify({ error: "Provider surface session capacity reached" })}\n`);
+				const value = await executeParsedRequest(this.#backend, parsed, controller.signal);
+				span.end({ status: "ok", statusCode: 200 });
+				stampTiming();
+				response.writeHead(200, { "content-type": "application/json" }).end(`${JSON.stringify({ value })}\n`);
+			} catch (error) {
+				if (controller.signal.aborted) {
+					span.end({ status: "error", error: "aborted" });
 					return;
 				}
-				// WHY: Acknowledge delivery immediately with 202 so a long surface turn never stalls orchestrator claim ticks.
-				const deliverySignal = this.#surfaceController.signal;
-				const delivery = Promise.resolve()
-					.then(() =>
-						withAbortScope(deliverySignal, (scoped) => deliver(parsed.session, parsed.machineId, scoped)),
-					)
-					.catch((error) => {
-						if (deliverySignal.aborted) return;
-						console.error(
-							JSON.stringify({
-								schema: "qorpera.provider-surface-error/v1",
-								providerAdapter: this.#backend.adapterId,
-								sessionId: parsed.session.sessionId,
-								errorCategory: error instanceof Error ? error.name : "unknown",
-							}),
-						);
-					})
-					.finally(() => {
-						this.#surfaceDeliveries.delete(delivery);
-					});
-				this.#surfaceDeliveries.add(delivery);
-				response.writeHead(202, { "content-type": "application/json" }).end('{"ok":true}\n');
-				return;
-			}
-			const value = await executeParsedRequest(this.#backend, parsed, controller.signal);
-			response.writeHead(200, { "content-type": "application/json" }).end(`${JSON.stringify({ value })}\n`);
-		} catch (error) {
-			if (controller.signal.aborted) return;
-			// The operator journal is telemetry too. Never log a backend exception,
-			// which can contain request bodies, private host paths or credentials.
-			const refusal = admissionRefusal(error);
-			// Which step failed, by its fixed name (and a failed database call's function and code).
-			const step = refusal ? undefined : stepFailure(error);
-			console.error(
-				JSON.stringify({
-					schema: "qorpera.provider-request-error/v1",
-					providerAdapter: this.#backend.adapterId,
-					status: "rejected",
-					action,
-					errorCategory:
-						error instanceof SyntaxError ? "invalid_arguments" : refusal ? "admission_refused" : "unknown",
-					...(refusal ? { state: refusal.state, reason: refusal.reason } : {}),
-					...step,
-				}),
-			);
-			const status = error instanceof SyntaxError ? 400 : 422;
-			response
-				.writeHead(status, { "content-type": "application/json" })
-				.end(
-					refusal
-						? `${JSON.stringify({ error: "request rejected", category: "admission_refused", state: refusal.state, reason: refusal.reason })}\n`
-						: '{"error":"request rejected"}\n',
+				// WHY: Never log raw backend exceptions to the journal because they can hold bodies, paths, or credentials.
+				const refusal = admissionRefusal(error);
+				const step = refusal ? undefined : stepFailure(error);
+				console.error(
+					JSON.stringify({
+						schema: "qorpera.provider-request-error/v1",
+						providerAdapter: this.#backend.adapterId,
+						status: "rejected",
+						action,
+						traceId: trace.traceId,
+						errorCategory:
+							error instanceof SyntaxError ? "invalid_arguments" : refusal ? "admission_refused" : "unknown",
+						...(refusal ? { state: refusal.state, reason: refusal.reason } : {}),
+						...step,
+					}),
 				);
-		} finally {
-			request.off("aborted", abort);
-			response.off("close", responseClosed);
-		}
+				const status = error instanceof SyntaxError ? 400 : 422;
+				span.end({ status: "error", statusCode: status, error: refusal?.reason ?? action });
+				stampTiming();
+				response
+					.writeHead(status, { "content-type": "application/json" })
+					.end(
+						refusal
+							? `${JSON.stringify({ error: "request rejected", category: "admission_refused", state: refusal.state, reason: refusal.reason })}\n`
+							: '{"error":"request rejected"}\n',
+					);
+			} finally {
+				request.off("aborted", abort);
+				response.off("close", responseClosed);
+			}
+		});
 	}
 }

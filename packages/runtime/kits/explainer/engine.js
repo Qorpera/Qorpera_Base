@@ -1,32 +1,4 @@
-// The explainer kit's engine (deploy/first-node/RUNTIME-INTERFACE-APPS.md §3a): a small Manim-like animation engine
-// and its player, for an interface app that explains one thing as a short narrated video. save_app writes this file
-// into the app's folder as engine.js, beside the page it makes (index.html) and the agent's own scenes.js. It is the
-// source of packages/runtime/src/cloud-app-kit-explainer-engine.generated.ts (scripts/generate-app-kits.mjs); change
-// it here, then run that script.
-//
-// Every frame is computed from the time alone (no state carried from frame to frame), so the video scrubs, pauses
-// and jumps anywhere. No network, no storage, no fonts: it runs inside the app frame as it is.
-//
-// The page makes the video and starts it; scenes.js only fills it:
-//   V.part("The idea");                       // a chapter mark (no card)
-//   V.scene((s) => {
-//     const a = s.box({ x: 400, y: 300, w: 240, h: 90, label: "Database", color: C.blue });
-//     s.say("Caption for this beat.", s.create(a));
-//   });
-//
-// The stage is 1600 x 900 units. Each say() is one caption. Its animations play one after another from the caption's
-// start (`w: true` plays an animation with the one before it; `t` sets an offset in seconds). A caption lasts as long
-// as its words take to read, or as long as its animations, whichever is longer.
-//
-// Voice. A caption can have a recorded clip: an element in index.html, before the scripts,
-//   <audio data-caption="HASH" data-seconds="5.42" preload="none"><source src="voice/HASH.mp4"></audio>
-// where HASH is captionHash(text) (FNV-1a 32-bit over the caption's UTF-8 text, 8 hex digits). A caption with a clip
-// lasts as long as the clip, and the player speaks it while the caption is on screen. The caption stays: the voice
-// can be switched off, and a phone may be silent. A caption without a clip is read in silence.
-//
-// Everything is inside one function, so a scenes.js may name its own things as it likes; it is handed Video, C and
-// captionHash.
-
+// WHY: single IIFE isolates engine internals so agent-authored scenes.js can declare its own globals.
 (() => {
 "use strict";
 
@@ -40,7 +12,6 @@ const smooth = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
 const lerp = (a, b, p) => a + (b - a) * p;
 const clamp01 = (v) => Math.max(0, Math.min(1, v));
 
-/** Names a caption's voice clip: FNV-1a 32-bit over the caption's UTF-8 text, as 8 hex digits. */
 function captionHash(text) {
   let h = 0x811c9dc5;
   for (const b of new TextEncoder().encode(text)) { h ^= b; h = Math.imul(h, 0x01000193) >>> 0; }
@@ -54,7 +25,6 @@ function el(tag, attrs, parent) {
   return e;
 }
 
-/** Multi-line SVG text ("a\nb"), centred on (0,0) by default. */
 function textEl(parent, str, { size = 30, color = C.text, anchor = "middle", weight = 400, font = "serif", italic = false, lh = 1.25 } = {}) {
   const lines = String(str).split("\n");
   const t = el("text", {
@@ -71,8 +41,6 @@ function textEl(parent, str, { size = 30, color = C.text, anchor = "middle", wei
   return t;
 }
 
-// ---------------------------------------------------------------- mobjects
-
 class Mob {
   constructor(scene, o = {}) {
     this.scene = scene;
@@ -81,7 +49,11 @@ class Mob {
     this.g = el("g", {}, o.parent ? o.parent.g : scene.layer(o.layer ?? 1));
     this.strokes = [];
     this.fills = [];
-    this.late = []; // elements that appear in the last part of a create (labels, arrow heads)
+    this.late = [];
+    this._op = undefined;
+    this._tr = undefined;
+    this._dr = undefined;
+    this._gl = undefined;
     scene.mobs.push(this);
   }
   stroke(e, fillOpacity = 0) {
@@ -92,16 +64,35 @@ class Mob {
     return e;
   }
   apply(st) {
-    this.g.setAttribute("transform", `translate(${st.x},${st.y + st.dy}) rotate(${st.rot}) scale(${st.s * (1 + 0.12 * st.glow)})`);
-    this.g.style.opacity = st.o;
+    if (st.o <= 0) {
+      if (this._op !== 0) {
+        this.g.style.opacity = 0;
+        this._op = 0;
+      }
+      return;
+    }
+    const tr = `translate(${st.x},${st.y + st.dy}) rotate(${st.rot}) scale(${st.s * (1 + 0.12 * st.glow)})`;
+    if (tr !== this._tr) {
+      this.g.setAttribute("transform", tr);
+      this._tr = tr;
+    }
+    if (st.o !== this._op) {
+      this.g.style.opacity = st.o;
+      this._op = st.o;
+    }
     const d = clamp01(st.draw);
-    for (const e of this.strokes) e.style.strokeDashoffset = 1 - d;
-    for (const [e, fo] of this.fills) e.style.fillOpacity = fo * clamp01((d - 0.45) / 0.55);
-    for (const e of this.late) e.style.opacity = clamp01((d - 0.6) / 0.4);
-    if (this.glowEl) this.glowEl.style.opacity = st.glow;
+    if (d !== this._dr) {
+      for (const e of this.strokes) e.style.strokeDashoffset = 1 - d;
+      for (const [e, fo] of this.fills) e.style.fillOpacity = fo * clamp01((d - 0.45) / 0.55);
+      for (const e of this.late) e.style.opacity = clamp01((d - 0.6) / 0.4);
+      this._dr = d;
+    }
+    if (this.glowEl && st.glow !== this._gl) {
+      this.glowEl.style.opacity = st.glow;
+      this._gl = st.glow;
+    }
     this.update?.(st);
   }
-  /** Where an arrow should attach on this mob's border, towards point p. */
   anchor(p) {
     const { x, y } = this.base;
     const hw = (this.w ?? 0) / 2, hh = (this.h ?? 0) / 2;
@@ -136,7 +127,6 @@ class Box extends Mob {
       this.late.push(t); this.texts.push([t, dy]);
     }
   }
-  /** Shrink a label that is wider than its box (measured once, while visible). */
   update() {
     if (this.fitted === window.FIT_EPOCH) return;
     let measured = true;
@@ -160,19 +150,49 @@ class Txt extends Mob {
     this.clipRect = el("rect", { x: -2000, y: -1000, width: 0, height: 2000 }, this.clip);
     const g = el("g", { "clip-path": `url(#${this.clip.id})` }, this.g);
     this.t = textEl(g, str, { size, color, anchor, weight, font, italic });
+    this._bb = null;
+    this._bbEpoch = 0;
+    this._clipX = undefined;
+    this._clipW = undefined;
   }
   update(st) {
     const d = clamp01(st.draw);
-    if (d >= 1) { this.clipRect.setAttribute("x", -50000); this.clipRect.setAttribute("width", 100000); return; }
-    let bb = null;
-    try { bb = this.t.getBBox(); } catch { bb = null; }
-    if (!bb || !bb.width) bb = { x: -1000, width: 2000 };
-    this.clipRect.setAttribute("x", bb.x - 4);
-    this.clipRect.setAttribute("width", (bb.width + 12) * d);
+    if (d >= 1) {
+      if (this._clipX !== -50000 || this._clipW !== 100000) {
+        this.clipRect.setAttribute("x", -50000);
+        this.clipRect.setAttribute("width", 100000);
+        this._clipX = -50000;
+        this._clipW = 100000;
+      }
+      return;
+    }
+    let bb = this._bbEpoch === window.FIT_EPOCH ? this._bb : null;
+    if (!bb) {
+      try {
+        const measured = this.t.getBBox();
+        if (measured && measured.width) {
+          bb = measured;
+          this._bb = measured;
+          this._bbEpoch = window.FIT_EPOCH;
+        }
+      } catch {
+        bb = null;
+      }
+    }
+    if (!bb) bb = { x: -1000, width: 2000 };
+    const cx = bb.x - 4;
+    const cw = (bb.width + 12) * d;
+    if (cx !== this._clipX) {
+      this.clipRect.setAttribute("x", cx);
+      this._clipX = cx;
+    }
+    if (cw !== this._clipW) {
+      this.clipRect.setAttribute("width", cw);
+      this._clipW = cw;
+    }
   }
 }
 
-/** A number that shows its `v`: animate it with s.value(num, to). `fmt` turns the value into text. */
 class Num extends Mob {
   constructor(scene, o) {
     super(scene, o);
@@ -188,8 +208,6 @@ class Num extends Mob {
   }
 }
 
-/** A bar whose length is its `v` times `scale` (grow it with s.value). dir "up": x is the centre, y the baseline;
- *  a negative value hangs below the baseline in `negColor`. dir "right": x is the left end, y the centre. */
 class Bar extends Mob {
   constructor(scene, o) {
     super(scene, { ...o, x: 0, y: 0 });
@@ -197,8 +215,11 @@ class Bar extends Mob {
     Object.assign(this, { x0: x, y0: y, bw: w, bh: h, dir, k: scale, color, negColor });
     this.base.o = 1;
     this.rect = el("rect", { rx: 3, fill: color, "fill-opacity": fill, stroke: color, "stroke-width": 2 }, this.g);
+    this._lastV = undefined;
   }
   update(st) {
+    if (st.v === this._lastV) return;
+    this._lastV = st.v;
     const v = st.v * this.k, a = Math.abs(v), r = this.rect;
     const c = v < 0 ? this.negColor : this.color;
     r.setAttribute("fill", c); r.setAttribute("stroke", c);
@@ -213,7 +234,6 @@ class Bar extends Mob {
   }
 }
 
-/** A path drawn by `create`: a line, an arrow (head appears at the end), or any shape. */
 class Line extends Mob {
   constructor(scene, o) {
     super(scene, { ...o, x: 0, y: 0 });
@@ -221,28 +241,26 @@ class Line extends Mob {
     const label = scene.video.tr(o.label);
     this.color = color;
     this.path = this.stroke(el("path", { d, fill: "none", stroke: color, "stroke-width": width, "stroke-linecap": "round", "stroke-linejoin": "round" }, this.g));
+    this.totalLength = this.path.getTotalLength();
     if (head) {
-      const L = this.path.getTotalLength();
+      const L = this.totalLength;
       const a = this.path.getPointAtLength(L), b = this.path.getPointAtLength(Math.max(0, L - 14));
       const ang = (Math.atan2(a.y - b.y, a.x - b.x) * 180) / Math.PI;
       const h = el("path", { d: "M0,0 L-16,-8 L-16,8 Z", fill: color, transform: `translate(${a.x},${a.y}) rotate(${ang})` }, this.g);
       this.late.push(h);
     }
     if (label) {
-      const L = this.path.getTotalLength();
-      const p = this.path.getPointAtLength(L * labelAt);
+      const p = this.path.getPointAtLength(this.totalLength * labelAt);
       const t = textEl(this.g, label, { size: labelSize, color: labelColor ?? C.dim, font: "sans" });
       t.setAttribute("transform", `translate(${p.x},${p.y + labelOffset})`);
       this.late.push(t);
     }
   }
   pointAt(u) {
-    const L = this.path.getTotalLength();
-    return this.path.getPointAtLength(L * clamp01(u));
+    return this.path.getPointAtLength(this.totalLength * clamp01(u));
   }
 }
 
-/** A small labelled dot that travels along a Line during a `flow`. */
 class Packet extends Mob {
   constructor(scene, o) {
     super(scene, { ...o, layer: 2 });
@@ -255,14 +273,19 @@ class Packet extends Mob {
       const t = textEl(this.g, label, { size, color, font: "sans", weight: 600 });
       t.setAttribute("transform", `translate(0,${-r - 18})`);
     }
+    this._pkTr = undefined;
   }
   update(st) {
     const p = this.line.pointAt(st.v);
-    this.g.setAttribute("transform", `translate(${p.x},${p.y}) scale(${st.s})`);
+    const tr = `translate(${p.x},${p.y}) scale(${st.s})`;
+    if (tr !== this._pkTr) {
+      this.g.setAttribute("transform", tr);
+      this._pkTr = tr;
+      this._tr = tr;
+    }
   }
 }
 
-/** Icons drawn as strokes so `create` draws them. Centred on (0,0), about 56 x 60 units at size 1. */
 const ICONS = {
   person: (g, k) => [
     el("circle", { cx: 0, cy: -18 * k, r: 13 * k }, g),
@@ -319,11 +342,11 @@ class Icon extends Mob {
     const label = scene.video.tr(o.label);
     this.w = 56 * size; this.h = 60 * size;
     const g = el("g", { fill: color, stroke: color, "stroke-width": 2.6, "stroke-linejoin": "round", "stroke-linecap": "round" }, this.g);
-    // An unknown name draws a plain ring, so one wrong word does not stop the video.
     for (const e of (ICONS[name] ?? ICONS.clock)(g, size)) this.stroke(e, fill);
     if (name === "clock" && ICONS[name]) {
       this.hand = el("path", { d: `M0,0 L0,${-18 * size}`, stroke: color, "stroke-width": 3 }, g);
       this.late.push(this.hand);
+      this._handV = undefined;
     }
     if (label) {
       const t = textEl(this.g, label, { size: labelSize, color: labelColor ?? C.text, font: "sans" });
@@ -332,11 +355,12 @@ class Icon extends Mob {
     }
   }
   update(st) {
-    if (this.hand) this.hand.setAttribute("transform", `rotate(${st.v * 360})`);
+    if (this.hand && st.v !== this._handV) {
+      this.hand.setAttribute("transform", `rotate(${st.v * 360})`);
+      this._handV = st.v;
+    }
   }
 }
-
-// ---------------------------------------------------------------- animations
 
 const KINDS = {
   create: (st, p) => { st.o = Math.max(st.o, p > 0 ? 1 : 0); st.draw = p; },
@@ -363,7 +387,14 @@ class Scene {
     this.root.style.display = "none";
     this.layers = [el("g", {}, this.root), el("g", {}, this.root), el("g", {}, this.root)];
     const root = this.root;
-    this.cam = { base: { x: 800, y: 450, s: 1, o: 1 }, apply(st) { root.setAttribute("transform", `translate(800,450) scale(${st.s}) translate(${-st.x},${-st.y})`); } };
+    let lastCam = "";
+    this.cam = {
+      base: { x: 800, y: 450, s: 1, o: 1 },
+      apply(st) {
+        const tr = `translate(800,450) scale(${st.s}) translate(${-st.x},${-st.y})`;
+        if (tr !== lastCam) { root.setAttribute("transform", tr); lastCam = tr; }
+      },
+    };
     this.mobs.push(this.cam);
   }
   layer(i) { return this.layers[i]; }
@@ -373,7 +404,6 @@ class Scene {
   bar(o) { return new Bar(this, o); }
   icon(o) { return new Icon(this, o); }
   line(o) { return new Line(this, o); }
-  /** An arrow from mob/point a to mob/point b (straight, or bent through `via` / curved by `bend`). */
   arrow(a, b, o = {}) {
     const pa0 = a.base ?? a, pb0 = b.base ?? b;
     const pa = a.anchor ? a.anchor(o.via ?? pb0) : pa0;
@@ -390,7 +420,6 @@ class Scene {
     return new Line(this, { ...o, d });
   }
 
-  // Animation descriptors (passed to say()).
   create(mob, d = 1.2, o = {}) { return { mob, kind: "create", d, ...o }; }
   write(mob, d = 1.4, o = {}) { return { mob, kind: "write", d, ...o }; }
   fadeIn(mob, d = 0.8, o = {}) { return { mob, kind: "fadeIn", d, shift: 18, ...o }; }
@@ -400,9 +429,7 @@ class Scene {
   scale(mob, to, d = 0.8, o = {}) { return { mob, kind: "scale", d, to, ...o }; }
   indicate(mob, d = 1, o = {}) { return { mob, kind: "indicate", d, ...o }; }
   value(mob, to, d = 1, o = {}) { return { mob, kind: "value", d, to, ...o }; }
-  /** Many mobs at once: s.all(s.create, [a, b, c], 1) */
   all(fn, mobs, ...args) { return mobs.map((m, i) => ({ ...fn.call(this, m, ...args), w: i > 0 })); }
-  /** Packets travelling along a line. */
   flow(line, d = 1.6, o = {}) {
     const n = o.count ?? 1, gap = o.gap ?? 0.35;
     const out = [];
@@ -412,26 +439,23 @@ class Scene {
     }
     return out;
   }
-  /** Pan and zoom: (x, y) is the point brought to the centre, s the zoom. */
   camera(x, y, s, d = 1.4, o = {}) { return { mob: this.cam, kind: "move", d, x, y, cam: s, ...o }; }
 
-  /** One caption with its animations. */
   say(words, ...anims) {
     const text = String(this.video.tr(words) ?? "");
     const start = this.cursor;
     let c = start, prev = start;
     for (const a of anims.flat()) {
       let t0;
-      if (a.t !== undefined) t0 = start + a.t + (a.lag ?? 0); // explicit offset in the caption
-      else if (a.w) t0 = prev + (a.lag ?? 0); // with the animation before it
-      else t0 = c; // after everything so far
+      if (a.t !== undefined) t0 = start + a.t + (a.lag ?? 0);
+      else if (a.w) t0 = prev + (a.lag ?? 0);
+      else t0 = c;
       if (!a.w) prev = t0;
       this.anims.push({ ...a, t0 });
       c = Math.max(c, t0 + a.d);
     }
     const count = text.trim() ? text.trim().split(/\s+/).length : 0;
     const v = this.video;
-    // Spoken, a caption lasts as long as its clip and a breath; silent, as long as its words take to read.
     const clip = v.voice.get(captionHash(text)) ?? null;
     const dur = Math.max(clip ? clip.seconds + v.pad : count ? count / v.wps + v.pad : 0, c - start + 0.3, 1.2);
     this.segments.push({ text, start, end: start + dur, clip });
@@ -465,8 +489,6 @@ class Scene {
     for (const m of this.mobs) { if (m !== this.cam) m.st.o *= out; m.apply(m.st); }
   }
 }
-
-// ---------------------------------------------------------------- the player
 
 const PLAYER_CSS = `
 :root { --serif: "Iowan Old Style", "Palatino", "Georgia", serif; --sans: -apple-system, system-ui, "Segoe UI", "Helvetica Neue", Arial, sans-serif; --mono: ui-monospace, Menlo, Consolas, monospace;
@@ -520,20 +542,24 @@ const ICON_PAUSE = '<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2 1 H5
 const LANGUAGE_NAMES = { en: "English", da: "Dansk" };
 const ICON_AGAIN = '<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M6 1.5 A4.5 4.5 0 1 1 1.6 5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M0 2 L3.4 5.6 L0.2 6.2 Z" fill="currentColor"/></svg>';
 
+function makeIcon(markup) {
+  const wrap = document.createElement("span");
+  wrap.innerHTML = markup;
+  return wrap.firstElementChild;
+}
+
 class Video {
   constructor(root, o = {}) {
     this.title = o.title ?? "Explainer";
-    this.wps = o.wps ?? 3; // caption reading pace in words a second
-    this.pad = o.pad ?? 0.5; // a breath after each caption
+    this.wps = o.wps ?? 3;
+    this.pad = o.pad ?? 0.5;
     this.languages = [];
     this.lang = null;
     this.wish = String(o.lang ?? (typeof navigator === "undefined" ? "" : navigator.language) ?? "").slice(0, 2).toLowerCase();
     this.program = [];
-    // The recorded clips, by caption (see the top of this file). Read before the scenes are built: they set the pace.
     this.voice = new Map();
     for (const a of document.querySelectorAll("audio[data-caption]")) {
       const seconds = Number(a.dataset.seconds);
-      // The clip is named on the element or on a <source> in it (the app's host puts the file itself there).
       const src = a.getAttribute("src") ? a.src : a.querySelector("source[src]")?.src;
       if (src && seconds > 0) this.voice.set(a.dataset.caption, { src, seconds });
     }
@@ -566,7 +592,6 @@ class Video {
     this._uid = 0;
   }
   uid() { return ++this._uid; }
-  /** A chapter mark at the next scene (shown on the scrub bar and as a chip). */
   part(title) { this.program.push({ part: title }); this.mark(title); }
   scene(build) { this.program.push({ build }); return this.build(build); }
   tr(text) {
@@ -604,12 +629,17 @@ class Video {
     return s;
   }
   layout() {
+    if (this.scenes.length === 0) { this.total = 0; this.segments = []; return; }
     let t = 0;
-    this.scenes[this.scenes.length - 1].hold = true; // the last frame stays on screen
+    this.scenes[this.scenes.length - 1].hold = true;
     for (const s of this.scenes) { s.start = t; t += s.duration; }
     this.total = t;
     this.segments = this.scenes.flatMap((s) => s.segments.map((g) => ({ ...g, start: g.start + s.start, end: g.end + s.start })));
-    for (const c of this.chapters) c.start = this.scenes[c.sceneIndex].start;
+    const lastIndex = this.scenes.length - 1;
+    for (const c of this.chapters) {
+      c.sceneIndex = Math.min(c.sceneIndex, lastIndex);
+      c.start = this.scenes[c.sceneIndex].start;
+    }
   }
   sceneAt(t) {
     let i = this.scenes.findIndex((s) => t < s.start + s.duration);
@@ -627,12 +657,9 @@ class Video {
   }
   segmentAt(t) { return this.segments.find((g) => t >= g.start && t < g.end) ?? null; }
 
-  /** Lays the video out and wires the player. Call once, after the last scene. */
   start() {
-    // Once: a scenes.js that starts the video itself and the page that starts it after are one start.
     if (this.started) return;
     this.started = true;
-    // The page already says what is wrong (a scenes.js that stopped halfway): there is no player left to start.
     if (this.root.querySelector(".vp-fail")) return;
     if (this.scenes.length === 0) { fail(this.root, "This video has no scenes yet."); return; }
     this.lang = this.languages.includes(this.wish) ? this.wish : this.languages[0] ?? null;
@@ -643,25 +670,28 @@ class Video {
     const frame = q(".vp-frame"), main = q(".vp-main"), cc = q(".vp-cc"), big = q(".vp-big"), playBtn = q(".vp-play");
     const bar = q(".vp-bar"), scrub = q(".vp-scrub"), fill = q(".vp-fill"), knob = q(".vp-knob"), time = q(".vp-time"), now = q(".vp-now"), chaps = q(".vp-chaps");
     const fmt = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
-    let t = 0, playing = false, last = 0;
+    let t = 0, playing = false, last = 0, rafId = 0, playGen = 0;
 
-    // The voice: one audio element speaks the clip of the caption on screen. The timeline is the clock and the clip
-    // follows it, so a pause, a jump or a scrub is the timeline's alone.
+    const iconPlay = makeIcon(ICON_PLAY);
+    const iconPause = makeIcon(ICON_PAUSE);
+    const iconAgain = makeIcon(ICON_AGAIN);
+    const iconBigPlay = makeIcon(ICON_PLAY);
+    const playLabel = document.createTextNode("");
+    const bigLabel = document.createTextNode("");
+    big.replaceChildren(iconBigPlay, bigLabel);
+
     const voiceBtn = q(".vp-voice"), speaker = new Audio();
-    this.speaker = speaker; // for a look from outside: V.speaker.paused, .currentTime
+    this.speaker = speaker;
     let voiceOn = true, spoken = null, primed = false, resumed = -Infinity;
     voiceBtn.hidden = !V.segments.some((g) => g.clip);
     function hush() { if (spoken) { speaker.pause(); spoken = null; } }
     function speak() {
       const seg = playing && voiceOn ? V.segmentAt(t) : null;
       const at = seg ? t - seg.start : 0;
-      // Nothing to say now: paused, switched off, a silent caption, or the breath after a clip.
       if (!seg?.clip || at >= seg.clip.seconds) { if (spoken !== seg) hush(); return; }
       if (spoken !== seg) {
         spoken = seg;
         speaker.src = seg.clip.src;
-        // Picked up inside a caption (after a pause or a jump): the clip joins where the timeline is, once the
-        // browser knows the clip (a time set before that is dropped by some).
         if (at > 0.15) {
           speaker.addEventListener("loadedmetadata", () => {
             if (spoken === seg) speaker.currentTime = Math.min(seg.clip.seconds, Math.max(0, t - seg.start));
@@ -669,64 +699,64 @@ class Video {
         }
         speaker.play().catch(() => {});
       } else if (speaker.paused) {
-        // The clip stopped while its caption still has some of it to say: the timeline stood still and the clip ran
-        // on to its end (a page that draws no frames for a while still plays). Say the rest from where the timeline
-        // is: not in the clip's last quarter second, not past what the browser says the clip holds, and at most once
-        // a second, so a browser that will not play is not asked on every frame.
         const most = Math.min(seg.clip.seconds, Number.isFinite(speaker.duration) ? speaker.duration : seg.clip.seconds);
-        const now = performance.now();
-        if (at < most - 0.25 && now - resumed > 1000) {
-          resumed = now;
+        const nowMs = performance.now();
+        if (at < most - 0.25 && nowMs - resumed > 1000) {
+          resumed = nowMs;
           speaker.currentTime = at;
           speaker.play().catch(() => {});
         }
       } else if (Math.abs(speaker.currentTime - at) > 0.35) speaker.currentTime = at;
     }
-    // A browser plays sound only from the member's own press, and some hold every later clip to that as well. A
-    // caption rarely starts in the same instant as a press, so the speaker is started inside each press that plays
-    // the video or switches the voice on: muted, on the first clip, and stopped again unless the timeline has a clip
-    // of its own to speak by then. After that the browser lets this one element play the clips that follow.
     function prime() {
       if (primed || !voiceOn) return;
       const first = V.segments.find((g) => g.clip);
       if (!first) return;
       primed = true;
-      if (spoken) return; // this press already started a clip
+      if (spoken) return;
       speaker.muted = true;
       speaker.src = first.clip.src;
       const settle = () => { speaker.muted = false; if (!spoken) speaker.pause(); };
       speaker.play().then(settle, settle);
     }
+    const iconVoice = makeIcon(ICON_VOICE);
+    const iconMuted = makeIcon(ICON_MUTED);
+    const voiceLabel = document.createTextNode("");
     function voice(on) {
       voiceOn = on;
       voiceBtn.setAttribute("aria-pressed", String(on));
       voiceBtn.title = "An AI voice reads the captions (M)";
-      voiceBtn.innerHTML = on ? `${ICON_VOICE}Voice on` : `${ICON_MUTED}Voice off`;
+      voiceLabel.data = on ? "Voice on" : "Voice off";
+      voiceBtn.replaceChildren(on ? iconVoice : iconMuted, voiceLabel);
       hush();
       speak();
     }
     voiceBtn.onclick = () => { voice(!voiceOn); prime(); };
 
     let chips = [];
+    let lastSecStr = "", lastTotalStr = "", lastCi = -2, lastPlayState = "", lastBigHidden = null;
     const marks = () => {
       for (const old of scrub.querySelectorAll(".vp-tick")) old.remove();
       chaps.replaceChildren();
+      lastCi = -2;
+      lastTotalStr = "";
       chips = V.chapters.map((c) => {
-      const tick = document.createElement("button");
-      tick.className = "vp-tick"; tick.type = "button";
-      tick.style.left = `${(c.start / V.total) * 100}%`;
-      tick.title = `${c.num}. ${c.title}`;
-      tick.setAttribute("aria-label", `Chapter ${c.num}: ${c.title}`);
-      tick.onpointerdown = (e) => e.stopPropagation();
-      tick.onclick = () => seek(c.start + 0.01);
-      scrub.appendChild(tick);
-      const b = document.createElement("button");
-      b.className = "vp-chip"; b.type = "button";
-      b.innerHTML = `<b>${c.num}</b>`;
-      b.append(c.title);
-      b.onclick = () => seek(c.start + 0.01);
-      chaps.appendChild(b);
-      return b;
+        const tick = document.createElement("button");
+        tick.className = "vp-tick"; tick.type = "button";
+        tick.style.left = `${(c.start / V.total) * 100}%`;
+        tick.title = `${c.num}. ${c.title}`;
+        tick.setAttribute("aria-label", `Chapter ${c.num}: ${c.title}`);
+        tick.onpointerdown = (e) => e.stopPropagation();
+        tick.onclick = () => seek(c.start + 0.01);
+        scrub.appendChild(tick);
+        const b = document.createElement("button");
+        b.className = "vp-chip"; b.type = "button";
+        const num = document.createElement("b");
+        num.textContent = c.num;
+        b.append(num, c.title);
+        b.onclick = () => seek(c.start + 0.01);
+        chaps.appendChild(b);
+        return b;
       });
     };
     marks();
@@ -744,12 +774,41 @@ class Video {
       }));
     };
     languages();
+    const measure = document.createElement("div");
+    measure.className = "vp-cc vp-measure";
+    this.root.appendChild(measure);
+    let lastMeasureKey = "", cachedCaptionH = 0;
+    function fit() {
+      const W = main.clientWidth;
+      const measureW = Math.min(W, 1000);
+      const key = `${measureW}|${window.FIT_EPOCH}|${V.lang ?? ""}|${V.segments.length}`;
+      if (key !== lastMeasureKey) {
+        measure.style.width = `${measureW}px`;
+        let h = 0;
+        for (const g of V.segments) { measure.textContent = g.text; h = Math.max(h, measure.offsetHeight); }
+        cachedCaptionH = h;
+        lastMeasureKey = key;
+      }
+      cc.style.height = `${cachedCaptionH}px`;
+      const vp = V.root.firstElementChild, cs = getComputedStyle(vp);
+      const H = vp.clientHeight - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom) - cachedCaptionH - 10 - 12 - bar.offsetHeight;
+      frame.style.width = `${Math.max(120, Math.min(W, (H * 16) / 9))}px`;
+    }
+    let fitRaf = 0;
+    const scheduleFit = () => {
+      if (fitRaf) return;
+      fitRaf = requestAnimationFrame(() => {
+        fitRaf = 0;
+        fit();
+      });
+    };
     this.player = {
       caption: () => V.segments.indexOf(V.segmentAt(t)),
       relaid(caption) {
         hush();
         t = caption >= 0 && V.segments[caption] ? V.segments[caption].start + 0.01 : Math.min(t, V.total);
         if (V.lang) document.documentElement.lang = V.lang;
+        lastMeasureKey = "";
         marks();
         languages();
         voiceBtn.hidden = !V.segments.some((g) => g.clip);
@@ -758,59 +817,73 @@ class Video {
       },
     };
 
-    // The stage keeps 16:9 and takes what the caption and the controls leave; the caption keeps the height of the
-    // longest caption at this width, so nothing jumps while it plays.
-    const measure = document.createElement("div");
-    measure.className = "vp-cc vp-measure";
-    this.root.appendChild(measure);
-    function fit() {
-      measure.style.width = `${Math.min(main.clientWidth, 1000)}px`;
-      let h = 0;
-      for (const g of V.segments) { measure.textContent = g.text; h = Math.max(h, measure.offsetHeight); }
-      cc.style.height = `${h}px`;
-      // What the page leaves for the stage: its height less the padding, the caption, the controls and the gaps.
-      const vp = V.root.firstElementChild, cs = getComputedStyle(vp);
-      const H = vp.clientHeight - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom) - h - 10 - 12 - bar.offsetHeight;
-      const W = main.clientWidth;
-      frame.style.width = `${Math.max(120, Math.min(W, (H * 16) / 9))}px`;
-    }
-
     function draw() {
       V.render(t);
       const seg = V.segmentAt(t);
-      if (cc.textContent !== (seg ? seg.text : "")) cc.textContent = seg ? seg.text : "";
-      const p = (t / V.total) * 100;
+      const segText = seg ? seg.text : "";
+      if (cc.textContent !== segText) cc.textContent = segText;
+      const p = V.total > 0 ? (t / V.total) * 100 : 0;
       fill.style.width = `${p}%`;
       knob.style.left = `${p}%`;
-      scrub.setAttribute("aria-valuetext", fmt(t));
-      time.textContent = `${fmt(t)} / ${fmt(V.total)}`;
+      const secStr = fmt(t);
+      const totalStr = fmt(V.total);
+      if (secStr !== lastSecStr || totalStr !== lastTotalStr) {
+        scrub.setAttribute("aria-valuetext", secStr);
+        time.textContent = `${secStr} / ${totalStr}`;
+        if (totalStr !== lastTotalStr) bigLabel.data = `Play · ${totalStr}`;
+        lastSecStr = secStr;
+        lastTotalStr = totalStr;
+      }
       let ci = -1;
-      V.chapters.forEach((c, i) => { if (t >= c.start - 0.001) ci = i; });
-      now.textContent = ci >= 0 ? V.chapters[ci].title : "";
-      chips.forEach((b, i) => b.setAttribute("aria-current", String(i === ci)));
+      for (let i = 0; i < V.chapters.length; i++) if (t >= V.chapters[i].start - 0.001) ci = i;
+      if (ci !== lastCi) {
+        now.textContent = ci >= 0 ? V.chapters[ci].title : "";
+        for (let i = 0; i < chips.length; i++) chips[i].setAttribute("aria-current", String(i === ci));
+        lastCi = ci;
+      }
       const atEnd = t >= V.total - 0.05;
-      playBtn.innerHTML = playing ? `${ICON_PAUSE}Pause` : atEnd ? `${ICON_AGAIN}Replay` : `${ICON_PLAY}Play`;
-      // The big button sits on the title frame only; the last frame stays clean.
-      big.hidden = playing || t >= 0.05;
-      big.innerHTML = `${ICON_PLAY}Play · ${fmt(V.total)}`;
+      const playState = playing ? "pause" : atEnd ? "replay" : "play";
+      if (playState !== lastPlayState) {
+        const icon = playState === "pause" ? iconPause : playState === "replay" ? iconAgain : iconPlay;
+        playLabel.data = playState === "pause" ? "Pause" : playState === "replay" ? "Replay" : "Play";
+        playBtn.replaceChildren(icon, playLabel);
+        lastPlayState = playState;
+      }
+      const bigHidden = playing || t >= 0.05;
+      if (bigHidden !== lastBigHidden) {
+        big.hidden = bigHidden;
+        lastBigHidden = bigHidden;
+      }
       speak();
     }
-    function frameTick(nowMs) {
-      if (!playing) return;
-      t += Math.min(0.1, (nowMs - last) / 1000);
-      last = nowMs;
-      if (t >= V.total) { t = V.total; playing = false; }
-      draw();
-      if (playing) requestAnimationFrame(frameTick);
-    }
     function play() {
+      if (playing) return;
       if (t >= V.total - 0.05) t = 0;
-      playing = true; last = performance.now();
+      playing = true;
+      last = performance.now();
+      const gen = ++playGen;
       draw();
       prime();
-      requestAnimationFrame(frameTick);
+      const tick = (nowMs) => {
+        if (gen !== playGen || !playing) return;
+        rafId = 0;
+        t += Math.min(0.1, (nowMs - last) / 1000);
+        last = nowMs;
+        if (t >= V.total) { t = V.total; playing = false; }
+        draw();
+        if (playing && gen === playGen) rafId = requestAnimationFrame(tick);
+      };
+      rafId = requestAnimationFrame(tick);
     }
-    function pause() { playing = false; draw(); }
+    function pause() {
+      playing = false;
+      playGen += 1;
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      draw();
+    }
     function seek(to) { t = Math.max(0, Math.min(V.total, to)); hush(); draw(); }
     const toggle = () => (playing ? pause() : play());
 
@@ -819,7 +892,15 @@ class Video {
     this.svg.onclick = toggle;
     const at = (e) => { const r = scrub.getBoundingClientRect(); return ((e.clientX - r.left) / r.width) * V.total; };
     let dragging = false;
-    scrub.onpointerdown = (e) => { dragging = true; try { scrub.setPointerCapture(e.pointerId); } catch {} seek(at(e)); };
+    scrub.onpointerdown = (e) => {
+      dragging = true;
+      if (typeof scrub.setPointerCapture === "function" && e.pointerId !== undefined) {
+        try { scrub.setPointerCapture(e.pointerId); } catch (err) {
+          if (err?.name !== "NotFoundError" && err?.name !== "InvalidStateError") console.error(err);
+        }
+      }
+      seek(at(e));
+    };
     scrub.onpointermove = (e) => { if (dragging) seek(at(e)); };
     scrub.onpointerup = scrub.onpointercancel = () => { dragging = false; };
     document.addEventListener("keydown", (e) => {
@@ -830,15 +911,13 @@ class Video {
       else if (e.key === "m" && !voiceBtn.hidden) { voice(!voiceOn); prime(); }
       else if (e.key === "l" && V.languages.length > 1) V.language(V.languages[(V.languages.indexOf(V.lang) + 1) % V.languages.length]);
     });
-    // ?t=95 opens paused at 1:35 (for review stills; the app frame has no query, so this is optional).
-    try {
-      const qt = new URLSearchParams(location.search).get("t");
+    const search = typeof location !== "undefined" ? location.search : "";
+    if (search) {
+      const qt = new URLSearchParams(search).get("t");
       if (qt !== null && !Number.isNaN(Number(qt))) t = Math.max(0, Math.min(V.total, Number(qt)));
-    } catch {}
-    if (typeof ResizeObserver === "function") new ResizeObserver(() => fit()).observe(this.root);
-    window.addEventListener("resize", fit);
-    // A hidden page draws no frames while its sound plays on to the end of the clip: stop both, and leave starting
-    // it again to the member.
+    }
+    if (typeof ResizeObserver === "function") new ResizeObserver(scheduleFit).observe(this.root);
+    else window.addEventListener("resize", scheduleFit);
     document.addEventListener("visibilitychange", () => { if (document.hidden && playing) pause(); });
     fit();
     voice(voiceOn);
@@ -847,14 +926,12 @@ class Video {
   }
 }
 
-/** Says in the page that the video can't play, in place of an empty stage: what the maker needs to see to fix it. */
 function fail(root, message) {
   const note = document.createElement("p");
   note.className = "vp-fail";
   note.textContent = message;
   root.replaceChildren(note);
 }
-// A mistake in scenes.js stops the script that builds the video: say which, where the video would be.
 window.addEventListener("error", (event) => {
   const root = document.getElementById("video");
   if (!root || root.querySelector(".vp-fail")) return;

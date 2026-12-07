@@ -1,15 +1,7 @@
-// The ring kit's engine: "When is it?"
-// A year, a month or a week as one ring: its months or days as soft segments round it, the part gone by a shade
-// darker, a hand at now, marks for a point in time (a deadline, a launch, a payday) and wedges for a stretch (a
-// campaign, a holiday, a busy season). Wedges with amounts reach out as far as their amount. The middle holds one big
-// thing: the next one and how far off it is, or a number. A member runs a finger or the pointer round the ring (or the
-// arrow keys) and the middle follows. The agent writes only ring.json (see KIT.md). Plain ES2020, one IIFE, no network,
-// colours only from --q-* tokens.
 (() => {
 	"use strict";
 
 	const KIT = window.QORPERA_KIT || {};
-	// A concept's page is the thing itself: no title block (kitPage says so, never the data).
 	const BARE = KIT.concept === true;
 	const D = document;
 	const SVGNS = "http://www.w3.org/2000/svg";
@@ -33,13 +25,12 @@
 	const reduceMQ = window.matchMedia ? window.matchMedia("(prefers-reduced-motion: reduce)") : { matches: false };
 	const still = () => reduceMQ.matches;
 
-	// ---------------------------------------------------------------- style
 	const CSS = `
 body{margin:0}
 .rk{position:relative;box-sizing:border-box;min-height:100vh;padding:clamp(16px,2.6vw,36px);background:var(--q-bg);color:var(--q-text);font-family:var(--q-font);display:flex;flex-direction:column;-webkit-tap-highlight-color:transparent;overflow-x:hidden;
  --rk-ease:cubic-bezier(.22,.8,.24,1);--rk-warm:color-mix(in srgb,var(--q-bad) 70%,var(--q-warn))}
 .rk *,.rk *::before,.rk *::after{box-sizing:border-box}
-.rk-head{min-width:0;max-width:40em;margin-bottom:clamp(8px,2vh,22px)}
+.rk-head{min-width:0;max-width:40em}
 .rk-title-row{display:flex;align-items:baseline;gap:8px}
 .rk-title{margin:0;font-size:17px;font-weight:650;line-height:1.3;letter-spacing:-.005em}
 .rk-src{display:inline-grid;place-items:center;min-width:24px;min-height:24px;font-size:14px;color:var(--q-muted);text-decoration:none;border-radius:6px}
@@ -89,7 +80,6 @@ body{margin:0}
 @media (prefers-reduced-motion:reduce){.rk *,.rk *::before,.rk *::after{transition:none!important;animation:none!important}}
 `;
 
-	// ---------------------------------------------------------------- helpers
 	const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 	const list = (v) => (Array.isArray(v) ? v : []);
 	const text = (v) => (typeof v === "string" ? v : typeof v === "number" && Number.isFinite(v) ? String(v) : "");
@@ -123,15 +113,11 @@ body{margin:0}
 		return `var(--q-${tone})`;
 	}
 
-	// The page's own element: it takes the place of the one before and leaves the rest of the body (the pictures the
-	// page names in #kit-media) where it is.
 	function show(main) {
 		for (const old of D.querySelectorAll("body > main.rk")) old.remove();
 		D.body.append(main);
 	}
 
-	// ---------------------------------------------------------------- dates
-	// A date is a day: noon of it in the page's own time, so a change of summer time moves no day.
 	function parseDate(v) {
 		const m = typeof v === "string" ? /^(\d{4})-(\d{2})-(\d{2})$/.exec(v.trim()) : null;
 		if (!m) return null;
@@ -139,43 +125,50 @@ body{margin:0}
 		return d.getMonth() === Number(m[2]) - 1 && d.getDate() === Number(m[3]) ? d : null;
 	}
 	const noon = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate(), 12);
-	// The day's number, the same for every hour of it and in every time zone, and the day of a number.
 	const dayNo = (d) => Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / DAY;
 	const fromNo = (n) => {
 		const u = new Date(n * DAY);
 		return new Date(u.getUTCFullYear(), u.getUTCMonth(), u.getUTCDate(), 12);
 	};
+	function addMonths(a, k) {
+		const m = a.getMonth() + k;
+		const y = a.getFullYear() + Math.floor(m / 12);
+		const month = ((m % 12) + 12) % 12;
+		const maxDay = new Date(y, month + 1, 0, 12).getDate();
+		return new Date(y, month, Math.min(a.getDate(), maxDay), 12);
+	}
 
-	// The ring's span: the year, month or week that holds `start`, or that holds today when the data gives none. A year
-	// or a month may start on any day (a year from July is a business year); a week given no start starts on a Monday.
 	function spanOf(kind, start, today) {
 		let a;
 		if (start) a = start;
 		else if (kind === "year") a = new Date(today.getFullYear(), 0, 1, 12);
 		else if (kind === "month") a = new Date(today.getFullYear(), today.getMonth(), 1, 12);
 		else a = new Date(today.getFullYear(), today.getMonth(), today.getDate() - ((today.getDay() + 6) % 7), 12);
-		const step = (k) =>
-			kind === "year"
-				? new Date(a.getFullYear(), a.getMonth() + k, a.getDate(), 12)
-				: kind === "month"
-					? new Date(a.getFullYear(), a.getMonth(), a.getDate() + k, 12)
-					: new Date(a.getFullYear(), a.getMonth(), a.getDate() + k, 12);
-		const end = kind === "year" ? step(12) : kind === "month" ? new Date(a.getFullYear(), a.getMonth() + 1, a.getDate(), 12) : step(7);
+		const addDays = (k) => new Date(a.getFullYear(), a.getMonth(), a.getDate() + k, 12);
+		const end = kind === "year" ? addMonths(a, 12) : kind === "month" ? addMonths(a, 1) : addDays(7);
 		const first = dayNo(a);
 		const days = dayNo(end) - first;
-		// the segments round the ring: a year's months, a month's or a week's days
 		const segs = [];
-		if (kind === "year") for (let k = 0; k < 12; k++) segs.push({ from: dayNo(step(k)) - first, to: dayNo(step(k + 1)) - first, at: step(k) });
-		else for (let k = 0; k < days; k++) segs.push({ from: k, to: k + 1, at: step(k) });
+		if (kind === "year") {
+			let prev = a;
+			let prevNo = first;
+			for (let k = 0; k < 12; k++) {
+				const next = addMonths(a, k + 1);
+				const nextNo = dayNo(next);
+				segs.push({ from: prevNo - first, to: nextNo - first, at: prev });
+				prev = next;
+				prevNo = nextNo;
+			}
+		} else {
+			for (let k = 0; k < days; k++) segs.push({ from: k, to: k + 1, at: addDays(k) });
+		}
 		return { kind, first, days, segs };
 	}
 
-	// ---------------------------------------------------------------- data
 	function valueOf(raw) {
 		const value = num(raw.value);
 		const given = raw.value !== undefined && raw.value !== null;
 		const state = STATES.includes(raw.state) ? raw.state : given ? (value === null ? "unknown" : "known") : null;
-		// no value at all: the thing has none to show (a date only); a value nobody knows: "?"
 		return state === null ? { value: null, state: null } : { value: state === "unknown" ? null : value, state };
 	}
 	function normalize(raw, clock) {
@@ -190,12 +183,14 @@ body{margin:0}
 		const items = [];
 		const tone = (t, fallback) => (TONES.includes(t) ? t : fallback);
 		let order = 0;
+		let markCount = 0;
 		for (const m of list(raw.marks)) {
-			if (!isObj(m) || items.filter((i) => i.kind === "mark").length >= MAX.marks) continue;
+			if (!isObj(m) || markCount >= MAX.marks) continue;
 			const at = parseDate(m.at);
 			if (!at) continue;
 			const k = dayNo(at) - span.first;
 			if (k < 0 || k >= span.days) continue;
+			markCount++;
 			items.push({ kind: "mark", name: cut(m.name, MAX.name), from: k, to: k, date: at, tone: tone(m.tone, null), order: order++, ...valueOf(m) });
 		}
 		let wedges = 0;
@@ -222,7 +217,6 @@ body{margin:0}
 			});
 		}
 		items.sort((x, y) => x.from - y.from || x.to - y.to || x.order - y.order);
-		// tones: a wedge without one takes the next of a few soft ones, a mark keeps the plain ink
 		const soft = ["warm", "good", "violet", "teal", "accent"];
 		let next = 0;
 		for (const i of items) if (!i.tone) i.tone = i.kind === "wedge" ? soft[next++ % soft.length] : "accent";
@@ -248,7 +242,6 @@ body{margin:0}
 		};
 	}
 
-	// ---------------------------------------------------------------- numbers and dates in words
 	function formats(m) {
 		const pick = (make, fallback) => {
 			try {
@@ -275,7 +268,6 @@ body{margin:0}
 
 	const fmt = (m) => m.f || (m.f = formats(m));
 
-	// What the middle says of a thing: the big part (a number and its unit, or a word), what it is, and when.
 	function describe(m, i, f) {
 		const when = i.kind === "wedge" && i.to > i.from ? `${f.date(i.date)} – ${f.date(i.end)}` : f.date(i.date);
 		const days = (n) => (n === 1 ? m.words.day : m.words.days);
@@ -303,8 +295,6 @@ body{margin:0}
 		return { big: f.date(i.kind === "wedge" ? i.end : i.date), unit: "", what: i.name, when: say(m.words.ago, { n: f.num(ago) }), state: null, tone: i.tone, word: true };
 	}
 
-	// The thing the middle shows when nobody points: the next mark (today's included) or the next wedge to begin, else
-	// a wedge going on now.
 	function nextIndex(m) {
 		const t = m.today;
 		const ahead = m.items.findIndex((i) => (i.kind === "mark" ? i.from >= t : i.from > t));
@@ -312,23 +302,25 @@ body{margin:0}
 		return m.items.findIndex((i) => i.kind === "wedge" && i.from <= t && i.to >= t);
 	}
 
-	// ---------------------------------------------------------------- page
 	let style = null;
 	function ensureStyle() {
 		if (style) return;
 		style = h("style", null, { "data-kit": "ring" }, CSS);
 		D.head.append(style);
 	}
-	const ui = { model: null, root: null, stage: null, mid: null, pick: null, geo: null, width: 0, shown: false };
+	const ui = { model: null, root: null, stage: null, mid: null, pick: null, geo: null, hand: null, introTimer: 0, width: 0, shown: false };
 
 	function quiet(line) {
+		clearTimeout(ui.introTimer);
 		ensureStyle();
 		show(h("main", `rk${BARE ? " rk--bare" : ""}`, null, h("p", "rk-quiet", null, line)));
 		ui.root = null;
+		ui.hand = null;
 	}
 
 	function render(intro) {
 		const m = ui.model;
+		clearTimeout(ui.introTimer);
 		ensureStyle();
 		D.documentElement.lang = m.lang;
 		const root = h("main", `rk${BARE ? " rk--bare" : ""}${intro && !still() ? " intro" : ""}`, { lang: m.lang });
@@ -345,24 +337,21 @@ body{margin:0}
 		ui.mid = mid;
 		bindStage(stage);
 		draw();
-		if (intro) setTimeout(() => root.classList.remove("intro"), 2000);
+		if (intro && !still()) ui.introTimer = setTimeout(() => root.classList.remove("intro"), 2000);
 	}
 
 	function size() {
 		const stage = ui.stage;
 		const W = Math.max(260, (stage.parentElement && stage.parentElement.clientWidth) || stage.clientWidth || 0);
-		const pad = ui.root ? (Number.parseFloat(getComputedStyle(ui.root).paddingLeft) || 0) * 2 : 0;
-		const inner = Math.max(260, W - pad);
-		// from under the title: the ring stands in the middle of the room left in the first screen
-		const head = BARE ? null : ui.root && ui.root.querySelector(".rk-head");
-		const top = head && head.getBoundingClientRect ? head.getBoundingClientRect().bottom + 22 + (window.scrollY || 0) : 0;
-		const bottom = ui.root ? Number.parseFloat(getComputedStyle(ui.root).paddingBottom) || 24 : 24;
-		const avail = (window.innerHeight || 800) - top - bottom;
+		const cs = ui.root ? getComputedStyle(ui.root) : null;
+		const padX = cs ? (Number.parseFloat(cs.paddingLeft) || 0) * 2 : 0;
+		const padY = cs ? (Number.parseFloat(cs.paddingTop) || 0) + (Number.parseFloat(cs.paddingBottom) || 0) : 48;
+		const inner = Math.max(260, W - padX);
+		const avail = (window.innerHeight || 800) - padY;
 		const S = Math.round(Math.max(280, Math.min(inner, avail > 280 ? avail : inner, 820)));
 		return { S };
 	}
 
-	// An arc band between two radii, from one angle to another (radians, 0 at the top, clockwise).
 	function band(cx, cy, r0, r1_, a0, a1) {
 		const pt = (r, a) => `${r1(cx + r * Math.sin(a))} ${r1(cy - r * Math.cos(a))}`;
 		const big = a1 - a0 > Math.PI ? 1 : 0;
@@ -371,6 +360,38 @@ body{margin:0}
 			return `M${pt(r1_, a0)}A${r1_} ${r1_} 0 1 1 ${pt(r1_, mid)}A${r1_} ${r1_} 0 1 1 ${pt(r1_, a0)}M${pt(r0, a0)}A${r0} ${r0} 0 1 0 ${pt(r0, mid)}A${r0} ${r0} 0 1 0 ${pt(r0, a0)}Z`;
 		}
 		return `M${pt(r1_, a0)}A${r1_} ${r1_} 0 ${big} 1 ${pt(r1_, a1)}L${pt(r0, a1)}A${r0} ${r0} 0 ${big} 0 ${pt(r0, a0)}Z`;
+	}
+
+	function handFrac(m) {
+		if (m.fixed) return 0.5;
+		const t = new Date();
+		return (t.getHours() * 60 + t.getMinutes()) / 1440;
+	}
+
+	function positionHand() {
+		if (!ui.hand || !ui.mid || !ui.geo) return;
+		const box = ui.mid.getBoundingClientRect ? ui.mid.getBoundingClientRect() : null;
+		const hw = box && box.width ? box.width / 2 + 12 : ui.geo.rin * 0.45;
+		const hh = box && box.height ? box.height / 2 + 10 : ui.geo.rin * 0.3;
+		const { c, R, a, end, line, dot } = ui.hand;
+		const sx = Math.abs(Math.sin(a)) || 1e-6;
+		const cy = Math.abs(Math.cos(a)) || 1e-6;
+		const from = Math.min(hw / sx, hh / cy, end - 18);
+		line.setAttribute("x1", r1(c + from * Math.sin(a)));
+		line.setAttribute("y1", r1(c - from * Math.cos(a)));
+		line.setAttribute("x2", r1(c + end * Math.sin(a)));
+		line.setAttribute("y2", r1(c - end * Math.cos(a)));
+		dot.setAttribute("cx", r1(c + R * Math.sin(a)));
+		dot.setAttribute("cy", r1(c - R * Math.cos(a)));
+	}
+
+	function updateHand() {
+		const m = ui.model;
+		if (!m || !ui.hand || !ui.geo) return;
+		const a = ui.geo.ang(m.today + handFrac(m));
+		ui.handAngle = a;
+		ui.hand.a = a;
+		positionHand();
 	}
 
 	function draw() {
@@ -389,7 +410,6 @@ body{margin:0}
 		const values = m.items.filter((i) => i.kind === "wedge" && i.value !== null).map((i) => i.value);
 		const rose = values.length > 0;
 		const T = Math.max(14, Math.min(34, S * 0.05));
-		// the track's middle: with amounts the wedges reach out from it, so it sits further in
 		const R = rose ? outer * 0.6 : outer - T / 2 - 6;
 		const rin = R - T / 2;
 		const rout = R + T / 2;
@@ -397,11 +417,9 @@ body{margin:0}
 		const ang = (k) => (k / days) * Math.PI * 2;
 		const svg = s("svg", { viewBox: `0 0 ${S} ${S}`, width: S, height: S, "aria-hidden": "true" });
 
-		// the segments, the ones gone by a shade darker, and their names outside
 		const segs = s("g", { class: "rk-segs" });
 		const ticks = s("g");
 		const gap = Math.min(0.012, (Math.PI * 2) / days / 6);
-		// the names of the months or days stand outside the ring, beyond the longest wedge
 		const tickR = rose ? outer + (small ? 13 : 18) : rout + (small ? 14 : 20);
 		const narrow = (2 * Math.PI * tickR) / m.span.segs.length < 46;
 		for (const g of m.span.segs) {
@@ -417,17 +435,11 @@ body{margin:0}
 			ticks.append(s("text", { class: `rk-tick${now ? " now" : ""}`, x: r1(c + tickR * Math.sin(a)), y: r1(c - tickR * Math.cos(a)) }, label));
 		}
 
-		// the wedges: on the track, or reaching out as far as their amount
 		const wedges = s("g", { class: "rk-wedges" });
 		const marks = s("g", { class: "rk-marks" });
 		const most = rose ? Math.max(...values.map(Math.abs), 1) : 1;
 		const els = [];
 		const base = Math.max(6, Math.min(11, T * 0.34));
-		// Marks that would touch never lie on each other: a later one takes an orbit of its own, a step further in from
-		// the track for each one it would touch, with room for a picked mark (drawn half as large again) beside it. The
-		// orbits stay clear of the middle (as many as fit between the track and it); where they are all taken, the mark
-		// moves along the ring a step at a time, later and earlier in turn, so a crowd stays round its real date, and
-		// never past the ring's first or last day.
 		const turn = Math.PI * 2;
 		const apart = (x, y) => Math.min(Math.abs(x - y), turn - Math.abs(x - y));
 		const step = Math.max(base * 2 + 2, Math.min(base * 2.9 + 4, (R - rin * 0.78) / 2));
@@ -441,8 +453,23 @@ body{margin:0}
 				const k = Math.ceil(tries / 2) * (tries % 2 ? 1 : -1);
 				const a = at + (k * step) / R;
 				if (a < 0 || a >= turn) continue;
-				const free = [...Array(deepest + 1).keys()].find((o) => !taken.some((p) => p.o === o && apart(p.a, a) * (R - o * step) < step));
-				if (free !== undefined) {
+				let free = -1;
+				for (let o = 0; o <= deepest; o++) {
+					const ro = R - o * step;
+					let hit = false;
+					for (let j = 0; j < taken.length; j++) {
+						const p = taken[j];
+						if (p.o === o && apart(p.a, a) * ro < step) {
+							hit = true;
+							break;
+						}
+					}
+					if (!hit) {
+						free = o;
+						break;
+					}
+				}
+				if (free >= 0) {
 					taken.push({ a, o: free });
 					placed.set(idx, { a, r: R - free * step });
 					return;
@@ -461,7 +488,6 @@ body{margin:0}
 				let r2 = rout + 3;
 				if (rose) {
 					r0 = rin;
-					// as far out as its amount, from the inner edge, so a day of half the sales reaches half as far
 					r2 = i.value === null ? rin + (outer - rin) * 0.55 : rin + Math.max(T * 0.5, (outer - rin) * (Math.abs(i.value) / most));
 				}
 				const cls = i.state === "unknown" ? " unk" : i.state === "assumed" ? " a" : "";
@@ -479,25 +505,21 @@ body{margin:0}
 				spots.push({ idx, x: cx - c, y: cy - c });
 				const gone = i.from < m.today;
 				const toned = i.tone !== "accent";
-				g.append(s("circle", { class: `rk-halo`, cx: r1(cx), cy: r1(cy), r: r1(base * 2.1), opacity: 0 }));
+				g.append(s("circle", { class: "rk-halo", cx: r1(cx), cy: r1(cy), r: r1(base * 2.1), opacity: 0 }));
 				g.append(s("circle", { class: `rk-mark${gone ? " gone" : ""}${toned ? " toned" : ""}`, cx: r1(cx), cy: r1(cy), r: r1(base) }));
 				marks.append(g);
 			}
 			els[idx] = g;
 		});
 
-		// now: a hand from the middle's edge out to the track, and a dot on it
 		const hand = s("g", { class: "rk-hand-g" });
 		if (m.today >= 0 && m.today < days) {
-			const frac = m.fixed ? 0.5 : (() => {
-				const t = new Date();
-				return (t.getHours() * 60 + t.getMinutes()) / 1440;
-			})();
-			const a = ang(m.today + frac);
+			const a = ang(m.today + handFrac(m));
 			ui.handAngle = a;
 			const line = s("line", { class: "rk-hand" });
-			hand.append(line, s("circle", { class: "rk-hand-dot", cx: r1(c + R * Math.sin(a)), cy: r1(c - R * Math.cos(a)), r: r1(Math.max(5, T * 0.22)) }));
-			ui.hand = { line, a, c, end: rin - 4 };
+			const dot = s("circle", { class: "rk-hand-dot", r: r1(Math.max(5, T * 0.22)) });
+			hand.append(line, dot);
+			ui.hand = { line, dot, a, c, R, end: rin - 4 };
 		} else {
 			ui.hand = null;
 		}
@@ -512,7 +534,6 @@ body{margin:0}
 		paint();
 	}
 
-	// The middle, the picked thing's halo, the hand's length (clear of the middle's words) and what a reader hears.
 	function paint() {
 		const m = ui.model;
 		if (!m || !ui.mid) return;
@@ -540,7 +561,6 @@ body{margin:0}
 		if (d.state === "assumed") kids.push(h("span", "rk-tag", null, m.words.assumed));
 		if (d.state === "unknown" && d.big === "?") kids.push(h("span", "rk-tag", null, m.words.unknown));
 		ui.mid.replaceChildren(...kids);
-		// the thing the middle speaks of stands out; while one is picked the others step back
 		if (ui.root) ui.root.classList.toggle("picking", ui.pick !== null);
 		(ui.els || []).forEach((g, idx) => {
 			const on = idx === at && (ui.pick !== null || !m.centre);
@@ -550,20 +570,7 @@ body{margin:0}
 			const mark = g.querySelector(".rk-mark");
 			if (mark) mark.classList.toggle("next", on);
 		});
-		if (ui.hand) {
-			// from just outside the middle's words, along the hand's angle, to the track
-			const box = ui.mid.getBoundingClientRect ? ui.mid.getBoundingClientRect() : null;
-			const hw = box && box.width ? box.width / 2 + 12 : ui.geo.rin * 0.45;
-			const hh = box && box.height ? box.height / 2 + 10 : ui.geo.rin * 0.3;
-			const sx = Math.abs(Math.sin(ui.hand.a)) || 1e-6;
-			const cy = Math.abs(Math.cos(ui.hand.a)) || 1e-6;
-			const from = Math.min(hw / sx, hh / cy, ui.hand.end - 18);
-			const { c, a, end, line } = ui.hand;
-			line.setAttribute("x1", r1(c + from * Math.sin(a)));
-			line.setAttribute("y1", r1(c - from * Math.cos(a)));
-			line.setAttribute("x2", r1(c + end * Math.sin(a)));
-			line.setAttribute("y2", r1(c - end * Math.cos(a)));
-		}
+		positionHand();
 		if (ui.stage) {
 			ui.stage.setAttribute("aria-valuenow", String(Math.max(0, at)));
 			ui.stage.setAttribute("aria-valuetext", [`${d.big}${d.unit ? ` ${d.unit}` : ""}`, d.what, d.when].filter(Boolean).join(", "));
@@ -575,7 +582,6 @@ body{margin:0}
 		ui.pick = i;
 		paint();
 	}
-	// The thing under a finger or the pointer: a mark near its angle, else the wedge it is in, else none.
 	function pickAt(clientX, clientY) {
 		const g = ui.geo;
 		const m = ui.model;
@@ -588,7 +594,6 @@ body{margin:0}
 		let a = Math.atan2(x, -y);
 		if (a < 0) a += Math.PI * 2;
 		const k = (a / (Math.PI * 2)) * g.days;
-		// a mark under the pointer, wherever it was drawn; else of the marks near the pointer's angle, the nearest to it
 		let best = null;
 		let gap = g.step * 0.75;
 		for (const spot of g.spots) {
@@ -620,8 +625,6 @@ body{margin:0}
 			setPick(pickAt(e.clientX, e.clientY));
 		});
 		stage.addEventListener("pointerdown", (e) => setPick(pickAt(e.clientX, e.clientY)));
-		// a finger that lifts leaves what it picked (a tap is how a phone picks; the touch ends before the focus comes),
-		// a pointer that leaves takes it away
 		stage.addEventListener("pointerleave", (e) => {
 			if (e.pointerType !== "touch") setPick(null);
 		});
@@ -630,7 +633,6 @@ body{margin:0}
 			const m = ui.model;
 			const n = m.items.length;
 			if (!n) return;
-			// from what the middle shows: the picked thing, or the next one when the middle speaks of it
 			const base = ui.pick !== null ? ui.pick : nextIndex(m);
 			const shown = ui.pick !== null || (!m.centre && base >= 0);
 			let next = null;
@@ -648,7 +650,6 @@ body{margin:0}
 		});
 	}
 
-	// ---------------------------------------------------------------- size changes and the clock
 	let resizeFrame = 0;
 	function onResize() {
 		cancelAnimationFrame(resizeFrame);
@@ -661,28 +662,34 @@ body{margin:0}
 	}
 	window.addEventListener("resize", onResize);
 
-	// ---------------------------------------------------------------- loading
 	let lastRead = 0;
 	let pending = 0;
 	let lastText = null;
 	let lastDay = null;
+	let loads = 0;
+	let latest = 0;
 	async function load() {
+		const seq = ++loads;
 		lastRead = Date.now();
 		let txt;
 		let raw = null;
 		try {
 			const bridge = window.qorpera;
 			if (!bridge || typeof bridge.read !== "function") throw new Error("no bridge");
-			// the page puts the company's live values in place of the data's bindings
 			const res = await (typeof KIT.load === "function" ? KIT.load() : bridge.read(`apps/${KIT.app || ""}/${KIT.data || "ring.json"}`));
+			if (seq < latest) return;
 			txt = typeof res === "string" ? res : res && (res.text ?? (res.content && res.content.text) ?? res.content);
 			if (typeof txt !== "string") throw new Error("no text");
 			const day = dayNo(new Date());
-			if (txt === lastText && day === lastDay && ui.root) return;
+			if (txt === lastText && day === lastDay && ui.root) {
+				latest = seq;
+				return;
+			}
 			raw = JSON.parse(txt);
 			const next = normalize(raw, new Date());
 			const first = !ui.shown;
 			const keep = ui.pick;
+			latest = seq;
 			ui.model = next;
 			ui.pick = keep !== null && keep < next.items.length ? keep : null;
 			lastText = txt;
@@ -690,8 +697,8 @@ body{margin:0}
 			render(first);
 			ui.shown = true;
 		} catch {
+			if (seq < latest) return;
 			if (!ui.root) quiet((raw && isObj(raw.words) && cut(raw.words.empty, 60)) || WORDS.empty);
-			// a read that gave no text: keep what is shown, and read again ten seconds later, until a read works
 			if (typeof txt !== "string") {
 				clearTimeout(pending);
 				pending = setTimeout(load, 10000);
@@ -702,14 +709,13 @@ body{margin:0}
 		clearTimeout(pending);
 		pending = setTimeout(load, Math.max(0, lastRead + 10000 - Date.now()));
 	}
-	// the hand moves with the clock: once a minute it is drawn again where it now points, and a new day reads anew
 	let tick = 0;
 	function onTick() {
 		clearTimeout(tick);
 		tick = setTimeout(() => {
 			if (ui.model && !ui.model.fixed && ui.root) {
 				if (dayNo(new Date()) !== lastDay) onChange();
-				else draw();
+				else updateHand();
 			}
 			onTick();
 		}, 60000);
@@ -718,12 +724,11 @@ body{margin:0}
 		ensureStyle();
 		load();
 		onTick();
-		// a live value that moved: read again at once
 		if (typeof KIT.onLive === "function") KIT.onLive(load);
 		try {
 			if (window.qorpera && typeof window.qorpera.onChange === "function") window.qorpera.onChange(onChange);
-		} catch {
-			/* the frame may not offer it */
+		} catch (err) {
+			if (err) console.warn(err);
 		}
 	}
 	if (D.readyState === "loading") D.addEventListener("DOMContentLoaded", start, { once: true });

@@ -1,54 +1,4 @@
 #!/usr/bin/env python3
-"""Qorpera agent exit (E8c-2): the server name check of "only listed" companies.
-
-"Only listed" (E8c-1) lets a machine's TCP 443 out only to an address its company's resolver gave out for an allowed
-name. An address can serve many names (a CDN), so this checker also reads the name the machine asks that server for,
-the server name (SNI) in the TLS ClientHello it sends first, and lets the connection on only when the company's rules
-allow that name and block none over it (as its resolver answers names).
-
-The company's chain only_<port> marks each such flow (ct mark 1) as it lets the flow's first packet on to the chain
-open. When the kernel has nft_queue and nfnetlink_queue loaded (and only then: nft and this checker would load them),
-the exit's base chain sni (forward, after the filter chain) sends every packet of a marked flow to queue 0, which this
-checker (root, in the exit's namespace) reads. A packet from a machine's address (10.210.0.0/16; agent_out drops any
-other source from the bridge) is the machine's, one to a machine's address the server's; any other is dropped:
-- a packet from the machine with no data (the SYN, an ACK) goes on at once; its SYN says where the flow's data starts;
-  a SYN queued for a flow judged or reset already is a new connection's on the same ports (such a flow is queued no
-  more);
-- the machine's data is held (the kernel keeps the packets, the checker their bytes) until the flow's first bytes are
-  a whole ClientHello: at most 16 KiB of it (and its record headers), for at most 5 seconds, in at most 64 packets,
-  with at most 512 packets held for one machine's flows together. A packet that brings no new byte (its bytes held
-  already, or past what a ClientHello can take) is dropped, not held, and TCP sends it again;
-- a ClientHello with one server name the rules allow lets every held packet on, as they were. The flow stays marked
-  until the server acknowledges the ClientHello's bytes; until then the machine's packets that carry any of them again
-  must carry the same bytes. That server packet goes back to the chain with the meta mark 0x80000001, and the chain
-  marks the flow 2: its later packets are not queued;
-- anything else is refused: no TLS, no server name or more than one, a name not allowed or blocked, a ClientHello too
-  big, too slow or in too many packets, a machine holding too many packets, bytes sent again that differ, urgent data,
-  a flow with more than 128 packets queued (both ways) before it was judged, one with no whole ClientHello 10 seconds
-  after its SYN, one whose server has not acknowledged its ClientHello 5 seconds after it went on, a flow whose SYN
-  this checker did not see (it started after the SYN), a machine not verified, a company not in the rules file or
-  with rules that cannot be used. The packet goes back to the chain with the meta mark 0x80000002: the chain marks the
-  flow 3 and refuses it (counter refused_name; the machine's connection is reset, at its next packet when the packet
-  refused was the server's), and the other held packets are dropped.
-A company without rules now (it was "only listed" when the flow started) has its flows let on, and one in "open"
-mode now has them let on unless the name is blocked.
-
-The node has one queue, of 8192 packets, for every company. The chain lets a machine's packets of flows being judged
-(both ways together) into it at 1000 a second at most, 250 at once, and drops the others before the queue; and a flow
-is refused past 128 packets or the times above. So one machine cannot fill the queue. Some 30 machines that send their
-250 at the same moment still can: the kernel then drops what the chain queues (no bypass), and TCP sends it again. The
-status counts such drops and the journal names them; only drops in 3 status writes in a row (2 seconds apart: the
-queue full again and again, as when those machines do it every 2 seconds) are a problem, named for a minute after the
-last such write. A flow's buffers (34 KiB) exist only while it holds a packet, so the queue's length bounds them too.
-
-There is no bypass and no fail-open: with no checker bound to the queue the kernel drops the packets, and when the
-checker's socket closes it drops the ones held. TCP sends them again; the checker started again (the unit's
-Restart=always, one second later) judges the new flows, and refuses the ones whose SYN came before it, at their next
-packet either way. The checker leaves when the exit's namespace is made again (`up`), so systemd starts it in the new
-one.
-
-  qorpera-agent-exit-sni.py check     (root, in the exit's namespace; the sni unit)
-"""
 
 import argparse
 import collections
@@ -86,16 +36,14 @@ STREAM_MAX = HELLO_MAX + 1024
 MAX_HELLO_RECORDS = 64
 MAX_FLOWS = 65536
 HOLD_TIME = 5
-FLOW_HELD = 64              # a whole 16 KiB ClientHello is 12 full segments, or 31 of 536 bytes
+FLOW_HELD = 64
 MACHINE_HELD = 512
-FLOW_QUEUED = 128           # a flow's packets both ways until it is judged: a 16 KiB ClientHello takes about 30
+FLOW_QUEUED = 128
 HELLO_TIME = 10
-# A flow not seen for FLOW_IDLE seconds is forgotten: one not judged yet would be refused at its next packet anyway (it
-# is past HELLO_TIME and HOLD_TIME), one judged is queued no more, and one reset has ended.
 FLOW_IDLE = 30
-DROPS_LASTING = 3           # status writes in a row (2 s apart) with drops of the queue: it stayed full, not one burst
+DROPS_LASTING = 3
 DROPS_SHOWN = 60
-AGENTS = ipaddress.ip_network("10.210.0.0/16")    # AGENTS in qorpera-agent-exit.sh, and in qorpera-agent-exit-sni.nft
+AGENTS = ipaddress.ip_network("10.210.0.0/16")
 AGENT_BITS, AGENT_MASK = int(AGENTS.network_address), int(AGENTS.netmask)
 QUEUE_MODULE = "/sys/module/nfnetlink_queue"
 QUEUE_ROWS = "/proc/net/netfilter/nfnetlink_queue"
@@ -131,14 +79,13 @@ class Reader:
 
 
 def host_name(data):
-    """The host name of a server_name extension: exactly one entry, of type host_name, a name as the rules write one."""
     entries = Reader(Reader(data).vector(2, 1, 65535))
     if len(data) != 2 + len(entries.data):
         raise ValueError("server_name")
     kind, name = entries.number(1), entries.vector(2, 1, 65535)
     if kind != 0 or not entries.done():
         return None
-    name = name.decode("ascii", "replace").lower()
+    name = bytes(name).decode("ascii", "replace").lower()
     return name if HOST.fullmatch(name) and names.valid_name(name) else None
 
 
@@ -171,10 +118,25 @@ def server_name(body, end):
 
 
 def client_hello(data):
-    """What a flow's first bytes say: ("more", None) while they may still become a ClientHello within STREAM_MAX bytes,
-    ("name", (name, end)) for a whole one with one server name (end: where the record with its last byte ends; nothing
-    else may be in its records), ("bad", why) otherwise."""
     view = memoryview(data)
+    if len(view) >= 5:
+        kind, major, length = view[0], view[1], int.from_bytes(view[3:5], "big")
+        if kind != 22 or major != 3 or not 0 < length <= 16384:
+            return "bad", "not TLS"
+        if 5 + length > STREAM_MAX:
+            return "bad", "a ClientHello over 16 KiB"
+        if len(view) < 5 + length:
+            return "more", None
+        if length >= 4:
+            if view[5] != 1:
+                return "bad", "not a ClientHello"
+            size = 4 + int.from_bytes(view[6:9], "big")
+            if size > 4 + HELLO_MAX:
+                return "bad", "a ClientHello over 16 KiB"
+            if length > size:
+                return "bad", "more than a ClientHello in its records"
+            if length == size:
+                return server_name(view[9:5 + length], 5 + length)
     hello, at, records = bytearray(), 0, 0
     while True:
         if len(view) < at + 5:
@@ -203,24 +165,67 @@ def client_hello(data):
                 return server_name(hello[4:], at)
 
 
+def compile_rule_list(entries):
+    exact, suffixes = set(), set()
+    for rule in entries:
+        if rule.startswith("*."):
+            suffixes.add(rule[2:])
+        else:
+            exact.add(rule)
+            suffixes.add(rule)
+    return exact, suffixes
+
+
+def matches_compiled(compiled, name):
+    exact, suffixes = compiled
+    if name in exact:
+        return True
+    if not suffixes:
+        return False
+    dot = name.find(".")
+    while dot != -1:
+        if name[dot + 1:] in suffixes:
+            return True
+        dot = name.find(".", dot + 1)
+    return False
+
+
+def compile_rules_map(parsed):
+    if parsed is None:
+        return None
+    compiled = {}
+    for company, rules in parsed.items():
+        if isinstance(rules, dict):
+            compiled[company] = {
+                **rules,
+                "_allow": compile_rule_list(rules["allow"]),
+                "_block": compile_rule_list(rules["block"]),
+            }
+        else:
+            compiled[company] = rules
+    return compiled
+
+
 def matches(rule, name):
-    """Whether a name in the rules covers `name`: itself and every name under it, `*.x` only the names under x."""
     base = rule.removeprefix("*.")
     return name.endswith("." + base) or (name == base and not rule.startswith("*."))
 
 
 def allowed(rules, name):
-    """Whether a company's rules let its machines ask a server for `name`. "Only listed": an allowed name covers it and
-    no blocked one does, as its resolver answers names (a blocked name under an allowed one stays unanswered). "Open":
-    every name not blocked, and no rules: every name (its machines go to the chain open now). Rules that cannot be used
-    (False): none."""
     if rules is None:
         return True
     if not rules:
         return False
-    if any(matches(b, name) for b in rules["block"]):
+    block_idx = rules.get("_block")
+    if block_idx is not None:
+        if matches_compiled(block_idx, name):
+            return False
+        if rules["mode"] == "open":
+            return True
+        return matches_compiled(rules["_allow"], name)
+    if matches_compiled(compile_rule_list(rules["block"]), name):
         return False
-    return rules["mode"] == "open" or any(matches(a, name) for a in rules["allow"])
+    return rules["mode"] == "open" or matches_compiled(compile_rule_list(rules["allow"]), name)
 
 
 def tcp_packet(data):
@@ -249,19 +254,18 @@ def agent(address):
 
 
 class Flow:
-    # Every flow seen in the last FLOW_IDLE seconds has one: slots keep each small.
     __slots__ = ("start", "state", "held", "since", "seen", "opened", "passed", "queued", "data", "known", "filled",
                  "hello")
 
     def __init__(self, start, at, queued=1):
-        self.start = start          # the sequence number of the flow's first data byte (the SYN's + 1)
-        self.state = "waiting"      # waiting -> passed (server not past the hello yet) -> done; or refused, or reset
+        self.start = start
+        self.state = "waiting"
         self.held = []
         self.since = None
         self.seen = at
-        self.opened = at            # its SYN (the last one, when it was sent again before any data)
-        self.passed = None          # when its ClientHello went on
-        self.queued = queued        # its packets queued, both ways
+        self.opened = at
+        self.passed = None
+        self.queued = queued
         self.data = None
         self.known = None
         self.filled = 0
@@ -269,46 +273,64 @@ class Flow:
 
 
 class Judge:
-    """The checker's flows and verdicts, apart from the queue (the proof drives it with made-up packets). Each call
-    gives back (packet id, verdict, mark) for the packets it judged: ACCEPT (on as it was), REPEAT (back to the chain
-    with the mark), DROP."""
-
     def __init__(self, decide, report=lambda line: print(line, file=sys.stderr, flush=True), max_flows=MAX_FLOWS):
-        self.decide = decide        # (machine address, server name) -> None when allowed, or why not
+        self.decide = decide
         self.report = report
         self.max_flows = max_flows
         self.flows = collections.OrderedDict()
         self.holding_flows = set()
         self.passed_flows = set()
-        self.holding = {}           # machine address -> the packets its flows hold
+        self._terminal_lru = collections.OrderedDict()
+        self._waiting_lru = collections.OrderedDict()
+        self._passed_lru = collections.OrderedDict()
+        self.holding = {}
         self.refused = 0
+
+    def _set_bucket(self, key, target):
+        self._terminal_lru.pop(key, None)
+        self._waiting_lru.pop(key, None)
+        self._passed_lru.pop(key, None)
+        if target is not None:
+            target[key] = None
+            target.move_to_end(key)
+
+    def _touch_bucket(self, key):
+        if key in self._terminal_lru:
+            self._terminal_lru.move_to_end(key)
+        elif key in self._waiting_lru:
+            self._waiting_lru.move_to_end(key)
+        elif key in self._passed_lru:
+            self._passed_lru.move_to_end(key)
+
+    def _pop_evictable(self, skip_key):
+        for bucket in (self._terminal_lru, self._waiting_lru, self._passed_lru):
+            for candidate in bucket:
+                if candidate != skip_key:
+                    bucket.pop(candidate)
+                    return candidate
+        return None
 
     def _put_flow(self, key, flow):
         self.flows[key] = flow
         self.flows.move_to_end(key)
         self.passed_flows.discard(key)
-        excess = len(self.flows) - self.max_flows
-        if excess > 0:
-            evict = []
-            for old_key in self.flows:
-                if old_key == key or old_key in self.holding_flows:
-                    continue
-                evict.append(old_key)
-                if len(evict) >= excess:
-                    break
-            for old_key in evict:
-                del self.flows[old_key]
-                self.passed_flows.discard(old_key)
+        self.holding_flows.discard(key)
+        self._set_bucket(key, self._waiting_lru)
+        while len(self.flows) > self.max_flows:
+            old_key = self._pop_evictable(key)
+            if old_key is None:
+                break
+            del self.flows[old_key]
+            self.passed_flows.discard(old_key)
+            self.holding_flows.discard(old_key)
         return flow
 
     def packet(self, ident, data, at):
-        """One queued packet: the machine's when it comes from a machine's address, the server's when it goes to one."""
         parsed = tcp_packet(data)
         if parsed is None:
             return [(ident, DROP, 0)]
         outbound = agent(data[12:16])
         if not outbound and not agent(data[16:20]):
-            # No machine on either side: AGENTS is not the exit's pool. Never let a packet on unread.
             return [(ident, DROP, 0)]
         if parsed == "other":
             return [(ident, ACCEPT, 0)]
@@ -319,21 +341,20 @@ class Judge:
             flow.seen = at
             flow.queued += 1
             self.flows.move_to_end(key)
+            self._touch_bucket(key)
         if not outbound:
             return self.inbound(key, flow, ident, ack, flags, at)
         if flags & SYN:
             start = (seq + 1) & 0xFFFFFFFF
-            # A flow judged (ct mark 2 or 3) or reset is queued no more, so a SYN queued for it is a new connection's.
             if flow is None or flow.state in ("done", "refused", "reset"):
                 flow = self._put_flow(key, Flow(start, at))
-                self.holding_flows.discard(key)
             elif flow.state == "waiting" and not flow.held and flow.data is None:
-                # Its SYN again (or another) before any data: the flow starts there, and its packets still count.
                 flow = self._put_flow(key, Flow(start, at, flow.queued))
         elif flow is None:
             flow = self._put_flow(key, Flow(None, at))
             if flags & RST:
                 flow.state = "reset"
+                self._set_bucket(key, self._terminal_lru)
                 return [(ident, ACCEPT, 0)]
             return self.refuse(key, flow, ident, "a flow whose SYN this checker did not see")
         if flow.state == "refused":
@@ -342,12 +363,11 @@ class Judge:
         if why:
             return self.refuse(key, flow, ident, why)
         if flags & URG:
-            # The server takes an urgent byte out of the bytes it reads, so it would not read the ClientHello judged.
             return self.refuse(key, flow, ident, "urgent data")
         if flags & RST:
-            # The machine ends the flow: what it held is dropped. The flow stays, so that its later packets still count.
             flow.state, flow.data, flow.known, flow.hello = "reset", None, None, b""
             self.passed_flows.discard(key)
+            self._set_bucket(key, self._terminal_lru)
             return [(i, DROP, 0) for i in self.release(key, flow)] + [(ident, ACCEPT, 0)]
         if flow.state == "reset":
             return [(ident, DROP, 0)]
@@ -368,10 +388,26 @@ class Judge:
                 return self.refuse(key, flow, ident, "the ClientHello's bytes again, other ones")
             return [(ident, ACCEPT, 0)]
         if offset >= STREAM_MAX:
-            # Past what a ClientHello can take: no new byte, so it is dropped (as below) before the flow gets buffers.
-            # A flow has them only while it holds a packet, and expire() refuses those, so the queue's length bounds
-            # them.
             return [(ident, DROP, 0)]
+        machine = key[0][0]
+        fast_more = False
+        if flow.data is None and offset == 0:
+            if self.holding.get(machine, 0) >= MACHINE_HELD:
+                return self.refuse(key, flow, ident, f"its machine holds {MACHINE_HELD} packets already")
+            chunk = payload[:STREAM_MAX]
+            kind, value = client_hello(chunk)
+            if kind == "bad":
+                return self.refuse(key, flow, ident, value)
+            if kind == "name":
+                name, hello_end = value
+                why = self.decide(machine, name)
+                if why:
+                    return self.refuse(key, flow, ident, f"{name}: {why}")
+                flow.state, flow.hello, flow.passed = "passed", bytes(chunk[:hello_end]), at
+                self.passed_flows.add(key)
+                self._set_bucket(key, self._passed_lru)
+                return [(ident, ACCEPT, 0)]
+            fast_more = True
         if flow.data is None:
             flow.data, flow.known, flow.since = bytearray(STREAM_MAX), bytearray(STREAM_MAX), at
         end = min(offset + len(payload), STREAM_MAX)
@@ -379,36 +415,36 @@ class Judge:
         if known.count(1) and any(k and a != b for k, a, b in zip(known, flow.data[offset:end], payload)):
             return self.refuse(key, flow, ident, "the ClientHello's bytes again, other ones")
         if not known.count(0):
-            # No new byte (all held already): holding it would only fill the queue every company shares. TCP sends it
-            # again after the verdict.
             return [(ident, DROP, 0)]
-        machine = key[0][0]
         if len(flow.held) >= FLOW_HELD:
             return self.refuse(key, flow, ident, f"more than {FLOW_HELD} packets for one ClientHello")
         if self.holding.get(machine, 0) >= MACHINE_HELD:
             return self.refuse(key, flow, ident, f"its machine holds {MACHINE_HELD} packets already")
         flow.data[offset:end], flow.known[offset:end] = payload[:end - offset], b"\x01" * (end - offset)
-        while flow.filled < STREAM_MAX and flow.known[flow.filled]:
-            flow.filled += 1
+        gap = flow.known.find(0, flow.filled)
+        flow.filled = STREAM_MAX if gap == -1 else gap
         flow.held.append(ident)
         self.holding_flows.add(key)
+        self._set_bucket(key, None)
         self.holding[machine] = self.holding.get(machine, 0) + 1
+        if fast_more:
+            return []
         kind, value = client_hello(memoryview(flow.data)[:flow.filled])
         if kind == "more":
             return []
         if kind == "bad":
             return self.refuse(key, flow, ident, value)
         name, hello_end = value
-        why = self.decide(key[0][0], name)
+        why = self.decide(machine, name)
         if why:
             return self.refuse(key, flow, ident, f"{name}: {why}")
         flow.state, flow.hello, flow.passed = "passed", bytes(flow.data[:hello_end]), at
         flow.data = flow.known = None
         self.passed_flows.add(key)
+        self._set_bucket(key, self._passed_lru)
         return [(i, ACCEPT, 0) for i in self.release(key, flow)]
 
     def inbound(self, key, flow, ident, ack, flags, at):
-        """A packet from the server: the one that acknowledges a passed ClientHello unmarks the flow."""
         if flow is None:
             flow = self._put_flow(key, Flow(None, at))
             return self.refuse(key, flow, ident, "a server's packet of a flow whose SYN this checker did not see")
@@ -419,17 +455,21 @@ class Judge:
             return self.refuse(key, flow, ident, why)
         if flow.state == "reset":
             return [(ident, DROP, 0)]
+        if flags & RST:
+            flow.state, flow.data, flow.known, flow.hello = "reset", None, None, b""
+            self.passed_flows.discard(key)
+            self._set_bucket(key, self._terminal_lru)
+            return [(i, DROP, 0) for i in self.release(key, flow)] + [(ident, ACCEPT, 0)]
         if flow.state == "passed" and flags & ACK:
             past = (ack - flow.start) & 0xFFFFFFFF
             if len(flow.hello) <= past < 1 << 31:
                 flow.state, flow.hello = "done", b""
                 self.passed_flows.discard(key)
+                self._set_bucket(key, self._terminal_lru)
                 return [(ident, REPEAT, LISTED)]
         return [(ident, ACCEPT, 0)]
 
     def overdue(self, flow, at):
-        """Why a flow not judged yet is refused at its packet now, if it is (a flow that never sends a whole ClientHello,
-        or whose server never acknowledges it, would stay queued for its whole life)."""
         if flow.state == "done":
             return None
         if flow.queued > FLOW_QUEUED:
@@ -447,10 +487,10 @@ class Judge:
         held = [i for i in self.release(key, flow) if i != ident]
         flow.state, flow.data, flow.known, flow.hello = "refused", None, None, b""
         self.passed_flows.discard(key)
+        self._set_bucket(key, self._terminal_lru)
         return [(i, DROP, 0) for i in held] + [(ident, REPEAT, REFUSED)]
 
     def release(self, key, flow):
-        """The packets the flow held, which it holds no more."""
         held, flow.held = flow.held, []
         self.holding_flows.discard(key)
         machine = key[0][0]
@@ -462,8 +502,6 @@ class Judge:
         return held
 
     def expire(self, at):
-        """Refuses the flows that held data too long and forgets the ones not seen for FLOW_IDLE seconds. (The other
-        limits, overdue(), wait for a flow's next packet: a refusal needs a packet to mark the flow with.)"""
         verdicts = []
         for key in list(self.holding_flows):
             flow = self.flows.get(key)
@@ -489,6 +527,7 @@ class Judge:
             del self.flows[key]
             self.holding_flows.discard(key)
             self.passed_flows.discard(key)
+            self._set_bucket(key, None)
         return verdicts
 
 
@@ -527,8 +566,6 @@ class Queue:
         self.number, self.seq = number, 0
         self.sock = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, NETLINK_NETFILTER)
         self.sock.setsockopt(socket.SOL_SOCKET, SO_RCVBUFFORCE, 16 << 20)
-        # A packet the kernel cannot hand over (this socket full) it drops and counts in user_dropped; this keeps it
-        # from also failing the socket's next read with ENOBUFS, which would end the checker and drop what it holds.
         self.sock.setsockopt(SOL_NETLINK, NETLINK_NO_ENOBUFS, 1)
         self.sock.bind((0, 0))
         self.request(attribute(CFG_CMD, struct.pack("!BxH", CMD_BIND, 0)))
@@ -618,12 +655,10 @@ class Checker:
         return None if allowed(self.rules[company], name) else "not allowed"
 
     def read_rules(self):
-        """As the names reconciler reads them: no file, no rules (every flow is refused); a file that cannot be used
-        keeps the rules last read."""
         try:
             data, key = names.read_whole(self.args.rules, names.MAX_RULES_BYTES, known_key=self.rules_key)
             if data is not None:
-                self.rules, self.rules_key = names.parse_rules(data), key
+                self.rules, self.rules_key = compile_rules_map(names.parse_rules(data)), key
             self.problems = []
         except FileNotFoundError:
             self.rules, self.rules_key = None, None
@@ -657,9 +692,6 @@ class Checker:
         except (OSError, ValueError) as error:
             kernel = None
             problems.append(f"cannot read {self.queue_rows}: {error}"[:300])
-        # Drops in one write or two are a burst, from many machines at once: the status counts them (kernel, dropping),
-        # the journal names them, and TCP sends the packets again. Drops in DROPS_LASTING writes in a row are a queue
-        # that stays full, a problem (verify: not healthy) for DROPS_SHOWN seconds.
         total = kernel["queue_dropped"] + kernel["user_dropped"] if kernel else self.dropped
         if total > self.dropped:
             print(f"the kernel dropped {total - self.dropped} packets of queue {self.args.queue}: the queue or the "
@@ -704,7 +736,6 @@ class Checker:
                     print("the exit's namespace was made again: leaving, to be started in the new one",
                           file=sys.stderr, flush=True)
                     return
-                # The status says how the rules file is now, also when no flow is being judged.
                 self.rules_at = mono
                 self.read_rules()
                 self.write_status(time.time(), mono)
@@ -722,8 +753,6 @@ def main():
     parser.add_argument("--queue-length", type=int, default=8192)
     args = parser.parse_args()
     args.rules = args.rules or os.path.join(args.state_dir, "rules", "rules.json")
-    # nfnetlink loads nfnetlink_queue for the first queue message: only a node whose modules were loaded on purpose
-    # (ROLLOUT.md) gets the check. The unit's condition says the same; this keeps a hand-started checker from loading it.
     if not os.path.isdir(QUEUE_MODULE):
         print("nfnetlink_queue is not loaded: no server name check (only listed goes by address alone)",
               file=sys.stderr, flush=True)

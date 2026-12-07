@@ -1,9 +1,11 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import { createGzip, gzipSync } from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
 import {
 	CodeGitHttpServer,
@@ -11,11 +13,31 @@ import {
 	parseGitHttpRoute,
 	parseReceivePackCommands,
 } from "../src/code-git-http.ts";
-import { type CodeHostJob, startCodeArea } from "../src/code-host-jobs.ts";
+import { type CodeHostCommand, type CodeHostJob, type CodeHostShell, startCodeArea } from "../src/code-host-jobs.ts";
 import { CodingControlRefused } from "../src/coding-executor.ts";
 import { localShell } from "./helpers/code-host-shell.ts";
 
 const execFileAsync = promisify(execFile);
+
+function compatShell(log: CodeHostCommand[]): CodeHostShell {
+	const base = localShell(log);
+	if (process.platform !== "darwin") return base;
+	return {
+		run(command, signal) {
+			let argv = [...command.argv];
+			if (argv[0] === "/usr/bin/mkdir") argv[0] = "/bin/mkdir";
+			else if (argv[0] === "/usr/bin/rm") argv[0] = "/bin/rm";
+			else if (argv[0] === "/usr/bin/cat") argv[0] = "/bin/cat";
+			else if (argv[0] === "/bin/sh" && argv[1] === "-c" && typeof argv[2] === "string") {
+				argv[2] = argv[2].replaceAll("mv -fT -- ", "mv -f -- ");
+			}
+			if (argv[0]?.endsWith("/git") || argv[0] === "git") {
+				argv = argv.filter((arg) => arg !== "--ref-format=files");
+			}
+			return base.run({ ...command, argv }, signal);
+		},
+	};
+}
 
 const COMPANY_ID = "11111111-1111-4111-8111-111111111111";
 const ENV_ID = "22222222-2222-4222-8222-222222222222";
@@ -92,7 +114,7 @@ describe("CodeGitHttpServer end-to-end git clone and push", () => {
 		await mkdir(companyRoot, { recursive: true });
 		await mkdir(scratchRoot, { recursive: true });
 		const gitBin = await resolveGitPath();
-		const shell = localShell([]);
+		const shell = compatShell([]);
 		const layout = { companyRoot, scratchRoot, git: gitBin };
 
 		const started = await startCodeArea(
@@ -271,5 +293,190 @@ describe("CodeGitHttpServer end-to-end git clone and push", () => {
 		const res503 = await fetch(target, { headers });
 		expect(res503.status).toBe(503);
 		expect(res503.headers.get("www-authenticate")).toBeNull();
+	});
+
+	it("enforces requestTimeoutMs on slowloris gzip POST and handles mid-stream client socket reset", async () => {
+		const writeSha = createHash("sha256").update(WRITE_TOKEN).digest("hex");
+		const reported: Record<string, unknown>[] = [];
+		server = new CodeGitHttpServer({
+			host: "127.0.0.1",
+			port: 0,
+			requestTimeoutMs: 150,
+			report: (event) => reported.push(event),
+			control: {
+				async call(method, args) {
+					if (method === "qorpera_verify_code_git_token" && args.p_token_sha256 === writeSha) {
+						return {
+							allowed: true,
+							tokenId: TOKEN_ID,
+							companyId: COMPANY_ID,
+							environmentId: ENV_ID,
+							owner: "acme",
+							name: "app",
+							defaultBranch: "main",
+						};
+					}
+					throw new Error(`Unexpected RPC ${method}`);
+				},
+			},
+			hosts: {
+				async run() {
+					throw new Error("should not reach host");
+				},
+			},
+		});
+		const addr = await server.start();
+
+		const startedAt = Date.now();
+		await new Promise<void>((resolveDone) => {
+			const req = httpRequest(
+				{
+					host: "127.0.0.1",
+					port: addr.port,
+					method: "POST",
+					path: `/git/${COMPANY_ID}/acme/app.git/git-receive-pack`,
+					headers: {
+						authorization: `Bearer ${WRITE_TOKEN}`,
+						"content-encoding": "gzip",
+						"transfer-encoding": "chunked",
+						connection: "close",
+					},
+				},
+				(res) => {
+					res.resume();
+					res.once("end", () => resolveDone());
+					res.once("close", () => resolveDone());
+				},
+			);
+			req.once("error", () => resolveDone());
+			req.once("close", () => resolveDone());
+			const gz = createGzip();
+			gz.on("data", (chunk: Buffer) => {
+				if (!req.destroyed) req.write(chunk);
+			});
+			gz.write("0000");
+			gz.flush();
+		});
+		expect(Date.now() - startedAt).toBeLessThan(2000);
+		expect(reported.some((ev) => ev.event === "code-git-http-error")).toBe(true);
+
+		const beforeResetCount = reported.length;
+		await new Promise<void>((resolveDone) => {
+			const req = httpRequest({
+				host: "127.0.0.1",
+				port: addr.port,
+				method: "POST",
+				path: `/git/${COMPANY_ID}/acme/app.git/git-receive-pack`,
+				headers: {
+					authorization: `Bearer ${WRITE_TOKEN}`,
+					"content-encoding": "gzip",
+					"transfer-encoding": "chunked",
+					connection: "close",
+				},
+			});
+			req.once("error", () => resolveDone());
+			req.write(gzipSync(Buffer.from("0000")).subarray(0, 8));
+			setTimeout(() => {
+				req.destroy(new Error("client reset"));
+				setTimeout(resolveDone, 80);
+			}, 30);
+		});
+		expect(reported.length).toBeGreaterThanOrEqual(beforeResetCount);
+	});
+
+	it("rolls back refs/heads/main using an independent timeout signal even when the push request aborts during checkNames", async () => {
+		const root = await realpath(await mkdtemp(join(tmpdir(), "qorpera-git-http-rollback-")));
+		tempDirs.push(root);
+		const companyRoot = join(root, "company");
+		const scratchRoot = join(root, "scratch");
+		await mkdir(companyRoot, { recursive: true });
+		await mkdir(scratchRoot, { recursive: true });
+		const gitBin = await resolveGitPath();
+		const log: CodeHostCommand[] = [];
+		const baseShell = compatShell(log);
+		const layout = { companyRoot, scratchRoot, git: gitBin };
+
+		const started = await startCodeArea(
+			{ shell: baseShell, layout, signal: new AbortController().signal },
+			{ repository: REPO },
+		);
+
+		const abortRef = { trigger: null as null | (() => void) };
+		const abortingShell: CodeHostShell = {
+			async run(command, signal) {
+				if (command.argv.includes("ls-tree") && abortRef.trigger) {
+					const fn = abortRef.trigger;
+					abortRef.trigger = null;
+					fn();
+				}
+				return await baseShell.run(command, signal);
+			},
+		};
+
+		const writeSha = createHash("sha256").update(WRITE_TOKEN).digest("hex");
+		server = new CodeGitHttpServer({
+			host: "127.0.0.1",
+			port: 0,
+			control: {
+				async call(method, args) {
+					if (method === "qorpera_verify_code_git_token" && args.p_token_sha256 === writeSha) {
+						return {
+							allowed: true,
+							tokenId: TOKEN_ID,
+							companyId: COMPANY_ID,
+							environmentId: ENV_ID,
+							owner: "acme",
+							name: "app",
+							defaultBranch: "main",
+						};
+					}
+					throw new Error(`Unexpected RPC ${method}`);
+				},
+			},
+			hosts: {
+				async run<T>(
+					_companyId: string,
+					_envId: string,
+					signal: AbortSignal,
+					fn: (job: CodeHostJob, gc: never) => Promise<T>,
+				): Promise<T> {
+					const jobAbort = new AbortController();
+					const onParentAbort = () => jobAbort.abort(signal.reason);
+					signal.addEventListener("abort", onParentAbort, { once: true });
+					abortRef.trigger = () => jobAbort.abort(new Error("CLIENT_ABORTED_MID_VALIDATION"));
+					try {
+						return await fn({ shell: abortingShell, layout, signal: jobAbort.signal }, undefined as never);
+					} finally {
+						signal.removeEventListener("abort", onParentAbort);
+					}
+				},
+			},
+		});
+
+		const addr = await server.start();
+		const writeUrl = `http://qorpera:${WRITE_TOKEN}@127.0.0.1:${addr.port}/git/${COMPANY_ID}/acme/app.git`;
+		const cloneDir = join(root, "clone");
+		await execFileAsync(gitBin, ["clone", writeUrl, cloneDir], {
+			env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+		});
+		await writeFile(join(cloneDir, "next.txt"), "hello\n", "utf8");
+		await execFileAsync(gitBin, ["-C", cloneDir, "config", "user.email", "dev@example.com"]);
+		await execFileAsync(gitBin, ["-C", cloneDir, "config", "user.name", "Developer"]);
+		await execFileAsync(gitBin, ["-C", cloneDir, "add", "next.txt"]);
+		await execFileAsync(gitBin, ["-C", cloneDir, "commit", "-m", "Push that aborts during checkNames"]);
+
+		await expect(
+			execFileAsync(gitBin, ["-C", cloneDir, "push", writeUrl, "HEAD:refs/heads/main"], {
+				env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+			}),
+		).rejects.toThrow();
+
+		const bareRepo = join(companyRoot, "code/acme/app/repo.git");
+		const mainAfter = (
+			await execFileAsync(gitBin, ["--git-dir", bareRepo, "rev-parse", "refs/heads/main"])
+		).stdout.trim();
+		expect(mainAfter).toBe(started.baseSha);
+		expect(log.some((cmd) => cmd.argv.includes("update-ref") && cmd.argv.includes("--stdin"))).toBe(true);
+		expect(log.filter((cmd) => cmd.argv.includes("rev-parse"))).toHaveLength(0);
 	});
 });

@@ -87,6 +87,8 @@ export const WORKSPACE: Record<string, string> = {
 	Yes: "Ja",
 	No: "Nej",
 	"The Co-Founder's thread can't be opened here.": "Co-Founderens tråd kan ikke åbnes her.",
+	"This view could not be loaded. Try again.": "Visningen kunne ikke indlæses. Prøv igen.",
+	"Search could not be opened. Try again.": "Søgning kunne ikke åbnes. Prøv igen.",
 
 	// app/interfaces.ts and app/views/interface.ts
 	"{name} needs you": "{name} har brug for dig",

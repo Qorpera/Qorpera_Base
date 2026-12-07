@@ -1,4 +1,5 @@
 import { readSurfaceWhy } from "./surface-why.ts";
+import { isRecord } from "./wire-values.ts";
 
 export const SURFACE_EPISTEMIC_TIERS = ["verified", "benchmark", "hypothesis"] as const;
 export type SurfaceEpistemicTier = (typeof SURFACE_EPISTEMIC_TIERS)[number];
@@ -116,41 +117,68 @@ export interface EconomicsCurveEvaluation {
 	readonly currentY: number | null;
 }
 
+type BinaryOp = "+" | "-" | "*" | "/" | "<" | "<=" | ">" | ">=" | "==" | "!=";
+type UnaryOp = "+" | "-";
+type MathFunctionName = "if" | "min" | "max" | "abs" | "round" | "floor" | "ceil" | "clamp";
+
 type Token =
 	| { readonly kind: "num"; readonly value: number }
 	| { readonly kind: "id"; readonly name: string }
-	| { readonly kind: "op"; readonly op: string }
+	| { readonly kind: "op"; readonly op: BinaryOp }
 	| { readonly kind: "lparen" }
 	| { readonly kind: "rparen" }
 	| { readonly kind: "comma" };
 
-const IDENT_START = /[A-Za-z_]/;
-const IDENT_PART = /[A-Za-z0-9_]/;
-const DIGIT = /[0-9]/;
-const TWO_CHAR_OPS = new Set(["<=", ">=", "==", "!="]);
-const ONE_CHAR_OPS = new Set(["+", "-", "*", "/", "<", ">"]);
+type EconomicsAstNode =
+	| { readonly kind: "num"; readonly value: number }
+	| { readonly kind: "var"; readonly name: string }
+	| { readonly kind: "unary"; readonly op: UnaryOp; readonly operand: EconomicsAstNode }
+	| {
+			readonly kind: "binary";
+			readonly op: BinaryOp;
+			readonly left: EconomicsAstNode;
+			readonly right: EconomicsAstNode;
+	  }
+	| { readonly kind: "call"; readonly name: MathFunctionName; readonly args: readonly EconomicsAstNode[] };
+
 const MAX_EXPR_CHARS = 512;
 const MAX_TOKENS = 128;
+const MAX_COMPILED_EXPRESSIONS = 256;
+const DISALLOWED_KEYS = /* @__PURE__ */ new Set(["__proto__", "constructor", "prototype"]);
+const COMPILED_EXPRESSION_CACHE = /* @__PURE__ */ new Map<string, EconomicsAstNode | null>();
+
+function isDigitCode(code: number): boolean {
+	return code >= 0x30 && code <= 0x39;
+}
+
+function isIdentStartCode(code: number): boolean {
+	return (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a) || code === 0x5f;
+}
+
+function isIdentPartCode(code: number): boolean {
+	return isIdentStartCode(code) || isDigitCode(code);
+}
 
 function tokenize(expr: string): Token[] | null {
-	if (expr.length === 0 || expr.length > MAX_EXPR_CHARS) return null;
+	const len = expr.length;
+	if (len === 0 || len > MAX_EXPR_CHARS) return null;
 	const tokens: Token[] = [];
 	let index = 0;
-	while (index < expr.length) {
+	while (index < len) {
 		if (tokens.length >= MAX_TOKENS) return null;
-		const ch = expr[index]!;
-		if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r") {
+		const code = expr.charCodeAt(index);
+		if (code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d) {
 			index += 1;
 			continue;
 		}
-		if (DIGIT.test(ch) || (ch === "." && DIGIT.test(expr[index + 1] ?? ""))) {
+		if (isDigitCode(code) || (code === 0x2e && index + 1 < len && isDigitCode(expr.charCodeAt(index + 1)))) {
 			const start = index;
 			let sawDot = false;
-			while (index < expr.length) {
-				const c = expr[index]!;
-				if (DIGIT.test(c)) {
+			while (index < len) {
+				const c = expr.charCodeAt(index);
+				if (isDigitCode(c)) {
 					index += 1;
-				} else if (c === "." && !sawDot) {
+				} else if (c === 0x2e && !sawDot) {
 					sawDot = true;
 					index += 1;
 				} else {
@@ -162,35 +190,76 @@ function tokenize(expr: string): Token[] | null {
 			tokens.push({ kind: "num", value });
 			continue;
 		}
-		if (IDENT_START.test(ch)) {
+		if (isIdentStartCode(code)) {
 			const start = index;
-			while (index < expr.length && IDENT_PART.test(expr[index]!)) index += 1;
+			index += 1;
+			while (index < len && isIdentPartCode(expr.charCodeAt(index))) index += 1;
 			tokens.push({ kind: "id", name: expr.slice(start, index) });
 			continue;
 		}
-		if (ch === "(") {
+		if (code === 0x28) {
 			tokens.push({ kind: "lparen" });
 			index += 1;
 			continue;
 		}
-		if (ch === ")") {
+		if (code === 0x29) {
 			tokens.push({ kind: "rparen" });
 			index += 1;
 			continue;
 		}
-		if (ch === ",") {
+		if (code === 0x2c) {
 			tokens.push({ kind: "comma" });
 			index += 1;
 			continue;
 		}
-		const pair = expr.slice(index, index + 2);
-		if (TWO_CHAR_OPS.has(pair)) {
-			tokens.push({ kind: "op", op: pair });
+		const next = index + 1 < len ? expr.charCodeAt(index + 1) : -1;
+		if (code === 0x3c) {
+			if (next === 0x3d) {
+				tokens.push({ kind: "op", op: "<=" });
+				index += 2;
+			} else {
+				tokens.push({ kind: "op", op: "<" });
+				index += 1;
+			}
+			continue;
+		}
+		if (code === 0x3e) {
+			if (next === 0x3d) {
+				tokens.push({ kind: "op", op: ">=" });
+				index += 2;
+			} else {
+				tokens.push({ kind: "op", op: ">" });
+				index += 1;
+			}
+			continue;
+		}
+		if (code === 0x3d && next === 0x3d) {
+			tokens.push({ kind: "op", op: "==" });
 			index += 2;
 			continue;
 		}
-		if (ONE_CHAR_OPS.has(ch)) {
-			tokens.push({ kind: "op", op: ch });
+		if (code === 0x21 && next === 0x3d) {
+			tokens.push({ kind: "op", op: "!=" });
+			index += 2;
+			continue;
+		}
+		if (code === 0x2b) {
+			tokens.push({ kind: "op", op: "+" });
+			index += 1;
+			continue;
+		}
+		if (code === 0x2d) {
+			tokens.push({ kind: "op", op: "-" });
+			index += 1;
+			continue;
+		}
+		if (code === 0x2a) {
+			tokens.push({ kind: "op", op: "*" });
+			index += 1;
+			continue;
+		}
+		if (code === 0x2f) {
+			tokens.push({ kind: "op", op: "/" });
 			index += 1;
 			continue;
 		}
@@ -199,20 +268,36 @@ function tokenize(expr: string): Token[] | null {
 	return tokens;
 }
 
-class ExpressionEvaluator {
+function isValidFunctionCall(name: string, argCount: number): name is MathFunctionName {
+	switch (name) {
+		case "if":
+		case "clamp":
+			return argCount === 3;
+		case "min":
+		case "max":
+			return argCount >= 1;
+		case "abs":
+		case "round":
+		case "floor":
+		case "ceil":
+			return argCount === 1;
+		default:
+			return false;
+	}
+}
+
+class ExpressionParser {
 	readonly #tokens: readonly Token[];
-	readonly #scope: Readonly<Record<string, number | null | undefined>>;
 	#pos = 0;
 
-	constructor(tokens: readonly Token[], scope: Readonly<Record<string, number | null | undefined>>) {
+	constructor(tokens: readonly Token[]) {
 		this.#tokens = tokens;
-		this.#scope = scope;
 	}
 
-	run(): number | null {
-		const value = this.#parseComparison();
-		if (this.#pos !== this.#tokens.length) return null;
-		return value !== null && Number.isFinite(value) ? value : null;
+	parse(): EconomicsAstNode | null {
+		const root = this.#parseComparison();
+		if (root === null || this.#pos !== this.#tokens.length) return null;
+		return root;
 	}
 
 	#peek(): Token | undefined {
@@ -225,8 +310,9 @@ class ExpressionEvaluator {
 		return token;
 	}
 
-	#parseComparison(): number | null {
+	#parseComparison(): EconomicsAstNode | null {
 		let left = this.#parseAdditive();
+		if (left === null) return null;
 		while (true) {
 			const token = this.#peek();
 			if (
@@ -242,128 +328,186 @@ class ExpressionEvaluator {
 			}
 			this.#next();
 			const right = this.#parseAdditive();
-			if (left === null || right === null) return null;
-			switch (token.op) {
-				case "<":
-					left = left < right ? 1 : 0;
-					break;
-				case "<=":
-					left = left <= right ? 1 : 0;
-					break;
-				case ">":
-					left = left > right ? 1 : 0;
-					break;
-				case ">=":
-					left = left >= right ? 1 : 0;
-					break;
-				case "==":
-					left = left === right ? 1 : 0;
-					break;
-				case "!=":
-					left = left !== right ? 1 : 0;
-					break;
-			}
+			if (right === null) return null;
+			left = { kind: "binary", op: token.op, left, right };
 		}
 		return left;
 	}
 
-	#parseAdditive(): number | null {
+	#parseAdditive(): EconomicsAstNode | null {
 		let left = this.#parseMultiplicative();
+		if (left === null) return null;
 		while (true) {
 			const token = this.#peek();
 			if (token?.kind !== "op" || (token.op !== "+" && token.op !== "-")) break;
 			this.#next();
 			const right = this.#parseMultiplicative();
-			if (left === null || right === null) return null;
-			left = token.op === "+" ? left + right : left - right;
+			if (right === null) return null;
+			left = { kind: "binary", op: token.op, left, right };
 		}
 		return left;
 	}
 
-	#parseMultiplicative(): number | null {
+	#parseMultiplicative(): EconomicsAstNode | null {
 		let left = this.#parseUnary();
+		if (left === null) return null;
 		while (true) {
 			const token = this.#peek();
 			if (token?.kind !== "op" || (token.op !== "*" && token.op !== "/")) break;
 			this.#next();
 			const right = this.#parseUnary();
-			if (left === null || right === null) return null;
-			if (token.op === "/") {
-				if (right === 0) return null;
-				left = left / right;
-			} else {
-				left = left * right;
-			}
+			if (right === null) return null;
+			left = { kind: "binary", op: token.op, left, right };
 		}
 		return left;
 	}
 
-	#parseUnary(): number | null {
+	#parseUnary(): EconomicsAstNode | null {
 		const token = this.#peek();
 		if (token?.kind === "op" && (token.op === "+" || token.op === "-")) {
 			this.#next();
-			const inner = this.#parseUnary();
-			if (inner === null) return null;
-			return token.op === "-" ? -inner : inner;
+			const operand = this.#parseUnary();
+			if (operand === null) return null;
+			return { kind: "unary", op: token.op, operand };
 		}
 		return this.#parsePrimary();
 	}
 
-	#parsePrimary(): number | null {
+	#parsePrimary(): EconomicsAstNode | null {
 		const token = this.#next();
 		if (!token) return null;
-		if (token.kind === "num") return token.value;
+		if (token.kind === "num") return { kind: "num", value: token.value };
 		if (token.kind === "lparen") {
 			const inner = this.#parseComparison();
-			const close = this.#next();
-			if (close?.kind !== "rparen") return null;
+			if (inner === null || this.#next()?.kind !== "rparen") return null;
 			return inner;
 		}
 		if (token.kind === "id") {
 			if (this.#peek()?.kind === "lparen") {
 				this.#next();
-				const args: (number | null)[] = [];
+				const args: EconomicsAstNode[] = [];
 				if (this.#peek()?.kind !== "rparen") {
-					args.push(this.#parseComparison());
+					const first = this.#parseComparison();
+					if (first === null) return null;
+					args.push(first);
 					while (this.#peek()?.kind === "comma") {
 						this.#next();
-						args.push(this.#parseComparison());
+						const nextArg = this.#parseComparison();
+						if (nextArg === null) return null;
+						args.push(nextArg);
 					}
 				}
 				if (this.#next()?.kind !== "rparen") return null;
-				return applyMathFunction(token.name, args);
+				if (!isValidFunctionCall(token.name, args.length)) return null;
+				return { kind: "call", name: token.name, args };
 			}
-			const resolved = this.#scope[token.name];
-			return typeof resolved === "number" && Number.isFinite(resolved) ? resolved : null;
+			return { kind: "var", name: token.name };
 		}
 		return null;
 	}
 }
 
-function applyMathFunction(name: string, args: readonly (number | null)[]): number | null {
-	if (name === "if") {
-		if (args.length !== 3 || args[0] === null) return null;
-		return args[0] !== 0 ? (args[1] ?? null) : (args[2] ?? null);
+function compileEconomicsExpression(expr: string): EconomicsAstNode | null {
+	const cached = COMPILED_EXPRESSION_CACHE.get(expr);
+	if (cached !== undefined) return cached;
+	const tokens = tokenize(expr);
+	const ast = tokens && tokens.length > 0 ? new ExpressionParser(tokens).parse() : null;
+	if (COMPILED_EXPRESSION_CACHE.size >= MAX_COMPILED_EXPRESSIONS) {
+		const oldest = COMPILED_EXPRESSION_CACHE.keys().next().value;
+		if (oldest !== undefined) COMPILED_EXPRESSION_CACHE.delete(oldest);
 	}
-	if (args.length === 0 || args.some((item) => item === null)) return null;
-	const nums = args as number[];
-	switch (name) {
-		case "min":
-			return Math.min(...nums);
-		case "max":
-			return Math.max(...nums);
-		case "abs":
-			return nums.length === 1 ? Math.abs(nums[0]!) : null;
-		case "round":
-			return nums.length === 1 ? Math.round(nums[0]!) : null;
-		case "floor":
-			return nums.length === 1 ? Math.floor(nums[0]!) : null;
-		case "ceil":
-			return nums.length === 1 ? Math.ceil(nums[0]!) : null;
-		case "clamp":
-			return nums.length === 3 ? Math.min(nums[2]!, Math.max(nums[1]!, nums[0]!)) : null;
-		default:
-			return null;
+	COMPILED_EXPRESSION_CACHE.set(expr, ast);
+	return ast;
+}
+
+function evalAst(node: EconomicsAstNode, scope: Readonly<Record<string, number | null | undefined>>): number | null {
+	switch (node.kind) {
+		case "num":
+			return node.value;
+		case "var": {
+			if (!Object.hasOwn(scope, node.name)) return null;
+			const resolved = scope[node.name];
+			return typeof resolved === "number" && Number.isFinite(resolved) ? resolved : null;
+		}
+		case "unary": {
+			const inner = evalAst(node.operand, scope);
+			if (inner === null) return null;
+			const result = node.op === "-" ? -inner : inner;
+			return Number.isFinite(result) ? result : null;
+		}
+		case "binary": {
+			const left = evalAst(node.left, scope);
+			if (left === null) return null;
+			const right = evalAst(node.right, scope);
+			if (right === null) return null;
+			let result: number;
+			switch (node.op) {
+				case "+":
+					result = left + right;
+					break;
+				case "-":
+					result = left - right;
+					break;
+				case "*":
+					result = left * right;
+					break;
+				case "/":
+					if (right === 0) return null;
+					result = left / right;
+					break;
+				case "<":
+					return left < right ? 1 : 0;
+				case "<=":
+					return left <= right ? 1 : 0;
+				case ">":
+					return left > right ? 1 : 0;
+				case ">=":
+					return left >= right ? 1 : 0;
+				case "==":
+					return left === right ? 1 : 0;
+				case "!=":
+					return left !== right ? 1 : 0;
+			}
+			return Number.isFinite(result) ? result : null;
+		}
+		case "call": {
+			if (node.name === "if") {
+				const cond = evalAst(node.args[0]!, scope);
+				if (cond === null) return null;
+				return cond !== 0 ? evalAst(node.args[1]!, scope) : evalAst(node.args[2]!, scope);
+			}
+			if (node.name === "min" || node.name === "max") {
+				let acc = evalAst(node.args[0]!, scope);
+				if (acc === null) return null;
+				for (let i = 1; i < node.args.length; i += 1) {
+					const value = evalAst(node.args[i]!, scope);
+					if (value === null) return null;
+					if (node.name === "min" ? value < acc : value > acc) acc = value;
+				}
+				return acc;
+			}
+			if (node.name === "clamp") {
+				const value = evalAst(node.args[0]!, scope);
+				if (value === null) return null;
+				const low = evalAst(node.args[1]!, scope);
+				if (low === null) return null;
+				const high = evalAst(node.args[2]!, scope);
+				if (high === null) return null;
+				return Math.min(high, Math.max(low, value));
+			}
+			const arg = evalAst(node.args[0]!, scope);
+			if (arg === null) return null;
+			switch (node.name) {
+				case "abs":
+					return Math.abs(arg);
+				case "round":
+					return Math.round(arg);
+				case "floor":
+					return Math.floor(arg);
+				case "ceil":
+					return Math.ceil(arg);
+			}
+		}
 	}
 }
 
@@ -371,25 +515,32 @@ export function evaluateEconomicsExpression(
 	expr: string,
 	scope: Readonly<Record<string, number | null | undefined>>,
 ): number | null {
-	const tokens = tokenize(expr);
-	if (!tokens || tokens.length === 0) return null;
-	return new ExpressionEvaluator(tokens, scope).run();
+	const ast = compileEconomicsExpression(expr);
+	if (ast === null) return null;
+	return evalAst(ast, scope);
 }
 
 export function evaluateEconomicsModel(
 	doc: EconomicsDocument,
 	overrides?: Readonly<Record<string, number>>,
 ): EconomicsEvaluation {
+	const scope: Record<string, number | null> = Object.create(null);
 	const values: Record<string, number | null> = {};
 	for (const input of doc.inputs) {
+		if (DISALLOWED_KEYS.has(input.id)) continue;
 		const raw = overrides && Object.hasOwn(overrides, input.id) ? overrides[input.id] : input.value;
-		values[input.id] = typeof raw === "number" && Number.isFinite(raw) ? raw : input.value;
+		const resolved = typeof raw === "number" && Number.isFinite(raw) ? raw : input.value;
+		scope[input.id] = resolved;
+		values[input.id] = resolved;
 	}
 	for (const formula of doc.computed) {
-		values[formula.id] = evaluateEconomicsExpression(formula.expr, values);
+		if (DISALLOWED_KEYS.has(formula.id)) continue;
+		const result = evaluateEconomicsExpression(formula.expr, scope);
+		scope[formula.id] = result;
+		values[formula.id] = result;
 	}
 	const constraints: EconomicsConstraintStatus[] = (doc.constraints ?? []).map((constraint) => {
-		const outcome = evaluateEconomicsExpression(constraint.expr, values);
+		const outcome = evaluateEconomicsExpression(constraint.expr, scope);
 		return { constraint, triggered: outcome !== null && outcome > 0 };
 	});
 	return { values, constraints };
@@ -402,32 +553,77 @@ export function evaluateEconomicsCurve(
 	const curve = doc.curve;
 	if (!curve) return null;
 	const xInput = doc.inputs.find((item) => item.id === curve.xInput);
-	if (!xInput) return null;
+	if (!xInput || DISALLOWED_KEYS.has(xInput.id)) return null;
 	const xMin = curve.xMin ?? xInput.min;
 	const xMax = curve.xMax ?? xInput.max;
 	if (!Number.isFinite(xMin) || !Number.isFinite(xMax) || xMax <= xMin) return null;
 	const steps = Math.max(8, Math.min(120, Math.round(curve.steps ?? 48)));
-	const baseValues = { ...(overrides ?? {}) };
-	const currentEval = evaluateEconomicsModel(doc, baseValues);
-	const currentX = currentEval.values[xInput.id] ?? xInput.value;
-	const currentY = currentEval.values[curve.yOutput] ?? null;
+
+	const scope: Record<string, number | null> = Object.create(null);
+	const baseInputs: { readonly id: string; readonly value: number }[] = [];
+	const inputIds = new Set<string>();
+	let currentX = xInput.value;
+	for (const input of doc.inputs) {
+		if (DISALLOWED_KEYS.has(input.id)) continue;
+		const raw = overrides && Object.hasOwn(overrides, input.id) ? overrides[input.id] : input.value;
+		const resolved = typeof raw === "number" && Number.isFinite(raw) ? raw : input.value;
+		scope[input.id] = resolved;
+		inputIds.add(input.id);
+		baseInputs.push({ id: input.id, value: resolved });
+		if (input.id === xInput.id) currentX = resolved;
+	}
+
+	const compiled: { readonly id: string; readonly ast: EconomicsAstNode | null }[] = [];
+	const overwrittenInputs: { readonly id: string; readonly value: number }[] = [];
+	for (const formula of doc.computed) {
+		if (DISALLOWED_KEYS.has(formula.id)) continue;
+		compiled.push({ id: formula.id, ast: compileEconomicsExpression(formula.expr) });
+		if (formula.id !== xInput.id && inputIds.has(formula.id)) {
+			const base = baseInputs.find((entry) => entry.id === formula.id);
+			if (base) overwrittenInputs.push(base);
+		}
+	}
+
+	const evaluateComputed = (): void => {
+		for (let i = 0; i < compiled.length; i += 1) {
+			const entry = compiled[i]!;
+			scope[entry.id] = entry.ast !== null ? evalAst(entry.ast, scope) : null;
+		}
+	};
+
+	evaluateComputed();
+	const currentY = Object.hasOwn(scope, curve.yOutput) ? (scope[curve.yOutput] ?? null) : null;
+	const capacityX = curve.capacityExpr ? evaluateEconomicsExpression(curve.capacityExpr, scope) : null;
+
 	const points: EconomicsCurvePoint[] = [];
 	let breakEvenX: number | null = null;
+	let prevX = 0;
+	let prevY: number | null = null;
+	const span = xMax - xMin;
 	for (let step = 0; step <= steps; step += 1) {
-		const x = xMin + ((xMax - xMin) * step) / steps;
-		const evalAt = evaluateEconomicsModel(doc, { ...baseValues, [xInput.id]: x });
-		const y = evalAt.values[curve.yOutput] ?? null;
-		const prev = points.at(-1);
-		if (breakEvenX === null && prev && prev.y !== null && y !== null) {
-			if (prev.y === 0) breakEvenX = prev.x;
-			else if ((prev.y < 0 && y >= 0) || (prev.y > 0 && y <= 0)) {
-				const delta = y - prev.y;
-				breakEvenX = delta === 0 ? x : prev.x + ((0 - prev.y) / delta) * (x - prev.x);
+		for (let i = 0; i < compiled.length; i += 1) {
+			scope[compiled[i]!.id] = null;
+		}
+		for (let i = 0; i < overwrittenInputs.length; i += 1) {
+			const reset = overwrittenInputs[i]!;
+			scope[reset.id] = reset.value;
+		}
+		const x = xMin + (span * step) / steps;
+		scope[xInput.id] = x;
+		evaluateComputed();
+		const y = Object.hasOwn(scope, curve.yOutput) ? (scope[curve.yOutput] ?? null) : null;
+		if (breakEvenX === null && step > 0 && prevY !== null && y !== null) {
+			if (prevY === 0) breakEvenX = prevX;
+			else if ((prevY < 0 && y >= 0) || (prevY > 0 && y <= 0)) {
+				const delta = y - prevY;
+				breakEvenX = delta === 0 ? x : prevX + ((0 - prevY) / delta) * (x - prevX);
 			}
 		}
+		prevX = x;
+		prevY = y;
 		points.push({ x, y });
 	}
-	const capacityX = curve.capacityExpr ? evaluateEconomicsExpression(curve.capacityExpr, currentEval.values) : null;
+
 	return {
 		points,
 		breakEvenX: breakEvenX !== null && Number.isFinite(breakEvenX) ? breakEvenX : null,
@@ -435,10 +631,6 @@ export function evaluateEconomicsCurve(
 		currentX,
 		currentY,
 	};
-}
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-	return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
 function asString(value: unknown): string | undefined {
@@ -460,22 +652,32 @@ function parseFormat(value: unknown): EconomicsFormat | undefined {
 }
 
 export function parseEconomicsDocument(value: unknown): EconomicsDocument | null {
-	if (!isPlainRecord(value) || !Array.isArray(value.inputs)) return null;
+	if (!isRecord(value) || !Array.isArray(value.inputs)) return null;
 	const inputs: EconomicsInput[] = [];
 	const seenIds = new Set<string>();
 	for (const raw of value.inputs) {
-		if (!isPlainRecord(raw)) continue;
+		if (!isRecord(raw)) continue;
 		const id = asString(raw.id);
 		const label = asString(raw.label);
 		const num = asFiniteNumber(raw.value);
 		const min = asFiniteNumber(raw.min);
 		const max = asFiniteNumber(raw.max);
-		if (!id || !label || num === undefined || min === undefined || max === undefined || max < min) continue;
+		if (
+			!id ||
+			DISALLOWED_KEYS.has(id) ||
+			!label ||
+			num === undefined ||
+			min === undefined ||
+			max === undefined ||
+			max < min
+		) {
+			continue;
+		}
 		if (seenIds.has(id)) continue;
 		seenIds.add(id);
 		const marks = Array.isArray(raw.marks)
 			? raw.marks.flatMap((mark): EconomicsInputMark[] => {
-					if (!isPlainRecord(mark)) return [];
+					if (!isRecord(mark)) return [];
 					const mv = asFiniteNumber(mark.value);
 					const ml = asString(mark.label);
 					return mv !== undefined && ml ? [{ value: mv, label: ml }] : [];
@@ -508,10 +710,10 @@ export function parseEconomicsDocument(value: unknown): EconomicsDocument | null
 
 	const computed: EconomicsFormula[] = Array.isArray(value.computed)
 		? value.computed.flatMap((raw): EconomicsFormula[] => {
-				if (!isPlainRecord(raw)) return [];
+				if (!isRecord(raw)) return [];
 				const id = asString(raw.id);
 				const expr = asString(raw.expr);
-				if (!id || !expr) return [];
+				if (!id || DISALLOWED_KEYS.has(id) || !expr) return [];
 				const label = asString(raw.label);
 				const unit = asString(raw.unit);
 				return [{ id, expr, ...(label ? { label } : {}), ...(unit ? { unit } : {}) }];
@@ -520,7 +722,7 @@ export function parseEconomicsDocument(value: unknown): EconomicsDocument | null
 
 	const headlines: EconomicsHeadline[] | undefined = Array.isArray(value.headlines)
 		? value.headlines.flatMap((raw): EconomicsHeadline[] => {
-				if (!isPlainRecord(raw)) return [];
+				if (!isRecord(raw)) return [];
 				const id = asString(raw.id);
 				const label = asString(raw.label);
 				if (!id || !label) return [];
@@ -548,7 +750,7 @@ export function parseEconomicsDocument(value: unknown): EconomicsDocument | null
 
 	const waterfall: EconomicsWaterfallStep[] | undefined = Array.isArray(value.waterfall)
 		? value.waterfall.flatMap((raw): EconomicsWaterfallStep[] => {
-				if (!isPlainRecord(raw)) return [];
+				if (!isRecord(raw)) return [];
 				const id = asString(raw.id);
 				const label = asString(raw.label);
 				if (!id || !label) return [];
@@ -558,7 +760,7 @@ export function parseEconomicsDocument(value: unknown): EconomicsDocument | null
 		: undefined;
 
 	let curve: EconomicsCurve | undefined;
-	if (isPlainRecord(value.curve)) {
+	if (isRecord(value.curve)) {
 		const xInput = asString(value.curve.xInput);
 		const yOutput = asString(value.curve.yOutput);
 		if (xInput && yOutput) {
@@ -586,7 +788,7 @@ export function parseEconomicsDocument(value: unknown): EconomicsDocument | null
 
 	const constraints: EconomicsConstraint[] | undefined = Array.isArray(value.constraints)
 		? value.constraints.flatMap((raw): EconomicsConstraint[] => {
-				if (!isPlainRecord(raw)) return [];
+				if (!isRecord(raw)) return [];
 				const label = asString(raw.label);
 				const expr = asString(raw.expr);
 				const message = asString(raw.message);
@@ -599,12 +801,13 @@ export function parseEconomicsDocument(value: unknown): EconomicsDocument | null
 
 	const scenarios: EconomicsScenario[] | undefined = Array.isArray(value.scenarios)
 		? value.scenarios.flatMap((raw): EconomicsScenario[] => {
-				if (!isPlainRecord(raw) || !isPlainRecord(raw.values)) return [];
+				if (!isRecord(raw) || !isRecord(raw.values)) return [];
 				const id = asString(raw.id);
 				const name = asString(raw.name);
 				if (!id || !name) return [];
 				const values: Record<string, number> = {};
 				for (const [key, item] of Object.entries(raw.values)) {
+					if (DISALLOWED_KEYS.has(key)) continue;
 					const num = asFiniteNumber(item);
 					if (num !== undefined) values[key] = num;
 				}

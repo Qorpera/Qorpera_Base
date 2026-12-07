@@ -980,3 +980,24 @@ it("assertFresh skips cloud RPC within min(maxAgeMs, validForMs), rechecks on ex
 	await expect(run.assertFresh(run.signal, 5_000)).rejects.toThrow("Cloud tool authority unavailable");
 	expect(run.signal.aborted).toBe(true);
 });
+
+it("markChecked refreshes assertFresh window without extending the server lease deadline", async () => {
+	const clock = fakeClock();
+	const fixture = nativeToolAuthorityFixture();
+	const reader = { describeToolAuthority: vi.fn(async () => ({ ...fixture.authority, validForMs: 5_000 })) };
+	const run = await CloudNativeToolRun.open(fixture.binding, reader, new AbortController().signal);
+	runs.push(run);
+	expect(reader.describeToolAuthority).toHaveBeenCalledTimes(1);
+
+	clock.now = 1_500;
+	run.markChecked(1_500);
+	clock.now = 3_000;
+	await run.assertFresh(run.signal, 2_000);
+	expect(reader.describeToolAuthority).toHaveBeenCalledTimes(1);
+
+	clock.now = 4_900;
+	run.markChecked(4_900);
+	clock.now = 5_000;
+	await expect(run.assertFresh(run.signal, 2_000)).rejects.toThrow("Cloud tool authority unavailable");
+	expect(run.signal.aborted).toBe(true);
+});

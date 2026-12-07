@@ -129,6 +129,55 @@ function decodeWsClose(payload) {
 	return { code, reason };
 }
 
+const MASK_POOL_SIZE = 4096;
+let maskPool = EMPTY;
+let maskPoolOffset = MASK_POOL_SIZE;
+
+function writePooledMask(out, maskAt) {
+	if (maskPoolOffset + 4 > maskPool.length) {
+		maskPool = randomBytes(MASK_POOL_SIZE);
+		maskPoolOffset = 0;
+	}
+	const m0 = maskPool[maskPoolOffset];
+	const m1 = maskPool[maskPoolOffset + 1];
+	const m2 = maskPool[maskPoolOffset + 2];
+	const m3 = maskPool[maskPoolOffset + 3];
+	maskPoolOffset += 4;
+	out[maskAt] = m0;
+	out[maskAt + 1] = m1;
+	out[maskAt + 2] = m2;
+	out[maskAt + 3] = m3;
+	return (m0 | (m1 << 8) | (m2 << 16) | (m3 << 24)) >>> 0;
+}
+
+function maskPayloadInto(out, outOffset, payload, mask32, phase) {
+	const len = payload.length;
+	if (len === 0) return;
+	const m0 = mask32 & 0xff;
+	const m1 = (mask32 >>> 8) & 0xff;
+	const m2 = (mask32 >>> 16) & 0xff;
+	const m3 = (mask32 >>> 24) & 0xff;
+	const r0 = phase === 0 ? m0 : phase === 1 ? m1 : phase === 2 ? m2 : m3;
+	const r1 = phase === 0 ? m1 : phase === 1 ? m2 : phase === 2 ? m3 : m0;
+	const r2 = phase === 0 ? m2 : phase === 1 ? m3 : phase === 2 ? m0 : m1;
+	const r3 = phase === 0 ? m3 : phase === 1 ? m0 : phase === 2 ? m1 : m2;
+	const rotated32 = (r0 | (r1 << 8) | (r2 << 16) | (r3 << 24)) >>> 0;
+	let i = 0;
+	const end4 = len & ~3;
+	for (; i < end4; i += 4) {
+		out.writeUInt32LE((payload.readUInt32LE(i) ^ rotated32) >>> 0, outOffset + i);
+	}
+	if (i < len) {
+		out[outOffset + i] = payload[i] ^ r0;
+		if (i + 1 < len) {
+			out[outOffset + i + 1] = payload[i + 1] ^ r1;
+			if (i + 2 < len) {
+				out[outOffset + i + 2] = payload[i + 2] ^ r2;
+			}
+		}
+	}
+}
+
 function encodeClientFrame(opcode, payload = EMPTY) {
 	const length = payload.length;
 	const extra = length < 126 ? 0 : length < 65536 ? 2 : 8;
@@ -138,10 +187,8 @@ function encodeClientFrame(opcode, payload = EMPTY) {
 	if (extra === 2) out.writeUInt16BE(length, 2);
 	if (extra === 8) out.writeBigUInt64BE(BigInt(length), 2);
 	const maskAt = 2 + extra;
-	const mask = randomBytes(4);
-	mask.copy(out, maskAt);
-	const dataAt = maskAt + 4;
-	for (let i = 0; i < length; i++) out[dataAt + i] = payload[i] ^ mask[i & 3];
+	const mask32 = writePooledMask(out, maskAt);
+	maskPayloadInto(out, maskAt + 4, payload, mask32, 0);
 	return out;
 }
 
@@ -156,17 +203,19 @@ function encodeTunnelMessageFrame(type, stream, payload = EMPTY, prefixByte = -1
 	if (extra === 2) out.writeUInt16BE(length, 2);
 	if (extra === 8) out.writeBigUInt64BE(BigInt(length), 2);
 	const maskAt = 2 + extra;
-	const mask = randomBytes(4);
-	mask.copy(out, maskAt);
+	const mask32 = writePooledMask(out, maskAt);
+	const m0 = mask32 & 0xff;
+	const m1 = (mask32 >>> 8) & 0xff;
+	const m2 = (mask32 >>> 16) & 0xff;
+	const m3 = (mask32 >>> 24) & 0xff;
 	const dataAt = maskAt + 4;
-	out[dataAt] = type ^ mask[0];
-	out[dataAt + 1] = ((stream >>> 24) & 0xff) ^ mask[1];
-	out[dataAt + 2] = ((stream >>> 16) & 0xff) ^ mask[2];
-	out[dataAt + 3] = ((stream >>> 8) & 0xff) ^ mask[3];
-	out[dataAt + 4] = (stream & 0xff) ^ mask[0];
-	if (hasPrefix) out[dataAt + 5] = prefixByte ^ mask[1];
-	const payloadAt = dataAt + headerLen;
-	for (let i = 0; i < payload.length; i++) out[payloadAt + i] = payload[i] ^ mask[(headerLen + i) & 3];
+	out[dataAt] = type ^ m0;
+	out[dataAt + 1] = ((stream >>> 24) & 0xff) ^ m1;
+	out[dataAt + 2] = ((stream >>> 16) & 0xff) ^ m2;
+	out[dataAt + 3] = ((stream >>> 8) & 0xff) ^ m3;
+	out[dataAt + 4] = (stream & 0xff) ^ m0;
+	if (hasPrefix) out[dataAt + 5] = prefixByte ^ m1;
+	maskPayloadInto(out, dataAt + headerLen, payload, mask32, headerLen & 3);
 	return out;
 }
 
@@ -351,8 +400,14 @@ function connect() {
 	};
 
 	const notifyTunnelDrain = () => {
-		if (!session.socket || session.socket.destroyed) return;
-		if (session.socket.writableLength >= MAX_TUNNEL_QUEUED) return;
+		if (!session.socket || session.socket.destroyed) {
+			session.tunnelDraining = false;
+			return;
+		}
+		if (session.socket.writableLength >= MAX_TUNNEL_QUEUED) {
+			session.socket.once("drain", notifyTunnelDrain);
+			return;
+		}
 		session.tunnelDraining = false;
 		const waiters = session.drainWaiters.splice(0);
 		for (const wake of waiters) wake();
@@ -487,6 +542,7 @@ function connect() {
 		for (const upstream of session.wsStreams.values()) upstream.destroy();
 		session.wsStreams.clear();
 		session.socket?.destroy();
+		session.req?.destroy();
 		if (shuttingDown) {
 			httpAgent.destroy();
 			process.exit(0);
@@ -1139,7 +1195,7 @@ function connect() {
 						const frame = decodeServerFrame(buffer, MAX_WS_MESSAGE);
 						if (!frame) return;
 						const rest = buffer.subarray(frame.size);
-						chunks = rest.length > 0 ? [rest] : [];
+						chunks = rest.length > 0 ? [rest.length * 4 < buffer.byteLength ? Buffer.from(rest) : rest] : [];
 						buffered = rest.length;
 						onFrame(frame);
 					}
@@ -1265,7 +1321,7 @@ function connect() {
 					const frame = decodeServerFrame(buffer, maxTunnelPayload);
 					if (!frame) return;
 					const rest = buffer.subarray(frame.size);
-					chunks = rest.length > 0 ? [rest] : [];
+					chunks = rest.length > 0 ? [rest.length * 4 < buffer.byteLength ? Buffer.from(rest) : rest] : [];
 					buffered = rest.length;
 					onTunnelFrame(frame);
 				}
@@ -1313,6 +1369,8 @@ function gracefulShutdown() {
 			session.closing = true;
 			session.socket.write(encodeClientFrame(0x8, encodeWsClose(1001, "shutting down")));
 			session.socket.end();
+		} else {
+			session.req?.destroy();
 		}
 		httpAgent.destroy();
 		process.exit(0);

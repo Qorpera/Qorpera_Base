@@ -6,57 +6,8 @@ import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
 import { buildContainerName, checkLocale, expandTestFixture, LOCALE_QUERY, POSTGRES_IMAGE, POSTGRES_LOCALE, sortMigrationNames } from "./test-hosted-db.mjs";
-import { MIGRATED, sessionPerFile, WARM_IN, WARM_START, warmChain, warmCopy, warmVolumes } from "./test-hosted-db-cluster.mjs";
+import { MIGRATED, PLATFORM_DEFAULTS, sessionPerFile, WARM_IN, WARM_START, warmChain, warmCopy, warmVolumes } from "./test-hosted-db-cluster.mjs";
 
-/**
- * The folder core's load test (C1e, deploy/first-node/RUNTIME-COMPANY-FOLDER-CORE.md §9): one folder-v2 company
- * under 32-64 concurrent agent runs on a real disk, in a disposable PostgreSQL built like `npm run test:hosted-db`
- * (its data directory is a Docker volume, not tmpfs; fsync and synchronous commit stay on). Every call is one
- * transaction on a pooled connection with the PostgREST role's timeouts (statement_timeout and lock_timeout 8 s,
- * 20260913000100) and the service role's claims, as PostgREST runs it; --rtt is each call's round trip outside the
- * database. Beside the runs:
- * - each run, round after round: the context fence before a model request (qorpera_fence_native_context), a read, a
- *   listing; every 2nd round a write (the gateway's upload as the run, then a receipt, the commit and its completion,
- *   1 in 4 writing the bytes of an object GC is collecting); every 3rd round it releases what it read; every 5th it
- *   tries a restricted file (the leak probe); every 7th it makes a folder of 20 files and deletes the subtree; every
- *   11th it messages another load agent (a wake);
- * - a stopper: the stop's two phases (pause, then the drain, timed) and a resume, every --stop-every seconds;
- * - an ACL client: grants one agent read on load/restricted, then revokes it (both narrowing turns timed);
- * - the wake admitter (on folder-v2, admission is the admission row's count; a message's wake stays queued until C4's
- *   materializer), object GC (the sweep, the claim, the gateway lane's unlink begin and finish), and two writers
- *   of rows pointing at the company's profile row (rank 0's KEY SHARE);
- * - with --big (the default), the big run: its read set holds --big-paths released paths under load/big, and its context
- *   fence is timed every 2 s, and right after a re-grant of load/big (which re-resolves every path).
- *
- *   node scripts/load-folder-core.mjs [--runs 32] [--seconds 60] [--pool 48] [--rtt 50] [--stop-every 15]
- *     [--no-big | --big-paths 25000] [--probe-only] [--skip <migration file>]... [--check]
- *     [--plain] [--pace 2000] [--parallel 4] [--cpus 4] [--lock-log-ms 100]
- *
- * The curve (perf sprint, 7 Nov 2026; scripts/load-run-curve.mjs runs it at each size): --plain runs only the agent
- * runs (no stopper, ACL client, wake admitter, GC or foreign-key writers), so a size's numbers are the runs' own.
- * --pace is the think time between a run's rounds (half to one and a half times it; a real run spends most of its
- * life waiting for the model; without it the runs go flat out). --parallel adds that many tool steps of the same run
- * side by side each round, on the run mutex (see parallelSteps). --cpus limits the database to the production VM's
- * CPUs. --lock-log-ms is deadlock_timeout, so log_lock_waits reports each wait past it (default 1000).
- * Each lock wait the 100 ms sampler sees also names its holder; the report prints holders by samples, and a final
- * "== load-run-curve" JSON line with every run call's percentiles.
- *
- * --big-paths sets the big run's read set (500-25,000, a multiple of 500). --probe-only skips the load: it times the big
- * run alone, with PL/pgSQL function statistics on, and reports where the re-check after a re-grant spends its time.
- *
- * After the load, with nothing else running and no statement timeout, it times the big run's context fence with its
- * read set's stamps current, and after a re-grant of load/big both the fence and one read-set check (the runtime's
- * qorpera_assert_company_path_reads). Then it checks the folder: no entry without its parent folder, no file whose bytes GC removed. It reports
- * each kind's latency and failures, the wakes admitted, the stop's drain latency, GC outcomes, multixact SLRU use and
- * lock waits past --lock-log-ms (log_lock_waits, 1 s by default), and every deadlock from the server log with who waited
- * for whom.
- *
- * --check exits 1 on: any deadlock; any statement timeout or unexpected failure; an authority leak (a restricted read
- * that succeeded after the agent's revoke committed and before its next grant began); an entry without its parent; a
- * file whose bytes are gone; a run's tool call or context fence over 4 s, or the big run's context fence over 3.5 s
- * (the result fence's and the fence call's budgets until 5 Oct 2026, kept here as the load test's latency targets; the
- * runtime now waits for a slow database for as long as the run's authority holds, cloud-native-result-fence.ts).
- */
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const options = {
 	skipped: new Set(),
@@ -110,8 +61,6 @@ const COMPANY = "64800000-0000-4000-8000-000000000010";
 const OWNER = "64800000-0000-4000-8000-000000000001";
 const MEMBER = JSON.stringify({ kind: "member", userId: OWNER });
 const SERVICE_CLAIMS = JSON.stringify({ role: "service_role" });
-// The load test's latency targets: the result fence's and the context fence call's old budgets (4 s and 3.5 s), the
-// path gateway's RPCs and tool receipts.
 const RESULT_FENCE_MS = 4000;
 const FENCE_CALL_MS = 3500;
 const PATH_DEADLINE = 3000;
@@ -157,7 +106,6 @@ function run(command, commandArgs, input) {
 		throw new Error(`${command} ${commandArgs.slice(0, 4).join(" ")} failed:\n${result.stderr.slice(-4000)}`);
 	return result.stdout;
 }
-/** `options` are the sessions' settings (PGOPTIONS), for every session the psql process opens. */
 const psql = (sql, { options, db = database } = {}) =>
 	run(
 		"docker",
@@ -182,7 +130,6 @@ const psql = (sql, { options, db = database } = {}) =>
 const sleep = (ms) => new Promise((resolveSleep) => setTimeout(resolveSleep, ms));
 const pick = (values) => values[Math.floor(Math.random() * values.length)];
 
-/** A failed call's class: what the harness reports, and what --check refuses. */
 function classify(error) {
 	let code = error.code;
 	let message = String(error.message);
@@ -215,8 +162,7 @@ function percentile(values, fraction) {
 	const sorted = [...values].sort((a, b) => a - b);
 	return sorted[Math.min(sorted.length - 1, Math.ceil(fraction * sorted.length) - 1)];
 }
-/** The largest sample, 0 for none. Math.max(...samples) overflows the stack at about 125,000 of them, which a long flat-out
- * run reaches, and it would throw after the load and lose the results. */
+// WHY: avoid Math.max(...values) because long runs exceed ~125k samples and overflow the call stack.
 function highest(values) {
 	let most = 0;
 	for (const value of values) if (value > most) most = value;
@@ -229,8 +175,6 @@ let logLinesBeforeLoad = 0;
 let end = 0;
 const running = () => performance.now() < end;
 
-/** One RPC as PostgREST runs it: one transaction on a pooled connection, request.path and claims set. A null kind
- * records nothing: the caller records the call as part of a larger one (an upload's). */
 async function call(kind, rpc, sql, params, deadlineMs, { rollback = false, expected = [] } = {}) {
 	if (options.rtt) await sleep(options.rtt);
 	const started = performance.now();
@@ -307,14 +251,6 @@ const commit = (kind, runRow, key, units, receipt = null) =>
 		PATH_DEADLINE,
 		{ expected: ["paused", "busy"] },
 	);
-/**
- * The gateway's upload as the run, one call each as the gateway makes them: open the intent, confirm each object the
- * open did not find present (the gateway has stored it), seal. (In one transaction, a confirm that inserts an object
- * would hold the company's storage usage row until the seal, so a GC finish deleting the object the next confirm waits
- * on would deadlock with it.) The upload's kind says what it carried: new bytes, bytes the company has (reused), or a
- * subtree's file. Its sample is the whole upload, each call with its round trip, as a tool waits for it; a failed call
- * ends it. The manifest is loadfolder.manifest's, which also names GC's texts.
- */
 async function seal(runRow, text, kind = "write-upload") {
 	const calls = [];
 	const step = async (rpc, sql, params) => {
@@ -360,21 +296,13 @@ async function seal(runRow, text, kind = "write-upload") {
 	return upload();
 }
 
-// Who held a grant on load/restricted when: per agent, its grants as [granted (committed), revokeBegan, revoked].
 const grants = new Map();
-// Receipts a run could not resolve within 30 s (a commit or a completion that kept failing).
 let unresolved = 0;
 const restrictedReads = [];
 const wakes = { passes: 0, byStatus: {} };
 const gcOutcomes = new Map();
 const stops = [];
 
-/**
- * A round's tool steps side by side, on one run: two kinds of tool step that take the run mutex
- * (qorpera_list_agent_event_hooks, qorpera_describe_agent_open_work), each a call of its own as the native host makes
- * them, beside the plain describe. Only the locked ones queue on each other; describe must not. A real run does not do
- * this today (0 of 20,444 tool steps overlapped, 5-6 Nov 2026): it is the mutex's worst case, not its usual one.
- */
 function parallelSteps(runRow) {
 	const step = (kind, rpc) =>
 		call(kind, rpc, `select public.${rpc}($1::jsonb) as value`, [runRow.binding], TOOL_DEADLINE, { expected: ["paused"] });
@@ -391,7 +319,6 @@ function parallelSteps(runRow) {
 
 async function agentRun(runRow, others, gcTexts) {
 	const reads = [];
-	// The runs start spread over one pace, not all at once.
 	if (options.pace) await sleep(Math.random() * options.pace);
 	for (let round = 1; running(); round += 1) {
 		await fence("fence", runRow);
@@ -422,10 +349,8 @@ async function agentRun(runRow, others, gcTexts) {
 		if (!running()) return;
 		if (round % 5 === 0) {
 			const sample = await read("restricted-read", runRow, `load/restricted/r${1 + Math.floor(Math.random() * 50)}.md`);
-			// A read the actor may not make finds nothing (found: false), as for a path that is not there.
 			restrictedReads.push({
 				agent: runRow.agent,
-				// The read's statement was sent at queriedAt, and ended by endedAt.
 				began: sample.sample.queriedAt,
 				endedAt: sample.sample.endedAt,
 				ok: sample.value?.found === true,
@@ -447,7 +372,6 @@ async function agentRun(runRow, others, gcTexts) {
 	}
 }
 
-/** A tool's write as the runtime does it: the gateway stores the bytes, then a receipt, the commit, its completion. */
 async function write(runRow, round, gcTexts) {
 	const text = round % 8 === 0 ? pick(gcTexts) : `Run ${runRow.n}, change ${round}, ${randomUUID()}.\n`;
 	const reused = round % 8 === 0;
@@ -465,10 +389,7 @@ async function write(runRow, round, gcTexts) {
 		{ expected: ["paused"] },
 	);
 	if (begun.failure) return;
-	// A receipt that needs a revision completes only with its commit: a refused commit (a stop, a narrowing) is sent
-	// again with the same operation key and receipt until it lands, as the runtime does.
 	const units = [{ op: "write", path: `load/work/${runRow.handle}/w${round}.md`, file: sealed.value.file }];
-	// A run never ends with its receipt unresolved: the retries outlast the load's clock, for at most 30 s.
 	let committed = await commit("commit", runRow, key, units, receipt);
 	for (let attempt = 0; committed.failure && attempt < 120; attempt += 1) {
 		await sleep(250);
@@ -478,7 +399,6 @@ async function write(runRow, round, gcTexts) {
 		unresolved += 1;
 		return;
 	}
-	// The completion too, until it lands (a stop refuses it while it lasts).
 	for (let attempt = 0; attempt < 120; attempt += 1) {
 		const completed = await call(
 			"receipt-complete",
@@ -494,7 +414,6 @@ async function write(runRow, round, gcTexts) {
 	unresolved += 1;
 }
 
-/** A folder of 20 files, then its subtree deleted as the agent saw it. */
 async function subtree(runRow, round) {
 	const sealed = await seal(runRow, `Subtree file of run ${runRow.n}.\n`, "subtree-upload");
 	if (sealed.failure || sealed.value?.state !== "sealed") return;
@@ -509,7 +428,6 @@ async function subtree(runRow, round) {
 	]);
 }
 
-/** The stop's two phases and a resume: the pause commits first, then the drain waits out the effects in flight. */
 async function stopper() {
 	while (running()) {
 		await sleep(options.stopEvery * 1000);
@@ -535,7 +453,6 @@ async function stopper() {
 	}
 }
 
-/** Narrowing under load: one agent at a time gets read on load/restricted, then loses it. */
 async function aclClient(runs, restrictedId) {
 	while (running()) {
 		const target = pick(runs);
@@ -550,9 +467,14 @@ async function aclClient(runs, restrictedId) {
 			PATH_DEADLINE,
 			{ expected: ["busy"] },
 		);
-		// A grant whose commit failed may still have committed? No: a failed call rolled back. Count only committed ones.
 		if (granted.failure || !granted.value?.grantId) continue;
-		const entry = { grantBegan, granted: granted.sample.endedAt, revokeBegan: Number.POSITIVE_INFINITY, revoked: Number.POSITIVE_INFINITY };
+		const entry = {
+			grantBegan,
+			granted: granted.sample.endedAt,
+			revokeBegan: Number.POSITIVE_INFINITY,
+			revoked: Number.POSITIVE_INFINITY,
+			revokeFailed: false,
+		};
 		history.push(entry);
 		await sleep(300);
 		for (let attempt = 0; attempt < 20; attempt += 1) {
@@ -571,13 +493,11 @@ async function aclClient(runs, restrictedId) {
 			}
 			await sleep(100);
 		}
-		if (entry.revoked === Number.POSITIVE_INFINITY && !running()) entry.revoked = performance.now();
+		if (entry.revoked === Number.POSITIVE_INFINITY) entry.revokeFailed = true;
 		await sleep(200);
 	}
 }
 
-/** A restricted read leaks when it found the file although no grant of its agent could have been live while it ran:
- * its [statement began, ended] overlaps no [grant began, revoke committed] window. */
 function leaks() {
 	let count = 0;
 	for (const probe of restrictedReads) {
@@ -587,8 +507,8 @@ function leaks() {
 	}
 	return count;
 }
-/** Grants whose revoke never landed (twenty tries): their window stays open, so they fail the check. */
-const stuckGrants = () => [...grants.values()].flat().filter((entry) => entry.revoked === Number.POSITIVE_INFINITY).length;
+const stuckGrants = () =>
+	[...grants.values()].flat().filter((entry) => entry.revokeFailed || entry.revoked === Number.POSITIVE_INFINITY).length;
 
 async function wakeAdmitter() {
 	while (running()) {
@@ -605,7 +525,6 @@ async function wakeAdmitter() {
 	}
 }
 
-/** Object GC as the worker and the gateway lane run it: the sweep, the claim, then each object's unlink. */
 async function gc() {
 	while (running()) {
 		await call("gc-sweep", "qorpera_folder_sweep_upload_intents", "select public.qorpera_folder_sweep_upload_intents(20) as value", [], 30_000);
@@ -628,7 +547,6 @@ async function gc() {
 				{ expected: ["lock-timeout"] },
 			);
 			if (begun.failure) continue;
-			// The gateway deletes the NAS file here.
 			const finished = await call(
 				"gc-unlink-finish",
 				"qorpera_folder_gc_unlink_finish",
@@ -644,7 +562,6 @@ async function gc() {
 	}
 }
 
-/** A write elsewhere that points at the company: a row with a foreign key to the profile row (KEY SHARE), held 10 ms. */
 async function foreignKeyInsert() {
 	while (running()) {
 		await call(
@@ -659,7 +576,6 @@ async function foreignKeyInsert() {
 	}
 }
 
-/** The big run: its context fence re-checks its released paths; a re-grant of load/big makes it re-resolve them. */
 async function bigRun(runRow, bigId) {
 	let round = 0;
 	while (running()) {
@@ -679,7 +595,6 @@ async function bigRun(runRow, bigId) {
 	}
 }
 
-/** Function statistics (track_functions = all: SQL functions too), flushed from this backend first. */
 async function functionTimes(client) {
 	await client.query("select pg_stat_force_next_flush()");
 	await client.query("select pg_stat_clear_snapshot()");
@@ -690,7 +605,6 @@ async function functionTimes(client) {
 	return Object.fromEntries(rows.map((row) => [row.funcname, { calls: Number(row.calls), total: row.total_time, self: row.self_time, language: row.lanname }]));
 }
 
-/** Each deadlock the server logged: which call waited for which, and the row the cancelled one waited for, counted. */
 function serverLog() {
 	const log = spawnSync("docker", ["logs", containerName], { encoding: "utf-8", maxBuffer: 512 * 1024 * 1024 });
 	return `${log.stdout}${log.stderr}`.split("\n");
@@ -726,7 +640,6 @@ function deadlockCycles(lines) {
 	}
 	return [...counts.entries()].sort((a, b) => b[1] - a[1]);
 }
-/** Lock waits the server logged (log_lock_waits: each wait past deadlock_timeout, --lock-log-ms), by the waiting statement. */
 function lockWaits(lines) {
 	const counts = new Map();
 	for (let index = 0; index < lines.length; index += 1) {
@@ -746,7 +659,6 @@ function lockWaits(lines) {
 	return [...counts.entries()].sort((a, b) => b[1] - a[1]);
 }
 
-/** Where each statement the 8 s statement timeout cancelled was: the PL/pgSQL frames of its CONTEXT, innermost first. */
 function statementTimeouts(lines) {
 	const counts = new Map();
 	for (let index = 0; index < lines.length; index += 1) {
@@ -765,7 +677,6 @@ function statementTimeouts(lines) {
 	return [...counts.entries()].sort((a, b) => b[1] - a[1]);
 }
 
-/** Statements over 1 s that auto_explain logged, nested ones included: by text (whitespace folded), with the longest. */
 function slowPlans(lines) {
 	const counts = new Map();
 	for (let index = 0; index < lines.length; index += 1) {
@@ -777,7 +688,6 @@ function slowPlans(lines) {
 			if (!/^\t/.test(lines[next])) break;
 			const query = /Query Text: (.*)$/.exec(lines[next]);
 			if (query && !text) text = query[1].replace(/\s+/g, " ").trim().slice(0, 160);
-			// The plan starts at its first costed node; the query text's own continuation lines come before it.
 			else if (plan.length || /\(cost=/.test(lines[next])) plan.push(lines[next].replace(/^\t/, ""));
 		}
 		const entry = counts.get(text) ?? { count: 0, maxMs: 0, plan: [] };
@@ -791,9 +701,6 @@ function slowPlans(lines) {
 	return [...counts.entries()].sort((a, b) => b[1].count - a[1].count);
 }
 
-/** Statements running over 2 s, sampled every 500 ms on a connection of its own: by call and what each waited on (a lock,
- * an I/O or LWLock wait, or none: CPU), with the longest seen. A wait the server's log_lock_waits does not report (I/O,
- * LWLocks, a busy CPU) shows here. */
 const slowStatements = new Map();
 const callName = (query) =>
 	/public\.(qorpera_[a-z0-9_]+)\s*\(/.exec(query)?.[1] ?? /(loadfolder\.[a-z_]+)\s*\(/.exec(query)?.[1] ?? query.trim().slice(0, 40);
@@ -826,7 +733,6 @@ async function holderSampler(port) {
 	}
 }
 async function sampler(port) {
-	// Diagnostics never fail the run: a sampler that cannot connect or loses its connection stops and says so.
 	const client = new pg.Client({ host: "127.0.0.1", port, user: "postgres", password, database });
 	client.on("error", (error) => process.stdout.write(`sampler connection lost: ${error.message}\n`));
 	try {
@@ -949,7 +855,7 @@ try {
 		"--env",
 		`POSTGRES_DB=${database}`,
 		...POSTGRES_LOCALE,
-		...(warm ? ["--entrypoint", "/bin/sh", POSTGRES_IMAGE, "-c", `${WARM_START} "$@"`, "_", ...pgArgs] : [POSTGRES_IMAGE, ...pgArgs]),
+		...(warm ? ["--entrypoint", "/bin/sh", POSTGRES_IMAGE, "-c", WARM_START, "--", ...pgArgs] : [POSTGRES_IMAGE, ...pgArgs]),
 	]);
 	const readyDb = warm ? "postgres" : database;
 	for (let ready = 0, attempt = 0; ready < 2; attempt += 1) {
@@ -958,7 +864,7 @@ try {
 			spawnSync("docker", ["exec", containerName, "pg_isready", "-U", "postgres", "-d", readyDb]).status === 0
 				? ready + 1
 				: 0;
-		spawnSync("sleep", ["0.5"]);
+		if (ready < 2) await sleep(500);
 	}
 	checkLocale(psql(LOCALE_QUERY, { db: readyDb }));
 	const disk = run("docker", ["exec", containerName, "sh", "-c", "df -PT /var/lib/postgresql/data | tail -1"]).trim();
@@ -967,6 +873,7 @@ try {
 	run("docker", ["exec", containerName, "mkdir", "-p", "/qorpera"]);
 	run("docker", ["cp", join(repositoryRoot, "supabase", "migrations"), `${containerName}:/qorpera/migrations`]);
 	run("docker", ["cp", join(repositoryRoot, "supabase", "tests", "bootstrap.sql"), `${containerName}:/qorpera/bootstrap.sql`]);
+	run("docker", ["cp", join(repositoryRoot, "supabase", "tests", PLATFORM_DEFAULTS), `${containerName}:/qorpera/${PLATFORM_DEFAULTS}`]);
 	let fromWarm = 0;
 	if (warm) {
 		psql(`alter role postgres with password '${password}';`, { db: "postgres" });
@@ -980,10 +887,11 @@ try {
 			psql(`drop database if exists ${database} with (force); create database ${database};`, { db: "postgres" });
 		}
 	}
-	const files =
+	const appliedMigrations =
 		fromWarm > 0
 			? migrations.slice(fromWarm).map((name) => `migrations/${name}`)
-			: ["bootstrap.sql", ...migrations.filter((name) => !options.skipped.has(name)).map((name) => `migrations/${name}`)];
+			: migrations.filter((name) => !options.skipped.has(name)).map((name) => `migrations/${name}`);
+	const files = fromWarm > 0 ? appliedMigrations : ["bootstrap.sql", PLATFORM_DEFAULTS, ...appliedMigrations];
 	if (files.length > 0) {
 		psql(`\\o /dev/null\n${sessionPerFile(database, files.map((file) => `/qorpera/${file}`))}`, {
 			options: "-c synchronous_commit=off",
@@ -1013,10 +921,14 @@ try {
 	const loadBegan = psql("select clock_timestamp();").trim();
 	const deadlocksBefore = Number(psql(`select deadlocks from pg_stat_database where datname = '${database}';`).trim());
 
-	pool = new pg.Pool({ host: "127.0.0.1", port: Number(port), user: "postgres", password, database, max: options.pool });
-	// PostgREST's role settings, as the live `authenticator` has them (20260913000100).
-	pool.on("connect", (client) => {
-		client.query("set statement_timeout = '8s'; set lock_timeout = '8s'").catch(() => undefined);
+	pool = new pg.Pool({
+		host: "127.0.0.1",
+		port: Number(port),
+		user: "postgres",
+		password,
+		database,
+		max: options.pool,
+		options: "-c statement_timeout=8000 -c lock_timeout=8000",
 	});
 	statsClient = new pg.Client({ host: "127.0.0.1", port: Number(port), user: "postgres", password, database });
 	await statsClient.connect();
@@ -1036,7 +948,6 @@ try {
 	const seconds = (performance.now() - started) / 1000;
 	await pool.end();
 	pool = undefined;
-	// The pool's connections flushed their statistics as they closed.
 	const loadFunctions = Object.entries(await functionTimes(statsClient))
 		.map(([name, value]) => ({
 			name,
@@ -1051,7 +962,6 @@ try {
 	await statsClient.end();
 	statsClient = undefined;
 
-	// The big run alone: no load, no statement timeout. Each probe is one transaction.
 	const quiet = {};
 	if (bigRow) {
 		const client = new pg.Client({ host: "127.0.0.1", port: Number(port), user: "postgres", password, database });
@@ -1108,8 +1018,6 @@ try {
 				)
 			).rows[0].n,
 		);
-		// A release of up to 10,000 reads (the runtime's cap) with current receipts, then one whose receipts a re-grant
-		// made stale (each path is re-resolved).
 		const releaseSize = Math.min(10_000, options.bigPaths);
 		const entries = async () =>
 			(
@@ -1137,7 +1045,6 @@ try {
 		await client.end();
 	}
 
-	// The folder after the load: every entry's parent folder is there, and every file's bytes (its manifest and chunks).
 	const [missingParents, lostBytes, entries] = psql(`
 		select (select count(*) from public.qorpera_folder_entries e where e.environment_id = '${ENVIRONMENT}' and e.kind <> 'claim'
 				and public.qorpera_folder_parent_path(e.path) is not null
@@ -1155,7 +1062,6 @@ try {
 		psql(`select coalesce(json_object_agg(status, n), '{}') from (select status, count(*) n from public.qorpera_wake_occurrences
 			where profile_id = '${COMPANY}' and created_at >= '${loadBegan}' group by status) x;`),
 	);
-	// The objects the most paths name (entries and path versions), for reading the upload's presence check.
 	const referenced = psql(`select count(distinct x.path) || ' paths name ' || left(x.manifest_sha256, 12) || coalesce(' (' || min(x.path) || ' …)', '')
 		from (select manifest_sha256, path from public.qorpera_folder_entries where environment_id = '${ENVIRONMENT}' and kind = 'file'
 			union all select manifest_sha256, path from public.qorpera_folder_path_versions where environment_id = '${ENVIRONMENT}'
@@ -1176,7 +1082,6 @@ try {
 	const cycles = deadlockCycles(lines);
 	const waits = lockWaits(lines);
 	const timeouts = statementTimeouts(lines);
-	// Only what the load ran: the log before it is the migrations and the fixture.
 	const plans = slowPlans(lines.slice(logLinesBeforeLoad));
 	const { lines: table, summary } = report(seconds);
 	const leaked = leaks();
@@ -1205,8 +1110,6 @@ try {
 	};
 	const drains = stops.map((stop) => stop.drainMs);
 	const all = [...stats.entries()].flatMap(([kind, samples]) => samples.map((sample) => ({ kind, ...sample })));
-	// Unexpected: a failure no call listed as expected. A deadlock, a statement timeout or another failure is never
-	// excused; only GC, whose functions wait at most 2 s for a lock and skip, lists a lock wait that ran out.
 	const unexpected = all.filter((sample) => sample.failure && (!sample.failure.expected || UNEXPECTED.has(sample.failure.name))).length;
 	const slowTools = all.filter((sample) => RUN_KINDS.has(sample.kind) && sample.totalMs > RESULT_FENCE_MS).length;
 	const slowBig = all.filter((sample) => sample.kind.startsWith("big-fence") && sample.totalMs > FENCE_CALL_MS).length;
@@ -1214,7 +1117,7 @@ try {
 	const bigFailed = all.filter((sample) => sample.kind.startsWith("big-fence") && sample.failure && sample.failure.name !== "paused").length;
 
 	process.stdout.write(
-		`Folder core load ${seconds.toFixed(0)} s on one company: ${loadRuns.length} runs${bigRow ? ` + the big run (${options.bigPaths} released paths)` : ""}${options.probeOnly ? " (probe only: no load)" : ""}${options.plain ? `, the runs alone, pace ${options.pace} ms, ${options.parallel} parallel steps a round` : `, stop every ${options.stopEvery} s, ACL, wakes, GC, 2 foreign-key writers`}; pool ${options.pool}, round trip ${options.rtt} ms, statement_timeout 8s, lock_timeout 8s; real disk (${disk.split(/\s+/)[1]}); ${files.length - 1} migrations ${migrateSeconds.toFixed(0)} s, setup ${setupSeconds.toFixed(0)} s${options.skipped.size ? `; without ${[...options.skipped].join(", ")}` : ""}\n`,
+		`Folder core load ${seconds.toFixed(0)} s on one company: ${loadRuns.length} runs${bigRow ? ` + the big run (${options.bigPaths} released paths)` : ""}${options.probeOnly ? " (probe only: no load)" : ""}${options.plain ? `, the runs alone, pace ${options.pace} ms, ${options.parallel} parallel steps a round` : `, stop every ${options.stopEvery} s, ACL, wakes, GC, 2 foreign-key writers`}; pool ${options.pool}, round trip ${options.rtt} ms, statement_timeout 8s, lock_timeout 8s; real disk (${disk.split(/\s+/)[1]}); ${appliedMigrations.length} migrations ${migrateSeconds.toFixed(0)} s, setup ${setupSeconds.toFixed(0)} s${options.skipped.size ? `; without ${[...options.skipped].join(", ")}` : ""}\n`,
 	);
 	process.stdout.write(`${table.join("\n")}\n`);
 	process.stdout.write(
@@ -1244,7 +1147,6 @@ try {
 	if (plans.length) process.stdout.write("statements over 1 s, nested ones too (auto_explain), by text:\n");
 	for (const [text, entry] of plans.slice(0, 12)) {
 		process.stdout.write(`  ${entry.count} x, up to ${entry.maxMs} ms: ${text}\n`);
-		// The plan of the slowest, for the load's own calls (not the fixture's setup).
 		if (/qorpera_profile_objects|upload_intent|object_readable|path_versions/.test(entry.plan.join(" ")) || /^select coalesce\(jsonb_agg\(p\.sha256/.test(text))
 			for (const line of entry.plan) process.stdout.write(`      ${line}\n`);
 	}
@@ -1297,7 +1199,6 @@ try {
 		bigRow && quiet.fenceAfterRegrantMs > FENCE_CALL_MS
 			? `the big run's context fence after a re-grant took ${quiet.fenceAfterRegrantMs} ms alone (target ${FENCE_CALL_MS} ms)`
 			: "",
-		// C1e's target for the re-resolution itself (the coordinator's, 3 Oct): under 1 s at 25,000 paths.
 		bigRow && quiet.readSetCheckAfterRegrantMs > 1000
 			? `one read-set check after a re-grant took ${quiet.readSetCheckAfterRegrantMs} ms alone (target 1,000 ms)`
 			: "",

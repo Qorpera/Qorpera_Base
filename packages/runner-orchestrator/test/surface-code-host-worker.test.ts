@@ -3116,4 +3116,180 @@ describe("SurfaceCodeHostWorker discarded session worktree cleanup", () => {
 		registerAlreadyLive = false;
 		failMode = "none";
 	});
+
+	it("re-enqueues yielded peer syncs with bounded backoff, coalesces by branch, logs overflow, and reports lease renewal errors", async () => {
+		const f = await createCodeHostFixture();
+		const profileId = randomUUID();
+		const environmentId = randomUUID();
+		const surfaceId = randomUUID();
+		const sessionA = randomUUID();
+		const sessionB = randomUUID();
+		const sessionC = randomUUID();
+		const workerA = randomUUID();
+		const workerB = randomUUID();
+		const workerC = randomUUID();
+		const changeA = randomUUID();
+		const changeB = randomUUID();
+		const changeC = randomUUID();
+
+		await addCodeWorktree(f.job, { repository: f.repository, workerId: workerA, baseSha: f.baseSha });
+		await addCodeWorktree(f.job, { repository: f.repository, workerId: workerB, baseSha: f.baseSha });
+		await addCodeWorktree(f.job, { repository: f.repository, workerId: workerC, baseSha: f.baseSha });
+		const wtA = join(f.code, "worktrees", workerA);
+		const wtB = join(f.code, "worktrees", workerB);
+		const wtC = join(f.code, "worktrees", workerC);
+		await writeFile(join(wtA, "hero.html"), "<h1>Hero</h1>\n");
+		await f.git(wtA, "add", "hero.html");
+		await f.git(wtA, "commit", "-m", "Add hero");
+		const shaA = await f.git(wtA, "rev-parse", "HEAD");
+
+		await writeFile(join(wtB, "footer.html"), "<footer>Footer</footer>\n");
+		await f.git(wtB, "add", "footer.html");
+		await f.git(wtB, "commit", "-m", "Add footer");
+		const shaB = await f.git(wtB, "rev-parse", "HEAD");
+
+		await writeFile(join(wtC, "nav.html"), "<nav>Nav</nav>\n");
+		await f.git(wtC, "add", "nav.html");
+		await f.git(wtC, "commit", "-m", "Add nav");
+		const shaC = await f.git(wtC, "rev-parse", "HEAD");
+
+		const events: Record<string, unknown>[] = [];
+		const rebasedSessions: string[] = [];
+		let yieldableCalls = 0;
+		let claimed = false;
+		const worker = new SurfaceCodeHostWorker({
+			yieldRetryDelaysMs: [],
+			peerSyncYieldBackoffMs: [5, 10],
+			maxPendingPeerSyncsPerCompany: 1,
+			leaseRenewIntervalMs: 50,
+			report: (ev) => events.push(ev),
+			control: {
+				async call(method: SurfaceCodeHostRpc, args: Record<string, unknown>): Promise<unknown> {
+					if (method === "qorpera_surface_renew_lease") {
+						throw new Error("LEASE_RPC_TRANSIENT");
+					}
+					if (method === "qorpera_surface_claim_pending_jobs_for_lane") {
+						if (claimed) return { sessions: [], previews: [], merges: [], publishes: [], cleanups: [] };
+						claimed = true;
+						return {
+							sessions: [],
+							previews: [],
+							publishes: [],
+							cleanups: [],
+							merges: [
+								{
+									jobId: randomUUID(),
+									kind: "land_change",
+									surfaceId,
+									sessionId: sessionA,
+									profileId,
+									environmentId,
+									leaseToken: randomUUID(),
+									sourceKind: "code_repo",
+									repositoryKey: "thetaband/website",
+									folderRoot: null,
+									expectMainSha: f.baseSha,
+									sessionWorkerId: workerA,
+									sessionState: "ready",
+									sessionHasActiveChat: false,
+									payload: { changeIds: [changeA] },
+									approvedChanges: [
+										{
+											changeId: changeA,
+											kind: "git_range",
+											parentSha: f.baseSha,
+											headSha: shaA,
+											title: "Add hero",
+											summary: "",
+											patchManifest: null,
+											affectedPaths: ["hero.html"],
+										},
+									],
+									siblingRemainingChanges: [],
+									peerSessions: [
+										{
+											sessionId: sessionB,
+											workerId: workerB,
+											sessionState: "ready",
+											sessionHasActiveChat: false,
+											remainingChanges: [
+												{ changeId: changeB, parentSha: f.baseSha, headSha: shaB, title: "Add footer" },
+											],
+										},
+										{
+											sessionId: sessionB,
+											workerId: workerB,
+											sessionState: "ready",
+											sessionHasActiveChat: false,
+											remainingChanges: [
+												{ changeId: changeB, parentSha: f.baseSha, headSha: shaB, title: "Add footer" },
+											],
+										},
+										{
+											sessionId: sessionC,
+											workerId: workerC,
+											sessionState: "ready",
+											sessionHasActiveChat: false,
+											remainingChanges: [
+												{ changeId: changeC, parentSha: f.baseSha, headSha: shaC, title: "Add nav" },
+											],
+										},
+									],
+								},
+							],
+						};
+					}
+					if (method === "qorpera_surface_complete_merge") {
+						await new Promise((resolve) => setTimeout(resolve, 75));
+						return { jobId: args.p_job_id, status: args.p_status };
+					}
+					if (method === "qorpera_surface_update_rebased_changes") {
+						rebasedSessions.push(String(args.p_session_id));
+						return { updated: 1, sessionId: args.p_session_id };
+					}
+					return { renewed: true };
+				},
+			},
+			hosts: {
+				async run(_companyId, _envId, _signal, fn, options) {
+					if (options?.yields) {
+						yieldableCalls += 1;
+						if (yieldableCalls === 1) {
+							throw new CodeHostJobFailure("CODE_HOST_JOB_YIELDED", "busy");
+						}
+					}
+					return fn(f.job, undefined as never);
+				},
+			},
+		});
+
+		const pass = await worker.pass(new AbortController().signal);
+		expect(pass).toEqual({ previews: 0, merges: 1, publishes: 0, cleanups: 0, failed: 0 });
+		await worker.drainBackgroundPeerSyncs();
+
+		expect(events).toContainEqual(
+			expect.objectContaining({
+				event: "surface-code-host-peer-sync-queue-overflow",
+				droppedSessionId: sessionB,
+				cap: 1,
+			}),
+		);
+		expect(events).toContainEqual(
+			expect.objectContaining({
+				event: "surface-code-host-peer-sync-yielded",
+				sessionId: sessionC,
+				attempt: 1,
+				requeued: true,
+			}),
+		);
+		expect(events).toContainEqual(
+			expect.objectContaining({
+				event: "surface-code-host-lease-renew-failed",
+				kind: "job",
+				error: "LEASE_RPC_TRANSIENT",
+			}),
+		);
+		expect(yieldableCalls).toBe(2);
+		expect(rebasedSessions).toEqual([sessionC]);
+	}, 20_000);
 });

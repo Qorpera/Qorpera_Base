@@ -3,11 +3,36 @@ import { open, realpath } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { systemdCredentialMetadataIsSafe } from "../../packages/runtime/src/systemd-credential.ts";
 
-/** Credential filenames are selected by reviewed service configuration only. */
+export type CodingServiceCredentialPrefix =
+	| "qorpera-coding-"
+	| "qorpera-coding-peer-"
+	| "qorpera-coding-repository-"
+	| "qorpera-web-"
+	| "qorpera-data-";
+
+const CODING_SERVICE_CREDENTIAL_SUFFIX = /^[a-z0-9-]{1,80}$/;
+
+export function isValidCodingServiceCredentialName(
+	name: unknown,
+	allowedPrefixes: readonly CodingServiceCredentialPrefix[] = ["qorpera-coding-", "qorpera-web-", "qorpera-data-"],
+	maxSuffixLength = 80,
+): name is string {
+	if (typeof name !== "string") return false;
+	for (const prefix of allowedPrefixes) {
+		if (!name.startsWith(prefix)) continue;
+		const suffix = name.slice(prefix.length);
+		return suffix.length >= 1 && suffix.length <= maxSuffixLength && CODING_SERVICE_CREDENTIAL_SUFFIX.test(suffix);
+	}
+	return false;
+}
+
 export async function readCodingServiceCredential(directory: string, name: string): Promise<string> {
-	// WHY: Reviewed executor config includes both qorpera-coding-* and webHosting qorpera-web-* systemd credentials.
-	if (!/^qorpera-(?:coding|web)-[a-z0-9-]{1,80}$/.test(name) || resolve(directory) !== directory ||
-		await realpath(directory) !== directory) throw new Error("CODING_CREDENTIAL_PATH_INVALID");
+	if (
+		!isValidCodingServiceCredentialName(name) ||
+		resolve(directory) !== directory ||
+		(await realpath(directory)) !== directory
+	)
+		throw new Error("CODING_CREDENTIAL_PATH_INVALID");
 	const file = await open(join(directory, name), constants.O_RDONLY | constants.O_NOFOLLOW);
 	let bytes: Buffer | undefined;
 	try {

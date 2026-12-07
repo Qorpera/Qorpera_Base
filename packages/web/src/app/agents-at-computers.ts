@@ -1,41 +1,47 @@
 import { CloudRpcError } from "../cloud/client.ts";
 import type { ScreensInUse } from "../cloud/screens-in-use.ts";
 
-/* Which of the company's agents use their desktop computers now (migration 20260930742000; Jonas, 13 Nov 2026: the
- * computer's window shows by itself in the agent's thread, and its figure in the rail shows it "like it's gaming").
- *
- * The database says it: an agent's own screen call within its window, on a running machine no member holds privately.
- * This page reads that list when the company opens, when a `machines` hint comes (the database sends one at every new
- * stretch of an agent's use), when the page comes back, and once more at the end of an entry's window, where the entry
- * goes unless the read finds a newer call. So while nobody uses a computer nothing is read, and while someone does, about
- * one read a minute. The window's length is the database's alone: each entry carries its end. */
-
 export interface AgentAtComputer {
 	machineId: string;
-	/** When this stretch of use began (the database's time): a new value is a new stretch. */
 	since: string;
-	/** The end of the entry, on this page's clock (ms). */
 	until: number;
 }
 
-/** By staff agent id. */
 export type AgentsAtComputers = Readonly<Record<string, AgentAtComputer>>;
 
-/** How long after an entry's end the list is read again (the database's clock and this page's may differ a little). */
 export const READ_PAST_END_MS = 1000;
-/** A burst of `machines` hints is one read. */
 export const HINT_SETTLE_MS = 300;
-/** After a failed read, the next try: then twice as long each time, up to RETRY_MAX_MS, until a read answers. A read
- * that fails never ends the watch: an agent may still be at its computer, and its stretch sends no new hint. */
 export const RETRY_MS = 15_000;
 export const RETRY_MAX_MS = 60_000;
+const UNTIL_JITTER_TOLERANCE_MS = 1000;
+
+function sameAtComputers(prev: AgentsAtComputers, next: AgentsAtComputers): boolean {
+	let prevCount = 0;
+	for (const id in prev) {
+		if (!Object.hasOwn(prev, id)) continue;
+		prevCount += 1;
+		if (!Object.hasOwn(next, id)) return false;
+		const left = prev[id]!;
+		const right = next[id]!;
+		if (
+			left.machineId !== right.machineId ||
+			left.since !== right.since ||
+			Math.abs(left.until - right.until) >= UNTIL_JITTER_TOLERANCE_MS
+		) {
+			return false;
+		}
+	}
+	let nextCount = 0;
+	for (const id in next) {
+		if (Object.hasOwn(next, id)) nextCount += 1;
+	}
+	return prevCount === nextCount;
+}
 
 export interface AtComputerWatchOptions {
 	read(): Promise<ScreensInUse>;
 	onChange(agents: AgentsAtComputers): void;
-	/** The cloud has no such list (before 20260930742000): nothing is shown, and nothing is read again. */
 	onUnavailable(): void;
-	/** A read now would be for nobody (a hidden tab with live hints): it waits for the page's return. */
 	resting?(): boolean;
 	now?(): number;
 }
@@ -46,7 +52,6 @@ export class AtComputerWatch {
 	#timer: ReturnType<typeof setTimeout> | undefined;
 	#hint: ReturnType<typeof setTimeout> | undefined;
 	#reading = false;
-	/** Reads that failed in a row. */
 	#failures = 0;
 	#again = false;
 	#owed = false;
@@ -81,7 +86,6 @@ export class AtComputerWatch {
 		return this.#options.now?.() ?? Date.now();
 	}
 
-	/** Reads the list now (one read at a time; a call meanwhile reads once more after it). */
 	read(): void {
 		if (this.#done || this.#paused) return;
 		if (this.#options.resting?.()) {
@@ -119,7 +123,6 @@ export class AtComputerWatch {
 		);
 	}
 
-	/** A `machines` hint: an agent may have begun a stretch. */
 	hinted(): void {
 		if (this.#done || this.#paused || this.#hint) return;
 		this.#hint = setTimeout(() => {
@@ -128,7 +131,6 @@ export class AtComputerWatch {
 		}, HINT_SETTLE_MS);
 	}
 
-	/** The page is shown again: a read it skipped while hidden is made now. */
 	returned(): void {
 		if (!this.#paused && this.#owed) this.read();
 	}
@@ -142,13 +144,11 @@ export class AtComputerWatch {
 
 	#take(answer: ScreensInUse): void {
 		const now = this.#now();
-		// The database's clock against this page's: each end is placed on this page's clock.
 		const offset = Date.parse(answer.now) - now;
 		const agents: Record<string, AgentAtComputer> = {};
 		for (const screen of answer.screens) {
 			const until = Date.parse(screen.until) - offset;
 			if (!(until > now)) continue;
-			// An agent at two computers: the one it used last.
 			const known = agents[screen.staffAgentId];
 			if (known && known.until >= until) continue;
 			agents[screen.staffAgentId] = { machineId: screen.machineId, since: screen.since, until };
@@ -156,21 +156,24 @@ export class AtComputerWatch {
 		this.#set(agents);
 	}
 
-	/** Entries past their end go. */
 	#expire(): void {
 		const now = this.#now();
-		const kept = Object.fromEntries(Object.entries(this.#agents).filter(([, agent]) => agent.until > now));
-		if (Object.keys(kept).length !== Object.keys(this.#agents).length) this.#set(kept);
+		const kept: Record<string, AgentAtComputer> = {};
+		let dropped = false;
+		for (const [id, agent] of Object.entries(this.#agents)) {
+			if (agent.until > now) kept[id] = agent;
+			else dropped = true;
+		}
+		if (dropped) this.#set(kept);
 	}
 
 	#set(agents: AgentsAtComputers): void {
-		if (JSON.stringify(agents) === JSON.stringify(this.#agents)) return;
+		const unchanged = sameAtComputers(this.#agents, agents);
 		this.#agents = agents;
+		if (unchanged) return;
 		this.#options.onChange(agents);
 	}
 
-	/** The next read: a coalesced call at once, else at the soonest entry's end or after `retry` (a failed read's),
-	 * whichever is first, else none (a read answered and nobody is at a computer). */
 	#next(retry?: number): void {
 		clearTimeout(this.#timer);
 		this.#timer = undefined;
@@ -180,8 +183,14 @@ export class AtComputerWatch {
 			this.read();
 			return;
 		}
-		const ends = Object.values(this.#agents).map((agent) => agent.until);
-		const end = ends.length ? Math.max(0, Math.min(...ends) - this.#now()) + READ_PAST_END_MS : undefined;
+		let minEnd = Number.POSITIVE_INFINITY;
+		for (const id in this.#agents) {
+			if (Object.hasOwn(this.#agents, id)) {
+				const until = this.#agents[id]!.until;
+				if (until < minEnd) minEnd = until;
+			}
+		}
+		const end = Number.isFinite(minEnd) ? Math.max(0, minEnd - this.#now()) + READ_PAST_END_MS : undefined;
 		const wait = end === undefined ? retry : retry === undefined ? end : Math.min(end, retry);
 		if (wait === undefined) return;
 		this.#timer = setTimeout(() => {

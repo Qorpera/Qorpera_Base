@@ -1161,6 +1161,7 @@ async fn reaper_fails_closed_on_activity_error_and_already_running_wake_blocks_s
 
 struct ControlledDriver {
     running: Arc<Mutex<HashMap<String, (u16, tokio::task::JoinHandle<()>)>>>,
+    reserved_listeners: Arc<Mutex<HashMap<u16, std::net::TcpListener>>>,
     frozen: Arc<Mutex<HashSet<String>>>,
     forced_port_by_dep: Arc<Mutex<HashMap<String, u16>>>,
     freeze_entered: Arc<Notify>,
@@ -1176,6 +1177,7 @@ impl ControlledDriver {
     fn new() -> Self {
         Self {
             running: Arc::new(Mutex::new(HashMap::new())),
+            reserved_listeners: Arc::new(Mutex::new(HashMap::new())),
             frozen: Arc::new(Mutex::new(HashSet::new())),
             forced_port_by_dep: Arc::new(Mutex::new(HashMap::new())),
             freeze_entered: Arc::new(Notify::new()),
@@ -1188,10 +1190,21 @@ impl ControlledDriver {
         }
     }
 
-    async fn spawn_health_listener(port: u16) -> Result<tokio::task::JoinHandle<()>, String> {
-        let listener = TcpListener::bind(("127.0.0.1", port))
-            .await
-            .map_err(|e| format!("bind_{port}: {e}"))?;
+    async fn spawn_health_listener(
+        port: u16,
+        reserved: Option<std::net::TcpListener>,
+    ) -> Result<tokio::task::JoinHandle<()>, String> {
+        let listener = match reserved {
+            Some(std_listener) => {
+                std_listener
+                    .set_nonblocking(true)
+                    .map_err(|e| format!("bind_{port}: {e}"))?;
+                TcpListener::from_std(std_listener).map_err(|e| format!("bind_{port}: {e}"))?
+            }
+            None => TcpListener::bind(("127.0.0.1", port))
+                .await
+                .map_err(|e| format!("bind_{port}: {e}"))?,
+        };
         Ok(tokio::spawn(async move {
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else {
@@ -1212,7 +1225,9 @@ impl ControlledDriver {
 impl AppRuntimeDriver for ControlledDriver {
     fn allocate_port(&self) -> Result<u16, String> {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
-        Ok(listener.local_addr().map_err(|e| e.to_string())?.port())
+        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        self.reserved_listeners.lock().unwrap().insert(port, listener);
+        Ok(port)
     }
 
     fn start(
@@ -1221,13 +1236,15 @@ impl AppRuntimeDriver for ControlledDriver {
         _logs: Arc<LogRingBuffer>,
     ) -> BoxFuture<'_, Result<AppInstanceHandle, String>> {
         let running = Arc::clone(&self.running);
+        let reserved_listeners = Arc::clone(&self.reserved_listeners);
         let frozen = Arc::clone(&self.frozen);
         let forced = Arc::clone(&self.forced_port_by_dep);
         Box::pin(async move {
             let forced_port = forced.lock().unwrap().remove(&spec.deployment_id);
             let port = forced_port.unwrap_or(spec.port);
             if forced_port.is_none() {
-                let handle = Self::spawn_health_listener(port).await?;
+                let reserved = reserved_listeners.lock().unwrap().remove(&port);
+                let handle = Self::spawn_health_listener(port, reserved).await?;
                 if let Some((_, old)) = running.lock().unwrap().insert(spec.deployment_id.clone(), (port, handle)) {
                     old.abort();
                 }
@@ -2682,6 +2699,512 @@ async fn wake_refused_by_budget_keeps_container_frozen_and_port_reserved() {
     manager.shutdown_all().await;
     srv_task.abort();
     let _ = std::fs::remove_file(&sock_path);
+}
+
+#[tokio::test]
+async fn cancelled_wake_leader_does_not_abort_shared_wake_or_fail_concurrent_waiter() {
+    struct SlowStartDriver {
+        inner: ControlledDriver,
+        start_entered: Arc<Notify>,
+        start_release: Arc<Notify>,
+    }
+
+    impl AppRuntimeDriver for SlowStartDriver {
+        fn allocate_port(&self) -> Result<u16, String> {
+            self.inner.allocate_port()
+        }
+
+        fn start(
+            &self,
+            spec: AppLaunchSpec,
+            logs: Arc<LogRingBuffer>,
+        ) -> BoxFuture<'_, Result<AppInstanceHandle, String>> {
+            let entered = Arc::clone(&self.start_entered);
+            let release = Arc::clone(&self.start_release);
+            Box::pin(async move {
+                entered.notify_waiters();
+                release.notified().await;
+                self.inner.start(spec, logs).await
+            })
+        }
+
+        fn stop(&self, deployment_id: &str) -> BoxFuture<'_, Result<(), String>> {
+            self.inner.stop(deployment_id)
+        }
+
+        fn delete(&self, deployment_id: &str) -> BoxFuture<'_, Result<(), String>> {
+            self.inner.delete(deployment_id)
+        }
+
+        fn is_running(&self, deployment_id: &str) -> BoxFuture<'_, bool> {
+            self.inner.is_running(deployment_id)
+        }
+    }
+
+    let driver = Arc::new(SlowStartDriver {
+        inner: ControlledDriver::new(),
+        start_entered: Arc::new(Notify::new()),
+        start_release: Arc::new(Notify::new()),
+    });
+    let logs = Arc::new(LogRingBuffer::new(64, 16 * 1024));
+    let manager = Arc::new(AppLifecycleManager::new(
+        Arc::clone(&driver) as Arc<dyn AppRuntimeDriver>,
+        logs,
+        Duration::from_secs(2),
+        Duration::ZERO,
+    ));
+
+    let spec = mock_deploy_request("dep-cancel-wake", "site-cancel-wake");
+    let entered = driver.start_entered.notified();
+    let mgr1 = Arc::clone(&manager);
+    let spec1 = spec.clone();
+    let leader_task = tokio::spawn(async move { mgr1.wake_detailed("dep-cancel-wake", Some(spec1)).await });
+    entered.await;
+
+    let mgr2 = Arc::clone(&manager);
+    let waiter_task = tokio::spawn(async move { mgr2.wake_detailed("dep-cancel-wake", None).await });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    leader_task.abort();
+    let _ = leader_task.await;
+
+    driver.start_release.notify_waiters();
+    let outcome = waiter_task.await.unwrap().expect("waiter must succeed even after leader cancels");
+    assert_eq!(outcome.mode, WakeMode::ColdStart);
+    assert_eq!(
+        manager.status("dep-cancel-wake").unwrap().state,
+        InstanceState::Running
+    );
+    assert!(driver.is_running("dep-cancel-wake").await);
+
+    manager.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn blue_green_drain_skips_delete_when_previous_deployment_is_repromoted() {
+    let driver = Arc::new(ControlledDriver::new());
+    let logs = Arc::new(LogRingBuffer::new(64, 16 * 1024));
+    let manager = Arc::new(AppLifecycleManager::new(
+        Arc::clone(&driver) as Arc<dyn AppRuntimeDriver>,
+        logs,
+        Duration::from_secs(2),
+        Duration::from_millis(120),
+    ));
+
+    manager
+        .deploy_blue_green(mock_deploy_request("dep-roll-1", "site-roll"))
+        .await
+        .unwrap();
+    manager
+        .deploy_blue_green(mock_deploy_request("dep-roll-2", "site-roll"))
+        .await
+        .unwrap();
+    manager
+        .deploy_blue_green(mock_deploy_request("dep-roll-1", "site-roll"))
+        .await
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    assert_eq!(
+        manager.active_deployment_for_site("site-roll").as_deref(),
+        Some("dep-roll-1")
+    );
+    assert_eq!(
+        manager.status("dep-roll-1").unwrap().state,
+        InstanceState::Running
+    );
+    assert!(driver.is_running("dep-roll-1").await);
+    assert!(
+        !driver
+            .deleted_ids
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|id| id == "dep-roll-1"),
+        "re-promoted deployment must not be deleted by stale drain task"
+    );
+
+    manager.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn reaper_detects_new_traffic_even_when_router_clock_lags_app_host() {
+    let driver = Arc::new(ControlledDriver::new());
+    let logs = Arc::new(LogRingBuffer::new(64, 16 * 1024));
+    let manager = Arc::new(AppLifecycleManager::new(
+        Arc::clone(&driver) as Arc<dyn AppRuntimeDriver>,
+        logs,
+        Duration::from_secs(2),
+        Duration::ZERO,
+    ));
+    let status = manager
+        .deploy_blue_green(mock_deploy_request("dep-skew", "site-skew"))
+        .await
+        .unwrap();
+    let upstream_addr = status.upstream_addr.clone().unwrap();
+
+    let activity_calls = Arc::new(AtomicUsize::new(0));
+    let upstream_updates: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let router_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let router_addr = router_listener.local_addr().unwrap();
+    let calls_ref = Arc::clone(&activity_calls);
+    let updates_ref = Arc::clone(&upstream_updates);
+    let router_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = router_listener.accept().await else {
+                break;
+            };
+            let c_ref = Arc::clone(&calls_ref);
+            let u_ref = Arc::clone(&updates_ref);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
+                    let c = Arc::clone(&c_ref);
+                    let u = Arc::clone(&u_ref);
+                    async move {
+                        let path = req.uri().path().to_string();
+                        let bytes = req
+                            .into_body()
+                            .collect()
+                            .await
+                            .map(|b| b.to_bytes())
+                            .unwrap_or_default();
+                        if path == "/_internal/metrics/activity" {
+                            let n = c.fetch_add(1, Ordering::SeqCst);
+                            let ts = if n == 0 { 1000u64 } else { 1500u64 };
+                            let body =
+                                serde_json::json!({ "deployments": { "dep-skew": ts } }).to_string();
+                            return Ok::<_, hyper::Error>(
+                                http::Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "application/json")
+                                    .body(Full::new(Bytes::from(body)))
+                                    .unwrap(),
+                            );
+                        }
+                        if path == "/_internal/deployments/dep-skew/upstream" {
+                            let val: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                            let addr = val["upstream_addr"].as_str().map(|s| s.to_string());
+                            u.lock().unwrap().push(addr);
+                            return Ok::<_, hyper::Error>(
+                                http::Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Full::new(Bytes::from_static(b"{\"ok\":true}")))
+                                    .unwrap(),
+                            );
+                        }
+                        Ok::<_, hyper::Error>(
+                            http::Response::builder()
+                                .status(StatusCode::NOT_FOUND)
+                                .body(Full::new(Bytes::new()))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(io, svc)
+                    .await;
+            });
+        }
+    });
+
+    let reaped = reap_once_with_router(&manager, &format!("http://{router_addr}"), "secret")
+        .await
+        .unwrap();
+    assert!(reaped.is_empty(), "active app with lagged router clock must not be frozen");
+    assert_eq!(
+        manager.status("dep-skew").unwrap().state,
+        InstanceState::Running
+    );
+    assert_eq!(
+        *upstream_updates.lock().unwrap(),
+        vec![None, Some(upstream_addr)]
+    );
+
+    router_task.abort();
+    manager.shutdown_all().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn lxd_driver_reuses_unix_keepalive_pool_and_cleans_up_failed_start() {
+    use http::Response;
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let deleted_names = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sock_path = PathBuf::from(format!("/tmp/qlxd-pool-cleanup-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&sock_path);
+    let unix_listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+    let accepts_srv = Arc::clone(&accepts);
+    let deleted_srv = Arc::clone(&deleted_names);
+    let srv_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = unix_listener.accept().await else {
+                break;
+            };
+            accepts_srv.fetch_add(1, Ordering::SeqCst);
+            let del = Arc::clone(&deleted_srv);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                    let del = Arc::clone(&del);
+                    async move {
+                        let method = req.method().clone();
+                        let path = req.uri().path().to_string();
+                        let _ = req.into_body().collect().await;
+                        let reply = |code: StatusCode, v: serde_json::Value| {
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(code)
+                                    .header("content-type", "application/json")
+                                    .body(Full::new(Bytes::from(v.to_string())))
+                                    .unwrap(),
+                            )
+                        };
+                        if method == Method::GET && path.ends_with("/state") {
+                            return reply(
+                                StatusCode::OK,
+                                serde_json::json!({
+                                    "type": "sync",
+                                    "status_code": 200,
+                                    "metadata": { "status": "Running" }
+                                }),
+                            );
+                        }
+                        if method == Method::GET && path.starts_with("/1.0/instances/") {
+                            return reply(
+                                StatusCode::NOT_FOUND,
+                                serde_json::json!({ "type": "error", "status_code": 404, "error": "not found" }),
+                            );
+                        }
+                        if method == Method::POST && path == "/1.0/instances" {
+                            return reply(
+                                StatusCode::OK,
+                                serde_json::json!({ "type": "sync", "status_code": 200, "metadata": {} }),
+                            );
+                        }
+                        if method == Method::PUT && path.ends_with("/state") {
+                            return reply(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                serde_json::json!({ "type": "error", "status_code": 500, "error": "boom" }),
+                            );
+                        }
+                        if method == Method::DELETE && path.starts_with("/1.0/instances/") {
+                            let name = path.trim_start_matches("/1.0/instances/").to_string();
+                            del.lock().unwrap().push(name);
+                            return reply(
+                                StatusCode::OK,
+                                serde_json::json!({ "type": "sync", "status_code": 200, "metadata": {} }),
+                            );
+                        }
+                        reply(
+                            StatusCode::NOT_FOUND,
+                            serde_json::json!({ "type": "error", "status_code": 404, "error": "not found" }),
+                        )
+                    }
+                });
+                let _ = http1::Builder::new().serve_connection(io, svc).await;
+            });
+        }
+    });
+
+    let driver = LxdAppDriver::with_socket_path(
+        "qorpera-web-apps".to_string(),
+        "qorpera-web-apps-egress".to_string(),
+        "127.0.0.1".to_string(),
+        sock_path.clone(),
+    );
+    for _ in 0..5 {
+        assert!(driver.is_running("dep-pooled").await);
+    }
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        1,
+        "sequential LXD calls must reuse persistent Unix keepalive connection"
+    );
+
+    let logs = Arc::new(LogRingBuffer::new(16, 4096));
+    let err = driver
+        .start(
+            AppLaunchSpec {
+                deployment_id: "dep-start-fail".to_string(),
+                site_id: "site-start-fail".to_string(),
+                oci_image_ref: Some("a".repeat(64)),
+                command: None,
+                port: 41234,
+                health_path: "/".to_string(),
+                memory_mb: 256,
+                vcpu_limit: 1.0,
+                pids_limit: 128,
+                env: HashMap::new(),
+            },
+            logs,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.contains("boom"), "got {err}");
+    assert_eq!(
+        *deleted_names.lock().unwrap(),
+        vec!["qapp-dep-start-fail".to_string()]
+    );
+
+    srv_task.abort();
+    let _ = std::fs::remove_file(&sock_path);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn oci_import_rejects_corrupted_layer_digest_before_caching() {
+    use http::Response;
+    use hyper::body::Incoming;
+    use hyper::service::service_fn;
+    use qorpera_app_host::oci::{ensure_oci_image_imported, sha256_hex, OciImportConfig, OciImportLocks};
+
+    let tmp_root = std::env::temp_dir().join(format!(
+        "qorpera-oci-tamper-{}-{}",
+        std::process::id(),
+        Instant::now().elapsed().as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_root).unwrap();
+    let init_bin = tmp_root.join("init");
+    std::fs::write(&init_bin, b"INIT").unwrap();
+
+    let cfg_bytes = serde_json::to_vec(&serde_json::json!({
+        "config": { "Cmd": ["/bin/sh"] }
+    }))
+    .unwrap();
+    let cfg_digest = format!("sha256:{}", sha256_hex(&cfg_bytes));
+    let expected_layer_digest = format!("sha256:{}", sha256_hex(b"expected-layer-bytes"));
+    let manifest_bytes = serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "config": { "digest": cfg_digest, "size": cfg_bytes.len() },
+        "layers": [{ "digest": expected_layer_digest, "size": 20 }]
+    }))
+    .unwrap();
+    let manifest_digest = format!("sha256:{}", sha256_hex(&manifest_bytes));
+
+    let reg_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let reg_addr = reg_listener.local_addr().unwrap();
+    let reg_task = {
+        let mb = Bytes::from(manifest_bytes);
+        let md = manifest_digest.clone();
+        let cb = Bytes::from(cfg_bytes);
+        let cd = cfg_digest.clone();
+        let ld = expected_layer_digest.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = reg_listener.accept().await {
+                let io = TokioIo::new(stream);
+                let mb = mb.clone();
+                let md = md.clone();
+                let cb = cb.clone();
+                let cd = cd.clone();
+                let ld = ld.clone();
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let path = req.uri().path().to_string();
+                        let mb = mb.clone();
+                        let md = md.clone();
+                        let cb = cb.clone();
+                        let cd = cd.clone();
+                        let ld = ld.clone();
+                        async move {
+                            if path == format!("/v2/apps/demo/manifests/{md}") {
+                                return Ok::<_, hyper::Error>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("docker-content-digest", md)
+                                        .body(Full::new(mb))
+                                        .unwrap(),
+                                );
+                            }
+                            if path == format!("/v2/apps/demo/blobs/{cd}") {
+                                return Ok(Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Full::new(cb))
+                                    .unwrap());
+                            }
+                            if path == format!("/v2/apps/demo/blobs/{ld}") {
+                                return Ok(Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Full::new(Bytes::from_static(b"TAMPERED-LAYER-BYTES")))
+                                    .unwrap());
+                            }
+                            Ok(Response::builder()
+                                .status(StatusCode::NOT_FOUND)
+                                .body(Full::new(Bytes::new()))
+                                .unwrap())
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(io, svc)
+                        .await;
+                });
+            }
+        })
+    };
+
+    let sock_path = tmp_root.join("lxd.sock");
+    let lxd_listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+    let upload_hits = Arc::new(AtomicUsize::new(0));
+    let lxd_task = {
+        let upload_hits = Arc::clone(&upload_hits);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = lxd_listener.accept().await {
+                let io = TokioIo::new(stream);
+                let hits = Arc::clone(&upload_hits);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let method = req.method().clone();
+                        let path = req.uri().path().to_string();
+                        let hits = Arc::clone(&hits);
+                        async move {
+                            let _ = req.into_body().collect().await;
+                            if method == Method::POST && path == "/1.0/images" {
+                                hits.fetch_add(1, Ordering::SeqCst);
+                            }
+                            Ok::<_, hyper::Error>(
+                                Response::builder()
+                                    .status(StatusCode::NOT_FOUND)
+                                    .header("content-type", "application/json")
+                                    .body(Full::new(Bytes::from_static(
+                                        b"{\"type\":\"error\",\"status_code\":404,\"error\":\"not found\"}",
+                                    )))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(io, svc)
+                        .await;
+                });
+            }
+        })
+    };
+
+    let locks = OciImportLocks::new();
+    let cfg = OciImportConfig {
+        staging_dir: tmp_root.join("staging"),
+        init_binary_path: init_bin,
+        registry_auth_header: None,
+    };
+    let err = ensure_oci_image_imported(
+        &sock_path,
+        "qorpera-web-apps",
+        &format!("http://{reg_addr}"),
+        &format!("apps/demo@{manifest_digest}"),
+        &cfg,
+        &locks,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("oci_layer_digest_mismatch"), "got {err}");
+    assert_eq!(upload_hits.load(Ordering::SeqCst), 0);
+
+    reg_task.abort();
+    lxd_task.abort();
+    let _ = std::fs::remove_dir_all(&tmp_root);
 }
 
 #[tokio::test]

@@ -1,7 +1,5 @@
 import { APP_ICONS_FOLDER } from "@qorpera/cloud-client/app-icons";
 import {
-	isSurfaceOptionGroupKey,
-	isUuid,
 	type JsonValue,
 	type StudioBinaryRef,
 	SURFACE_LAYOUT_PATH,
@@ -16,6 +14,7 @@ import {
 	type CloudToolContext,
 	CloudToolRefusal,
 	cloudToolJsonText,
+	relayControlRefusal,
 } from "./cloud-native-tool-boundary.ts";
 import {
 	CLOUD_PICTURE_MS,
@@ -28,6 +27,7 @@ import {
 	MAX_CLOUD_PICTURE_PROMPT_BYTES,
 } from "./cloud-picture-channel.ts";
 import type { CloudRuntimeToolOperation } from "./cloud-runtime-observability.ts";
+import { parseSurfaceChangeMetaArgs, resolveChangeTitleAndSummary } from "./cloud-surface-shared.ts";
 import type { SurfacePatchSessionTracker, SurfacePatchToolPort } from "./cloud-surface-tools.ts";
 import { fitsOneResult } from "./cloud-worker-tools.ts";
 
@@ -142,6 +142,14 @@ function studioPictureRefusal(error: unknown): never {
 }
 
 export function createStudioPictureTool(options: StudioPictureToolOptions): CloudNativeTool {
+	interface ResolvedPictureCall {
+		readonly args: StudioPictureArgs;
+		readonly targetChangeId: string | null;
+		readonly title: string;
+		readonly summary: string;
+	}
+	const parsedCalls = new WeakMap<object, ResolvedPictureCall>();
+
 	const parseArgs = (value: unknown): StudioPictureArgs => {
 		const allowed = [
 			"path",
@@ -175,92 +183,24 @@ export function createStudioPictureTool(options: StudioPictureToolOptions): Clou
 				`prompt must be plain text of 1 to ${MAX_CLOUD_PICTURE_PROMPT_BYTES} bytes (line breaks allowed)`,
 			);
 		}
-		const title =
-			rec.title === undefined
-				? undefined
-				: typeof rec.title === "string" &&
-						rec.title.trim().length > 0 &&
-						rec.title.trim().length <= SURFACE_MAX_CHANGE_TITLE_CHARS
-					? rec.title.trim()
-					: null;
-		if (title === null) {
-			throw new CloudToolArgumentRefusal(`title must be 1..${SURFACE_MAX_CHANGE_TITLE_CHARS} characters`);
-		}
-		const summary =
-			rec.summary === undefined
-				? undefined
-				: typeof rec.summary === "string" &&
-						rec.summary.trim().length > 0 &&
-						rec.summary.trim().length <= SURFACE_MAX_CHANGE_SUMMARY_CHARS
-					? rec.summary.trim()
-					: null;
-		if (summary === null) {
-			throw new CloudToolArgumentRefusal(`summary must be 1..${SURFACE_MAX_CHANGE_SUMMARY_CHARS} characters`);
-		}
-		const changeId =
-			rec.changeId === undefined
-				? undefined
-				: typeof rec.changeId === "string" && isUuid(rec.changeId.trim())
-					? rec.changeId.trim().toLowerCase()
-					: null;
-		if (changeId === null) {
-			throw new CloudToolArgumentRefusal("changeId must be a valid UUID");
-		}
-		const createNew = rec.createNew === undefined ? false : typeof rec.createNew === "boolean" ? rec.createNew : null;
-		if (createNew === null) {
-			throw new CloudToolArgumentRefusal("createNew must be a boolean");
-		}
-		if (changeId && createNew) {
-			throw new CloudToolArgumentRefusal(
-				"Pass either changeId to update an existing change in place or createNew: true to add a separate new change, not both.",
-			);
-		}
-		const optionGroup =
-			rec.optionGroup === undefined
-				? undefined
-				: typeof rec.optionGroup === "string" && isSurfaceOptionGroupKey(rec.optionGroup.trim())
-					? rec.optionGroup.trim()
-					: null;
-		if (optionGroup === null) {
-			throw new CloudToolArgumentRefusal("optionGroup must be a lowercase slug");
-		}
-		const optionGroupTitle =
-			rec.optionGroupTitle === undefined
-				? undefined
-				: typeof rec.optionGroupTitle === "string" &&
-						rec.optionGroupTitle.trim().length > 0 &&
-						rec.optionGroupTitle.trim().length <= SURFACE_MAX_OPTION_GROUP_TITLE_CHARS
-					? rec.optionGroupTitle.trim()
-					: null;
-		if (optionGroupTitle === null) {
-			throw new CloudToolArgumentRefusal(
-				`optionGroupTitle must be 1..${SURFACE_MAX_OPTION_GROUP_TITLE_CHARS} characters`,
-			);
-		}
-		if (optionGroupTitle && !optionGroup) {
-			throw new CloudToolArgumentRefusal("optionGroupTitle requires optionGroup");
-		}
-		return {
-			path: relPath,
-			prompt,
-			...(title !== undefined ? { title } : {}),
-			...(summary !== undefined ? { summary } : {}),
-			...(changeId ? { changeId } : {}),
-			createNew,
-			...(optionGroup ? { optionGroup } : {}),
-			...(optionGroupTitle ? { optionGroupTitle } : {}),
-		};
+		const meta = parseSurfaceChangeMetaArgs(rec);
+		return { path: relPath, prompt, ...meta };
 	};
 
-	const resolveTitleAndSummary = (
-		args: StudioPictureArgs,
-		targetChangeId: string | null,
-	): { readonly title: string; readonly summary: string } => {
-		const existing = targetChangeId ? options.patchTracker?.getChangeMeta(targetChangeId) : undefined;
-		return {
-			title: args.title ?? existing?.title ?? readablePictureTitle(args.path),
-			summary: args.summary ?? existing?.summary ?? "Added a generated visual for Preview.",
-		};
+	const resolveCall = (value: unknown): ResolvedPictureCall => {
+		const args = parseArgs(value);
+		const targetChangeId = options.patchTracker
+			? options.patchTracker.resolveTargetChangeId({
+					explicitChangeId: args.changeId ?? null,
+					createNew: args.createNew,
+					optionGroup: args.optionGroup ?? null,
+				})
+			: (args.changeId ?? null);
+		const { title, summary } = resolveChangeTitleAndSummary(args, targetChangeId, options.patchTracker, {
+			title: readablePictureTitle(args.path),
+			summary: "Added a generated visual for Preview.",
+		});
+		return { args, targetChangeId, title, summary };
 	};
 
 	return {
@@ -326,36 +266,23 @@ export function createStudioPictureTool(options: StudioPictureToolOptions): Clou
 			},
 		},
 		parseArguments(value) {
-			const args = parseArgs(value);
-			const targetChangeId = options.patchTracker
-				? options.patchTracker.resolveTargetChangeId({
-						explicitChangeId: args.changeId ?? null,
-						createNew: args.createNew,
-						optionGroup: args.optionGroup ?? null,
-					})
-				: (args.changeId ?? null);
-			const { title, summary } = resolveTitleAndSummary(args, targetChangeId);
-			return {
-				path: args.path,
-				prompt: args.prompt,
-				title,
-				summary,
-				...(targetChangeId ? { changeId: targetChangeId } : {}),
-				...(args.createNew ? { createNew: true } : {}),
-				...(args.optionGroup ? { optionGroup: args.optionGroup } : {}),
-				...(args.optionGroupTitle ? { optionGroupTitle: args.optionGroupTitle } : {}),
+			const resolved = resolveCall(value);
+			const out: Record<string, JsonValue> = {
+				path: resolved.args.path,
+				prompt: resolved.args.prompt,
+				title: resolved.title,
+				summary: resolved.summary,
+				...(resolved.targetChangeId ? { changeId: resolved.targetChangeId } : {}),
+				...(resolved.args.createNew ? { createNew: true } : {}),
+				...(resolved.args.optionGroup ? { optionGroup: resolved.args.optionGroup } : {}),
+				...(resolved.args.optionGroupTitle ? { optionGroupTitle: resolved.args.optionGroupTitle } : {}),
 			};
+			parsedCalls.set(out, resolved);
+			return out;
 		},
 		async execute(rawArgs, context: CloudToolContext) {
-			const args = parseArgs(rawArgs);
-			const targetChangeId = options.patchTracker
-				? options.patchTracker.resolveTargetChangeId({
-						explicitChangeId: args.changeId ?? null,
-						createNew: args.createNew,
-						optionGroup: args.optionGroup ?? null,
-					})
-				: (args.changeId ?? null);
-			const { title, summary } = resolveTitleAndSummary(args, targetChangeId);
+			const { args, targetChangeId, title, summary } =
+				(rawArgs && typeof rawArgs === "object" ? parsedCalls.get(rawArgs) : undefined) ?? resolveCall(rawArgs);
 			context.observation?.update({ inputBytes: Buffer.byteLength(args.prompt) });
 			let made: CloudPictureMade;
 			try {
@@ -368,7 +295,9 @@ export function createStudioPictureTool(options: StudioPictureToolOptions): Clou
 			}
 			let view: FolderImageView;
 			try {
-				view = await oneImageAtATime(context.signal, async () => folderImageView(made.png));
+				view = await oneImageAtATime(context.signal, async () =>
+					folderImageView(made.png, { fastPathValidPng: true }),
+				);
 			} catch (error) {
 				if (!(error instanceof FolderImageRefusal)) throw error;
 				return studioPictureRefusal(new CloudPictureFailure("invalid"));
@@ -384,20 +313,25 @@ export function createStudioPictureTool(options: StudioPictureToolOptions): Clou
 				mediaType: ref.mediaType,
 			};
 			const ops = [{ op: "write_file" as const, path: args.path, file: closedRef }];
-			const staged = await options.surfacePatch.stageSurfacePatch(
-				options.sessionId,
-				{
-					title,
-					summary,
-					ops,
-					notePaths: [],
-					finishSession: false,
-					...(targetChangeId ? { changeId: targetChangeId } : {}),
-					...(args.optionGroup ? { optionGroup: args.optionGroup } : {}),
-					...(args.optionGroupTitle ? { optionGroupTitle: args.optionGroupTitle } : {}),
-				},
-				context,
-			);
+			let staged: { readonly changeId: string; readonly seq: number };
+			try {
+				staged = await options.surfacePatch.stageSurfacePatch(
+					options.sessionId,
+					{
+						title,
+						summary,
+						ops,
+						notePaths: [],
+						finishSession: false,
+						...(targetChangeId ? { changeId: targetChangeId } : {}),
+						...(args.optionGroup ? { optionGroup: args.optionGroup } : {}),
+						...(args.optionGroupTitle ? { optionGroupTitle: args.optionGroupTitle } : {}),
+					},
+					context,
+				);
+			} catch (error) {
+				relayControlRefusal(error);
+			}
 			options.patchTracker?.recordStaged({
 				targetChangeId,
 				resultChangeId: staged.changeId,

@@ -3,31 +3,34 @@ use crate::blob_store::{
     BlobRangeRead, BlobRead, BlobStore, ContentEncoding, PutOutcome,
 };
 use crate::dns_verify::{default_dns_servers, verify_domains_once};
-use crate::postgres_sync::connect_postgres_client;
+use crate::postgres_sync::{DbClientSlot, DEFAULT_DB_RECONNECT_BACKOFF};
 use crate::proxy::{
-    connect_upstream_websocket, finish_upstream_websocket, full_body, is_websocket_upgrade,
-    proxy_buffered_request, proxy_empty_request, proxy_http_or_ws, rewrite_csp_frame_ancestors,
-    ActivityTracker, BoxBody, PooledProxyClient, ProxyError, WakeCoordinator, WakeRequest,
-    WsLimiter, DEFAULT_WS_ACTIVITY_HEARTBEAT, DEFAULT_WS_IDLE_TIMEOUT, MAX_ACTIVE_WS_CONNS,
-    MAX_ACTIVE_WS_PER_DEPLOYMENT, MAX_ACTIVE_WS_PER_IP,
+    apply_preview_framing_to_headers, full_body, is_websocket_upgrade, proxy_buffered_request,
+    proxy_http_or_ws, proxy_retry_request, ActivityTracker, BoxBody, PooledProxyClient, ProxyError,
+    WakeCoordinator, WakeRequest, WsLimiter, DEFAULT_WS_ACTIVITY_HEARTBEAT,
+    DEFAULT_WS_IDLE_TIMEOUT, MAX_ACTIVE_WS_CONNS, MAX_ACTIVE_WS_PER_DEPLOYMENT,
+    MAX_ACTIVE_WS_PER_IP,
 };
 use crate::ratelimit::RateLimiter;
 use crate::routes::{
-    apply_compiled_custom_headers, matching_custom_headers, normalize_host_cow, resolve_static_path,
-    CompiledHeaderRule, DeploymentKind, DeploymentRecord, EdgeSnapshot, HostScope, ManifestFile,
-    ResolvedHost, RouteTable, SharedRoutes, SiteRecord, StaticResolution,
+    apply_compiled_custom_headers, is_reserved_platform_path, normalize_host_cow,
+    resolve_static_path, CompiledHeaderRule, DeploymentKind, DeploymentRecord, EdgeSnapshot,
+    HostScope, ManifestFile, ResolvedHost, RouteTable, SharedRoutes, SiteRecord, StaticResolution,
 };
 use crate::security::{
-    check_cross_site_write, constant_time_eq, extract_client_ip_cow, frame_ancestors_csp,
+    check_cross_site_write, constant_time_eq, extract_client_ip_parts, frame_ancestors_csp,
     inject_preview_banner, inject_preview_inspector_with_tag, is_content_hashed_preview_asset,
-    parse_cookie, prefers_danish, render_almost_ready_page, render_app_unavailable_page,
-    render_not_found_page, render_not_live_page, render_password_page,
-    render_preview_inspector_script, render_takedown_page, sanitize_next_path,
-    sanitize_redirect_location, sign_preview_cookie, sign_session_cookie,
+    is_trusted_peer, parse_cookie, prefers_danish, render_almost_ready_page,
+    render_app_unavailable_page, render_not_found_page, render_not_live_page,
+    render_password_page, render_preview_inspector_script, render_takedown_page,
+    sanitize_next_path, sanitize_redirect_location, sign_preview_cookie, sign_session_cookie,
     sign_surface_preview_cookie, verify_preview_cookie, verify_session_cookie,
     verify_surface_preview_cookie, HSTS_HEADER, INSPECTOR_PATH, SITE_SESSION_COOKIE,
 };
 use crate::telemetry::AppTelemetryTracker;
+use crate::trace::{
+    append_server_timing, resolve_incoming, stamp_trace_id, TraceContext, TRACEPARENT_HEADER,
+};
 use bytes::Bytes;
 use http::{HeaderName, HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Limited};
@@ -62,10 +65,10 @@ const MAX_INTERNAL_CONNS: usize = 256;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const AUTH_DB_TIMEOUT: Duration = Duration::from_secs(5);
-const DB_RECONNECT_BACKOFF: Duration = Duration::from_secs(2);
 const DB_FILE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_DB_FILE_BYTES: usize = 10 * 1024 * 1024;
 const MAX_CONCURRENT_DB_FILE_FETCHES: usize = 4;
+const ACCEPT_RESOURCE_BACKOFF: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone)]
 pub struct RedeemedTicket {
@@ -106,83 +109,6 @@ pub trait EdgeAuthBackend: Send + Sync {
     }
 }
 
-struct DbClientState<T> {
-    client: Option<Arc<T>>,
-    last_failure: Option<Instant>,
-}
-
-impl<T> Default for DbClientState<T> {
-    fn default() -> Self {
-        Self {
-            client: None,
-            last_failure: None,
-        }
-    }
-}
-
-struct DbClientSlot<T> {
-    inner: tokio::sync::Mutex<DbClientState<T>>,
-    backoff: Duration,
-}
-
-impl<T> DbClientSlot<T> {
-    fn new(backoff: Duration) -> Self {
-        Self {
-            inner: tokio::sync::Mutex::new(DbClientState::default()),
-            backoff,
-        }
-    }
-
-    async fn get_or_connect<F, Fut>(
-        &self,
-        deadline: Duration,
-        is_open: impl Fn(&T) -> bool,
-        connect: F,
-    ) -> Option<Arc<T>>
-    where
-        F: FnOnce(Duration) -> Fut,
-        Fut: Future<Output = Option<T>>,
-    {
-        let start = Instant::now();
-        // WHY: Bound mutex wait plus connect within one deadline and fail fast during backoff so PG outages never build a k*5s serial queue.
-        let mut guard = tokio::time::timeout(deadline, self.inner.lock()).await.ok()?;
-        if let Some(ref c) = guard.client {
-            if is_open(c) {
-                return Some(Arc::clone(c));
-            }
-        }
-        if guard.last_failure.is_some_and(|at| at.elapsed() < self.backoff) {
-            return None;
-        }
-        let remaining = deadline.checked_sub(start.elapsed())?;
-        if remaining.is_zero() {
-            return None;
-        }
-        match connect(remaining).await {
-            Some(client) => {
-                guard.last_failure = None;
-                let arc = Arc::new(client);
-                guard.client = Some(Arc::clone(&arc));
-                Some(arc)
-            }
-            None => {
-                guard.client = None;
-                guard.last_failure = Some(Instant::now());
-                None
-            }
-        }
-    }
-
-    async fn clear_if_same(&self, failed: &Arc<T>, timeout: Duration) {
-        let Ok(mut guard) = tokio::time::timeout(timeout, self.inner.lock()).await else {
-            return;
-        };
-        if guard.client.as_ref().is_some_and(|c| Arc::ptr_eq(c, failed)) {
-            guard.client = None;
-        }
-    }
-}
-
 pub struct PostgresAuthBackend {
     database_url: String,
     client: Arc<DbClientSlot<tokio_postgres::Client>>,
@@ -193,8 +119,8 @@ impl PostgresAuthBackend {
     pub fn new(database_url: String) -> Self {
         Self {
             database_url,
-            client: Arc::new(DbClientSlot::new(DB_RECONNECT_BACKOFF)),
-            files_client: Arc::new(DbClientSlot::new(DB_RECONNECT_BACKOFF)),
+            client: Arc::new(DbClientSlot::new(DEFAULT_DB_RECONNECT_BACKOFF)),
+            files_client: Arc::new(DbClientSlot::new(DEFAULT_DB_RECONNECT_BACKOFF)),
         }
     }
 
@@ -202,12 +128,7 @@ impl PostgresAuthBackend {
         db_url: &str,
         slot: &DbClientSlot<tokio_postgres::Client>,
     ) -> Option<Arc<tokio_postgres::Client>> {
-        slot.get_or_connect(
-            AUTH_DB_TIMEOUT,
-            |c| !c.is_closed(),
-            |remaining| async move { connect_postgres_client(db_url, remaining).await.ok() },
-        )
-        .await
+        slot.get_postgres_client(db_url, AUTH_DB_TIMEOUT).await
     }
 
     async fn clear_client_if_same(
@@ -501,12 +422,28 @@ impl InspectorAsset {
     }
 }
 
+fn preview_enc_bit(enc: ContentEncoding) -> u8 {
+    match enc {
+        ContentEncoding::Identity => 1 << 0,
+        ContentEncoding::Gzip => 1 << 1,
+        ContentEncoding::Brotli => 1 << 2,
+        ContentEncoding::Zstd => 1 << 3,
+    }
+}
+
+enum PreviewCacheLookup {
+    Hit(Bytes),
+    NegativeHit,
+    Miss,
+}
+
 #[derive(Default)]
 struct CachedPreviewHtml {
     raw: Option<Bytes>,
     brotli: Option<Bytes>,
     zstd: Option<Bytes>,
     gzip: Option<Bytes>,
+    probed_mask: u8,
     accounted_bytes: usize,
 }
 
@@ -519,21 +456,29 @@ impl CachedPreviewHtml {
             + self.gzip.as_ref().map_or(0, Bytes::len);
     }
 
-    fn get(&self, enc: ContentEncoding) -> Option<Bytes> {
-        match enc {
+    fn lookup(&self, enc: ContentEncoding) -> PreviewCacheLookup {
+        if (self.probed_mask & preview_enc_bit(enc)) == 0 {
+            return PreviewCacheLookup::Miss;
+        }
+        let found = match enc {
             ContentEncoding::Identity => self.raw.clone(),
             ContentEncoding::Brotli => self.brotli.clone(),
             ContentEncoding::Zstd => self.zstd.clone(),
             ContentEncoding::Gzip => self.gzip.clone(),
+        };
+        match found {
+            Some(bytes) => PreviewCacheLookup::Hit(bytes),
+            None => PreviewCacheLookup::NegativeHit,
         }
     }
 
-    fn set(&mut self, enc: ContentEncoding, bytes: Bytes) {
+    fn set(&mut self, enc: ContentEncoding, bytes: Option<Bytes>) {
+        self.probed_mask |= preview_enc_bit(enc);
         match enc {
-            ContentEncoding::Identity => self.raw = Some(bytes),
-            ContentEncoding::Brotli => self.brotli = Some(bytes),
-            ContentEncoding::Zstd => self.zstd = Some(bytes),
-            ContentEncoding::Gzip => self.gzip = Some(bytes),
+            ContentEncoding::Identity => self.raw = bytes,
+            ContentEncoding::Brotli => self.brotli = bytes,
+            ContentEncoding::Zstd => self.zstd = bytes,
+            ContentEncoding::Gzip => self.gzip = bytes,
         }
         self.recalc();
     }
@@ -570,31 +515,46 @@ impl PreviewHtmlCache {
         }
     }
 
-    fn get(&self, sha256: &str, enc: ContentEncoding) -> Option<Bytes> {
-        self.inner
-            .lock()
-            .ok()?
-            .map
-            .get(sha256)
-            .and_then(|e| e.get(enc))
+    fn touch_lru(order: &mut VecDeque<String>, sha256: &str) {
+        if let Some(pos) = order.iter().position(|k| k == sha256) {
+            if let Some(key) = order.remove(pos) {
+                order.push_back(key);
+            }
+        } else {
+            order.push_back(sha256.to_string());
+        }
     }
 
-    fn put(&self, sha256: &str, enc: ContentEncoding, bytes: Bytes) {
-        if bytes.len() > PREVIEW_HTML_CACHE_ENTRY_MAX_BYTES {
+    fn lookup(&self, sha256: &str, enc: ContentEncoding) -> PreviewCacheLookup {
+        let Ok(mut g) = self.inner.lock() else {
+            return PreviewCacheLookup::Miss;
+        };
+        let result = match g.map.get(sha256) {
+            Some(entry) => entry.lookup(enc),
+            None => PreviewCacheLookup::Miss,
+        };
+        if !matches!(result, PreviewCacheLookup::Miss) {
+            Self::touch_lru(&mut g.order, sha256);
+        }
+        result
+    }
+
+    fn put(&self, sha256: &str, enc: ContentEncoding, bytes: Option<Bytes>) {
+        if bytes
+            .as_ref()
+            .is_some_and(|b| b.len() > PREVIEW_HTML_CACHE_ENTRY_MAX_BYTES)
+        {
             return;
         }
         let Ok(mut g) = self.inner.lock() else {
             return;
         };
         let prev_size = g.map.get(sha256).map_or(0, |e| e.accounted_bytes);
-        let is_new = !g.map.contains_key(sha256);
         let entry = g.map.entry(sha256.to_string()).or_default();
         entry.set(enc, bytes);
         let next_size = entry.accounted_bytes;
         g.total_bytes = g.total_bytes.saturating_sub(prev_size) + next_size;
-        if is_new {
-            g.order.push_back(sha256.to_string());
-        }
+        Self::touch_lru(&mut g.order, sha256);
         while g.total_bytes > self.max_bytes {
             let Some(oldest) = g.order.pop_front() else {
                 break;
@@ -692,7 +652,7 @@ impl RouterState {
             ws_heartbeat_interval: DEFAULT_WS_ACTIVITY_HEARTBEAT,
             ws_idle_timeout: DEFAULT_WS_IDLE_TIMEOUT,
             body_read_timeout: BODY_READ_TIMEOUT,
-            db_slot: Arc::new(DbClientSlot::new(DB_RECONNECT_BACKOFF)),
+            db_slot: Arc::new(DbClientSlot::new(DEFAULT_DB_RECONNECT_BACKOFF)),
             db_file_fetches: Arc::new(Semaphore::new(MAX_CONCURRENT_DB_FILE_FETCHES)),
             db_file_inflight: Mutex::new(HashMap::new()),
         }
@@ -736,6 +696,32 @@ impl RouterState {
     pub fn with_body_read_timeout(mut self, timeout: Duration) -> Self {
         self.body_read_timeout = timeout;
         self
+    }
+}
+
+fn accept_error_backoff(err: &std::io::Error) -> Option<Duration> {
+    match err.kind() {
+        std::io::ErrorKind::ConnectionRefused
+        | std::io::ErrorKind::ConnectionAborted
+        | std::io::ErrorKind::ConnectionReset
+        | std::io::ErrorKind::BrokenPipe => None,
+        _ => Some(ACCEPT_RESOURCE_BACKOFF),
+    }
+}
+
+async fn sleep_accept_backoff(
+    delay: Duration,
+    shutdown: &mut Option<watch::Receiver<bool>>,
+) -> bool {
+    if let Some(rx) = shutdown.as_mut() {
+        tokio::select! {
+            biased;
+            changed = rx.changed() => !(changed.is_err() || *rx.borrow()),
+            _ = tokio::time::sleep(delay) => true,
+        }
+    } else {
+        tokio::time::sleep(delay).await;
+        true
     }
 }
 
@@ -783,7 +769,7 @@ impl BoundServers {
         let mut pub_shutdown = shutdown.clone();
         let pub_handle = tokio::spawn(async move {
             loop {
-                let (stream, peer) = if let Some(rx) = pub_shutdown.as_mut() {
+                let accepted = if let Some(rx) = pub_shutdown.as_mut() {
                     if *rx.borrow() {
                         break;
                     }
@@ -795,17 +781,20 @@ impl BoundServers {
                             }
                             continue;
                         }
-                        accepted = pub_listener.accept() => {
-                            match accepted {
-                                Ok(pair) => pair,
-                                Err(_) => continue,
-                            }
-                        }
+                        res = pub_listener.accept() => res,
                     }
                 } else {
-                    match pub_listener.accept().await {
-                        Ok(pair) => pair,
-                        Err(_) => continue,
+                    pub_listener.accept().await
+                };
+                let (stream, peer) = match accepted {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        if let Some(delay) = accept_error_backoff(&err) {
+                            if !sleep_accept_backoff(delay, &mut pub_shutdown).await {
+                                break;
+                            }
+                        }
+                        continue;
                     }
                 };
                 let Ok(permit) = Arc::clone(&pub_sem).try_acquire_owned() else {
@@ -842,7 +831,7 @@ impl BoundServers {
         let mut int_shutdown = shutdown;
         let int_handle = tokio::spawn(async move {
             loop {
-                let stream = if let Some(rx) = int_shutdown.as_mut() {
+                let accepted = if let Some(rx) = int_shutdown.as_mut() {
                     if *rx.borrow() {
                         break;
                     }
@@ -854,17 +843,20 @@ impl BoundServers {
                             }
                             continue;
                         }
-                        accepted = int_listener.accept() => {
-                            match accepted {
-                                Ok((stream, _peer)) => stream,
-                                Err(_) => continue,
-                            }
-                        }
+                        res = int_listener.accept() => res,
                     }
                 } else {
-                    match int_listener.accept().await {
-                        Ok((stream, _peer)) => stream,
-                        Err(_) => continue,
+                    int_listener.accept().await
+                };
+                let stream = match accepted {
+                    Ok((stream, _peer)) => stream,
+                    Err(err) => {
+                        if let Some(delay) = accept_error_backoff(&err) {
+                            if !sleep_accept_backoff(delay, &mut int_shutdown).await {
+                                break;
+                            }
+                        }
+                        continue;
                     }
                 };
                 let Ok(permit) = Arc::clone(&int_sem).try_acquire_owned() else {
@@ -932,7 +924,7 @@ fn spawn_public_unix_listener_inner(
     Ok(tokio::spawn(async move {
         let loopback = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
         loop {
-            let stream = if let Some(rx) = shutdown.as_mut() {
+            let accepted = if let Some(rx) = shutdown.as_mut() {
                 if *rx.borrow() {
                     break;
                 }
@@ -944,17 +936,20 @@ fn spawn_public_unix_listener_inner(
                         }
                         continue;
                     }
-                    accepted = listener.accept() => {
-                        match accepted {
-                            Ok((stream, _)) => stream,
-                            Err(_) => continue,
-                        }
-                    }
+                    res = listener.accept() => res,
                 }
             } else {
-                match listener.accept().await {
-                    Ok((stream, _)) => stream,
-                    Err(_) => continue,
+                listener.accept().await
+            };
+            let stream = match accepted {
+                Ok((stream, _)) => stream,
+                Err(err) => {
+                    if let Some(delay) = accept_error_backoff(&err) {
+                        if !sleep_accept_backoff(delay, &mut shutdown).await {
+                            break;
+                        }
+                    }
+                    continue;
                 }
             };
             let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
@@ -1158,6 +1153,19 @@ async fn persist_upstream_to_db(
 }
 
 async fn handle_internal(state: Arc<RouterState>, req: Request<Incoming>) -> Response<BoxBody> {
+    let started = Instant::now();
+    let trace = resolve_incoming(req.headers().get(TRACEPARENT_HEADER).and_then(|v| v.to_str().ok()));
+    let mut res = handle_internal_inner(state, req).await;
+    stamp_trace_id(res.headers_mut(), &trace);
+    append_server_timing(
+        res.headers_mut(),
+        "router_internal",
+        started.elapsed().as_secs_f64() * 1000.0,
+    );
+    res
+}
+
+async fn handle_internal_inner(state: Arc<RouterState>, req: Request<Incoming>) -> Response<BoxBody> {
     let path = req.uri().path().to_string();
     let method = req.method().clone();
 
@@ -1284,7 +1292,6 @@ async fn handle_internal(state: Arc<RouterState>, req: Request<Incoming>) -> Res
         }
     }
 
-    // WHY: Let site blob uploaders check up to 1024 digests per HTTP call instead of N serial HEADs while keeping strict bearer auth and size bounds.
     if method == Method::POST && path == "/_internal/blobs/exists" {
         let bytes = match read_limited_body(
             req.into_body(),
@@ -1420,18 +1427,53 @@ async fn handle_internal(state: Arc<RouterState>, req: Request<Incoming>) -> Res
     text_response(StatusCode::NOT_FOUND, "not found")
 }
 
+fn extract_request_host<'a>(
+    headers: &'a http::HeaderMap,
+    uri: &'a http::Uri,
+    peer_ip: IpAddr,
+    trusted_proxies: &[IpAddr],
+) -> &'a str {
+    let trusted_peer = is_trusted_peer(peer_ip, trusted_proxies);
+    if trusted_peer {
+        headers
+            .get("x-forwarded-host")
+            .or_else(|| headers.get("host"))
+    } else {
+        headers.get("host")
+    }
+    .and_then(|v| v.to_str().ok())
+    .or_else(|| uri.authority().map(|a| a.as_str()))
+    .unwrap_or("")
+}
+
 async fn handle_public(
     state: Arc<RouterState>,
     peer_ip: IpAddr,
-    req: Request<Incoming>,
+    mut req: Request<Incoming>,
 ) -> Response<BoxBody> {
-    let raw_host = req
-        .headers()
-        .get("x-forwarded-host")
-        .or_else(|| req.headers().get("host"))
-        .and_then(|v| v.to_str().ok())
-        .or_else(|| req.uri().authority().map(|a| a.as_str()))
-        .unwrap_or("");
+    let started = Instant::now();
+    let trace = resolve_incoming(req.headers().get(TRACEPARENT_HEADER).and_then(|v| v.to_str().ok()));
+    if let Ok(val) = HeaderValue::from_str(&trace.format_traceparent()) {
+        req.headers_mut()
+            .insert(HeaderName::from_static(TRACEPARENT_HEADER), val);
+    }
+    let mut res = handle_public_inner(state, peer_ip, req, &trace).await;
+    stamp_trace_id(res.headers_mut(), &trace);
+    append_server_timing(
+        res.headers_mut(),
+        "router",
+        started.elapsed().as_secs_f64() * 1000.0,
+    );
+    res
+}
+
+async fn handle_public_inner(
+    state: Arc<RouterState>,
+    peer_ip: IpAddr,
+    req: Request<Incoming>,
+    trace: &TraceContext,
+) -> Response<BoxBody> {
+    let raw_host = extract_request_host(req.headers(), req.uri(), peer_ip, &state.trusted_proxies);
     let Some(host_cow) = normalize_host_cow(raw_host) else {
         return html_response(StatusCode::BAD_REQUEST, render_not_found_page(), true);
     };
@@ -1443,17 +1485,25 @@ async fn handle_public(
             host_owned.as_deref().unwrap_or("")
         }
     };
-    let client_ip_cow = extract_client_ip_cow(req.headers(), peer_ip, &state.trusted_proxies);
-    let client_ip_owned: Option<String>;
-    let client_ip: &str = match client_ip_cow {
+    let client_ip_parts = extract_client_ip_parts(req.headers(), peer_ip, &state.trusted_proxies);
+    let client_ip_raw_owned: Option<String>;
+    let client_ip_raw: &str = match client_ip_parts.raw {
         std::borrow::Cow::Borrowed(s) => s,
         std::borrow::Cow::Owned(s) => {
-            client_ip_owned = Some(s);
-            client_ip_owned.as_deref().unwrap_or("")
+            client_ip_raw_owned = Some(s);
+            client_ip_raw_owned.as_deref().unwrap_or("")
+        }
+    };
+    let client_ip_bucket_owned: Option<String>;
+    let client_ip_bucket: &str = match client_ip_parts.bucket {
+        std::borrow::Cow::Borrowed(s) => s,
+        std::borrow::Cow::Owned(s) => {
+            client_ip_bucket_owned = Some(s);
+            client_ip_bucket_owned.as_deref().unwrap_or("")
         }
     };
 
-    let decision = state.limiter.check_pair(host, client_ip);
+    let decision = state.limiter.check_pair(host, client_ip_bucket);
     if !decision.allowed {
         return Response::builder()
             .status(StatusCode::TOO_MANY_REQUESTS)
@@ -1522,7 +1572,7 @@ async fn handle_public(
 
     if matches!(scope, HostScope::OwnHost | HostScope::PreviewSlot(_)) && is_member_pass_post {
         let host_s = host.to_string();
-        let client_ip_s = client_ip.to_string();
+        let client_ip_s = client_ip_bucket.to_string();
         drop(route_table);
         return handle_member_pass(state, &site, scope, &host_s, &client_ip_s, req).await;
     }
@@ -1592,7 +1642,7 @@ async fn handle_public(
         && req.method() == Method::POST
     {
         let host_s = host.to_string();
-        let ip_s = client_ip.to_string();
+        let ip_s = client_ip_bucket.to_string();
         drop(route_table);
         return handle_unlock(state, &site, &host_s, &ip_s, req).await;
     }
@@ -1690,9 +1740,17 @@ async fn handle_public(
     };
     let deployment = chosen.deployment;
 
-    if matches!(deployment.kind, DeploymentKind::Static | DeploymentKind::Hybrid) {
+    if is_reserved_platform_path(req.uri().path()) {
+        return html_response(StatusCode::NOT_FOUND, render_not_found_page(), true);
+    }
+
+    let try_static = deployment.kind == DeploymentKind::Static
+        || (deployment.kind == DeploymentKind::Hybrid
+            && matches!(*req.method(), Method::GET | Method::HEAD)
+            && !is_websocket_upgrade(req.headers()));
+    if try_static {
         let resolution = resolve_static_path(&deployment.manifest, req.uri().path());
-        match resolution {
+        let static_file_match = match resolution {
             StaticResolution::ReservedPlatformPath => {
                 return html_response(StatusCode::NOT_FOUND, render_not_found_page(), true);
             }
@@ -1700,53 +1758,55 @@ async fn handle_public(
                 let code = StatusCode::from_u16(status).unwrap_or(StatusCode::MOVED_PERMANENTLY);
                 return safe_redirect_response(code, &location, None);
             }
-            StaticResolution::File {
-                path: resolved_path,
+            StaticResolution::File { path, file, status }
+                if deployment.kind == DeploymentKind::Static || status == 200 =>
+            {
+                Some((path, file, status))
+            }
+            StaticResolution::SpaFallback { path, file }
+                if deployment.kind == DeploymentKind::Static =>
+            {
+                Some((path, file, 200))
+            }
+            StaticResolution::NotFound if deployment.kind == DeploymentKind::Static => {
+                let mut res = html_response(StatusCode::NOT_FOUND, render_not_found_page(), !is_public);
+                if let Some(csp) = frame_ancestors {
+                    res.headers_mut()
+                        .insert(HeaderName::from_static("content-security-policy"), csp.clone());
+                }
+                return res;
+            }
+            _ => None,
+        };
+        if let Some((resolved_path, file, status)) = static_file_match {
+            let ct_hdr = route_table.content_type_header(&file.content_type);
+            let etag_hdr = route_table.etag_header(&file.sha256);
+            let custom_headers = route_table.compiled_headers_for(&deployment.id);
+            drop(route_table);
+            if let Some(version_id) = chosen.db_version_id {
+                if matches!(*req.method(), Method::GET | Method::HEAD)
+                    && !ensure_db_blob(&state, &site.id, version_id, resolved_path.as_ref(), file).await
+                {
+                    return text_response(StatusCode::SERVICE_UNAVAILABLE, "blob unavailable");
+                }
+            }
+            return serve_static_file(
+                &state.blobs,
+                &state.inspector_asset,
+                &state.preview_html_cache,
+                custom_headers.as_deref(),
+                resolved_path.as_ref(),
                 file,
+                ct_hdr,
+                etag_hdr,
                 status,
-            } => {
-                if deployment.kind == DeploymentKind::Static || status == 200 {
-                    let ct_hdr = route_table.content_type_header(&file.content_type);
-                    let etag_hdr = route_table.etag_header(&file.sha256);
-                    let compiled_headers = route_table.compiled_headers_for(&deployment.id);
-                    drop(route_table);
-                    if let Some(version_id) = chosen.db_version_id {
-                        if matches!(*req.method(), Method::GET | Method::HEAD)
-                            && !ensure_db_blob(&state, &site.id, version_id, resolved_path.as_ref(), file).await
-                        {
-                            return text_response(StatusCode::SERVICE_UNAVAILABLE, "blob unavailable");
-                        }
-                    }
-                    return serve_static_file(
-                        &state.blobs,
-                        &state.inspector_asset,
-                        &state.preview_html_cache,
-                        &deployment.manifest,
-                        compiled_headers.as_deref(),
-                        resolved_path.as_ref(),
-                        file,
-                        ct_hdr,
-                        etag_hdr,
-                        status,
-                        is_public,
-                        preview_mode,
-                        frame_ancestors,
-                        &site.slug,
-                        &req,
-                    )
-                    .await;
-                }
-            }
-            StaticResolution::NotFound => {
-                if deployment.kind == DeploymentKind::Static {
-                    let mut res = html_response(StatusCode::NOT_FOUND, render_not_found_page(), !is_public);
-                    if let Some(csp) = frame_ancestors {
-                        res.headers_mut()
-                            .insert(HeaderName::from_static("content-security-policy"), csp.clone());
-                    }
-                    return res;
-                }
-            }
+                is_public,
+                preview_mode,
+                frame_ancestors,
+                &site.slug,
+                &req,
+            )
+            .await;
         }
     }
 
@@ -1776,88 +1836,28 @@ async fn handle_public(
         env: deployment.env_spec.clone(),
     };
 
+    let wake_tp = trace.format_traceparent();
+    let mut wake_ms: Option<f64> = None;
     let (upstream, was_cached) = match current_upstream {
         Some(addr) => (addr, true),
-        None => match wake_and_record(&state, wake_deployment()).await {
-            Ok(addr) => (addr, false),
-            Err(_) => {
-                record_telemetry(StatusCode::SERVICE_UNAVAILABLE);
-                return app_unavailable_response(StatusCode::SERVICE_UNAVAILABLE, frame_ancestors);
+        None => {
+            let wake_started = Instant::now();
+            match wake_and_record(&state, wake_deployment(), Some(wake_tp.clone())).await {
+                Ok(addr) => {
+                    wake_ms = Some(wake_started.elapsed().as_secs_f64() * 1000.0);
+                    (addr, false)
+                }
+                Err(_) => {
+                    record_telemetry(StatusCode::SERVICE_UNAVAILABLE);
+                    return app_unavailable_response(StatusCode::SERVICE_UNAVAILABLE, frame_ancestors);
+                }
             }
-        },
+        }
     };
 
     let host_s = host.to_string();
-    let ip_s = client_ip.to_string();
-
-    if was_cached && is_websocket_upgrade(req.headers()) {
-        let conn_res =
-            match connect_upstream_websocket(&upstream, &state.ws_limiter, &deployment.id, &ip_s)
-                .await
-            {
-                Ok(conn) => Ok(conn),
-                Err(ProxyError::ConnectRefused(_) | ProxyError::ConnectFailed(_)) => {
-                    match resolve_stale_upstream(&state, deployment, &upstream, wake_deployment())
-                        .await
-                    {
-                        Ok(new_upstream) => {
-                            connect_upstream_websocket(
-                                &new_upstream,
-                                &state.ws_limiter,
-                                &deployment.id,
-                                &ip_s,
-                            )
-                            .await
-                        }
-                        Err(err) => Err(ProxyError::ConnectFailed(err)),
-                    }
-                }
-                Err(err) => Err(err),
-            };
-        return match conn_res {
-            Ok(conn) => match finish_upstream_websocket(
-                conn,
-                req,
-                &host_s,
-                &ip_s,
-                !is_public,
-                frame_ancestors,
-                &state.activity,
-                &deployment.id,
-                state.ws_heartbeat_interval,
-                state.ws_idle_timeout,
-            )
-            .await
-            {
-                Ok(res) => {
-                    record_telemetry(res.status());
-                    res
-                }
-                Err(ProxyError::Overloaded) => {
-                    record_telemetry(StatusCode::SERVICE_UNAVAILABLE);
-                    text_response(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "too many websocket connections",
-                    )
-                }
-                Err(_) => {
-                    record_telemetry(StatusCode::BAD_GATEWAY);
-                    app_unavailable_response(StatusCode::BAD_GATEWAY, frame_ancestors)
-                }
-            },
-            Err(ProxyError::Overloaded) => {
-                record_telemetry(StatusCode::SERVICE_UNAVAILABLE);
-                text_response(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "too many websocket connections",
-                )
-            }
-            Err(_) => {
-                record_telemetry(StatusCode::BAD_GATEWAY);
-                app_unavailable_response(StatusCode::BAD_GATEWAY, frame_ancestors)
-            }
-        };
-    }
+    let raw_ip_s = client_ip_raw.to_string();
+    let bucket_ip_s = client_ip_bucket.to_string();
 
     let retryable_write = was_cached
         && matches!(
@@ -1895,6 +1895,7 @@ async fn handle_public(
                     return text_response(StatusCode::BAD_REQUEST, "invalid request body");
                 }
             };
+        let proxy_started = Instant::now();
         return match proxy_buffered_request(
             &state.proxy_client,
             &upstream,
@@ -1903,21 +1904,35 @@ async fn handle_public(
             &parts.headers,
             body_bytes.clone(),
             &host_s,
-            &ip_s,
+            &raw_ip_s,
             !is_public,
             frame_ancestors,
         )
         .await
         {
-            Ok(res) => {
+            Ok(mut res) => {
+                append_server_timing(
+                    res.headers_mut(),
+                    "proxy",
+                    proxy_started.elapsed().as_secs_f64() * 1000.0,
+                );
                 record_telemetry(res.status());
                 res
             }
-            Err(ProxyError::ConnectRefused(_)) => {
-                if let Ok(new_upstream) =
-                    resolve_stale_upstream(&state, deployment, &upstream, wake_deployment()).await
+            Err(ProxyError::ConnectRefused { .. }) => {
+                let retry_wake_started = Instant::now();
+                if let Ok(new_upstream) = resolve_stale_upstream(
+                    &state,
+                    deployment,
+                    &upstream,
+                    wake_deployment(),
+                    Some(wake_tp),
+                )
+                .await
                 {
-                    if let Ok(res) = proxy_buffered_request(
+                    let retry_wake_ms = retry_wake_started.elapsed().as_secs_f64() * 1000.0;
+                    let retry_proxy_started = Instant::now();
+                    if let Ok(mut res) = proxy_buffered_request(
                         &state.proxy_client,
                         &new_upstream,
                         parts.method,
@@ -1925,12 +1940,18 @@ async fn handle_public(
                         &parts.headers,
                         body_bytes,
                         &host_s,
-                        &ip_s,
+                        &raw_ip_s,
                         !is_public,
                         frame_ancestors,
                     )
                     .await
                     {
+                        append_server_timing(res.headers_mut(), "wake", retry_wake_ms);
+                        append_server_timing(
+                            res.headers_mut(),
+                            "proxy",
+                            retry_proxy_started.elapsed().as_secs_f64() * 1000.0,
+                        );
                         record_telemetry(res.status());
                         return res;
                     }
@@ -1938,7 +1959,7 @@ async fn handle_public(
                 record_telemetry(StatusCode::BAD_GATEWAY);
                 app_unavailable_response(StatusCode::BAD_GATEWAY, frame_ancestors)
             }
-            Err(ProxyError::ConnectFailed(_)) => {
+            Err(ProxyError::ConnectFailed { .. }) => {
                 state.routes.update(|table| {
                     table.clear_upstream_if_matches(&deployment.id, &upstream);
                 });
@@ -1952,28 +1973,15 @@ async fn handle_public(
         };
     }
 
-    let retry_meta = if was_cached
-        && matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS)
-        && !is_websocket_upgrade(req.headers())
-    {
-        Some((
-            req.method().clone(),
-            req.uri()
-                .path_and_query()
-                .map(|pq| pq.as_str().to_string())
-                .unwrap_or_else(|| "/".to_string()),
-            req.headers().clone(),
-        ))
-    } else {
-        None
-    };
+    let proxy_started = Instant::now();
 
     match proxy_http_or_ws(
         &state.proxy_client,
         &upstream,
         req,
         &host_s,
-        &ip_s,
+        &raw_ip_s,
+        &bucket_ip_s,
         !is_public,
         frame_ancestors,
         &state.ws_limiter,
@@ -1981,10 +1989,19 @@ async fn handle_public(
         &deployment.id,
         state.ws_heartbeat_interval,
         state.ws_idle_timeout,
+        was_cached,
     )
     .await
     {
-        Ok(res) => {
+        Ok(mut res) => {
+            if let Some(w) = wake_ms {
+                append_server_timing(res.headers_mut(), "wake", w);
+            }
+            append_server_timing(
+                res.headers_mut(),
+                "proxy",
+                proxy_started.elapsed().as_secs_f64() * 1000.0,
+            );
             record_telemetry(res.status());
             res
         }
@@ -1995,26 +2012,55 @@ async fn handle_public(
                 "too many websocket connections",
             )
         }
-        Err(ProxyError::ConnectRefused(_) | ProxyError::ConnectFailed(_)) => {
-            if let Some((method, pq, headers)) = retry_meta {
-                if let Ok(new_upstream) =
-                    resolve_stale_upstream(&state, deployment, &upstream, wake_deployment()).await
+        Err(ProxyError::ConnectRefused { retry, .. } | ProxyError::ConnectFailed { retry, .. }) => {
+            if let Some(retry_req) = retry {
+                let retry_wake_started = Instant::now();
+                if let Ok(new_upstream) = resolve_stale_upstream(
+                    &state,
+                    deployment,
+                    &upstream,
+                    wake_deployment(),
+                    Some(wake_tp),
+                )
+                .await
                 {
-                    if let Ok(res) = proxy_empty_request(
+                    let retry_wake_ms = retry_wake_started.elapsed().as_secs_f64() * 1000.0;
+                    let retry_proxy_started = Instant::now();
+                    match proxy_retry_request(
                         &state.proxy_client,
                         &new_upstream,
-                        method,
-                        &pq,
-                        &headers,
+                        *retry_req,
                         &host_s,
-                        &ip_s,
+                        &raw_ip_s,
+                        &bucket_ip_s,
                         !is_public,
                         frame_ancestors,
+                        &state.ws_limiter,
+                        &state.activity,
+                        &deployment.id,
+                        state.ws_heartbeat_interval,
+                        state.ws_idle_timeout,
                     )
                     .await
                     {
-                        record_telemetry(res.status());
-                        return res;
+                        Ok(mut res) => {
+                            append_server_timing(res.headers_mut(), "wake", retry_wake_ms);
+                            append_server_timing(
+                                res.headers_mut(),
+                                "proxy",
+                                retry_proxy_started.elapsed().as_secs_f64() * 1000.0,
+                            );
+                            record_telemetry(res.status());
+                            return res;
+                        }
+                        Err(ProxyError::Overloaded) => {
+                            record_telemetry(StatusCode::SERVICE_UNAVAILABLE);
+                            return text_response(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                "too many websocket connections",
+                            );
+                        }
+                        Err(_) => {}
                     }
                 }
             } else {
@@ -2049,6 +2095,7 @@ async fn resolve_stale_upstream(
     deployment: &DeploymentRecord,
     stale_upstream: &str,
     wake_req: WakeRequest,
+    traceparent: Option<String>,
 ) -> Result<String, String> {
     let existing_replacement = state.routes.update(|table| {
         if table.clear_upstream_if_matches(&deployment.id, stale_upstream) {
@@ -2061,13 +2108,17 @@ async fn resolve_stale_upstream(
     });
     match existing_replacement {
         Some(addr) => Ok(addr),
-        None => wake_and_record(state, wake_req).await,
+        None => wake_and_record(state, wake_req, traceparent).await,
     }
 }
 
-async fn wake_and_record(state: &Arc<RouterState>, req: WakeRequest) -> Result<String, String> {
+async fn wake_and_record(
+    state: &Arc<RouterState>,
+    req: WakeRequest,
+    traceparent: Option<String>,
+) -> Result<String, String> {
     let dep_id = req.deployment_id.clone();
-    let addr = state.waker.wake(req).await?;
+    let addr = state.waker.wake_with_trace(req, traceparent).await?;
     state.routes.update(|table| {
         table.set_upstream_override(dep_id.clone(), Some(addr.clone()));
     });
@@ -2381,15 +2432,20 @@ async fn handle_member_pass(
         if let Some(version_id) = redeemed.version_id.as_deref() {
             if let Some(chosen) = site.deployment_for(scope, Some(version_id)) {
                 if chosen.deployment.kind == DeploymentKind::Static {
-                    if let StaticResolution::File { file, .. } =
-                        resolve_static_path(&chosen.deployment.manifest, &next_path)
-                    {
+                    let warm_file = match resolve_static_path(&chosen.deployment.manifest, &next_path) {
+                        StaticResolution::File { file, .. }
+                        | StaticResolution::SpaFallback { file, .. } => Some(file),
+                        _ => None,
+                    };
+                    if let Some(file) = warm_file {
                         if file.content_type.starts_with("text/html")
                             && file.bytes <= PREVIEW_HTML_CACHE_ENTRY_MAX_BYTES
-                            && state
-                                .preview_html_cache
-                                .get(&file.sha256, ContentEncoding::Brotli)
-                                .is_none()
+                            && matches!(
+                                state
+                                    .preview_html_cache
+                                    .lookup(&file.sha256, ContentEncoding::Brotli),
+                                PreviewCacheLookup::Miss
+                            )
                         {
                             let blobs = Arc::clone(&state.blobs);
                             let cache = Arc::clone(&state.preview_html_cache);
@@ -2403,7 +2459,7 @@ async fn handle_member_pass(
                                     &payload.bytes,
                                     &inject_tag,
                                 ));
-                                cache.put(&sha256, ContentEncoding::Identity, transformed.clone());
+                                cache.put(&sha256, ContentEncoding::Identity, Some(transformed.clone()));
                                 let raw_for_comp = transformed;
                                 let compressed = tokio::task::spawn_blocking(move || {
                                     compress_bytes_for_encoding(&raw_for_comp, ContentEncoding::Brotli)
@@ -2411,9 +2467,7 @@ async fn handle_member_pass(
                                 .await
                                 .ok()
                                 .flatten();
-                                if let Some(comp) = compressed {
-                                    cache.put(&sha256, ContentEncoding::Brotli, comp);
-                                }
+                                cache.put(&sha256, ContentEncoding::Brotli, compressed);
                             });
                         }
                     }
@@ -2579,8 +2633,7 @@ async fn serve_static_file(
     blobs: &BlobStore,
     inspector_asset: &InspectorAsset,
     preview_html_cache: &PreviewHtmlCache,
-    manifest: &crate::routes::SiteManifest,
-    compiled_headers: Option<&[CompiledHeaderRule]>,
+    custom_headers: Option<&[CompiledHeaderRule]>,
     resolved_path: &str,
     file: &crate::routes::ManifestFile,
     content_type_hdr: HeaderValue,
@@ -2622,8 +2675,7 @@ async fn serve_static_file(
                     StatusCode::NOT_MODIFIED,
                     None,
                     None,
-                    manifest,
-                    compiled_headers,
+                    custom_headers,
                     resolved_path,
                     file,
                     content_type_hdr,
@@ -2683,8 +2735,7 @@ async fn serve_static_file(
                             StatusCode::PARTIAL_CONTENT,
                             Some(content_len),
                             Some(format!("bytes {start}-{actual_end}/{total}")),
-                            manifest,
-                            compiled_headers,
+                            custom_headers,
                             resolved_path,
                             file,
                             content_type_hdr,
@@ -2727,7 +2778,8 @@ async fn serve_static_file(
             .flatten()
             .next()
             .map_or(ContentEncoding::Identity, |(enc, _)| enc);
-        if let Some(hit) = preview_html_cache.get(&file.sha256, preferred_enc) {
+        let preferred_lookup = preview_html_cache.lookup(&file.sha256, preferred_enc);
+        if let PreviewCacheLookup::Hit(hit) = preferred_lookup {
             let len = hit.len();
             let body = if *req.method() == Method::HEAD {
                 full_body(Bytes::new())
@@ -2738,8 +2790,7 @@ async fn serve_static_file(
                 status_code,
                 Some(len),
                 None,
-                manifest,
-                compiled_headers,
+                custom_headers,
                 resolved_path,
                 file,
                 content_type_hdr,
@@ -2757,21 +2808,30 @@ async fn serve_static_file(
             }
             return res;
         }
-        let raw_transformed = if let Some(cached_raw) = preview_html_cache.get(&file.sha256, ContentEncoding::Identity) {
-            cached_raw
-        } else {
-            let payload = match blobs.get_encoded(&file.sha256, AcceptedEncodings::IDENTITY).await {
-                Ok(p) => p,
-                Err(_) => return text_response(StatusCode::SERVICE_UNAVAILABLE, "blob unavailable"),
+        let raw_transformed =
+            if let PreviewCacheLookup::Hit(cached_raw) =
+                preview_html_cache.lookup(&file.sha256, ContentEncoding::Identity)
+            {
+                cached_raw
+            } else {
+                let payload = match blobs.get_encoded(&file.sha256, AcceptedEncodings::IDENTITY).await {
+                    Ok(p) => p,
+                    Err(_) => return text_response(StatusCode::SERVICE_UNAVAILABLE, "blob unavailable"),
+                };
+                let transformed = Bytes::from(inject_preview_inspector_with_tag(
+                    &payload.bytes,
+                    &inspector_asset.inject_tag,
+                ));
+                preview_html_cache.put(
+                    &file.sha256,
+                    ContentEncoding::Identity,
+                    Some(transformed.clone()),
+                );
+                transformed
             };
-            let transformed = Bytes::from(inject_preview_inspector_with_tag(
-                &payload.bytes,
-                &inspector_asset.inject_tag,
-            ));
-            preview_html_cache.put(&file.sha256, ContentEncoding::Identity, transformed.clone());
-            transformed
-        };
-        let (final_bytes, encoding) = if preferred_enc != ContentEncoding::Identity {
+        let (final_bytes, encoding) = if preferred_enc != ContentEncoding::Identity
+            && matches!(preferred_lookup, PreviewCacheLookup::Miss)
+        {
             let raw_for_comp = raw_transformed.clone();
             let compressed = if raw_for_comp.len() >= 16 * 1024 {
                 tokio::task::spawn_blocking(move || compress_bytes_for_encoding(&raw_for_comp, preferred_enc))
@@ -2781,8 +2841,8 @@ async fn serve_static_file(
             } else {
                 compress_bytes_for_encoding(&raw_for_comp, preferred_enc)
             };
+            preview_html_cache.put(&file.sha256, preferred_enc, compressed.clone());
             if let Some(comp) = compressed {
-                preview_html_cache.put(&file.sha256, preferred_enc, comp.clone());
                 (comp, preferred_enc.header_value())
             } else {
                 (raw_transformed, None)
@@ -2800,8 +2860,7 @@ async fn serve_static_file(
             status_code,
             Some(len),
             None,
-            manifest,
-            compiled_headers,
+            custom_headers,
             resolved_path,
             file,
             content_type_hdr,
@@ -2842,8 +2901,7 @@ async fn serve_static_file(
             status_code,
             Some(len),
             None,
-            manifest,
-            compiled_headers,
+            custom_headers,
             resolved_path,
             file,
             content_type_hdr,
@@ -2893,8 +2951,7 @@ async fn serve_static_file(
         status_code,
         Some(len),
         None,
-        manifest,
-        compiled_headers,
+        custom_headers,
         resolved_path,
         file,
         content_type_hdr,
@@ -2913,8 +2970,7 @@ fn build_static_response(
     status: StatusCode,
     content_length: Option<usize>,
     content_range: Option<String>,
-    manifest: &crate::routes::SiteManifest,
-    compiled_headers: Option<&[CompiledHeaderRule]>,
+    custom_headers: Option<&[CompiledHeaderRule]>,
     resolved_path: &str,
     file: &crate::routes::ManifestFile,
     content_type_hdr: HeaderValue,
@@ -2996,44 +3052,15 @@ fn build_static_response(
             HeaderValue::from_static("same-origin"),
         );
     }
-    if let Some(rules) = compiled_headers {
+    if let Some(rules) = custom_headers {
         apply_compiled_custom_headers(rules, resolved_path, is_public, headers);
-    } else if !manifest.headers.is_empty() {
-        for (k, v) in matching_custom_headers(manifest, resolved_path, is_public) {
-            if let (Ok(name), Ok(val)) = (
-                HeaderName::from_bytes(k.as_bytes()),
-                HeaderValue::from_str(&v),
-            ) {
-                headers.insert(name, val);
-            }
-        }
     }
     if let Some(csp) = frame_ancestors {
-        headers.remove(HeaderName::from_static("x-frame-options"));
         if preview_mode == PreviewMode::SurfaceInspector {
+            headers.remove(HeaderName::from_static("x-frame-options"));
             headers.insert(HeaderName::from_static("content-security-policy"), csp.clone());
         } else {
-            let existing_csp: Vec<HeaderValue> = headers
-                .get_all("content-security-policy")
-                .iter()
-                .cloned()
-                .collect();
-            headers.remove(HeaderName::from_static("content-security-policy"));
-            let mut saw_csp = false;
-            if let Ok(fa_str) = csp.to_str() {
-                for value in &existing_csp {
-                    if let Ok(raw) = value.to_str() {
-                        let rewritten = rewrite_csp_frame_ancestors(raw, fa_str);
-                        if let Ok(hv) = HeaderValue::from_str(&rewritten) {
-                            headers.append(HeaderName::from_static("content-security-policy"), hv);
-                            saw_csp = true;
-                        }
-                    }
-                }
-            }
-            if !saw_csp {
-                headers.insert(HeaderName::from_static("content-security-policy"), csp.clone());
-            }
+            apply_preview_framing_to_headers(headers, csp);
         }
     }
     res
@@ -3224,5 +3251,70 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(*recovered, 42);
+    }
+
+    #[test]
+    fn preview_html_cache_negative_caches_and_preserves_recently_updated_lru_entry() {
+        let cache = PreviewHtmlCache::new(500);
+        cache.put("a", ContentEncoding::Identity, Some(Bytes::from(vec![b'a'; 100])));
+        cache.put("b", ContentEncoding::Identity, Some(Bytes::from(vec![b'b'; 100])));
+        cache.put("a", ContentEncoding::Brotli, None);
+        assert!(matches!(
+            cache.lookup("a", ContentEncoding::Brotli),
+            PreviewCacheLookup::NegativeHit
+        ));
+        assert!(matches!(
+            cache.lookup("a", ContentEncoding::Gzip),
+            PreviewCacheLookup::Miss
+        ));
+
+        cache.put("a", ContentEncoding::Gzip, Some(Bytes::from(vec![b'g'; 80])));
+        assert!(matches!(
+            cache.lookup("a", ContentEncoding::Gzip),
+            PreviewCacheLookup::Hit(_)
+        ));
+        assert!(matches!(
+            cache.lookup("b", ContentEncoding::Identity),
+            PreviewCacheLookup::Miss
+        ));
+    }
+
+    #[test]
+    fn accept_error_backoff_distinguishes_transient_connection_vs_resource_errors() {
+        assert!(accept_error_backoff(&std::io::Error::from(
+            std::io::ErrorKind::ConnectionAborted
+        ))
+        .is_none());
+        assert!(accept_error_backoff(&std::io::Error::from(
+            std::io::ErrorKind::ConnectionReset
+        ))
+        .is_none());
+        assert_eq!(
+            accept_error_backoff(&std::io::Error::from(std::io::ErrorKind::Other)),
+            Some(ACCEPT_RESOURCE_BACKOFF)
+        );
+    }
+
+    #[test]
+    fn extract_request_host_ignores_x_forwarded_host_from_untrusted_peers() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert("host", HeaderValue::from_static("real.example.com"));
+        headers.insert("x-forwarded-host", HeaderValue::from_static("spoofed.example.com"));
+        let uri: http::Uri = "/".parse().unwrap();
+        let untrusted = IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 9));
+        let trusted_proxy = IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 5));
+
+        assert_eq!(
+            extract_request_host(&headers, &uri, untrusted, &[trusted_proxy]),
+            "real.example.com"
+        );
+        assert_eq!(
+            extract_request_host(&headers, &uri, trusted_proxy, &[trusted_proxy]),
+            "spoofed.example.com"
+        );
+        assert_eq!(
+            extract_request_host(&headers, &uri, IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), &[]),
+            "spoofed.example.com"
+        );
     }
 }

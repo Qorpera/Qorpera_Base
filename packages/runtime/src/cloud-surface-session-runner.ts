@@ -54,9 +54,12 @@ import type { CloudPictureChannel } from "./cloud-picture-channel.ts";
 import { SURFACE_STARTER_SKILLS } from "./cloud-platform-skills.ts";
 import { type CloudStudioSkill, type CloudStudioSkillReader, cloudStudioSkill } from "./cloud-skill-tools.ts";
 import type { StudioChatGptVoiceBatchResult } from "./cloud-studio-voice-recorder.ts";
+import type { StudioInspectBinaryMeta, StudioInspectLocalAsset } from "./cloud-surface-inspect-tool.ts";
 import { createNarrateExplainerTool } from "./cloud-surface-narrate-tool.ts";
 import { createStudioPictureTool } from "./cloud-surface-picture-tool.ts";
 import {
+	type CloudFolderPreviewOverlay,
+	type CloudFolderPreviewOverlayStatus,
 	chainFolderPreviewOverlays,
 	createSurfaceFolderPreviewOverlay,
 	createSurfaceSessionOwnOverlay,
@@ -65,6 +68,7 @@ import {
 	type SurfacePreviewBaseChange,
 	type SurfaceSessionOpenChange,
 } from "./cloud-surface-preview-overlay.ts";
+import { applyStudioJsonMerge } from "./cloud-surface-shared.ts";
 import {
 	type CloudSurfaceToolsPort,
 	createStageSurfaceOpsActionTool,
@@ -97,7 +101,7 @@ const MAX_SHARED_ASSET_BYTES = 32_768;
 const MAX_SURFACE_BRIEF_BYTES = 32_768;
 const MAX_PATCH_BASE_FILE_BYTES = 128 * 1024;
 const MAX_PATCH_BASE_FILES_TOTAL_CHARS = 512_000;
-const MAX_STUDIO_TEXT_READ_BYTES = 262_144;
+export const MAX_STUDIO_TEXT_READ_BYTES = 262_144;
 const MAX_STAGED_LAYOUT_READ_BYTES = 1024 * 1024;
 const MAX_FAILURE_REPLY_CHARS = 500;
 const READ_ONLY_FOLDER_TOOLS = new Set(["company_read", "company_list"]);
@@ -219,6 +223,7 @@ export interface SurfaceFolderOrOpsTurnRequest {
 	readonly tools: readonly CloudNativeTool[];
 	readonly identityContext: SurfaceIdentityContext | null;
 	readonly sharedAssets?: SurfaceSharedAssetsContext | null;
+	readonly previewOverlay?: CloudFolderPreviewOverlay | null;
 	readonly writableRoots: readonly string[];
 	readonly stagedRoots: readonly string[];
 	readonly savesQuestions?: boolean;
@@ -306,68 +311,6 @@ export interface SurfaceSessionTurnRunResult {
 	readonly branchHeadSha: string | null;
 	readonly error: string | null;
 	readonly cause?: unknown;
-}
-
-export interface SurfaceSessionDeliveryJob {
-	readonly sessionId: string;
-	readonly surfaceId: string;
-	readonly profileId: string;
-	readonly state?: "queued" | "reconciling";
-	readonly isInternal?: boolean;
-	readonly prompt: string;
-	readonly originKind?: string;
-	readonly originRef?: unknown;
-	readonly repositoryKey?: string | null;
-	readonly repositorySubpath?: string | null;
-	readonly defaultBranch?: string | null;
-	readonly folderRoot?: string | null;
-	readonly productFolderRoots?: readonly string[];
-	readonly surfaceSlug?: string;
-	readonly surfaceTitle?: string;
-	readonly surfaceArchetype?: string;
-	readonly surfaceSourceKind?: SurfaceSourceKind;
-	readonly surfaceKind?: string;
-	readonly surfaceIcon?: string | null;
-	readonly surfaceIsGlobal?: boolean | null;
-	readonly briefSummary?: string | null;
-	readonly explorationId?: string | null;
-	readonly explorationVariantLabel?: string | null;
-	readonly siteSlug?: string | null;
-	readonly identityFolderRoot?: string | null;
-	readonly retryCount?: number;
-	readonly sponsor?: { readonly sponsorBindingId: string; readonly sponsorVersion: number } | null;
-	readonly leaseToken?: string | null;
-}
-
-export interface SurfaceSessionProviderHookFailure {
-	readonly sessionId: string;
-	readonly surfaceId: string;
-	readonly companyId: string;
-	readonly machineId: string;
-	readonly error: string;
-}
-
-export interface SurfaceSessionProviderHookPorts {
-	resolveRunnerPorts(
-		job: SurfaceSessionDeliveryJob,
-		machineId: string,
-		signal: AbortSignal,
-	): Promise<SurfaceSessionRunnerPorts> | SurfaceSessionRunnerPorts;
-	onResult?: (
-		result: SurfaceSessionTurnRunResult,
-		job: SurfaceSessionDeliveryJob,
-		machineId: string,
-	) => void | Promise<void>;
-	onError?: (failure: SurfaceSessionProviderHookFailure) => void | Promise<void>;
-}
-
-export interface SurfaceSessionProviderHook {
-	deliverSurfaceSession(job: SurfaceSessionDeliveryJob, machineId: string, signal?: AbortSignal): Promise<void>;
-	runDeliveredSession(
-		job: SurfaceSessionDeliveryJob,
-		machineId: string,
-		signal?: AbortSignal,
-	): Promise<SurfaceSessionTurnRunResult>;
 }
 
 function normalizeFolderRoot(path: string): string {
@@ -484,6 +427,18 @@ export function normalizeStudioRelativePath(raw: string, folderRoot: string): st
 	return trimmed;
 }
 
+function applyMergeJsonToText(current: string | null | undefined, patch: Readonly<Record<string, unknown>>): string {
+	let parsed: unknown = {};
+	if (typeof current === "string" && current.trim().length > 0) {
+		try {
+			parsed = JSON.parse(current);
+		} catch {
+			parsed = {};
+		}
+	}
+	return `${JSON.stringify(applyStudioJsonMerge(parsed, patch), null, 2)}\n`;
+}
+
 export function applyStudioTextOps(
 	overlay: Map<string, string | null>,
 	ops: readonly StudioPatchOp[],
@@ -494,10 +449,436 @@ export function applyStudioTextOps(
 		if (!rel) continue;
 		if (op.op === "write_text") {
 			overlay.set(rel, op.content);
-		} else if (op.op === "delete") {
+		} else if (op.op === "merge_json") {
+			overlay.set(rel, applyMergeJsonToText(overlay.get(rel), op.patch));
+		} else if (op.op === "delete" || op.op === "write_file") {
 			overlay.set(rel, null);
 		}
 	}
+}
+
+export interface PreparedSurfaceFolderOverlays {
+	readonly externalPreviewOverlay: CloudFolderPreviewOverlay | null;
+	readonly previewOverlayStatus: CloudFolderPreviewOverlayStatus | null;
+	readonly baseReaderForPatch: SurfaceFolderTextReader | undefined;
+	readonly ownSessionOverlay: CloudFolderPreviewOverlay | null;
+	readonly ownOverlayStatus: CloudFolderPreviewOverlayStatus | null;
+	readonly turnReadOverlay: CloudFolderPreviewOverlay | null;
+	readonly effectiveFolderReader: SurfaceFolderTextReader | undefined;
+}
+
+export async function prepareSurfaceFolderOverlays(options: {
+	readonly folderRoot: string | null;
+	readonly folderReader: SurfaceFolderTextReader | undefined;
+	readonly isInternalReconciliation: boolean;
+	readonly previewBaseChanges: readonly SurfacePreviewBaseChange[];
+	readonly previewReconciliations: readonly StudioPreviewReconciliation[];
+	readonly sessionOpenChanges: readonly SurfaceSessionOpenChange[];
+	readonly replyChangeId: string | null;
+	readonly signal: AbortSignal;
+}): Promise<PreparedSurfaceFolderOverlays> {
+	const {
+		folderRoot,
+		folderReader,
+		isInternalReconciliation,
+		previewBaseChanges,
+		previewReconciliations,
+		sessionOpenChanges,
+		replyChangeId,
+		signal,
+	} = options;
+	const externalPreviewOverlay =
+		!isInternalReconciliation && folderRoot && folderReader && previewBaseChanges.length > 0
+			? createSurfaceFolderPreviewOverlay({
+					folderRoot,
+					previewBaseChanges,
+					previewReconciliations,
+					liveReader: folderReader,
+				})
+			: null;
+	const previewOverlayStatus = externalPreviewOverlay ? await externalPreviewOverlay.prepare(signal) : null;
+	// WHY: Keep patch baseFiles and layout validation anchored to external preview state so updating an open change never captures this session's own prior draft as its base.
+	const baseReaderForPatch =
+		externalPreviewOverlay && folderReader ? externalPreviewOverlay.wrapTextReader(folderReader) : folderReader;
+	const ownSessionOverlay =
+		!isInternalReconciliation &&
+		folderRoot &&
+		baseReaderForPatch &&
+		sessionOpenChanges.some((change) => change.kind === "folder_patch")
+			? createSurfaceSessionOwnOverlay({
+					folderRoot,
+					sessionOpenChanges,
+					baseReader: baseReaderForPatch,
+					replyChangeId,
+				})
+			: null;
+	const ownOverlayStatus = ownSessionOverlay ? await ownSessionOverlay.prepare(signal) : null;
+	const turnReadOverlay = chainFolderPreviewOverlays(externalPreviewOverlay, ownSessionOverlay);
+	const effectiveFolderReader =
+		turnReadOverlay && folderReader ? turnReadOverlay.wrapTextReader(folderReader) : folderReader;
+	return {
+		externalPreviewOverlay,
+		previewOverlayStatus,
+		baseReaderForPatch,
+		ownSessionOverlay,
+		ownOverlayStatus,
+		turnReadOverlay,
+		effectiveFolderReader,
+	};
+}
+
+export interface StudioTurnOverlayLedger {
+	readonly stagedBytesBySha: Map<string, { readonly bytes: Uint8Array; readonly mediaType: string }>;
+	recordBatch(input: {
+		readonly targetChangeId: string;
+		readonly resultChangeId: string;
+		readonly ops: readonly StudioPatchOp[];
+		readonly replaceAll?: boolean;
+		readonly optionGroup?: string | null;
+	}): void;
+	recordLocalSource(input: {
+		readonly destPath: string;
+		readonly sourcePath: string;
+		readonly fileSha256: string;
+		readonly changeId: string;
+	}): void;
+	readText(
+		relativePath: string,
+		signal: AbortSignal,
+		options?: { readonly strict?: boolean; readonly maxBytes?: number },
+	): Promise<string | null>;
+	projectSnapshot(options: {
+		readonly baseContentsFiles: Readonly<Record<string, string>>;
+		readonly baseContentsBinaries: Readonly<Record<string, { readonly bytes: number; readonly mediaType: string }>>;
+		readonly externalPreviewOverlay: CloudFolderPreviewOverlay | null;
+		readonly ownSessionOverlay: CloudFolderPreviewOverlay | null;
+		readonly targetChangeId?: string;
+		readonly signal: AbortSignal;
+	}): Promise<{
+		readonly files: Record<string, string>;
+		readonly binaries: Record<string, { readonly bytes: Uint8Array; readonly mediaType: string }>;
+		readonly knownBinaries: Record<string, StudioInspectBinaryMeta>;
+		readonly localAssetPaths: Record<string, StudioInspectLocalAsset>;
+	}>;
+}
+
+export function createStudioTurnOverlayLedger(options: {
+	readonly folderRoot: string;
+	readonly previewBaseChanges: readonly SurfacePreviewBaseChange[];
+	readonly sessionOpenChanges: readonly SurfaceSessionOpenChange[];
+	readonly replyChangeId: string | null;
+	readonly openScenesOps?: readonly StudioPatchOp[];
+	readonly baseReaderForPatch: SurfaceFolderTextReader | undefined;
+	readonly effectiveFolderReader: SurfaceFolderTextReader | undefined;
+}): StudioTurnOverlayLedger {
+	const {
+		folderRoot,
+		previewBaseChanges,
+		sessionOpenChanges,
+		replyChangeId,
+		openScenesOps,
+		baseReaderForPatch,
+		effectiveFolderReader,
+	} = options;
+	const stagedBytesBySha = new Map<string, { readonly bytes: Uint8Array; readonly mediaType: string }>();
+	const replacedInTurnChangeIds = new Set<string>();
+	const optionGroupByChangeId = new Map<string, string | null>(
+		sessionOpenChanges.map((ch) => [ch.changeId, ch.optionGroupKey ?? null]),
+	);
+	const localSourceByChangeId = new Map<string, Map<string, StudioInspectLocalAsset>>();
+	const turnBatches: Array<{
+		readonly changeId: string;
+		readonly ops: readonly StudioPatchOp[];
+		readonly optionGroup: string | null;
+	}> = [];
+	const preTurnDefaultIds = new Set(
+		sessionOpenChanges
+			.filter((ch) => ch.kind === "folder_patch" && (!ch.optionGroupKey || ch.changeId === replyChangeId))
+			.map((ch) => ch.changeId),
+	);
+	let hasReplacedPreTurnDefault = false;
+
+	const isDefaultChange = (changeId: string, optionGroup: string | null): boolean =>
+		!optionGroup || changeId === replyChangeId;
+
+	const applyOpsToSnapshot = (
+		ops: readonly StudioPatchOp[],
+		state: {
+			readonly files: Record<string, string>;
+			readonly binaries: Record<string, { readonly bytes: Uint8Array; readonly mediaType: string }>;
+			readonly knownBinaries: Record<string, StudioInspectBinaryMeta>;
+			readonly localAssetPaths: Record<string, StudioInspectLocalAsset>;
+		},
+		includeBinaryBytes: boolean,
+	): void => {
+		for (const op of ops) {
+			const rel = normalizeStudioRelativePath(op.path, folderRoot);
+			if (!rel) continue;
+			const full = `${folderRoot}/${rel}`;
+			if (op.op === "write_file") {
+				delete state.files[full];
+				delete state.localAssetPaths[full];
+				if (includeBinaryBytes) {
+					const cached = stagedBytesBySha.get(op.file.fileSha256);
+					if (cached) state.binaries[full] = cached;
+					else delete state.binaries[full];
+				}
+				state.knownBinaries[full] = {
+					bytes: op.file.bytes,
+					mediaType: op.file.mediaType,
+					inCompanyMount: false,
+				};
+			} else if (op.op === "delete") {
+				delete state.files[full];
+				delete state.binaries[full];
+				delete state.knownBinaries[full];
+				delete state.localAssetPaths[full];
+			} else if (op.op === "write_text") {
+				state.files[full] = op.content;
+				delete state.binaries[full];
+				delete state.knownBinaries[full];
+				delete state.localAssetPaths[full];
+			} else if (op.op === "merge_json") {
+				state.files[full] = applyMergeJsonToText(state.files[full], op.patch);
+				delete state.binaries[full];
+				delete state.knownBinaries[full];
+				delete state.localAssetPaths[full];
+			}
+		}
+	};
+
+	const applyBinaryMetaOnly = (
+		ops: readonly StudioPatchOp[],
+		state: {
+			readonly files: Record<string, string>;
+			readonly knownBinaries: Record<string, StudioInspectBinaryMeta>;
+		},
+	): void => {
+		for (const op of ops) {
+			const rel = normalizeStudioRelativePath(op.path, folderRoot);
+			if (!rel) continue;
+			const full = `${folderRoot}/${rel}`;
+			if (op.op === "write_file") {
+				delete state.files[full];
+				state.knownBinaries[full] = {
+					bytes: op.file.bytes,
+					mediaType: op.file.mediaType,
+					inCompanyMount: false,
+				};
+			} else if (op.op === "delete" || op.op === "write_text" || op.op === "merge_json") {
+				delete state.knownBinaries[full];
+			}
+		}
+	};
+
+	return {
+		stagedBytesBySha,
+		recordBatch(input) {
+			const prevGroup = optionGroupByChangeId.get(input.targetChangeId) ?? null;
+			const resolvedGroup = input.optionGroup ?? prevGroup;
+			optionGroupByChangeId.set(input.resultChangeId, resolvedGroup);
+			if (input.replaceAll) {
+				replacedInTurnChangeIds.add(input.resultChangeId);
+				if (preTurnDefaultIds.has(input.resultChangeId)) {
+					hasReplacedPreTurnDefault = true;
+				}
+				for (let i = turnBatches.length - 1; i >= 0; i -= 1) {
+					if (turnBatches[i]?.changeId === input.resultChangeId) {
+						turnBatches.splice(i, 1);
+					}
+				}
+				localSourceByChangeId.delete(input.resultChangeId);
+			}
+			const perChangeLocal = localSourceByChangeId.get(input.resultChangeId);
+			if (perChangeLocal) {
+				for (const op of input.ops) {
+					const rel = normalizeStudioRelativePath(op.path, folderRoot);
+					if (rel) perChangeLocal.delete(`${folderRoot}/${rel}`);
+				}
+			}
+			turnBatches.push({
+				changeId: input.resultChangeId,
+				ops: input.ops,
+				optionGroup: resolvedGroup,
+			});
+		},
+		recordLocalSource({ destPath, sourcePath, fileSha256, changeId }) {
+			const rel = normalizeStudioRelativePath(destPath, folderRoot);
+			if (!rel) return;
+			const full = `${folderRoot}/${rel}`;
+			let perChange = localSourceByChangeId.get(changeId);
+			if (!perChange) {
+				perChange = new Map<string, StudioInspectLocalAsset>();
+				localSourceByChangeId.set(changeId, perChange);
+			}
+			perChange.set(full, { sourcePath, sha256: fileSha256 });
+		},
+		async readText(relativePath, signal, readOptions) {
+			const rel = normalizeStudioRelativePath(relativePath, folderRoot);
+			if (!rel) return null;
+			const strict = readOptions?.strict === true;
+			const maxBytes = readOptions?.maxBytes ?? MAX_STUDIO_TEXT_READ_BYTES;
+
+			const opsForRel: StudioPatchOp[] = [];
+			if (hasReplacedPreTurnDefault) {
+				for (const change of sessionOpenChanges) {
+					if (change.kind !== "folder_patch") continue;
+					if (!isDefaultChange(change.changeId, change.optionGroupKey ?? null)) continue;
+					if (replacedInTurnChangeIds.has(change.changeId)) continue;
+					for (const op of change.patchManifest ?? []) {
+						if (normalizeStudioRelativePath(op.path, folderRoot) === rel) opsForRel.push(op);
+					}
+				}
+			}
+			if (
+				openScenesOps &&
+				openScenesOps.length > 0 &&
+				(!hasReplacedPreTurnDefault || sessionOpenChanges.length === 0)
+			) {
+				for (const op of openScenesOps) {
+					if (normalizeStudioRelativePath(op.path, folderRoot) === rel) opsForRel.push(op);
+				}
+			}
+			for (const batch of turnBatches) {
+				if (!isDefaultChange(batch.changeId, batch.optionGroup)) continue;
+				for (const op of batch.ops) {
+					if (normalizeStudioRelativePath(op.path, folderRoot) === rel) opsForRel.push(op);
+				}
+			}
+
+			const needsBase = opsForRel.length === 0 || opsForRel[0]!.op === "merge_json";
+			let current: string | null = null;
+			if (needsBase) {
+				const reader = hasReplacedPreTurnDefault ? baseReaderForPatch : effectiveFolderReader;
+				if (!reader) {
+					if (strict) throw new Error("SURFACE_FOLDER_UNAVAILABLE");
+				} else if (strict) {
+					current = await folderText(reader, `${folderRoot}/${rel}`, maxBytes, signal);
+				} else {
+					current = await readRawOptionalFolderText(reader, `${folderRoot}/${rel}`, maxBytes, signal);
+				}
+			}
+
+			for (const op of opsForRel) {
+				if (op.op === "write_text") {
+					current = op.content;
+				} else if (op.op === "delete" || op.op === "write_file") {
+					current = null;
+				} else if (op.op === "merge_json") {
+					current = applyMergeJsonToText(current, op.patch);
+				}
+			}
+			return current;
+		},
+		async projectSnapshot({
+			baseContentsFiles,
+			baseContentsBinaries,
+			externalPreviewOverlay,
+			ownSessionOverlay,
+			targetChangeId,
+			signal,
+		}) {
+			const files: Record<string, string> = { ...baseContentsFiles };
+			const binaries: Record<string, { readonly bytes: Uint8Array; readonly mediaType: string }> = {};
+			const knownBinaries: Record<string, StudioInspectBinaryMeta> = {};
+			const localAssetPaths: Record<string, StudioInspectLocalAsset> = {};
+			for (const [fullPath, ref] of Object.entries(baseContentsBinaries)) {
+				knownBinaries[fullPath] = {
+					bytes: ref.bytes,
+					mediaType: ref.mediaType,
+					inCompanyMount: true,
+				};
+			}
+			const state = { files, binaries, knownBinaries, localAssetPaths };
+
+			const applyOverlayEntries = async (
+				overlay: CloudFolderPreviewOverlay | null,
+				changes: readonly SurfacePreviewBaseChange[],
+			) => {
+				if (!overlay) return;
+				const candidates = new Set<string>([`${folderRoot}/${SURFACE_LAYOUT_PATH}`, IDENTITY_TOKENS_CSS_PATH]);
+				for (const change of changes) {
+					for (const p of change.affectedPaths) {
+						const clean = p.replace(/^\/+|\/+$/g, "");
+						if (!clean) continue;
+						candidates.add(clean.startsWith(`${folderRoot}/`) ? clean : `${folderRoot}/${clean}`);
+					}
+				}
+				for (const candidate of candidates) {
+					const looked = await overlay.lookup(candidate, signal);
+					if (looked?.kind === "file") {
+						files[candidate] = looked.content;
+						delete knownBinaries[candidate];
+					} else if (looked?.kind === "deleted") {
+						delete files[candidate];
+						delete knownBinaries[candidate];
+					}
+				}
+			};
+
+			await applyOverlayEntries(externalPreviewOverlay, previewBaseChanges);
+			for (const change of previewBaseChanges) {
+				applyBinaryMetaOnly(change.patchManifest ?? [], state);
+			}
+
+			if (!hasReplacedPreTurnDefault && ownSessionOverlay) {
+				await applyOverlayEntries(ownSessionOverlay, sessionOpenChanges);
+				for (const change of sessionOpenChanges) {
+					if (!isDefaultChange(change.changeId, change.optionGroupKey ?? null)) continue;
+					applyBinaryMetaOnly(change.patchManifest ?? [], state);
+				}
+			} else {
+				for (const change of sessionOpenChanges) {
+					if (change.kind !== "folder_patch") continue;
+					if (!isDefaultChange(change.changeId, change.optionGroupKey ?? null)) continue;
+					if (replacedInTurnChangeIds.has(change.changeId)) continue;
+					applyOpsToSnapshot(change.patchManifest ?? [], state, true);
+				}
+			}
+
+			if (
+				openScenesOps &&
+				openScenesOps.length > 0 &&
+				(!hasReplacedPreTurnDefault || sessionOpenChanges.length === 0)
+			) {
+				applyOpsToSnapshot(openScenesOps, state, true);
+			}
+
+			for (const batch of turnBatches) {
+				if (!isDefaultChange(batch.changeId, batch.optionGroup)) continue;
+				applyOpsToSnapshot(batch.ops, state, true);
+				const changeLocal = localSourceByChangeId.get(batch.changeId);
+				if (changeLocal) {
+					for (const [full, asset] of changeLocal) {
+						if (knownBinaries[full] && !files[full]) localAssetPaths[full] = asset;
+					}
+				}
+			}
+
+			if (targetChangeId) {
+				const priorOpen = sessionOpenChanges.find((ch) => ch.changeId === targetChangeId);
+				const group = optionGroupByChangeId.get(targetChangeId) ?? priorOpen?.optionGroupKey ?? null;
+				if (!isDefaultChange(targetChangeId, group)) {
+					const replacedInTurn = replacedInTurnChangeIds.has(targetChangeId);
+					if (!replacedInTurn && priorOpen?.patchManifest) {
+						applyOpsToSnapshot(priorOpen.patchManifest, state, true);
+					}
+					for (const batch of turnBatches) {
+						if (batch.changeId !== targetChangeId) continue;
+						applyOpsToSnapshot(batch.ops, state, true);
+					}
+				}
+				const changeLocal = localSourceByChangeId.get(targetChangeId);
+				if (changeLocal) {
+					for (const [full, asset] of changeLocal) {
+						localAssetPaths[full] = asset;
+					}
+				}
+			}
+
+			return state;
+		},
+	};
 }
 
 export async function loadSurfaceIdentityContext(
@@ -1060,40 +1441,17 @@ export async function runSurfaceSessionTurn(
 		const previewBaseChanges = input.previewBaseChanges ?? [];
 		const sessionOpenChanges = input.sessionOpenChanges ?? [];
 		const replyChangeId = input.replyChangeId?.trim() || null;
-		const externalPreviewOverlay =
-			!isInternalReconciliation &&
-			input.sourceKind === "folder" &&
-			normalizedFolderRoot &&
-			folderReader &&
-			previewBaseChanges.length > 0
-				? createSurfaceFolderPreviewOverlay({
-						folderRoot: normalizedFolderRoot,
-						previewBaseChanges,
-						previewReconciliations: input.previewReconciliations ?? [],
-						liveReader: folderReader,
-					})
-				: null;
-		const previewOverlayStatus = externalPreviewOverlay ? await externalPreviewOverlay.prepare(signal) : null;
-		// WHY: Keep patch baseFiles and layout validation anchored to external preview state so updating an open change never captures this session's own prior draft as its base.
-		const baseReaderForPatch =
-			externalPreviewOverlay && folderReader ? externalPreviewOverlay.wrapTextReader(folderReader) : folderReader;
-		const ownSessionOverlay =
-			!isInternalReconciliation &&
-			input.sourceKind === "folder" &&
-			normalizedFolderRoot &&
-			baseReaderForPatch &&
-			sessionOpenChanges.some((change) => change.kind === "folder_patch")
-				? createSurfaceSessionOwnOverlay({
-						folderRoot: normalizedFolderRoot,
-						sessionOpenChanges,
-						baseReader: baseReaderForPatch,
-						replyChangeId,
-					})
-				: null;
-		const ownOverlayStatus = ownSessionOverlay ? await ownSessionOverlay.prepare(signal) : null;
-		const turnReadOverlay = chainFolderPreviewOverlays(externalPreviewOverlay, ownSessionOverlay);
-		const effectiveFolderReader =
-			turnReadOverlay && folderReader ? turnReadOverlay.wrapTextReader(folderReader) : folderReader;
+		const { previewOverlayStatus, baseReaderForPatch, ownOverlayStatus, turnReadOverlay, effectiveFolderReader } =
+			await prepareSurfaceFolderOverlays({
+				folderRoot: input.sourceKind === "folder" ? normalizedFolderRoot : null,
+				folderReader,
+				isInternalReconciliation,
+				previewBaseChanges,
+				previewReconciliations: input.previewReconciliations ?? [],
+				sessionOpenChanges,
+				replyChangeId,
+				signal,
+			});
 
 		const explicitBrief = input.briefMarkdown?.trim() || null;
 		const [loaded, folderBrief] = effectiveFolderReader
@@ -1182,15 +1540,20 @@ export async function runSurfaceSessionTurn(
 			const notesRoot = `QorperaOS/surfaces/${input.surfaceSlug}/notes`;
 			const writableRoots = isInternalReconciliation ? [] : [notesRoot];
 			const stagedRoots = [folderRoot];
-			const stagedText = new Map<string, string | null>();
-			if (input.openScenesOps && input.openScenesOps.length > 0) {
-				applyStudioTextOps(stagedText, input.openScenesOps, folderRoot);
-			}
+			const overlayLedger = createStudioTurnOverlayLedger({
+				folderRoot,
+				previewBaseChanges,
+				sessionOpenChanges,
+				replyChangeId,
+				...(input.openScenesOps ? { openScenesOps: input.openScenesOps } : {}),
+				baseReaderForPatch,
+				effectiveFolderReader,
+			});
 			const boundStageSurfacePatch = stageSurfacePatch.bind(ports.surfaceTools);
 			const trackedSurfacePatch: SurfacePatchToolPort = {
 				async stageSurfacePatch(sessionIdArg, request, context) {
 					let effectiveRequest = request;
-					if (!input.isInternal && request.baseFiles === undefined && baseReaderForPatch) {
+					if (!isInternalReconciliation && request.baseFiles === undefined && baseReaderForPatch) {
 						const baseFiles = await collectFolderPatchBaseFiles(
 							baseReaderForPatch,
 							folderRoot,
@@ -1202,27 +1565,18 @@ export async function runSurfaceSessionTurn(
 						}
 					}
 					const result = await boundStageSurfacePatch(sessionIdArg, effectiveRequest, context);
-					const targetOpen = request.changeId
-						? sessionOpenChanges.find((ch) => ch.changeId === request.changeId)
-						: undefined;
-					if (!request.optionGroup && (!targetOpen?.optionGroupKey || targetOpen.changeId === replyChangeId)) {
-						applyStudioTextOps(stagedText, request.ops, folderRoot);
-					}
+					overlayLedger.recordBatch({
+						targetChangeId: request.changeId ?? result.changeId,
+						resultChangeId: result.changeId,
+						ops: request.ops,
+						...(request.replaceAll ? { replaceAll: true } : {}),
+						...(request.optionGroup !== undefined ? { optionGroup: request.optionGroup } : {}),
+					});
 					return result;
 				},
 			};
-			const readStudioText = async (relativePath: string, reqSignal: AbortSignal): Promise<string | null> => {
-				const rel = normalizeStudioRelativePath(relativePath, folderRoot);
-				if (!rel) return null;
-				if (stagedText.has(rel)) return stagedText.get(rel) ?? null;
-				if (!effectiveFolderReader) return null;
-				return readRawOptionalFolderText(
-					effectiveFolderReader,
-					`${folderRoot}/${rel}`,
-					MAX_STUDIO_TEXT_READ_BYTES,
-					reqSignal,
-				);
-			};
+			const readStudioText = (relativePath: string, reqSignal: AbortSignal): Promise<string | null> =>
+				overlayLedger.readText(relativePath, reqSignal);
 			const folderToolsFor = (savesQuestions: boolean) =>
 				ports.folderToolsContext
 					? cloudFolderFileTools({
@@ -1270,7 +1624,6 @@ export async function runSurfaceSessionTurn(
 								...(ports.narrateExplainer.synthesizeChatGptVoice
 									? { synthesizeChatGptVoice: ports.narrateExplainer.synthesizeChatGptVoice }
 									: {}),
-								onStagedOps: (ops) => applyStudioTextOps(stagedText, ops, folderRoot),
 							}),
 						]
 					: [];
@@ -1349,6 +1702,7 @@ export async function runSurfaceSessionTurn(
 				tools,
 				identityContext,
 				sharedAssets,
+				previewOverlay: turnReadOverlay,
 				writableRoots,
 				stagedRoots,
 				savesQuestions,
@@ -1555,120 +1909,4 @@ export async function runSurfaceSessionTurn(
 		stopLeaseRenewal();
 		callerSignal.removeEventListener("abort", onCallerAbort);
 	}
-}
-
-function inferDeliverySourceKind(job: SurfaceSessionDeliveryJob): SurfaceSourceKind {
-	if (job.surfaceSourceKind) return job.surfaceSourceKind;
-	if (job.repositoryKey) return "code_repo";
-	if (job.surfaceArchetype === "ops") return "native_ops";
-	return "folder";
-}
-
-function deliveryJobToTurnInput(job: SurfaceSessionDeliveryJob): SurfaceSessionTurnInput {
-	const surfaceSlug = job.surfaceSlug?.trim() || "surface";
-	const surfaceTitle = job.surfaceTitle?.trim() || surfaceSlug;
-	const surfaceArchetype = surfaceArchetypeOf(job.surfaceArchetype);
-	return {
-		sessionId: job.sessionId,
-		surfaceId: job.surfaceId,
-		companyId: job.profileId,
-		surfaceSlug,
-		surfaceTitle,
-		...(job.surfaceKind ? { surfaceKind: job.surfaceKind } : {}),
-		...(typeof job.surfaceIcon === "string" ? { surfaceIcon: job.surfaceIcon } : {}),
-		...(typeof job.surfaceIsGlobal === "boolean" ? { surfaceIsGlobal: job.surfaceIsGlobal } : {}),
-		...(surfaceArchetype ? { surfaceArchetype } : {}),
-		sourceKind: inferDeliverySourceKind(job),
-		prompt: job.prompt,
-		state: job.state,
-		...(job.isInternal ? { isInternal: true } : {}),
-		repositoryKey: job.repositoryKey ?? null,
-		folderRoot: job.folderRoot ?? null,
-		...(job.productFolderRoots ? { productFolderRoots: job.productFolderRoots } : {}),
-		briefSummary: job.briefSummary ?? null,
-		explorationVariantLabel: job.explorationVariantLabel ?? null,
-		originKind: job.originKind,
-		originRef: job.originRef,
-		...(job.leaseToken !== undefined ? { leaseToken: job.leaseToken } : {}),
-	};
-}
-
-export function createSurfaceSessionProviderHook(ports: SurfaceSessionProviderHookPorts): SurfaceSessionProviderHook {
-	const reportError = async (failure: SurfaceSessionProviderHookFailure): Promise<void> => {
-		if (!ports.onError) return;
-		try {
-			await ports.onError(failure);
-		} catch {}
-	};
-
-	const runDeliveredSession = async (
-		job: SurfaceSessionDeliveryJob,
-		machineId: string,
-		signal?: AbortSignal,
-	): Promise<SurfaceSessionTurnRunResult> => {
-		const turnInput = deliveryJobToTurnInput(job);
-		const runSignal = signal ?? new AbortController().signal;
-		try {
-			const runnerPorts = await ports.resolveRunnerPorts(job, machineId, runSignal);
-			if (job.leaseToken && !runnerPorts.renewSessionLease) {
-				throw new Error("Surface session provider must wire renewSessionLease for leased turns");
-			}
-			const result = await runSurfaceSessionTurn(turnInput, {
-				...runnerPorts,
-				signal: runnerPorts.signal ?? runSignal,
-			});
-			if (result.state === "failed") {
-				await reportError({
-					sessionId: job.sessionId,
-					surfaceId: job.surfaceId,
-					companyId: job.profileId,
-					machineId,
-					error: result.error ?? result.replyText ?? "Surface session failed",
-				});
-			}
-			if (ports.onResult) {
-				try {
-					await ports.onResult(result, job, machineId);
-				} catch (callbackError) {
-					const { errorMessage } = formatSessionFailure(callbackError);
-					await reportError({
-						sessionId: job.sessionId,
-						surfaceId: job.surfaceId,
-						companyId: job.profileId,
-						machineId,
-						error: errorMessage,
-					});
-				}
-			}
-			return result;
-		} catch (error) {
-			const { errorMessage, replyText } = formatSessionFailure(error);
-			await reportError({
-				sessionId: job.sessionId,
-				surfaceId: job.surfaceId,
-				companyId: job.profileId,
-				machineId,
-				error: errorMessage,
-			});
-			return {
-				sessionId: job.sessionId,
-				sourceKind: turnInput.sourceKind,
-				state: "failed",
-				identityLoaded: false,
-				sharedAssetsLoaded: false,
-				replyText,
-				question: null,
-				notePaths: null,
-				branchHeadSha: null,
-				error: errorMessage,
-			};
-		}
-	};
-
-	return {
-		runDeliveredSession,
-		async deliverSurfaceSession(job, machineId, signal) {
-			await runDeliveredSession(job, machineId, signal);
-		},
-	};
 }

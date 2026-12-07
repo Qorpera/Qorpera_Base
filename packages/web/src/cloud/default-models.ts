@@ -1,7 +1,6 @@
-import { readBoundedCloudResponse } from "@qorpera/cloud-client/cloud-request";
-import { withScopedCloudDeadline } from "./abort-scope.ts";
 import { type Cloud, CloudRpcError } from "./client.ts";
 import { boundedInteger, CloudShapeError, cloudRecord, nonEmptyString, UUID_PATTERN } from "./parse.ts";
+import { parseScopedCloudOrigin, postScopedCloudRpc } from "./scoped-rpc.ts";
 import {
 	EFFORTS_BEFORE_LIST,
 	modelProvider,
@@ -131,19 +130,7 @@ export interface WebDefaultModels {
 const VALID_EFFORTS = new Set<string>(["low", "medium", "high", "xhigh", "max"]);
 
 function parseHttpsOrigin(value: unknown, label: string): string {
-	const raw = nonEmptyString(value, label, 2048);
-	const parsed = new URL(raw);
-	if (
-		parsed.protocol !== "https:" ||
-		parsed.username ||
-		parsed.password ||
-		parsed.pathname !== "/" ||
-		parsed.search ||
-		parsed.hash
-	) {
-		throw new CloudShapeError(label);
-	}
-	return parsed.origin;
+	return parseScopedCloudOrigin(nonEmptyString(value, label, 2048), () => new CloudShapeError(label));
 }
 
 function parseEffort(value: unknown, label: string): SessionEffort {
@@ -283,84 +270,44 @@ export function createWebDefaultModels(
 	}
 	const normalizedProfileId = profileId === null ? null : profileId.toLowerCase();
 
-	const rpc = async (method: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> => {
-		return withScopedCloudDeadline(
-			[companySignal, signal],
-			async (deadline) => {
-				const check = () => {
-					deadline.throwIfAborted();
-					current();
-				};
-				check();
-				const { data, error } = await cloud.supabase.auth.getSession();
-				check();
-				if (
-					error ||
-					!data.session ||
-					data.session.user.id !== memberId ||
-					!/^[A-Za-z0-9._~-]{1,8192}$/.test(data.session.access_token)
-				) {
-					throw new Error("Sign in again to manage default models.");
+	const rpc = (method: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> =>
+		postScopedCloudRpc({
+			cloud,
+			origin,
+			memberId,
+			method,
+			args,
+			signals: [companySignal, signal],
+			timeoutMs: 15_000,
+			maxBytes: 32768,
+			checkCurrent: current,
+			authErrorMessage: "Sign in again to manage default models.",
+			fetchImplementation,
+			onStatus: async (response, readError) => {
+				const failure = await readError();
+				if (failure.code === "QRC01") {
+					throw new DefaultModelsStaleError();
 				}
-				const response = await fetchImplementation(`${origin}/rest/v1/rpc/${method}`, {
-					method: "POST",
-					headers: {
-						authorization: `Bearer ${data.session.access_token}`,
-						apikey: cloud.config.publishableKey,
-						"content-type": "application/json",
+				if (failure.code === "QRC02") {
+					throw new DefaultModelsUnavailableError();
+				}
+				if (response.status === 401 || response.status === 403) {
+					throw new CloudRpcError(
+						method,
+						{ code: "42501", message: "You do not have permission to manage default models." },
+						response.status,
+					);
+				}
+				throw new CloudRpcError(
+					method,
+					{
+						code: failure.code,
+						message: failure.message ?? "Default models request failed.",
 					},
-					body: JSON.stringify(args),
-					signal: deadline,
-					redirect: "error",
-					credentials: "omit",
-				});
-				cloud.noticeResponse?.(`${origin}/rest/v1/rpc/${method}`, data.session.access_token, response);
-				try {
-					check();
-					const bytes = await readBoundedCloudResponse(response, 32768, deadline);
-					let value: unknown = null;
-					try {
-						value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) as unknown;
-					} catch {
-						value = null;
-					}
-					check();
-					if (response.status !== 200) {
-						const body =
-							value && typeof value === "object" && !Array.isArray(value)
-								? (value as Record<string, unknown>)
-								: {};
-						const code = typeof body.code === "string" ? body.code : undefined;
-						if (code === "QRC01") {
-							throw new DefaultModelsStaleError();
-						}
-						if (code === "QRC02") {
-							throw new DefaultModelsUnavailableError();
-						}
-						if (response.status === 401 || response.status === 403) {
-							throw new CloudRpcError(
-								method,
-								{ code: "42501", message: "You do not have permission to manage default models." },
-								response.status,
-							);
-						}
-						throw new CloudRpcError(
-							method,
-							{
-								code,
-								message: typeof body.message === "string" ? body.message : "Default models request failed.",
-							},
-							response.status,
-						);
-					}
-					return value;
-				} finally {
-					if (!response.body?.locked) void response.body?.cancel().catch(() => undefined);
-				}
+					response.status,
+				);
 			},
-			15_000,
-		);
-	};
+		});
 
 	return {
 		read: async (signal) => {

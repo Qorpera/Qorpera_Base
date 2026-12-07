@@ -59,7 +59,6 @@ it("lists exactly the calls the host makes inside a job, with the long budget fo
 	const read = (name: string) =>
 		readFileSync(new URL(`../../../supabase/migrations/${name}`, import.meta.url), "utf8");
 	const migration = read("20260928409985_runtime_native_host_call.sql");
-	// Each migration that adds calls inserts them in one statement.
 	const rowsOf = (text: string) => {
 		const insert = text.slice(text.indexOf("insert into public.qorpera_native_host_calls(name, scope) values"));
 		return [...insert.slice(0, insert.indexOf(";\n")).matchAll(/\('(qorpera_[a-z0-9_]+)', '([a-z]+)'\)/g)];
@@ -70,12 +69,6 @@ it("lists exactly the calls the host makes inside a job, with the long budget fo
 		...rowsOf(read("20260928429984_runtime_company_mail_attachments.sql")),
 		...rowsOf(read("20260928439965_runtime_company_account_tool.sql")),
 		...rowsOf(read("20260928439970_folder_run_view_open.sql")),
-		// The worker tools on folder-v2 (F2-5b-2), a coding session's archive (C3b), the proposal calls (P40b), agents'
-		// hooks and mailboxes (E3a), zoom and its release (M1b-3), the primary view and its record (M1b-4a), branches (M4),
-		// an agent's page change in its conversation (I10), run logs (W1b), the conversation tree writer (M1b-4b-2), the
-		// admission split (M1b-4b-3), resumed attempts (W5b-2), worker memory (W4b), an answered card beyond the history
-		// (20260930525000) and a resumed attempt's receipts in Agent notebooks (20260930539000), found by name: a release
-		// re-slots the file.
 		...[
 			"_folder_state_worker_files.sql",
 			"_folder_coding_archive.sql",
@@ -91,38 +84,21 @@ it("lists exactly the calls the host makes inside a job, with the long budget fo
 			"_native_admission_split.sql",
 			"_memory_run_resume.sql",
 			"_memory_worker_binding.sql",
-			// A card a room wake's answer answers, beyond the run's history (21 October 2026).
 			"_agent_file_edit_move.sql",
 			"_memory_run_resume_receipts.sql",
-			// Company sites: the check before the review, a publish's three steps and unpublishing (3 November 2026).
 			"_company_sites.sql",
-			// Private app links (v195): the share's check before the review, and the share.
 			"_company_app_sites.sql",
-			// Good will (20260930566000): a company agent's list and sort of the company's payments.
 			"_good_will.sql",
-			// The run's check around a tool call, in one call (7 November 2026).
 			"_native_run_check_one_call.sql",
-			// The Co-Founder deals agents out to members (20260930702000).
 			"_cofounder_offers_agents.sql",
-			// An agent's undo of a change in the company's code, how its request stands, and a change's description
-			// (20260930720000).
 			"_code_change_record.sql",
-			// An agent's import of existing code into the company's code, and how it stands (20260930736000).
 			"_code_import.sql",
-			// A run's data pass for the company data gateway (company databases, slice 5, 20260930750000), and one that
-			// carries a member's yes to a step that destroys data (slice 7, 20260930764000).
 			"_company_data_pass.sql",
 			"_data_step_approval.sql",
-			// The agent's home: the run's offer and its session's close (agent-box slice 1, 20260930752000).
 			"_home_exec_sessions.sql",
-			// A light ask's run stores its answer (light asks, 20260930761000).
 			"_light_asks.sql",
-			// The Co-Founder's senses, the facts its reading of the company is written from (20260930765000); by its number
-			// too, since 20260930724000_usage_wall_ends_on_any_company_reading.sql ends the same way.
 			"765000_company_reading.sql",
-			// Whether the run has a receipt under a key: end_role tells a repeat from a new call (20260930766000).
 			"_company_reading_tools.sql",
-			// A Claude Code worker's run reads its member's name and what its home changed (20260930772000).
 			"_claude_code_worker_on_home.sql",
 			"_claude_first_for_workers.sql",
 			"_claude_login_usage.sql",
@@ -155,7 +131,6 @@ it("lists exactly the calls the host makes inside a job, with the long budget fo
 			),
 		),
 	];
-	// The model request's fence moved to the long budget (#839's follow-up), found by name: a release re-slots the file.
 	const fenceLong = readdirSync(new URL("../../../supabase/migrations/", import.meta.url)).find((name) =>
 		name.endsWith("_runtime_fence_long_budget.sql"),
 	);
@@ -164,8 +139,6 @@ it("lists exactly the calls the host makes inside a job, with the long budget fo
 			[...text.matchAll(/set budget = 'long' where name = '(qorpera_[a-z0-9_]+)'/g)].map((m) => m[1]),
 		),
 	);
-	// The legacy sweep's step D takes calls out again (D4: save_attachment's request; D6: the agents' old todo, worker,
-	// routine and sidebar writers), found in every migration.
 	const deleted = /delete from public\.qorpera_native_host_calls where name = '(qorpera_[a-z0-9_]+)'/g;
 	const removed = new Set(
 		readdirSync(new URL("../../../supabase/migrations/", import.meta.url)).flatMap((name) =>
@@ -196,7 +169,6 @@ it("lists exactly the calls the host makes inside a job, with the long budget fo
 });
 
 it("lists exactly the calls the host makes between jobs, as the identity entry point allows them", () => {
-	// By name, not slot: a release re-slots the file (v171: 20260930005000 → 20260928469140).
 	const migrations = new URL("../../../supabase/migrations/", import.meta.url);
 	const file = readdirSync(migrations).find((name) => name.endsWith("_runtime_native_identity_call.sql"));
 	if (!file) throw new Error("The native identity call migration is missing");
@@ -217,11 +189,10 @@ it("classifies every database call the host's clients can make: inside a job, be
 	const clients = [
 		"cloud-native-provider-service.ts",
 		"cloud-company-path-control.ts",
+		"cloud-company-path-rpc-manifest.ts",
 		"cloud-coding-control.ts",
 		"cloud-native-coding-runtime.ts",
 	];
-	// In the clients' closed lists but never called by the native host: the office VM's own registry calls (G2-6c: with
-	// the lease proof its receiver asks), and the wake checks only SQL completion makes. The dispatch refuses them.
 	const neverByHost = new Set([
 		"qorpera_ack_runtime_office_drain",
 		"qorpera_ack_runtime_office_privacy",
@@ -271,7 +242,6 @@ it("classifies every database call the host's clients can make: inside a job, be
 		expect(NATIVE_HOST_CALLS.has(name)).toBe(false);
 		expect(NATIVE_HOST_IDENTITY_CALLS.has(name)).toBe(false);
 	}
-	// Every between-job call is one the host's own code makes.
 	const host = [
 		"cloud-native-provider-service.ts",
 		"cloud-identity-recovery-guest.ts",
@@ -279,13 +249,11 @@ it("classifies every database call the host's clients can make: inside a job, be
 	]
 		.map(source)
 		.join("\n");
-	// As a name in a client's list, or the last part of an RPC path.
 	for (const name of NATIVE_HOST_IDENTITY_CALLS) expect(host).toMatch(new RegExp(`["/]${name}"`));
 });
 
 it("gives the dispatch to every database client the host builds, and to its service", () => {
 	const main = readFileSync(new URL("../src/cloud-native-provider-service-main.ts", import.meta.url), "utf8");
-	// Every client the host builds on the project's address: a new one must be added here, and get the dispatch.
 	expect(
 		[...main.matchAll(/new (\w+)\(\s*(?:\{\s*supabaseUrl:\s*)?baseUrl\b/g)].map((match) => match[1]).sort(),
 	).toEqual([
@@ -298,15 +266,12 @@ it("gives the dispatch to every database client the host builds, and to its serv
 	expect(main).toMatch(/new SupabaseNativeProviderControlPlane\(\s*baseUrl,\s*publishableKey,\s*dispatch\.fetch,/);
 	expect(main).toMatch(/new HttpCloudCompanyPathControl\(\{[^}]*fetch: dispatch\.fetch[^}]*\}\)/);
 	expect(main).toMatch(/new HttpCloudCodingControl\(\{[^}]*fetch: dispatch\.fetch[^}]*\}\)/);
-	// G2-4: the capsule store signs through the dispatch, and the presence client has the publishable key and the
-	// holder's transport, never the service key.
 	expect(main).toMatch(/new SupabaseNativeCredentialCapsuleStore\(baseUrl, dispatch\.fetch\)/);
 	expect(main).toMatch(
 		/new RealtimeClient\(realtimeUrl\.href, \{[\s\S]*?params: \{ apikey: publishableKey \},[\s\S]*?transport: nativeHostRealtimeTransport\(dispatch\),/,
 	);
 	expect(main).not.toMatch(/createClient\(/);
 	expect(main).toMatch(/new NativeHostDispatch\(\{ supabaseUrl: baseUrl, identity \}\)/);
-	// G2-5: the host reads no service key, gives its clients the publishable key, and refuses to start with one.
 	expect(main).not.toMatch(/\bserviceKey\b/);
 	expect(main).toMatch(/serviceRoleKey: publishableKey/);
 	expect(main).toMatch(/environment\.QORPERA_NATIVE_PROVIDER_TRUSTED_SOURCE,\s*dispatch,\s*\)/);
@@ -376,7 +341,6 @@ it("sends a between-job call through the identity entry point with the holder's 
 	expect(headers.get("authorization")).toBeNull();
 	expect(first.signal).toBe(signal);
 	expect(first.redirect).toBe("error");
-	// The job's token never rides on a between-job call.
 	expect(JSON.parse(sent[1]!.init!.body as string)).toEqual({
 		p_compute_identity_id: IDENTITY_ID,
 		p_credential: IDENTITY_TOKEN,
@@ -390,11 +354,9 @@ it("sends a between-job call through the identity entry point with the holder's 
 it("signs a capsule's Storage request with the publishable key and the holder's credential", async () => {
 	const { dispatch, sent } = dispatchFixture();
 	const capsule = `${ORIGIN}/storage/v1/object/qorpera-native-compute-capsules/${IDENTITY_ID}.capsule`;
-	// Between jobs: the holder's identity credential. Whatever key or holder header the caller sent is replaced.
 	await dispatch.fetch(capsule, {
 		headers: { apikey: SERVICE_KEY, authorization: `Bearer ${SERVICE_KEY}`, "x-qorpera-identity": "job.forged" },
 	});
-	// In a job: that job's lease token; the upload's own headers and body pass as sent.
 	const release = dispatch.begin(JOB_ID, { leaseToken: TOKEN_A, publishableKey: PUBLISHABLE_KEY });
 	const body = new Uint8Array([1, 2, 3]);
 	await dispatch.fetch(capsule, {
@@ -418,7 +380,6 @@ it("signs a capsule's Storage request with the publishable key and the holder's 
 	expect(sent[1]!.init?.body).toBe(body);
 	expect(sent.every((call) => call.init?.redirect === "error")).toBe(true);
 	expect(dispatch.holderHeader()).toBe(`identity.${IDENTITY_TOKEN}`);
-	// Any other Storage request is refused: another bucket or name, a listing, a query, a deletion, a Request.
 	for (const [url, init] of [
 		[`${ORIGIN}/storage/v1/object/qorpera-identity-recovery/${IDENTITY_ID}.capsule`, { method: "GET" }],
 		[`${ORIGIN}/storage/v1/object/qorpera-native-compute-capsules/x.capsule`, { method: "GET" }],
@@ -460,7 +421,6 @@ it("puts the holder's credential on the presence WebSocket's upgrade", async () 
 	} finally {
 		server.close();
 	}
-	// Each connection carries the credential current when it opens.
 	expect(seen).toEqual([`job.${JOB_ID}.${TOKEN_A}`, `identity.${IDENTITY_TOKEN}`]);
 });
 
@@ -482,7 +442,6 @@ it("keeps other origins as sent, and refuses any other call on the project's ori
 		"/rest/v1/qorpera_runner_jobs",
 		"/rest/v1/rpc/QORPERA_DESCRIBE_NATIVE_TOOL_AUTHORITY",
 		"/rest/v1/rpc/QORPERA_LIST_NATIVE_PROVIDER_ACCOUNT_REFRESHES",
-		// Only a capsule's Storage request and the entry points go on the project's origin.
 		"/graphql/v1",
 		"/auth/v1/user",
 		"/functions/v1/anything",
@@ -495,7 +454,6 @@ it("keeps other origins as sent, and refuses any other call on the project's ori
 	await expect(dispatch.fetch(url, { method: "GET" })).rejects.toThrow("malformed");
 	await expect(dispatch.fetch(`${url}?select=*`, rpc("{}"))).rejects.toThrow("malformed");
 	await expect(dispatch.fetch(new Request(url, rpc("{}")))).rejects.toThrow("malformed");
-	// The arguments are spliced in as sent, so they must be one JSON object: nothing can add a key of the entry point's.
 	for (const body of [
 		'{},"p_credential":"x"',
 		'{"a":1},"p_name":"qorpera_complete_native_provider_login"',
@@ -534,7 +492,6 @@ it("checks the holder's identity credential once, and an execution host's run re
 	});
 	await call();
 	release();
-	// The next run's machine brings its own; until then the released run's credential stays, and no longer works.
 	await call();
 	expect(() =>
 		dispatch.begin(JOB_ID, {
@@ -569,7 +526,6 @@ it("never sends a listed call outside a job or without its token, and holds one 
 	expect(fetcher.mock.calls.at(-1)?.[1]?.body).toContain(TOKEN_B);
 	releaseB();
 	await expect(call()).rejects.toThrow("outside a job");
-	// A malformed call is refused as malformed, in a job or not.
 	await expect(
 		dispatch.fetch(`${ORIGIN}/rest/v1/rpc/qorpera_describe_native_tool_authority`, { method: "GET" }),
 	).rejects.toThrow("malformed");
@@ -659,8 +615,6 @@ async function hostServiceFixture(outcome: "succeed" | "fail" | "wait" = "succee
 	});
 	const { dispatch, sent } = dispatchFixture();
 	const call = (name: string) => dispatch.fetch(`${ORIGIN}/rest/v1/rpc/${name}`, rpc("{}"));
-	// Each execution makes a listed call through the dispatch, as the runtime's clients do; a stopped one makes its
-	// cleanup call (presence forget) as it unwinds.
 	const execute = vi.spyOn(host, "execute").mockImplementation(async (_request, signal) => {
 		await call("qorpera_describe_native_tool_authority");
 		if (outcome === "fail") throw new Error("Synthetic execution ended");
@@ -679,7 +633,6 @@ async function hostServiceFixture(outcome: "succeed" | "fail" | "wait" = "succee
 	return { binding, authority, dispatch, sent, execute, log, service, url, bridgeToken, call };
 }
 
-/** A company execution's body as the runner's bridge builds it. */
 async function executionBody(
 	authority: CloudRunnerNativeAuthority,
 	job: { jobId: string; attemptCount: number },
@@ -768,7 +721,6 @@ it("refuses an execution without a valid credential with a fixed code and never 
 			expect(refused.status).toBe(422);
 			expect(await refused.json()).toEqual({ error: "request rejected", code: "NATIVE_HOST_CREDENTIAL" });
 		}
-		// Only the company request is accepted: the whole-tree schema, or a host-supplied input or payload, is refused.
 		for (const body of [
 			{ ...valid, schema: "qorpera.native-provider-execution/v1" },
 			{ ...valid, input: { company_root: "/x" } },
@@ -779,7 +731,6 @@ it("refuses an execution without a valid credential with a fixed code and never 
 			expect(await refused.json()).toEqual({ error: "request rejected", code: "UNCLASSIFIED" });
 		}
 		expect(f.execute).not.toHaveBeenCalled();
-		// A second execution while one still holds the host is refused as busy.
 		const first = await post(valid);
 		await vi.waitFor(() => expect(f.execute).toHaveBeenCalledOnce());
 		const second = await post({

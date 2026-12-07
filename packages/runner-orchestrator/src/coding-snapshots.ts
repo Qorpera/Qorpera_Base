@@ -231,6 +231,24 @@ class SnapshotBuildAbandoned extends Error {
 	}
 }
 
+function isSnapshotLeaseLostError(error: unknown): boolean {
+	let current: unknown = error;
+	for (let depth = 0; depth < 5 && current !== undefined && current !== null; depth++) {
+		if (current instanceof CodingControlRefused) return true;
+		if (current instanceof Error) {
+			const code = (current as { code?: unknown }).code;
+			if (code === "42501") return true;
+			if (/\b42501\b|lease unavailable|LEASE_EXPIRED|CODING_CONTROL_REFUSED/i.test(current.message)) {
+				return true;
+			}
+			current = current.cause;
+			continue;
+		}
+		break;
+	}
+	return false;
+}
+
 function isSessionAuthorityRefusal(error: unknown): boolean {
 	let current: unknown = error;
 	for (let depth = 0; depth < 5 && current !== undefined && current !== null; depth++) {
@@ -375,7 +393,39 @@ export class CodingSnapshotBuilder {
 		if (signal?.aborted) return Promise.reject(signal.reason ?? new Error("CODING_SNAPSHOT_BUILD_ABORTED"));
 		const key = queueKey(request, this.#vmPolicy.imageFingerprint);
 		return new Promise<CodingSnapshotBuildOutcome>((resolve, reject) => {
-			this.#queue.push({ key, request, resolve, reject, signal });
+			let settled = false;
+			let entry: QueuedBuild;
+			const onAbort = () => {
+				if (settled) return;
+				const idx = this.#queue.indexOf(entry);
+				if (idx >= 0) {
+					settled = true;
+					this.#queue.splice(idx, 1);
+					reject(signal?.reason ?? new Error("CODING_SNAPSHOT_BUILD_ABORTED"));
+				}
+			};
+			const cleanup = () => {
+				signal?.removeEventListener("abort", onAbort);
+			};
+			entry = {
+				key,
+				request,
+				signal,
+				resolve: (outcome) => {
+					if (settled) return;
+					settled = true;
+					cleanup();
+					resolve(outcome);
+				},
+				reject: (error) => {
+					if (settled) return;
+					settled = true;
+					cleanup();
+					reject(error);
+				},
+			};
+			signal?.addEventListener("abort", onAbort, { once: true });
+			this.#queue.push(entry);
 			this.#scheduleDrain();
 		});
 	}
@@ -550,32 +600,97 @@ export class CodingSnapshotBuilder {
 		const { build } = claim;
 		const vmName = buildVmName(build.buildId);
 		const buildController = new AbortController();
-		const onOuterAbort = () => buildController.abort(outerSignal.reason ?? new Error("BUILD_ABORTED"));
+		const renewController = new AbortController();
+		let timedOut = false;
+		let leaseLost = false;
+		let renewStopped = false;
+		let renewTimer: ReturnType<typeof setTimeout> | null = null;
+		const parsedLeaseUntil = Date.parse(build.leaseUntil);
+		let leaseDeadlineMs = Number.isFinite(parsedLeaseUntil)
+			? parsedLeaseUntil
+			: Date.now() + this.#leaseSeconds * 1000;
+		const stopRenewal = () => {
+			renewStopped = true;
+			if (renewTimer) {
+				clearTimeout(renewTimer);
+				renewTimer = null;
+			}
+			if (!renewController.signal.aborted) {
+				renewController.abort(new Error("RENEW_STOPPED"));
+			}
+		};
+		const onOuterAbort = () => {
+			stopRenewal();
+			buildController.abort(outerSignal.reason ?? new Error("BUILD_ABORTED"));
+		};
 		outerSignal.addEventListener("abort", onOuterAbort, { once: true });
 		const timeoutHandle = setTimeout(() => {
+			timedOut = true;
+			stopRenewal();
 			buildController.abort(new SnapshotStepFailure("BUILD_TIMEOUT", "Snapshot build exceeded timeout."));
 		}, this.#buildTimeoutMs);
 		timeoutHandle.unref();
 
-		let leaseLost = false;
 		const renewIntervalMs = Math.max(5_000, Math.floor((this.#leaseSeconds * 1000) / 2));
-		const renewHandle = setInterval(() => {
-			void this.#control
-				.rpc(
+		let consecutiveTransientErrors = 0;
+		const scheduleRenew = (delayMs: number) => {
+			if (renewStopped || renewController.signal.aborted) return;
+			renewTimer = setTimeout(() => {
+				renewTimer = null;
+				if (renewStopped || renewController.signal.aborted) return;
+				void runRenew();
+			}, delayMs);
+			renewTimer.unref();
+		};
+		const runRenew = async () => {
+			if (renewStopped || renewController.signal.aborted) return;
+			try {
+				const renewed = await this.#control.rpc(
 					"qorpera_renew_coding_snapshot_build",
 					{
 						p_build_id: build.buildId,
 						p_lease_token: build.leaseToken,
 						p_lease_seconds: this.#leaseSeconds,
 					},
-					buildController.signal,
-				)
-				.catch(() => {
+					renewController.signal,
+				);
+				if (renewStopped || renewController.signal.aborted) return;
+				consecutiveTransientErrors = 0;
+				const nextUntil = typeof renewed === "string" ? Date.parse(renewed) : Number.NaN;
+				leaseDeadlineMs = Number.isFinite(nextUntil) ? nextUntil : Date.now() + this.#leaseSeconds * 1000;
+				scheduleRenew(renewIntervalMs);
+			} catch (error) {
+				if (renewStopped || renewController.signal.aborted) return;
+				if (isSnapshotLeaseLostError(error)) {
 					leaseLost = true;
+					stopRenewal();
 					buildController.abort(new SnapshotStepFailure("LEASE_EXPIRED", "Snapshot build lease lost."));
+					return;
+				}
+				consecutiveTransientErrors += 1;
+				const remainingMs = leaseDeadlineMs - Date.now();
+				if (remainingMs <= 0) {
+					leaseLost = true;
+					stopRenewal();
+					buildController.abort(new SnapshotStepFailure("LEASE_EXPIRED", "Snapshot build lease lost."));
+					return;
+				}
+				const backoffMs = Math.min(
+					1_000 * 2 ** (consecutiveTransientErrors - 1),
+					15_000,
+					Math.max(250, Math.floor(remainingMs / 2)),
+				);
+				this.#report({
+					event: "coding-snapshot-renew-retry",
+					buildId: build.buildId,
+					attempt: consecutiveTransientErrors,
+					backoffMs,
+					error: error instanceof Error ? error.message : String(error),
 				});
-		}, renewIntervalMs);
-		renewHandle.unref();
+				scheduleRenew(backoffMs);
+			}
+		};
+		scheduleRenew(renewIntervalMs);
 
 		let logBuffer = "";
 		const maxLogChars = CODING_SNAPSHOT_LOG_MAX_JSON_BYTES * 4;
@@ -667,6 +782,7 @@ export class CodingSnapshotBuilder {
 				buildSignal,
 			);
 			const completed = asObject(completedRaw, "CODING_SNAPSHOT_COMPLETE");
+			stopRenewal();
 			this.#report({
 				event: "coding-snapshot-build-ready",
 				buildId: build.buildId,
@@ -681,6 +797,7 @@ export class CodingSnapshotBuilder {
 				expiresAt: typeof completed.expiresAt === "string" ? completed.expiresAt : null,
 			};
 		} catch (error) {
+			stopRenewal();
 			if (publishedFingerprint) {
 				// WHY: Remove an unpublished-in-SQL image if completion RPC fails so orphaned LXD images never leak disk.
 				const cleanupSignal = AbortSignal.timeout(this.#cleanupTimeoutMs);
@@ -688,9 +805,10 @@ export class CodingSnapshotBuilder {
 					.deleteImage(this.#vmPolicy.project, publishedFingerprint, cleanupSignal)
 					.catch(() => undefined);
 			}
-			const aborted = outerSignal.aborted || leaseLost || error instanceof SnapshotBuildAbandoned;
-			const code =
-				error instanceof SnapshotBuildAbandoned
+			const aborted = !timedOut && (outerSignal.aborted || leaseLost || error instanceof SnapshotBuildAbandoned);
+			const code = timedOut
+				? "BUILD_TIMEOUT"
+				: error instanceof SnapshotBuildAbandoned
 					? error.code
 					: aborted
 						? leaseLost
@@ -724,7 +842,7 @@ export class CodingSnapshotBuilder {
 				? { state: "abandoned", code, buildId: build.buildId }
 				: { state: "failed", code, buildId: build.buildId, log: logText };
 		} finally {
-			clearInterval(renewHandle);
+			stopRenewal();
 			clearTimeout(timeoutHandle);
 			outerSignal.removeEventListener("abort", onOuterAbort);
 			this.#activePublishedFingerprint = null;

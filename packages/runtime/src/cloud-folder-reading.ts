@@ -16,7 +16,9 @@ import {
 import type { JsonValue } from "@qorpera/contracts";
 import type { CloudCompanyFolderClient, CloudCompanyFolderUnit } from "./cloud-company-folder-client.ts";
 import { type CloudCompanyPathControl, CloudCompanyPathNotText } from "./cloud-company-path-gateway.ts";
+import { unavailable } from "./cloud-folder-file-tools.ts";
 import { invalidMessage } from "./cloud-folder-hiring.ts";
+import { folderWriterRefusal, readStructuredFolderText } from "./cloud-folder-writer-shared.ts";
 import {
 	type CloudNativeToolBinding,
 	type CloudNativeToolIdentity,
@@ -34,38 +36,16 @@ import {
 import type { CloudNativeToolOperations } from "./cloud-native-tool-operations.ts";
 import type { CloudRuntimeToolOperation } from "./cloud-runtime-observability.ts";
 
-/*
- * The company's reading of itself (lanes/company-reading-20261114; the founder, 14 November 2026: "It should feel like
- * the company is conscious almost"). Two pieces of the Co-Founder's company runs:
- *
- * - Its senses: the platform's plain facts about the whole company (`qorpera_describe_company_senses`, 20260930765000),
- *   read beside its open work and put in its context message as they are. A read that fails leaves `senses` null and
- *   the run goes on.
- * - `update_reading`: a thin writer of the one file, QorperaOS/vision/reading.md (deploy/first-node/
- *   RUNTIME-COMPANY-STATE-FILES.md §2 "reading"), modelled on hire_agent's writer (cloud-folder-hiring.ts). The file's
- *   own checks run with the arguments; what the parser cannot know (that each agent is an active agent's folder, that
- *   each member waited for is a member) is checked from the company before the receipt, and so is the team decision a
- *   move of attention owes: a save whose attention names another thing than the saved reading's needs `team`, the
- *   changes in the team or none with a reason, and the changes become the file's `changes`. Without a move `team` may
- *   be left out, and the saved changes stay while they are under seven days old. One unit, under the call's receipt,
- *   over the version read; saving the reading is plain, the company's bookkeeping, so it is never reviewed. Every check
- *   before the receipt still passes once the call's own save is in, so a replay of the same call reaches its receipt.
- */
-
 const TOOL_VERSION = "folder-v2/1";
 const OPERATION_KEY = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,95}$/;
-/** The saved changes stay through a save that does not move attention while they are younger than this. */
 const CHANGES_KEPT_MS = 7 * 24 * 60 * 60 * 1000;
-/** Why a team stays as it is, in characters. */
 const NONE_REASON_CHARS = 280;
-/** The senses' answer as the runtime takes it into the context, at most: SQL keeps it under 8 KiB. */
 const SENSES_MAX_BYTES = 16 * 1024;
 
 const FIELDS = ["operationKey", "sentence", "line", "attention", "things", "notes", "team"] as const;
 const THING_FIELDS = ["key", "name", "shape", "full", "state", "agents", "waitsFor"] as const;
 const CHANGE_FIELDS = ["agent", "what", "line"] as const;
 
-/** The team decision a move of attention owes: the changes, or none with a reason. */
 export type CloudReadingTeam = { readonly changes: readonly ReadingChange[] } | { readonly none: string };
 
 export interface CloudReadingRequest {
@@ -78,7 +58,6 @@ export interface CloudReadingRequest {
 	readonly team?: CloudReadingTeam;
 }
 
-/** The Co-Founder's senses for its context message: the read's answer as it is, checked to be of this run. */
 export async function describeCloudCompanySenses(
 	binding: CloudNativeToolBinding,
 	control: CloudCompanyPathControl,
@@ -129,7 +108,6 @@ const texts = (value: unknown, what: string): string[] => {
 	});
 };
 
-/** The file a request saves, with the changes it is given. */
 const readingOf = (request: CloudReadingRequest, changes: readonly ReadingChange[]): Omit<ReadingFile, "kind"> => ({
 	sentence: request.sentence,
 	line: request.line,
@@ -139,14 +117,12 @@ const readingOf = (request: CloudReadingRequest, changes: readonly ReadingChange
 	notes: request.notes,
 });
 
-/** The parser's problems with the file a request saves. */
 function readingProblems(file: Omit<ReadingFile, "kind">): { message: string }[] {
 	const parsed = parseCompanyStateFile(READING_PATH, writeReadingFile(file));
 	if (!parsed) return [{ message: `${READING_PATH} is not a company state file` }];
 	return parsed.ok ? [] : [...parsed.problems];
 }
 
-/** update_reading's arguments, with the file's own checks: everything that needs no read. */
 export function parseCloudReadingArguments(value: JsonValue): CloudReadingRequest {
 	const a = closed(value, FIELDS, "update_reading");
 	if (typeof a.operationKey !== "string" || !OPERATION_KEY.test(a.operationKey))
@@ -224,12 +200,10 @@ export function parseCloudReadingArguments(value: JsonValue): CloudReadingReques
 	return request;
 }
 
-/** The company's reading as a file of the folder: its one writer. */
 export class CloudFolderReading {
 	readonly #folder: CloudCompanyFolderClient;
 	readonly #operations: CloudNativeToolOperations;
 	readonly #identity: CloudNativeToolIdentity;
-	/** The company's members, by user id (the Co-Founder's crew_and_members read). */
 	readonly #members: (signal: AbortSignal) => Promise<ReadonlySet<string>>;
 	readonly #now: () => number;
 
@@ -249,20 +223,16 @@ export class CloudFolderReading {
 
 	async save(request: CloudReadingRequest, context: CloudToolContext): Promise<CloudToolContent> {
 		const signal = context.signal;
-		// A commit no one can complete would fence this run's later operations: refuse before writing anything.
 		if (!this.#operations.completesFolderCommits) throw new Error("This run cannot complete folder writes");
-		let found: Awaited<ReturnType<CloudCompanyFolderClient["readText"]>>;
-		try {
-			found = await this.#folder.readText(READING_PATH, COMPANY_STATE_FILE_MAX_BYTES, signal);
-		} catch (error) {
-			if (error instanceof CloudCompanyPathNotText)
-				throw new CloudToolRefusal(
-					`${READING_PATH} is not a text file of at most 64 KiB; replace it with company_write or company_delete first`,
-				);
-			throw error;
-		}
+		const found = await readStructuredFolderText(
+			this.#folder,
+			READING_PATH,
+			COMPANY_STATE_FILE_MAX_BYTES,
+			signal,
+			`${READING_PATH} is not a text file of at most 64 KiB; replace it with company_write or company_delete first`,
+			"saved",
+		);
 		const parsed = found ? parseCompanyStateFile(READING_PATH, found.text) : null;
-		// A saved file that does not read as a reading (a member's hand edit gone wrong) is replaced, and owes nothing.
 		const saved = parsed?.ok && parsed.file.kind === "reading" ? parsed.file : null;
 		const moved = saved !== null && saved.attention !== request.attention;
 		if (moved && !request.team)
@@ -270,8 +240,10 @@ export class CloudFolderReading {
 				'attention moves to another thing than the saved reading\'s, and a move owes the team decision: call again with team, the changes in the team (agent, what: joined, ended or changed, line) or {"none": "<why the team stays as it is>"}',
 			);
 		const changes =
-			request.team && "changes" in request.team
-				? request.team.changes
+			request.team !== undefined
+				? "changes" in request.team
+					? request.team.changes
+					: []
 				: saved && found && this.#now() - Date.parse(found.entry.updatedAt) < CHANGES_KEPT_MS
 					? saved.changes
 					: [];
@@ -309,8 +281,8 @@ export class CloudFolderReading {
 				target: { path: READING_PATH },
 				requiresCompanyRevision: true,
 			},
-			// The folder core decides at the commit, under this call's receipt.
 			authorize: async () => {},
+			refused: folderWriterRefusal,
 			perform: async (_operation, { receiptId, signal: performSignal }) => {
 				const committed = await this.#folder.commit(
 					`reading-file:${request.operationKey}`,
@@ -344,8 +316,6 @@ export class CloudFolderReading {
 		});
 	}
 
-	/** What the parser cannot check: each agent of a thing is an active agent's folder, each agent of a change an agent's
-	 * folder (an ended role is archived), and each member waited for a member of the company. */
 	async #checkCompany(
 		request: CloudReadingRequest,
 		changes: readonly ReadingChange[],
@@ -353,23 +323,29 @@ export class CloudFolderReading {
 	): Promise<void> {
 		const attending = new Set(request.things.flatMap((thing) => thing.agents));
 		const named = new Set([...attending, ...changes.map((change) => change.agent)]);
-		const statuses = new Map<string, "active" | "archived" | null>();
-		await Promise.all(
-			[...named].map(async (handle) => {
-				const path = osPath(`agents/${handle}/agent.md`);
-				let status: "active" | "archived" | null = null;
-				if (isCompanyStateName(handle)) {
-					try {
-						const read = await this.#folder.readText(path, COMPANY_STATE_FILE_MAX_BYTES, signal);
-						const agent = read ? parseCompanyStateFile(path, read.text) : null;
-						if (agent?.ok && agent.file.kind === "agent") status = agent.file.status;
-					} catch (error) {
-						if (!(error instanceof CloudCompanyPathNotText)) throw error;
-					}
-				}
-				statuses.set(handle, status);
-			}),
+		const waited = [...new Set(request.things.flatMap((thing) => thing.waitsFor))].filter(
+			(id) => id !== READING_FOUNDERS,
 		);
+		const statuses = new Map<string, "active" | "archived" | null>();
+		const [, members] = await Promise.all([
+			Promise.all(
+				[...named].map(async (handle) => {
+					const path = osPath(`agents/${handle}/agent.md`);
+					let status: "active" | "archived" | null = null;
+					if (isCompanyStateName(handle)) {
+						try {
+							const read = await this.#folder.readText(path, COMPANY_STATE_FILE_MAX_BYTES, signal);
+							const agent = read ? parseCompanyStateFile(path, read.text) : null;
+							if (agent?.ok && agent.file.kind === "agent") status = agent.file.status;
+						} catch (error) {
+							if (!(error instanceof CloudCompanyPathNotText)) unavailable(error, "saved");
+						}
+					}
+					statuses.set(handle, status);
+				}),
+			),
+			waited.length > 0 ? this.#members(signal) : Promise.resolve(null),
+		]);
 		for (const handle of [...attending].sort())
 			if (statuses.get(handle) !== "active")
 				throw new CloudToolRefusal(
@@ -380,11 +356,7 @@ export class CloudFolderReading {
 				throw new CloudToolRefusal(
 					`${change.agent} is not an agent's folder under ${osPath("agents")}/: a change names the agent by its folder name`,
 				);
-		const waited = [...new Set(request.things.flatMap((thing) => thing.waitsFor))].filter(
-			(id) => id !== READING_FOUNDERS,
-		);
-		if (!waited.length) return;
-		const members = await this.#members(signal);
+		if (!waited.length || !members) return;
 		const stranger = waited.find((id) => !members.has(id));
 		if (stranger)
 			throw new CloudToolRefusal(
@@ -393,7 +365,6 @@ export class CloudFolderReading {
 	}
 }
 
-/** The company's members by user id, as the Co-Founder's crew read gives them (qorpera_cofounder_crew). */
 export function cloudCompanyMembers(
 	binding: CloudNativeToolBinding,
 	control: CloudCompanyPathControl,
@@ -419,10 +390,8 @@ export function cloudCompanyMembers(
 	};
 }
 
-/** `update_reading`, the Co-Founder's in its company runs (the runtime offers it to no other run). */
 export function cloudReadingTool(identity: CloudNativeToolIdentity, writer: CloudFolderReading): CloudNativeTool {
 	const expected = Object.freeze({ ...identity });
-	// One request per operation key in this run: a key is bound to the first request that ran under it.
 	const bound = new Map<string, string>();
 	const rebinding = (request: CloudReadingRequest) => {
 		const text = JSON.stringify(request);
@@ -508,7 +477,6 @@ export function cloudReadingTool(identity: CloudNativeToolIdentity, writer: Clou
 			context.signal.throwIfAborted();
 			const request = value as unknown as CloudReadingRequest;
 			const text = rebinding(request);
-			// Bound before it runs, so reusing the key with other arguments is refused, not retried.
 			if (!bound.has(request.operationKey)) bound.set(request.operationKey, text);
 			return writer.save(request, context);
 		},

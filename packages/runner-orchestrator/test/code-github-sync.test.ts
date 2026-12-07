@@ -21,6 +21,7 @@ import type { CodeHostJobs } from "../src/code-host-views.ts";
 import { codingErrorDetail } from "../src/coding-error-detail.ts";
 import type { CodingRepositoryCredentials } from "../src/coding-executor-host.ts";
 import { type CodingBrokerGitCommand, codingBrokerGitFailure } from "../src/coding-git.ts";
+import { CodingSecretMask } from "../src/coding-secret-mask.ts";
 import { localShell } from "./helpers/code-host-shell.ts";
 
 const exec = promisify(execFile);
@@ -176,7 +177,35 @@ async function setupFixture(
 	const env = gitEnv(root);
 	const layout: CodeHostLayout = { companyRoot, scratchRoot, git: GIT };
 	const shellLog: CodeHostCommand[] = [];
-	const shell = localShell(shellLog);
+	const baseShell = localShell(shellLog);
+	const shell =
+		process.platform === "darwin"
+			? {
+					run(command: CodeHostCommand, signal: AbortSignal) {
+						let argv = command.argv.filter((arg) => arg !== "--ref-format=files");
+						if (argv[0] === "/usr/bin/mkdir") argv[0] = "/bin/mkdir";
+						else if (argv[0] === "/usr/bin/rm") argv[0] = "/bin/rm";
+						else if (argv[0] === "/usr/bin/chmod") argv[0] = "/bin/chmod";
+						else if (argv[0] === "/usr/bin/dd") argv[0] = "/bin/dd";
+						else if (argv[0] === "/usr/bin/find" && argv.includes("-printf")) {
+							argv = [
+								"/bin/sh",
+								"-c",
+								'for p in "$1"/pack-*.pack; do [ -f "$p" ] || continue; printf "%s %s\\n" "$(stat -f %z "$p")" "$p"; done',
+								"sh",
+								argv[1]!,
+							];
+						} else if (argv[0] === "/bin/sh" && argv[1] === "-c" && typeof argv[2] === "string") {
+							argv[2] = argv[2]
+								.replaceAll("mv -fT", "mv -f")
+								.replaceAll("sha256sum", "shasum -a 256")
+								.replaceAll("/usr/bin/mkdir", "/bin/mkdir")
+								.replaceAll("/usr/bin/rm", "/bin/rm");
+						}
+						return baseShell.run({ ...command, argv }, signal);
+					},
+				}
+			: baseShell;
 
 	const hosts: Pick<CodeHostJobs, "run"> = {
 		run: async (_companyId, _environmentId, signal, fn) => fn({ shell, layout, signal }, BLOCK),
@@ -284,26 +313,29 @@ async function setupFixture(
 	};
 
 	const fetchMock = vi.fn<typeof fetch>();
+	const gitCommands: CodingBrokerGitCommand[] = [];
 	const steps: string[][] = [];
 	const bundles: { prerequisites: string[]; shallow: string[] }[] = [];
 	const reports: Record<string, unknown>[] = [];
+	const runGit = async (command: CodingBrokerGitCommand) => {
+		gitCommands.push(command);
+		const step = gitStep(command);
+		steps.push(step);
+		await options.onGit?.(command);
+		const output = await runBrokerGitLocally(remoteBare, command);
+		if (step[0] === "bundle" && step[1] === "create") {
+			bundles.push({
+				prerequisites: prerequisitesOf(await readFile(step[3] as string)),
+				shallow: await shallowOf(command.cwd),
+			});
+		}
+		return output;
+	};
 	const syncer = new CodeGitHubSync({
 		hosts,
 		credentials,
 		scratchRoot: brokerRoot,
-		runGit: async (command) => {
-			const step = gitStep(command);
-			steps.push(step);
-			await options.onGit?.(command);
-			const output = await runBrokerGitLocally(remoteBare, command);
-			if (step[0] === "bundle" && step[1] === "create") {
-				bundles.push({
-					prerequisites: prerequisitesOf(await readFile(step[3] as string)),
-					shallow: await shallowOf(command.cwd),
-				});
-			}
-			return output;
-		},
+		runGit,
 		fetch: fetchMock,
 		report: (event) => reports.push(event),
 		...(options.fetchDepths ? { fetchDepths: options.fetchDepths } : {}),
@@ -339,6 +371,8 @@ async function setupFixture(
 	return {
 		syncer,
 		hosts,
+		runGit,
+		gitCommands,
 		steps,
 		bundles,
 		reports,
@@ -394,9 +428,94 @@ describe("codeGitHubSyncRequestOf / codeGitHubSyncOutcomeOf", () => {
 		expect(() =>
 			codeGitHubSyncRequestOf({ ...common, op: "sync", githubSync: { githubRepo: "bad", remoteBranch: "main" } }),
 		).toThrow("CODE_REQUEST_INVALID");
+		for (const badLocalRef of [
+			"--all",
+			"-n",
+			"refs/qorpera/in-qorpera",
+			"refs/qorpera/sites/change-1",
+			"refs/heads/a..b",
+			"refs/heads/feat a",
+			"refs/heads/feat\n--all",
+			"HEAD",
+			"refs/remotes/origin/main",
+		]) {
+			expect(
+				() =>
+					codeGitHubSyncRequestOf({
+						...common,
+						op: "push",
+						githubSync: { githubRepo: "acme/shop", remoteBranch: "feat/a", localRef: badLocalRef },
+					}),
+				badLocalRef,
+			).toThrow("CODE_REQUEST_INVALID");
+		}
+		expect(
+			codeGitHubSyncRequestOf({
+				...common,
+				op: "push",
+				githubSync: { githubRepo: "acme/shop", remoteBranch: "feat/a", localRef: "refs/tags/v1.0.0" },
+			}),
+		).toMatchObject({ op: "push", localRef: "refs/tags/v1.0.0" });
+		expect(
+			codeGitHubSyncRequestOf({
+				...common,
+				op: "push",
+				githubSync: { githubRepo: "acme/shop", remoteBranch: "feat/a", localRef: "a".repeat(40) },
+			}),
+		).toMatchObject({ op: "push", localRef: "a".repeat(40) });
 		expect(() => codeGitHubSyncOutcomeOf({ schema: "bad", state: "busy" })).toThrow(
 			"CODE_GITHUB_SYNC_OUTCOME_INVALID",
 		);
+		for (const badOutcome of [
+			{ schema: "qorpera.code-request-outcome/v1", state: "done", result: "synced" },
+			{
+				schema: "qorpera.code-request-outcome/v1",
+				state: "done",
+				result: "synced",
+				githubRepo: "acme/shop",
+				remoteBranch: "main",
+				remoteSha: "not-a-sha",
+				mainSha: "a".repeat(40),
+				ahead: 0,
+				behind: 0,
+				diverged: false,
+			},
+			{
+				schema: "qorpera.code-request-outcome/v1",
+				state: "done",
+				result: "pulled",
+				githubRepo: "acme/shop",
+				remoteBranch: "main",
+				mainBefore: "a".repeat(40),
+				mainAfter: "b".repeat(40),
+				remoteSha: "b".repeat(40),
+				mode: "rebased",
+				commitsPulled: 1,
+			},
+			{
+				schema: "qorpera.code-request-outcome/v1",
+				state: "done",
+				result: "pushed",
+				githubRepo: "acme/shop",
+				localRef: "--all",
+				remoteBranch: "feat/a",
+				headSha: "a".repeat(40),
+				previousRemoteSha: null,
+				created: true,
+			},
+			{
+				schema: "qorpera.code-request-outcome/v1",
+				state: "done",
+				result: "pr_created",
+				githubRepo: "acme/shop",
+				number: 0,
+				url: "http://insecure.example/1",
+			},
+		]) {
+			expect(() => codeGitHubSyncOutcomeOf(badOutcome), JSON.stringify(badOutcome)).toThrow(
+				"CODE_GITHUB_SYNC_OUTCOME_INVALID",
+			);
+		}
 	});
 });
 
@@ -578,6 +697,92 @@ describe("CodeGitHubSync", () => {
 			code: "GITHUB_SYNC_SECRET_DETECTED",
 			paths: ["config.ts"],
 		});
+	});
+
+	it("scans blobs larger than 64 KiB, catches non-ASCII .env paths, enforces vault secret masks, and short-circuits no-op syncs without fetching", async () => {
+		const f = await setupFixture();
+		const bigContent = `${"x".repeat(120_000)}\nconst key = "AKIAIOSFODNN7EXAMPLE";\n${"y".repeat(40_000)}\n`;
+		await f.commitOnLocal("feat/large-secret", { "dist/bundle.js": bigContent }, "Large bundle leak");
+		const largeLeak = await f.syncer.run(
+			{
+				...f.baseRequest,
+				op: "push",
+				localRef: "refs/heads/feat/large-secret",
+				remoteBranch: "feat/large-secret",
+				allowDefaultBranch: false,
+			},
+			new AbortController().signal,
+		);
+		expect(largeLeak).toMatchObject({
+			state: "refused",
+			code: "GITHUB_SYNC_SECRET_DETECTED",
+			paths: ["dist/bundle.js"],
+		});
+
+		await f.commitOnLocal("feat/unicode-env", { "café/.env": "SECRET=1\n" }, "Unicode env leak");
+		const unicodeEnvLeak = await f.syncer.run(
+			{
+				...f.baseRequest,
+				op: "push",
+				localRef: "refs/heads/feat/unicode-env",
+				remoteBranch: "feat/unicode-env",
+				allowDefaultBranch: false,
+			},
+			new AbortController().signal,
+		);
+		expect(unicodeEnvLeak).toMatchObject({
+			state: "refused",
+			code: "GITHUB_SYNC_SECRET_DETECTED",
+			paths: ["café/.env"],
+		});
+
+		const vaultSecret = "vault-super-secret-value-9876543210";
+		const maskedSyncer = new CodeGitHubSync({
+			hosts: f.hosts,
+			credentials: f.credentials,
+			scratchRoot: f.brokerRoot,
+			runGit: f.runGit,
+			fetch: f.fetchMock,
+			secrets: new CodingSecretMask([vaultSecret]),
+		});
+		await f.commitOnLocal(
+			"feat/vault-secret",
+			{ "dump.sql": `${"a".repeat(90_000)}\nINSERT INTO t VALUES ('${vaultSecret}');\n` },
+			"Large vault leak",
+		);
+		const vaultLeak = await maskedSyncer.run(
+			{
+				...f.baseRequest,
+				op: "push",
+				localRef: "refs/heads/feat/vault-secret",
+				remoteBranch: "feat/vault-secret",
+				allowDefaultBranch: false,
+			},
+			new AbortController().signal,
+		);
+		expect(vaultLeak).toMatchObject({
+			state: "refused",
+			code: "GITHUB_SYNC_SECRET_DETECTED",
+			paths: ["dump.sql"],
+		});
+		expect(JSON.stringify(vaultLeak)).not.toContain(vaultSecret);
+
+		f.gitCommands.length = 0;
+		const noopSync = await f.syncer.run(
+			{ ...f.baseRequest, op: "sync", remoteBranch: "main" },
+			new AbortController().signal,
+		);
+		expect(noopSync).toMatchObject({
+			state: "done",
+			result: "synced",
+			remoteSha: f.initialMain,
+			mainSha: f.initialMain,
+			ahead: 0,
+			behind: 0,
+			diverged: false,
+		});
+		expect(f.gitCommands.some((c) => c.args.includes("fetch"))).toBe(false);
+		expect(f.gitCommands.some((c) => c.args.includes("bundle"))).toBe(false);
 	});
 
 	it("creates GitHub pull requests, recovers idempotently on 422 already-exists, and surfaces other 422 refusals", async () => {

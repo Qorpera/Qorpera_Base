@@ -157,6 +157,34 @@ describe("ObjectGatewayJournal durability and admission guards", () => {
 		expect(await journal.list("pending")).toEqual(["pending/a", "pending/b"]);
 	});
 
+	it("rotates audit.jsonl across bounded segments and fsyncs the root only on create or rotate", async () => {
+		const base = await tempRoot();
+		const stateRoot = join(base, "audit-state");
+		await mkdir(stateRoot, { mode: 0o700 });
+		let rootSyncs = 0;
+		hooks.onDirSync = async (directory) => {
+			if (directory === stateRoot) rootSyncs++;
+		};
+		const journal = new ObjectGatewayJournal(stateRoot, 10, {
+			maxAuditBytes: 16 * 1024,
+			auditRotatedSegments: 3,
+		});
+		const payload = "x".repeat(4000);
+		await journal.audit({ event: "e", seq: 0, payload });
+		expect(rootSyncs).toBe(1);
+		await journal.audit({ event: "e", seq: 1, payload });
+		await journal.audit({ event: "e", seq: 2, payload });
+		expect(rootSyncs).toBe(1);
+		for (let seq = 3; seq < 25; seq++) {
+			await journal.audit({ event: "e", seq, payload });
+		}
+		expect(rootSyncs).toBeGreaterThan(1);
+		const files = (await readdir(stateRoot)).filter((name) => name.startsWith("audit.")).sort();
+		expect(files).toEqual(["audit.1.jsonl", "audit.2.jsonl", "audit.3.jsonl", "audit.jsonl"]);
+		const latest = await readFile(join(stateRoot, "audit.jsonl"), "utf8");
+		expect(latest).toContain('"seq":24');
+	});
+
 	it("rotates audit logs at capacity with 0600 permissions and retains the latest 3 generations", async () => {
 		const root = await tempRoot();
 		const journal = new ObjectGatewayJournal(root, 10, { maxAuditBytes: 16 * 1024 });

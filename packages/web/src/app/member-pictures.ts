@@ -11,27 +11,15 @@ import {
 } from "../ui/person-pictures.ts";
 import { type PictureCrop, type PreparedPicture, pictureSha256, preparePicture } from "../ui/picture-file.ts";
 
-/* The signed-in account's view of member pictures. Every initials disc on the
- * page asks for its person; the asks of one moment go to the cloud as one
- * read, each picture is downloaded once and kept as a blob: URL, and every disc
- * showing that person is repainted when it arrives or changes. A reset (the
- * account changed) forgets everything, since who may see a picture depends on
- * who is asking. */
-
 type Entry =
 	| { kind: "loading" }
 	| { kind: "none" }
 	| { kind: "picture"; objectName: string; url: string }
 	| { kind: "failed"; retryAt: number };
 
-/** How long a picture that failed to load waits before another disc may ask again. */
 const RETRY_MS = 60_000;
-/** The cloud answers at most 200 accounts per read. */
 const BATCH = 100;
-/** An upload younger than this may be another tab's, about to become the picture. */
 const TIDY_GRACE_SECONDS = 120;
-/** A choice waits this long at most for a tidy that never answers; the cloud's
- * folder lock keeps it safe either way. */
 const TIDY_WAIT_MS = 10_000;
 
 export interface MemberPicturesOptions {
@@ -46,19 +34,14 @@ export class MemberPictures implements PersonPictureStore {
 	readonly #now: () => number;
 	readonly #tidyWaitMs: number;
 	readonly #entries = new Map<string, Entry>();
-	/** Weakly held: a disc that left the page is forgotten with it. */
 	readonly #elements = new Map<string, Set<WeakRef<HTMLElement>>>();
 	readonly #queue = new Set<string>();
 	#flushing = false;
 	#generation = 0;
-	/** False once the cloud has said it has no member pictures (not deployed there yet). */
 	#available: boolean | undefined;
 	#busy: string | undefined;
 	#failure: { userId: string; error: unknown } | undefined;
-	/** Tidies run one after another; a choice waits for the one running. */
 	#tidying: Promise<void> = Promise.resolve();
-	/** The object on its way to becoming the picture: no tidy deletes it, even one
-	 * that outlived its wait and read the folder late. */
 	#choosing: string | undefined;
 
 	constructor(api: CloudApi, options: MemberPicturesOptions = {}) {
@@ -108,8 +91,6 @@ export class MemberPictures implements PersonPictureStore {
 			objectName = memberPictureName(userId, await pictureSha256(picture.blob), picture.extension);
 			this.#current(generation);
 			this.#choosing = objectName;
-			// A tidy already running read "current" before this choice and may still
-			// delete these very bytes (a picture chosen again); let it finish first.
 			await this.#afterTidy();
 			this.#current(generation);
 			if (await this.#upload(userId, objectName, picture.blob, generation)) created = objectName;
@@ -121,13 +102,10 @@ export class MemberPictures implements PersonPictureStore {
 				void this.#tidy(userId, [change.previousObjectName], generation);
 		} catch (error) {
 			this.#fail(userId, generation, error);
-			// An upload this call stored goes again, unless the cloud says it became
-			// the picture after all (an answer lost on the way back).
 			if (this.#choosing === created) this.#choosing = undefined;
 			if (created) void this.#tidy(userId, [created], generation);
 			throw error;
 		} finally {
-			// Only this choice's guard: a choice of the next account may have set its own.
 			if (objectName && this.#choosing === objectName) this.#choosing = undefined;
 			this.#end(userId, generation);
 		}
@@ -156,7 +134,6 @@ export class MemberPictures implements PersonPictureStore {
 		this.#announce(userId);
 	}
 
-	/** Forgets every picture: the account changed, and with it who may see what. */
 	reset(): void {
 		this.#generation++;
 		for (const entry of this.#entries.values()) if (entry.kind === "picture") URL.revokeObjectURL(entry.url);
@@ -200,14 +177,12 @@ export class MemberPictures implements PersonPictureStore {
 		if (generation === this.#generation) this.#failure = { userId, error };
 	}
 
-	/** Stores the picture. A folder full of uploads never chosen is tidied once, then tried again. */
 	async #upload(userId: string, objectName: string, blob: Blob, generation: number): Promise<boolean> {
 		try {
 			return await this.#api.uploadMemberPicture(objectName, blob);
 		} catch (error) {
 			const refused = error as { statusCode?: unknown; message?: unknown };
 			if (refused.statusCode !== "403" && !/row-level security/i.test(String(refused.message))) throw error;
-			// Not queued behind a tidy that may never answer: wait for it a while, then tidy now.
 			await this.#afterTidy();
 			await this.#within(this.#tidyNow(userId, [], generation, true));
 			this.#current(generation);
@@ -215,12 +190,10 @@ export class MemberPictures implements PersonPictureStore {
 		}
 	}
 
-	/** The running tidy, or a while if it never answers. */
 	#afterTidy(): Promise<void> {
 		return this.#within(this.#tidying);
 	}
 
-	/** `work`, or a while if it never answers (the web client has no request timeout). */
 	async #within(work: Promise<void>): Promise<void> {
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		await Promise.race([
@@ -232,11 +205,6 @@ export class MemberPictures implements PersonPictureStore {
 		clearTimeout(timer);
 	}
 
-	/** Deletes what in the member's folder is not their current picture: the named
-	 * objects at once, anything else once it is too old to be another tab's upload
-	 * on its way (`everything`: all of it, for a full folder). The cloud names the
-	 * current picture first and refuses to delete it anyway; if anything here fails,
-	 * only storage is at stake. */
 	#tidy(userId: string, named: string[], generation: number, everything = false): Promise<void> {
 		this.#tidying = this.#tidying.then(() => this.#tidyNow(userId, named, generation, everything));
 		return this.#tidying;
@@ -261,7 +229,7 @@ export class MemberPictures implements PersonPictureStore {
 			);
 			await Promise.all(stale.map((object) => this.#api.deleteMemberPicture(object.objectName).catch(() => {})));
 		} catch {
-			// Left for the next tidy.
+			/* WHY: Uncleaned stale uploads are retried on the next tidy pass. */
 		}
 	}
 
@@ -293,7 +261,6 @@ export class MemberPictures implements PersonPictureStore {
 		}
 	}
 
-	/** Still waiting for this read: nothing reset the store or changed the picture meanwhile. */
 	#waiting(userId: string, generation: number): boolean {
 		return generation === this.#generation && this.#entries.get(userId)?.kind === "loading";
 	}

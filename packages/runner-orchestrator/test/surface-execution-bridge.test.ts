@@ -30,6 +30,7 @@ import {
 	type SurfaceFolderUndoSnapshot,
 	undoSurfaceCodeRepoChange,
 } from "../src/surface-execution-bridge.ts";
+import { buildCompositeSurfacePreview } from "../src/surface-preview-runner.ts";
 import { SurfaceWorkerLoop } from "../src/surface-worker-loop.ts";
 import { localShell } from "./helpers/code-host-shell.ts";
 
@@ -2760,6 +2761,165 @@ describe("surface execution bridge Company Folder studio patches and publishing"
 		expect(rebasedEvents).toHaveLength(1);
 		expect(rebasedEvents[0]).toMatchObject({ peerSync: [] });
 	}, 20_000);
+
+	it("forwards non-main defaultBranch across preview, land, undo, and publish, retries committed code-repo completions, yields on abort/preemption, and sanitizes preview errors", async () => {
+		const profileId = randomUUID();
+		const surfaceId = randomUUID();
+		const changeId = randomUUID();
+		const shaBefore = "a".repeat(40);
+		const shaAfter = "b".repeat(40);
+		const resolvedInputs: Array<{ repositoryKey: string; defaultBranch?: string | null }> = [];
+		const publishRepos: Array<{ baseBranch: string }> = [];
+		const undoRepos: Array<{ baseBranch: string }> = [];
+
+		let undoCompleteCalls = 0;
+		const completeSurfaceMerge = vi.fn(async () => {
+			undoCompleteCalls += 1;
+			if (undoCompleteCalls === 1) throw new Error("502 Bad Gateway");
+		});
+		const completeSurfacePublish = vi.fn(async () => undefined);
+		const completeSurfacePreview = vi.fn(async () => undefined);
+
+		const handlers = createSurfaceExecutionHandlers({
+			controlPlane: {
+				completeSurfacePreview,
+				completeSurfaceMerge,
+				completeSurfacePublish,
+			},
+			resolveRepository: (input) => {
+				resolvedInputs.push({ repositoryKey: input.repositoryKey, defaultBranch: input.defaultBranch });
+				return { host: "qorpera", owner: "acme", name: "app", baseBranch: input.defaultBranch ?? "main" };
+			},
+			undoCodeRepoChange: async (input) => {
+				undoRepos.push({ baseBranch: input.repository.baseBranch });
+				return { status: "landed", mainBefore: shaAfter, mainAfter: shaBefore };
+			},
+			publishSurface: async (input) => {
+				if (input.repository) publishRepos.push({ baseBranch: input.repository.baseBranch });
+				return { publishedHeadSha: shaAfter };
+			},
+			completionRetryDelaysMs: [1, 1],
+		});
+
+		await handlers.runMergeJob(
+			{
+				jobId: randomUUID(),
+				kind: "undo_change",
+				surfaceId,
+				sessionId: null,
+				profileId,
+				sourceKind: "code_repo",
+				repositoryKey: "acme/app",
+				defaultBranch: "master",
+				folderRoot: null,
+				payload: { changeId, landedMainBefore: shaBefore, landedMainAfter: shaAfter },
+			},
+			new AbortController().signal,
+		);
+		expect(undoRepos).toEqual([{ baseBranch: "master" }]);
+		expect(completeSurfaceMerge).toHaveBeenCalledTimes(2);
+		expect(completeSurfaceMerge).toHaveBeenLastCalledWith(
+			expect.objectContaining({ status: "landed", mainBefore: shaAfter, mainAfter: shaBefore }),
+			expect.any(AbortSignal),
+		);
+
+		await handlers.runPublishJob(
+			{
+				jobId: randomUUID(),
+				surfaceId,
+				profileId,
+				repositoryKey: "acme/app",
+				defaultBranch: "master",
+				siteId: null,
+				payload: { liveHeadSha: shaAfter },
+			},
+			new AbortController().signal,
+		);
+		expect(publishRepos).toEqual([{ baseBranch: "master" }]);
+		expect(resolvedInputs).toEqual([
+			{ repositoryKey: "acme/app", defaultBranch: "master" },
+			{ repositoryKey: "acme/app", defaultBranch: "master" },
+		]);
+
+		const abortedMergeComplete = vi.fn();
+		const abortHandlers = createSurfaceExecutionHandlers({
+			controlPlane: {
+				completeSurfacePreview: vi.fn(),
+				completeSurfaceMerge: abortedMergeComplete,
+				completeSurfacePublish: vi.fn(),
+			},
+			runOpsActionJob: async (_job, sig) => {
+				sig.throwIfAborted();
+				return { status: "landed" };
+			},
+		});
+		const ac = new AbortController();
+		ac.abort(new Error("shutdown"));
+		await expect(
+			abortHandlers.runMergeJob(
+				{
+					jobId: randomUUID(),
+					kind: "land_change",
+					surfaceId,
+					sessionId: null,
+					profileId,
+					sourceKind: "native_ops",
+					repositoryKey: null,
+					folderRoot: null,
+					payload: {},
+				},
+				ac.signal,
+			),
+		).rejects.toThrow(/shutdown/);
+		expect(abortedMergeComplete).not.toHaveBeenCalled();
+
+		const f = await createGitSurfaceFixture();
+		const nulPreviewComplete = vi.fn(async () => undefined);
+		const nulPreview = await buildCompositeSurfacePreview(
+			f.job,
+			{
+				previewId: randomUUID(),
+				surfaceId,
+				shortHostId: "ab12cd34",
+				repository: f.repository,
+				changes: [],
+			},
+			{
+				buildAndUploadPreview: async () => {
+					throw new Error("\0  \0");
+				},
+				completePreview: nulPreviewComplete,
+			},
+		);
+		expect(nulPreview).toEqual({ status: "failed", errorDetail: "Preview build failed" });
+		expect(nulPreviewComplete).toHaveBeenCalledWith(expect.any(String), {
+			status: "failed",
+			errorDetail: "Preview build failed",
+		});
+
+		const jsonConflict = applyStudioFolderPatches(
+			{ "identity/tokens.json": '{"theme":{"color":{"primary":"#111"}}}\n', "identity/keep.txt": "keep" },
+			[
+				{
+					changeId: randomUUID(),
+					ops: [
+						{ op: "merge_json", path: "identity/tokens.json", patch: { theme: { color: { primary: "#222" } } } },
+					],
+				},
+				{
+					changeId: randomUUID(),
+					ops: [
+						{ op: "write_text", path: "identity/keep.txt", content: "modified-before-conflict" },
+						{ op: "merge_json", path: "identity/tokens.json", patch: { theme: { color: "#333" } } },
+					],
+				},
+			],
+			"identity",
+		);
+		expect(jsonConflict.status).toBe("conflicted");
+		expect(jsonConflict.files["identity/keep.txt"]).toBe("keep");
+		expect(jsonConflict.files["identity/tokens.json"]).toContain("#222");
+	});
 
 	it("executes restore_history merge jobs for both code_repo and folder surfaces", async () => {
 		const f = await createGitSurfaceFixture();

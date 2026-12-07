@@ -106,6 +106,9 @@ export class DefaultModelsView {
 	#saving = false;
 	#error: string | undefined;
 	#status: string | undefined;
+	#generation = 0;
+	#readRequest: AbortController | undefined;
+	#refreshQueued = false;
 
 	constructor(client: WebDefaultModels, signal: AbortSignal, createAudio?: VoiceAudioFactory) {
 		this.#client = client;
@@ -131,6 +134,9 @@ export class DefaultModelsView {
 	}
 
 	dispose(): void {
+		this.#generation += 1;
+		this.#readRequest?.abort();
+		this.#readRequest = undefined;
 		this.#lifetime.abort();
 		this.#voicePreview.dispose();
 		this.el.replaceChildren();
@@ -139,13 +145,24 @@ export class DefaultModelsView {
 
 	async refresh(): Promise<void> {
 		if (this.#lifetime.signal.aborted) return;
+		if (this.#saving) {
+			this.#refreshQueued = true;
+			return;
+		}
+		this.#readRequest?.abort();
+		const request = new AbortController();
+		this.#readRequest = request;
+		const abortRead = () => request.abort();
+		this.#lifetime.signal.addEventListener("abort", abortRead, { once: true });
+		const generation = ++this.#generation;
 		this.#loading = true;
 		this.#loadError = false;
 		if (!this.#state) this.#draw();
 		try {
+			const next = await this.#client.read(request.signal);
+			if (this.#lifetime.signal.aborted || request.signal.aborted || this.#generation !== generation) return;
 			const previous = this.#state;
-			const next = await this.#client.read(this.#lifetime.signal);
-			if (this.#lifetime.signal.aborted) return;
+			if (previous && next.version < previous.version) return;
 			if (
 				previous &&
 				(previous.voiceModel !== next.voiceModel ||
@@ -158,10 +175,12 @@ export class DefaultModelsView {
 			this.#state = next;
 			this.#loadError = false;
 		} catch {
-			if (this.#lifetime.signal.aborted) return;
+			if (this.#lifetime.signal.aborted || request.signal.aborted || this.#generation !== generation) return;
 			this.#loadError = true;
 		} finally {
-			if (!this.#lifetime.signal.aborted) {
+			this.#lifetime.signal.removeEventListener("abort", abortRead);
+			if (this.#readRequest === request) this.#readRequest = undefined;
+			if (!this.#lifetime.signal.aborted && this.#generation === generation) {
 				this.#loading = false;
 				this.#draw();
 			}
@@ -185,10 +204,15 @@ export class DefaultModelsView {
 	}): Promise<void> {
 		const current = this.#state;
 		if (!current || this.#saving || this.#lifetime.signal.aborted) return;
+		this.#readRequest?.abort();
+		this.#readRequest = undefined;
+		const generation = ++this.#generation;
 		this.#saving = true;
+		this.#refreshQueued = false;
 		this.#error = undefined;
 		this.#status = undefined;
 		this.#draw();
+		let refreshed = false;
 		try {
 			const saved = await this.#client.set(
 				{
@@ -197,28 +221,34 @@ export class DefaultModelsView {
 				},
 				this.#lifetime.signal,
 			);
-			if (this.#lifetime.signal.aborted) return;
+			if (this.#lifetime.signal.aborted || this.#generation !== generation) return;
 			this.#state = saved;
 			this.#status = t("Default models saved.");
 		} catch (error) {
-			if (this.#lifetime.signal.aborted) return;
+			if (this.#lifetime.signal.aborted || this.#generation !== generation) return;
 			if (error instanceof DefaultModelsStaleError) {
 				this.#error = t("Default models changed elsewhere. Refreshed to latest.");
 				this.#saving = false;
+				refreshed = true;
 				await this.refresh();
 				return;
 			}
 			if (error instanceof DefaultModelsUnavailableError) {
 				this.#error = t("Connect that subscription below before choosing it as a default.");
 				this.#saving = false;
+				refreshed = true;
 				await this.refresh();
 				return;
 			}
 			this.#error = t("Default models could not be saved. Try again.");
 		} finally {
-			if (!this.#lifetime.signal.aborted) {
+			if (!this.#lifetime.signal.aborted && !refreshed) {
 				this.#saving = false;
 				this.#draw();
+				if (this.#refreshQueued) {
+					this.#refreshQueued = false;
+					void this.refresh();
+				}
 			}
 		}
 	}

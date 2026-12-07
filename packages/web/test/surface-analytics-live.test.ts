@@ -359,8 +359,10 @@ describe("live asks: the page's cache", () => {
 		life.abort();
 	});
 
-	it("asks again on the next plan after a first call failed, and tells the earlier followers", async () => {
+	it("backs off after a failed call, retries once backoff elapses or reconnect fires, and tells earlier followers", async () => {
 		const life = new AbortController();
+		let now = 1_000_000;
+		vi.spyOn(Date, "now").mockImplementation(() => now);
 		let calls = 0;
 		const numbers = new FakeLive(async () => {
 			calls += 1;
@@ -374,6 +376,15 @@ describe("live asks: the page's cache", () => {
 			.follow((state) => seen.push(state.state), life.signal);
 		await settle();
 		expect(seen).toEqual(["loading", "unavailable"]);
+		expect(calls).toBe(2);
+
+		const tooSoon = asks.handle({ ask: "qorpera/orders-now", pick: "to_pack" });
+		expect(tooSoon.state.state).toBe("unavailable");
+		tooSoon.follow(() => undefined, life.signal);
+		await settle();
+		expect(calls).toBe(2);
+
+		now += 5_000;
 		const again = asks.handle({ ask: "qorpera/orders-now", pick: "to_pack" });
 		expect(again.state.state).toBe("loading");
 		again.follow(() => undefined, life.signal);
@@ -385,6 +396,7 @@ describe("live asks: the page's cache", () => {
 		const locked = new SurfaceAsks({ numbers: numbersLive(["money-balance"]) }, life.signal);
 		locked.handle({ ask: "qorpera/money-balance", pick: "balance" }).follow(() => undefined, life.signal);
 		await settle();
+		now += 60_000;
 		expect(locked.handle({ ask: "qorpera/money-balance", pick: "balance" }).state.state).toBe("refused");
 		life.abort();
 	});
@@ -527,13 +539,21 @@ describe("live asks on the page", () => {
 		life.abort();
 	});
 
-	it("keeps answers across re-plans, asks a failed question again, and lets go of one the layout no longer names", async () => {
+	it("keeps answers across re-plans, throttles failed retries until backoff elapses, and lets go of removed questions", async () => {
 		const life = new AbortController();
+		let now = 2_000_000;
+		vi.spyOn(Date, "now").mockImplementation(() => now);
 		const numbers = numbersLive();
 		const view = layoutView({ numbers }, life.signal);
 		mount(planOf(view, NOW_LAYOUT));
 		await settle();
 		const watched = numbers.watches.map((watch) => watch.asked.question);
+		const immediate = mount(planOf(view, NOW_LAYOUT));
+		expect(immediate.querySelector(".studio-fact dd")?.textContent).toBe((48250).toLocaleString("en"));
+		await settle();
+		expect(numbers.watches.map((watch) => watch.asked.question)).toEqual(watched);
+
+		now += 5_000;
 		const again = mount(planOf(view, NOW_LAYOUT));
 		expect(again.querySelector(".studio-fact dd")?.textContent).toBe((48250).toLocaleString("en"));
 		await settle();
@@ -832,7 +852,7 @@ function notConnected(what: string): Error {
 }
 
 describe("a question whose source is not connected", () => {
-	it("tells it apart from a refusal, asks no fallback query, and asks again on the next plan", async () => {
+	it("tells it apart from a refusal, asks no fallback query, and retries after backoff or reconnect", async () => {
 		expect(isUnconnected(notConnected("orders count"))).toBe(true);
 		expect(isUnconnected(new Error("  Not connected: visits count once the site is published"))).toBe(true);
 		expect(isUnconnected(new Error("Bank is not connected"))).toBe(false);
@@ -840,6 +860,8 @@ describe("a question whose source is not connected", () => {
 		expect(isRefusal(notConnected("orders count"))).toBe(false);
 
 		const life = new AbortController();
+		let now = 3_000_000;
+		vi.spyOn(Date, "now").mockImplementation(() => now);
 		let connected = false;
 		const numbers = new FakeLive(async () => {
 			if (!connected) throw notConnected("orders count");
@@ -854,6 +876,8 @@ describe("a question whose source is not connected", () => {
 		expect(seen).toEqual(["loading", "unconnected"]);
 		expect(numbers.queries).toHaveLength(0);
 		connected = true;
+		expect(asks.handle({ ask: "qorpera/orders-now", pick: "to_pack" }).state.state).toBe("unconnected");
+		now += 5_000;
 		const again = asks.handle({ ask: "qorpera/orders-now", pick: "to_pack" });
 		expect(again.state.state).toBe("loading");
 		again.follow(() => undefined, life.signal);

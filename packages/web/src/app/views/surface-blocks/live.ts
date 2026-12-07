@@ -24,6 +24,24 @@ const WHOLE_FROM = 100;
 const GROUPED_FROM = 10_000;
 const MAX_CELL_DECIMALS = 2;
 const MAX_WRITTEN_DECIMALS = 20;
+const MAX_FORMATTER_CACHE = 64;
+const RETRY_BASE_MS = 5_000;
+const RETRY_MAX_MS = 60_000;
+
+const numberFormatCache = new Map<string, Intl.NumberFormat>();
+const dateFormatCache = new Map<string, Intl.DateTimeFormat>();
+
+function cachedFormatter<T>(cache: Map<string, T>, key: string, create: () => T): T {
+	const existing = cache.get(key);
+	if (existing) return existing;
+	if (cache.size >= MAX_FORMATTER_CACHE) {
+		const oldest = cache.keys().next().value;
+		if (oldest !== undefined) cache.delete(oldest);
+	}
+	const created = create();
+	cache.set(key, created);
+	return created;
+}
 
 const QORPERA_CODES: Readonly<Record<string, Readonly<Record<string, Readonly<Record<string, string>>>>>> = {
 	"money-now": {
@@ -136,15 +154,28 @@ export function pickFigure(answer: CloudMemberDataAnswer, column: string): unkno
 }
 
 export function lastRecord(answer: CloudMemberDataAnswer): Record<string, unknown> | undefined {
-	return answerRecords(answer).at(-1);
+	const row = answer.rows.at(-1);
+	if (!row) return undefined;
+	const record: Record<string, unknown> = {};
+	for (let index = 0; index < answer.columns.length; index++) {
+		record[answer.columns[index]!] = row[index];
+	}
+	return record;
 }
 
 function numberText(number: number, grouping: boolean, fractions: number, least = 0): string {
-	return new Intl.NumberFormat(presentationLocale(), {
-		minimumFractionDigits: least,
-		maximumFractionDigits: fractions,
-		useGrouping: grouping,
-	}).format(number);
+	const locale = presentationLocale();
+	const key = `${locale}|${grouping ? 1 : 0}|${least}|${fractions}`;
+	return cachedFormatter(
+		numberFormatCache,
+		key,
+		() =>
+			new Intl.NumberFormat(locale, {
+				minimumFractionDigits: least,
+				maximumFractionDigits: fractions,
+				useGrouping: grouping,
+			}),
+	).format(number);
 }
 
 export function figureText(value: unknown): string | undefined {
@@ -215,13 +246,21 @@ export function withUnit(text: string, unit: string | undefined): string {
 export function answerAge(answer: CloudMemberDataAnswer): string | undefined {
 	const at = new Date(answer.asOf);
 	if (Number.isNaN(at.getTime())) return undefined;
-	const time = at.toLocaleString(presentationLocale(), {
-		day: "numeric",
-		month: "short",
-		hour: "2-digit",
-		minute: "2-digit",
-		...timeZoneOption(),
-	});
+	const locale = presentationLocale();
+	const zone = timeZoneOption();
+	const key = `age|${locale}|${zone.timeZone ?? ""}`;
+	const time = cachedFormatter(
+		dateFormatCache,
+		key,
+		() =>
+			new Intl.DateTimeFormat(locale, {
+				day: "numeric",
+				month: "short",
+				hour: "2-digit",
+				minute: "2-digit",
+				...zone,
+			}),
+	).format(at);
 	return t("As of {time}", { time });
 }
 
@@ -237,22 +276,43 @@ function hourOf(value: string): HourText | undefined {
 	const at = new Date(value);
 	if (Number.isNaN(at.getTime())) return undefined;
 	const zone = timeZoneOption();
-	const parts = new Intl.DateTimeFormat("en-CA", {
-		year: "numeric",
-		month: "2-digit",
-		day: "2-digit",
-		hour: "2-digit",
-		minute: "2-digit",
-		hourCycle: "h23",
-		...zone,
-	}).formatToParts(at);
+	const key = `hour|en-CA|${zone.timeZone ?? ""}`;
+	const parts = cachedFormatter(
+		dateFormatCache,
+		key,
+		() =>
+			new Intl.DateTimeFormat("en-CA", {
+				year: "numeric",
+				month: "2-digit",
+				day: "2-digit",
+				hour: "2-digit",
+				minute: "2-digit",
+				hourCycle: "h23",
+				...zone,
+			}),
+	).formatToParts(at);
 	const part = (type: Intl.DateTimeFormatPartTypes) => parts.find((item) => item.type === type)?.value ?? "";
 	return { day: `${part("year")}-${part("month")}-${part("day")}`, time: `${part("hour")}:${part("minute")}` };
 }
 
 function dayLabel(day: string): string {
 	const date = new Date(Date.UTC(Number(day.slice(0, 4)), Number(day.slice(5, 7)) - 1, Number(day.slice(8, 10))));
-	return date.toLocaleDateString(presentationLocale(), { day: "numeric", month: "short", timeZone: "UTC" });
+	const locale = presentationLocale();
+	return cachedFormatter(
+		dateFormatCache,
+		`day|${locale}`,
+		() => new Intl.DateTimeFormat(locale, { day: "numeric", month: "short", timeZone: "UTC" }),
+	).format(date);
+}
+
+function monthLabel(year: number, monthIndex: number): string {
+	const date = new Date(Date.UTC(year, monthIndex, 1));
+	const locale = presentationLocale();
+	return cachedFormatter(
+		dateFormatCache,
+		`month|${locale}`,
+		() => new Intl.DateTimeFormat(locale, { month: "short", year: "numeric", timeZone: "UTC" }),
+	).format(date);
 }
 
 function hourLabels(keys: readonly string[]): string[] | undefined {
@@ -272,10 +332,7 @@ function categoryText(value: unknown): string | undefined {
 	const day = DAY_TEXT.exec(value);
 	if (day) return dayLabel(`${day[1]}-${day[2]}-${day[3]}`);
 	const month = MONTH_TEXT.exec(value);
-	if (month) {
-		const date = new Date(Date.UTC(Number(month[1]), Number(month[2]) - 1, 1));
-		return date.toLocaleDateString(presentationLocale(), { month: "short", year: "numeric", timeZone: "UTC" });
-	}
+	if (month) return monthLabel(Number(month[1]), Number(month[2]) - 1);
 	return value.trim().slice(0, 64);
 }
 
@@ -313,42 +370,62 @@ function chartKind(value: unknown): SurfaceAskChartKind {
 export function answerChart(answer: CloudMemberDataAnswer, source: SurfaceAskSource): SurfaceAskChart | null {
 	const x = source.x;
 	if (x === undefined || source.y === undefined) return null;
+	const xIndex = answer.columns.indexOf(x);
+	if (xIndex < 0) return null;
 	const ys = typeof source.y === "string" ? [source.y] : [...source.y];
+	const yIndices = ys.map((col) => answer.columns.indexOf(col));
 	const kind = chartKind(source.kind);
-	const records = answerRecords(answer).filter((row) => categoryText(row[x]) !== undefined);
 	const raw: string[] = [];
-	for (const row of records) {
-		const key = String(row[x]);
-		if (!raw.includes(key)) raw.push(key);
+	const seenRaw = new Set<string>();
+	const labelByKey = new Map<string, string>();
+	const validRows: { readonly key: string; readonly row: readonly unknown[] }[] = [];
+	for (const row of answer.rows) {
+		const val = row[xIndex];
+		if (typeof val !== "number" && typeof val !== "string") continue;
+		const key = String(val);
+		let label = labelByKey.get(key);
+		if (label === undefined) {
+			label = categoryText(val);
+			if (label === undefined) continue;
+			labelByKey.set(key, label);
+		}
+		if (!seenRaw.has(key)) {
+			seenRaw.add(key);
+			raw.push(key);
+		}
+		validRows.push({ key, row });
 	}
 	const timed = raw.length > 0 && raw.every(isTimeText);
 	const ordered = timed ? [...raw].sort() : raw;
 	const kept = timed ? ordered.slice(-MAX_CATEGORIES) : ordered.slice(0, MAX_CATEGORIES);
 	const index = new Map(kept.map((key, at) => [key, at]));
 	const lines: { key: string; name: string; data: (number | null)[] }[] = [];
+	const lineByKey = new Map<string, { key: string; name: string; data: (number | null)[] }>();
 	const lineOf = (key: string, name: string) => {
-		let line = lines.find((item) => item.key === key);
+		let line = lineByKey.get(key);
 		if (!line && lines.length < MAX_SERIES) {
 			line = { key, name, data: kept.map(() => null) };
 			lines.push(line);
+			lineByKey.set(key, line);
 		}
 		return line;
 	};
 	const split = source.series !== undefined && ys.length === 1 ? source.series : undefined;
+	const splitIndex = split !== undefined ? answer.columns.indexOf(split) : -1;
 	const named = (name: string) => (source.estimate === true ? t("{name} (estimate)", { name }) : name);
 	for (const y of ys) if (!split) lineOf(y, named(seriesTitle(y)));
-	for (const row of records) {
-		const at = index.get(String(row[x]));
+	for (const { key: rowKey, row } of validRows) {
+		const at = index.get(rowKey);
 		if (at === undefined) continue;
 		if (split) {
-			const value = row[split];
+			const value = splitIndex >= 0 ? row[splitIndex] : undefined;
 			const key = value === null || value === undefined ? "" : String(value);
 			const line = lineOf(key, named(key === "" ? "–" : (codeWords(source, split, value) ?? key).slice(0, 80)));
-			if (line) line.data[at] = answerNumber(row[ys[0]!]);
+			if (line) line.data[at] = yIndices[0]! >= 0 ? answerNumber(row[yIndices[0]!]) : null;
 		} else {
-			for (const y of ys) {
-				const line = lineOf(y, named(seriesTitle(y)));
-				if (line) line.data[at] = answerNumber(row[y]);
+			for (let i = 0; i < ys.length; i++) {
+				const line = lineByKey.get(ys[i]!);
+				if (line) line.data[at] = yIndices[i]! >= 0 ? answerNumber(row[yIndices[i]!]) : null;
 			}
 		}
 	}
@@ -358,7 +435,7 @@ export function answerChart(answer: CloudMemberDataAnswer, source: SurfaceAskSou
 	const hours = hourLabels(kept);
 	const doc = parseSurfaceChartDocument({
 		kind,
-		categories: hours ?? kept.map((key) => codeWords(source, x, key) ?? categoryText(key)),
+		categories: hours ?? kept.map((key) => codeWords(source, x, key) ?? labelByKey.get(key)),
 		series: shown.map((line) => ({
 			name: line.name,
 			data: line.data.slice(-MAX_POINTS),
@@ -409,6 +486,9 @@ interface AskEntry {
 	state: SurfaceAskState;
 	started: boolean;
 	watch: number | undefined;
+	needsRewatch: boolean;
+	failures: number;
+	retryAfter: number;
 	readonly parent: string | undefined;
 	readonly followers: Set<(state: SurfaceAskState) => void>;
 }
@@ -421,11 +501,18 @@ export class SurfaceAsks {
 	readonly #hosts: SurfaceLiveHosts;
 	readonly #page = new AbortController();
 	readonly #entries = new Map<string, AskEntry>();
+	#paused = false;
 
 	constructor(hosts: SurfaceLiveHosts, signal: AbortSignal) {
 		this.#hosts = hosts;
-		if (signal.aborted) this.#page.abort();
-		else signal.addEventListener("abort", () => this.dispose(), { once: true, signal: this.#page.signal });
+		if (signal.aborted) {
+			this.#page.abort();
+		} else {
+			signal.addEventListener("abort", () => this.dispose(), { once: true, signal: this.#page.signal });
+			if (typeof window !== "undefined") {
+				window.addEventListener("online", () => this.retryFailed(), { signal: this.#page.signal });
+			}
+		}
 	}
 
 	handle(source: SurfaceAskSource, parent?: string): SurfaceAskHandle {
@@ -438,7 +525,7 @@ export class SurfaceAsks {
 				entry.followers.add(update);
 				signal.addEventListener("abort", () => entry.followers.delete(update), { once: true });
 				update(entry.state);
-				this.#start(entry);
+				if (!this.#paused) this.#start(entry);
 			},
 		};
 	}
@@ -452,8 +539,66 @@ export class SurfaceAsks {
 		}
 	}
 
+	retryFailed(): void {
+		if (this.#paused || this.#page.signal.aborted) return;
+		for (const entry of this.#entries.values()) {
+			if (!entry.source || (entry.state !== UNAVAILABLE && entry.state !== UNCONNECTED)) continue;
+			entry.failures = 0;
+			entry.retryAfter = 0;
+			entry.started = false;
+			this.#set(entry, LOADING);
+			if (entry.followers.size > 0) this.#start(entry);
+		}
+	}
+
+	pause(): void {
+		if (this.#paused || this.#page.signal.aborted) return;
+		this.#paused = true;
+		for (const entry of this.#entries.values()) {
+			if (entry.watch !== undefined) {
+				entry.source?.unwatch(this.#page.signal, entry.watch);
+				entry.watch = undefined;
+				if (entry.state.state === "answered") entry.needsRewatch = true;
+			}
+			if (entry.state.state === "loading") entry.started = false;
+		}
+	}
+
+	resume(): void {
+		if (!this.#paused || this.#page.signal.aborted) return;
+		this.#paused = false;
+		for (const entry of this.#entries.values()) {
+			if (!entry.source) continue;
+			if (entry.needsRewatch) {
+				entry.needsRewatch = false;
+				entry.started = false;
+				this.#rewatch(entry);
+				continue;
+			}
+			if (entry.state === UNAVAILABLE || entry.state === UNCONNECTED) {
+				entry.failures = 0;
+				entry.retryAfter = 0;
+				entry.started = false;
+				this.#set(entry, LOADING);
+			}
+			if (entry.followers.size > 0) this.#start(entry);
+		}
+	}
+
+	deactivate(): void {
+		this.#paused = false;
+		for (const entry of this.#entries.values()) {
+			if (entry.watch !== undefined) entry.source?.unwatch(this.#page.signal, entry.watch);
+			entry.followers.clear();
+		}
+		this.#entries.clear();
+	}
+
 	dispose(): void {
-		for (const entry of this.#entries.values()) entry.followers.clear();
+		for (const entry of this.#entries.values()) {
+			if (entry.watch !== undefined) entry.source?.unwatch(this.#page.signal, entry.watch);
+			entry.followers.clear();
+		}
 		this.#entries.clear();
 		this.#page.abort();
 	}
@@ -462,7 +607,12 @@ export class SurfaceAsks {
 		const asked = askQuestion(source);
 		const key = asked ? askKey(asked) : `!${source.ask}`;
 		const known = this.#entries.get(key);
-		if (known?.started && known.source && (known.state === UNAVAILABLE || known.state === UNCONNECTED)) {
+		if (
+			known?.started &&
+			known.source &&
+			(known.state === UNAVAILABLE || known.state === UNCONNECTED) &&
+			Date.now() >= known.retryAfter
+		) {
 			known.started = false;
 			this.#set(known, LOADING);
 		}
@@ -480,6 +630,9 @@ export class SurfaceAsks {
 			state: asked && host && !this.#page.signal.aborted ? LOADING : UNAVAILABLE,
 			started: false,
 			watch: undefined,
+			needsRewatch: false,
+			failures: 0,
+			retryAfter: 0,
 			parent,
 			followers: new Set(),
 		};
@@ -489,19 +642,56 @@ export class SurfaceAsks {
 
 	#set(entry: AskEntry, state: SurfaceAskState): void {
 		if (this.#entries.get(entry.key) !== entry) return;
+		if (state.state === "answered") {
+			entry.failures = 0;
+			entry.retryAfter = 0;
+		}
 		entry.state = state;
 		for (const update of [...entry.followers]) update(state);
 	}
 
-	#start(entry: AskEntry): void {
-		if (entry.started || entry.state.state !== "loading" || !entry.source) return;
+	#recordFailure(entry: AskEntry, error: unknown): void {
+		if (this.#page.signal.aborted) return;
+		if (isRefusal(error)) {
+			this.#set(entry, { state: "refused" });
+			return;
+		}
+		entry.failures += 1;
+		const delay = Math.min(RETRY_MAX_MS, RETRY_BASE_MS * 2 ** (entry.failures - 1));
+		entry.retryAfter = Date.now() + delay;
+		this.#set(entry, isUnconnected(error) ? UNCONNECTED : UNAVAILABLE);
+	}
+
+	#rewatch(entry: AskEntry): void {
+		if (entry.started || !entry.source || entry.parent !== undefined || this.#paused || this.#page.signal.aborted)
+			return;
 		entry.started = true;
 		const source = entry.source;
 		const page = this.#page.signal;
-		const failed = (error: unknown) => {
-			if (page.aborted) return;
-			this.#set(entry, isRefusal(error) ? { state: "refused" } : isUnconnected(error) ? UNCONNECTED : UNAVAILABLE);
-		};
+		source
+			.watch(page, entry.asked, (_watch, answer) => this.#set(entry, { state: "answered", answer }))
+			.then(
+				({ watch, answer }) => {
+					if (this.#entries.get(entry.key) !== entry || this.#paused) {
+						source.unwatch(page, watch);
+						if (this.#paused && this.#entries.get(entry.key) === entry) entry.needsRewatch = true;
+						return;
+					}
+					entry.watch = watch;
+					this.#set(entry, { state: "answered", answer });
+				},
+				() => {
+					if (this.#entries.get(entry.key) === entry) entry.needsRewatch = true;
+				},
+			);
+	}
+
+	#start(entry: AskEntry): void {
+		if (entry.started || entry.state.state !== "loading" || !entry.source || this.#paused) return;
+		entry.started = true;
+		const source = entry.source;
+		const page = this.#page.signal;
+		const failed = (error: unknown) => this.#recordFailure(entry, error);
 		if (entry.parent !== undefined) {
 			source.query(entry.asked, page).then((answer) => this.#set(entry, { state: "answered", answer }), failed);
 			return;
@@ -510,8 +700,12 @@ export class SurfaceAsks {
 			.watch(page, entry.asked, (_watch, answer) => this.#set(entry, { state: "answered", answer }))
 			.then(
 				({ watch, answer }) => {
-					if (this.#entries.get(entry.key) !== entry) {
+					if (this.#entries.get(entry.key) !== entry || this.#paused) {
 						source.unwatch(page, watch);
+						if (this.#paused && this.#entries.get(entry.key) === entry) {
+							entry.needsRewatch = true;
+							this.#set(entry, { state: "answered", answer });
+						}
 						return;
 					}
 					entry.watch = watch;

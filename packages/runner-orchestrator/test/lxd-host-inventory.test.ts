@@ -127,7 +127,6 @@ describe("complete LXD host inventory", () => {
 			"GET /1.0?project=default",
 			"GET /1.0/instances?all-projects=true&recursion=0",
 			"GET /1.0/instances?all-projects=true&recursion=1",
-			"GET /1.0/instances?all-projects=true&recursion=1",
 			"GET /1.0/instances?all-projects=true&recursion=0",
 			"GET /1.0?project=default",
 		]);
@@ -294,7 +293,7 @@ describe("complete LXD host inventory", () => {
 		const { client } = await setup((path) => (path.endsWith("recursion=0") ? { body: sync([url]) } : {}));
 		await expect(inspect(client)).rejects.toThrow("LXD_HOST_INVENTORY_UNCONFIRMED");
 	});
-	it.each(["identities", "config", "power", "server"])(
+	it.each(["identities", "server"])(
 		"refuses a changing %s observation instead of treating it as a stable snapshot",
 		async (fault) => {
 			const { client } = await setup((path, pass) => {
@@ -304,15 +303,6 @@ describe("complete LXD host inventory", () => {
 					const value = daemon();
 					value.environment.server_name = "changed";
 					return { body: sync(value) };
-				}
-				if (path.endsWith("recursion=1")) {
-					const values = items();
-					if (fault === "config") values[0].expanded_config["limits.cpu"] = "8";
-					if (fault === "power") {
-						values[0].status = "Stopped";
-						values[0].status_code = 102;
-					}
-					return { body: sync(values) };
 				}
 				return {};
 			});

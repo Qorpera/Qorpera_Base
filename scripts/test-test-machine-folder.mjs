@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
-import { createHash, randomBytes, randomUUID, X509Certificate } from "node:crypto";
+import { randomBytes, randomUUID, X509Certificate } from "node:crypto";
 import { chmodSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { request as httpsRequest } from "node:https";
@@ -10,24 +10,17 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { build } from "esbuild";
 import { companyDatabase, Gateway, Platform, serveRuns } from "../deploy/company-data/gateway/gateway.mjs";
+import {
+	postgrestEndpoints,
+	postgrestFailure,
+	postgrestStatus,
+	sha256 as sha256hex,
+	sqlLiteral as literal,
+} from "./lib/prove-standin.mjs";
 import { checkLocale, expandTestFixture, LOCALE_QUERY, POSTGRES_IMAGE, POSTGRES_LOCALE } from "./test-hosted-db.mjs";
 import { hostedDatabase } from "./test-hosted-db-cluster.mjs";
 
-// P4 (deploy/test-machine/TEST-MACHINE-FOLDER.md): an agent's test machine works with the company folder, from the
-// gateway's machine command call to the folder core. Run by scripts/prove-test-machine-folder-vm.sh on a node's test
-// machine, as root, with a stand-in test machine image in a project and pool that script claimed:
-//
-//   gateway (createHttpCloudMachineCommandGateway, per run, with the run's holder)
-//   -> the executor's command service (HttpCloudCodingCommandService: qorpera_native_binding_proven,
-//      qorpera_authorize_machine_command, MachineCommandRouter)
-//   -> the executor's test machine host (LxdCompanyMachineHost, 6d-1) and its pass loop
-//   -> an LXD VM made from the image (6c's guest package)
-//   -> the node folder service (FolderService, its control and folder sockets, the folder program's vsock bridge; 6b)
-//      serving the boot's test_machine view (6a)
-//   -> the folder core in Postgres (a hosted database with every migration, through a PostgREST stand-in).
-//
-// The company, its runs and the machine executor are SQL test 628's fixture (924's base). Everything this proves is
-// written to --record as evidence; the checks are judged from it, and the record is scanned for the run's secrets.
+export { literal, postgrestFailure, postgrestStatus };
 
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const USAGE =
@@ -49,20 +42,13 @@ const EXECUTOR = "p4-executor";
 const PROVIDER = "machine-fixture";
 const MACHINE = "p4";
 const HELPER = "/opt/qorpera-machine/cloud-machine-guest.mjs";
-/** 628's own checks start here; its helpers and 924's base before it are the fixture. */
 const FIXTURE_CUT = "-- 1. Without a machine executor";
 const SEED = "# P4\n\nThe company folder, as a test machine reads it.\n";
 const MOUNTED = "FOLDER_MOUNTED";
-/** 6e-1: a test machine's placement binding, without the repository worker or its disk. */
 export const V2 = "qorpera.lxd-company-machine/v2";
-/** The service's quiet period: a change is published this long after the last one (6b). */
 const QUIET_MS = 2000;
-/** The errnos a refused vsock connect ends in: virtio-vsock resets a connect to a port nothing listens on (runs 2 and 3:
- * ECONNRESET on every port that did not answer); ECONNREFUSED is the same refusal said the other way. */
 const VSOCK_REFUSED = Object.freeze(["ECONNRESET", "ECONNREFUSED"]);
-/** The executor's detail on an open that moves the machine to a new disk (6d-2). */
 export const NEW_DISK = "qorpera.test-machine/new-disk";
-/** The receipts' words (6e-2a), as the host and the contracts say them: kept here so a change of words is seen. */
 export const WORDS = Object.freeze({
 	heldStart: "a start shows no output: machine_read shows it once the company folder has released what the machine read",
 	heldUnanswered: "the company folder has not said yet whether what the machine read may be shown; read again",
@@ -84,19 +70,8 @@ export const DATA_FILES = Object.freeze({
 export const DATA_HELD_STEP = Object.freeze({ "tables/002-drop-points.sql": "alter table tickets drop column points;\n" });
 const PUBLISHABLE = "sb_publishable_p4-stand-in";
 
-const sha256hex = (bytes) => createHash("sha256").update(bytes).digest("hex");
-/** The sha256 of the bytes L leaves in `p4/loop.txt` at tick `n` (`n t`) or on TERM (`n last t`), `t` the guest's ms:
- * a saved version of the file has it as its file_sha256. */
 export const loopFileSha256 = (n, t, last = false) => sha256hex(`${n}${last ? " last" : ""} ${t}\n`);
 const token = () => randomBytes(32).toString("base64url");
-
-/** A SQL literal for one value. */
-export const literal = (value) =>
-	value === null || value === undefined
-		? "null"
-		: typeof value === "number" || typeof value === "boolean"
-			? String(value)
-			: `'${(typeof value === "object" ? JSON.stringify(value) : String(value)).replaceAll("'", "''")}'${typeof value === "object" ? "::jsonb" : ""}`;
 
 export function parseArgs(argv) {
 	const names = {
@@ -131,34 +106,6 @@ export function parseArgs(argv) {
 	return options;
 }
 
-/** PostgREST's HTTP status for a SQLSTATE. */
-export function postgrestStatus(code) {
-	if (code === "42501") return 403;
-	if (code === "23503" || code === "23505") return 409;
-	if (code === "P0001") return 400;
-	if (code === "42883" || code === "42P01") return 404;
-	const group = code.slice(0, 2);
-	if (group === "08" || group === "53") return 503;
-	if (["0L", "0P", "28"].includes(group)) return 403;
-	if (["09", "25", "2D", "38", "39", "3B", "40", "54", "55", "57", "58", "F0", "HV", "P0", "XX"].includes(group)) return 500;
-	return 400;
-}
-
-/** psql's verbose error, as PostgREST answers it: the SQLSTATE as `code`, and its DETAIL (the executor reads a view
- * open's refusal from it). Null for output that is not a database error. */
-export function postgrestFailure(text) {
-	const failed = /ERROR:\s+([0-9A-Z]{5}):\s*(.*)/.exec(text);
-	if (!failed) return null;
-	const detail = /^DETAIL:\s+(.*)$/m.exec(text);
-	return {
-		status: postgrestStatus(failed[1]),
-		value: { code: failed[1], details: detail ? detail[1] : null, hint: null, message: failed[2] },
-	};
-}
-
-/** psql's verbose error as the evidence keeps it: the SQLSTATE, the message, every DETAIL line (a deadlock's waits),
- * the row lock it was taking (CONTEXT's "while locking tuple … in relation …") and the PL/pgSQL functions it was
- * raised in, innermost first. Null for output that is not a database error. */
 export function sqlError(text) {
 	const sections = {};
 	let at = null;
@@ -186,8 +133,6 @@ export function sqlError(text) {
 	};
 }
 
-/** Every deadlock the run's SQL hit: the executor's, the folder core's and the object authority's calls (`rpcFailures`)
- * and the keeper's. */
 export function deadlocksIn(evidence) {
 	return [...(evidence.service?.rpcFailures ?? []), ...(evidence.keeper?.errors ?? [])]
 		.filter((f) => f?.code === "40P01")
@@ -196,9 +141,6 @@ export function deadlocksIn(evidence) {
 		.sort((a, b) => a.t - b.t);
 }
 
-/** How `path`'s unit was answered once `sinceAt` (epoch ms; `sinceT`, the same in the run's seconds): in a boundary's
- * report, or in the service's log by the quiet period's publish. `waiting` (its bytes are not saved yet) is no answer:
- * a boundary that runs while the write is still on its way says it, and a later boundary or publish answers. */
 export function answeredUnit(ops, serviceLog, path, sinceAt, sinceT) {
 	for (const o of ops.filter((x) => x.at >= sinceAt && x.answer?.views))
 		for (const view of o.answer.views)
@@ -214,7 +156,6 @@ export function answeredUnit(ops, serviceLog, path, sinceAt, sinceT) {
 	return null;
 }
 
-/** `text` with `from` replaced by `to`, exactly `count` times (any number but none when `count` is null). */
 export function replaceCounted(text, from, to, count) {
 	const found = text.split(from).length - 1;
 	if (count === null ? found === 0 : found !== count)
@@ -222,10 +163,6 @@ export function replaceCounted(text, from, to, count) {
 	return text.replaceAll(from, to);
 }
 
-/** 628's fixture (924's base and 628's helpers), cut before its checks and kept for this run: Alice's run as 924
- * starts it, then Bob's and Carol's, each with this run's lease token digest (its holder proves it); 628's machine
- * helpers in schema p4 for later sessions; the node, its machine provider and the executor with the claimed project's
- * policy. Answers each run's binding on a `@@p4-<name>` line. */
 export function fixtureSql(expanded, setup) {
 	const cut = expanded.indexOf(FIXTURE_CUT);
 	if (cut < 0) throw new Error("P4_FIXTURE_CHANGED: no cut");
@@ -233,9 +170,7 @@ export function fixtureSql(expanded, setup) {
 	body = replaceCounted(body, "repeat('3', 64)", "pg_temp.p4_lease_sha()", 3);
 	body = replaceCounted(body, "pg_temp.mc_", "p4.mc_", null);
 	body = replaceCounted(body, "'project','machines','name'", `'project',${literal(setup.project)},'name'`, 1);
-	// mc_observe made from 628's own, with the node's inventory context as a parameter: the keeper reads the context in
-	// its own transaction and observes in a second, as the real observer's two calls do, so it never holds the node
-	// (the context's FOR SHARE) and then waits for an allocation the host's reserve holds (allocation, then node).
+	// WHY: Splitting mc_observe avoids deadlocking with host reserve on node-then-allocation lock order.
 	const observe = /^create function p4\.mc_observe\(p_id uuid,p_sha text,p_cpu bigint,p_memory bigint\) returns void language plpgsql as \$\$\n[\s\S]*?^\$\$;$/m.exec(body);
 	if (!observe) throw new Error("P4_FIXTURE_CHANGED: no mc_observe");
 	let observeWith = replaceCounted(observe[0], "create function p4.mc_observe(p_id uuid,p_sha text,p_cpu bigint,p_memory bigint)",
@@ -283,9 +218,6 @@ $$;`,
 	].join("\n");
 }
 
-/** The LXD client the host is given: the machines' NIC is left out of what LXD makes (this proof makes no network on
- * the shared test machine), and put back in what LXD answers, so the host's own instance check holds; each view's
- * hand-over (folder-mount's stdin) goes to `onHandover` before the guest is asked. */
 export function nicStandIn(client, nics = new Map(), onHandover = () => {}) {
 	const withNic = (instance, nic) => {
 		if (!instance || typeof instance !== "object") return instance;
@@ -322,9 +254,6 @@ export function nicStandIn(client, nics = new Map(), onHandover = () => {}) {
 	});
 }
 
-/** Keeps each hand-over in memory, for the second machine's attempt, with the view it names; and its pass among the
- * run's secrets the moment it is seen, so the record is checked for every boot's pass, a run that fails early too. A
- * hand-over that is not the JSON expected is kept whole as the secret. */
 export function keepHandover(handovers, secrets) {
 	return (handover) => {
 		const text = handover.stdin.toString("utf8");
@@ -337,7 +266,6 @@ export function keepHandover(handovers, secrets) {
 	};
 }
 
-/** Which of the run's secrets (name to value) appear in `text`. */
 export function findSecrets(text, secrets) {
 	return Object.entries(secrets)
 		.filter(([, value]) => typeof value === "string" && value.length >= 16 && text.includes(value))
@@ -357,13 +285,8 @@ const unitOf = (commits, path) => {
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const sameSet = (a, b) => Array.isArray(a) && Array.isArray(b) && same([...a].sort(), [...b].sort());
 
-/** The snap LXD daemon, the one whose socket the bridge is given. */
 const LXD_DAEMON = /^\/snap\/lxd\/[^/]+\/sbin\/lxd$/;
 
-/** The vsock owner rule, port by port: for each port of the host (CID 2) that answered the guest, the allowed owner
- * holding it (`bridge`, `lxd`, `sshd-vsock` or `lxd-agent`), or null. 5250 must be this run's bridge; LXD's own listener
- * is allowed by owner and its CID-2 binding, whatever its port, and only once; 22 (systemd's sshd-vsock.socket) and 8443
- * (lxd-agent) only when `systemd-detect-virt --vm` says the test machine is a VM. Anything else, or no owner, is null. */
 export function vsockOwnerRule(vsock) {
 	const vm = typeof vsock?.virt === "string" && vsock.virt !== "" && vsock.virt !== "none";
 	const listeners = Array.isArray(vsock?.listeners) ? vsock.listeners : [];
@@ -387,7 +310,6 @@ export function vsockOwnerRule(vsock) {
 	});
 }
 
-/** The checks, from the evidence alone. */
 export function judge(evidence, leaks = []) {
 	const s = evidence.steps ?? {};
 	const checks = {};
@@ -416,8 +338,6 @@ export function judge(evidence, leaks = []) {
 	const k = refusals.k ?? {};
 	const stop = s.stop ?? {};
 	const wake = stop.wake ?? {};
-	// The receipts' company folder (6e-2a): mounted with nothing to say, held back with the host's words, never lost
-	// where SQL (not the folder) ended a command.
 	const folderOf = (r) => r?.companyFolder ?? null;
 	const plainMounted = (r) => {
 		const f = folderOf(r);
@@ -427,7 +347,6 @@ export function judge(evidence, leaks = []) {
 		const f = folderOf(r);
 		return f?.company === "mounted" && f.why == null && f.heldBack === words && f.lost == null;
 	};
-	// Refused because SQL ended the command, and nothing else: a gateway that timed out or was unavailable is no answer.
 	const endedUnlost = (refused) =>
 		refused?.code === "MACHINE_COMMAND_ENDED" && refused.lost == null && refused.folderLost == null;
 	check(
@@ -441,7 +360,6 @@ export function judge(evidence, leaks = []) {
 			"(not the folder) ended, refused MACHINE_COMMAND_ENDED on its resend and mounted or refused the same way on its " +
 			"read, never lost",
 	);
-	// A receipt that shows nothing yet: no output, no end and an empty log.
 	const withheld = (r) => r?.state === "running" && r.output === "" && r.exitCode === null && r.totalBytes === 0;
 	check(
 		"heldUntilReleased",
@@ -474,8 +392,6 @@ export function judge(evidence, leaks = []) {
 	const took = (t) =>
 		t?.schema === "qorpera.folder-inherit/v1" && t.viewId === reads.viewId && t.replay === false && Number.isInteger(t.reads) &&
 		t.reads > 0;
-	// Bob's run may take the view in only as a company-audience run whose agent and member read the root (6a-3): the
-	// fixture gives it both, so a refusal is a failure.
 	const bob = reads.bobAuthority ?? {};
 	check(
 		"readsTakenIn",
@@ -490,8 +406,6 @@ export function judge(evidence, leaks = []) {
 	const vsock = s.vsockPorts ?? {};
 	const owned = vsockOwnerRule(vsock);
 	const answeredPorts = Array.isArray(vsock.probe?.answered) ? vsock.probe.answered : [];
-	// Every port that did not answer was refused, with the errno a refused vsock connect ends in: an answer, a refusal,
-	// nothing else, and the totals add up to the 65,535 scanned.
 	const errnos = vsock.probe?.errnos;
 	const errnoCounts = errnos && typeof errnos === "object" && !Array.isArray(errnos) ? Object.entries(errnos) : [];
 	const refusedCount = errnoCounts.reduce((sum, [, n]) => sum + (Number.isInteger(n) ? n : Number.NaN), 0);
@@ -528,13 +442,9 @@ export function judge(evidence, leaks = []) {
 	const unc = (loop.clock?.uncertaintyMs ?? Number.NaN) + 50;
 	const loopCommits = loop.commits ?? [];
 	const ticks = loop.ticks ?? [];
-	// A save: a commit that took a seq, its loop.txt unit saved as a version. SQL keeps a refused or conflicting attempt
-	// too, with no seq or another outcome; that is no save. A change is saved when a save's version has its own bytes.
 	const saves = loopCommits.filter((c) => c.seq != null && c.outcome === "saved" && typeof c.version === "string" && c.version !== "");
 	const savedAs = (sha) => saves.filter((c) => c.fileSha256 === sha).sort((x, y) => x.createdAtMs - y.createdAtMs)[0] ?? null;
-	// The seqs a boundary or a window's close published: a quiet publish's seq is none of them.
 	const boundarySeqs = new Set(Array.isArray(loop.boundarySeqs) ? loop.boundarySeqs.map(String) : []);
-	// Each tick's own change, saved first at `delay` after it was written (the guest's time, on the host's clock).
 	const ticked = ticks.map((t) => {
 		const save = savedAs(loopFileSha256(t.n, t.t));
 		return { ...t, save, delay: save ? save.createdAtMs - t.at : Number.NaN };
@@ -596,8 +506,6 @@ export function judge(evidence, leaks = []) {
 		"a command ended in SQL is refused again at the gateway and its write is refused command_ended at the boundary",
 	);
 	const intruder = refusals.intruder ?? {};
-	// Refused for who it is: the service found the second machine and said VIEW_REFUSED to every open of this view, and the
-	// guest's folder program stopped for good (closed). Unavailable, busy or no answer is not a refusal.
 	check(
 		"otherMachineRefused",
 		intruder.viewId && intruder.viewId === wake.view?.id && intruder.answer?.schema === "qorpera.machine-guest-folder/v1" &&
@@ -777,7 +685,6 @@ export function judge(evidence, leaks = []) {
 	return checks;
 }
 
-/** One database through psql: a sync query for the checks, and an async session per call for the code it drives. */
 class Database {
 	constructor(cluster, name) {
 		this.cluster = cluster;
@@ -792,7 +699,6 @@ class Database {
 		const out = this.query(sql);
 		return out ? JSON.parse(out) : null;
 	}
-	/** One psql session for `sql`; its error throws with psql's stderr. */
 	session(sql) {
 		const child = this.cluster.spawnPsql(this.name, ["-qAt"]);
 		let out = "";
@@ -809,7 +715,6 @@ class Database {
 			child.on("close", (code) => (code === 0 ? done(out.trim()) : fail(new Error(err.trim() || `psql exit ${code}`))));
 		});
 	}
-	/** `select to_jsonb(public.<method>(p_a => …))` with the given claims, in one transaction. */
 	async rpc(method, args, claims = SERVICE) {
 		assert(/^qorpera_[a-z0-9_]+$/.test(method));
 		const parameters = Object.entries(args).map(([name, value]) => {
@@ -841,7 +746,6 @@ commit;
 `);
 		return JSON.parse(out);
 	}
-	/** An expression with a run's binding as 628's helpers read it. */
 	async asRun(binding, expression) {
 		const out = await this.session(`\\set VERBOSITY verbose
 begin;
@@ -854,59 +758,40 @@ commit;
 	}
 }
 
-/** PostgREST in front of the database for the clients run as built (the folder core's transport, the object
- * authority's and the executor control's fetch): a function as the service role, and the folder clocks' read. */
 function postgrest(db) {
-	const answer = async (method, url, body) => {
-		const rpc = /^\/rest\/v1\/rpc\/(qorpera_[a-z0-9_]+)$/.exec(url.pathname);
-		try {
-			if (method === "POST" && rpc) return { status: 200, value: await db.rpc(rpc[1], JSON.parse(body ?? "{}")) };
-			if (method === "GET" && url.pathname === "/rest/v1/qorpera_folder_clocks") {
-				assert.equal(url.searchParams.get("select"), "environment_id,last_seq");
-				const ids = /^in\.\(([0-9a-f,-]+)\)$/.exec(url.searchParams.get("environment_id") ?? "");
-				assert(ids, "the clocks are read by environment");
-				const out = await db.session(`select coalesce(jsonb_agg(jsonb_build_object('environment_id', environment_id,
+	return postgrestEndpoints(db, {
+		queryClocks: async (ids) =>
+			JSON.parse(
+				await db.session(`select coalesce(jsonb_agg(jsonb_build_object('environment_id', environment_id,
 					'last_seq', last_seq)), '[]') from public.qorpera_folder_clocks
-					where environment_id = any(${literal(`{${ids[1]}}`)}::uuid[]);`);
-				return { status: 200, value: JSON.parse(out) };
-			}
-			return { status: 404, value: { code: "PGRST202", details: null, hint: null, message: `No ${method} ${url.pathname}` } };
-		} catch (error) {
-			const failed = postgrestFailure(error?.message ?? "");
-			if (!failed) throw error;
-			if (db.failures.length < 2000) {
-				const why = sqlError(error?.message ?? "");
-				db.failures.push({ t: elapsed(), method: rpc?.[1] ?? url.pathname, code: failed.value.code, details: failed.value.details,
-					message: failed.value.message.slice(0, 300), in: why?.functions ?? [], lock: why?.lock ?? null,
-					...(failed.value.code === "40P01" ? { waits: why?.details ?? null } : {}) });
-			}
-			return failed;
-		}
-	};
-	return {
-		transport: async (url, request) => {
-			const { status, value } = await answer(request.method, url, request.body);
-			return { status, body: Buffer.from(JSON.stringify(value)) };
+					where environment_id = any(${literal(`{${ids.join(",")}}`)}::uuid[]);`),
+			),
+		onError: (failed, error, method) => {
+			if (db.failures.length >= 2000) return;
+			const why = sqlError(error?.message ?? "");
+			db.failures.push({
+				t: elapsed(),
+				method,
+				code: failed.value.code,
+				details: failed.value.details,
+				message: failed.value.message.slice(0, 300),
+				in: why?.functions ?? [],
+				lock: why?.lock ?? null,
+				...(failed.value.code === "40P01" ? { waits: why?.details ?? null } : {}),
+			});
 		},
-		fetch: async (input, init = {}) => {
-			const { status, value } = await answer(init.method ?? "GET", new URL(String(input)), init.body);
-			return new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json" } });
-		},
-	};
+	});
 }
 
 const started = Date.now();
 const elapsed = () => Math.round((Date.now() - started) / 100) / 10;
 const say = (line) => process.stdout.write(`P4 ${elapsed()}s ${line}\n`);
 
-/** The node's coding NAS, stood in: its control root is a directory of the work directory (the host keeps its
- * journals there), and nothing is mounted. */
 const NAS_STAND_IN = `export function createCodingNasStorage(policy) {
 	const controlPath = \`\${policy.rootPath}/control\`;
 	return { controlPath, async assertControl() {}, async prepareControl() { return controlPath; }, async prepare() {}, async assert() {} };
 }`;
 
-/** The code the proof drives, as built. */
 async function bundle(work) {
 	const modulePath = join(work, "p4-code.mjs");
 	await build({
@@ -973,8 +858,6 @@ async function until(label, probe, { timeoutMs, everyMs = 2000, signal }) {
 	}
 }
 
-/** The lxc CLI in the claimed project. Not synchronous: a VM's init takes long enough that a blocked event loop would
- * time out the executor's control calls and the folder service's timers. */
 function lxc(project, args, { timeoutMs = 600_000 } = {}) {
 	return new Promise((answered) => {
 		const child = spawn("lxc", ["--force-local", "--project", project, ...args], {
@@ -994,19 +877,15 @@ function lxc(project, args, { timeoutMs = 600_000 } = {}) {
 	});
 }
 
-/** A receipt as the evidence keeps it, with the company folder's report (6e-2a). */
 const receiptOf = (r) =>
 	r
 		? { state: r.state, exitCode: r.exitCode, output: r.output, totalBytes: r.log?.totalBytes, companyFolder: r.companyFolder ?? null }
 		: null;
 
-/** A `date +%s%N` answer in ms, NaN for anything else. The guest clock takes %N and cuts it to ms here: uutils date
- * (Ubuntu 26.04) prints the nanoseconds, unpadded, for %3N. */
+// WHY: uutils date on Ubuntu 26.04 prints unpadded nanoseconds for %3N, so divide %s%N instead.
 export const msFromNanoseconds = (text) =>
 	/^[0-9]{19,}$/.test(text) ? Number(BigInt(text) / 1_000_000n) : Number.NaN;
 
-/** A guest's wall clock against this host's, from the fastest of a few `date` calls over `lxc exec`: `offsetMs` is the
- * guest's time minus the host's, within `uncertaintyMs`. */
 async function guestClock(project, name) {
 	let best = null;
 	for (let i = 0; i < 5; i++) {
@@ -1022,15 +901,12 @@ async function guestClock(project, name) {
 	return best;
 }
 
-/** One `ss -H -l -p --vsock` line (whitespace normalized): the CID it is bound to (`*` for any), its port, and the
- * processes holding it. */
 export function parseVsockListener(line) {
 	const local = /^(\*|\d+):(\d+)$/.exec(line.split(" ")[4] ?? "");
 	const processes = [...line.matchAll(/\("([^"]*)",pid=(\d+),fd=\d+\)/g)].map(([, name, pid]) => ({ name, pid: Number(pid) }));
 	return { cid: local ? local[1] : null, port: local ? Number(local[2]) : null, processes };
 }
 
-/** systemd's vsock socket units from `systemctl list-sockets --all --no-legend --full`: port -> unit. */
 export function parseSocketUnits(text) {
 	const units = {};
 	for (const line of String(text).split("\n")) {
@@ -1041,7 +917,6 @@ export function parseSocketUnits(text) {
 	return units;
 }
 
-/** A read-only command's exit status and stdout. */
 function readOnly(command, args) {
 	return new Promise((done) => {
 		const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"], timeout: 30_000 });
@@ -1054,8 +929,6 @@ function readOnly(command, args) {
 	});
 }
 
-/** This test machine's vsock listeners with their owners (read-only): each `ss -l -p --vsock` line's bound CID, port and
- * processes (name, pid, executable), the systemd socket unit on that port, and what `systemd-detect-virt --vm` says. */
 async function vsockOwners() {
 	const [ss, virt, sockets] = await Promise.all([
 		readOnly("ss", ["-H", "-l", "-p", "--vsock"]),
@@ -1082,7 +955,6 @@ async function vsockOwners() {
 	};
 }
 
-/** The probe a guest runs: every vsock port of the host (CID 2), and which answer. A refused port is reset at once. */
 const VSOCK_PROBE = `python3 - <<'PY'
 import errno, json, socket
 from concurrent.futures import ThreadPoolExecutor
@@ -1109,9 +981,6 @@ print(json.dumps({"scanned": len(said), "answered": [port for port, how in said 
     "timeoutCount": len(timeouts), "timeouts": timeouts[:50], "errnos": errnos}))
 PY`;
 
-/** L: a write under /company at every 10 s of the guest's clock (a counter and the guest's time in ms), its last on
- * TERM (a cancel or a stop), at most 60. `now` cuts the ms from %N: uutils date (Ubuntu 26.04) prints the
- * nanoseconds, unpadded, for %3N. */
 export const NOW_MS = "now() { echo $(( $(date +%s%N) / 1000000 )); }";
 const LOOP_COMMAND = [
 	"f=/company/p4/loop.txt; n=0",
@@ -1124,7 +993,6 @@ const LOOP_COMMAND = [
 	"done",
 ].join("\n");
 
-/** S: a write under /company every half second until it is stopped, its last on TERM. */
 const STOP_LOOP_COMMAND = [
 	"f=/company/p4/stop-loop.txt; n=0",
 	NOW_MS,
@@ -1325,7 +1193,6 @@ async function prove(options, evidence, cleanups, secrets) {
 	const code = await bundle(work);
 	say("bundled the code under proof");
 
-	// The runs' lease tokens: each holder proves its run's job lease with one (qorpera_native_binding_proven).
 	const runs = {};
 	for (const name of ["alice", "bob", "carol"]) {
 		runs[name] = { token: token() };
@@ -1363,9 +1230,6 @@ async function prove(options, evidence, cleanups, secrets) {
 	);
 	say(`fixture: company ${ENV}, runs ${Object.values(runs).map((r) => r.binding.runId).join(", ")}`);
 
-	// The node's observation in two transactions, as the real observer makes it (628's mc_observe in one deadlocks with
-	// the host's reserve): the inventory context, then the observation with it. One at a time, as the node has one
-	// observer, so the boot's does not change the context under the keeper's. `step` names the call that failed.
 	let observed = Promise.resolve();
 	const observeNode = (step = {}) => {
 		observed = observed.catch(() => undefined).then(async () => {
@@ -1377,11 +1241,9 @@ async function prove(options, evidence, cleanups, secrets) {
 		});
 		return observed;
 	};
-	// The runs stay live: their jobs' and native leases' renewals, the runners' session rotation, the node's observation.
 	const keeper = { renewals: 0, errors: [], stop: false };
 	for (const run of Object.values(runs)) run.session = "2".repeat(64);
 	let rotated = Date.now();
-	// A failed call, with the function it called and, for a database error, its SQLSTATE, waits, lock and functions.
 	const failedKeep = (name, error) => {
 		if (keeper.errors.length >= 50) return;
 		const why = sqlError(error?.message ?? "");
@@ -1438,7 +1300,6 @@ async function prove(options, evidence, cleanups, secrets) {
 	});
 	evidence.keeper = keeper;
 
-	// The object gateway (its folder service route stages the machine's bytes) and the company file the machine reads.
 	const stand = postgrest(db);
 	const store = new code.FileSystemObjectStore(join(work, "objects"));
 	const replication = {
@@ -1478,8 +1339,6 @@ async function prove(options, evidence, cleanups, secrets) {
 	steps.data = companyData.evidence;
 	say("company data: the store, the gateway and its run door are up");
 
-	// The node folder service: its core over the stand-in, its control socket for the executor (root here) and its
-	// folder socket behind the folder program's vsock bridge. Every open it is asked is recorded (never its pass).
 	const opens = [];
 	const serviceLog = [];
 	const log = (line) => {
@@ -1564,9 +1423,6 @@ async function prove(options, evidence, cleanups, secrets) {
 	});
 	say("folder service and bridge up");
 
-	// The executor's test machine host, with the folder control on the service's socket. While `held`, a boundary or
-	// a window's close gets no answer, as when the service does not answer: the output must wait. Each call says what
-	// asked it (`by`): a pass, or a gateway's start, read or cancel of a command (`byCommand`).
 	const ops = [];
 	const tags = new AsyncLocalStorage();
 	const inner = new code.UnixFolderControl(controlPath);
@@ -1603,7 +1459,6 @@ async function prove(options, evidence, cleanups, secrets) {
 	chmodSync(journalRoot, 0o700);
 	assert.equal(realpathSync(journalRoot), journalRoot);
 	const lxd = new code.LxdUnixClient();
-	// What the host asked LXD to do to an instance, and when (a power-off is asked at `at`, for the stop's order).
 	const lxdOps = [];
 	const recordedLxd = new Proxy(lxd, {
 		get(target, property) {
@@ -1635,8 +1490,7 @@ async function prove(options, evidence, cleanups, secrets) {
 			rootPath: join(work, "nas"),
 		},
 		helperSha256: options.helperSha256, folder, agentPlug: async () => "0e:51:0a:d2:01:0a",
-		// A nested guest can take longer than the host's default 180 s to answer while other VMs boot (run 1: 182–234 s,
-		// each started a few passes later); P3's executor test waits 900 s the same way.
+		// WHY: Nested VMs can exceed the 180s default guest-ready timeout under parallel boot load.
 		guestReadyTimeoutMs: 900_000,
 	});
 	const router = new code.MachineCommandRouter({
@@ -1681,9 +1535,6 @@ async function prove(options, evidence, cleanups, secrets) {
 			holder: () => `job.${run.binding.jobId}.${run.token}`, allowLoopback: true,
 		});
 
-	// The executor's pass loop, as its timer runs it. A step may pause it (no pass runs, as between two of the timer's
-	// passes, only longer), so that only the call it makes reaches the folder; or ask to hear of an outcome, and have the
-	// loop pause right after the pass that said it.
 	const outcomes = [];
 	const passErrors = [];
 	const passes = { paused: false, pauses: [], hooks: [], current: Promise.resolve() };
@@ -1701,7 +1552,6 @@ async function prove(options, evidence, cleanups, secrets) {
 		if (passes.paused && last) Object.assign(last, { to: elapsed(), toAt: Date.now() });
 		passes.paused = false;
 	};
-	/** The first pass outcome `match` takes, from the passes after this call; `pause` pauses the loop right after it. */
 	const hearOutcome = async (why, match, { pause = false, timeoutMs = 10 * 60_000 } = {}) => {
 		const hook = { why, match, pause };
 		const heard = new Promise((resolve) => {
@@ -1762,7 +1612,6 @@ async function prove(options, evidence, cleanups, secrets) {
 	evidence.service = { ...evidence.service, opens, ops, outcomes, passErrors, rpcCalls: db.calls, rpcFailures: db.failures,
 		serviceLog, bridgeLog, pauses: passes.pauses, lxdOps };
 
-	// The SQL the evidence reads. A machine is p4 unless said: `p4.id` is its id once made.
 	let machineId;
 	const p4 = { name: MACHINE, get id() { return machineId; } };
 	const views = (id = machineId) =>
@@ -1786,7 +1635,6 @@ async function prove(options, evidence, cleanups, secrets) {
 					when u ->> 'version' ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then (u ->> 'version')::uuid end))), '[]')
 				from jsonb_array_elements(c.units) u)) order by c.seq), '[]')
 			from public.qorpera_folder_commits c where c.environment_id = ${literal(ENV)} and c.view_id is not null`);
-	/** A machine's placements, oldest first: the binding's schema (v2 has no repository worker), its boots and its end. */
 	const placements = (id) =>
 		db.json(`select coalesce(jsonb_agg(jsonb_build_object('id', id, 'schema', binding ->> 'schema',
 			'repositoryWorkerId', binding ? 'repositoryWorkerId', 'bootId', boot_id, 'runningAt', running_at,
@@ -1796,12 +1644,9 @@ async function prove(options, evidence, cleanups, secrets) {
 	const machineRow = (name) =>
 		db.json(`select jsonb_build_object('id', id, 'desiredState', desired_state, 'removedAt', removed_at)
 			from public.qorpera_company_machines where name = ${literal(name)} order by created_at desc limit 1`);
-	/** Whether a staff agent (with the owner as its member) reads the company folder's root now. */
 	const readsRoot = (agent) =>
 		db.query(`select public.qorpera_folder_reads_root(f.environment_id, f.profile_id, ${literal(agent)}::uuid, ${literal(OWNER)}::uuid)
 			from public.qorpera_company_files f where f.environment_id = ${literal(ENV)}`) === "t";
-	/** Takes a staff agent's grants away, as SQL test 516 does (without the triggers that would say so): the root read
-	 * with them. Says when, for `restoreRoot`. */
 	const revokeRoot = (agent) =>
 		db.json(`begin;
 			set local session_replication_role = replica;
@@ -1817,7 +1662,6 @@ async function prove(options, evidence, cleanups, secrets) {
 				returning 1)
 			select count(*) from restored;
 			commit;`));
-	/** The view-open refusals the folder control got from SQL since index `from` of the failures. */
 	const openFailures = (from) => db.failures.slice(from).filter((f) => f.method === "qorpera_folder_view_open");
 	const entries = (path) =>
 		Number(db.query(`select count(*) from public.qorpera_folder_entries where environment_id = ${literal(ENV)}
@@ -1826,7 +1670,6 @@ async function prove(options, evidence, cleanups, secrets) {
 		db.json(`select coalesce(jsonb_agg(distinct x ->> 'path' order by x ->> 'path'), '[]')
 			from public.${table} rec, jsonb_array_elements(rec.reads) x where rec.${column} = ${literal(id)}`);
 	const commandRow = (id, mach = p4) => commandRows(mach.id).find((row) => row.id === id);
-	/** The first pass outcome since `at` on one of the machine's placements that `match` takes. */
 	const folderOutcome = (label, at, mach, match, timeoutMs = 15 * 60_000) =>
 		until(label, () => {
 			const ids = new Set(placements(mach.id).map((p) => p.id));
@@ -1834,7 +1677,6 @@ async function prove(options, evidence, cleanups, secrets) {
 		}, { timeoutMs, signal });
 	const mountedSince = (at, mach = p4) =>
 		folderOutcome(`${mach.name}'s folder mounts after ${elapsed()}s`, at, mach, (o) => o.folder === MOUNTED);
-	/** A refusal as the gateway threw it: its code and the folder's cause, with the words the contracts give it. */
 	const refusalOf = (error) => {
 		const folderLost = typeof error?.folderLost === "string" ? error.folderLost : null;
 		return { t: elapsed(), message: String(error?.message ?? error).slice(0, 300), code: typeof error?.code === "string" ? error.code : null,
@@ -1842,8 +1684,6 @@ async function prove(options, evidence, cleanups, secrets) {
 	};
 	assert.equal(code.CLOUD_MACHINE_FOLDER_LOST.restart_view_closed, WORDS.lostViewClosed, "P4: the folder's lost words changed");
 
-	// A machine_run as the runtime's tool makes it: its receipt begun over the exact operation the executor rebuilds,
-	// the gateway's start with the run's holder, the receipt completed with what came back.
 	const machineRun = async (who, key, command, input, mach = p4) => {
 		const run = runs[who];
 		let inputSha256 = input?.inputSha256;
@@ -1886,7 +1726,6 @@ async function prove(options, evidence, cleanups, secrets) {
 	};
 	const read = async (who, commandId, mach = p4) =>
 		receiptOf(await runs[who].gateway.read({ machineId: mach.id }, { commandId }, signal));
-	/** A read or a cancel that may be refused: the receipt, or the refusal. */
 	const tryRead = async (who, commandId, mach = p4) => {
 		try {
 			return { receipt: await read(who, commandId, mach), at: Date.now() };
@@ -1906,7 +1745,6 @@ async function prove(options, evidence, cleanups, secrets) {
 			const receipt = await read(who, commandId, mach);
 			return receipt.state === "running" ? null : receipt;
 		}, { timeoutMs, signal });
-	/** The ops' boundary reports for `path` since `at`, on one placement: which call asked, and what came of the path. */
 	const reportsOf = (path, at, placement) =>
 		ops
 			.filter((o) => o.op === "boundary" && o.at >= at && o.machine === placement && o.answer?.views)
@@ -1918,7 +1756,6 @@ async function prove(options, evidence, cleanups, secrets) {
 							seq: view.report.seq, ...p })),
 				),
 			);
-	/** A machine made by a run of `who`'s (628's mc_start), and when it is up with its folder settled. */
 	const makeMachine = async (who, name, key) => {
 		const at = Date.now();
 		const answer = await db.asRun(
@@ -1929,7 +1766,6 @@ async function prove(options, evidence, cleanups, secrets) {
 		assert(id, `P4: ${name} was not made: ${JSON.stringify(answer)}`);
 		return { mach: { name, id }, answer, at };
 	};
-	/** A machine deleted by a run of `who`'s, and gone: from SQL and from LXD. */
 	const removeMachine = async (who, mach) => {
 		const lxdNames = placements(mach.id).map((p) => code.lxdCompanyMachineName(p.id));
 		const request = await db.asRun(
@@ -1944,7 +1780,6 @@ async function prove(options, evidence, cleanups, secrets) {
 		return { request, removed: true, t: elapsed() };
 	};
 
-	// 1. A start boots: the host opens the boot's view, the guest's folder-mount mounts /company, and a command reads it.
 	const bootAt = Date.now();
 	await observeNode();
 	const startAnswer = await db.asRun(
@@ -1962,7 +1797,6 @@ async function prove(options, evidence, cleanups, secrets) {
 	const bootView = views().find((v) => v.state === "open");
 	steps.boot.view = bootView;
 	steps.boot.opens = opens.filter((o) => o.viewId === bootView?.id);
-	// 6e-1: the placement's binding is v2, and the machine has no repository disk.
 	steps.boot.placement = placements(machineId).find((p) => p.id === placementId) ?? null;
 	const listedBoot = JSON.parse((await lxc(project, ["list", lxdName, "--format", "json"])).stdout || "[]")[0];
 	steps.boot.devices = Object.entries(listedBoot?.expanded_devices ?? {}).map(([name, d]) => ({ name, type: d.type ?? null,
@@ -1977,7 +1811,6 @@ async function prove(options, evidence, cleanups, secrets) {
 	await until("the boot command's end is recorded", () => commandRow(looked.commandId)?.endedAt, { timeoutMs: 120_000, signal });
 	say(`boot: view ${bootView?.id} boot ${bootView?.bootId}; read ${JSON.stringify(steps.boot.receipt.output)}`);
 
-	// 2. A command writes and is credited; its output waits for a released boundary.
 	folder.held = true;
 	const heldAt = Date.now();
 	const credit = await machineRun("alice", "p4-credit", "echo a > /company/p4/alice.txt; echo wrote-alice");
@@ -1999,21 +1832,15 @@ async function prove(options, evidence, cleanups, secrets) {
 	steps.credit.commits = commits();
 	say(`credit: held read ${JSON.stringify(steps.credit.heldRead)}; released ${JSON.stringify(steps.credit.released)}`);
 
-	// 3. Reads (before any of Bob's commands): the view's reads, released to Alice's run while her command ran and taken
-	// in by it at each read that let her output out (the host, 6d-3b), and taken in by Bob's run (6a-3) through SQL.
 	steps.reads = { viewId: bootView.id };
 	steps.reads.viewReads = readPaths("qorpera_folder_view_read_records", "view_id", bootView.id);
 	steps.reads.aliceRunReads = readPaths("qorpera_folder_run_read_records", "run_id", runs.alice.binding.runId);
 	steps.reads.bobBefore = readPaths("qorpera_folder_run_read_records", "run_id", runs.bob.binding.runId);
-	// What 6a-3 asks of Bob's run, whose agent's view it is not: the company audience, and its agent and member reading
-	// the root now.
 	steps.reads.bobAuthority = db.json(`select jsonb_build_object('audience', r.audience_kind, 'staffAgentId', r.staff_agent_id,
 		'requesterUserId', r.requested_by_user_id, 'readsRoot', public.qorpera_folder_reads_root(r.environment_id, f.profile_id,
 			r.staff_agent_id, r.requested_by_user_id))
 		from public.qorpera_execution_runs r join public.qorpera_company_files f on f.environment_id = r.environment_id
 		where r.id = ${literal(runs.bob.binding.runId)}`);
-	// The take-in as the run that reads a command's output would make it: Alice's run (her machine's view), and Bob's
-	// (6a-3 lets a company-audience run take it in, and refuses any other).
 	const takeIn = async (who) => {
 		const b = runs[who].binding;
 		try {
@@ -2022,7 +1849,6 @@ async function prove(options, evidence, cleanups, secrets) {
 				p_run_actor: { kind: "run", runId: b.runId, jobId: b.jobId, runnerId: b.runnerId, assignmentId: b.assignmentId },
 				p_view_id: bootView.id, p_inherit_id: randomUUID(),
 			});
-			// `reads` is how many reads the take-in carried.
 			return { schema: inherited?.schema, viewId: inherited?.viewId, reads: inherited?.reads, replay: inherited?.replay };
 		} catch (error) {
 			return { error: String(error?.message ?? error).slice(0, 600) };
@@ -2036,7 +1862,6 @@ async function prove(options, evidence, cleanups, secrets) {
 			`${JSON.stringify(steps.reads.bobBefore)} -> ${JSON.stringify(steps.reads.bobAfter)} ${JSON.stringify(steps.reads.bob)}`,
 	);
 
-	// 4. Overlap: two runs' commands at once, each change credited to the windows open as it was made.
 	const overB = await machineRun(
 		"bob", "p4-overlap-b",
 		"echo b > /company/p4/bob-only.txt; sleep 6; echo b >> /company/p4/shared.txt; sleep 2; echo bob-done",
@@ -2048,8 +1873,6 @@ async function prove(options, evidence, cleanups, secrets) {
 	);
 	const [receiptB, receiptC] = await Promise.all([readDone("bob", overB.commandId), readDone("carol", overC.commandId)]);
 	await until("carol-after.txt is committed", () => entries("p4/carol-after.txt") === 1, { timeoutMs: 120_000, signal });
-	// A window stays open until the host's pass records its command's end, and a change made while it is open is credited
-	// to it too. M (below) starts only after B's and C's ends are recorded, so its write is credited to M alone.
 	await until(
 		"B's and C's ends are recorded",
 		() => commandRow(overB.commandId)?.endedAt && commandRow(overC.commandId)?.endedAt,
@@ -2058,13 +1881,10 @@ async function prove(options, evidence, cleanups, secrets) {
 	steps.overlap = { b: overB.commandId, c: overC.commandId, receipts: { b: receiptB, c: receiptC }, commits: commits() };
 	say(`overlap: B ${receiptB.state} C ${receiptC.state}`);
 
-	/** The answered close of a command's window, as the host's pass sends it once it records the command's end. */
 	const closedOn = (id, placement = placementId) =>
 		ops.find((o) => o.op === "closeWindow" && o.machine === placement && o.commandId === id && o.answeredAt) ?? null;
 	const soft = (p) => p.catch((error) => ({ error: String(error?.message ?? error).slice(0, 300) }));
 
-	// 5. vsock: from inside the guest, every port of the host (CID 2). Each port that answers needs an allowed owner, read
-	// (read-only) from this test machine's `ss -l -p --vsock` while the probe runs.
 	const probe = await machineRun("alice", "p4-vsock", VSOCK_PROBE);
 	const ownersAtProbe = vsockOwners();
 	const probed = await soft(readDone("alice", probe.commandId, 600_000));
@@ -2087,8 +1907,6 @@ async function prove(options, evidence, cleanups, secrets) {
 	await soft(until("the probe's window closes", () => closedOn(probe.commandId), { timeoutMs: 120_000, signal }));
 	say(`vsock: ${JSON.stringify(probeAnswer)}; virt ${owners.virt}; answering ${JSON.stringify(ports)}`);
 
-	// 6. Detached: a command starts a writer outside its own unit and ends; once the host has recorded its end (its window
-	// closed), the writer writes. No window is open: the change is the starter's, with no command credit.
 	const detachedUnit = `p4-detached-${randomBytes(4).toString("hex")}`;
 	const detachedRun = await machineRun("alice", "p4-detached",
 		`systemd-run --no-block --quiet --unit=${detachedUnit} /bin/sh -c 'while [ ! -e /run/p4-go ]; do sleep 1; done; echo detached > /company/p4/detached.txt'; echo started`);
@@ -2111,9 +1929,6 @@ async function prove(options, evidence, cleanups, secrets) {
 	detached.commits = commits().filter((c) => c.units.some((u) => u.path === "p4/detached.txt"));
 	say(`detached: ${JSON.stringify(detached.commits.map((c) => ({ actor: c.actorId, credits: c.credits })))}`);
 
-	// 7. Loop: L writes /company/p4/loop.txt at every 10 s of the guest's clock. With the passes paused (no pass asks for a
-	// boundary), each change is committed by the service's quiet publish, about 2 s after it is made; then a read of L
-	// right after a write publishes it at the read's boundary; then a cancel publishes L's last change.
 	const loop = {};
 	steps.loop = loop;
 	await pausePasses("loop");
@@ -2168,21 +1983,15 @@ async function prove(options, evidence, cleanups, secrets) {
 	await soft(until("L's and the look's windows close", () => closedOn(loopRun.commandId) && closedOn(loopLook.commandId), {
 		timeoutMs: 120_000, signal,
 	}));
-	// Every attempt at loop.txt, saved or not: its seq (none for a commit that saved nothing), the unit's outcome, and the
-	// saved version's bytes as their sha256.
 	loop.commits = commits().flatMap((c) =>
 		c.units.filter((u) => u.path === "p4/loop.txt").map((u) => ({ seq: c.seq, createdAtMs: Number(c.createdAtMs),
 			credits: Array.isArray(u.credits) ? u.credits : c.credits, actorId: c.actorId, outcome: u.outcome ?? null,
 			reason: u.reason ?? null, version: u.version ?? null, fileSha256: u.fileSha256 ?? null })),
 	);
-	// The seqs any boundary or window's close published (from their reports): a quiet publish's is none of them.
 	loop.boundarySeqs = [...new Set(ops.filter((o) => (o.op === "boundary" || o.op === "closeWindow") && o.answer?.views)
 		.flatMap((o) => o.answer.views.map((view) => view.report?.seq).filter((seq) => seq != null)))];
 	say(`loop: ${loop.ticks.length} ticks, ${loop.commits.length} commits; reads ${JSON.stringify(loop.reads.map((r) => r.hit?.outcome ?? null))}; cancel ${loop.cancel?.report?.outcome}`);
 
-	// 8. Stop: the final boundary, the view closed in SQL, the VM powered off, `restarted`; then a second boot. S writes
-	// every half second while the machine stops: its last change, made right before the boot's folder ends, is published
-	// by the stop's boundaries before the power-off.
 	const stopClock = await guestClock(project, lxdName);
 	const stopLoop = await machineRun("alice", "p4-stop-loop", STOP_LOOP_COMMAND);
 	await sleep(4000, undefined, { signal });
@@ -2319,16 +2128,11 @@ async function prove(options, evidence, cleanups, secrets) {
 			() => dataCommands.every((id) => commandRow(id)?.endedAt && closedOn(id)), { timeoutMs: 180_000, signal })))?.error ?? true;
 	}
 
-	// 9a. Refusals: a command ended in SQL is refused (the gateway's start again, and its write at the boundary).
 	const m = await machineRun("carol", "p4-m", "echo m > /company/p4/m.txt; echo wrote-m");
 	const mReceipt = await readDone("carol", m.commandId);
 	await until("m.txt is committed and M's end recorded", () => entries("p4/m.txt") === 1 && commandRow(m.commandId)?.endedAt, {
 		timeoutMs: 120_000, signal,
 	});
-	// K writes only after SQL ended it: its window stays open in the service until the guest says K ended, so the write
-	// is credited to K, and the service's publish after its quiet period (or the next boundary) sends it. The host's look
-	// lists only the commands SQL has not ended, so K's window is never closed and stays open for the rest of the boot
-	// (every later change on it would be K's, and refused): this runs last on p4.
 	const k = await machineRun("bob", "p4-k", "sleep 5; echo k > /company/p4/k.txt; sleep 15; echo k-done");
 	const endedAt = Date.now();
 	db.query(`do $$ declare m public.qorpera_company_machines;
@@ -2338,13 +2142,9 @@ async function prove(options, evidence, cleanups, secrets) {
 		end $$;`);
 	const kRow = commandRow(k.commandId);
 	const resend = await machineRun("bob", "p4-k", k.input.command, k.input);
-	// A read of K once SQL ended it: what its receipt says of the folder (SQL ended it, not the folder: no `lost`).
 	const kRead = await tryRead("bob", k.commandId);
 	await sleep(8000, undefined, { signal });
-	// A boundary after K's write: a read of M, which ended before K started.
 	const mAgain = await read("carol", m.commandId);
-	// K's unit is answered by a boundary (in its report) or by the quiet period's publish (in the service's log); a
-	// boundary while K's bytes were still on their way says waiting, which is no answer (run 3).
 	const kReport = await until("k.txt's unit is answered",
 		() => answeredUnit(ops, serviceLog, "p4/k.txt", endedAt, (endedAt - started) / 1000),
 		{ timeoutMs: 90_000, signal }).catch((error) => ({ error: error.message }));
@@ -2356,7 +2156,6 @@ async function prove(options, evidence, cleanups, secrets) {
 	};
 	say(`ended: K ${kRow?.state}; resend ${resend.refusal}; k.txt ${JSON.stringify(kReport)}`);
 
-	// 9b. Another machine in the project, given this view's hand-over, cannot mount it.
 	const handover = handovers.at(-1);
 	assert(handover?.name === lxdName, "P4: no hand-over of the machine's view was seen");
 	const intruder = `qorpera-machine-${randomBytes(16).toString("hex")}`;
@@ -2424,7 +2223,6 @@ async function prove(options, evidence, cleanups, secrets) {
 	steps.p4Removed = await removeMachine("alice", p4);
 	say("p4 removed");
 
-	// The machine's look at its folder, and at what a boot-time service would have left on its disk.
 	const LOOK = [
 		"if findmnt /company >/dev/null; then echo company-mounted; else echo no-company; fi",
 		"echo \"entries $(ls -A /company | wc -l)\"",
@@ -2438,8 +2236,6 @@ async function prove(options, evidence, cleanups, secrets) {
 			receipt: ran.receipt ? await readDone(who, ran.commandId, 180_000, mach) : null };
 	};
 
-	// 10. No root read: Bob's agent no longer reads the root when his run starts a machine. The open is refused, so the
-	// boot has no /company, and every receipt says so (company "none", with the core's why).
 	const bare = {};
 	steps.noRootRead = bare;
 	bare.revoked = revokeRoot(STAFF.bob);
@@ -2458,9 +2254,6 @@ async function prove(options, evidence, cleanups, secrets) {
 	bare.openFailures = openFailures(bareFrom);
 	say(`no root read: ${bare.outcome.folder}; ${JSON.stringify(bare.look.receipt?.output)} ${JSON.stringify(bare.look.receipt?.companyFolder)}`);
 
-	// 11. Reverse: Bob's agent, still without the root read, installs a service that writes a marker at every boot. Then
-	// it reads the root again: the next boot's open is refused (the disk was used without the root-read check), the
-	// placement is retired, and the machine starts on a new disk, with /company and without the service.
 	const reverse = {};
 	steps.reverse = reverse;
 	const install = await machineRun("bob", "p4-bare-install", [
@@ -2506,10 +2299,6 @@ async function prove(options, evidence, cleanups, secrets) {
 	reverse.removed = await removeMachine("bob", bareMach);
 	say(`reverse: ${reverse.retired.folder} -> ${reverse.mounted.folder}; ${JSON.stringify(reverse.look.receipt?.output)}`);
 
-	// 12. Narrowed: the starter of a machine with /company loses the root read. Until the machine restarts, Carol's run is
-	// refused every command on it (Alice's, whose agent still reads the root, is not); the core closes the boot's view,
-	// the host restarts the guest, the next boot's open is refused, the placement is retired, and the machine starts on
-	// a new disk once Carol reads the root again.
 	const narrow = {};
 	steps.narrowed = narrow;
 	const madeNarrow = await makeMachine("carol", "p4-narrow", "p4-narrow-start");
@@ -2522,9 +2311,6 @@ async function prove(options, evidence, cleanups, secrets) {
 	Object.assign(narrow, { aLong: aLong.commandId, c0: c0.commandId, aLongStart: aLong.receipt, c0Start: c0.receipt });
 	await sleep(3000, undefined, { signal });
 	narrow.aliceBefore = await tryRead("alice", aLong.commandId, narrowMach);
-	// Both are asked before the revoke, so the passes pause at the restart and again at the retirement whenever they
-	// come: Carol reads the root again before the new disk's open. The restart is heard whatever its reason (the judge
-	// says which one counts), so a later one does not let the retirement pass unheard.
 	const viewClosed = hearOutcome(
 		"p4-narrow's view is closed and its guest restarted",
 		(o) => o.placementId === narrowOld && /^FOLDER_RESTART:/.test(o.folder ?? ""),
@@ -2547,7 +2333,6 @@ async function prove(options, evidence, cleanups, secrets) {
 	narrow.carolFailures = db.failures.slice(carolFrom).filter((f) => f.method === "qorpera_authorize_machine_command");
 	narrow.aliceDuring = await tryRead("alice", aLong.commandId, narrowMach);
 	narrow.viewClosed = await viewClosed;
-	// The ended boot, as Alice's read of her command on it says (the passes paused: no next boot yet).
 	narrow.endedTries = [];
 	narrow.ended = await until("Alice's read says the boot ended", async () => {
 		const tried = await tryRead("alice", aLong.commandId, narrowMach);
@@ -2558,7 +2343,6 @@ async function prove(options, evidence, cleanups, secrets) {
 	const narrowFrom = db.failures.length;
 	resumePasses();
 	narrow.retired = await retired;
-	// Carol reads the root again before the new disk's open (the passes paused right after the retirement).
 	narrow.restored = restoreRoot(STAFF.carol, narrow.revoked?.since);
 	narrow.readsRootAgain = readsRoot(STAFF.carol);
 	const restoredAt = Date.now();

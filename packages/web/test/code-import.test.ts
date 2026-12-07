@@ -804,12 +804,16 @@ describe("the import's keys and its ask, as the web reads them (cloud/code-downl
 			state: "queued",
 			requestId: id(900),
 		});
-		expect(rpc).toHaveBeenCalledWith("qorpera_request_code_import", {
-			p_profile_id: profileA.profileId,
-			p_owner: "acme",
-			p_name: "shop",
-			p_github: "Acme/Shop",
-		});
+		expect(rpc).toHaveBeenCalledWith(
+			"qorpera_request_code_import",
+			{
+				p_profile_id: profileA.profileId,
+				p_owner: "acme",
+				p_name: "shop",
+				p_github: "Acme/Shop",
+			},
+			expect.any(AbortSignal),
+		);
 	});
 });
 

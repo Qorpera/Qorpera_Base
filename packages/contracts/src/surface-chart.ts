@@ -1,3 +1,5 @@
+import { isRecord } from "./wire-values.ts";
+
 export const SURFACE_CHART_KINDS = [
 	"line",
 	"bar",
@@ -85,10 +87,6 @@ const MAX_HEATMAP_AXIS = 40;
 const MAX_HEATMAP_CELLS = 1600;
 const MAX_MARK_LINES = 6;
 const COLOR_PATTERN = /^(?:#[0-9a-f]{3,8}|(?:rgba?|hsla?)\([0-9.,%\s/]+\)|var\(--[a-z0-9-]+\))$/i;
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return value !== null && typeof value === "object" && !Array.isArray(value);
-}
 
 function cleanText(value: unknown, max: number): string | undefined {
 	if (typeof value !== "string") return undefined;

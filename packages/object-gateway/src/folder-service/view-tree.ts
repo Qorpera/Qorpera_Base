@@ -3,14 +3,10 @@ import { folderKey } from "@qorpera/contracts";
 import type { CoreEntry, CoreReceipt, FeedChange } from "./core.ts";
 import type { WireEntry } from "./protocol.ts";
 
-/** One path a view may see, as the folder service keeps it. A folder the actor may not list itself, but which holds
- * paths it may read, is shown anyway (`implicit`), so those paths can be reached. */
 export interface TreeEntry {
 	readonly path: string;
 	readonly kind: "file" | "folder" | "symlink";
-	/** The core's version id (a uuid); "" for a folder shown only because it holds readable paths. */
 	readonly version: string;
-	/** A link's target; its `bytes` are the target's length. */
 	readonly target?: string;
 	readonly manifestSha256?: string;
 	readonly fileSha256?: string;
@@ -19,9 +15,6 @@ export interface TreeEntry {
 	readonly executable: boolean;
 	readonly mtimeMs: number;
 	readonly implicit: boolean;
-	/** The core's read receipt (an agent's view only): from its listing, or, for a path the feed brought, the path's
-	 * earlier one or the nearest folder's above it that has one, which the core checks again if it no longer holds. A
-	 * new top-level path has none until the next listing: its reads go with an empty receipt, which the core checks. */
 	readonly authority?: CoreReceipt;
 }
 
@@ -62,7 +55,6 @@ function codeUnitOrder(a: string, b: string): number {
 	return a < b ? -1 : a > b ? 1 : 0;
 }
 
-/** Names in byte order of their UTF-8, the order the machine sees and pages by. */
 export function byteOrder(a: string, b: string): number {
 	if (a === b) return 0;
 	// WHY: UTF-16 code units < 0xD800 share exact UTF-8 byte order; avoid allocating two Buffers per comparison under --jitless.
@@ -75,8 +67,28 @@ export function sortByteOrder(names: string[]): string[] {
 	return names.sort(names.some((name) => HIGH_CODE_UNIT.test(name)) ? byteOrder : codeUnitOrder);
 }
 
+export function treeOrder(a: string, b: string): number {
+	if (a === b) return 0;
+	if (a === "") return -1;
+	if (b === "") return 1;
+	let ai = 0;
+	let bi = 0;
+	for (;;) {
+		const aSlash = a.indexOf("/", ai);
+		const bSlash = b.indexOf("/", bi);
+		const aEnd = aSlash < 0 ? a.length : aSlash;
+		const bEnd = bSlash < 0 ? b.length : bSlash;
+		const order = byteOrder(a.slice(ai, aEnd), b.slice(bi, bEnd));
+		if (order !== 0) return order;
+		if (aSlash < 0 || bSlash < 0) return aSlash < 0 ? (bSlash < 0 ? 0 : -1) : 1;
+		ai = aSlash + 1;
+		bi = bSlash + 1;
+	}
+}
+
 function entryOf(e: CoreEntry, previous: TreeEntry | undefined, folder: TreeEntry | undefined): TreeEntry {
-	const time = e.updatedAt === undefined ? Number.NaN : Date.parse(e.updatedAt);
+	const time =
+		e.updatedAtMs !== undefined ? e.updatedAtMs : e.updatedAt === undefined ? Number.NaN : Date.parse(e.updatedAt);
 	const authority = e.authority ?? previous?.authority ?? folder?.authority;
 	return {
 		path: e.path,
@@ -115,7 +127,6 @@ function same(a: TreeEntry, b: TreeEntry): boolean {
 		a.mtimeMs === b.mtimeMs &&
 		a.manifestSha256 === b.manifestSha256 &&
 		a.target === b.target &&
-		// A new receipt reaches the machines too (an access change lists the view again), so their logs stay current.
 		sameReceipt(a.authority, b.authority)
 	);
 }
@@ -142,8 +153,6 @@ export function wireEntry(e: TreeEntry): WireEntry {
 	};
 }
 
-/** Everything one view may see, in memory: built from the core's recursive listing, kept current from its feed.
- * Every change returns the paths whose entry, or whose folder's listing, changed. */
 export class ViewTree {
 	readonly #entries = new Map<string, TreeEntry>();
 	readonly #children = new Map<string, Set<string>>();
@@ -209,8 +218,6 @@ export class ViewTree {
 		return this.#entries.keys();
 	}
 
-	/** One page of a folder's entries after `after`; without `links` (a machine below protocol 4) a link is left out
-	 * and the page filled past it. */
 	children(path: string, after: string | undefined, limit: number, links = true): ChildrenResult {
 		const folder = this.get(path);
 		if (!folder) return "not_found";
@@ -218,7 +225,6 @@ export class ViewTree {
 		const names = this.#names(path);
 		let start = 0;
 		if (after !== undefined) {
-			// First name ordered after `after` (binary search; `after` itself may be gone by now).
 			let lo = 0;
 			let hi = names.length;
 			while (lo < hi) {
@@ -246,9 +252,6 @@ export class ViewTree {
 		return { entries, next: i < names.length ? entries[entries.length - 1]!.name : null };
 	}
 
-	/** `path` and everything under it, depth first in the order a machine lists them (each folder's names in byte
-	 * order), from `from` on when given (that path and what follows it), reached straight, without passing what comes
-	 * before. The tree may change meanwhile: a path gone by the time it is reached is passed over. */
 	*walk(path: string, from?: string): Generator<TreeEntry> {
 		const entry = this.get(path);
 		if (!entry) return;
@@ -259,16 +262,14 @@ export class ViewTree {
 			return;
 		}
 		const prefix = path === "" ? "" : `${path}/`;
-		// A `from` outside `path`: all of it if `from` comes first, none of it if after.
 		if (!from.startsWith(prefix)) {
-			if (path !== "" && byteOrder(from, path) < 0) yield* this.walk(path);
+			if (path !== "" && treeOrder(from, path) < 0) yield* this.walk(path);
 			return;
 		}
 		if (entry.kind !== "folder") return;
 		yield* this.#walkFrom(path, from.slice(prefix.length).split("/"));
 	}
 
-	/** The paths under the folder `path` at or after its descendant named by `rest`, in walk order. */
 	*#walkFrom(path: string, rest: readonly string[]): Generator<TreeEntry> {
 		const names = this.#names(path);
 		const first = rest[0]!;
@@ -282,7 +283,6 @@ export class ViewTree {
 		const join = (name: string): string => (path === "" ? name : `${path}/${name}`);
 		if (lo < names.length && names[lo] === first) {
 			const child = this.get(join(first));
-			// The named entry itself and all it holds, or, deeper, only what it holds from there on.
 			if (rest.length === 1) yield* this.walk(join(first));
 			else if (child?.kind === "folder") yield* this.#walkFrom(join(first), rest.slice(1));
 			lo++;
@@ -290,7 +290,6 @@ export class ViewTree {
 		for (let i = lo; i < names.length; i++) yield* this.walk(join(names[i]!));
 	}
 
-	/** A folder's names in byte order; none for a path that is not a folder here. */
 	names(path: string): readonly string[] {
 		return this.get(path)?.kind === "folder" ? this.#names(path) : [];
 	}
@@ -314,19 +313,15 @@ export class ViewTree {
 		return index.get(key) ?? [];
 	}
 
-	/** A folder's names in byte order (cached until the folder changes). */
 	#names(path: string): readonly string[] {
 		let names = this.#sorted.get(path);
 		if (!names) {
-			// A name over 255 bytes cannot be shown on Linux, and could not be paged after (`after` is a name).
 			names = sortByteOrder([...(this.#children.get(path) ?? [])].filter((n) => Buffer.byteLength(n) <= 255));
 			this.#sorted.set(path, names);
 		}
 		return names;
 	}
 
-	/** Adds or replaces one entry (and any folders above it that are not known yet). `replaced` hears of every file or
-	 * link entry it removes or replaces with another version. */
 	put(e: CoreEntry, replaced?: (old: TreeEntry) => void): string[] {
 		const changed: string[] = [];
 		const ancestors: string[] = [];
@@ -334,7 +329,6 @@ export class ViewTree {
 		for (const p of ancestors.reverse()) {
 			const existing = this.#entries.get(p);
 			if (existing && existing.kind !== "folder") {
-				// A file or link where a folder must be: the newer path wins, as it will in the core.
 				for (const removedPath of this.remove(p, replaced)) changed.push(removedPath);
 			}
 			if (!this.#entries.has(p)) {
@@ -352,8 +346,6 @@ export class ViewTree {
 		return changed;
 	}
 
-	/** Removes a path and everything under it; an implicit folder left empty goes too. `replaced` hears of every file
-	 * or link entry removed, the path's descendants included. */
 	remove(path: string, replaced?: (old: TreeEntry) => void): string[] {
 		if (path === "" || !this.#entries.has(path)) return [];
 		const changed: string[] = [];
@@ -371,8 +363,6 @@ export class ViewTree {
 		return changed;
 	}
 
-	/** Applies one feed change. `replaced` hears of every file or link entry the change removes or replaces, the
-	 * descendants of a folder it removes included, so a reader of an old version can keep it. */
 	apply(change: FeedChange, replaced?: (old: TreeEntry) => void): string[] {
 		switch (change.op) {
 			case "delete":
@@ -385,7 +375,6 @@ export class ViewTree {
 		}
 	}
 
-	/** The paths that differ between two trees of the same view. */
 	static diff(before: ViewTree, after: ViewTree): string[] {
 		const changed: string[] = [];
 		for (const [path, entry] of before.#entries) {
@@ -396,7 +385,6 @@ export class ViewTree {
 		return changed;
 	}
 
-	/** The nearest folder at or above `path` that has a receipt (a folder made only to hold a path has none). */
 	#withReceipt(path: string): TreeEntry | undefined {
 		for (let p = path; p !== ""; p = parentOf(p)) {
 			const entry = this.#entries.get(p);

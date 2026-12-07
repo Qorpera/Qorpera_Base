@@ -312,6 +312,7 @@ function scanShellLine(line, quote) {
 	let open = quote;
 	let terminator = null;
 	let arithmetic = 0;
+	let commentStart = null;
 	for (let index = 0; index < line.length; index++) {
 		const character = line[index];
 		if (open === "'") {
@@ -320,8 +321,10 @@ function scanShellLine(line, quote) {
 		else if (open === '"') {
 			if (character === '"') open = null;
 		} else if (character === "'" || character === '"') open = character;
-		else if (character === "#" && (index === 0 || /\s/.test(line[index - 1]))) break;
-		else if (line.startsWith("((", index)) {
+		else if (character === "#" && (index === 0 || /\s/.test(line[index - 1]))) {
+			commentStart = index;
+			break;
+		} else if (line.startsWith("((", index)) {
 			arithmetic++;
 			index++;
 		} else if (arithmetic > 0 && line.startsWith("))", index)) {
@@ -336,7 +339,7 @@ function scanShellLine(line, quote) {
 			}
 		}
 	}
-	return { quote: open, terminator };
+	return { quote: open, terminator, commentStart };
 }
 
 function shellSpans(text) {
@@ -350,29 +353,46 @@ function shellSpans(text) {
 			if (line.trim() === terminator) terminator = null;
 		} else if (quote === null && line[indent] === "#") {
 			if (offset > 0 || !line.startsWith("#!")) spans.push([offset + indent, offset + line.length]);
-		} else ({ quote, terminator } = scanShellLine(line, quote));
+		} else {
+			const scanned = scanShellLine(line, quote);
+			quote = scanned.quote;
+			terminator = scanned.terminator;
+			if (scanned.commentStart !== null) spans.push([offset + scanned.commentStart, offset + line.length]);
+		}
 		offset += line.length + 1;
 	}
 	return spans;
 }
 
-const TRIPLE_QUOTE = /"""|'''/g;
+function pythonStringEnd(text, from) {
+	const quote = text[from];
+	if (text[from + 1] === quote && text[from + 2] === quote) {
+		for (let index = from + 3; index < text.length; index++) {
+			if (text[index] === "\\") index++;
+			else if (text[index] === quote && text[index + 1] === quote && text[index + 2] === quote) return index + 3;
+		}
+		return text.length;
+	}
+	for (let index = from + 1; index < text.length; index++) {
+		if (text[index] === "\\") index++;
+		else if (text[index] === quote) return index + 1;
+		else if (text[index] === "\n") return index;
+	}
+	return text.length;
+}
 
 function pythonSpans(text) {
 	const spans = [];
-	let triple = null;
-	let offset = 0;
-	for (const line of text.split("\n")) {
-		const indent = line.length - line.trimStart().length;
-		if (triple === null && line[indent] === "#") {
-			if (offset > 0 || !line.startsWith("#!")) spans.push([offset + indent, offset + line.length]);
-		} else {
-			for (const [mark] of line.matchAll(TRIPLE_QUOTE)) {
-				if (triple === null) triple = mark;
-				else if (triple === mark) triple = null;
-			}
-		}
-		offset += line.length + 1;
+	let index = text.startsWith("#!") ? lineEnd(text, 0, text.length) : 0;
+	while (index < text.length) {
+		const character = text[index];
+		if (character === "#") {
+			const end = lineEnd(text, index, text.length);
+			spans.push([index, end]);
+			index = end;
+		} else if (character === '"' || character === "'") {
+			index = pythonStringEnd(text, index);
+		} else index++;
 	}
 	return spans;
 }
@@ -399,12 +419,10 @@ export function commentLines(path, text, into = new Set()) {
 	return into;
 }
 
-export function newFindings(path, now, olds, elsewhere = new Set()) {
-	const known = new Set(elsewhere);
-	for (const [oldPath, text] of olds) commentLines(oldPath, text, known);
+function findingsFromUnits(path, units, known) {
 	const findings = [];
 	const report = (unit, problem) => findings.push({ path, line: unit.line, problem, text: unit.lines.find((line) => line !== "") });
-	for (const unit of commentsIn(path, now)) {
+	for (const unit of units) {
 		const fresh = unit.lines.map((line) => line !== "" && !known.has(line));
 		const problem = fresh.includes(true) ? verdict(unit) : null;
 		if (problem === null) continue;
@@ -425,6 +443,12 @@ export function newFindings(path, now, olds, elsewhere = new Set()) {
 	return findings;
 }
 
+export function newFindings(path, now, olds, elsewhere = new Set()) {
+	const known = new Set(elsewhere);
+	for (const [oldPath, text] of olds) commentLines(oldPath, text, known);
+	return findingsFromUnits(path, commentsIn(path, now), known);
+}
+
 function read(file) {
 	try {
 		return readFileSync(file, "utf8");
@@ -437,12 +461,59 @@ export function check({ base = "origin/master", head = null, cwd = root } = {}) 
 	const run = (args, input) =>
 		execFileSync("git", args, { cwd, input, encoding: "utf8", maxBuffer: 1 << 28, stdio: ["pipe", "pipe", "pipe"] });
 	const git = (...args) => run(args);
-	const show = (revision, path) => {
-		try {
-			return git("show", `${revision}:${path}`);
-		} catch {
-			return null;
+	const blobCache = new Map();
+	const linesCache = new Map();
+	const prefetchBlobs = (specs) => {
+		const pending = [];
+		for (const spec of specs) {
+			if (blobCache.has(spec)) continue;
+			blobCache.set(spec, null);
+			if (spec.includes("\n")) {
+				try {
+					blobCache.set(spec, git("show", spec));
+				} catch {
+					blobCache.set(spec, null);
+				}
+			} else pending.push(spec);
 		}
+		if (pending.length === 0) return;
+		// WHY: git cat-file --batch reports byte sizes, so parse stdout as a raw Buffer before UTF-8 decoding.
+		const out = execFileSync("git", ["cat-file", "--batch"], {
+			cwd,
+			input: `${pending.join("\n")}\n`,
+			maxBuffer: 1 << 28,
+			stdio: ["pipe", "pipe", "pipe"],
+		});
+		let offset = 0;
+		for (const spec of pending) {
+			const nl = out.indexOf(0x0a, offset);
+			if (nl === -1) break;
+			const header = out.subarray(offset, nl).toString("utf8");
+			offset = nl + 1;
+			if (header.endsWith(" missing") || header.endsWith(" ambiguous")) {
+				blobCache.set(spec, null);
+				continue;
+			}
+			const parts = header.split(" ");
+			const type = parts[1];
+			const size = Number(parts[2]);
+			const content = out.subarray(offset, offset + size);
+			offset += size + 1;
+			blobCache.set(spec, type === "blob" ? content.toString("utf8") : null);
+		}
+	};
+	const show = (revision, path) => {
+		const spec = `${revision}:${path}`;
+		if (!blobCache.has(spec)) prefetchBlobs([spec]);
+		return blobCache.get(spec) ?? null;
+	};
+	const cachedLines = (revision, path) => {
+		const spec = `${revision}:${path}`;
+		let lines = linesCache.get(spec);
+		if (lines !== undefined) return lines;
+		lines = languageOf(path) === null ? new Set() : commentLines(path, show(revision, path));
+		linesCache.set(spec, lines);
+		return lines;
 	};
 	const changes = (...revisions) => {
 		const found = [];
@@ -485,13 +556,32 @@ export function check({ base = "origin/master", head = null, cwd = root } = {}) 
 			changed.push({ path, from: path, deleted: false });
 		}
 	}
+
+	const initialSpecs = [];
+	for (const { path, from, deleted } of changed) {
+		if (deleted || languageOf(path) === null) continue;
+		if (head !== null) initialSpecs.push(`${head}:${path}`);
+		if (languageOf(from) !== null) initialSpecs.push(`${fork}:${from}`);
+	}
+	prefetchBlobs(initialSpecs);
+
 	let elsewhere = null;
 	const linesElsewhere = () => {
 		if (elsewhere !== null) return elsewhere;
-		elsewhere = new Set();
-		for (const { from } of changed) if (languageOf(from) !== null) commentLines(from, show(fork, from), elsewhere);
+		const specs = [];
+		for (const { from } of changed) if (languageOf(from) !== null) specs.push(`${fork}:${from}`);
 		for (const before of befores) {
-			for (const path of before.touched) if (languageOf(path) !== null) commentLines(path, show(before.revision, path), elsewhere);
+			for (const path of before.touched) if (languageOf(path) !== null) specs.push(`${before.revision}:${path}`);
+		}
+		prefetchBlobs(specs);
+		elsewhere = new Set();
+		for (const { from } of changed) {
+			if (languageOf(from) !== null) for (const line of cachedLines(fork, from)) elsewhere.add(line);
+		}
+		for (const before of befores) {
+			for (const path of before.touched) {
+				if (languageOf(path) !== null) for (const line of cachedLines(before.revision, path)) elsewhere.add(line);
+			}
 		}
 		return elsewhere;
 	};
@@ -501,14 +591,28 @@ export function check({ base = "origin/master", head = null, cwd = root } = {}) 
 		if (deleted || languageOf(path) === null) continue;
 		const now = head === null ? read(join(cwd, path)) : show(head, path);
 		if (now === null) continue;
-		const olds = [[from, languageOf(from) === null ? null : show(fork, from)]];
-		if (newFindings(path, now, olds).length === 0) continue;
-		for (const before of befores) {
-			const earlier = before.nameThen.get(path) ?? path;
-			if (before.touched.has(earlier) && languageOf(earlier) !== null) olds.push([earlier, show(before.revision, earlier)]);
+		const nowUnits = commentsIn(path, now);
+		if (nowUnits.length === 0) continue;
+		const known = new Set(cachedLines(fork, from));
+		if (findingsFromUnits(path, nowUnits, known).length === 0) continue;
+		if (befores.length > 0) {
+			const beforeSpecs = [];
+			const beforePairs = [];
+			for (const before of befores) {
+				const earlier = before.nameThen.get(path) ?? path;
+				if (before.touched.has(earlier) && languageOf(earlier) !== null) {
+					beforeSpecs.push(`${before.revision}:${earlier}`);
+					beforePairs.push([before.revision, earlier]);
+				}
+			}
+			prefetchBlobs(beforeSpecs);
+			for (const [revision, earlier] of beforePairs) {
+				for (const line of cachedLines(revision, earlier)) known.add(line);
+			}
+			if (findingsFromUnits(path, nowUnits, known).length === 0) continue;
 		}
-		if (newFindings(path, now, olds).length === 0) continue;
-		findings.push(...newFindings(path, now, olds, linesElsewhere()));
+		for (const line of linesElsewhere()) known.add(line);
+		findings.push(...findingsFromUnits(path, nowUnits, known));
 	}
 	return { skipped: false, findings };
 }

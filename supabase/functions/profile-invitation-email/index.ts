@@ -1,6 +1,14 @@
 import { withTimeoutScope } from "../_shared/abort-timeout.ts";
-import { configuredSecretKeys, constantTimeIncludes, jsonResponse, preferredServiceKey, readBoundedJson } from "../_shared/http-guards.ts";
-import { createPostgrestClient, type PostgrestClient } from "../_shared/postgrest-rpc.ts";
+import {
+	configuredSecretKeys,
+	constantTimeIncludes,
+	jsonResponse,
+	parseResendError,
+	preferredServiceKey,
+	readBoundedJson,
+	withAbortSignal,
+} from "../_shared/http-guards.ts";
+import { getCachedPostgrestClient } from "../_shared/postgrest-rpc.ts";
 import {
 	type ClaimedInvitationDeliveries,
 	deliverProfileInvitationBatch,
@@ -14,19 +22,6 @@ import {
 
 const BATCH = 10;
 const RESEND_RESPONSE_MAX_BYTES = 64 * 1024;
-
-let cachedClient: { readonly url: string; readonly key: string; readonly client: PostgrestClient } | undefined;
-
-function serviceClient(url: string, key: string): PostgrestClient {
-	if (!cachedClient || cachedClient.url !== url || cachedClient.key !== key) {
-		cachedClient = {
-			url,
-			key,
-			client: createPostgrestClient(url, key, { timeoutMs: 15_000 }),
-		};
-	}
-	return cachedClient.client;
-}
 
 interface FunctionConfiguration {
 	supabaseUrl: string;
@@ -60,25 +55,6 @@ function configuration(request: Request): FunctionConfiguration | Response {
 		return jsonResponse({ error: "Invitation URL is invalid" }, 503);
 	}
 	return { supabaseUrl, secretKey: preferredServiceKey(readEnv) ?? presentedKey, resendApiKey, from, invitationUrl };
-}
-
-async function resendFailure(response: Response, signal: AbortSignal): Promise<InvitationEmailSendError> {
-	let code = "";
-	let message = `Resend returned HTTP ${response.status}`;
-	try {
-		const body = await readBoundedJson(response, RESEND_RESPONSE_MAX_BYTES, { signal });
-		if (body && typeof body === "object" && !Array.isArray(body)) {
-			const input = body as Record<string, unknown>;
-			if (typeof input.name === "string") code = input.name;
-			if (typeof input.message === "string" && input.message.trim()) message = input.message.trim();
-		}
-	} catch {}
-	const retryable =
-		response.status === 408 ||
-		response.status === 429 ||
-		response.status >= 500 ||
-		(response.status === 409 && code === "concurrent_idempotent_requests");
-	return new InvitationEmailSendError(`${message} (${response.status}${code ? `/${code}` : ""})`, retryable);
 }
 
 class ResendInvitationEmailProvider implements InvitationEmailProvider {
@@ -121,10 +97,16 @@ class ResendInvitationEmailProvider implements InvitationEmailProvider {
 					true,
 				);
 			}
-			if (!response.ok) throw await resendFailure(response, signal);
+			if (!response.ok) {
+				const parsed = await parseResendError(response, signal);
+				throw new InvitationEmailSendError(parsed.message, parsed.retryable);
+			}
 			let body: unknown;
 			try {
-				body = await readBoundedJson(response, RESEND_RESPONSE_MAX_BYTES, { signal });
+				body = await readBoundedJson(response, RESEND_RESPONSE_MAX_BYTES, {
+					signal,
+					ignoreContentLength: response.headers.has("content-encoding"),
+				});
 			} catch {
 				throw new InvitationEmailSendError("Resend returned an invalid response", true);
 			}
@@ -140,17 +122,30 @@ class ResendInvitationEmailProvider implements InvitationEmailProvider {
 	}
 }
 
+let cachedProvider: { readonly key: string; readonly provider: ResendInvitationEmailProvider } | undefined;
+
+function getProvider(apiKey: string, from: string): ResendInvitationEmailProvider {
+	const key = `${apiKey}\0${from}`;
+	if (!cachedProvider || cachedProvider.key !== key) {
+		cachedProvider = { key, provider: new ResendInvitationEmailProvider(apiKey, from) };
+	}
+	return cachedProvider.provider;
+}
+
 Deno.serve(async (request) => {
 	if (request.method !== "POST") return jsonResponse({ error: "Method not allowed" }, 405);
 	const config = configuration(request);
 	if (config instanceof Response) return config;
-	const client = serviceClient(config.supabaseUrl, config.secretKey);
+	const client = getCachedPostgrestClient(config.supabaseUrl, config.secretKey, { timeoutMs: 15_000 });
 	const leaseId = crypto.randomUUID();
 	// WHY: Cap batch size at 10 to fit inside the 45 s budget instead of stranding 15 active 5-minute leases on slow sends.
-	const { data: claimed, error: claimError } = await client.rpc("qorpera_claim_profile_invitation_deliveries", {
-		p_limit: BATCH,
-		p_lease_id: leaseId,
-	});
+	const { data: claimed, error: claimError } = await withAbortSignal(
+		client.rpc("qorpera_claim_profile_invitation_deliveries", {
+			p_limit: BATCH,
+			p_lease_id: leaseId,
+		}),
+		request.signal,
+	);
 	if (claimError) return jsonResponse({ error: "Invitation delivery claim failed" }, 503);
 
 	let deliveries: ClaimedInvitationDeliveries;
@@ -161,27 +156,33 @@ Deno.serve(async (request) => {
 	}
 	const store: InvitationDeliveryStore = {
 		complete: async (job, providerMessageId) => {
-			const { error } = await client.rpc("qorpera_complete_profile_invitation_delivery", {
-				p_invitation_id: job.invitationId,
-				p_lease_id: job.leaseId,
-				p_provider_message_id: providerMessageId,
-			});
+			const { error } = await withAbortSignal(
+				client.rpc("qorpera_complete_profile_invitation_delivery", {
+					p_invitation_id: job.invitationId,
+					p_lease_id: job.leaseId,
+					p_provider_message_id: providerMessageId,
+				}),
+				request.signal,
+			);
 			if (error) throw new Error("Invitation delivery completion failed");
 		},
 		fail: async (lease, message, retryable) => {
-			const { error } = await client.rpc("qorpera_fail_profile_invitation_delivery", {
-				p_invitation_id: lease.invitationId,
-				p_lease_id: lease.leaseId,
-				p_error: message,
-				p_retryable: retryable,
-			});
+			const { error } = await withAbortSignal(
+				client.rpc("qorpera_fail_profile_invitation_delivery", {
+					p_invitation_id: lease.invitationId,
+					p_lease_id: lease.leaseId,
+					p_error: message,
+					p_retryable: retryable,
+				}),
+				request.signal,
+			);
 			if (error) throw new Error("Invitation delivery failure could not be recorded");
 		},
 	};
 	const result = await deliverProfileInvitationBatch(
 		deliveries,
 		config.invitationUrl,
-		new ResendInvitationEmailProvider(config.resendApiKey, config.from),
+		getProvider(config.resendApiKey, config.from),
 		store,
 		{ paceMs: 600, budgetMs: 45_000 },
 	);

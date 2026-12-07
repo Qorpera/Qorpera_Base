@@ -815,16 +815,9 @@ export class CompanyLogos implements CompanyLogoStore {
 				}
 				if (generation !== this.#generation) return;
 				this.#available = true;
-				await Promise.all(
-					ids.map((id) =>
-						this.#take(
-							id,
-							rows.find((row) => row.profileId === id),
-							generation,
-							revisions.get(id)!,
-						),
-					),
-				);
+				const rowByProfileId = new Map<string, CompanyLogo>();
+				for (const row of rows) rowByProfileId.set(row.profileId, row);
+				await Promise.all(ids.map((id) => this.#take(id, rowByProfileId.get(id), generation, revisions.get(id)!)));
 			}
 		} finally {
 			if (generation === this.#generation) this.#flushing = false;

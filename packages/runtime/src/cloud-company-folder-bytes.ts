@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { CloudFileReference } from "@qorpera/cloud-client/node/cloud-object-store";
-import { isUuid, parseClosedRecord, SHA256_HEX_PATTERN } from "@qorpera/contracts";
+import { isUuid, parseClosedRecord, SHA256_HEX_PATTERN, withAbortScopes } from "@qorpera/contracts";
 import {
 	type CloudCompanyFolderBytes,
 	CloudCompanyFolderError,
@@ -19,27 +19,17 @@ import {
 } from "./cloud-native-tool-authority.ts";
 import { CloudRuntimeDiagnosticError } from "./cloud-runtime-observability.ts";
 
-/*
- * The folder core's bytes for a folder-v2 run (deploy/first-node/RUNTIME-COMPANY-FOLDER-C1D.md §8): the production
- * CloudCompanyFolderBytes. A put opens an upload intent for the file's version-2 manifest, puts the chunks and the
- * manifest the catalog lacks through the object gateway's folder route, then seals the intent into the file's proof.
- * A get fetches the manifest and its chunks, each checked against its hash. No step takes a company-wide lock, and
- * staging publishes nothing: the commit does. Nothing constructs it until the thin writers do.
- */
-
-/** A chunk and the manifest's bound (C1D §2): 64 chunks of 4 MiB. */
 const CHUNK_BYTES = 4 * 1024 * 1024;
 const MAX_CHUNKS = 64;
 const MAX_MANIFEST_BYTES = 32 * 1024;
+const MAX_CHUNK_CACHE_BYTES = 16 * 1024 * 1024;
+const MAX_MANIFEST_CACHE_ENTRIES = 64;
 const EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 const CHUNK_CONCURRENCY = 4;
 const PUT_CONCURRENCY = 2;
+const UTF8_ENCODER = new TextEncoder();
 const UTF8_FATAL = new TextDecoder("utf-8", { fatal: true });
-/** An open intent lasts 15 minutes; a long upload renews it before that. */
 const RENEW_AFTER_MS = 10 * 60 * 1000;
-/** A busy gateway (503) is asked twice more, after a short random wait: meant for its NAS lanes, two operations in
- * flight. A database 500 opens its circuit for 5 s, so those tries fail fast without reaching the database. An object
- * is content-addressed, so a put asked again under the same intent is the same put. */
 const BUSY_RETRIES = 2;
 
 interface Manifest {
@@ -51,7 +41,12 @@ interface Manifest {
 	readonly chunks: readonly { readonly sha256: string; readonly bytes: number }[];
 }
 
-/** The gateway answered 503: busy or cut off from its database for a moment. */
+interface InFlightChunk {
+	readonly promise: Promise<Uint8Array>;
+	readonly abort: AbortController;
+	waiters: number;
+}
+
 class GatewayBusyError extends CloudRuntimeDiagnosticError {
 	constructor() {
 		super("transport_unavailable", "Company folder bytes unavailable");
@@ -62,7 +57,10 @@ function invalid(): never {
 	throw new CloudRuntimeDiagnosticError("invalid_response", "Company folder response is invalid");
 }
 
-/** An answer with exactly these fields (the shared closed-record check), or an invalid response. */
+function cancelled(): CloudRuntimeDiagnosticError {
+	return new CloudRuntimeDiagnosticError("cancelled", "Cloud tool authority unavailable");
+}
+
 function answer(value: unknown, keys: readonly string[]): Record<string, unknown> {
 	try {
 		return parseClosedRecord(value, "Company folder answer", keys);
@@ -77,8 +75,6 @@ function requestBody(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
 		: Uint8Array.from(bytes);
 }
 
-/** The canonical version-2 manifest of a file: keys in this order, no spaces, so the same file, media type and bit
- * always give the same manifest hash, and a retried commit sends the same reference. */
 function manifestOf(bytes: Uint8Array, mediaType: string, executable: boolean): { manifest: Manifest; text: string } {
 	if (bytes.byteLength > MAX_CHUNKS * CHUNK_BYTES)
 		throw new CloudRuntimeDiagnosticError("invalid_arguments", "Company folder file is larger than 256 MiB");
@@ -135,12 +131,15 @@ export class HttpCloudCompanyFolderBytes implements CloudCompanyFolderBytes {
 	readonly #fetch: typeof fetch;
 	readonly #timeoutMs: number;
 	readonly #now: () => number;
+	readonly #chunkCache = new Map<string, Uint8Array>();
+	#chunkCacheBytes = 0;
+	readonly #manifestCache = new Map<string, Manifest>();
+	readonly #inFlightChunks = new Map<string, InFlightChunk>();
 
 	constructor(options: {
 		baseUrl: string;
 		token: string;
 		binding: CloudNativeToolBinding;
-		/** G2-6a: the run's holder credential, read per request (NativeHostDispatch.holderHeader). */
 		holder: () => string;
 		identity: CloudNativeToolIdentity;
 		control: CloudCompanyPathControl;
@@ -200,7 +199,7 @@ export class HttpCloudCompanyFolderBytes implements CloudCompanyFolderBytes {
 		signal: AbortSignal,
 	): Promise<CloudFileReference> {
 		const { manifest, text } = manifestOf(bytes, mediaType, executable);
-		const manifestBytes = new TextEncoder().encode(text);
+		const manifestBytes = UTF8_ENCODER.encode(text);
 		const manifestSha256 = sha256Hex(manifestBytes);
 		const open = answer(await this.#call("qorpera_folder_open_upload", { p_manifest: text }, signal), [
 			"schema",
@@ -220,7 +219,6 @@ export class HttpCloudCompanyFolderBytes implements CloudCompanyFolderBytes {
 		)
 			invalid();
 		const intentId = open.intentId;
-		// Every object the intent lists: each distinct chunk and the manifest.
 		const objects = new Map<string, Uint8Array>();
 		manifest.chunks.forEach((chunk, index) => {
 			objects.set(chunk.sha256, bytes.subarray(index * CHUNK_BYTES, index * CHUNK_BYTES + chunk.bytes));
@@ -265,32 +263,32 @@ export class HttpCloudCompanyFolderBytes implements CloudCompanyFolderBytes {
 			}
 			let cursor = 0;
 			const abort = new AbortController();
-			const putSignal = AbortSignal.any([signal, abort.signal]);
 			let firstError: unknown;
 			let failed = false;
-			const worker = async (): Promise<void> => {
-				while (!failed) {
-					const index = cursor++;
-					if (index >= list.length) return;
-					try {
-						await putOne(list[index]!, putSignal);
-					} catch (error) {
-						if (!failed) {
-							failed = true;
-							firstError = error;
-							abort.abort();
+			await withAbortScopes([signal, abort.signal], async (putSignal) => {
+				const worker = async (): Promise<void> => {
+					while (!failed) {
+						const index = cursor++;
+						if (index >= list.length) return;
+						try {
+							await putOne(list[index]!, putSignal);
+						} catch (error) {
+							if (!failed) {
+								failed = true;
+								firstError = error;
+								abort.abort();
+							}
+							return;
 						}
-						return;
 					}
-				}
-			};
-			await Promise.allSettled(Array.from({ length: Math.min(PUT_CONCURRENCY, list.length) }, () => worker()));
+				};
+				await Promise.allSettled(Array.from({ length: Math.min(PUT_CONCURRENCY, list.length) }, () => worker()));
+			});
 			if (failed) throw firstError;
 		};
 		const present = new Set(open.present as string[]);
 		await putAll([...objects.keys()].filter((hash) => !present.has(hash)));
 		let sealed = await this.#seal(intentId, signal);
-		// An object the catalog lost meanwhile is put once more.
 		if (sealed.state === "incomplete") {
 			await putAll(sealed.missing);
 			sealed = await this.#seal(intentId, signal);
@@ -378,6 +376,105 @@ export class HttpCloudCompanyFolderBytes implements CloudCompanyFolderBytes {
 			invalid();
 	}
 
+	#getCachedChunk(hash: string): Uint8Array | undefined {
+		const cached = this.#chunkCache.get(hash);
+		if (cached === undefined) return undefined;
+		this.#chunkCache.delete(hash);
+		this.#chunkCache.set(hash, cached);
+		return cached;
+	}
+
+	#putCachedChunk(hash: string, bytes: Uint8Array): void {
+		if (bytes.byteLength > MAX_CHUNK_CACHE_BYTES) return;
+		const existing = this.#chunkCache.get(hash);
+		if (existing !== undefined) {
+			this.#chunkCacheBytes -= existing.byteLength;
+			this.#chunkCache.delete(hash);
+		}
+		while (this.#chunkCacheBytes + bytes.byteLength > MAX_CHUNK_CACHE_BYTES && this.#chunkCache.size > 0) {
+			const oldestKey = this.#chunkCache.keys().next().value as string;
+			const oldest = this.#chunkCache.get(oldestKey)!;
+			this.#chunkCache.delete(oldestKey);
+			this.#chunkCacheBytes -= oldest.byteLength;
+		}
+		this.#chunkCache.set(hash, bytes);
+		this.#chunkCacheBytes += bytes.byteLength;
+	}
+
+	#getCachedManifest(hash: string): Manifest | undefined {
+		const cached = this.#manifestCache.get(hash);
+		if (cached === undefined) return undefined;
+		this.#manifestCache.delete(hash);
+		this.#manifestCache.set(hash, cached);
+		return cached;
+	}
+
+	#putCachedManifest(hash: string, manifest: Manifest): void {
+		this.#manifestCache.delete(hash);
+		while (this.#manifestCache.size >= MAX_MANIFEST_CACHE_ENTRIES) {
+			const oldestKey = this.#manifestCache.keys().next().value as string;
+			this.#manifestCache.delete(oldestKey);
+		}
+		this.#manifestCache.set(hash, manifest);
+	}
+
+	async #fetchChunk(hash: string, expectedBytes: number, signal: AbortSignal): Promise<Uint8Array> {
+		if (!SHA256_HEX_PATTERN.test(hash)) invalid();
+		if (signal.aborted) throw cancelled();
+		const cached = this.#getCachedChunk(hash);
+		if (cached !== undefined) {
+			if (cached.byteLength !== expectedBytes) invalid();
+			return cached;
+		}
+		let entry = this.#inFlightChunks.get(hash);
+		if (!entry) {
+			const abort = new AbortController();
+			const promise = this.#fetchObject(hash, CHUNK_BYTES, abort.signal)
+				.then((body) => {
+					this.#putCachedChunk(hash, body);
+					return body;
+				})
+				.finally(() => {
+					if (this.#inFlightChunks.get(hash) === entry) {
+						this.#inFlightChunks.delete(hash);
+					}
+				});
+			entry = { promise, abort, waiters: 0 };
+			this.#inFlightChunks.set(hash, entry);
+		}
+		entry.waiters += 1;
+		const shared = entry;
+		try {
+			const body = await new Promise<Uint8Array>((resolve, reject) => {
+				if (signal.aborted) {
+					reject(cancelled());
+					return;
+				}
+				const onAbort = (): void => {
+					reject(cancelled());
+				};
+				signal.addEventListener("abort", onAbort, { once: true });
+				shared.promise.then(
+					(value) => {
+						signal.removeEventListener("abort", onAbort);
+						resolve(value);
+					},
+					(error: unknown) => {
+						signal.removeEventListener("abort", onAbort);
+						reject(error);
+					},
+				);
+			});
+			if (body.byteLength !== expectedBytes) invalid();
+			return body;
+		} finally {
+			shared.waiters -= 1;
+			if (shared.waiters === 0 && !shared.abort.signal.aborted && this.#inFlightChunks.get(hash) === shared) {
+				shared.abort.abort();
+			}
+		}
+	}
+
 	async #fetchChunks(
 		entries: readonly { readonly sha256: string; readonly bytes: number }[],
 		onChunk: (sha256: string, part: Uint8Array) => void,
@@ -386,49 +483,46 @@ export class HttpCloudCompanyFolderBytes implements CloudCompanyFolderBytes {
 		if (entries.length === 0) return;
 		if (entries.length === 1) {
 			const { sha256: hash, bytes: expectedBytes } = entries[0]!;
-			const part = await this.#fetchObject(hash, expectedBytes, signal);
-			if (part.byteLength !== expectedBytes) invalid();
+			const part = await this.#fetchChunk(hash, expectedBytes, signal);
 			onChunk(hash, part);
 			return;
 		}
 		let cursor = 0;
 		if (signal.aborted) {
 			const { sha256: hash, bytes: expectedBytes } = entries[0]!;
-			const part = await this.#fetchObject(hash, expectedBytes, signal);
-			if (part.byteLength !== expectedBytes) invalid();
+			const part = await this.#fetchChunk(hash, expectedBytes, signal);
 			onChunk(hash, part);
 			cursor = 1;
 		}
 		const abort = new AbortController();
-		const fetchSignal = AbortSignal.any([signal, abort.signal]);
 		let firstError: unknown;
 		let failed = false;
-		const worker = async (): Promise<void> => {
-			while (!failed) {
-				const index = cursor++;
-				if (index >= entries.length) return;
-				const { sha256: hash, bytes: expectedBytes } = entries[index]!;
-				try {
-					const part = await this.#fetchObject(hash, expectedBytes, fetchSignal);
-					if (part.byteLength !== expectedBytes) invalid();
-					if (!failed) onChunk(hash, part);
-				} catch (error) {
-					if (!failed) {
-						failed = true;
-						firstError = error;
-						abort.abort();
+		await withAbortScopes([signal, abort.signal], async (fetchSignal) => {
+			const worker = async (): Promise<void> => {
+				while (!failed) {
+					const index = cursor++;
+					if (index >= entries.length) return;
+					const { sha256: hash, bytes: expectedBytes } = entries[index]!;
+					try {
+						const part = await this.#fetchChunk(hash, expectedBytes, fetchSignal);
+						if (!failed) onChunk(hash, part);
+					} catch (error) {
+						if (!failed) {
+							failed = true;
+							firstError = error;
+							abort.abort();
+						}
+						return;
 					}
-					return;
 				}
-			}
-		};
-		await Promise.allSettled(
-			Array.from({ length: Math.min(CHUNK_CONCURRENCY, entries.length - cursor) }, () => worker()),
-		);
+			};
+			await Promise.allSettled(
+				Array.from({ length: Math.min(CHUNK_CONCURRENCY, entries.length - cursor) }, () => worker()),
+			);
+		});
 		if (failed) throw firstError;
 	}
 
-	/** A file's bytes: its manifest, then each chunk, each checked against its hash and the file's reference. */
 	async get(file: CloudCompanyFolderFile, signal: AbortSignal): Promise<Uint8Array> {
 		const chunks = await this.#chunks(file, signal);
 		if (chunks.length === 0) {
@@ -438,9 +532,8 @@ export class HttpCloudCompanyFolderBytes implements CloudCompanyFolderBytes {
 		}
 		if (chunks.length === 1) {
 			const chunk = chunks[0]!;
-			const part = await this.#fetchObject(chunk.sha256, chunk.bytes, signal);
-			if (part.byteLength !== chunk.bytes) invalid();
-			// WHY: #fetchObject already verified sha256Hex(part) === chunk.sha256, so a single chunk needs no second hash or copy.
+			const part = await this.#fetchChunk(chunk.sha256, chunk.bytes, signal);
+			// WHY: #fetchChunk already verified sha256Hex(part) === chunk.sha256, so a single chunk needs no second hash or copy.
 			if (chunk.sha256 !== file.fileSha256)
 				throw new CloudRuntimeDiagnosticError("invalid_response", "Company folder bytes do not match their entry");
 			return part;
@@ -467,15 +560,11 @@ export class HttpCloudCompanyFolderBytes implements CloudCompanyFolderBytes {
 			},
 			signal,
 		);
-		// The chunks are the manifest's; the manifest's fileSha256 is only its writer's word.
 		if (sha256Hex(bytes) !== file.fileSha256)
 			throw new CloudRuntimeDiagnosticError("invalid_response", "Company folder bytes do not match their entry");
 		return bytes;
 	}
 
-	/** Bytes `offset` to `offset + length` of a file (fewer at its end): only the chunks they fall in are fetched, each
-	 * checked against its hash, as the manifest (itself checked against the entry's hash) names them. A range that is the
-	 * whole file is checked against the file's hash too. */
 	async range(file: CloudCompanyFolderFile, offset: number, length: number, signal: AbortSignal): Promise<Uint8Array> {
 		if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(length) || length < 0)
 			throw new Error("Invalid Company folder byte range");
@@ -523,8 +612,6 @@ export class HttpCloudCompanyFolderBytes implements CloudCompanyFolderBytes {
 		return bytes;
 	}
 
-	/** A file's manifest, fetched by its hash and checked against the entry: its chunks, whose sizes add up to the
-	 * file's. */
 	async #chunks(
 		file: CloudCompanyFolderFile,
 		signal: AbortSignal,
@@ -532,6 +619,19 @@ export class HttpCloudCompanyFolderBytes implements CloudCompanyFolderBytes {
 		// WHY: canonical manifest hash proves chunks === [{ sha256: fileSha256, bytes }] without a manifest HTTP round trip.
 		if (canonicalSingleChunkManifestSha256(file) === file.manifestSha256)
 			return [{ sha256: file.fileSha256, bytes: file.bytes }];
+		if (!SHA256_HEX_PATTERN.test(file.manifestSha256)) invalid();
+		if (signal.aborted) throw cancelled();
+		const cached = this.#getCachedManifest(file.manifestSha256);
+		if (cached !== undefined) {
+			if (
+				cached.fileSha256 !== file.fileSha256 ||
+				cached.bytes !== file.bytes ||
+				cached.mediaType !== file.mediaType ||
+				cached.executable !== file.executable
+			)
+				invalid();
+			return cached.chunks;
+		}
 		const manifestBytes = await this.#fetchObject(file.manifestSha256, MAX_MANIFEST_BYTES, signal);
 		let manifest: Manifest;
 		try {
@@ -550,7 +650,6 @@ export class HttpCloudCompanyFolderBytes implements CloudCompanyFolderBytes {
 			input.chunks.length > MAX_CHUNKS
 		)
 			invalid();
-		// Every chunk is checked, and their sizes must add up to the file's, before anything is fetched.
 		const chunks = (input.chunks as unknown[]).map((value) => {
 			const chunk = answer(value, ["sha256", "bytes"]);
 			if (
@@ -564,6 +663,15 @@ export class HttpCloudCompanyFolderBytes implements CloudCompanyFolderBytes {
 			return { sha256: chunk.sha256, bytes: chunk.bytes as number };
 		});
 		if (chunks.reduce((sum, chunk) => sum + chunk.bytes, 0) !== file.bytes) invalid();
+		const verified: Manifest = {
+			schema: "qorpera.cloud-file-manifest/v2",
+			fileSha256: file.fileSha256,
+			bytes: file.bytes,
+			mediaType: file.mediaType,
+			executable: file.executable,
+			chunks,
+		};
+		this.#putCachedManifest(file.manifestSha256, verified);
 		return chunks;
 	}
 
@@ -588,8 +696,6 @@ export class HttpCloudCompanyFolderBytes implements CloudCompanyFolderBytes {
 				if (!(error instanceof GatewayBusyError) || attempt >= BUSY_RETRIES) throw error;
 			}
 			await new Promise<void>((resolve, reject) => {
-				const cancelled = (): CloudRuntimeDiagnosticError =>
-					new CloudRuntimeDiagnosticError("cancelled", "Cloud tool authority unavailable");
 				if (signal.aborted) {
 					reject(cancelled());
 					return;
@@ -631,13 +737,9 @@ export class HttpCloudCompanyFolderBytes implements CloudCompanyFolderBytes {
 				});
 				if (!response.ok) {
 					void response.body?.cancel().catch(() => undefined);
-					// The gateway answers a refusal of the folder core's checks as 403: the intent, the run or the
-					// read is not (or no longer) this run's. 423: the company's work is stopped. 409: a lock conflict.
 					if (response.status === 403) throw new CloudCompanyFolderError("unavailable");
 					if (response.status === 423) throw new CloudCompanyFolderError("stopped");
 					if (response.status === 409) throw new CloudCompanyFolderError("contended");
-					// 413: the company's storage allowance has no room for this new object (the gateway's own body bound is
-					// 8 MiB, which no object this adapter puts reaches).
 					if (response.status === 413) throw new CloudCompanyFolderError("full");
 					if (response.status === 503) throw new GatewayBusyError();
 					throw new CloudRuntimeDiagnosticError("transport_unavailable", "Company folder bytes unavailable");
@@ -658,8 +760,6 @@ export class HttpCloudCompanyFolderBytes implements CloudCompanyFolderBytes {
 				try {
 					for (;;) {
 						requestSignal.throwIfAborted();
-						// A body cut off after its headers (the connection dropped) is a lost answer, as a fetch that failed
-						// is; a cancel or the call's own deadline stays what it is.
 						const next = await reader.read().catch((error: unknown) => {
 							if (requestSignal.aborted) throw error;
 							throw new CloudRuntimeDiagnosticError("transport_unavailable", "Company folder bytes unavailable");

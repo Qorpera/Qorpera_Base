@@ -5,15 +5,12 @@ import type {
 } from "@qorpera/cloud-client/surfaces";
 import {
 	type CompanyCodeRepositorySummary,
-	isSurfaceDefaultBranch,
 	isSurfaceLinkedDatabaseName,
-	isSurfaceRepositoryKey,
-	isSurfaceRepositorySubpath,
 	isSurfaceRuntimeEnvKey,
-	normalizeSurfaceRepositorySubpath,
 	type SurfaceAppRuntimeConfig,
 	type SurfaceAppSecretScope,
 	type SurfaceAppTargetEnv,
+	type SurfaceSummary,
 } from "@qorpera/contracts";
 import { CloudRpcError } from "../../cloud/client.ts";
 import { CODING_VARIABLE_NAME, codingValueProblem } from "../../cloud/coding-environment.ts";
@@ -38,7 +35,9 @@ import {
 } from "../../cloud/site-hosting.ts";
 import { h, icon, replace } from "../../ui/dom.ts";
 import { phrase, t } from "../../ui/preferences.ts";
+import type { SurfacesStore } from "../surfaces-store.ts";
 import { pressToCopy, toClipboard } from "./site-shared.ts";
+import { CUSTOM_REPO_VALUE, populateRepoSelectOptions, validateRepoSourceInput } from "./surface-repo-picker.ts";
 import { APPROVE_ARM_MS, approveLabel } from "./surface-session-drawer.ts";
 
 export interface SurfaceSiteHosting {
@@ -85,6 +84,59 @@ export interface SurfaceAddressSetup {
 	readonly codeSource?: () => SurfaceCodeSourceBinding | undefined;
 	readonly runtimeConfig?: () => SurfaceRuntimeConfigBinding | undefined;
 	readonly autoPublish?: () => SurfaceAutoPublishBinding | undefined;
+}
+
+export interface SurfaceAddressHost {
+	readonly store: SurfacesStore;
+	readonly siteHosting?: (surface: SurfaceSummary) => SurfaceSiteHosting | undefined;
+	readonly createCompanySecret?: (
+		input: { readonly name: string; readonly value: string; readonly purpose: string },
+		signal?: AbortSignal,
+	) => Promise<void>;
+	readonly availableDatabases?: () => readonly string[] | undefined;
+	readonly refreshDatabases?: () => Promise<void> | void;
+}
+
+export function surfaceAddressBindings(
+	host: SurfaceAddressHost,
+	getSurface: () => SurfaceSummary | undefined,
+): Pick<SurfaceAddressSetup, "codeSource" | "runtimeConfig" | "autoPublish"> {
+	return {
+		codeSource: () => {
+			const surface = getSurface();
+			if (!surface || surface.sourceKind !== "code_repo") return undefined;
+			return {
+				repositoryKey: surface.repositoryKey,
+				repositorySubpath: surface.repositorySubpath ?? null,
+				defaultBranch: surface.defaultBranch ?? "main",
+				listRepositories: (abort) => host.store.listCodeRepositories(abort),
+				save: async (input) => Boolean(await host.store.bindSurfaceRepository(surface.id, input)),
+				lastError: () => host.store.state.error,
+			};
+		},
+		runtimeConfig: () => {
+			const surface = getSurface();
+			if (!surface || surface.sourceKind !== "code_repo" || !host.siteHosting?.(surface)) return undefined;
+			return {
+				load: (abort) => host.store.getSurfaceAppRuntimeConfig(surface.id, abort),
+				saveConfig: (input) => host.store.setSurfaceAppRuntimeConfig(surface.id, input),
+				grantSecret: (input) => host.store.grantSurfaceAppSecret(input),
+				revokeGrant: (grantId) => host.store.revokeSurfaceAppSecretGrant(grantId),
+				...(host.createCompanySecret ? { createSecret: host.createCompanySecret } : {}),
+				...(host.availableDatabases ? { availableDatabases: host.availableDatabases } : {}),
+				...(host.refreshDatabases ? { refreshDatabases: host.refreshDatabases } : {}),
+			};
+		},
+		autoPublish: () => {
+			const surface = getSurface();
+			if (!surface || surface.archetype === "ops") return undefined;
+			return {
+				enabled: surface.autoPublish,
+				busy: Boolean(host.store.state.busy[`auto:${surface.id}`]),
+				toggle: () => void host.store.setAutoPublish(surface.id, !surface.autoPublish),
+			};
+		},
+	};
 }
 
 export type AddressMark = "unknown" | "private" | "live";
@@ -394,6 +446,7 @@ export class SurfaceAddress {
 		h("option", { value: "dev" }, t("Preview")),
 	);
 	#target: SurfaceSiteHosting | undefined;
+	#targetEpoch = 0;
 	#liveUrl = "";
 	#syncedLiveUrl = "";
 	#known: Known | null | undefined;
@@ -407,10 +460,14 @@ export class SurfaceAddress {
 	#savingSource = false;
 	#sourceRepos: readonly CompanyCodeRepositorySummary[] = [];
 	#sourceReposLoaded = false;
+	#sourceReposLoading = false;
+	#sourceReposFailed = false;
 	#sourceCustomRepo = false;
 	#sourceBranchEdited = false;
 	#runtimeConfig: SurfaceAppRuntimeConfig | null | undefined;
 	#runtimeLoading = false;
+	#runtimeLoadSeq = 0;
+	#runtimeDraftDirty = false;
 	#savingRuntime = false;
 	#runtimeSaved = false;
 	#runtimeSavedTimer: ReturnType<typeof setTimeout> | undefined;
@@ -457,6 +514,7 @@ export class SurfaceAddress {
 		this.#runtimeDbField.setAttribute("aria-label", t("Linked company database (optional)"));
 		this.#runtimeDbField.placeholder = t("e.g. shop");
 		this.#runtimeDbField.addEventListener("input", () => {
+			this.#runtimeDraftDirty = true;
 			this.#clearRuntimeSaved();
 			this.#syncRuntimeDbChips();
 		});
@@ -501,20 +559,27 @@ export class SurfaceAddress {
 			next?.client !== this.#target?.client
 		) {
 			this.#shut();
+			this.#targetEpoch++;
+			this.#runtimeLoadSeq++;
 			this.#target = next;
 			this.#known = undefined;
 			this.#failed = false;
 			this.#problem = undefined;
 			this.#field.value = "";
 			this.#slugField.value = "";
+			this.#writing = 0;
+			this.#going = false;
 			this.#savingSlug = false;
 			this.#savingSource = false;
 			this.#sourceRepos = [];
 			this.#sourceReposLoaded = false;
+			this.#sourceReposLoading = false;
+			this.#sourceReposFailed = false;
 			this.#sourceCustomRepo = false;
 			this.#sourceBranchEdited = false;
 			this.#runtimeConfig = undefined;
 			this.#runtimeLoading = false;
+			this.#runtimeDraftDirty = false;
 			this.#savingRuntime = false;
 			this.#clearRuntimeSaved(false);
 			this.#grantingSecret = false;
@@ -687,6 +752,7 @@ export class SurfaceAddress {
 
 	async #read(): Promise<void> {
 		const target = this.#target;
+		const epoch = this.#targetEpoch;
 		if (!target || this.#setup.signal.aborted) return;
 		const turn = ++this.#reads;
 		let state: CompanySiteHostingState | undefined;
@@ -695,7 +761,8 @@ export class SurfaceAddress {
 		} catch {
 			state = undefined;
 		}
-		if (this.#setup.signal.aborted || target !== this.#target || turn !== this.#reads) return;
+		if (this.#setup.signal.aborted || epoch !== this.#targetEpoch || target !== this.#target || turn !== this.#reads)
+			return;
 		if (this.#writing > 0) return;
 		if (state) {
 			const entry = state.sites.get(target.siteId);
@@ -779,6 +846,7 @@ export class SurfaceAddress {
 		done?: (known: Known, result: T) => void,
 	): Promise<boolean> {
 		const target = this.#target;
+		const epoch = this.#targetEpoch;
 		const known = this.#known;
 		if (!target || !known || !this.#setup.canManage()) return false;
 		this.#problem = undefined;
@@ -792,8 +860,8 @@ export class SurfaceAddress {
 		} catch (error) {
 			failure = error;
 		}
-		this.#writing--;
-		if (this.#setup.signal.aborted || target !== this.#target) return false;
+		if (this.#setup.signal.aborted || epoch !== this.#targetEpoch || target !== this.#target) return false;
+		this.#writing = Math.max(0, this.#writing - 1);
 		const now = this.#known;
 		if (now) {
 			if (result) done?.(now, result.value);
@@ -834,6 +902,7 @@ export class SurfaceAddress {
 			return;
 		}
 		const target = this.#target;
+		const epoch = this.#targetEpoch;
 		this.#going = true;
 		this.#problem = undefined;
 		this.#swapGo();
@@ -841,8 +910,8 @@ export class SurfaceAddress {
 		void before()
 			.catch(() => false)
 			.then((ready) => {
+				if (this.#setup.signal.aborted || epoch !== this.#targetEpoch || target !== this.#target) return;
 				this.#going = false;
-				if (this.#setup.signal.aborted || target !== this.#target) return;
 				if (ready) {
 					this.#setPublic(true);
 					return;
@@ -1070,6 +1139,7 @@ export class SurfaceAddress {
 			return;
 		}
 		const target = this.#target;
+		const epoch = this.#targetEpoch;
 		const inside = this.#sheet.contains(document.activeElement);
 		this.#savingSlug = true;
 		this.#writing++;
@@ -1078,9 +1148,9 @@ export class SurfaceAddress {
 		this.#setup.changed();
 		void target.client.setSlug(target.siteId, cleaned, this.#setup.signal).then(
 			(updated) => {
+				if (this.#setup.signal.aborted || epoch !== this.#targetEpoch || target !== this.#target) return;
 				this.#savingSlug = false;
-				this.#writing--;
-				if (this.#setup.signal.aborted || target !== this.#target) return;
+				this.#writing = Math.max(0, this.#writing - 1);
 				if (this.#known) this.#known.slug = updated.slug;
 				this.#liveUrl = updated.url;
 				this.#cancelSlugCheck();
@@ -1091,9 +1161,9 @@ export class SurfaceAddress {
 				if (this.#writing === 0) void this.#read();
 			},
 			(error: unknown) => {
+				if (this.#setup.signal.aborted || epoch !== this.#targetEpoch || target !== this.#target) return;
 				this.#savingSlug = false;
-				this.#writing--;
-				if (this.#setup.signal.aborted || target !== this.#target) return;
+				this.#writing = Math.max(0, this.#writing - 1);
 				if (
 					error instanceof CloudRpcError &&
 					(error.message.trim() === "SITE_SLUG_TAKEN" || error.code === "23505")
@@ -1306,6 +1376,8 @@ export class SurfaceAddress {
 			this.#savingSource,
 			this.#sourceCustomRepo,
 			this.#sourceReposLoaded,
+			this.#sourceReposLoading,
+			this.#sourceReposFailed,
 			this.#sourceRepos.map((repo) => [repo.repositoryKey, repo.sourceBranch]),
 			source ? [source.repositoryKey ?? "", source.repositorySubpath ?? "", source.defaultBranch] : null,
 			autoPublish ? [autoPublish.enabled, autoPublish.busy] : null,
@@ -1583,55 +1655,47 @@ export class SurfaceAddress {
 		this.#syncSourceSelectOptions();
 		this.#go({ kind: "source" });
 		if (!this.#sourceReposLoaded) {
-			const target = this.#target;
-			void source
-				.listRepositories(this.#setup.signal)
-				.then((list) => {
-					if (this.#setup.signal.aborted || target !== this.#target) return;
-					this.#sourceRepos = list;
-					this.#sourceReposLoaded = true;
-					this.#syncSourceSelectOptions();
-					if (this.#open && this.#page.kind === "source") this.#paint();
-				})
-				.catch(() => {
-					if (this.#setup.signal.aborted || target !== this.#target) return;
-					this.#sourceReposLoaded = true;
-				});
+			this.#loadSourceRepositories(source);
 		}
+	}
+
+	#loadSourceRepositories(source: SurfaceCodeSourceBinding): void {
+		if (this.#sourceReposLoaded || this.#sourceReposLoading || this.#setup.signal.aborted) return;
+		const target = this.#target;
+		const epoch = this.#targetEpoch;
+		this.#sourceReposLoading = true;
+		this.#sourceReposFailed = false;
+		if (this.#open && this.#page.kind === "source") this.#paint();
+		void source
+			.listRepositories(this.#setup.signal)
+			.then((list) => {
+				if (this.#setup.signal.aborted || epoch !== this.#targetEpoch || target !== this.#target) return;
+				this.#sourceReposLoading = false;
+				this.#sourceReposFailed = false;
+				this.#sourceRepos = list;
+				this.#sourceReposLoaded = true;
+				this.#syncSourceSelectOptions();
+				if (this.#open && this.#page.kind === "source") this.#paint();
+			})
+			.catch(() => {
+				if (this.#setup.signal.aborted || epoch !== this.#targetEpoch || target !== this.#target) return;
+				this.#sourceReposLoading = false;
+				this.#sourceReposFailed = true;
+				if (this.#open && this.#page.kind === "source") this.#paint();
+			});
 	}
 
 	#syncSourceSelectOptions(): void {
-		const list = this.#sourceRepos;
-		if (list.length === 0) {
-			this.#sourceCustomRepo = true;
-			return;
-		}
-		const currentKey = this.#sourceRepoField.value.trim().toLowerCase();
-		const matched = list.find((item) => item.repositoryKey.toLowerCase() === currentKey);
-		this.#sourceRepoSelect.replaceChildren(
-			...list.map((item) => {
-				const label =
-					item.sourceBranch && item.sourceBranch !== "main"
-						? `${item.repositoryKey} (${item.sourceBranch})`
-						: item.repositoryKey;
-				return h("option", { value: item.repositoryKey }, label);
-			}),
-			h("option", { value: "__custom__" }, t("Other repository…")),
+		const { custom } = populateRepoSelectOptions(
+			this.#sourceRepoSelect,
+			this.#sourceRepos,
+			this.#sourceRepoField.value,
 		);
-		if (matched) {
-			this.#sourceRepoSelect.value = matched.repositoryKey;
-			this.#sourceCustomRepo = false;
-		} else if (currentKey) {
-			this.#sourceRepoSelect.value = "__custom__";
-			this.#sourceCustomRepo = true;
-		} else {
-			this.#sourceRepoSelect.value = list[0]!.repositoryKey;
-			this.#sourceCustomRepo = false;
-		}
+		this.#sourceCustomRepo = custom;
 	}
 
 	#onSourceRepoSelect(): void {
-		const custom = this.#sourceRepoSelect.value === "__custom__";
+		const custom = this.#sourceRepoSelect.value === CUSTOM_REPO_VALUE;
 		this.#sourceCustomRepo = custom;
 		if (!custom) {
 			const picked = this.#sourceRepos.find((item) => item.repositoryKey === this.#sourceRepoSelect.value);
@@ -1651,36 +1715,22 @@ export class SurfaceAddress {
 	#saveSource(): void {
 		const source = this.#setup.codeSource?.();
 		if (this.#savingSource || !source || !this.#setup.canManage()) return;
-		const rawRepo =
-			this.#sourceRepos.length > 0 && !this.#sourceCustomRepo
-				? this.#sourceRepoSelect.value
-				: this.#sourceRepoField.value.trim();
-		const repoKey = rawRepo.toLowerCase();
-		if (!isSurfaceRepositoryKey(repoKey)) {
-			this.#problem = t("Enter a repository like owner/name.");
+		const parsed = validateRepoSourceInput({
+			repos: this.#sourceRepos,
+			isCustom: this.#sourceCustomRepo,
+			selectEl: this.#sourceRepoSelect,
+			repoEl: this.#sourceRepoField,
+			subpathEl: this.#sourceSubpathField,
+			branchEl: this.#sourceBranchField,
+		});
+		if (!parsed.ok) {
+			this.#problem = parsed.message;
 			this.#paint();
-			(this.#sourceCustomRepo || this.#sourceRepos.length === 0
-				? this.#sourceRepoField
-				: this.#sourceRepoSelect
-			).focus();
-			return;
-		}
-		const rawSubpath = this.#sourceSubpathField.value.trim();
-		const normalizedSubpath = normalizeSurfaceRepositorySubpath(rawSubpath);
-		if (rawSubpath && normalizedSubpath !== null && !isSurfaceRepositorySubpath(normalizedSubpath)) {
-			this.#problem = t("Use a relative subfolder like packages/web.");
-			this.#paint();
-			this.#sourceSubpathField.focus();
-			return;
-		}
-		const branch = this.#sourceBranchField.value.trim() || "main";
-		if (!isSurfaceDefaultBranch(branch)) {
-			this.#problem = t("Enter a valid branch name.");
-			this.#paint();
-			this.#sourceBranchField.focus();
+			parsed.focusEl.focus();
 			return;
 		}
 		const target = this.#target;
+		const epoch = this.#targetEpoch;
 		const inside = this.#sheet.contains(document.activeElement);
 		this.#savingSource = true;
 		this.#problem = undefined;
@@ -1688,14 +1738,14 @@ export class SurfaceAddress {
 		this.#setup.changed();
 		void source
 			.save({
-				repositoryKey: repoKey,
-				repositorySubpath: normalizedSubpath,
-				defaultBranch: branch,
+				repositoryKey: parsed.repositoryKey,
+				repositorySubpath: parsed.repositorySubpath,
+				defaultBranch: parsed.defaultBranch,
 			})
 			.then(
 				(ok) => {
+					if (this.#setup.signal.aborted || epoch !== this.#targetEpoch || target !== this.#target) return;
 					this.#savingSource = false;
-					if (this.#setup.signal.aborted || target !== this.#target) return;
 					if (ok) {
 						this.#page = MAIN;
 						this.#changed();
@@ -1706,8 +1756,8 @@ export class SurfaceAddress {
 					}
 				},
 				() => {
+					if (this.#setup.signal.aborted || epoch !== this.#targetEpoch || target !== this.#target) return;
 					this.#savingSource = false;
-					if (this.#setup.signal.aborted || target !== this.#target) return;
 					this.#problem = source.lastError?.() ?? t("That didn't work. Try again.");
 					this.#changed();
 				},
@@ -1717,6 +1767,7 @@ export class SurfaceAddress {
 	#sourcePage(): (HTMLElement | null)[] {
 		const hasRepos = this.#sourceRepos.length > 0;
 		const showCustom = !hasRepos || this.#sourceCustomRepo;
+		const source = this.#setup.codeSource?.();
 		return [
 			this.#top(t("Code source"), MAIN),
 			h(
@@ -1735,6 +1786,24 @@ export class SurfaceAddress {
 							{ class: "surface-address-field" },
 							h("span", null, t("Repository")),
 							this.#sourceRepoSelect,
+						)
+					: null,
+				!hasRepos && this.#sourceReposFailed && source
+					? h(
+							"div",
+							{ class: "surface-source-error", role: "status" },
+							h("span", null, t("That didn't work. Try again.")),
+							h(
+								"button",
+								{
+									type: "button",
+									class: "surface-address-pill",
+									"data-key": "source-repo-retry",
+									disabled: this.#sourceReposLoading,
+									onclick: () => this.#loadSourceRepositories(source),
+								},
+								t("Retry"),
+							),
 						)
 					: null,
 				showCustom
@@ -1786,19 +1855,29 @@ export class SurfaceAddress {
 		});
 	}
 
-	#syncRuntimeFields(config: SurfaceAppRuntimeConfig): void {
-		this.#runtimeDbField.value = config.linkedDatabaseName ?? "";
-		this.#runtimeEnvRows = Object.entries(config.runtimeEnvConfig)
-			.sort(([a], [b]) => a.localeCompare(b))
-			.map(([key, value]) => ({ id: ++this.#runtimeEnvRowSeq, key, value }));
+	#syncRuntimeSecretSelect(config: SurfaceAppRuntimeConfig): void {
+		const previous = this.#runtimeSecretSelect.value;
 		this.#runtimeSecretSelect.replaceChildren(
 			...config.availableSecrets.map((secret) =>
 				h("option", { value: secret.secretId }, `${secret.name} — ${secret.purpose}`),
 			),
 		);
-		if (config.availableSecrets.length > 0 && !this.#runtimeSecretSelect.value) {
+		if (previous && config.availableSecrets.some((secret) => secret.secretId === previous)) {
+			this.#runtimeSecretSelect.value = previous;
+		} else if (config.availableSecrets.length > 0) {
 			this.#runtimeSecretSelect.value = config.availableSecrets[0]!.secretId;
 		}
+	}
+
+	#syncRuntimeFields(config: SurfaceAppRuntimeConfig, preserveDraft = false): void {
+		if (!preserveDraft) {
+			this.#runtimeDbField.value = config.linkedDatabaseName ?? "";
+			this.#runtimeEnvRows = Object.entries(config.runtimeEnvConfig)
+				.sort(([a], [b]) => a.localeCompare(b))
+				.map(([key, value]) => ({ id: ++this.#runtimeEnvRowSeq, key, value }));
+			this.#runtimeDraftDirty = false;
+		}
+		this.#syncRuntimeSecretSelect(config);
 	}
 
 	#syncRuntimeDbChips(): void {
@@ -1831,14 +1910,17 @@ export class SurfaceAddress {
 
 	#openRuntime(binding: SurfaceRuntimeConfigBinding): void {
 		this.#clearRuntimeSaved(false);
+		this.#runtimeDraftDirty = false;
 		this.#addingSecret = false;
 		this.#runtimeNewSecretValue.value = "";
 		this.#go({ kind: "runtime" });
 		void this.#loadRuntime(binding);
 	}
 
-	async #loadRuntime(binding: SurfaceRuntimeConfigBinding): Promise<void> {
+	async #loadRuntime(binding: SurfaceRuntimeConfigBinding, preserveDraft = false): Promise<void> {
 		const target = this.#target;
+		const epoch = this.#targetEpoch;
+		const seq = ++this.#runtimeLoadSeq;
 		this.#runtimeLoading = true;
 		this.#problem = undefined;
 		this.#paint();
@@ -1846,7 +1928,7 @@ export class SurfaceAddress {
 		if (dbRefresh) {
 			void Promise.resolve(dbRefresh).then(
 				() => {
-					if (this.#setup.signal.aborted || target !== this.#target) return;
+					if (this.#setup.signal.aborted || epoch !== this.#targetEpoch || target !== this.#target) return;
 					if (this.#open && this.#paintKey() !== this.#painted) this.#paint();
 				},
 				() => undefined,
@@ -1854,17 +1936,29 @@ export class SurfaceAddress {
 		}
 		try {
 			const loaded = await binding.load(this.#setup.signal);
-			if (this.#setup.signal.aborted || target !== this.#target) return;
+			if (
+				this.#setup.signal.aborted ||
+				epoch !== this.#targetEpoch ||
+				target !== this.#target ||
+				seq !== this.#runtimeLoadSeq
+			)
+				return;
 			this.#runtimeLoading = false;
 			if (!loaded) {
 				this.#runtimeConfig = null;
 			} else {
 				this.#runtimeConfig = loaded;
-				this.#syncRuntimeFields(loaded);
+				this.#syncRuntimeFields(loaded, preserveDraft || this.#runtimeDraftDirty);
 			}
 			this.#changed();
 		} catch {
-			if (this.#setup.signal.aborted || target !== this.#target) return;
+			if (
+				this.#setup.signal.aborted ||
+				epoch !== this.#targetEpoch ||
+				target !== this.#target ||
+				seq !== this.#runtimeLoadSeq
+			)
+				return;
 			this.#runtimeLoading = false;
 			this.#runtimeConfig = null;
 			this.#changed();
@@ -1905,6 +1999,7 @@ export class SurfaceAddress {
 			return;
 		}
 		const target = this.#target;
+		const epoch = this.#targetEpoch;
 		this.#savingRuntime = true;
 		this.#clearRuntimeSaved(false);
 		this.#problem = undefined;
@@ -1912,18 +2007,20 @@ export class SurfaceAddress {
 		this.#setup.changed();
 		void binding.saveConfig({ runtimeEnvConfig: envObj, linkedDatabaseName }).then(
 			(updated) => {
+				if (this.#setup.signal.aborted || epoch !== this.#targetEpoch || target !== this.#target) return;
 				this.#savingRuntime = false;
-				if (this.#setup.signal.aborted || target !== this.#target) return;
 				if (updated) {
 					this.#runtimeConfig = updated;
-					this.#syncRuntimeFields(updated);
+					this.#syncRuntimeFields(updated, false);
 					this.#markRuntimeSaved();
+				} else {
+					this.#problem = t("That could not be saved. Try again.");
 				}
 				this.#changed();
 			},
 			(error: unknown) => {
+				if (this.#setup.signal.aborted || epoch !== this.#targetEpoch || target !== this.#target) return;
 				this.#savingRuntime = false;
-				if (this.#setup.signal.aborted || target !== this.#target) return;
 				this.#problem = addressRefusal(error, phrase("That didn't work. Try again."));
 				this.#changed();
 			},
@@ -1939,19 +2036,20 @@ export class SurfaceAddress {
 		const scope = (this.#runtimeScopeSelect.value || "runtime") as SurfaceAppSecretScope;
 		const targetEnv = (this.#runtimeTargetSelect.value || "prod") as SurfaceAppTargetEnv;
 		const target = this.#target;
+		const epoch = this.#targetEpoch;
 		this.#grantingSecret = true;
 		this.#problem = undefined;
 		this.#paint();
 		this.#setup.changed();
 		void binding.grantSecret({ secretId, siteId: current.siteId, scope, targetEnv }).then(
 			async () => {
+				if (this.#setup.signal.aborted || epoch !== this.#targetEpoch || target !== this.#target) return;
 				this.#grantingSecret = false;
-				if (this.#setup.signal.aborted || target !== this.#target) return;
-				await this.#loadRuntime(binding);
+				await this.#loadRuntime(binding, true);
 			},
 			(error: unknown) => {
+				if (this.#setup.signal.aborted || epoch !== this.#targetEpoch || target !== this.#target) return;
 				this.#grantingSecret = false;
-				if (this.#setup.signal.aborted || target !== this.#target) return;
 				this.#problem = addressRefusal(error, phrase("That didn't work. Try again."));
 				this.#changed();
 			},
@@ -1995,6 +2093,7 @@ export class SurfaceAddress {
 		const targetEnv = (this.#runtimeTargetSelect.value || "prod") as SurfaceAppTargetEnv;
 		const siteId = current.siteId;
 		const target = this.#target;
+		const epoch = this.#targetEpoch;
 		const grantFailedMessage = t(
 			"Saved, but it could not be granted automatically. Select it from the list to grant it.",
 		);
@@ -2007,19 +2106,14 @@ export class SurfaceAddress {
 			try {
 				await createSecret({ name, value, purpose: "App secret" }, this.#setup.signal);
 				saved = true;
+				if (this.#setup.signal.aborted || epoch !== this.#targetEpoch || target !== this.#target) return;
 				this.#runtimeNewSecretValue.value = "";
-				if (this.#setup.signal.aborted || target !== this.#target) {
-					this.#creatingSecret = false;
-					return;
-				}
+				const seq = ++this.#runtimeLoadSeq;
 				const refreshed = await binding.load(this.#setup.signal);
-				if (this.#setup.signal.aborted || target !== this.#target) {
-					this.#creatingSecret = false;
-					return;
-				}
-				if (refreshed) {
+				if (this.#setup.signal.aborted || epoch !== this.#targetEpoch || target !== this.#target) return;
+				if (refreshed && seq === this.#runtimeLoadSeq) {
 					this.#runtimeConfig = refreshed;
-					this.#syncRuntimeFields(refreshed);
+					this.#syncRuntimeFields(refreshed, true);
 				}
 				const created = refreshed?.availableSecrets.find((item) => item.name === name);
 				if (!created) {
@@ -2031,19 +2125,19 @@ export class SurfaceAddress {
 					return;
 				}
 				await binding.grantSecret({ secretId: created.secretId, siteId, scope, targetEnv });
+				if (this.#setup.signal.aborted || epoch !== this.#targetEpoch || target !== this.#target) return;
 				this.#runtimeNewSecretName.value = "";
 				this.#addingSecret = false;
 				this.#creatingSecret = false;
-				if (this.#setup.signal.aborted || target !== this.#target) return;
-				await this.#loadRuntime(binding);
+				await this.#loadRuntime(binding, true);
 			} catch (error: unknown) {
+				if (this.#setup.signal.aborted || epoch !== this.#targetEpoch || target !== this.#target) return;
 				this.#creatingSecret = false;
-				if (this.#setup.signal.aborted || target !== this.#target) return;
 				if (saved) {
 					this.#runtimeNewSecretName.value = "";
 					this.#addingSecret = false;
-					await this.#loadRuntime(binding);
-					if (this.#setup.signal.aborted || target !== this.#target) return;
+					await this.#loadRuntime(binding, true);
+					if (this.#setup.signal.aborted || epoch !== this.#targetEpoch || target !== this.#target) return;
 					this.#problem = grantFailedMessage;
 					this.#changed();
 					return;
@@ -2063,19 +2157,20 @@ export class SurfaceAddress {
 		const current = this.#runtimeConfig;
 		if (this.#revokingGrantId !== null || !binding || !current || !current.canManage) return;
 		const target = this.#target;
+		const epoch = this.#targetEpoch;
 		this.#revokingGrantId = grantId;
 		this.#problem = undefined;
 		this.#paint();
 		this.#setup.changed();
 		void binding.revokeGrant(grantId).then(
 			async () => {
+				if (this.#setup.signal.aborted || epoch !== this.#targetEpoch || target !== this.#target) return;
 				this.#revokingGrantId = null;
-				if (this.#setup.signal.aborted || target !== this.#target) return;
-				await this.#loadRuntime(binding);
+				await this.#loadRuntime(binding, true);
 			},
 			(error: unknown) => {
+				if (this.#setup.signal.aborted || epoch !== this.#targetEpoch || target !== this.#target) return;
 				this.#revokingGrantId = null;
-				if (this.#setup.signal.aborted || target !== this.#target) return;
 				this.#problem = addressRefusal(error, phrase("That didn't work. Try again."));
 				this.#changed();
 			},
@@ -2125,6 +2220,7 @@ export class SurfaceAddress {
 								"data-key": `runtime-env-key-${row.id}`,
 								oninput: (event: Event) => {
 									row.key = (event.target as HTMLInputElement).value;
+									this.#runtimeDraftDirty = true;
 									this.#clearRuntimeSaved();
 								},
 							});
@@ -2138,6 +2234,7 @@ export class SurfaceAddress {
 								"data-key": `runtime-env-val-${row.id}`,
 								oninput: (event: Event) => {
 									row.value = (event.target as HTMLInputElement).value;
+									this.#runtimeDraftDirty = true;
 									this.#clearRuntimeSaved();
 								},
 							});
@@ -2157,6 +2254,7 @@ export class SurfaceAddress {
 												disabled: this.#savingRuntime,
 												"data-key": `runtime-env-rm-${row.id}`,
 												onclick: () => {
+													this.#runtimeDraftDirty = true;
 													this.#clearRuntimeSaved(false);
 													this.#runtimeEnvRows = this.#runtimeEnvRows.filter((item) => item.id !== row.id);
 													this.#paint();
@@ -2293,6 +2391,7 @@ export class SurfaceAddress {
 									disabled: !canEdit || this.#savingRuntime,
 									onclick: () => {
 										this.#runtimeDbField.value = db;
+										this.#runtimeDraftDirty = true;
 										this.#clearRuntimeSaved();
 										this.#syncRuntimeDbChips();
 									},
@@ -2355,6 +2454,7 @@ export class SurfaceAddress {
 										"data-key": "runtime-add-env",
 										disabled: this.#savingRuntime || this.#runtimeEnvRows.length >= 64,
 										onclick: () => {
+											this.#runtimeDraftDirty = true;
 											this.#clearRuntimeSaved(false);
 											this.#runtimeEnvRows.push({ id: ++this.#runtimeEnvRowSeq, key: "", value: "" });
 											this.#paint();

@@ -34,6 +34,7 @@ export class HoverGlide {
 	#removing = 0;
 	#lit: HTMLElement | undefined;
 	#pointer: { x: number; y: number } | undefined;
+	#lastMiss: EventTarget | null = null;
 
 	constructor(list: HTMLElement, options: HoverGlideOptions) {
 		this.#list = list;
@@ -49,6 +50,7 @@ export class HoverGlide {
 				"pointerleave",
 				() => {
 					this.#pointer = undefined;
+					this.#lastMiss = null;
 					this.#hide();
 				},
 				{ signal },
@@ -62,6 +64,7 @@ export class HoverGlide {
 			this.#target = undefined;
 			this.#lit = undefined;
 			this.#to = undefined;
+			this.#lastMiss = null;
 		});
 	}
 
@@ -98,14 +101,29 @@ export class HoverGlide {
 		if (event.pointerType === "touch") return;
 		this.#pointer = { x: event.clientX, y: event.clientY };
 		if (this.#options.paused?.()) {
+			this.#lastMiss = null;
 			this.#hide(true);
 			return;
 		}
-		const item = this.#itemOf(event.target);
+		const target = event.target;
+		if (event.type === "pointermove") {
+			if (this.#target && this.attached && target instanceof Node && this.#target.contains(target)) {
+				if (this.#leaving) {
+					window.clearTimeout(this.#leaving);
+					this.#leaving = 0;
+				}
+				if (this.#target.classList.contains("active")) this.#target.classList.remove(LIT_CLASS);
+				return;
+			}
+			if (target === this.#lastMiss && !this.#target) return;
+		}
+		const item = this.#itemOf(target);
 		if (!item) {
+			this.#lastMiss = target;
 			if (this.#target && !this.#leaving) this.#leaving = window.setTimeout(() => this.#hide(), GAP_WAIT);
 			return;
 		}
+		this.#lastMiss = null;
 		window.clearTimeout(this.#leaving);
 		this.#leaving = 0;
 		if (item === this.#target && this.attached) {

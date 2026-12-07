@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { chmod, lstat, mkdir, mkdtemp, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
@@ -12,7 +12,12 @@ import {
 	type CodeHostJob,
 	startCodeArea,
 } from "../src/code-host-jobs.ts";
-import { CodeSiteTreeInvalid, exportCodeSiteSource, readCodeSiteTree } from "../src/code-host-sites.ts";
+import {
+	CodeSiteTreeInvalid,
+	exportCodeSiteSource,
+	readCodeSiteTree,
+	readRepoDeployConfig,
+} from "../src/code-host-sites.ts";
 import { localShell } from "./helpers/code-host-shell.ts";
 
 const exec = promisify(execFile),
@@ -50,13 +55,41 @@ async function place(options: { start?: boolean } = {}) {
 	await mkdir(companyRoot);
 	await mkdir(scratchRoot);
 	const log: CodeHostCommand[] = [];
+	const baseShell = localShell(log);
+	const shell =
+		process.platform === "darwin"
+			? {
+					run(command: CodeHostCommand, signal: AbortSignal) {
+						const argv = command.argv.filter((arg) => arg !== "--ref-format=files");
+						if (argv[0] === "/usr/bin/mkdir") argv[0] = "/bin/mkdir";
+						else if (argv[0] === "/usr/bin/rm") argv[0] = "/bin/rm";
+						else if (argv[0] === "/usr/bin/chmod") argv[0] = "/bin/chmod";
+						else if (argv[0] === "/bin/sh" && argv[1] === "-c" && typeof argv[2] === "string") {
+							argv[2] = argv[2]
+								.replaceAll("mv -fT", "mv -f")
+								.replaceAll("/usr/bin/mkdir", "/bin/mkdir")
+								.replaceAll("/usr/bin/rm", "/bin/rm");
+						}
+						return baseShell.run({ ...command, argv }, signal);
+					},
+				}
+			: baseShell;
 	const job: CodeHostJob = {
-		shell: localShell(log),
+		shell,
 		layout: { companyRoot, scratchRoot, git: GIT },
 		signal: new AbortController().signal,
 	};
 	const repo = join(companyRoot, "code/qorpera/example/repo.git");
-	const env = { PATH: "/usr/bin:/bin", HOME: root, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
+	const env = {
+		PATH: "/usr/bin:/bin",
+		HOME: root,
+		GIT_CONFIG_NOSYSTEM: "1",
+		GIT_CONFIG_GLOBAL: "/dev/null",
+		GIT_AUTHOR_NAME: "Test",
+		GIT_AUTHOR_EMAIL: "test@example.invalid",
+		GIT_COMMITTER_NAME: "Test",
+		GIT_COMMITTER_EMAIL: "test@example.invalid",
+	};
 	const git = async (cwd: string, args: readonly string[], more: Record<string, string> = {}) =>
 		(await exec(GIT, args, { cwd, env: { ...env, ...more }, maxBuffer: 64 * MiB })).stdout.trim();
 	/** git on repo.git, as the test's own hand. */
@@ -451,5 +484,79 @@ describe("code host: a repository's site tree (own code storage, step 4, part B)
 			process.umask(previousUmask);
 			await exported?.cleanup();
 		}
+	});
+
+	it("rejects symlinks and submodules in exportCodeSiteSource, pins hybrid exports against concurrent main commits, and handles long/non-ASCII paths", async () => {
+		const p = await place();
+		const symlinkTree = await p.site({
+			files: {
+				Dockerfile: { link: "/etc/hosts" },
+				"server/index.mjs": "export default 1;\n",
+			},
+		});
+		await expect(
+			exportCodeSiteSource(p.job, { repository: kept, tree: symlinkTree, kind: "server" }),
+		).rejects.toMatchObject({
+			code: "CODE_HOST_SITE_SYMLINK_REFUSED",
+			paths: ["Dockerfile"],
+		});
+
+		const submoduleTree = await p.site({
+			files: { "package.json": "{}\n" },
+			submodules: { "vendor/sub": "1".repeat(40) },
+		});
+		await expect(
+			exportCodeSiteSource(p.job, { repository: kept, tree: submoduleTree, kind: "server" }),
+		).rejects.toMatchObject({
+			code: "CODE_HOST_SITE_UNSUPPORTED_ENTRY",
+			paths: ["vendor/sub"],
+		});
+
+		const pinnedTree = await p.site({
+			files: {
+				"server/version.txt": "v1\n",
+				"café/naïve.txt": "utf8-ok\n",
+				[`${"a".repeat(60)}/${"b".repeat(60)}/long.txt`]: "pax-ok\n",
+			},
+		});
+		const newerTree = await p.site({
+			files: { "server/version.txt": "v2-moved-main\n" },
+		});
+		const oldMain = await p.repoGit("rev-parse", "refs/heads/main");
+		const newerCommit = await p.repoGit("commit-tree", newerTree, "-p", oldMain, "-m", "concurrent commit");
+		await p.repoGit("update-ref", "refs/heads/main", newerCommit);
+
+		const exported = await exportCodeSiteSource(p.job, {
+			repository: kept,
+			tree: pinnedTree,
+			kind: "hybrid",
+		});
+		try {
+			expect(await readFile(join(exported.sourceDir, "server/version.txt"), "utf8")).toBe("v1\n");
+			expect(await readFile(join(exported.sourceDir, "café/naïve.txt"), "utf8")).toBe("utf8-ok\n");
+			expect(await readFile(join(exported.sourceDir, `${"a".repeat(60)}/${"b".repeat(60)}/long.txt`), "utf8")).toBe(
+				"pax-ok\n",
+			);
+		} finally {
+			await exported.cleanup();
+		}
+	});
+
+	it("preserves non-ASCII and spaced filenames in readRepoDeployConfig", async () => {
+		const p = await place();
+		const tree = await p.site({
+			files: {
+				".qorpera/deploy.json": '{"autoRedeploy":true}\n',
+				"café/hello world.ts": "export const x = 1;\n",
+				'quotes/a"b.ts': "export const y = 2;\n",
+			},
+		});
+		const baseMain = await p.repoGit("rev-parse", "refs/heads/main");
+		const commitSha = await p.repoGit("commit-tree", tree, "-p", baseMain, "-m", "add unicode files");
+		const cfg = await readRepoDeployConfig(p.job, { repository: kept, commitSha });
+		expect(cfg).not.toBeNull();
+		expect(cfg?.rawConfig).toContain("autoRedeploy");
+		expect(cfg?.paths).toContain("café/hello world.ts");
+		expect(cfg?.paths).toContain('quotes/a"b.ts');
 	});
 });

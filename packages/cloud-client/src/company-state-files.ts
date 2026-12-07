@@ -1,16 +1,3 @@
-/** Company state files (contract 5.6): the files of the company folder that have a fixed
- * format — the vision, an agent, the sidebar's sections, a group chat, a connection, a
- * company review rule, a routine, a todo, a worker's brief and results, (H1) a human task
- * and a contact, and (E8) the company's network rules. Every writer (the
- * runtime's tools, the web app, the object gateway and the folder service) reads them through
- * this one parser, so a file means the same thing whoever saves it. The database checks the
- * rules that need its state and keeps the indexes (RUNTIME-COMPANY-STATE-FILES.md). Browser-safe.
- *
- * A settings block ("front matter") is a strict subset of YAML 1.2: one `key: value` per
- * line, values are text, whole numbers or lists of these (`[a, b]` on one line, or one
- * `- item` per line below the key), and `#` after a space starts a note. Each kind has a
- * closed set of keys. The same bytes always give the same result, problems included. */
-
 import {
 	type CloudCodingRepository,
 	compileIdentityTokensCss,
@@ -24,15 +11,57 @@ import {
 } from "@qorpera/contracts";
 import { parseCloudCompanyPath } from "./company-path-schema.ts";
 import {
+	ambiguousPlain,
+	type BaseFrontMatterProblemCode,
+	bodyText,
+	CLOCK_PATTERN,
+	type CompanyStateSetting,
+	canonicalCompanyStateInstant,
+	commentNote,
+	companyStateTimeZoneProblem,
+	companyStateValue,
+	FrontMatterFields,
+	type FrontMatterSplit,
+	formatFrontMatterDocument,
+	formatIdList,
+	headingName,
+	headingText,
+	instantOrder,
+	isCompanyStateTimeZoneName,
+	listValue,
+	NOT_ONE_LINE,
+	ProblemBag,
+	quoteYamlString,
+	type RoutineDay,
+	readableLabel,
+	setCompanyStateSettings,
+	splitFrontMatter,
+	trimSpaces,
+} from "./company-state-frontmatter.ts";
+import {
 	AGENT_COLOURS,
 	type AgentColour,
 	COMPANY_STATE_FILE_MAX_BYTES,
+	COMPANY_STATE_MAX_PROBLEMS,
+	capStateProblems,
+	clipShownText,
+	codePointLength,
 	companyPathKey,
+	hasInvalidPlainUtf8,
 	osPath,
 	osRelative,
 	QORPERA_OS_KEY,
 	QORPERA_OS_ROOT,
 } from "./company-state-shared.ts";
+import {
+	COMPANY_STATE_COFOUNDER_HANDLE,
+	COMPANY_STATE_COFOUNDER_INSTRUCTIONS,
+	COMPANY_STATE_FIRST_TODO_PATH,
+	COMPANY_STATE_HUMAN_TASK_SKILL,
+	COMPANY_STATE_HUMAN_TASK_SKILL_PATH,
+	COMPANY_STATE_SEEDED_PATHS,
+	COMPANY_STATE_SURFACE_FIRST_COFOUNDER_INSTRUCTIONS,
+} from "./company-state-templates.ts";
 import { interfaceLibraryFiles } from "./interface-library.ts";
 import {
 	type InterfaceFile,
@@ -47,8 +76,8 @@ import {
 	type MemoryRunFileKind,
 	type MemoryTreeFile,
 	type MemoryTreeFileKind,
-	memoryRunFilePath,
-	memoryTreeFilePath,
+	memoryRunFilePathFromKey,
+	memoryTreeFilePathFromKey,
 	parseMemoryRunFile,
 	parseMemoryTreeFile,
 } from "./memory-run-files.ts";
@@ -62,7 +91,6 @@ import {
 
 export type CompanyStateFileKind =
 	| "vision"
-	/** The company's reading of itself, `QorperaOS/vision/reading.md`. */
 	| "reading"
 	| "agent"
 	| "sections"
@@ -77,19 +105,14 @@ export type CompanyStateFileKind =
 	| "rule"
 	| "human-task"
 	| "contact"
-	/** Interfaces and tables (./interfaces.ts, RUNTIME-INTERFACES.md §6.1), dispatched to their own parser. */
 	| "interface"
 	| "interface-order"
 	| "table"
 	| "table-rows"
-	/** The company's network rules, `QorperaOS/rules/network.toml` (./network-rules.ts, RUNTIME-AGENT-EXIT.md §10). */
 	| "network-rules"
-	/** Run metadata, step blocks and run summary blocks (W1b, ./memory-run-files.ts). */
 	| MemoryRunFileKind
-	/** A conversation's summary tree: its tree.toml and blocks (M1a, ./memory-run-files.ts). */
 	| MemoryTreeFileKind;
 
-/** One reason a file cannot be saved. Lines count from 1 over the whole file. */
 export interface CompanyStateProblem {
 	readonly line: number | null;
 	readonly key: string | null;
@@ -97,50 +120,42 @@ export interface CompanyStateProblem {
 	readonly message: string;
 }
 
-export type CompanyStateProblemCode =
-	| "too_large"
-	| "encoding"
-	| "front_matter"
-	| "syntax"
-	| "unknown_key"
-	| "duplicate_key"
-	| "missing"
-	| "value"
-	| "quote"
-	| "name"
-	| "body"
-	/** The interface and table files' own codes (./interfaces.ts), so one dispatch reports both. */
-	| InterfaceProblemCode;
+export type CompanyStateProblemCode = BaseFrontMatterProblemCode | InterfaceProblemCode;
 
-/** The largest structured file, the storage core's bound (RUNTIME-COMPANY-FOLDER-CORE.md §5). */
-export { COMPANY_STATE_FILE_MAX_BYTES };
+export {
+	AGENT_COLOURS,
+	type AgentColour,
+	COMPANY_STATE_COFOUNDER_HANDLE,
+	COMPANY_STATE_COFOUNDER_INSTRUCTIONS,
+	COMPANY_STATE_FILE_MAX_BYTES,
+	COMPANY_STATE_FIRST_TODO_PATH,
+	COMPANY_STATE_HUMAN_TASK_SKILL,
+	COMPANY_STATE_HUMAN_TASK_SKILL_PATH,
+	COMPANY_STATE_MAX_PROBLEMS,
+	COMPANY_STATE_SEEDED_PATHS,
+	COMPANY_STATE_SURFACE_FIRST_COFOUNDER_INSTRUCTIONS,
+	type CompanyStateSetting,
+	canonicalCompanyStateInstant,
+	companyPathKey,
+	companyStateTimeZoneProblem,
+	companyStateValue,
+	isCompanyStateTimeZoneName,
+	osPath,
+	osRelative,
+	QORPERA_OS_KEY,
+	QORPERA_OS_ROOT,
+	type RoutineDay,
+	setCompanyStateSettings,
+};
+
 export const COMPANY_STATE_NAME_MAX_CHARS = 64;
-/** Recorded with every parse the platform stores, so the rebuild's drift check knows which
- * rules a parse was made under. */
 export const COMPANY_STATE_PARSER_VERSION = 1;
 
 const NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
-const KEY = /^[a-z][a-z0-9_]*$/;
-/** Characters a one-line value never holds: C0 and C1 controls (tab included, as Postgres
- * `[[:cntrl:]]`), and the two Unicode line separators. */
-const NOT_ONE_LINE = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
-const LINE_SEPARATOR = /[\u2028\u2029]/;
-/** Controls a settings line never holds (a tab has its own message). A carriage return inside a
- * line is one of them: YAML reads it as a line break. */
-const SETTINGS_CONTROL = /[\u0000-\u0008\u000a-\u001f\u007f-\u009f\ufffe\uffff]/;
-/** What a writer never writes raw: controls, line separators and the noncharacters YAML refuses. */
-const WRITER_ESCAPED = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\ufffe\uffff]/;
-const LONE_SURROGATE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
-const INSTANT = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,6}))?)?Z$/;
-const CLOCK = /^([01]\d|2[0-3]):([0-5]\d)$/;
-/** An event type as a sender names it: printable ASCII without spaces, at most 128 characters. */
 const EVENT_TYPE = /^[\x21-\x7e]{1,128}$/;
-const DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"] as const;
 const encoder = new TextEncoder();
 
-export { AGENT_COLOURS, type AgentColour, companyPathKey, osPath, osRelative, QORPERA_OS_KEY, QORPERA_OS_ROOT };
 export const AGENT_MODELS = Object.freeze(["gpt-6-astra", "gpt-6-sol", "gpt-6-luna"] as const);
-/** Effort an agent or a routine may ask for; runs accept these three today. */
 export const COMPANY_STATE_EFFORTS = Object.freeze(["low", "medium", "high"] as const);
 export const ROUTINE_WHEN = Object.freeze([
 	"every",
@@ -161,8 +176,6 @@ const DATA_CHANGE_DB = /^[a-z][a-z0-9_-]{0,63}$/;
 const DATA_CHANGE_TABLE = /^[a-z][a-z0-9_]{0,63}$/;
 const CHECK_PROBE_URL = /^https:\/\/[^/@\s\u0000-\u001f\u007f]+(?:\/[^\s\u0000-\u001f\u007f]*)?$/;
 
-/** A human task's statuses: the agent sets open, accepted, returned and cancelled; the person done
- * and declined (H2). */
 export const HUMAN_TASK_STATUSES = Object.freeze([
 	"open",
 	"done",
@@ -171,18 +184,11 @@ export const HUMAN_TASK_STATUSES = Object.freeze([
 	"declined",
 	"cancelled",
 ] as const);
-/** A website account's statuses (A1): opening and not yet verified, connected, waiting for a
- * step only a person can do, or broken. */
 export const WEBSITE_STATUSES = Object.freeze(["pending", "connected", "needs_person", "broken"] as const);
-/** How a website account's second step reaches the company. */
 export const WEBSITE_TWO_STEP = Object.freeze(["none", "authenticator", "email", "sms"] as const);
-/** A website's host as the vault keeps it (SQL `qorpera_company_account_host_valid`): lowercase
- * labels of 1–63 letters, digits and inner hyphens, at least two, at most 253 characters. */
 const WEBSITE_HOST = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
 
-/** What counts as a human task's proof. */
 export const HUMAN_TASK_PROOF = Object.freeze(["photo", "file", "signature", "note"] as const);
-/** The kind of step a website demands of a person (A1, company accounts). */
 export const HUMAN_TASK_STEPS = Object.freeze([
 	"sign_in",
 	"captcha",
@@ -192,8 +198,6 @@ export const HUMAN_TASK_STEPS = Object.freeze([
 	"create_account",
 	"other",
 ] as const);
-/** Where a contact's task may not point `files`: the company's people, other tasks, accounts and
- * rules are not for outside readers. Compared on the path's key. */
 export const HUMAN_TASK_CONTACT_REFUSED_ROOTS = Object.freeze([
 	osPath("agents"),
 	osPath("contacts"),
@@ -202,25 +206,21 @@ export const HUMAN_TASK_CONTACT_REFUSED_ROOTS = Object.freeze([
 	osPath("rules"),
 	"hooks",
 ] as const);
+const HUMAN_TASK_CONTACT_REFUSED_PREFIXES = HUMAN_TASK_CONTACT_REFUSED_ROOTS.map((root) => `${companyPathKey(root)}/`);
+const NETWORK_RULES_RELATIVE = osRelative(companyPathKey(NETWORK_RULES_PATH));
+const EMPTY_STATE_PATH = { agent: null, group: null, name: null, todo: null, worker: null } as const;
 
-/** A figure clients offer, or a retired one a saved agent.md still names (clients draw its replacement). */
 export type AgentFigure = StaffCharacterId | RetiredStaffCharacterId;
 export type AgentModel = (typeof AGENT_MODELS)[number];
 export type CompanyStateEffort = (typeof COMPANY_STATE_EFFORTS)[number];
-export type RoutineDay = (typeof DAYS)[number];
 
 export interface VisionFile {
 	readonly kind: "vision";
-	/** The company's name: the first line, `# <name>`. */
 	readonly name: string;
 }
 
-/** Where the company's reading of itself lives, next to the vision (Jonas, 14 November 2026: "It should feel like
- * the company is conscious almost"). The Co-Founder writes it; it is not seeded and a member may delete it. */
 export const READING_PATH = osPath("vision/reading.md");
-/** The whole reading, in UTF-8 bytes: it is rewritten whole each time and every agent gets it at every run. */
 export const READING_FILE_MAX_BYTES = 4096;
-/** The emblems a thing of the reading is drawn with: a platform set, one per thing; the web draws them. */
 export const READING_SHAPES = Object.freeze([
 	"board",
 	"box",
@@ -248,9 +248,7 @@ export const READING_SHAPES = Object.freeze([
 	"wrench",
 	"blob",
 ] as const);
-/** What happened to an agent's role, as a line of `## Changed` says it. */
 export const READING_CHANGES = Object.freeze(["joined", "ended", "changed"] as const);
-/** The reading's bounds: texts in UTF-8 bytes, lists in entries. */
 export const READING_LIMITS = Object.freeze({
 	sentence: 200,
 	line: 200,
@@ -266,50 +264,33 @@ export const READING_LIMITS = Object.freeze({
 	notes: 5,
 	note: 160,
 });
-/** The one entry of a thing's `waits_for` that stands for every founder. */
 export const READING_FOUNDERS = "founders";
 
 export type ReadingShape = (typeof READING_SHAPES)[number];
 
-/** One thing of the company as the reading sees it: a `## <name>` section of `key: value` lines. */
 export interface ReadingThing {
-	/** Lowercase letters, digits and single hyphens, unique in the file, at most 32 bytes. */
 	readonly key: string;
-	/** What a member reads under the shape: one line, at most 40 bytes. */
 	readonly name: string;
 	readonly shape: ReadingShape;
-	/** A whole number from 0 to 100: how much is known or built. */
 	readonly full: number;
-	/** A few words, one line, at most 40 bytes. */
 	readonly state: string;
-	/** Agent handles (their folder names under QorperaOS/agents), 0 to 8, each once. */
 	readonly agents: readonly string[];
-	/** Member user ids, or the single word "founders"; 0 to 4. */
 	readonly waitsFor: readonly string[];
 }
 
-/** One line of `## Changed`: `- <agent> joined|ended|changed: <line>`. */
 export interface ReadingChange {
 	readonly agent: string;
 	readonly what: (typeof READING_CHANGES)[number];
-	/** At most 120 bytes. */
 	readonly line: string;
 }
 
-/** `QorperaOS/vision/reading.md`: the company's reading of itself. */
 export interface ReadingFile {
 	readonly kind: "reading";
-	/** The company's own sentence: the first line, `# <sentence>`, at most 200 bytes. */
 	readonly sentence: string;
-	/** One short line under it, at most 200 bytes, or null. */
 	readonly line: string | null;
-	/** The key of the thing the company attends to now. */
 	readonly attention: string;
-	/** 3 to 7, in the file's order. */
 	readonly things: readonly ReadingThing[];
-	/** 0 to 6. */
 	readonly changes: readonly ReadingChange[];
-	/** 0 to 5 lines of `## Notes`, each at most 160 bytes. */
 	readonly notes: readonly string[];
 }
 
@@ -324,7 +305,6 @@ export interface AgentFile {
 	readonly figure: AgentFigure | null;
 	readonly model: AgentModel | null;
 	readonly effort: CompanyStateEffort | null;
-	/** The body, trimmed: the agent's job, how it works and its voice. */
 	readonly instructions: string;
 }
 
@@ -333,12 +313,8 @@ export interface SectionsFile {
 	readonly sections: readonly {
 		readonly name: string;
 		readonly line: number;
-		/** Agents and group chats, in order, by id. */
 		readonly members: readonly { readonly id: string; readonly line: number }[];
 	}[];
-	/** The agents and group chats in no section that the file orders: the id lines before the first section, in order
-	 * (20260930519000). Absent when there are none, so a file without them parses as it always did. Anyone listed
-	 * nowhere is in no section too, after these. */
 	readonly unassigned?: readonly { readonly id: string; readonly line: number }[];
 }
 
@@ -346,7 +322,6 @@ export interface GroupFile {
 	readonly kind: "group";
 	readonly id: string;
 	readonly name: string;
-	/** Absent (null) shows "Group chat"; an empty subtitle shows nothing. */
 	readonly subtitle: string | null;
 	readonly agents: readonly string[];
 	readonly people: readonly string[];
@@ -358,24 +333,16 @@ export interface ConnectionFile {
 	readonly id: string;
 	readonly service: string;
 	readonly account: string;
-	/** `pending` and `needs_person` only for a website account (A1). */
 	readonly status: "connected" | "broken" | "pending" | "needs_person";
 	readonly actions: readonly string[];
 	readonly connectedBy: string;
 	readonly connectedAt: string;
-	/** A website account (`service: website`, A1) only: the site's host, shown and never used to
-	 * fill a secret; the account's two-step method; and the todo it was opened for, if an agent
-	 * opened it. Other connections have none of the three keys, so their parse keeps its shape. */
 	readonly site?: string;
 	readonly twoStep?: (typeof WEBSITE_TWO_STEP)[number];
 	readonly openedFor?: string | null;
-	/** The body, trimmed: what the account is for, written by the company. */
 	readonly purpose: string;
 }
 
-/** A hook's connection file, `QorperaOS/connections/hook-<name>.md` (folder core C4, E1). Its settings are the
- * platform's, kept in line with the hook (the database stays the authority, and never writes the hook's address or a
- * secret here); its body is the company's: what the hook is for. */
 export interface HookFile {
 	readonly kind: "hook";
 	readonly id: string;
@@ -389,8 +356,6 @@ export interface HookFile {
 	readonly purpose: string;
 }
 
-/** A mailbox's connection file, `QorperaOS/connections/mailbox-<name>.md` (E1): the platform's settings, the company's
- * body. */
 export interface MailboxFile {
 	readonly kind: "mailbox";
 	readonly id: string;
@@ -407,7 +372,6 @@ export interface RuleFile {
 	readonly kind: "rule";
 	readonly id: string;
 	readonly outcome: "ask-first" | "allow";
-	/** How "When an agent wants to …" ends, as today's rule text. */
 	readonly text: string;
 }
 
@@ -443,11 +407,8 @@ export type RoutineTrigger =
 			readonly days: readonly RoutineDay[] | null;
 			readonly months: readonly number[] | null;
 	  }
-	/** A dynamic routine's next run. `after`, when present, is the path of a todo or a human task: the run comes as soon
-	 * as nothing open is left there (done, cancelled, declined or deleted), and at `at` at the latest. */
 	| { readonly when: "once"; readonly at: string; readonly after?: string }
 	| { readonly when: "file-change"; readonly watch: string; readonly match: "exact" | "subtree" }
-	/** A delivery to one of the company's hooks or mailboxes (E2): `only` keeps the listed event types. */
 	| { readonly when: "event"; readonly hook: string; readonly only: readonly string[] | null }
 	| {
 			readonly when: "code-change";
@@ -477,7 +438,6 @@ export interface RoutineFile {
 	readonly effort: CompanyStateEffort;
 	readonly reply: "optional" | "required" | "silent";
 	readonly conclusion: string | null;
-	/** The body, trimmed: what to do each time. */
 	readonly instructions: string;
 }
 
@@ -487,7 +447,6 @@ export interface TodoFile {
 	readonly title: string;
 	readonly status: "open" | "blocked" | "done" | "cancelled";
 	readonly requestedBy: string | null;
-	/** The body, trimmed: what to do and what done looks like. */
 	readonly detail: string;
 }
 
@@ -501,10 +460,8 @@ export interface WorkerBriefFile {
 	readonly access: "read" | "write";
 	readonly revival: "each" | "batch";
 	readonly dispatchedAt: string;
-	/** How many follow-ups the worker has had; the body keeps the latest (F2-5b). */
 	readonly followUps: number;
 	readonly followedUpAt: string | null;
-	/** The body's sections ({@link WORKER_BRIEF_SECTIONS}), trimmed. */
 	readonly goal: string;
 	readonly doneWhen: string;
 	readonly context: string | null;
@@ -522,13 +479,11 @@ export interface WorkerResultsFile {
 	readonly reportedAt: string;
 	readonly decision: "accepted" | "rejected" | null;
 	readonly note: string | null;
-	/** The body: the summary, then `## Needs` (exactly when blocked) and `## Files` (F2-5b). */
 	readonly summary: string;
 	readonly needs: string | null;
 	readonly files: readonly string[];
 }
 
-/** One step of a human task's checklist: its line in the file, its text and whether it is ticked. */
 export interface HumanTaskStep {
 	readonly line: number;
 	readonly text: string;
@@ -540,28 +495,20 @@ export interface HumanTaskFile {
 	readonly id: string;
 	readonly title: string;
 	readonly status: (typeof HUMAN_TASK_STATUSES)[number];
-	/** Exactly one of the two: the member it is for, or the contact (a contact file's id). */
 	readonly member: string | null;
 	readonly contact: string | null;
-	/** The asking agent's id. */
 	readonly from: string;
-	/** The id of the asking agent's todo that waits on the task. */
 	readonly todo: string | null;
 	readonly due: string;
 	readonly minutes: number | null;
 	readonly proof: readonly (typeof HUMAN_TASK_PROOF)[number][];
-	/** Company-folder paths of files the person needs, as written. */
 	readonly files: readonly string[];
 	readonly reason: string | null;
-	/** The label of the one secret the person enters; its value goes to the vault. */
 	readonly secret: string | null;
 	readonly secretState: "asked" | "saved" | null;
-	/** The id of the QorperaOS/connections/ file the step is for. */
 	readonly connection: string | null;
 	readonly step: (typeof HUMAN_TASK_STEPS)[number] | null;
-	/** The body, trimmed: why, the steps and what done looks like. */
 	readonly instructions: string;
-	/** The checklist of the body's `## Steps` section. */
 	readonly steps: readonly HumanTaskStep[];
 }
 
@@ -572,9 +519,7 @@ export interface ContactFile {
 	readonly organization: string | null;
 	readonly email: string | null;
 	readonly phone: string | null;
-	/** What the contact may be asked to do. */
 	readonly asks: readonly string[];
-	/** The body, trimmed: notes, then `## History` lines; "" when there is none. */
 	readonly notes: string;
 }
 
@@ -602,17 +547,11 @@ export type CompanyStateFile =
 	| MemoryRunFile
 	| MemoryTreeFile;
 
-/** Where a structured file sits: its kind and the names its path carries, as keys. */
 export interface CompanyStatePath {
 	readonly kind: CompanyStateFileKind;
-	/** The agent's folder name, for files inside `QorperaOS/agents/<handle>/`. */
 	readonly agent: string | null;
-	/** The group's folder name, for `group.md`. */
 	readonly group: string | null;
-	/** The file's own name without `.md`: routine, todo, rule, connection, human-task and contact files. An
-	 * interface's or a table's folder name for their files. */
 	readonly name: string | null;
-	/** The todo and worker folder names, for a worker's brief and results. */
 	readonly todo: string | null;
 	readonly worker: string | null;
 }
@@ -621,53 +560,54 @@ export type CompanyStateFileResult =
 	| { readonly ok: true; readonly path: CompanyStatePath; readonly file: CompanyStateFile }
 	| { readonly ok: false; readonly path: CompanyStatePath; readonly problems: readonly CompanyStateProblem[] };
 
-/** The kind of structured file a path holds, or null for an ordinary file. Kinds are decided
- * on the path's key, as the folder decides which entry a path is; the names as written are
- * checked by {@link parseCompanyStateFile}. Every structured file is under QorperaOS/. */
 export function companyStatePath(path: string): CompanyStatePath | null {
-	const below = osRelative(companyPathKey(path));
+	const key = companyPathKey(path);
+	const below = osRelative(key);
 	if (below === null) return null;
 	const parts = below.split("/");
-	const none = { agent: null, group: null, name: null, todo: null, worker: null };
 	const stem = (part: string | undefined) => (part?.endsWith(".md") ? part.slice(0, -3) : null);
 	const [a, b, c, d, e, f] = parts;
-	const memory = memoryRunFilePath(path);
-	if (memory) return { ...none, kind: memory.kind, agent: memory.agent, group: memory.group };
-	const tree = memoryTreeFilePath(path);
-	if (tree) return { ...none, kind: tree.kind, agent: tree.agent, group: tree.group };
-	if (parts.length === 2 && a === "vision" && b === "vision.md") return { kind: "vision", ...none };
-	if (parts.length === 2 && a === "vision" && b === "reading.md") return { kind: "reading", ...none };
-	if (parts.length === 2 && a === "agents" && b === "sections.md") return { kind: "sections", ...none };
+	if (a === "agents" && parts.length >= 5) {
+		const memory = memoryRunFilePathFromKey(key);
+		if (memory) return { ...EMPTY_STATE_PATH, kind: memory.kind, agent: memory.agent, group: memory.group };
+		const tree = memoryTreeFilePathFromKey(key);
+		if (tree) return { ...EMPTY_STATE_PATH, kind: tree.kind, agent: tree.agent, group: tree.group };
+	}
+	if (parts.length === 2 && a === "vision" && b === "vision.md") return { kind: "vision", ...EMPTY_STATE_PATH };
+	if (parts.length === 2 && a === "vision" && b === "reading.md") return { kind: "reading", ...EMPTY_STATE_PATH };
+	if (parts.length === 2 && a === "agents" && b === "sections.md") return { kind: "sections", ...EMPTY_STATE_PATH };
 	if (parts.length === 2 && a === "connections" && stem(b) !== null) {
-		// A hook's and a mailbox's files take their prefixes before a vault connection's (E1).
 		const name = stem(b) as string;
 		const kind = name.startsWith("hook-") ? "hook" : name.startsWith("mailbox-") ? "mailbox" : "connection";
-		return { kind, ...none, name };
+		return { kind, ...EMPTY_STATE_PATH, name };
 	}
-	if (parts.length === 2 && a === "rules" && stem(b) !== null) return { kind: "rule", ...none, name: stem(b) };
-	// Not a review rule: the network rules have their own format and parser (E8).
-	if (below === osRelative(companyPathKey(NETWORK_RULES_PATH))) return { kind: "network-rules", ...none };
+	if (parts.length === 2 && a === "rules" && stem(b) !== null)
+		return { kind: "rule", ...EMPTY_STATE_PATH, name: stem(b) };
+	if (below === NETWORK_RULES_RELATIVE) return { kind: "network-rules", ...EMPTY_STATE_PATH };
 	if (parts.length === 2 && a === "human-tasks" && stem(b) !== null)
-		return { kind: "human-task", ...none, name: stem(b) };
-	if (parts.length === 2 && a === "contacts" && stem(b) !== null) return { kind: "contact", ...none, name: stem(b) };
-	// Interfaces and tables, by the path's shape alone (P16): a badly named folder's file is still checked, and refused.
-	if (parts.length === 2 && a === "interfaces" && b === "order.md") return { kind: "interface-order", ...none };
+		return { kind: "human-task", ...EMPTY_STATE_PATH, name: stem(b) };
+	if (parts.length === 2 && a === "contacts" && stem(b) !== null)
+		return { kind: "contact", ...EMPTY_STATE_PATH, name: stem(b) };
+	if (parts.length === 2 && a === "interfaces" && b === "order.md")
+		return { kind: "interface-order", ...EMPTY_STATE_PATH };
 	if (parts.length === 3 && a === "interfaces" && b && c === "interface.toml")
-		return { kind: "interface", ...none, name: b };
-	if (parts.length === 3 && a === "tables" && b && c === "table.toml") return { kind: "table", ...none, name: b };
-	if (parts.length === 3 && a === "tables" && b && c === "rows.csv") return { kind: "table-rows", ...none, name: b };
+		return { kind: "interface", ...EMPTY_STATE_PATH, name: b };
+	if (parts.length === 3 && a === "tables" && b && c === "table.toml")
+		return { kind: "table", ...EMPTY_STATE_PATH, name: b };
+	if (parts.length === 3 && a === "tables" && b && c === "rows.csv")
+		return { kind: "table-rows", ...EMPTY_STATE_PATH, name: b };
 	if (a !== "agents" || b === undefined || b === "sections.md") return null;
 	if (b === "groups")
-		return parts.length === 4 && d === "group.md" ? { kind: "group", ...none, group: c ?? null } : null;
-	if (parts.length === 3 && c === "agent.md") return { kind: "agent", ...none, agent: b };
+		return parts.length === 4 && d === "group.md" ? { kind: "group", ...EMPTY_STATE_PATH, group: c ?? null } : null;
+	if (parts.length === 3 && c === "agent.md") return { kind: "agent", ...EMPTY_STATE_PATH, agent: b };
 	if (parts.length === 4 && c === "routines" && stem(d) !== null)
-		return { kind: "routine", ...none, agent: b, name: stem(d) };
+		return { kind: "routine", ...EMPTY_STATE_PATH, agent: b, name: stem(d) };
 	if (parts.length === 4 && c === "todos" && stem(d) !== null)
-		return { kind: "todo", ...none, agent: b, name: stem(d) };
+		return { kind: "todo", ...EMPTY_STATE_PATH, agent: b, name: stem(d) };
 	if (parts.length === 6 && c === "todos" && (f === "brief.md" || f === "results.md"))
 		return {
 			kind: f === "brief.md" ? "worker-brief" : "worker-results",
-			...none,
+			...EMPTY_STATE_PATH,
 			agent: b,
 			todo: d ?? null,
 			worker: e ?? null,
@@ -675,7 +615,6 @@ export function companyStatePath(path: string): CompanyStatePath | null {
 	return null;
 }
 
-/** Whether a folder or file name follows the naming rule of contract 5.6. */
 export function isCompanyStateName(value: string): boolean {
 	return value.length <= COMPANY_STATE_NAME_MAX_CHARS && NAME.test(value);
 }
@@ -693,9 +632,6 @@ const PLAIN_LATIN: Readonly<Record<string, string>> = {
 	ı: "i",
 };
 
-/** A folder or file name made from a display name (contract 5.6): plain-Latin lowercase
- * letters, digits and hyphens. Empty when nothing is left; the caller then uses its
- * fallback ("agent", "group") and numbers a taken name with {@link freeCompanyStateName}. */
 export function companyStateName(display: string): string {
 	const latin = [...display.normalize("NFC").toLowerCase()]
 		.map((character) => PLAIN_LATIN[character] ?? character)
@@ -710,11 +646,8 @@ export function companyStateName(display: string): string {
 	return words.slice(0, COMPANY_STATE_NAME_MAX_CHARS).replace(/-$/, "");
 }
 
-/** Folder names under `QorperaOS/agents/` that no agent may take (contract 5.6). */
 export const COMPANY_STATE_RESERVED_AGENT_NAMES = Object.freeze(["groups"] as const);
 
-/** The first free name: the name itself, then -2, -3 and so on. `taken` holds lowercase names,
- * reserved ones included. */
 export function freeCompanyStateName(display: string, fallback: string, taken: ReadonlySet<string>): string {
 	const base = companyStateName(display) || fallback;
 	if (!taken.has(base)) return base;
@@ -725,571 +658,14 @@ export function freeCompanyStateName(display: string, fallback: string, taken: R
 	}
 }
 
-/** A fresh id for a new file. Kept out of parse results, which must be the same for the same
- * bytes; a place that shows a missing-id problem may offer one. */
 export function newCompanyStateId(): string {
 	return globalThis.crypto.randomUUID();
 }
 
-/** An instant in the one form the platform compares: seconds always, and a fraction only when
- * it is not zero, without trailing zeros. Null when it is not a valid UTC instant. */
-export function canonicalCompanyStateInstant(text: string): string | null {
-	const match = INSTANT.exec(text);
-	if (!match) return null;
-	const [, year, month, day, hour, minute, second = "00", fraction = ""] = match;
-	if (year === "0000") return null;
-	// setUTCFullYear keeps years below 100 as written, which Date.UTC would move to the 1900s.
-	const date = new Date(0);
-	date.setUTCFullYear(Number(year), Number(month) - 1, Number(day));
-	date.setUTCHours(Number(hour), Number(minute), Number(second));
-	if (
-		date.getUTCFullYear() !== Number(year) ||
-		date.getUTCMonth() !== Number(month) - 1 ||
-		date.getUTCDate() !== Number(day) ||
-		date.getUTCHours() !== Number(hour) ||
-		date.getUTCMinutes() !== Number(minute) ||
-		Number(second) > 59
-	)
-		return null;
-	const kept = fraction.replace(/0+$/, "");
-	return `${year}-${month}-${day}T${hour}:${minute}:${second}${kept ? `.${kept}` : ""}Z`;
-}
+type StateProblems = ProblemBag<CompanyStateProblemCode>;
+type StateFields = FrontMatterFields<CompanyStateProblemCode>;
 
-/** A canonical instant as text that sorts in time order, to the microsecond. */
-function instantOrder(instant: string): string {
-	const [whole = "", fraction = ""] = instant.slice(0, -1).split(".");
-	return `${whole}.${fraction.padEnd(6, "0")}`;
-}
-
-/** Whether a time zone name has the shape of the platform's list (`pg_timezone_names`): each
- * part starts with a capital letter or a digit. The parser checks only this, so every engine
- * gives the same answer; the database then checks the exact name against its list. */
-export function isCompanyStateTimeZoneName(name: string): boolean {
-	return name.length <= 64 && /^[A-Z0-9][A-Za-z0-9_+-]*(?:\/[A-Z0-9][A-Za-z0-9_+-]*)*$/.test(name);
-}
-
-/** A hint for an editor: why this engine would not know a time zone name, or null. Engines
- * differ in their aliases, so the parser never uses it; the database's list decides. */
-export function companyStateTimeZoneProblem(name: string): string | null {
-	let known: string | null = null;
-	try {
-		known = new Intl.DateTimeFormat("en-US", { timeZone: name }).resolvedOptions().timeZone;
-	} catch {}
-	if (known && known !== name && known.toLowerCase() === name.toLowerCase()) return `write the time zone as ${known}`;
-	if (!isCompanyStateTimeZoneName(name)) return `unknown time zone "${name}"; use a name like Europe/Copenhagen`;
-	let resolved: string;
-	try {
-		resolved = new Intl.DateTimeFormat("en-US", { timeZone: name }).resolvedOptions().timeZone;
-	} catch {
-		return `unknown time zone "${name}"; use a name like Europe/Copenhagen`;
-	}
-	if (resolved !== name && resolved.toLowerCase() === name.toLowerCase()) return `write the time zone as ${resolved}`;
-	return null;
-}
-
-// ---------------------------------------------------------------------------------------------
-// Reading the settings block
-
-interface Value {
-	readonly line: number;
-	/** A single value, or a list. Both null: the key has no value and no items (YAML's null). */
-	readonly items: readonly Item[] | null;
-	readonly item: Item | null;
-}
-
-interface Item {
-	readonly text: string;
-	readonly quoted: boolean;
-	readonly line: number;
-}
-
-interface Split {
-	readonly front: ReadonlyMap<string, Value> | null;
-	/** The body as written. */
-	readonly body: string;
-	/** The body's first line number. */
-	readonly bodyLine: number;
-}
-
-/** Input quoted in a message, at most 100 characters. */
-function shown(text: string): string {
-	return [...text].length > 100 ? `${[...text].slice(0, 100).join("")}…` : text;
-}
-
-class Problems {
-	readonly list: CompanyStateProblem[] = [];
-	add(code: CompanyStateProblemCode, line: number | null, key: string | null, message: string): void {
-		this.list.push({ line, key: key === null ? null : shown(key), code, message });
-	}
-	has(key: string): boolean {
-		return this.list.some((problem) => problem.key === key);
-	}
-}
-
-/** A YAML 1.2 plain scalar the core schema reads as something other than text. */
-function ambiguousPlain(text: string): boolean {
-	return /^(?:~|null|Null|NULL|true|True|TRUE|false|False|FALSE|[-+]?(?:\.inf|\.Inf|\.INF)|\.nan|\.NaN|\.NAN|[-+]?[0-9]+|0o[0-7]+|0x[0-9a-fA-F]+|[-+]?(?:\.[0-9]+|[0-9]+(?:\.[0-9]*)?)(?:[eE][-+]?[0-9]+)?)$/.test(
-		text,
-	);
-}
-
-const ESCAPES: Readonly<Record<string, string>> = {
-	'"': '"',
-	"\\": "\\",
-	"/": "/",
-	b: "\b",
-	f: "\f",
-	n: "\n",
-	r: "\r",
-	t: "\t",
-};
-
-/** One scalar at the start of `rest`: double-quoted, single-quoted or plain. Returns the value
- * and what follows it, or a message. In a one-line list a plain scalar stops at `,` or `]`
- * and holds no flow indicator, as YAML reads it there. */
-function scalar(rest: string, inList: boolean): { item: Omit<Item, "line">; after: string } | string {
-	if (rest.startsWith('"')) {
-		let text = "";
-		for (let index = 1; index < rest.length; index++) {
-			const character = rest[index] ?? "";
-			if (character === '"') return { item: { text, quoted: true }, after: rest.slice(index + 1) };
-			if (character !== "\\") {
-				text += character;
-				continue;
-			}
-			const code = rest[++index] ?? "";
-			if (ESCAPES[code] !== undefined) {
-				text += ESCAPES[code];
-				continue;
-			}
-			const hex = code === "u" ? rest.slice(index + 1, index + 5) : "";
-			if (!/^[0-9a-fA-F]{4}$/.test(hex)) return `the escape \\${code} is not supported here`;
-			const unit = Number.parseInt(hex, 16);
-			index += 4;
-			if (unit >= 0xdc00 && unit <= 0xdfff) return "a \\u escape is half of a character";
-			if (unit >= 0xd800 && unit <= 0xdbff) {
-				const low = /^\\u([0-9a-fA-F]{4})/.exec(rest.slice(index + 1));
-				const second = low ? Number.parseInt(low[1] ?? "", 16) : 0;
-				if (second < 0xdc00 || second > 0xdfff) return "a \\u escape is half of a character";
-				text += String.fromCharCode(unit, second);
-				index += 6;
-				continue;
-			}
-			text += String.fromCharCode(unit);
-		}
-		return "a double quote is not closed on its line";
-	}
-	if (rest.startsWith("'")) {
-		let text = "";
-		for (let index = 1; index < rest.length; index++) {
-			if (rest[index] !== "'") text += rest[index];
-			else if (rest[index + 1] === "'") text += rest[index++];
-			else return { item: { text, quoted: true }, after: rest.slice(index + 1) };
-		}
-		return "a single quote is not closed on its line";
-	}
-	if (/^[[\]{},#&*!|>%@`]/.test(rest) || /^[-?:](?:\s|$)/.test(rest))
-		return "a value cannot start with this character; put it in double quotes";
-	const stop = inList ? /(?: #|[,\]])/ : / #/;
-	const end = rest.search(stop);
-	const raw = trimSpaces(end < 0 ? rest : rest.slice(0, end), false);
-	if (/: |:$/.test(raw)) return 'a value with ": " in it goes in double quotes';
-	if (inList && /[[{}]/.test(raw)) return "a list item with [, { or } in it goes in double quotes";
-	return { item: { text: raw, quoted: false }, after: end < 0 ? "" : rest.slice(end) };
-}
-
-/** A value after `key:` on its line: a scalar or a one-line list, then an optional note. */
-function lineValue(rest: string, line: number): Value | string {
-	if (rest.startsWith("[")) {
-		const items: Item[] = [];
-		let after = rest.slice(1).replace(/^ +/, "");
-		if (after.startsWith("]")) after = after.slice(1);
-		else
-			for (;;) {
-				const parsed = scalar(after, true);
-				if (typeof parsed === "string") return parsed;
-				if (!parsed.item.quoted && !parsed.item.text) return "a list item is empty";
-				items.push({ ...parsed.item, line });
-				after = parsed.after.replace(/^ +/, "");
-				if (after.startsWith(",")) {
-					after = after.slice(1).replace(/^ +/, "");
-					continue;
-				}
-				if (after.startsWith("]")) {
-					after = after.slice(1);
-					break;
-				}
-				return "a list on one line must end with ]";
-			}
-		if (!/^ *$/.test(after) && !/^ +#/.test(after)) return "unexpected text after the list";
-		return { line, items, item: null };
-	}
-	const parsed = scalar(rest, false);
-	if (typeof parsed === "string") return parsed;
-	if (!/^ *$/.test(parsed.after) && !/^ +#/.test(parsed.after)) return "unexpected text after the value";
-	return { line, items: null, item: { ...parsed.item, line } };
-}
-
-interface OpenList {
-	readonly key: string;
-	readonly line: number;
-	readonly items: Item[];
-	indent: number | null;
-}
-
-/** Splits a file into its settings block and body. Front matter is required when `front`. */
-function split(text: string, front: boolean, problems: Problems): Split | null {
-	const lines = text.split("\n").map((line) => (line.endsWith("\r") ? line.slice(0, -1) : line));
-	if (!front) return { front: null, body: text, bodyLine: 1 };
-	if (lines[0] !== "---") {
-		problems.add("front_matter", 1, null, "the file must start with a line of three dashes (---) and its settings");
-		return null;
-	}
-	const close = lines.findIndex((line, index) => index > 0 && line === "---");
-	if (close < 0) {
-		problems.add("front_matter", 1, null, "the settings have no closing line of three dashes (---)");
-		return null;
-	}
-	const values = new Map<string, Value>();
-	let open: OpenList | null = null;
-	const finish = () => {
-		if (open) values.set(open.key, { line: open.line, items: open.items.length ? open.items : null, item: null });
-		open = null;
-	};
-	for (let index = 1; index < close; index++) {
-		const line = lines[index] ?? "";
-		const number = index + 1;
-		if (line.includes("\t")) {
-			problems.add("syntax", number, null, "tabs are not allowed in the settings; use spaces");
-			continue;
-		}
-		if (LINE_SEPARATOR.test(line) || SETTINGS_CONTROL.test(line)) {
-			problems.add("syntax", number, null, "control and line separator characters are not allowed in the settings");
-			continue;
-		}
-		if (/^ *$/.test(line) || /^ *#/.test(line)) continue;
-		const item = /^( *)-(?: (.*))?$/.exec(line);
-		if (item) {
-			const current: OpenList | null = open;
-			if (!current) {
-				problems.add("syntax", number, null, "a list item must follow a setting that has no value on its line");
-				continue;
-			}
-			const indent = item[1]?.length ?? 0;
-			if (current.indent !== null && indent !== current.indent) {
-				problems.add("syntax", number, current.key, "list items must line up under the first one");
-				continue;
-			}
-			current.indent = indent;
-			const parsed = scalar((item[2] ?? "").replace(/^ +/, ""), false);
-			if (typeof parsed === "string") problems.add("syntax", number, current.key, parsed);
-			else if (!/^ *$/.test(parsed.after) && !/^ +#/.test(parsed.after))
-				problems.add("syntax", number, current.key, "unexpected text after the list item");
-			else if (!parsed.item.quoted && !parsed.item.text)
-				problems.add("syntax", number, current.key, "a list item is empty");
-			else current.items.push({ ...parsed.item, line: number });
-			continue;
-		}
-		finish();
-		const match = /^([^\s:#][^:]*):(?: (.*))?$/.exec(line);
-		if (!match) {
-			problems.add("syntax", number, null, 'each setting is one line, "name: value"');
-			continue;
-		}
-		const key = match[1] ?? "";
-		if (!KEY.test(key)) {
-			problems.add("syntax", number, key, `"${shown(key)}" is not a setting name`);
-			continue;
-		}
-		if (values.has(key)) {
-			problems.add("duplicate_key", number, key, `${shown(key)} is set twice`);
-			continue;
-		}
-		const rest = trimSpaces(match[2] ?? "");
-		if (!rest || rest.startsWith("#")) {
-			open = { key, line: number, items: [], indent: null };
-			continue;
-		}
-		const value = lineValue(rest, number);
-		if (typeof value === "string") problems.add("syntax", number, key, value);
-		else values.set(key, value);
-	}
-	finish();
-	const after = lines.slice(close + 1).join("\n");
-	return { front: values, body: after, bodyLine: close + 2 };
-}
-
-// ---------------------------------------------------------------------------------------------
-// Checking settings
-
-interface TextLimits {
-	readonly min?: number;
-	/** Count UTF-8 bytes, as the database does for this field, instead of characters. */
-	readonly bytes?: boolean;
-}
-
-class Fields {
-	readonly used = new Set<string>();
-	readonly values: ReadonlyMap<string, Value>;
-	readonly problems: Problems;
-	constructor(values: ReadonlyMap<string, Value>, problems: Problems) {
-		this.values = values;
-		this.problems = problems;
-	}
-
-	/** Whether the key is present; marks it as allowed. */
-	has(key: string): boolean {
-		this.used.add(key);
-		return this.values.has(key);
-	}
-
-	line(key: string): number | null {
-		return this.values.get(key)?.line ?? null;
-	}
-
-	private one(key: string, required: boolean): Item | null {
-		this.used.add(key);
-		const value = this.values.get(key);
-		if (!value) {
-			if (required) this.problems.add("missing", null, key, `${key} is required`);
-			return null;
-		}
-		if (!value.item) {
-			if (!value.items?.length)
-				this.problems.add("missing", value.line, key, `${key} is empty; give it a value or remove the line`);
-			else this.problems.add("value", value.line, key, `${key} takes one value, not a list`);
-			return null;
-		}
-		return value.item;
-	}
-
-	text(key: string, required: boolean, max: number, limits: TextLimits = {}): string | null {
-		const item = this.one(key, required);
-		if (!item) return null;
-		const text = item.text;
-		const min = limits.min ?? 1;
-		if (!item.quoted && ambiguousPlain(text)) {
-			this.problems.add("quote", item.line, key, `put the value of ${key} in double quotes`);
-			return null;
-		}
-		if (NOT_ONE_LINE.test(text)) {
-			this.problems.add("value", item.line, key, `${key} must be one line of text, without tabs`);
-			return null;
-		}
-		if (text !== text.trim()) {
-			this.problems.add("value", item.line, key, `remove the spaces at the start or end of ${key}`);
-			return null;
-		}
-		const size = limits.bytes ? encoder.encode(text).byteLength : [...text].length;
-		if (size < min || size > max) {
-			const unit = limits.bytes ? "bytes" : "characters";
-			this.problems.add("value", item.line, key, !text ? `${key} is empty` : `${key} must be ${min}–${max} ${unit}`);
-			return null;
-		}
-		return text;
-	}
-
-	/** `alsoRead` holds values a saved file may still carry; a refusal names only `allowed`. */
-	choice<const T extends string, const R extends string = never>(
-		key: string,
-		required: boolean,
-		allowed: readonly T[],
-		alsoRead: readonly R[] = [],
-	): T | R | null {
-		const item = this.one(key, required);
-		if (!item) return null;
-		if ([...allowed, ...alsoRead].includes(item.text as T | R)) return item.text as T | R;
-		this.problems.add(
-			"value",
-			item.line,
-			key,
-			`${key} must be one of: ${allowed.join(", ")} (found "${shown(item.text)}")`,
-		);
-		return null;
-	}
-
-	id(key: string, required: boolean): string | null {
-		const item = this.one(key, required);
-		if (!item) return null;
-		if (UUID.test(item.text)) return item.text;
-		this.problems.add(
-			"value",
-			item.line,
-			key,
-			UUID_ANY_CASE.test(item.text) ? `${key} must be written in lowercase` : `${key} must be an id`,
-		);
-		return null;
-	}
-
-	whole(key: string, required: boolean, min: number, max: number): number | null {
-		const item = this.one(key, required);
-		if (!item) return null;
-		const number = !item.quoted && /^[0-9]{1,9}$/.test(item.text) ? Number(item.text) : Number.NaN;
-		if (Number.isInteger(number) && number >= min && number <= max) return number;
-		this.problems.add("value", item.line, key, `${key} must be a whole number from ${min} to ${max}, without quotes`);
-		return null;
-	}
-
-	instant(key: string, required: boolean): string | null {
-		const item = this.one(key, required);
-		if (!item) return null;
-		const instant = canonicalCompanyStateInstant(item.text);
-		if (instant) return instant;
-		this.problems.add("value", item.line, key, `${key} must be a UTC time like 2026-09-30T07:00:00Z`);
-		return null;
-	}
-
-	clock(key: string, required: boolean): string | null {
-		const item = this.one(key, required);
-		if (!item) return null;
-		if (CLOCK.test(item.text)) return item.text;
-		this.problems.add("value", item.line, key, `${key} must be a time of day like "08:00"`);
-		return null;
-	}
-
-	timeZone(key: string, required: boolean): string | null {
-		const item = this.one(key, required);
-		if (!item) return null;
-		if (isCompanyStateTimeZoneName(item.text)) return item.text;
-		this.problems.add(
-			"value",
-			item.line,
-			key,
-			`${key} is a time zone name like Europe/Copenhagen, written exactly so`,
-		);
-		return null;
-	}
-
-	/** A list; `null` when absent. An empty list is allowed only when `empty`. */
-	list(key: string, required: boolean, empty: boolean): Item[] | null {
-		this.used.add(key);
-		const value = this.values.get(key);
-		if (!value) {
-			if (required) this.problems.add("missing", null, key, `${key} is required`);
-			return null;
-		}
-		if (value.item) {
-			this.problems.add("value", value.line, key, `${key} is a list: [a, b] or one "- item" per line`);
-			return null;
-		}
-		if (!value.items) {
-			this.problems.add(
-				"missing",
-				value.line,
-				key,
-				empty
-					? `${key} has no items; write ${key}: [] for an empty list`
-					: `${key} has no items; give it one or remove the line`,
-			);
-			return null;
-		}
-		const items = [...value.items];
-		if (!items.length && !empty) {
-			this.problems.add(
-				"value",
-				value.line,
-				key,
-				`${key} needs at least one entry; remove the line to leave it out`,
-			);
-			return null;
-		}
-		return items;
-	}
-
-	ids(key: string, required: boolean, empty: boolean): string[] | null {
-		const items = this.list(key, required, empty);
-		if (!items) return items;
-		const ids: string[] = [];
-		const seen = new Set<string>();
-		for (const item of items) {
-			if (!UUID.test(item.text))
-				this.problems.add(
-					"value",
-					item.line,
-					key,
-					UUID_ANY_CASE.test(item.text)
-						? `ids in ${key} are written in lowercase`
-						: `each entry of ${key} must be an id`,
-				);
-			else if (seen.has(item.text))
-				this.problems.add("value", item.line, key, `${item.text} is listed twice in ${key}`);
-			else {
-				seen.add(item.text);
-				ids.push(item.text);
-			}
-		}
-		return ids;
-	}
-
-	days(key: string, required: boolean): RoutineDay[] | null {
-		const items = this.list(key, required, false);
-		if (!items) return null;
-		const chosen: RoutineDay[] = [];
-		for (const item of items) {
-			const day = item.text as RoutineDay;
-			if (!DAYS.includes(day))
-				this.problems.add("value", item.line, key, `days are ${DAYS.join(", ")} (found "${shown(item.text)}")`);
-			else if (chosen.includes(day)) this.problems.add("value", item.line, key, `${day} is listed twice`);
-			else chosen.push(day);
-		}
-		return chosen;
-	}
-
-	/** Refuses keys this kind does not use. */
-	close(kind: string): void {
-		const allowed = [...this.used].sort().join(", ");
-		for (const [key, value] of this.values)
-			if (!this.used.has(key))
-				this.problems.add(
-					"unknown_key",
-					value.line,
-					key,
-					`unknown setting "${shown(key)}" for ${kind}; allowed: ${allowed}`,
-				);
-	}
-}
-
-/** The body, trimmed as the index keeps it. */
-function body(split: Split, problems: Problems, what: string, required: boolean, maxBytes: number): string | null {
-	const text = split.body.trim();
-	if (required && !text) {
-		problems.add("body", split.bodyLine, null, `write ${what} below the second --- line`);
-		return null;
-	}
-	if (encoder.encode(text).byteLength > maxBytes) {
-		problems.add("body", split.bodyLine, null, `${what} is longer than ${maxBytes} bytes`);
-		return null;
-	}
-	return text;
-}
-
-/** An ATX heading's text: spaces trimmed, with an optional closing run of `#` removed
- * (CommonMark). Null when the raw text holds a control or line separator. Written without
- * regular expressions over the whole line, so a long line costs its length. */
-function headingText(rest: string): string | null {
-	if (NOT_ONE_LINE.test(rest)) return null;
-	let text = trimSpaces(rest);
-	let end = text.length;
-	while (end > 0 && text[end - 1] === "#") end--;
-	if (end === 0) return "";
-	if (end < text.length && text[end - 1] === " ") text = trimSpaces(text.slice(0, end));
-	return text;
-}
-
-/** Spaces (U+0020 only) trimmed from the end, and from the start unless `start` is false.
- * A loop, not a regular expression: ` +$` retries at every space of a long run. */
-function trimSpaces(text: string, start = true): string {
-	let from = 0;
-	let end = text.length;
-	if (start) while (from < end && text[from] === " ") from++;
-	while (end > from && text[end - 1] === " ") end--;
-	return text.slice(from, end);
-}
-
-// ---------------------------------------------------------------------------------------------
-// The kinds
-
-function vision(split: Split, problems: Problems): VisionFile | null {
+function vision(split: FrontMatterSplit, problems: StateProblems): VisionFile | null {
 	const lines = split.body.split("\n");
 	const index = lines.findIndex((line) => /[^ \t\r]/.test(line));
 	const first = index < 0 ? "" : (lines[index] ?? "").replace(/\r$/, "");
@@ -1299,24 +675,20 @@ function vision(split: Split, problems: Problems): VisionFile | null {
 		problems.add("body", index < 0 ? 1 : index + 1, null, "the first line must be # and the company's name");
 		return null;
 	}
-	if ([...name].length > 120) {
+	if (codePointLength(name) > 120) {
 		problems.add("body", index + 1, null, "the company's name must be at most 120 characters");
 		return null;
 	}
 	return { kind: "vision", name };
 }
 
-/** One line of text of at most `max` UTF-8 bytes, without controls, tabs or spaces at its ends. */
 function readingText(text: string, max: number): boolean {
 	return !!text && !NOT_ONE_LINE.test(text) && text === text.trim() && encoder.encode(text).byteLength <= max;
 }
 
 const READING_CHANGE_LINE = /^- ([^ ]+) ([a-z]+): (.*)$/;
 
-/** The reading (`QorperaOS/vision/reading.md`): `attention` in the settings; a body of `# <sentence>`, one short
- * line, one `## <name>` section of `key: value` lines per thing (read by the settings reader), then the `## Changed`
- * and `## Notes` lists. Everything a member reads under the picture is in the file, as a person would fix it. */
-function reading(split: Split, fields: Fields, problems: Problems): ReadingFile | null {
+function reading(split: FrontMatterSplit, fields: StateFields, problems: StateProblems): ReadingFile | null {
 	const limits = READING_LIMITS;
 	const attention = fields.text("attention", true, limits.key, { bytes: true });
 	fields.close("the reading");
@@ -1339,7 +711,6 @@ function reading(split: Split, fields: Fields, problems: Problems): ReadingFile 
 	lines.forEach((line, index) => {
 		if (index > first && isHeading(line)) headings.push(index);
 	});
-	// The short line: the one line of text between the sentence and the first section.
 	let line: string | null = null;
 	const leadEnd = headings[0] ?? lines.length;
 	for (let index = first + 1; first >= 0 && index < leadEnd; index++) {
@@ -1365,8 +736,6 @@ function reading(split: Split, fields: Fields, problems: Problems): ReadingFile 
 	const changes: ReadingChange[] = [];
 	const notes: string[] = [];
 	const lists = new Set<string>();
-	// The lines of the things' headings, the changes, the notes and the things' keys, so a count over its bound and a key
-	// used twice point at the first line too many.
 	const thingLines: number[] = [];
 	const changeLines: number[] = [];
 	const noteLines: number[] = [];
@@ -1454,7 +823,6 @@ function reading(split: Split, fields: Fields, problems: Problems): ReadingFile 
 			problems.add("value", keyLines[index] ?? null, "key", `two things have the key ${thing.key}`);
 		keys.add(thing.key);
 	});
-	// Checked once every thing reads, so a broken thing is not also named as missing.
 	if (attention !== null && things.length === sections && !keys.has(attention))
 		problems.add(
 			"value",
@@ -1466,22 +834,23 @@ function reading(split: Split, fields: Fields, problems: Problems): ReadingFile 
 	return { kind: "reading", sentence, line, attention, things, changes, notes };
 }
 
-/** A thing's `key: value` lines, read by the settings reader with the file's own line numbers. */
 function readingThing(
-	parts: Split,
-	problems: Problems,
+	parts: FrontMatterSplit,
+	problems: StateProblems,
 	heading: number,
 	section: readonly string[],
 ): (Omit<ReadingThing, "name"> & { readonly keyLine: number | null }) | null {
 	const limits = READING_LIMITS;
-	const local = new Problems();
+	const local: StateProblems = new ProblemBag();
 	const headingLine = parts.bodyLine + heading;
 	section.forEach((raw, index) => {
 		if (raw === "---") local.add("syntax", headingLine + 1 + index, null, "a thing's lines are key: value");
 	});
-	// Blank lines before the thing's lines keep each line's number in the file.
-	const text = `---\n${"\n".repeat(headingLine - 1)}${section.map((raw) => (raw === "---" ? "" : raw)).join("\n")}\n---\n`;
-	const fields = new Fields(split(text, true, local)?.front ?? new Map(), local);
+	const text = `---\n${section.map((raw) => (raw === "---" ? "" : raw)).join("\n")}\n---\n`;
+	const fields: StateFields = new FrontMatterFields(
+		splitFrontMatter(text, true, local, headingLine - 1)?.front ?? new Map(),
+		local,
+	);
 	const key = fields.text("key", true, limits.key, { bytes: true });
 	if (key !== null && !NAME.test(key))
 		local.add("value", fields.line("key"), "key", "key is lowercase letters a–z, digits and single hyphens");
@@ -1491,7 +860,7 @@ function readingThing(
 	const agents: string[] = [];
 	for (const item of fields.list("agents", false, true) ?? []) {
 		if (!isCompanyStateName(item.text))
-			local.add("value", item.line, "agents", `"${shown(item.text)}" is not an agent's folder name`);
+			local.add("value", item.line, "agents", `"${clipShownText(item.text)}" is not an agent's folder name`);
 		else if (agents.includes(item.text)) local.add("value", item.line, "agents", `${item.text} is listed twice`);
 		else agents.push(item.text);
 	}
@@ -1514,13 +883,12 @@ function readingThing(
 	else if (waitsFor.includes(READING_FOUNDERS) && waitsFor.length > 1)
 		local.add("value", fields.line("waits_for"), "waits_for", `${READING_FOUNDERS} stands alone in waits_for`);
 	fields.close("a thing of the reading");
-	// A problem without a line of its own points at the thing's heading.
 	for (const problem of local.list) problems.list.push({ ...problem, line: problem.line ?? headingLine });
 	if (local.list.length || key === null || shape === null || full === null || state === null) return null;
 	return { key, shape, full, state, agents, waitsFor, keyLine: fields.line("key") };
 }
 
-function agent(split: Split, fields: Fields, problems: Problems): AgentFile | null {
+function agent(split: FrontMatterSplit, fields: StateFields, problems: StateProblems): AgentFile | null {
 	const id = fields.id("id", true);
 	const name = fields.text("name", true, 160);
 	const role = fields.text("role", true, 320);
@@ -1535,7 +903,7 @@ function agent(split: Split, fields: Fields, problems: Problems): AgentFile | nu
 	);
 	const model = fields.choice("model", false, AGENT_MODELS);
 	const effort = fields.choice("effort", false, COMPANY_STATE_EFFORTS);
-	const instructions = body(split, problems, "the agent's instructions", true, 32768);
+	const instructions = bodyText(split, problems, "the agent's instructions", true, 32768);
 	if (instructions !== null && /[\u0001-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(instructions))
 		problems.add("body", split.bodyLine, null, "the agent's instructions hold a control character; remove it");
 	fields.close("an agent");
@@ -1543,7 +911,7 @@ function agent(split: Split, fields: Fields, problems: Problems): AgentFile | nu
 	return { kind: "agent", id, name, role, agentKind, status, colour, figure, model, effort, instructions };
 }
 
-function sections(split: Split, problems: Problems): SectionsFile | null {
+function sections(split: FrontMatterSplit, problems: StateProblems): SectionsFile | null {
 	const lines = split.body.split("\n");
 	const found: { name: string; line: number; members: { id: string; line: number }[] }[] = [];
 	const unassigned: { id: string; line: number }[] = [];
@@ -1558,10 +926,10 @@ function sections(split: Split, problems: Problems): SectionsFile | null {
 				return;
 			}
 			const name = headingText(line.slice(2)) ?? "";
-			if (!name || [...name].length > 60)
+			if (!name || codePointLength(name) > 60)
 				problems.add("value", number, null, "a section's name must be 1–60 characters, without tabs");
 			else if (names.has(name.toLowerCase()))
-				problems.add("value", number, null, `there are two sections named "${shown(name)}"`);
+				problems.add("value", number, null, `there are two sections named "${clipShownText(name)}"`);
 			names.add(name.toLowerCase());
 			found.push({ name, line: number, members: [] });
 			return;
@@ -1570,8 +938,6 @@ function sections(split: Split, problems: Problems): SectionsFile | null {
 		const section = found.at(-1);
 		const id = entry?.[1] ?? "";
 		if (!section) {
-			// Before the first section an id line orders the agents and group chats in no section; any other line is
-			// free text.
 			if (!UUID_ANY_CASE.test(id)) return;
 			if (!UUID.test(id)) problems.add("syntax", number, null, "ids are written in lowercase");
 			else if (ids.has(id)) problems.add("value", number, null, `${id} is listed twice`);
@@ -1597,7 +963,7 @@ function sections(split: Split, problems: Problems): SectionsFile | null {
 	return { kind: "sections", sections: found, ...(unassigned.length ? { unassigned } : {}) };
 }
 
-function group(split: Split, fields: Fields, problems: Problems): GroupFile | null {
+function group(split: FrontMatterSplit, fields: StateFields, problems: StateProblems): GroupFile | null {
 	const id = fields.id("id", true);
 	const name = fields.text("name", true, 256);
 	const subtitle = fields.has("subtitle") ? fields.text("subtitle", false, 256, { min: 0 }) : null;
@@ -1605,13 +971,13 @@ function group(split: Split, fields: Fields, problems: Problems): GroupFile | nu
 	const people = fields.ids("people", false, true) ?? [];
 	if (agents && agents.length < 2 && !problems.has("agents"))
 		problems.add("value", fields.line("agents"), "agents", "a group chat needs at least two agents");
-	const purpose = body(split, problems, "what the group is for", true, 32768);
+	const purpose = bodyText(split, problems, "what the group is for", true, 32768);
 	fields.close("a group chat");
 	if (problems.list.length || !id || !name || !agents || purpose === null) return null;
 	return { kind: "group", id, name, subtitle, agents, people, purpose };
 }
 
-function connection(split: Split, fields: Fields, problems: Problems): ConnectionFile | null {
+function connection(split: FrontMatterSplit, fields: StateFields, problems: StateProblems): ConnectionFile | null {
 	const id = fields.id("id", true);
 	const service = fields.text("service", true, 64);
 	if (service && !/^[a-z][a-z0-9_-]{0,63}$/.test(service))
@@ -1623,7 +989,7 @@ function connection(split: Split, fields: Fields, problems: Problems): Connectio
 	const seen = new Set<string>();
 	for (const item of fields.list("actions", true, true) ?? []) {
 		if (!/^[a-z][a-z0-9_]{0,63}$/.test(item.text))
-			problems.add("value", item.line, "actions", `"${shown(item.text)}" is not an action name`);
+			problems.add("value", item.line, "actions", `"${clipShownText(item.text)}" is not an action name`);
 		else if (seen.has(item.text)) problems.add("value", item.line, "actions", `${item.text} is listed twice`);
 		else {
 			seen.add(item.text);
@@ -1632,14 +998,12 @@ function connection(split: Split, fields: Fields, problems: Problems): Connectio
 	}
 	const connectedBy = fields.id("connected_by", true);
 	const connectedAt = fields.instant("connected_at", true);
-	// A website account's own keys; on any other service they stay unread, so closing the settings
-	// reports each one once, as an unknown setting.
 	const site = website ? fields.text("site", true, 253) : null;
 	if (site !== null && !WEBSITE_HOST.test(site))
 		problems.add("value", fields.line("site"), "site", "site is a lowercase host like accounts.example.com");
 	const twoStep = website ? fields.choice("two_step", true, WEBSITE_TWO_STEP) : null;
 	const openedFor = website ? fields.id("opened_for", false) : null;
-	const purpose = body(split, problems, "what the account is for", false, 32768);
+	const purpose = bodyText(split, problems, "what the account is for", false, 32768);
 	fields.close("a connection");
 	if (
 		problems.list.length ||
@@ -1676,7 +1040,7 @@ const HOOK_STATUSES = ["active", "paused"] as const;
 const HOOK_NAME = /^[a-z][a-z0-9-]{0,63}$/;
 const MAILBOX_ADDRESS = /^[a-z0-9]([a-z0-9._-]{0,62}[a-z0-9])?@[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$/;
 
-function hook(split: Split, fields: Fields, problems: Problems): HookFile | null {
+function hook(split: FrontMatterSplit, fields: StateFields, problems: StateProblems): HookFile | null {
 	const id = fields.id("id", true);
 	const name = fields.text("name", true, 64);
 	if (name && !HOOK_NAME.test(name))
@@ -1687,7 +1051,7 @@ function hook(split: Split, fields: Fields, problems: Problems): HookFile | null
 	const perMinute = fields.whole("per_minute", true, 1, 120);
 	const createdBy = fields.id("created_by", true);
 	const createdAt = fields.instant("created_at", true);
-	const purpose = body(split, problems, "what the hook is for", false, 32768);
+	const purpose = bodyText(split, problems, "what the hook is for", false, 32768);
 	fields.close("a hook");
 	if (
 		problems.list.length ||
@@ -1705,7 +1069,7 @@ function hook(split: Split, fields: Fields, problems: Problems): HookFile | null
 	return { kind: "hook", id, name, proof, status, maxBodyBytes, perMinute, createdBy, createdAt, purpose };
 }
 
-function mailbox(split: Split, fields: Fields, problems: Problems): MailboxFile | null {
+function mailbox(split: FrontMatterSplit, fields: StateFields, problems: StateProblems): MailboxFile | null {
 	const id = fields.id("id", true);
 	const address = fields.text("address", true, 254);
 	if (address && !MAILBOX_ADDRESS.test(address))
@@ -1718,17 +1082,17 @@ function mailbox(split: Split, fields: Fields, problems: Problems): MailboxFile 
 	const status = fields.choice("status", true, HOOK_STATUSES);
 	const createdBy = fields.id("created_by", true);
 	const createdAt = fields.instant("created_at", true);
-	const purpose = body(split, problems, "what the mailbox is for", false, 32768);
+	const purpose = bodyText(split, problems, "what the mailbox is for", false, 32768);
 	fields.close("a mailbox");
 	if (problems.list.length || !id || !address || !status || !createdBy || !createdAt || purpose === null) return null;
 	return { kind: "mailbox", id, address, status, createdBy, createdAt, purpose };
 }
 
-function rule(split: Split, fields: Fields, problems: Problems): RuleFile | null {
+function rule(split: FrontMatterSplit, fields: StateFields, problems: StateProblems): RuleFile | null {
 	const id = fields.id("id", true);
 	const outcome = fields.choice("outcome", true, ["ask-first", "allow"] as const);
-	const text = body(split, problems, 'how "When an agent wants to …" ends', true, 4096);
-	if (text !== null && (NOT_ONE_LINE.test(text) || [...text].length > 280))
+	const text = bodyText(split, problems, 'how "When an agent wants to …" ends', true, 4096);
+	if (text !== null && (NOT_ONE_LINE.test(text) || codePointLength(text) > 280))
 		problems.add(
 			"body",
 			split.bodyLine,
@@ -1751,15 +1115,15 @@ const TRIGGER_KEYS = {
 	"app-unhealthy": ["site"],
 	"data-change": ["database", "tables", "operations"],
 } as const;
+const ALL_TRIGGER_KEYS = [...new Set<string>(Object.values(TRIGGER_KEYS).flat())];
 
-function routine(split: Split, fields: Fields, problems: Problems): RoutineFile | null {
+function routine(split: FrontMatterSplit, fields: StateFields, problems: StateProblems): RoutineFile | null {
 	const id = fields.id("id", true);
 	const title = fields.text("title", true, 160, { bytes: true });
 	const status = fields.choice("status", true, ["active", "paused", "concluded"] as const);
 	const when = fields.choice("when", true, ROUTINE_WHEN);
-	// Every key any trigger uses is known to this kind; a key of another trigger is refused by name.
 	const own = new Set<string>(when ? TRIGGER_KEYS[when] : []);
-	for (const key of new Set<string>(Object.values(TRIGGER_KEYS).flat()))
+	for (const key of ALL_TRIGGER_KEYS)
 		if (!own.has(key) && fields.has(key))
 			problems.add(
 				"unknown_key",
@@ -1824,7 +1188,6 @@ function routine(split: Split, fields: Fields, problems: Problems): RoutineFile 
 		const match = fields.choice("match", true, ["exact", "subtree"] as const);
 		if (watch && match) trigger = { when, watch, match };
 	} else if (when === "event") {
-		// The hook's or mailbox's id; the save's rules check that it is a live one of this company.
 		const hook = fields.id("hook", true);
 		let only: string[] | null = null;
 		const items = fields.list("only", false, false);
@@ -1832,7 +1195,7 @@ function routine(split: Split, fields: Fields, problems: Problems): RoutineFile 
 			only = [];
 			for (const item of items) {
 				if (!item.quoted && ambiguousPlain(item.text))
-					problems.add("quote", item.line, "only", `put ${shown(item.text)} in double quotes`);
+					problems.add("quote", item.line, "only", `put ${clipShownText(item.text)} in double quotes`);
 				else if (!EVENT_TYPE.test(item.text))
 					problems.add(
 						"value",
@@ -1841,7 +1204,7 @@ function routine(split: Split, fields: Fields, problems: Problems): RoutineFile 
 						"event types are printable characters without spaces, at most 128, like payment_intent.succeeded",
 					);
 				else if (only.includes(item.text))
-					problems.add("value", item.line, "only", `${shown(item.text)} is listed twice`);
+					problems.add("value", item.line, "only", `${clipShownText(item.text)} is listed twice`);
 				else only.push(item.text);
 			}
 			if (items.length > 20) problems.add("value", fields.line("only"), "only", "only lists at most 20 event types");
@@ -1860,10 +1223,10 @@ function routine(split: Split, fields: Fields, problems: Problems): RoutineFile 
 						"value",
 						item.line,
 						"events",
-						`events must be landed, undone, checks_failed or conflict, not ${shown(item.text)}`,
+						`events must be landed, undone, checks_failed or conflict, not ${clipShownText(item.text)}`,
 					);
 				else if (events.includes(item.text as RoutineCodeChangeEvent))
-					problems.add("value", item.line, "events", `${shown(item.text)} is listed twice`);
+					problems.add("value", item.line, "events", `${clipShownText(item.text)} is listed twice`);
 				else events.push(item.text as RoutineCodeChangeEvent);
 			}
 			if (eventItems.length < 1 || eventItems.length > 4)
@@ -1877,7 +1240,7 @@ function routine(split: Split, fields: Fields, problems: Problems): RoutineFile 
 				if (item.text.length < 1 || item.text.length > 256 || NOT_ONE_LINE.test(item.text))
 					problems.add("value", item.line, "paths", "each path glob is 1 to 256 characters on one line");
 				else if (paths.includes(item.text))
-					problems.add("value", item.line, "paths", `${shown(item.text)} is listed twice`);
+					problems.add("value", item.line, "paths", `${clipShownText(item.text)} is listed twice`);
 				else paths.push(item.text);
 			}
 			if (pathItems.length < 1 || pathItems.length > 20)
@@ -1899,9 +1262,9 @@ function routine(split: Split, fields: Fields, problems: Problems): RoutineFile 
 			tables = [];
 			for (const item of tableItems) {
 				if (!DATA_CHANGE_TABLE.test(item.text))
-					problems.add("value", item.line, "tables", `invalid table name ${shown(item.text)}`);
+					problems.add("value", item.line, "tables", `invalid table name ${clipShownText(item.text)}`);
 				else if (tables.includes(item.text))
-					problems.add("value", item.line, "tables", `${shown(item.text)} is listed twice`);
+					problems.add("value", item.line, "tables", `${clipShownText(item.text)} is listed twice`);
 				else tables.push(item.text);
 			}
 			if (tableItems.length < 1 || tableItems.length > 20)
@@ -1915,7 +1278,7 @@ function routine(split: Split, fields: Fields, problems: Problems): RoutineFile 
 				if (!ROUTINE_DATA_CHANGE_OPERATIONS.includes(item.text as RoutineDataChangeOperation))
 					problems.add("value", item.line, "operations", "operations must be insert, update or delete");
 				else if (operations.includes(item.text as RoutineDataChangeOperation))
-					problems.add("value", item.line, "operations", `${shown(item.text)} is listed twice`);
+					problems.add("value", item.line, "operations", `${clipShownText(item.text)} is listed twice`);
 				else operations.push(item.text as RoutineDataChangeOperation);
 			}
 			if (opItems.length < 1 || opItems.length > 3)
@@ -1958,7 +1321,7 @@ function routine(split: Split, fields: Fields, problems: Problems): RoutineFile 
 		};
 	} else {
 		for (const extra of ["check_url", "check_expect_status", "check_timeout_ms", "check_repo"] as const) {
-			if (fields.values.has(extra)) problems.add("value", fields.line(extra), extra, `${extra} requires check_kind`);
+			if (fields.has(extra)) problems.add("value", fields.line(extra), extra, `${extra} requires check_kind`);
 		}
 	}
 	if (checkBeforeWake !== undefined && when !== null && when !== "every" && when !== "weekly" && when !== "window") {
@@ -1981,7 +1344,7 @@ function routine(split: Split, fields: Fields, problems: Problems): RoutineFile 
 		const match = /^(\d{2}:\d{2})-(\d{2}:\d{2})$/.exec(quietText);
 		const start = match?.[1] ?? "";
 		const end = match?.[2] ?? "";
-		if (!CLOCK.test(start) || !CLOCK.test(end) || start === end)
+		if (!CLOCK_PATTERN.test(start) || !CLOCK_PATTERN.test(end) || start === end)
 			problems.add("value", fields.line("quiet"), "quiet", 'quiet hours look like "22:00-07:00"');
 		else if (quietZone) quiet = { start, end, timezone: quietZone };
 		else if (!problems.has("timezone") && !problems.has("quiet_timezone"))
@@ -2002,7 +1365,7 @@ function routine(split: Split, fields: Fields, problems: Problems): RoutineFile 
 			"conclusion",
 			"conclusion is only written when status is concluded",
 		);
-	const instructions = body(split, problems, "what the routine does", true, 32768);
+	const instructions = bodyText(split, problems, "what the routine does", true, 32768);
 	fields.close("a routine");
 	if (problems.list.length || !id || !title || !status || !trigger || !effort || !reply || instructions === null)
 		return null;
@@ -2024,19 +1387,17 @@ function routine(split: Split, fields: Fields, problems: Problems): RoutineFile 
 	};
 }
 
-function todo(split: Split, fields: Fields, problems: Problems): TodoFile | null {
+function todo(split: FrontMatterSplit, fields: StateFields, problems: StateProblems): TodoFile | null {
 	const id = fields.id("id", true);
 	const title = fields.text("title", true, 200, { bytes: true });
 	const status = fields.choice("status", true, ["open", "blocked", "done", "cancelled"] as const);
 	const requestedBy = fields.id("requested_by", false);
-	const detail = body(split, problems, "the todo", false, 4000);
+	const detail = bodyText(split, problems, "the todo", false, 4000);
 	fields.close("a todo");
 	if (problems.list.length || !id || !title || !status || detail === null) return null;
 	return { kind: "todo", id, title, status, requestedBy, detail };
 }
 
-/** A worker brief's body sections, in their order (F2-5b). Context, Sources and Follow-up may be
- * missing; the others are required. */
 export const WORKER_BRIEF_SECTIONS = Object.freeze([
 	"Goal",
 	"Done when",
@@ -2048,9 +1409,7 @@ export const WORKER_BRIEF_SECTIONS = Object.freeze([
 	"Completion",
 	"Follow-up",
 ] as const);
-/** A worker's results' body sections after the summary, in their order (F2-5b). */
 export const WORKER_RESULTS_SECTIONS = Object.freeze(["Needs", "Files"] as const);
-/** The worker tools' text bounds (manage_worker, report_work), kept from the row writer legacy sweep D6 dropped. */
 export const WORKER_TEXT_MAX_BYTES = Object.freeze({
 	goal: 4000,
 	doneWhen: 2000,
@@ -2064,7 +1423,6 @@ export const WORKER_TEXT_MAX_BYTES = Object.freeze({
 	files: 4,
 });
 
-/** How a section's text is named in a refusal. */
 const WORKER_SECTION_WHAT: Readonly<Record<string, string>> = {
 	Goal: "the goal",
 	"Done when": "what done is",
@@ -2078,19 +1436,14 @@ const WORKER_SECTION_WHAT: Readonly<Record<string, string>> = {
 };
 
 interface WorkerSection {
-	/** The section's text, trimmed. */
 	readonly text: string;
-	/** The heading's line (the body's first line for the text before any heading). */
 	readonly line: number;
-	/** The section's lines as written, the first one right after the heading. */
 	readonly lines: readonly string[];
 }
 
-/** The body cut at lines that are exactly one of `names` as a `## ` heading (as `## Steps` is read),
- * in their order; any other line is text. `lead` is the text before the first of them. */
 function workerSections(
-	split: Split,
-	problems: Problems,
+	split: FrontMatterSplit,
+	problems: StateProblems,
 	names: readonly string[],
 	what: string,
 ): { lead: WorkerSection; parts: Map<string, WorkerSection> } {
@@ -2124,14 +1477,12 @@ function workerSections(
 	return { lead, parts };
 }
 
-/** A section's text, held to its bounds: one that must be there is not empty, and none is longer
- * than `max` bytes. */
 function workerSectionText(
 	parts: Map<string, WorkerSection>,
 	name: string,
 	required: boolean,
 	max: number,
-	problems: Problems,
+	problems: StateProblems,
 	fallbackLine: number,
 ): string | null {
 	const part = parts.get(name);
@@ -2150,14 +1501,12 @@ function workerSectionText(
 	return part.text;
 }
 
-/** A section's `- <path>` items: paths in the company folder, each listed once (compared by key), on the
- * lines they were written on. */
 function workerPaths(
 	part: WorkerSection | undefined,
 	name: string,
 	max: number,
 	maxBytes: number,
-	problems: Problems,
+	problems: StateProblems,
 ): string[] {
 	if (!part) return [];
 	const paths: string[] = [];
@@ -2168,25 +1517,27 @@ function workerPaths(
 		const path = line.startsWith("- ") ? trimSpaces(line.slice(2)) : "";
 		const problem = workerPathProblem(path, maxBytes);
 		if (problem) problems.add("body", number, null, `each line under ## ${name} is "- " and a path: ${problem}`);
-		else if (seen.has(companyPathKey(path))) problems.add("body", number, null, `${shown(path)} is listed twice`);
 		else {
-			seen.add(companyPathKey(path));
-			paths.push(path);
+			const key = companyPathKey(path);
+			if (seen.has(key)) problems.add("body", number, null, `${clipShownText(path)} is listed twice`);
+			else {
+				seen.add(key);
+				paths.push(path);
+			}
 		}
 	});
 	if (paths.length > max) problems.add("body", part.line, null, `## ${name} lists at most ${max} paths`);
 	return paths;
 }
 
-/** Why `path` cannot be a `- <path>` item of a worker's file, or null. */
 function workerPathProblem(path: string, maxBytes: number): string | null {
 	if (!path || path !== path.trim() || NOT_ONE_LINE.test(path) || !holdablePath(path))
-		return `"${shown(path)}" is not a path in the company folder, like sales/q3-draft.pdf`;
-	if (encoder.encode(path).byteLength > maxBytes) return `"${shown(path)}" is longer than ${maxBytes} bytes`;
+		return `"${clipShownText(path)}" is not a path in the company folder, like sales/q3-draft.pdf`;
+	if (encoder.encode(path).byteLength > maxBytes) return `"${clipShownText(path)}" is longer than ${maxBytes} bytes`;
 	return null;
 }
 
-function workerBrief(split: Split, fields: Fields, problems: Problems): WorkerBriefFile | null {
+function workerBrief(split: FrontMatterSplit, fields: StateFields, problems: StateProblems): WorkerBriefFile | null {
 	const id = fields.id("id", true);
 	const title = fields.text("title", true, 200, { bytes: true });
 	const species = fields.choice("species", true, ["in-house", "coding"] as const);
@@ -2204,7 +1555,7 @@ function workerBrief(split: Split, fields: Fields, problems: Problems): WorkerBr
 		problems.add("missing", null, "followed_up_at", "followed_up_at is required after a follow-up");
 	if (followUps === 0 && fields.has("followed_up_at"))
 		problems.add("value", fields.line("followed_up_at"), "followed_up_at", "followed_up_at goes with a follow-up");
-	const brief = body(split, problems, "the brief", true, 32768);
+	const brief = bodyText(split, problems, "the brief", true, 32768);
 	fields.close("a worker's brief");
 	const { lead, parts } = workerSections(split, problems, WORKER_BRIEF_SECTIONS, "the brief");
 	if (lead.text) problems.add("body", lead.line, null, "the brief starts with ## Goal");
@@ -2273,12 +1624,10 @@ function workerBrief(split: Split, fields: Fields, problems: Problems): WorkerBr
 	};
 }
 
-/** A coding brief's `harness`, `repository` (`<host>/<owner>/<name>`: `qorpera/...` or `github.com/...`) and `base_branch` (C3a), or null with its
- * problems; an in-house brief has none of them. */
 function workerCoding(
-	fields: Fields,
+	fields: StateFields,
 	species: "in-house" | "coding" | null,
-	problems: Problems,
+	problems: StateProblems,
 ): { harness: "codex" | "claude-code"; repository: CloudCodingRepository } | null {
 	if (species !== "coding") {
 		for (const key of ["repository", "base_branch"])
@@ -2293,7 +1642,6 @@ function workerCoding(
 	if (repository !== null) {
 		const [host, owner, name, ...rest] = repository.split("/");
 		try {
-			// The repository's own rules, with a branch that passes them: the branch is checked on its own below.
 			parsed = rest.length ? null : parseCloudCodingRepository({ host, owner, name, baseBranch: "main" });
 		} catch {
 			parsed = null;
@@ -2321,14 +1669,18 @@ function workerCoding(
 	return harness && parsed && branch !== null ? { harness, repository: { ...parsed, baseBranch: branch } } : null;
 }
 
-function workerResults(split: Split, fields: Fields, problems: Problems): WorkerResultsFile | null {
+function workerResults(
+	split: FrontMatterSplit,
+	fields: StateFields,
+	problems: StateProblems,
+): WorkerResultsFile | null {
 	const outcome = fields.choice("outcome", true, ["succeeded", "blocked", "failed", "cancelled"] as const);
 	const reportedAt = fields.instant("reported_at", true);
 	const decision = fields.choice("decision", false, ["accepted", "rejected"] as const);
 	const note = fields.text("note", false, 1000, { bytes: true });
 	if (fields.values.has("note") && !fields.values.has("decision"))
 		problems.add("value", fields.line("note"), "note", "a note goes with a decision");
-	const report = body(split, problems, "the report", true, 32768);
+	const report = bodyText(split, problems, "the report", true, 32768);
 	fields.close("a worker's results");
 	const { lead, parts } = workerSections(split, problems, WORKER_RESULTS_SECTIONS, "the report");
 	const summary = lead.text;
@@ -2358,10 +1710,7 @@ function workerResults(split: Split, fields: Fields, problems: Problems): Worker
 	return { kind: "worker-results", outcome, reportedAt, decision, note, summary, needs, files };
 }
 
-/** The checklist of a task's body: the lines of the first section whose heading is exactly
- * `## Steps` (as `sections.md` reads headings), up to the next line that starts with `# ` or
- * `## `, that start at column 0 with `- [ ] `, `- [x] ` or `- [X] `. Other lines are text. */
-function humanTaskSteps(split: Split, problems: Problems): HumanTaskStep[] {
+function humanTaskSteps(split: FrontMatterSplit, problems: StateProblems): HumanTaskStep[] {
 	const lines = split.body.split("\n");
 	const start = lines.findIndex((line) => line.startsWith("## ") && headingText(line.slice(2)) === "Steps");
 	if (start < 0) return [];
@@ -2390,8 +1739,6 @@ function humanTaskSteps(split: Split, problems: Problems): HumanTaskStep[] {
 	return steps;
 }
 
-/** Whether the company folder can hold a file at this path (`parseCloudCompanyPath`, as SQL's
- * `qorpera_company_path_valid`). */
 function holdablePath(path: string): boolean {
 	try {
 		parseCloudCompanyPath(path);
@@ -2401,10 +1748,7 @@ function holdablePath(path: string): boolean {
 	}
 }
 
-/** A task's `files`: literal paths the company folder can hold (the core's path rule), at most 20,
- * each written once (compared by key). On a contact's task, never under the roots outside readers
- * may not see. */
-function humanTaskFiles(fields: Fields, problems: Problems, forContact: boolean): string[] {
+function humanTaskFiles(fields: StateFields, problems: StateProblems, forContact: boolean): string[] {
 	const files: string[] = [];
 	const seen = new Set<string>();
 	const items = fields.list("files", false, false) ?? [];
@@ -2413,24 +1757,21 @@ function humanTaskFiles(fields: Fields, problems: Problems, forContact: boolean)
 		const path = item.text;
 		const key = companyPathKey(path);
 		if (!item.quoted && ambiguousPlain(path))
-			problems.add("quote", item.line, "files", `put ${shown(path)} in double quotes`);
+			problems.add("quote", item.line, "files", `put ${clipShownText(path)} in double quotes`);
 		else if (NOT_ONE_LINE.test(path) || !holdablePath(path))
 			problems.add(
 				"value",
 				item.line,
 				"files",
-				`"${shown(path)}" is not a file's path in the company folder, like sales/q3-draft.pdf`,
+				`"${clipShownText(path)}" is not a file's path in the company folder, like sales/q3-draft.pdf`,
 			);
-		else if (seen.has(key)) problems.add("value", item.line, "files", `${shown(path)} is listed twice`);
-		else if (
-			forContact &&
-			HUMAN_TASK_CONTACT_REFUSED_ROOTS.some((root) => key.startsWith(`${companyPathKey(root)}/`))
-		)
+		else if (seen.has(key)) problems.add("value", item.line, "files", `${clipShownText(path)} is listed twice`);
+		else if (forContact && HUMAN_TASK_CONTACT_REFUSED_PREFIXES.some((prefix) => key.startsWith(prefix)))
 			problems.add(
 				"value",
 				item.line,
 				"files",
-				`a contact's task cannot show ${shown(path)}: files under ${HUMAN_TASK_CONTACT_REFUSED_ROOTS.join("/, ")}/ stay inside the company`,
+				`a contact's task cannot show ${clipShownText(path)}: files under ${HUMAN_TASK_CONTACT_REFUSED_ROOTS.join("/, ")}/ stay inside the company`,
 			);
 		else {
 			seen.add(key);
@@ -2440,7 +1781,7 @@ function humanTaskFiles(fields: Fields, problems: Problems, forContact: boolean)
 	return files;
 }
 
-function humanTask(split: Split, fields: Fields, problems: Problems): HumanTaskFile | null {
+function humanTask(split: FrontMatterSplit, fields: StateFields, problems: StateProblems): HumanTaskFile | null {
 	const id = fields.id("id", true);
 	const title = fields.text("title", true, 200, { bytes: true });
 	const status = fields.choice("status", true, HUMAN_TASK_STATUSES);
@@ -2466,7 +1807,7 @@ function humanTask(split: Split, fields: Fields, problems: Problems): HumanTaskF
 				"value",
 				item.line,
 				"proof",
-				`proof is ${HUMAN_TASK_PROOF.join(", ")} (found "${shown(item.text)}")`,
+				`proof is ${HUMAN_TASK_PROOF.join(", ")} (found "${clipShownText(item.text)}")`,
 			);
 		else if (proof.includes(kind)) problems.add("value", item.line, "proof", `${kind} is listed twice`);
 		else proof.push(kind);
@@ -2493,7 +1834,7 @@ function humanTask(split: Split, fields: Fields, problems: Problems): HumanTaskF
 				problems.add("value", fields.line(key), key, `${key} is for a member's task; a contact only uploads`);
 	const connection = fields.id("connection", false);
 	const step = fields.choice("step", false, HUMAN_TASK_STEPS);
-	const instructions = body(split, problems, "why, the steps and what done looks like", true, 32768);
+	const instructions = bodyText(split, problems, "why, the steps and what done looks like", true, 32768);
 	const steps = humanTaskSteps(split, problems);
 	fields.close("a human task");
 	if (problems.list.length || !id || !title || !status || !from || !due || instructions === null) return null;
@@ -2520,12 +1861,10 @@ function humanTask(split: Split, fields: Fields, problems: Problems): HumanTaskF
 	};
 }
 
-/** An email address as a contact file holds it: printable ASCII without spaces, one @. */
 const CONTACT_EMAIL = /^[!-?A-~]+@[!-?A-~]+$/;
-/** A phone number: + and 6–20 digits, single spaces allowed between digits. */
 const CONTACT_PHONE = /^\+[0-9](?: ?[0-9]){5,19}$/;
 
-function contact(split: Split, fields: Fields, problems: Problems): ContactFile | null {
+function contact(split: FrontMatterSplit, fields: StateFields, problems: StateProblems): ContactFile | null {
 	const id = fields.id("id", true);
 	const name = fields.text("name", true, 200, { bytes: true });
 	const organization = fields.text("organization", false, 200, { bytes: true });
@@ -2541,7 +1880,7 @@ function contact(split: Split, fields: Fields, problems: Problems): ContactFile 
 	const asks: string[] = [];
 	for (const item of fields.list("asks", false, false) ?? []) {
 		if (!item.quoted && ambiguousPlain(item.text))
-			problems.add("quote", item.line, "asks", `put ${shown(item.text)} in double quotes`);
+			problems.add("quote", item.line, "asks", `put ${clipShownText(item.text)} in double quotes`);
 		else if (
 			NOT_ONE_LINE.test(item.text) ||
 			!item.text ||
@@ -2555,26 +1894,20 @@ function contact(split: Split, fields: Fields, problems: Problems): ContactFile 
 				"each of asks is one line of 1–100 bytes, without spaces at its ends",
 			);
 		else if (asks.includes(item.text))
-			problems.add("value", item.line, "asks", `${shown(item.text)} is listed twice`);
+			problems.add("value", item.line, "asks", `${clipShownText(item.text)} is listed twice`);
 		else asks.push(item.text);
 	}
 	if (asks.length > 50) problems.add("value", fields.line("asks"), "asks", "asks has at most 50 entries");
-	const notes = body(split, problems, "the notes", false, 32768);
+	const notes = bodyText(split, problems, "the notes", false, 32768);
 	fields.close("a contact");
 	if (problems.list.length || !id || !name || notes === null) return null;
 	return { kind: "contact", id, name, organization, email, phone, asks, notes };
 }
 
-/** Where a folder sits in the layout of structured files, or null for an ordinary folder. A
- * folder at one of these places is checked like the files it will hold. `parts` are the key's
- * parts below QorperaOS/ ([""] for the root itself), and each place's number points into them. */
 function structuredFolderNames(parts: readonly string[]): [number, string][] | null {
 	const [a, b, c, d, e] = parts;
-	// QorperaOS/ itself is a place too: it holds the platform's folders.
 	if (parts.length === 1 && a === "") return [];
-	// The two top folders have no name of their own; they are places so a wrong spelling cannot be made.
 	if (a === "contacts") return parts.length === 1 ? [] : null;
-	// Interfaces and tables (P16): the roots, and one named folder per interface or table.
 	if (a === "interfaces" || a === "tables") {
 		if (parts.length === 1) return [];
 		return parts.length === 2 ? [[1, a === "interfaces" ? "an interface's folder" : "a table's folder"]] : null;
@@ -2603,14 +1936,8 @@ function structuredFolderNames(parts: readonly string[]): [number, string][] | n
 	return null;
 }
 
-/** The problems with a path itself, before any content: the names it carries follow the naming
- * rule of contract 5.6, and the part below QorperaOS/ is written as its key (the root is the
- * folder's own, whatever the spelling that finds it). The database runs the same checks on the
- * path an entry is actually stored under (its parent's spelling included) for every file and
- * folder a unit writes, creates or renames at a structured place, so a rename can never leave a
- * file that no later save could pass. `folder` checks a folder path. */
 export function companyStatePathProblems(path: string, folder = false): CompanyStateProblem[] {
-	const problems = new Problems();
+	const problems: StateProblems = new ProblemBag();
 	let whole = path;
 	if (folder) {
 		let end = whole.length;
@@ -2618,14 +1945,13 @@ export function companyStatePathProblems(path: string, folder = false): CompanyS
 		whole = whole.slice(0, end);
 	}
 	const below = osRelative(whole);
-	// Every structured place is under QorperaOS/.
 	if (below === null) return [];
 	const written = below.split("/");
 	const named: [string | undefined, string][] = [];
+	let kind: CompanyStateFileKind | null = null;
 	if (folder) {
 		const key = companyPathKey(below);
-		// The network rules' path is a file's.
-		if (key === osRelative(companyPathKey(NETWORK_RULES_PATH))) {
+		if (key === NETWORK_RULES_RELATIVE) {
 			problems.add("name", null, null, `${NETWORK_RULES_PATH} is the name of the network rules file, not a folder`);
 			return problems.list;
 		}
@@ -2635,6 +1961,7 @@ export function companyStatePathProblems(path: string, folder = false): CompanyS
 	} else {
 		const where = companyStatePath(path);
 		if (!where) return [];
+		kind = where.kind;
 		if (where.group !== null) named.push([written[2], "a group chat's folder"]);
 		else if (where.agent !== null) named.push([written[1], "an agent's folder"]);
 		else if (where.kind === "interface") named.push([written[1], "an interface's folder"]);
@@ -2658,7 +1985,7 @@ export function companyStatePathProblems(path: string, folder = false): CompanyS
 				"name",
 				null,
 				null,
-				`the name of ${what} (${shown(name ?? "")}) must be lowercase letters a–z, digits and single hyphens, at most ${COMPANY_STATE_NAME_MAX_CHARS} characters, for example ${
+				`the name of ${what} (${clipShownText(name ?? "")}) must be lowercase letters a–z, digits and single hyphens, at most ${COMPANY_STATE_NAME_MAX_CHARS} characters, for example ${
 					companyStateName(name ?? "") ||
 					({
 						"a group chat's folder": "group",
@@ -2672,9 +1999,6 @@ export function companyStatePathProblems(path: string, folder = false): CompanyS
 						"file")
 				}`,
 			);
-	const kind = folder ? null : companyStatePath(path)?.kind;
-	// Interface and table files are named by their kind (interface.toml, table.toml, rows.csv, order.md), and so is
-	// QorperaOS/rules/network.toml.
 	const fixedName =
 		kind === "interface" ||
 		kind === "interface-order" ||
@@ -2686,25 +2010,19 @@ export function companyStatePathProblems(path: string, folder = false): CompanyS
 		kind === "memory-run-block" ||
 		kind === "memory-tree" ||
 		kind === "memory-block";
+	const foldedBelow = companyPathKey(below);
 	if (kind && kind !== "vision" && kind !== "sections" && !fixedName && !written.at(-1)?.endsWith(".md"))
 		problems.add("name", null, null, "the file name ends in .md, in lowercase");
-	else if (!problems.list.length && below !== companyPathKey(below))
+	else if (!problems.list.length && below !== foldedBelow)
 		problems.add(
 			"name",
 			null,
 			null,
-			`write the path below ${QORPERA_OS_ROOT}/ in lowercase, as ${shown(osPath(companyPathKey(below)))}`,
+			`write the path below ${QORPERA_OS_ROOT}/ in lowercase, as ${clipShownText(osPath(foldedBelow))}`,
 		);
 	return problems.list;
 }
 
-/** The most problems one refused file reports; the rest are counted in one closing problem. */
-export const COMPANY_STATE_MAX_PROBLEMS = 50;
-
-/** Reads a structured file. Returns null for an ordinary file. Checks everything the file
- * says by itself; the database adds the rules that need its state (ids that exist, names that
- * are taken, who may write, the Co-Founder). `text` is the file decoded as strict UTF-8: a
- * writer that cannot decode the bytes reports an `encoding` problem itself and sends no text. */
 export function parseCompanyStateFile(path: string, text: string): CompanyStateFileResult | null {
 	const where = companyStatePath(path);
 	if (!where) return null;
@@ -2724,7 +2042,6 @@ export function parseCompanyStateFile(path: string, text: string): CompanyStateF
 			? { ok: true, path: where, file: parsed.file }
 			: { ok: false, path: where, problems: parsed.problems };
 	}
-	// Interfaces and tables have their own parser and fixtures (./interfaces.ts, RUNTIME-INTERFACES.md §6.1).
 	if (
 		where.kind === "interface" ||
 		where.kind === "interface-order" ||
@@ -2732,7 +2049,6 @@ export function parseCompanyStateFile(path: string, text: string): CompanyStateF
 		where.kind === "table-rows"
 	)
 		return parseInterfaceStateFile(path, text);
-	// The network rules are TOML with their own parser (./network-rules.ts); the path is written in lowercase first.
 	if (where.kind === "network-rules") {
 		const placed = companyStatePathProblems(path);
 		if (placed.length) return { ok: false, path: where, problems: placed };
@@ -2741,25 +2057,18 @@ export function parseCompanyStateFile(path: string, text: string): CompanyStateF
 			? { ok: true, path: where, file: parsed.file }
 			: { ok: false, path: where, problems: parsed.problems };
 	}
-	const problems = new Problems();
-	const refused = () => {
-		const more = problems.list.length - COMPANY_STATE_MAX_PROBLEMS;
-		const first = problems.list.slice(0, COMPANY_STATE_MAX_PROBLEMS);
-		const next = problems.list[COMPANY_STATE_MAX_PROBLEMS];
-		if (more > 0 && next)
-			first.push({
-				line: null,
-				key: null,
-				code: next.code,
-				message: `and ${more} more ${more === 1 ? "problem" : "problems"}`,
-			});
-		return { ok: false as const, path: where, problems: first };
-	};
-	if (encoder.encode(text).byteLength > COMPANY_STATE_FILE_MAX_BYTES) {
+	const problems: StateProblems = new ProblemBag();
+	const refused = () => ({
+		ok: false as const,
+		path: where,
+		problems: capStateProblems(problems.list, COMPANY_STATE_MAX_PROBLEMS),
+	});
+	const byteLength = encoder.encode(text).byteLength;
+	if (byteLength > COMPANY_STATE_FILE_MAX_BYTES) {
 		problems.add("too_large", null, null, `the file is larger than ${COMPANY_STATE_FILE_MAX_BYTES} bytes`);
 		return refused();
 	}
-	if (where.kind === "reading" && encoder.encode(text).byteLength > READING_FILE_MAX_BYTES) {
+	if (where.kind === "reading" && byteLength > READING_FILE_MAX_BYTES) {
 		problems.add(
 			"too_large",
 			null,
@@ -2768,16 +2077,16 @@ export function parseCompanyStateFile(path: string, text: string): CompanyStateF
 		);
 		return refused();
 	}
-	if (text.includes("\u0000") || LONE_SURROGATE.test(text)) {
+	if (hasInvalidPlainUtf8(text)) {
 		problems.add("encoding", null, null, "the file must be plain UTF-8 text");
 		return refused();
 	}
 	const unmarked = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
 	problems.list.push(...companyStatePathProblems(path));
 	const front = where.kind !== "vision" && where.kind !== "sections";
-	const parts = split(unmarked, front, problems);
+	const parts = splitFrontMatter(unmarked, front, problems);
 	if (!parts) return refused();
-	const fields = new Fields(parts.front ?? new Map(), problems);
+	const fields: StateFields = new FrontMatterFields(parts.front ?? new Map(), problems);
 	let file: CompanyStateFile | null = null;
 	switch (where.kind) {
 		case "vision":
@@ -2830,80 +2139,10 @@ export function parseCompanyStateFile(path: string, text: string): CompanyStateF
 	return { ok: true, path: where, file };
 }
 
-// ---------------------------------------------------------------------------------------------
-// Writing: the canonical form the platform's own writers use. Members' and agents' own edits
-// are kept as written; only these writers produce files from scratch. A writer always makes a
-// file this parser can read; a value the format does not allow (a tab in a name) is then
-// refused by the parse with its reason.
-
-/** A text value as it is written after `key: `: plain when that reads back the same, else
- * double-quoted with every control and line separator character escaped. */
-export function companyStateValue(text: string): string {
-	const plain =
-		text.length > 0 &&
-		text === text.trim() &&
-		!/^[[\]{},#&*!|>%@`"']/.test(text) &&
-		!/^[-?:](?:\s|$)/.test(text) &&
-		!/: |:$| #/.test(text) &&
-		!ambiguousPlain(text) &&
-		(!yaml11Ambiguous(text) || canonicalCompanyStateInstant(text) === text) &&
-		!WRITER_ESCAPED.test(text);
-	return plain ? text : quote(text);
-}
-
-/** Plain values a YAML 1.1 reader (js-yaml, PyYAML) reads as something other than text: its
- * booleans, base-60 numbers and leading-zero octals. Writers quote them; the parser follows
- * YAML 1.2 and reads them as text. */
-function yaml11Ambiguous(text: string): boolean {
-	return /^(?:y|Y|yes|Yes|YES|n|N|no|No|NO|on|On|ON|off|Off|OFF|=|<<)$|^[-+]?[0-9][0-9_]*(?::[0-5]?[0-9])+(?:\.[0-9_]*)?$|^[-+]?0[0-7_]+$|^[-+]?0b[01_]+$|^[-+]?0x[0-9a-fA-F_]+$|^[-+]?[0-9][0-9_]*(?:\.[0-9_]*)?(?:[eE][-+]?[0-9]+)?$|^[-+]?\.[0-9_]+(?:[eE][-+]?[0-9]+)?$|^[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}(?:[Tt ]|$)/.test(
-		text,
-	);
-}
-
-function quote(text: string): string {
-	return JSON.stringify(text).replace(
-		/[\u007f-\u009f\u2028\u2029\ufffe\uffff]/g,
-		(character) => `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`,
-	);
-}
-
-function listValue(items: readonly string[]): string {
-	return `[${items.map((item) => (/[[\]{},]/.test(item) ? quote(item) : companyStateValue(item))).join(", ")}]`;
-}
-
-function document(lines: readonly (readonly [string, string | null])[], text: string): string {
-	const front = lines.filter(([, value]) => value !== null).map(([key, value]) => `${key}: ${value}`);
-	return `---\n${front.join("\n")}\n---\n${text.trim() ? `${text.trim()}\n` : ""}`;
-}
-
-/** A name beside an id, for reading: one line, with every character a writer escapes a space. */
-function readable(name: string | undefined): string {
-	return (name ?? "").replace(new RegExp(WRITER_ESCAPED.source, "g"), " ").replace(/\s+/g, " ").trim();
-}
-
-function note(name: string | undefined): string {
-	return readable(name) ? ` # ${readable(name)}` : "";
-}
-
-function idList(key: string, ids: readonly string[], names?: ReadonlyMap<string, string>): string {
-	if (!ids.length) return `${key}: []`;
-	return [`${key}:`, ...ids.map((id) => `  - ${id}${note(names?.get(id))}`)].join("\n");
-}
-
-/** A name as an ATX heading's text that reads back as the same name: a trailing `#` gets a
- * closing sequence. A name that cannot be one heading line is refused here, not written. */
-function headingName(name: string): string {
-	const text = name.trim();
-	if (!text || NOT_ONE_LINE.test(text)) throw new Error("A heading name must be one line of text");
-	return text.endsWith("#") ? `${text} #` : text;
-}
-
 export function writeVisionFile(name: string, text: string): string {
 	return `# ${headingName(name)}\n${text.trim() ? `\n${text.trim()}\n` : ""}`;
 }
 
-/** The reading in the form a person reads and fixes by hand: `attention` in the settings, the sentence and its line,
- * one `## <name>` section per thing, then `## Changed` and `## Notes` when they hold lines. */
 export function writeReadingFile(file: Omit<ReadingFile, "kind">): string {
 	const out = [`# ${headingName(file.sentence)}`];
 	if (file.line !== null) out.push(file.line);
@@ -2921,11 +2160,11 @@ export function writeReadingFile(file: Omit<ReadingFile, "kind">): string {
 	if (file.changes.length)
 		out.push("", "## Changed", ...file.changes.map((change) => `- ${change.agent} ${change.what}: ${change.line}`));
 	if (file.notes.length) out.push("", "## Notes", ...file.notes.map((note) => `- ${note}`));
-	return document([["attention", companyStateValue(file.attention)]], out.join("\n"));
+	return formatFrontMatterDocument([["attention", companyStateValue(file.attention)]], out.join("\n"));
 }
 
 export function writeAgentFile(file: Omit<AgentFile, "kind">): string {
-	return document(
+	return formatFrontMatterDocument(
 		[
 			["id", file.id],
 			["name", companyStateValue(file.name)],
@@ -2941,18 +2180,17 @@ export function writeAgentFile(file: Omit<AgentFile, "kind">): string {
 	);
 }
 
-/** `names` puts each agent's or group chat's name beside its id, for reading. */
 export function writeSectionsFile(file: Omit<SectionsFile, "kind">, names?: ReadonlyMap<string, string>): string {
 	const out = ["# Sections", "", "Each line is an id. The words after it are only for reading."];
 	if (file.unassigned?.length) out.push("");
 	for (const member of file.unassigned ?? []) {
-		const name = readable(names?.get(member.id));
+		const name = readableLabel(names?.get(member.id));
 		out.push(`- ${member.id}${name ? ` ${name}` : ""}`);
 	}
 	for (const section of file.sections) {
 		out.push("", `## ${headingName(section.name)}`);
 		for (const member of section.members) {
-			const name = readable(names?.get(member.id));
+			const name = readableLabel(names?.get(member.id));
 			out.push(`- ${member.id}${name ? ` ${name}` : ""}`);
 		}
 	}
@@ -2965,15 +2203,15 @@ export function writeGroupFile(file: Omit<GroupFile, "kind">, names?: ReadonlyMa
 		`id: ${file.id}`,
 		`name: ${companyStateValue(file.name)}`,
 		...(file.subtitle !== null ? [`subtitle: ${file.subtitle ? companyStateValue(file.subtitle) : '""'}`] : []),
-		idList("agents", file.agents, names),
-		idList("people", file.people, names),
+		formatIdList("agents", file.agents, names),
+		formatIdList("people", file.people, names),
 		"---",
 	];
 	return `${front.join("\n")}\n${file.purpose.trim()}\n`;
 }
 
 export function writeConnectionFile(file: Omit<ConnectionFile, "kind">): string {
-	return document(
+	return formatFrontMatterDocument(
 		[
 			["id", file.id],
 			["service", file.service],
@@ -2991,7 +2229,7 @@ export function writeConnectionFile(file: Omit<ConnectionFile, "kind">): string 
 }
 
 export function writeHookFile(file: Omit<HookFile, "kind">): string {
-	return document(
+	return formatFrontMatterDocument(
 		[
 			["id", file.id],
 			["name", companyStateValue(file.name)],
@@ -3007,7 +2245,7 @@ export function writeHookFile(file: Omit<HookFile, "kind">): string {
 }
 
 export function writeMailboxFile(file: Omit<MailboxFile, "kind">): string {
-	return document(
+	return formatFrontMatterDocument(
 		[
 			["id", file.id],
 			["address", companyStateValue(file.address)],
@@ -3020,7 +2258,7 @@ export function writeMailboxFile(file: Omit<MailboxFile, "kind">): string {
 }
 
 export function writeRuleFile(file: Omit<RuleFile, "kind">): string {
-	return document(
+	return formatFrontMatterDocument(
 		[
 			["id", file.id],
 			["outcome", file.outcome],
@@ -3039,12 +2277,16 @@ export function writeRoutineFile(file: Omit<RoutineFile, "kind">): string {
 	];
 	if (trigger.when === "every") lines.push(["minutes", String(trigger.minutes)], ["starts", trigger.starts]);
 	if (trigger.when === "weekly")
-		lines.push(["days", listValue(trigger.days)], ["time", quote(trigger.time)], ["starts", trigger.starts]);
+		lines.push(
+			["days", listValue(trigger.days)],
+			["time", quoteYamlString(trigger.time)],
+			["starts", trigger.starts],
+		);
 	if (trigger.when === "window")
 		lines.push(
 			["minutes", String(trigger.minutes)],
-			["from", quote(trigger.from)],
-			["to", quote(trigger.to)],
+			["from", quoteYamlString(trigger.from)],
+			["to", quoteYamlString(trigger.to)],
 			["days", trigger.days ? listValue(trigger.days) : null],
 			["months", trigger.months ? `[${trigger.months.join(", ")}]` : null],
 		);
@@ -3098,30 +2340,27 @@ export function writeRoutineFile(file: Omit<RoutineFile, "kind">): string {
 		["timezone", file.timezone],
 		["ends", file.ends],
 		["runs", file.runs === null ? null : String(file.runs)],
-		["quiet", file.quiet ? quote(`${file.quiet.start}-${file.quiet.end}`) : null],
+		["quiet", file.quiet ? quoteYamlString(`${file.quiet.start}-${file.quiet.end}`) : null],
 		["quiet_timezone", file.quiet && file.quiet.timezone !== file.timezone ? file.quiet.timezone : null],
 		["effort", file.effort],
 		["reply", file.reply],
 		["conclusion", file.status === "concluded" && file.conclusion ? companyStateValue(file.conclusion) : null],
 	);
-	return document(lines, file.instructions);
+	return formatFrontMatterDocument(lines, file.instructions);
 }
 
 export function writeTodoFile(file: Omit<TodoFile, "kind">, requesterName?: string): string {
-	return document(
+	return formatFrontMatterDocument(
 		[
 			["id", file.id],
 			["title", companyStateValue(file.title)],
 			["status", file.status],
-			["requested_by", file.requestedBy ? `${file.requestedBy}${note(requesterName)}` : null],
+			["requested_by", file.requestedBy ? `${file.requestedBy}${commentNote(requesterName)}` : null],
 		],
 		file.detail,
 	);
 }
 
-/** The line of `text` that the parser of a worker's `kind` file would read as one of its section
- * headings, or null. A line ending in a carriage return counts, as the parser drops it. The worker
- * tools refuse such model text before they write anything (F2-5b). */
 export function workerTextHeading(text: string, kind: "worker-brief" | "worker-results"): string | null {
 	const names: readonly string[] = kind === "worker-brief" ? WORKER_BRIEF_SECTIONS : WORKER_RESULTS_SECTIONS;
 	for (const raw of text.split("\n")) {
@@ -3133,13 +2372,10 @@ export function workerTextHeading(text: string, kind: "worker-brief" | "worker-r
 	return null;
 }
 
-/** Model text as a worker file's section holds it: line breaks as \n, trimmed. The worker tools build
- * their requests from it, so the database compares like with like. */
 export function workerTextNormal(text: string): string {
 	return text.replace(/\r\n?/g, "\n").trim();
 }
 
-/** Model text as a section holds it ({@link workerTextNormal}). Throws when it would start a section. */
 function workerText(section: string, text: string, kind: "worker-brief" | "worker-results"): string {
 	const normal = workerTextNormal(text);
 	const heading = workerTextHeading(normal, kind);
@@ -3158,8 +2394,6 @@ function workerPathItems(section: string, paths: readonly string[], maxBytes: nu
 	return paths.map((path) => `- ${path}`).join("\n");
 }
 
-/** The platform's standing texts of a brief (contract 13), as `qorpera_company_state_worker_standing` has
- * them; the database checks a brief's against that copy. */
 export function workerStandingTexts(worker: {
 	readonly species: "in-house" | "coding";
 	readonly access: "read" | "write";
@@ -3184,13 +2418,11 @@ export function workerStandingTexts(worker: {
 	};
 }
 
-/** A worker's key on `folder-v2`: its folder's name, so the folder naming rule (§1 "Names") and the
- * path rule's reserved names (`con`, `nul`, …). Null when it may be used. */
 export function workerKeyProblem(key: string): string | null {
 	if (!isCompanyStateName(key))
-		return `"${shown(key)}" cannot name a worker's folder: use lowercase letters a-z, digits and single hyphens, at most ${COMPANY_STATE_NAME_MAX_CHARS} characters`;
+		return `"${clipShownText(key)}" cannot name a worker's folder: use lowercase letters a-z, digits and single hyphens, at most ${COMPANY_STATE_NAME_MAX_CHARS} characters`;
 	if (!holdablePath(key))
-		return `"${shown(key)}" cannot name a worker's folder: con, prn, aux, nul, com1–com9 and lpt1–lpt9 are reserved names`;
+		return `"${clipShownText(key)}" cannot name a worker's folder: con, prn, aux, nul, com1–com9 and lpt1–lpt9 are reserved names`;
 	return null;
 }
 
@@ -3209,7 +2441,7 @@ export function writeWorkerBriefFile(file: Omit<WorkerBriefFile, "kind">): strin
 		["Completion", workerText("Completion", file.completion, "worker-brief")],
 		["Follow-up", file.followUp === null ? null : workerText("Follow-up", file.followUp, "worker-brief")],
 	];
-	return document(
+	return formatFrontMatterDocument(
 		[
 			["id", file.id],
 			["title", companyStateValue(file.title)],
@@ -3240,7 +2472,7 @@ export function writeWorkerResultsFile(file: Omit<WorkerResultsFile, "kind">): s
 	if (file.needs !== null) parts.push(`## Needs\n${workerText("Needs", file.needs, "worker-results")}`);
 	if (file.files.length)
 		parts.push(`## Files\n${workerPathItems("Files", file.files, WORKER_TEXT_MAX_BYTES.filePath)}`);
-	return document(
+	return formatFrontMatterDocument(
 		[
 			["outcome", file.outcome],
 			["reported_at", file.reportedAt],
@@ -3251,9 +2483,6 @@ export function writeWorkerResultsFile(file: Omit<WorkerResultsFile, "kind">): s
 	);
 }
 
-/** A brief with one more follow-up: `follow_ups` counts it, `followed_up_at` is `at`, and
- * `## Follow-up` holds only `text` (the file's history keeps the earlier ones). Throws unless the
- * brief parses. */
 export function appendWorkerFollowUp(briefPath: string, briefText: string, text: string, at: string): string {
 	const parsed = parseCompanyStateFile(briefPath, briefText);
 	if (!parsed?.ok || parsed.file.kind !== "worker-brief") throw new Error("The worker's brief does not parse");
@@ -3261,13 +2490,12 @@ export function appendWorkerFollowUp(briefPath: string, briefText: string, text:
 	return writeWorkerBriefFile({ ...brief, followUps: brief.followUps + 1, followedUpAt: at, followUp: text });
 }
 
-/** `names` puts the member's, contact's and asking agent's names beside their ids, for reading. */
 export function writeHumanTaskFile(
 	file: Omit<HumanTaskFile, "kind" | "steps">,
 	names?: ReadonlyMap<string, string>,
 ): string {
-	const withName = (id: string | null) => (id === null ? null : `${id}${note(names?.get(id))}`);
-	return document(
+	const withName = (id: string | null) => (id === null ? null : `${id}${commentNote(names?.get(id))}`);
+	return formatFrontMatterDocument(
 		[
 			["id", file.id],
 			["title", companyStateValue(file.title)],
@@ -3291,7 +2519,7 @@ export function writeHumanTaskFile(
 }
 
 export function writeContactFile(file: Omit<ContactFile, "kind">): string {
-	return document(
+	return formatFrontMatterDocument(
 		[
 			["id", file.id],
 			["name", companyStateValue(file.name)],
@@ -3304,121 +2532,12 @@ export function writeContactFile(file: Omit<ContactFile, "kind">): string {
 	);
 }
 
-/** A setting's new value for {@link setCompanyStateSettings}: text, a whole number, a list, or
- * null to remove the key. */
-export type CompanyStateSetting = string | number | readonly string[] | null;
-
-/** Changes settings of a file with a settings block and keeps every other byte as it was: the
- * byte-order mark, each line's own line ending, notes, blank lines and the body. So a member's
- * or an agent's own layout survives a status change made from the app. A changed key keeps
- * its place, and its list lines go with it. A new key goes last in the settings. */
-export function setCompanyStateSettings(text: string, changes: Readonly<Record<string, CompanyStateSetting>>): string {
-	const mark = text.charCodeAt(0) === 0xfeff ? "\ufeff" : "";
-	const lines = text.slice(mark.length).split("\n");
-	const bare = (line: string | undefined) => (line ?? "").replace(/\r$/, "");
-	const close = bare(lines[0]) === "---" ? lines.findIndex((line, index) => index > 0 && bare(line) === "---") : -1;
-	if (close < 0) throw new Error("The file has no settings block");
-	const ending = (lines[0] ?? "").endsWith("\r") ? "\r" : "";
-	const encoded = new Map<string, string | null>();
-	for (const [key, value] of Object.entries(changes)) {
-		if (!KEY.test(key)) throw new Error(`Invalid setting name: ${key}`);
-		if (typeof value === "number" && !Number.isSafeInteger(value)) throw new Error(`${key} must be a whole number`);
-		encoded.set(
-			key,
-			value === null
-				? null
-				: typeof value === "number"
-					? String(value)
-					: typeof value === "string"
-						? companyStateValue(value)
-						: listValue(value),
-		);
-	}
-	const out: string[] = [lines[0] ?? "---"];
-	for (let index = 1; index < close; index++) {
-		const line = lines[index] ?? "";
-		const key = /^([a-z][a-z0-9_]*):/.exec(bare(line))?.[1];
-		if (key !== undefined && encoded.has(key)) {
-			const value = encoded.get(key);
-			encoded.delete(key);
-			// A key with no value on its line owns the list lines below it: its items, and the notes
-			// and blank lines between them, up to its last item. They go with it.
-			let last = index;
-			const listed = /^[a-z][a-z0-9_]*: *(?:#.*)?$/.test(bare(line));
-			for (let next = index + 1; listed && next < close; next++) {
-				const candidate = bare(lines[next]);
-				if (/^ *-(?: |$)/.test(candidate)) last = next;
-				else if (!/^ *$/.test(candidate) && !/^ *#/.test(candidate)) break;
-			}
-			index = last;
-			if (value !== null && value !== undefined) out.push(`${key}: ${value}${line.endsWith("\r") ? "\r" : ""}`);
-			continue;
-		}
-		out.push(line);
-	}
-	for (const [key, value] of encoded) if (value !== null) out.push(`${key}: ${value}${ending}`);
-	return mark + [...out, ...lines.slice(close)].join("\n");
-}
-
-// ---------------------------------------------------------------------------------------------
-// The seeded tree (contract 5.6): what a new company's folder holds when it is created.
-
-/** The Co-Founder's folder name. It can be renamed later, never deleted. */
-export const COMPANY_STATE_COFOUNDER_HANDLE = "co-founder";
-
-/** Seeded paths that cannot be deleted or moved (contract 5.6, "Approval"). The Co-Founder's folder
- * and its `agent.md` are protected by the Co-Founder rules instead, since they may be renamed. */
-export const COMPANY_STATE_SEEDED_PATHS = Object.freeze([
-	// The platform's folder itself (Jonas, 21 October 2026): everything below it is the platform's.
-	QORPERA_OS_ROOT,
-	osPath("vision"),
-	osPath("vision/vision.md"),
-	osPath("agents"),
-	osPath("agents/sections.md"),
-	osPath("agents/groups"),
-	osPath("connections"),
-	osPath("human-tasks"),
-	osPath("contacts"),
-	osPath("skills"),
-	osPath("rules"),
-	// Interfaces and tables (P16, RUNTIME-INTERFACES.md §6.1 rule 2).
-	osPath("interfaces"),
-	osPath("interfaces/order.md"),
-	osPath("tables"),
-	osPath("tables/areas"),
-	osPath("tables/areas/table.toml"),
-	osPath("tables/areas/rows.csv"),
-] as const);
-
-/** The Co-Founder's instructions when a company is created: a thin job, not the platform's brain
- * (contract 9.3). Its first job is the vision. */
-export const COMPANY_STATE_COFOUNDER_INSTRUCTIONS = `You are the Co-Founder. You hold the company as a whole: its direction, its team, its awareness of where it stands, and the partnership with the founders.
-
-## How you lead
-- Start moving from the first conversation: shape QorperaOS/vision/vision.md with the founders as real findings and early concepts come in, keeping the company's name as its first line and the vision current as the company evolves; every agent reads it at every run.
-- Hire owners when the work needs them, keep QorperaOS/agents/sections.md tidy so the team is easy to find, and evolve the team as priorities shift.
-- Hand bounded work to agents, group chats, and workers, and bring the founders crisp decisions, blockers, and real risks — each with the position you recommend, in plain everyday language.
-- Work by changing the company's files. Make no commitments outside the company without the member responsible.`;
-
-export const COMPANY_STATE_SURFACE_FIRST_COFOUNDER_INSTRUCTIONS = `You are the Co-Founder. You hold the company as a whole: its direction, its live Surfaces, its awareness of where things stand, and the partnership with the founders.
-
-## How you lead
-- Start moving from the first conversation: turn the founders' direction directly into tangible, previewable Surfaces (Identity, Strategy, and core product Surfaces) so the active Interfaces hold the live essence of the company.
-- Populate Identity (identity/) first with brand philosophy, voice, and design tokens so every downstream surface inherits a coherent foundation.
-- Use the Strategy surface (surfaces/strategy) as the living war room for the grand plan, competing strategic plays, competitive landscape, interactive unit economics, and falsifiable hypotheses. For specialized planning workspaces, sketching rooms, GTM trackers, or calculators, create dedicated Custom Studio Surfaces (archetype: "studio", sourceKind: "folder") rather than legacy apps/ tools or scattered markdown files.
-- Activate 1 to 2 core product surfaces on Day 0 and launch focused sessions or 2-to-3-variant explorations so founders have real work to open and real directions to flick through right away.
-- Think like a sharp, competitive capitalist: research real incumbents, rival pricing, supply/demand incentives, CAC, margins, and capacity ceilings before proposing a plan. Stress-test weak assumptions candidly instead of smoothing them over, and distinguish verified facts, researched benchmarks, and explicit hypotheses.
-- Every live-build surface projects its git codebase under code/<owner>/<name>, and Studio/Identity/Strategy surfaces project Company Files directly. Never create legacy apps/ widgets, persona org charts, or loose planning/strategy markdown files. Link Surfaces in chat with [Title](surface:<slug>) or [Title](surface:<slug>#<tab>).
-- Keep founders focused on signal: previewable results and the one decision that genuinely needs them. Make no commitments outside the company without the member responsible.`;
-
 export interface CompanyStateSeedEntry {
 	readonly path: string;
 	readonly kind: "folder" | "file";
-	/** A file's text; every seeded file parses with {@link parseCompanyStateFile}. */
 	readonly text?: string;
 }
 
-/** A founder at the founding table: their display name and the role they wrote (may be empty). */
 export interface CompanyStateSeedFounder {
 	readonly displayName: string;
 	readonly role: string;
@@ -3427,30 +2546,18 @@ export interface CompanyStateSeedFounder {
 export interface CompanyStateSeedOptions {
 	readonly companyName: string;
 	readonly cofounderId: string;
-	/** The founders' own vision text, placed after the name and before the seeded headings. */
 	readonly vision?: string;
-	/** The founding team, in join order: listed under "How we work" as "- name: role". */
 	readonly founders?: readonly CompanyStateSeedFounder[];
-	/** The Co-Founder's first task (decision 2): a todo file in its own folder. */
 	readonly firstTodo?: { readonly id: string; readonly requestedBy: string | null };
-	/** The ids of the library's interfaces and tables (`interfaceLibraryFiles`), random unless given. A creation commits
-	 * whole, so each attempt may draw new ones. */
 	readonly newId?: () => string;
 	readonly surfaceFirst?: boolean;
 }
 
-/** The Co-Founder's first todo when the founding table starts the company. */
-export const COMPANY_STATE_FIRST_TODO_PATH = osPath(
-	`agents/${COMPANY_STATE_COFOUNDER_HANDLE}/todos/start-with-the-founders.md`,
-);
-
-/** The vision a new company starts with: the name, the founders' text, then the four headings, with the founders
- * and their roles under "How we work". */
 function seedVision(options: CompanyStateSeedOptions): string {
 	const team = (options.founders ?? [])
 		.map((founder) => {
-			const name = readable(founder.displayName);
-			const role = readable(founder.role);
+			const name = readableLabel(founder.displayName);
+			const role = readableLabel(founder.role);
 			return name ? `- ${name}${role ? `: ${role}` : ""}` : "";
 		})
 		.filter(Boolean);
@@ -3468,9 +2575,6 @@ function seedVision(options: CompanyStateSeedOptions): string {
 	);
 }
 
-/** The folders and files a new company starts with, parents before children. The creation commit writes them in
- * one change set, as the platform. Throws when a file would not parse, e.g. a founders' vision past the size limit,
- * so the caller never sends a creation commit the database refuses. */
 export function companyStateSeedTree(options: CompanyStateSeedOptions): CompanyStateSeedEntry[] {
 	const tree = seedEntries(options);
 	for (const entry of tree) {
@@ -3483,7 +2587,7 @@ export function companyStateSeedTree(options: CompanyStateSeedOptions): CompanyS
 }
 
 function seedIdentityEntries(options: CompanyStateSeedOptions): CompanyStateSeedEntry[] {
-	const name = readable(options.companyName) || "New Company";
+	const name = readableLabel(options.companyName) || "New Company";
 	const rawVision = (options.vision ?? "").trim();
 	const summaryLine = rawVision.split(/\r?\n/, 1)[0]?.trim() || "Brand foundation shaped with the founders.";
 	const brief = [
@@ -3589,8 +2693,6 @@ function seedEntries(options: CompanyStateSeedOptions): CompanyStateSeedEntry[] 
 	];
 }
 
-/** QorperaOS/interfaces/ and QorperaOS/tables/ with the library's pages and tables (RUNTIME-INTERFACES.md §8), parents
- * before children. */
 function seedLibrary(newId: () => string): CompanyStateSeedEntry[] {
 	const files = interfaceLibraryFiles(newId);
 	const entries: CompanyStateSeedEntry[] = [];
@@ -3610,83 +2712,41 @@ function seedLibrary(newId: () => string): CompanyStateSeedEntry[] {
 	return entries;
 }
 
-// ---------------------------------------------------------------------------------------------
-// Human tasks: the seeded skill, the proof's names, and the person's change (H2).
-
-/** The seeded company skill on writing human tasks (Q1 §5). A company may edit or remove it. */
-export const COMPANY_STATE_HUMAN_TASK_SKILL_PATH = osPath("skills/human-task/SKILL.md");
-export const COMPANY_STATE_HUMAN_TASK_SKILL = `---
-name: human-task
-description: Hand work only a person can do to a member or a contact as a human task in QorperaOS/human-tasks/, and follow it until it is accepted.
----
-# Human tasks
-
-Use a human task only for work no agent can do: signing, paying, posting or opening letters, meeting people, fitting hardware, or a step a website demands of a person. Try the company folder, your connections, the web and your own computer first.
-
-## Write a good task
-- One physical outcome per task.
-- Steps a stranger could follow: where to go, what to bring, and what counts as proof. Put them under \`## Steps\`, one \`- [ ]\` line each.
-- A due date with slack before the real deadline. It must be in the future, also when you move it or return the task.
-- \`proof:\` lists what counts as done: photo, file, signature, note.
-- When a member must type a code or a password, put only a label in \`secret:\` ("Code from the SMS"). Never put a code, a password or any other secret in the task. A contact's task has no secret.
-- For a contact, check that their \`asks\` covers the work and that their file has an \`email\`, and list in \`files:\` only what they may see.
-- Name a contact only by \`contact:\` (their id), never by name, in titles, steps, reasons and notes: if they ask to be forgotten, nothing else names them.
-
-## The file
-\`QorperaOS/human-tasks/<name>.md\` with \`id\`, \`title\`, \`status: open\`, \`member:\` or \`contact:\`, \`from:\` (your own id), \`todo:\` (the id of your todo that waits on it) and \`due:\`, plus \`minutes\`, \`proof\` and \`files\` when they help. Keep your todo blocked until the task is accepted.
-
-## Follow it
-- You are woken when someone else changes your task: the person marks it done or says they can't, a member accepts, returns or cancels it, hands it to another person, or hands it to you. You are also woken once when it is overdue. Your own changes never wake you. When the agent that asked is gone, the Co-Founder is woken instead.
-- Done: check the proof in \`QorperaOS/human-tasks/<name>/\`. Set \`accepted\`, or \`returned\` with a \`reason\` and a new due date.
-- Declined: find another route or another person.
-- Overdue: remind, move the due date, hand it to someone else, or tell the Co-Founder.
-- No longer needed: set \`cancelled\`, with a \`reason\` when the person had already finished.
-`;
-
-/** The proof kinds that arrive as files under the task's `proof/` folder; `note` is `note.md`. */
 export const HUMAN_TASK_PROOF_FILE_KINDS = Object.freeze(["photo", "file", "signature"] as const);
 
-/** A task's own folder, beside its file: `QorperaOS/human-tasks/<t>.md` → `QorperaOS/human-tasks/<t>`. */
 export function humanTaskFolder(taskPath: string): string {
 	const where = companyStatePath(taskPath);
 	if (where?.kind !== "human-task" || companyStatePathProblems(taskPath).length)
-		throw new RangeError(`Not a human task's path: ${shown(taskPath)}`);
+		throw new RangeError(`Not a human task's path: ${clipShownText(taskPath)}`);
 	return taskPath.slice(0, -3);
 }
 
-/** Where the writers keep a piece of proof: `QorperaOS/human-tasks/<t>/proof/<kind>-<n>.<ext>`, so the database
- * can tell each listed kind is there (H2 §1). `n` counts from 1; `extension` is lowercase. */
 export function humanTaskProofPath(
 	taskPath: string,
 	kind: (typeof HUMAN_TASK_PROOF_FILE_KINDS)[number],
 	n: number,
 	extension: string,
 ): string {
-	if (!HUMAN_TASK_PROOF_FILE_KINDS.includes(kind)) throw new RangeError(`Not a proof file kind: ${shown(kind)}`);
+	if (!HUMAN_TASK_PROOF_FILE_KINDS.includes(kind))
+		throw new RangeError(`Not a proof file kind: ${clipShownText(kind)}`);
 	if (!Number.isSafeInteger(n) || n < 1) throw new RangeError("A proof file's number counts from 1");
-	if (!/^[a-z0-9]{1,10}$/.test(extension)) throw new RangeError(`Not a file extension: ${shown(extension)}`);
+	if (!/^[a-z0-9]{1,10}$/.test(extension)) throw new RangeError(`Not a file extension: ${clipShownText(extension)}`);
 	return `${humanTaskFolder(taskPath)}/proof/${kind}-${n}.${extension}`;
 }
 
-/** The person's note: `QorperaOS/human-tasks/<t>/note.md`. */
 export function humanTaskNotePath(taskPath: string): string {
 	return `${humanTaskFolder(taskPath)}/note.md`;
 }
 
-/** What the person may change on their own task (H2 §1): one box, or the task done or declined. */
 export type HumanTaskPersonChange =
 	| { readonly kind: "tick"; readonly step: number; readonly done: boolean }
 	| { readonly kind: "done" }
 	| { readonly kind: "declined"; readonly reason: string };
 
-/** The person's change to a task's text, as every writer makes it (the web, H3; the link service, H5):
- * a tick flips one step's box and nothing else; done and declined set the status (removing or giving
- * `reason`) and keep every other byte. The database accepts nothing more from the person. Throws when
- * the task is not the person's to change now, or the result would not parse. */
 export function humanTaskPersonChange(taskPath: string, text: string, change: HumanTaskPersonChange): string {
 	const parsed = parseCompanyStateFile(taskPath, text);
 	if (!parsed || !parsed.ok || parsed.file.kind !== "human-task")
-		throw new RangeError(`Not a human task that parses: ${shown(taskPath)}`);
+		throw new RangeError(`Not a human task that parses: ${clipShownText(taskPath)}`);
 	const task = parsed.file;
 	if (task.status !== "open" && task.status !== "returned")
 		throw new RangeError(`A task that is ${task.status} is not the person's to change`);

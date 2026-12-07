@@ -2,19 +2,6 @@ import { parseCloudCompanyPath } from "@qorpera/cloud-client/company-path-schema
 import { folderKey } from "@qorpera/contracts";
 import { type DigitalPostFile, type DigitalPostLetter, digitalPostLetterText, sha256Hex } from "./digital-post-memo.ts";
 
-/**
- * How a Digital Post letter lies in the company folder. Each letter is one folder,
- * `digital-post/<year>/<yyyy-mm-dd> <sender> - <title> (<its message id>)`, holding:
- *
- * - `letter.md`: who sent it, when, its flags, deadlines and links, and the main document's text when there is one;
- *   what an agent reads first;
- * - `letter.json`: every field of the letter as Digital Post delivered it (files by size and SHA-256), since Digital
- *   Post deletes a letter once it is receipted and the folder then holds the company's only copy;
- * - the letter's documents, each under the sender's file name made safe for the folder.
- *
- * The date is the day the sender made the letter, in Danish time. The folder writer commits all of it as the platform.
- */
-
 export const DIGITAL_POST_FOLDER = "digital-post";
 const SENDER_CHARACTERS = 40;
 const TITLE_CHARACTERS = 80;
@@ -36,14 +23,12 @@ const COPENHAGEN_TIME = new Intl.DateTimeFormat("en-GB", {
 });
 
 export interface DigitalPostLetterFile {
-	/** The file's name inside the letter's folder. */
 	readonly name: string;
 	readonly mediaType: string;
 	readonly bytes: Uint8Array;
 	readonly sha256: string;
 }
 
-/** What the Mailbox lists for a letter, and the database keeps for the folder's index (`digital-post/letters.json`). */
 export interface DigitalPostLetterSummary {
 	readonly messageUuid: string;
 	readonly folder: string;
@@ -57,7 +42,6 @@ export interface DigitalPostLetterSummary {
 	readonly replyBy: string | null;
 	readonly caseId: string | null;
 	readonly files: number;
-	/** Whether `letter.md` holds the main document's text. */
 	readonly text: boolean;
 	readonly snippet: string | null;
 }
@@ -68,8 +52,6 @@ export interface DigitalPostLetterLayout {
 	readonly summary: DigitalPostLetterSummary;
 }
 
-/** A name the folder can hold: NFKC first (so a full-width slash becomes one and is then replaced), no separators or
- * characters Windows refuses, one line, at most `characters`, no trailing dot or space, not a device name. */
 export function digitalPostSafeName(text: string, fallback: string, characters: number): string {
 	let name = text
 		.normalize("NFKC")
@@ -87,7 +69,6 @@ export function digitalPostSafeName(text: string, fallback: string, characters: 
 		parseCloudCompanyPath(`${DIGITAL_POST_FOLDER}/${name}`);
 		return name;
 	} catch {
-		// Something the folder's key would still refuse: plain letters and digits only.
 		const plain = name.replace(/[^A-Za-z0-9æøåÆØÅ ._()-]/g, "-").replace(/[. ]+$/, "");
 		return plain && !DEVICE_NAME.test(plain) ? plain : fallback;
 	}
@@ -98,7 +79,6 @@ function day(iso: string, fallback: Date): string {
 	return COPENHAGEN_DAY.format(Number.isNaN(parsed.getTime()) ? fallback : parsed);
 }
 
-/** `2026-10-22 09:14` in Danish time, or the text as the sender wrote it when it is not a time. */
 function shownTime(iso: string | null): string | null {
 	if (iso === null) return null;
 	const parsed = new Date(iso);
@@ -110,12 +90,10 @@ function oneLine(text: string): string {
 	return text.replace(/\s+/g, " ").trim();
 }
 
-/** A Markdown link's text: brackets and backslashes escaped. */
 function markdownLabel(text: string): string {
 	return text.replace(/[\\[\]]/g, (character) => `\\${character}`);
 }
 
-/** A URL inside `<...>`: what would end it (spaces, angle brackets) percent-encoded. */
 function autolink(url: string): string {
 	return oneLine(url).replace(/[<>\s]/g, (character) => encodeURIComponent(character));
 }
@@ -182,11 +160,6 @@ function letterMarkdown(
 		.trimEnd()}\n`;
 }
 
-/**
- * The folder and files of one letter. `extracted` is the main document's text when the caller read it from a PDF
- * (`from`, one of the letter's files; digital-post-pdf-text.ts); otherwise the letter's own text or HTML version is
- * used.
- */
 export function layOutDigitalPostLetter(
 	letter: DigitalPostLetter,
 	received: Date,
@@ -214,7 +187,7 @@ export function layOutDigitalPostLetter(
 				name,
 				mediaType: MEDIA_TYPE.test(file.encodingFormat) ? file.encodingFormat : "application/octet-stream",
 				bytes: file.bytes,
-				sha256: sha256Hex(file.bytes),
+				sha256: file.sha256 ?? sha256Hex(file.bytes),
 			});
 			shown.push({ name, role: document.role, label: document.label });
 		}
@@ -246,7 +219,11 @@ export function layOutDigitalPostLetter(
 			caseId: letter.caseId,
 			files: files.length,
 			text: text !== null && text !== "",
-			snippet: summaryText ? [...summaryText].slice(0, SNIPPET_CHARACTERS).join("") : null,
+			snippet: summaryText
+				? summaryText.length <= SNIPPET_CHARACTERS
+					? summaryText
+					: [...summaryText].slice(0, SNIPPET_CHARACTERS).join("")
+				: null,
 		},
 	};
 }

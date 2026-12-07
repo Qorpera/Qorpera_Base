@@ -8,14 +8,6 @@ import { connectorOutcome } from "./cloud-connector-http.ts";
 import type { CloudSecretConnectorAdapter } from "./cloud-secret-broker.ts";
 import { validateCloudConnectorInput } from "./cloud-secret-tools.ts";
 
-/**
- * Builds the broker-side adapters for one catalog connector. The builder owns
- * the checks every operation shares: the broker's destination and credential
- * name must equal the catalog's, the sealed credential must be present, and
- * the business arguments must satisfy the closed schema a second time. The
- * provider recipe receives only a bearer token and validated arguments.
- */
-
 export interface ConnectorOperationContext {
 	readonly fetch: typeof fetch;
 	readonly origin: string;

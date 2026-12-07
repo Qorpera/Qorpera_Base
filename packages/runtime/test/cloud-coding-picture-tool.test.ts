@@ -194,6 +194,36 @@ describe("cloud-coding-picture-tool", () => {
 		const conflict = await f.call(request({ operationKey: "hero-conflict" }));
 		expect(answer(conflict)).toMatchObject({ state: "not_applied", outcome: "conflict", reason: "exists" });
 		expect(conflict.image).toBeUndefined();
+		expect(f.made).toHaveBeenCalledTimes(1);
+
+		const wrongVersion = await f.call(
+			request({
+				operationKey: "hero-stale-version",
+				expectedVersion: "00000000-0000-4000-8000-000000000099",
+			}),
+		);
+		expect(answer(wrongVersion)).toMatchObject({
+			state: "not_applied",
+			outcome: "conflict",
+			reason: "version_mismatch",
+		});
+		expect(wrongVersion.image).toBeUndefined();
+		expect(f.made).toHaveBeenCalledTimes(1);
+
+		const missingTarget = await f.call(
+			request({
+				operationKey: "hero-missing-version",
+				path: "assets/does-not-exist.png",
+				expectedVersion: "00000000-0000-4000-8000-000000000099",
+			}),
+		);
+		expect(answer(missingTarget)).toMatchObject({
+			state: "not_applied",
+			outcome: "conflict",
+			reason: "missing",
+		});
+		expect(missingTarget.image).toBeUndefined();
+		expect(f.made).toHaveBeenCalledTimes(1);
 
 		const replaced = await f.call(
 			request({

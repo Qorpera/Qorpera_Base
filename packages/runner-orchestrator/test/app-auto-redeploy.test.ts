@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -11,6 +13,7 @@ import {
 	shouldAutoRedeployOnCodeChange,
 } from "../src/app-auto-redeploy.ts";
 import { CompanyMachineSecretsManager } from "../src/company-machine-secrets.ts";
+import { createRepoBuildSerializer } from "../src/native-webapp-deploy.ts";
 
 const SHA_BEFORE = "1".repeat(40);
 const SHA_AFTER = "2".repeat(40);
@@ -26,7 +29,7 @@ describe("app-auto-redeploy", () => {
 				buildCommand: "npm run build",
 				reloadCommand: "systemctl reload billing-app",
 				rollbackCommand: "systemctl reload billing-app-prev",
-				healthUrl: "http://127.0.0.1:3000/health",
+				healthUrl: "https://billing-app.qorpera.site/health",
 				healthExpectStatus: 200,
 				healthTimeoutMs: 3000,
 				healthAttempts: 2,
@@ -43,6 +46,22 @@ describe("app-auto-redeploy", () => {
 				buildCommand: "npm run build",
 				reloadCommand: "reload",
 				healthUrl: "http://127.0.0.1:3000/health",
+			}),
+		).toThrow(/https/);
+		expect(() =>
+			parseAppDeployConfig({
+				site: "billing-app",
+				buildCommand: "npm run build",
+				reloadCommand: "reload",
+				healthUrl: "https://127.0.0.1:3000/health",
+			}),
+		).toThrow(/blocked/);
+		expect(() =>
+			parseAppDeployConfig({
+				site: "billing-app",
+				buildCommand: "npm run build",
+				reloadCommand: "reload",
+				healthUrl: "https://billing-app.qorpera.site/health",
 				injectRuntimeSecrets: true,
 			}),
 		).toThrow(/not yet supported/);
@@ -51,7 +70,7 @@ describe("app-auto-redeploy", () => {
 				site: "billing-app",
 				buildCommand: "npm run build",
 				reloadCommand: "reload",
-				healthUrl: "http://127.0.0.1:3000/health",
+				healthUrl: "https://billing-app.qorpera.site/health",
 				injectDatabaseUrl: true,
 			}),
 		).toThrow(/not yet supported/);
@@ -99,7 +118,7 @@ describe("app-auto-redeploy", () => {
 					paths: ["apps/billing/**"],
 					buildCommand: "npm run build",
 					reloadCommand: "reload-app",
-					healthUrl: "http://127.0.0.1:3000/health",
+					healthUrl: "https://billing-app.qorpera.site/health",
 					healthAttempts: 2,
 					healthIntervalMs: 0,
 					injectRuntimeSecrets: true,
@@ -231,7 +250,7 @@ describe("app-auto-redeploy", () => {
 					buildCommand: "npm run build",
 					reloadCommand: "reload-app",
 					rollbackCommand: "rollback-app",
-					healthUrl: "http://127.0.0.1:3000/health",
+					healthUrl: "https://billing-app.qorpera.site/health",
 					healthAttempts: 2,
 					healthIntervalMs: 0,
 					injectRuntimeSecrets: true,
@@ -347,7 +366,7 @@ describe("app-auto-redeploy", () => {
 			paths: ["src/**"],
 			buildCommand: "npm run build",
 			reloadCommand: "reload",
-			healthUrl: "http://127.0.0.1:3000/health",
+			healthUrl: "https://billing-app.qorpera.site/health",
 			healthAttempts: 1,
 			healthIntervalMs: 0,
 		});
@@ -514,7 +533,7 @@ describe("app-auto-redeploy", () => {
 			paths: ["src/**"],
 			buildCommand: "npm run build",
 			reloadCommand: "reload",
-			healthUrl: "http://127.0.0.1:3000/health",
+			healthUrl: "https://billing-app.qorpera.site/health",
 			healthAttempts: 1,
 			healthIntervalMs: 0,
 		});
@@ -723,7 +742,7 @@ describe("app-auto-redeploy", () => {
 			paths: ["src/**"],
 			buildCommand: "npm run build",
 			reloadCommand: "reload",
-			healthUrl: "http://127.0.0.1:3000/health",
+			healthUrl: "https://billing-app.qorpera.site/health",
 			healthAttempts: 1,
 			healthIntervalMs: 0,
 			injectRuntimeSecrets: true,
@@ -739,8 +758,8 @@ describe("app-auto-redeploy", () => {
 			const appHostBodies: Array<Record<string, unknown>> = [];
 			const directLoginEvents: Array<{ method: string; url: string; body?: Record<string, unknown> }> = [];
 			let appHostSeq = 0;
-			let reloadDeployMode: "ok" | "timeout_abort" = "ok";
-			let rollbackDeployMode: "ok" | "http_500" | "timeout_abort" = "ok";
+			let reloadDeployMode: "ok" | "http_422" | "timeout_abort" = "ok";
+			let rollbackDeployMode: "ok" | "http_422" | "http_500" | "timeout_abort" = "ok";
 			const control = {
 				call: vi.fn(async (method: string, args: Record<string, unknown>) => {
 					if (method === "qorpera_code_site_for_auto_redeploy") {
@@ -852,8 +871,14 @@ describe("app-auto-redeploy", () => {
 						appHostSeq += 1;
 						const parsed = JSON.parse(init.body ?? "{}") as Record<string, unknown>;
 						appHostBodies.push(parsed);
+						if (reloadDeployMode === "http_422" && parsed.deployment_id === newDepId) {
+							return { status: 422, body: "invalid image" };
+						}
 						if (reloadDeployMode === "timeout_abort" && parsed.deployment_id === newDepId) {
 							throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
+						}
+						if (rollbackDeployMode === "http_422" && parsed.deployment_id === oldDepId) {
+							return { status: 422, body: "rollback refused" };
 						}
 						if (rollbackDeployMode === "http_500" && parsed.deployment_id === oldDepId) {
 							return { status: 500, body: "rollback container failed" };
@@ -938,13 +963,13 @@ describe("app-auto-redeploy", () => {
 			).toBe(true);
 
 			directLoginEvents.length = 0;
-			rollbackDeployMode = "http_500";
-			const ctxRbFail = await autoRedeploy(
+			rollbackDeployMode = "http_422";
+			const ctxRbRefused = await autoRedeploy(
 				claim,
 				{ state: "fast-forward", mainBefore: SHA_BEFORE, mainSha: SHA_AFTER, filesChanged: 1, change: 11 },
 				new AbortController().signal,
 			);
-			const resRbFail = await runPostLandAppAutoRedeploy({
+			const resRbRefused = await runPostLandAppAutoRedeploy({
 				config,
 				event: {
 					kind: "landed",
@@ -952,15 +977,15 @@ describe("app-auto-redeploy", () => {
 					change: "11",
 					mainBefore: SHA_BEFORE,
 					mainAfter: SHA_AFTER,
-					paths: ctxRbFail!.paths ?? [],
+					paths: ctxRbRefused!.paths ?? [],
 				},
 				hooks: {
-					...ctxRbFail!.hooks,
+					...ctxRbRefused!.hooks,
 					probeHealth: async () => ({ ok: false, status: 503, error: "smoke failed" }),
 				},
 				signal: new AbortController().signal,
 			});
-			expect(resRbFail.status).toBe("rollback_failed");
+			expect(resRbRefused.status).toBe("rollback_failed");
 			expect(
 				directLoginEvents.some(
 					(e) =>
@@ -972,6 +997,32 @@ describe("app-auto-redeploy", () => {
 					(e) => e.method === "DELETE" && e.url.endsWith(`/direct-login?principal=${oldDepId}`),
 				),
 			).toBe(false);
+
+			directLoginEvents.length = 0;
+			rollbackDeployMode = "http_500";
+			const ctxRb500 = await autoRedeploy(
+				claim,
+				{ state: "fast-forward", mainBefore: SHA_BEFORE, mainSha: SHA_AFTER, filesChanged: 1, change: 14 },
+				new AbortController().signal,
+			);
+			const resRb500 = await runPostLandAppAutoRedeploy({
+				config,
+				event: {
+					kind: "landed",
+					repo: "acme/billing",
+					change: "14",
+					mainBefore: SHA_BEFORE,
+					mainAfter: SHA_AFTER,
+					paths: ctxRb500!.paths ?? [],
+				},
+				hooks: {
+					...ctxRb500!.hooks,
+					probeHealth: async () => ({ ok: false, status: 503, error: "smoke failed" }),
+				},
+				signal: new AbortController().signal,
+			});
+			expect(resRb500.status).toBe("rollback_failed");
+			expect(directLoginEvents.some((e) => e.method === "DELETE")).toBe(false);
 
 			directLoginEvents.length = 0;
 			rollbackDeployMode = "timeout_abort";
@@ -1001,6 +1052,7 @@ describe("app-auto-redeploy", () => {
 			rollbackDeployMode = "ok";
 
 			directLoginEvents.length = 0;
+			appHostBodies.length = 0;
 			reloadDeployMode = "timeout_abort";
 			const ctxReloadTimeout = await autoRedeploy(
 				claim,
@@ -1024,6 +1076,39 @@ describe("app-auto-redeploy", () => {
 				signal: new AbortController().signal,
 			});
 			expect(resReloadTimeout.status).toBe("rolled_back");
+			expect(appHostBodies.map((b) => b.deployment_id)).toEqual([newDepId, oldDepId]);
+			expect(
+				directLoginEvents.some(
+					(e) => e.method === "DELETE" && e.url.endsWith(`/direct-login?principal=${newDepId}`),
+				),
+			).toBe(true);
+
+			directLoginEvents.length = 0;
+			appHostBodies.length = 0;
+			reloadDeployMode = "http_422";
+			const ctxReloadRefused = await autoRedeploy(
+				claim,
+				{ state: "fast-forward", mainBefore: SHA_BEFORE, mainSha: SHA_AFTER, filesChanged: 1, change: 15 },
+				new AbortController().signal,
+			);
+			const resReloadRefused = await runPostLandAppAutoRedeploy({
+				config,
+				event: {
+					kind: "landed",
+					repo: "acme/billing",
+					change: "15",
+					mainBefore: SHA_BEFORE,
+					mainAfter: SHA_AFTER,
+					paths: ctxReloadRefused!.paths ?? [],
+				},
+				hooks: {
+					...ctxReloadRefused!.hooks,
+					probeHealth: async () => ({ ok: true, status: 200 }),
+				},
+				signal: new AbortController().signal,
+			});
+			expect(resReloadRefused.status).toBe("rolled_back");
+			expect(appHostBodies.map((b) => b.deployment_id)).toEqual([newDepId]);
 			expect(
 				directLoginEvents.some(
 					(e) => e.method === "DELETE" && e.url.endsWith(`/direct-login?principal=${newDepId}`),
@@ -1037,7 +1122,7 @@ describe("app-auto-redeploy", () => {
 						site: "billing-app",
 						buildCommand: "npm run build",
 						reloadCommand: "reload",
-						healthUrl: "http://127.0.0.1:3000/health",
+						healthUrl: "https://billing-app.qorpera.site/health",
 						injectRuntimeSecrets: true,
 					},
 					{ allowRuntimeSecretInjection: false, allowDatabaseUrlInjection: true },
@@ -1049,7 +1134,7 @@ describe("app-auto-redeploy", () => {
 						site: "billing-app",
 						buildCommand: "npm run build",
 						reloadCommand: "reload",
-						healthUrl: "http://127.0.0.1:3000/health",
+						healthUrl: "https://billing-app.qorpera.site/health",
 						injectDatabaseUrl: true,
 					},
 					{ allowRuntimeSecretInjection: true, allowDatabaseUrlInjection: false },
@@ -1062,7 +1147,7 @@ describe("app-auto-redeploy", () => {
 				paths: ["src/**"],
 				buildCommand: "npm run build",
 				reloadCommand: "reload",
-				healthUrl: "http://127.0.0.1:3000/health",
+				healthUrl: "https://billing-app.qorpera.site/health",
 				healthAttempts: 1,
 				healthIntervalMs: 0,
 			});
@@ -1157,6 +1242,223 @@ describe("app-auto-redeploy", () => {
 				DATABASE_URL: dbUrl,
 			});
 		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("pins native-edge health probe strictly to deployed.upstreamAddr, enforces rawConfig 32KiB cap, and serializes full redeploy lifecycle", async () => {
+		const root = await mkdtemp(join(tmpdir(), "qorpera-redeploy-ssrf-serial-"));
+		const companyId = randomUUID();
+		const environmentId = randomUUID();
+		const siteId = randomUUID();
+		const dep0 = randomUUID();
+		const dep1 = randomUUID();
+		const dep2 = randomUUID();
+		const machineSha = "c".repeat(64);
+		const img0 = `127.0.0.1:5000/qorpera-apps/billing@sha256:${"0".repeat(64)}`;
+		const img1 = `127.0.0.1:5000/qorpera-apps/billing@sha256:${"1".repeat(64)}`;
+		const img2 = `127.0.0.1:5000/qorpera-apps/billing@sha256:${"2".repeat(64)}`;
+		const claim = {
+			profileId: companyId,
+			environmentId,
+			repository: { host: "qorpera", owner: "acme", name: "billing", baseBranch: "main" },
+		} as never;
+		const hitPaths: string[] = [];
+		const upstreamServer = createServer((req, res) => {
+			hitPaths.push(req.url ?? "");
+			res.writeHead(200);
+			res.end("ok");
+		});
+		await new Promise<void>((resolve) => upstreamServer.listen(0, "127.0.0.1", () => resolve()));
+		const upstreamPort = (upstreamServer.address() as AddressInfo).port;
+		try {
+			const oversizedRedeploy = createNativeEdgeAutoRedeploy({
+				control: { call: vi.fn() },
+				codeHostJobs: { run: async (_c, _e, _s, fn) => await fn({} as never, {} as never) },
+				nativeEdge: {
+					routerInternalUrl: "http://127.0.0.1:8094",
+					controlToken: "edge-tok",
+					appHostInternalUrl: "http://127.0.0.1:8096",
+					appHostControlToken: "app-tok",
+				},
+				owner: "node-1",
+				machineIdSha256: machineSha,
+				readDeployConfig: async () => ({
+					rawConfig: `${" ".repeat(33 * 1024)}{"site":"billing-app"}`,
+					paths: ["src/a.ts"],
+				}),
+				exportSource: async () => ({ sourceDir: root }),
+			});
+			await expect(
+				oversizedRedeploy(
+					claim,
+					{ state: "fast-forward", mainBefore: SHA_BEFORE, mainSha: SHA_AFTER, filesChanged: 1, change: 1 },
+					new AbortController().signal,
+				),
+			).rejects.toThrow(/maximum size/);
+
+			let liveDeploymentId: string = dep0;
+			let liveImageRef = img0;
+			let releaseFirstReload!: () => void;
+			const firstReloadGate = new Promise<void>((resolve) => {
+				releaseFirstReload = resolve;
+			});
+			const events: string[] = [];
+			const serialize = createRepoBuildSerializer();
+			const rawConfig = JSON.stringify({
+				autoRedeploy: true,
+				site: "billing-app",
+				paths: ["src/**"],
+				buildCommand: "npm run build",
+				reloadCommand: "reload",
+				healthUrl: "https://billing-app.qorpera.site/ignored-path",
+				healthAttempts: 1,
+				healthIntervalMs: 0,
+			});
+
+			const autoRedeploy = createNativeEdgeAutoRedeploy({
+				control: {
+					call: vi.fn(async (method: string, args: Record<string, unknown>) => {
+						if (method === "qorpera_code_site_for_auto_redeploy") {
+							return {
+								schema: "qorpera.code-site-auto-redeploy/v1",
+								found: true,
+								companyId,
+								siteId,
+								slug: "billing-app",
+								kind: "server",
+								tree: SHA_AFTER,
+								currentDeploymentId: liveDeploymentId,
+								currentImageRef: liveImageRef,
+								existingDeploymentId: null,
+								existingImageRef: null,
+								appPort: 3000,
+								healthPath: "/readyz",
+								idleTimeoutSec: 600,
+								memoryMb: 512,
+								vcpuLimit: 1,
+							};
+						}
+						if (method === "qorpera_web_code_deployment_register") {
+							const depId = args.p_change === 1 ? dep1 : dep2;
+							return {
+								schema: "qorpera.web-code-deployment/v1",
+								state: "ready",
+								siteId,
+								slug: "billing-app",
+								versionId: randomUUID(),
+								deploymentId: depId,
+								versionNumber: Number(args.p_change),
+								kind: "server",
+							};
+						}
+						if (method === "qorpera_code_site_auto_redeploy_switch") {
+							liveDeploymentId = String(args.p_deployment_id);
+							liveImageRef = liveDeploymentId === dep1 ? img1 : liveDeploymentId === dep2 ? img2 : img0;
+							events.push(`switch:${String(args.p_mode)}:${liveDeploymentId}`);
+							return {
+								schema: "qorpera.code-site-auto-redeploy-switch/v1",
+								state: "live",
+								siteId,
+								deploymentId: liveDeploymentId,
+								versionId: randomUUID(),
+								upstreamAddr: args.p_upstream_addr,
+							};
+						}
+						throw new Error(`unexpected rpc ${method}`);
+					}),
+				},
+				codeHostJobs: { run: async (_c, _e, _s, fn) => await fn({} as never, {} as never) },
+				nativeEdge: {
+					routerInternalUrl: "http://127.0.0.1:8094",
+					controlToken: "edge-tok",
+					appHostInternalUrl: "http://127.0.0.1:8096",
+					appHostControlToken: "app-tok",
+					buildAppImage: async (input) => {
+						events.push(`build:${input.change}`);
+						return { ociImageRef: input.change === 1 ? img1 : img2, builtMs: 5 };
+					},
+					appHostFetchImpl: async (_url, init) => {
+						const body = JSON.parse(init.body ?? "{}") as { deployment_id: string };
+						events.push(`deploy:${body.deployment_id}`);
+						if (body.deployment_id === dep1) {
+							await firstReloadGate;
+						}
+						return {
+							status: 200,
+							body: JSON.stringify({ upstream_addr: `127.0.0.1:${upstreamPort}` }),
+						};
+					},
+				},
+				owner: "node-1",
+				machineIdSha256: machineSha,
+				readDeployConfig: async () => ({ rawConfig, paths: ["src/a.ts"] }),
+				exportSource: async () => ({ sourceDir: root }),
+				serialize,
+			});
+
+			const ctx1 = await autoRedeploy(
+				claim,
+				{ state: "fast-forward", mainBefore: SHA_BEFORE, mainSha: SHA_AFTER, filesChanged: 1, change: 1 },
+				new AbortController().signal,
+			);
+			const ctx2 = await autoRedeploy(
+				claim,
+				{ state: "fast-forward", mainBefore: SHA_BEFORE, mainSha: SHA_AFTER, filesChanged: 1, change: 2 },
+				new AbortController().signal,
+			);
+			const cfg = parseAppDeployConfig(rawConfig);
+			const run1 = runPostLandAppAutoRedeploy({
+				config: cfg,
+				event: {
+					kind: "landed",
+					repo: "acme/billing",
+					change: "1",
+					mainBefore: SHA_BEFORE,
+					mainAfter: SHA_AFTER,
+					paths: ["src/a.ts"],
+				},
+				hooks: ctx1!.hooks,
+				signal: new AbortController().signal,
+			});
+			await vi.waitFor(() => expect(events).toContain(`deploy:${dep1}`));
+			const run2 = runPostLandAppAutoRedeploy({
+				config: cfg,
+				event: {
+					kind: "landed",
+					repo: "acme/billing",
+					change: "2",
+					mainBefore: SHA_BEFORE,
+					mainAfter: SHA_AFTER,
+					paths: ["src/a.ts"],
+				},
+				hooks: {
+					...ctx2!.hooks,
+					probeHealth: async () => ({ ok: false, status: 503, error: "second failed" }),
+				},
+				signal: new AbortController().signal,
+			});
+			await new Promise((r) => setTimeout(r, 20));
+			expect(events).not.toContain("build:2");
+			releaseFirstReload();
+
+			const [res1, res2] = await Promise.all([run1, run2]);
+			expect(res1).toMatchObject({ status: "deployed", releaseId: dep1, healthStatus: 200 });
+			expect(hitPaths).toEqual(["/readyz"]);
+			expect(res2).toMatchObject({ status: "rolled_back", failedReleaseId: dep2, restoredReleaseId: dep1 });
+			expect(events).toEqual([
+				"build:1",
+				`deploy:${dep1}`,
+				`switch:release:${dep1}`,
+				"build:2",
+				`deploy:${dep2}`,
+				`switch:release:${dep2}`,
+				`deploy:${dep1}`,
+				`switch:back:${dep1}`,
+			]);
+		} finally {
+			upstreamServer.closeAllConnections();
+			await new Promise<void>((resolve) => upstreamServer.close(() => resolve()));
 			await rm(root, { recursive: true, force: true });
 		}
 	});

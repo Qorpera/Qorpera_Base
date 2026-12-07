@@ -142,7 +142,7 @@ describe("shared agent activity", () => {
 		await f.company.refreshMentions();
 		await settle();
 		f.draw();
-		expect(waiting).toHaveBeenCalledWith(profileA.profileId);
+		expect(waiting).toHaveBeenCalledWith(profileA.profileId, expect.any(AbortSignal));
 		expect(f.company.agentState(staff.id)).toBe("decision");
 		expect(f.rail.querySelector(".rail-row-copy small")?.textContent).toBe("Needs you");
 		expect(f.rail.querySelector(".rail-row")?.getAttribute("aria-label")).toContain("Needs you");

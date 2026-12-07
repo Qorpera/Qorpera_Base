@@ -20,11 +20,12 @@ export interface PostgrestRpcResult<T = unknown> {
 
 export interface PostgrestRpcPromise<T = unknown> extends PromiseLike<PostgrestRpcResult<T>> {
 	abortSignal(signal: AbortSignal): PostgrestRpcPromise<T>;
+	traceparent(header: string): PostgrestRpcPromise<T>;
 }
 
 export interface PostgrestAuthUserResult {
 	readonly data: { readonly user: { readonly id?: string; readonly email?: string } | null };
-	readonly error: { readonly message: string } | null;
+	readonly error: { readonly message: string; readonly status?: number } | null;
 }
 
 export interface PostgrestStorageListItem {
@@ -78,6 +79,7 @@ export function createPostgrestClient(
 		name: string,
 		args: Record<string, unknown> | undefined,
 		parentSignal?: AbortSignal,
+		traceparentHeader?: string,
 	): Promise<PostgrestRpcResult<T>> {
 		return withTimeoutScope(
 			timeoutMs,
@@ -86,7 +88,7 @@ export function createPostgrestClient(
 				try {
 					response = await fetcher(`${base}/rest/v1/rpc/${encodeURIComponent(name)}`, {
 						method: "POST",
-						headers: rpcHeaders,
+						headers: traceparentHeader ? { ...rpcHeaders, traceparent: traceparentHeader } : rpcHeaders,
 						body: JSON.stringify(args ?? {}),
 						redirect: "error",
 						signal,
@@ -123,7 +125,9 @@ export function createPostgrestClient(
 								},
 							};
 						}
-					} catch {}
+					} catch {
+						return { data: null, error: { message: `HTTP ${response.status}` } };
+					}
 					return { data: null, error: { message: `HTTP ${response.status}` } };
 				}
 				if (!text) return { data: null, error: null };
@@ -140,14 +144,19 @@ export function createPostgrestClient(
 	return {
 		rpc<T = unknown>(name: string, args?: Record<string, unknown>): PostgrestRpcPromise<T> {
 			let attachedSignal: AbortSignal | undefined;
+			let attachedTraceparent: string | undefined;
 			let started: Promise<PostgrestRpcResult<T>> | undefined;
 			const run = (): Promise<PostgrestRpcResult<T>> => {
-				started ??= executeRpc<T>(name, args, attachedSignal);
+				started ??= executeRpc<T>(name, args, attachedSignal, attachedTraceparent);
 				return started;
 			};
 			const builder: PostgrestRpcPromise<T> = {
 				abortSignal(signal: AbortSignal) {
 					attachedSignal = signal;
+					return builder;
+				},
+				traceparent(header: string) {
+					attachedTraceparent = header;
 					return builder;
 				},
 				then(onFulfilled, onRejected) {
@@ -174,7 +183,10 @@ export function createPostgrestClient(
 						}
 						if (!response.ok) {
 							void response.body?.cancel().catch(() => undefined);
-							return { data: { user: null }, error: { message: `HTTP ${response.status}` } };
+							return {
+								data: { user: null },
+								error: { message: `HTTP ${response.status}`, status: response.status },
+							};
 						}
 						try {
 							const text = await readBoundedText(response, 64 * 1024, {
@@ -229,12 +241,15 @@ export function createPostgrestClient(
 										error: { message: error instanceof Error ? error.message : "Storage list transport error" },
 									};
 								}
+								if (!response.ok) {
+									void response.body?.cancel().catch(() => undefined);
+									return { data: null, error: { message: `HTTP ${response.status}` } };
+								}
 								try {
 									const text = await readBoundedText(response, maxResponseBytes, {
 										signal,
 										ignoreContentLength: response.headers.has("content-encoding"),
 									});
-									if (!response.ok) return { data: null, error: { message: `HTTP ${response.status}` } };
 									const parsed: unknown = text ? JSON.parse(text) : [];
 									return Array.isArray(parsed)
 										? { data: parsed as PostgrestStorageListItem[], error: null }
@@ -268,12 +283,15 @@ export function createPostgrestClient(
 										error: { message: error instanceof Error ? error.message : "Storage remove transport error" },
 									};
 								}
+								if (!response.ok) {
+									void response.body?.cancel().catch(() => undefined);
+									return { data: null, error: { message: `HTTP ${response.status}` } };
+								}
 								try {
 									const text = await readBoundedText(response, maxResponseBytes, {
 										signal,
 										ignoreContentLength: response.headers.has("content-encoding"),
 									});
-									if (!response.ok) return { data: null, error: { message: `HTTP ${response.status}` } };
 									return { data: text ? (JSON.parse(text) as unknown) : null, error: null };
 								} catch (error) {
 									return {
@@ -289,4 +307,29 @@ export function createPostgrestClient(
 			},
 		},
 	};
+}
+
+const CACHED_POSTGREST_CLIENTS = new Map<string, PostgrestClient>();
+const MAX_CACHED_POSTGREST_CLIENTS = 16;
+
+export function getCachedPostgrestClient(
+	supabaseUrl: string,
+	serviceKey: string,
+	options?: PostgrestClientOptions,
+): PostgrestClient {
+	if (options?.fetchImplementation) {
+		return createPostgrestClient(supabaseUrl, serviceKey, options);
+	}
+	const timeoutMs = options?.timeoutMs ?? DEFAULT_RPC_TIMEOUT_MS;
+	const maxResponseBytes = options?.maxResponseBytes ?? DEFAULT_RPC_MAX_RESPONSE_BYTES;
+	const cacheKey = `${supabaseUrl}\0${serviceKey}\0${timeoutMs}\0${maxResponseBytes}`;
+	const existing = CACHED_POSTGREST_CLIENTS.get(cacheKey);
+	if (existing) return existing;
+	if (CACHED_POSTGREST_CLIENTS.size >= MAX_CACHED_POSTGREST_CLIENTS) {
+		const oldest = CACHED_POSTGREST_CLIENTS.keys().next().value;
+		if (oldest !== undefined) CACHED_POSTGREST_CLIENTS.delete(oldest);
+	}
+	const client = createPostgrestClient(supabaseUrl, serviceKey, options);
+	CACHED_POSTGREST_CLIENTS.set(cacheKey, client);
+	return client;
 }

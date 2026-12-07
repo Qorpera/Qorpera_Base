@@ -9,12 +9,10 @@ import type {
 	CloudRunnerWork,
 } from "./orchestrator.ts";
 import type { ClaimedSurfaceSessionJob } from "./surface-worker-loop.ts";
+import { outboundOrchestratorTraceHeaders } from "./trace-context.ts";
 
 const PROVIDER_RESPONSE_LIMIT_BYTES = 64 * 1024;
-// A full-VM provider may legitimately spend up to five minutes booting and
-// proving guest readiness before acquire returns. Keep the transport boundary
-// above that backend contract so the orchestrator can renew its durable claim
-// instead of releasing a healthy but still-booting machine.
+// WHY: Keep transport timeout above the 5-minute full-VM boot contract so claims renew instead of dropping healthy booting guests.
 const PROVIDER_REQUEST_TIMEOUT_MS = 10 * 60_000;
 const ADAPTER_PATTERN = /^[a-z][a-z0-9_-]{0,63}$/;
 
@@ -131,7 +129,6 @@ export interface CloudRunnerProviderAdmissionRefusal {
 
 export class CloudRunnerProviderRequestError extends Error {
 	readonly status: number;
-	/** Set when the provider answered a typed admission refusal (ceiling or node chooser). */
 	readonly admission: CloudRunnerProviderAdmissionRefusal | undefined;
 
 	constructor(
@@ -139,8 +136,7 @@ export class CloudRunnerProviderRequestError extends Error {
 		admission?: CloudRunnerProviderAdmissionRefusal,
 		action?: CloudRunnerProviderRequest["action"],
 	) {
-		// This code comes from our request, never backend error text. It survives
-		// durable error redaction and distinguishes acquisition from delivery.
+		// WHY: Code comes from our request action, never backend error text, so it survives redaction.
 		super(`Runner provider request failed (${status})${action ? ` [code=PROVIDER_${action.toUpperCase()}]` : ""}`);
 		this.name = "CloudRunnerProviderRequestError";
 		this.status = status;
@@ -150,7 +146,6 @@ export class CloudRunnerProviderRequestError extends Error {
 
 const ADMISSION_BODY_LIMIT_BYTES = 4096;
 
-/** Reads a bounded 422 body and keeps only a well-formed admission refusal. */
 async function providerAdmissionRefusal(response: {
 	readonly status: number;
 	readonly body?: { cancel(): Promise<void> } | null;
@@ -185,8 +180,6 @@ async function providerAdmissionRefusal(response: {
 	return { state: body.state, reason: body.reason };
 }
 
-/** HTTP boundary to a managed-computer provisioner. The provisioner receives
- * the plaintext job capability only during delivery; Supabase stores its hash. */
 export class HttpCloudRunnerProviderAdapter implements CloudRunnerProviderAdapter {
 	readonly adapterId: string;
 	readonly #url: string;
@@ -226,7 +219,7 @@ export class HttpCloudRunnerProviderAdapter implements CloudRunnerProviderAdapte
 					action: "acquire",
 					adapter_id: this.adapterId,
 					acquisition_id: work.runId,
-					work: structuredClone(work),
+					work,
 				},
 				signal,
 			),
@@ -244,8 +237,8 @@ export class HttpCloudRunnerProviderAdapter implements CloudRunnerProviderAdapte
 				schema: "qorpera.runner-provider/v1",
 				action: "deliver",
 				adapter_id: this.adapterId,
-				runner: structuredClone(runner),
-				delivery: structuredClone(delivery),
+				runner,
+				delivery,
 			},
 			signal,
 		);
@@ -261,7 +254,7 @@ export class HttpCloudRunnerProviderAdapter implements CloudRunnerProviderAdapte
 				schema: "qorpera.runner-provider/v1",
 				action: "stop",
 				adapter_id: this.adapterId,
-				runner: structuredClone(runner),
+				runner,
 				reason,
 			},
 			signal,
@@ -277,7 +270,7 @@ export class HttpCloudRunnerProviderAdapter implements CloudRunnerProviderAdapte
 				action: "surface_session",
 				adapter_id: this.adapterId,
 				machine_id: machineId,
-				session: structuredClone(job),
+				session: job,
 			},
 			signal,
 		);
@@ -290,6 +283,7 @@ export class HttpCloudRunnerProviderAdapter implements CloudRunnerProviderAdapte
 				headers: {
 					authorization: `Bearer ${this.#token}`,
 					"content-type": "application/json",
+					...outboundOrchestratorTraceHeaders(),
 				},
 				body: JSON.stringify(body),
 				redirect: "error",

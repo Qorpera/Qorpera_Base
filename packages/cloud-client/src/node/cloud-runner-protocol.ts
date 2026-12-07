@@ -41,7 +41,6 @@ export interface CloudRunnerJob {
 	profileId: string;
 	environmentId: string;
 	sessionId?: string;
-	/** Absent for a folder-v2 run, which has no Company File substrate (folder core C3, P23). */
 	substrateVersionId?: string;
 	clientJobId: string;
 	assignmentId?: string;
@@ -82,7 +81,6 @@ export type CloudRunnerControlRequest =
 			assignmentCapability: string;
 	  }
 	| {
-			/** Accept, describe and (with `nativeLeaseSeconds`) native authority in one transaction. */
 			action: "start";
 			runnerId: string;
 			assignmentId: string;
@@ -193,12 +191,15 @@ export function optionalUuid(value: unknown, label: string): string | undefined 
 	return value === null || value === undefined ? undefined : runnerUuid(value, label);
 }
 
-export function optionalText(value: unknown, label: string, maximum: number): string | undefined {
-	if (value === null || value === undefined) return undefined;
+export function runnerText(value: unknown, label: string, maximum: number): string {
 	if (typeof value !== "string" || value.length < 1 || value.length > maximum) {
 		throw new Error(`Runner control returned invalid ${label}`);
 	}
 	return value;
+}
+
+export function optionalText(value: unknown, label: string, maximum: number): string | undefined {
+	return value === null || value === undefined ? undefined : runnerText(value, label, maximum);
 }
 
 export function parseCloudRunner(value: unknown): CloudRunner {
@@ -222,36 +223,32 @@ export function parseCloudRunner(value: unknown): CloudRunner {
 	if (input.online && (input.status !== "active" || !sessionExpiresAt)) {
 		throw new Error("Runner control returned inconsistent online state");
 	}
+	const platform = optionalText(input.platform, "runner platform", 80);
+	const runnerVersion = optionalText(input.runner_version, "runner version", 80);
+	const activatedAt = optionalTimestamp(input.activated_at, "runner activation time");
+	const lastSeenAt = optionalTimestamp(input.last_seen_at, "runner last seen time");
+	const revokedByUserId = optionalUuid(input.revoked_by_user_id, "runner revoking user id");
+	const revokedAt = optionalTimestamp(input.revoked_at, "runner revocation time");
 	return {
 		runnerId: runnerUuid(input.runner_id, "runner id"),
 		profileId: runnerUuid(input.profile_id, "runner profile id"),
 		clientRunnerId: runnerUuid(input.client_runner_id, "runner client id"),
-		displayName: optionalText(input.display_name, "runner display name", 120) as string,
+		displayName: runnerText(input.display_name, "runner display name", 120),
 		runnerKind: input.runner_kind,
 		capabilities: parsedCapabilities,
 		maxConcurrency: boundedInteger(input.max_concurrency, "runner concurrency", 1, 16),
 		status: input.status,
 		online: input.online,
-		...(optionalText(input.platform, "runner platform", 80) ? { platform: input.platform as string } : {}),
-		...(optionalText(input.runner_version, "runner version", 80)
-			? { runnerVersion: input.runner_version as string }
-			: {}),
+		...(platform ? { platform } : {}),
+		...(runnerVersion ? { runnerVersion } : {}),
 		activationExpiresAt: timestamp(input.activation_expires_at, "runner activation expiry"),
 		...(sessionExpiresAt ? { sessionExpiresAt } : {}),
 		registeredByUserId: runnerUuid(input.registered_by_user_id, "runner registering user id"),
 		createdAt: timestamp(input.created_at, "runner creation time"),
-		...(optionalTimestamp(input.activated_at, "runner activation time")
-			? { activatedAt: timestamp(input.activated_at, "runner activation time") }
-			: {}),
-		...(optionalTimestamp(input.last_seen_at, "runner last seen time")
-			? { lastSeenAt: timestamp(input.last_seen_at, "runner last seen time") }
-			: {}),
-		...(optionalUuid(input.revoked_by_user_id, "runner revoking user id")
-			? { revokedByUserId: runnerUuid(input.revoked_by_user_id, "runner revoking user id") }
-			: {}),
-		...(optionalTimestamp(input.revoked_at, "runner revocation time")
-			? { revokedAt: timestamp(input.revoked_at, "runner revocation time") }
-			: {}),
+		...(activatedAt ? { activatedAt } : {}),
+		...(lastSeenAt ? { lastSeenAt } : {}),
+		...(revokedByUserId ? { revokedByUserId } : {}),
+		...(revokedAt ? { revokedAt } : {}),
 		activeLeaseCount: boundedInteger(input.active_lease_count, "runner active lease count", 0, 16),
 	};
 }
@@ -291,51 +288,43 @@ export function parseCloudRunnerJob(value: unknown): CloudRunnerJob {
 	) {
 		throw new Error("Runner control returned inconsistent output substrate");
 	}
+	const runId = optionalUuid(input.run_id, "runner execution run id");
+	const sessionId = optionalUuid(input.session_id, "runner job session id");
+	const substrateVersionId = optionalUuid(input.substrate_version_id, "runner job substrate id");
+	const assignmentId = optionalUuid(input.assignment_id, "runner assignment id");
+	const runnerId = optionalUuid(input.runner_id, "runner job runner id");
+	const lastError = optionalText(input.last_error, "runner job error", 1000);
+	const startedAt = optionalTimestamp(input.started_at, "runner job start time");
+	const finishedAt = optionalTimestamp(input.finished_at, "runner job finish time");
+	const cancelledByUserId = optionalUuid(input.cancelled_by_user_id, "runner job cancelling user id");
+	const cancelledAt = optionalTimestamp(input.cancelled_at, "runner job cancellation time");
 	return {
 		jobId: runnerUuid(input.job_id, "runner job id"),
-		...(optionalUuid(input.run_id, "runner execution run id")
-			? { runId: runnerUuid(input.run_id, "runner execution run id") }
-			: {}),
+		...(runId ? { runId } : {}),
 		profileId: runnerUuid(input.profile_id, "runner job profile id"),
 		environmentId: runnerUuid(input.environment_id, "runner job environment id"),
-		...(optionalUuid(input.session_id, "runner job session id")
-			? { sessionId: runnerUuid(input.session_id, "runner job session id") }
-			: {}),
-		...(optionalUuid(input.substrate_version_id, "runner job substrate id")
-			? { substrateVersionId: runnerUuid(input.substrate_version_id, "runner job substrate id") }
-			: {}),
+		...(sessionId ? { sessionId } : {}),
+		...(substrateVersionId ? { substrateVersionId } : {}),
 		clientJobId: runnerUuid(input.client_job_id, "runner client job id"),
-		...(optionalUuid(input.assignment_id, "runner assignment id")
-			? { assignmentId: runnerUuid(input.assignment_id, "runner assignment id") }
-			: {}),
+		...(assignmentId ? { assignmentId } : {}),
 		requiredCapability: capability(input.required_capability),
 		jobType: input.job_type,
 		payload: objectJson(input.payload, "runner job payload"),
 		status: input.status,
 		attemptCount: boundedInteger(input.attempt_count, "runner job attempt count", 0, 1000),
-		...(optionalUuid(input.runner_id, "runner job runner id")
-			? { runnerId: runnerUuid(input.runner_id, "runner job runner id") }
-			: {}),
+		...(runnerId ? { runnerId } : {}),
 		...(result ? { result } : {}),
 		outputArtifactCount,
 		...(outputArtifactIndexId ? { outputArtifactIndexId } : {}),
 		...(outputSubstrateVersionId ? { outputSubstrateVersionId } : {}),
-		...(optionalText(input.last_error, "runner job error", 1000) ? { lastError: input.last_error as string } : {}),
+		...(lastError ? { lastError } : {}),
 		createdByUserId: runnerUuid(input.created_by_user_id, "runner job creating user id"),
 		createdAt: timestamp(input.created_at, "runner job creation time"),
-		...(optionalTimestamp(input.started_at, "runner job start time")
-			? { startedAt: timestamp(input.started_at, "runner job start time") }
-			: {}),
+		...(startedAt ? { startedAt } : {}),
 		...(leaseExpiresAt ? { leaseExpiresAt } : {}),
-		...(optionalTimestamp(input.finished_at, "runner job finish time")
-			? { finishedAt: timestamp(input.finished_at, "runner job finish time") }
-			: {}),
-		...(optionalUuid(input.cancelled_by_user_id, "runner job cancelling user id")
-			? { cancelledByUserId: runnerUuid(input.cancelled_by_user_id, "runner job cancelling user id") }
-			: {}),
-		...(optionalTimestamp(input.cancelled_at, "runner job cancellation time")
-			? { cancelledAt: timestamp(input.cancelled_at, "runner job cancellation time") }
-			: {}),
+		...(finishedAt ? { finishedAt } : {}),
+		...(cancelledByUserId ? { cancelledByUserId } : {}),
+		...(cancelledAt ? { cancelledAt } : {}),
 	};
 }
 

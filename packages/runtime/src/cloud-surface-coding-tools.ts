@@ -1,11 +1,5 @@
 import { type SurfaceFolderContents, surfaceFolderRoots } from "@qorpera/cloud-client/surface-folder-files";
-import {
-	IDENTITY_TOKENS_CSS_PATH,
-	type JsonValue,
-	type StudioBinaryRef,
-	type StudioPatchOp,
-	SURFACE_LAYOUT_PATH,
-} from "@qorpera/contracts";
+import { type JsonValue, type StudioBinaryRef, SURFACE_LAYOUT_PATH } from "@qorpera/contracts";
 import type { CloudCompanyFolderClient } from "./cloud-company-folder-client.ts";
 import type { CloudCompanyPathControl } from "./cloud-company-path-gateway.ts";
 import { type CloudCompanyDataDoor, cloudDataTools } from "./cloud-data-tools.ts";
@@ -26,29 +20,20 @@ import { type CloudStudioSkillReader, cloudStudioSkill } from "./cloud-skill-too
 import { recordStudioChatGptVoiceClips, type StudioChatGptVoiceMachine } from "./cloud-studio-voice-recorder.ts";
 import { createStageSurfaceArtifactTool } from "./cloud-surface-artifact-tool.ts";
 import { createCodingViewAttachmentTool } from "./cloud-surface-images.ts";
-import {
-	createInspectSurfaceTool,
-	type StudioInspectBinaryMeta,
-	type StudioInspectLocalAsset,
-	studioInspectAsker,
-} from "./cloud-surface-inspect-tool.ts";
+import { createInspectSurfaceTool, studioInspectAsker } from "./cloud-surface-inspect-tool.ts";
 import { createComposeSurfaceLayoutTool } from "./cloud-surface-layout-tool.ts";
 import { createNarrateExplainerTool } from "./cloud-surface-narrate-tool.ts";
 import { createStudioPictureTool } from "./cloud-surface-picture-tool.ts";
 import {
-	chainFolderPreviewOverlays,
-	createSurfaceFolderPreviewOverlay,
-	createSurfaceSessionOwnOverlay,
-} from "./cloud-surface-preview-overlay.ts";
-import {
-	applyStudioTextOps,
 	buildFolderSurfaceInstructions,
 	buildOpsSurfaceInstructions,
 	cloudStudioFileReader,
 	collectFolderPatchBaseFiles,
+	createStudioTurnOverlayLedger,
 	folderText,
+	MAX_STUDIO_TEXT_READ_BYTES,
 	normalizeStudioRelativePath,
-	readRawOptionalFolderText,
+	prepareSurfaceFolderOverlays,
 	type SurfaceSessionTurnInput,
 	surfaceStudioPageView,
 } from "./cloud-surface-session-runner.ts";
@@ -64,7 +49,6 @@ import type { CloudVoiceName } from "./cloud-voice-channel.ts";
 
 export type CodingWorkspaceKind = "git_repo" | "surface_folder" | "surface_ops";
 
-const MAX_STUDIO_TEXT_READ_BYTES = 262_144;
 const MAX_STAGED_LAYOUT_READ_BYTES = 1024 * 1024;
 const STUDIO_FOLDER_TOOLS: ReadonlySet<string> = new Set([
 	"company_read",
@@ -399,43 +383,41 @@ export async function prepareSurfaceCodingWorkspace(options: {
 	const writableRoots = isInternalReconciliation ? [] : [notesRoot];
 	const stagedRoots = [folderRoot];
 
-	const externalPreviewOverlay =
-		!isInternalReconciliation && folder && previewBaseChanges.length > 0
-			? createSurfaceFolderPreviewOverlay({
-					folderRoot,
-					previewBaseChanges,
-					previewReconciliations: surfaceSession.previewReconciliations ?? [],
-					liveReader: folder,
-				})
-			: null;
-	const previewOverlayStatus = externalPreviewOverlay ? await externalPreviewOverlay.prepare(signal) : null;
-	const baseReaderForPatch = externalPreviewOverlay && folder ? externalPreviewOverlay.wrapTextReader(folder) : folder;
-	const ownSessionOverlay =
-		!isInternalReconciliation &&
-		baseReaderForPatch &&
-		sessionOpenChanges.some((change) => change.kind === "folder_patch")
-			? createSurfaceSessionOwnOverlay({
-					folderRoot,
-					sessionOpenChanges,
-					baseReader: baseReaderForPatch,
-					replyChangeId,
-				})
-			: null;
-	const ownOverlayStatus = ownSessionOverlay ? await ownSessionOverlay.prepare(signal) : null;
-	const turnReadOverlay = chainFolderPreviewOverlays(externalPreviewOverlay, ownSessionOverlay);
-	const effectiveFolderReader = turnReadOverlay && folder ? turnReadOverlay.wrapTextReader(folder) : folder;
-
-	let contents: SurfaceFolderContents | null = null;
-	if (folder) {
-		try {
-			const readStudio = cloudStudioFileReader(folder);
-			contents = await readStudio(surfaceFolderRoots({ folderRoot, slug: surfaceSession.surfaceSlug }), signal);
-		} catch (error) {
-			if (signal.aborted) throw error;
-			contents = null;
-		}
-	}
+	const [overlays, loadedContents] = await Promise.all([
+		prepareSurfaceFolderOverlays({
+			folderRoot,
+			folderReader: folder,
+			isInternalReconciliation,
+			previewBaseChanges,
+			previewReconciliations: surfaceSession.previewReconciliations ?? [],
+			sessionOpenChanges,
+			replyChangeId,
+			signal,
+		}),
+		folder
+			? (async (): Promise<SurfaceFolderContents | null> => {
+					try {
+						const readStudio = cloudStudioFileReader(folder);
+						return await readStudio(surfaceFolderRoots({ folderRoot, slug: surfaceSession.surfaceSlug }), signal);
+					} catch (error) {
+						if (signal.aborted) throw error;
+						return null;
+					}
+				})()
+			: Promise.resolve(null),
+	]);
+	const {
+		externalPreviewOverlay,
+		previewOverlayStatus,
+		baseReaderForPatch,
+		ownSessionOverlay,
+		ownOverlayStatus,
+		turnReadOverlay,
+		effectiveFolderReader,
+	} = overlays;
+	let contents: SurfaceFolderContents | null = loadedContents;
 	const baseContentsFiles: Readonly<Record<string, string>> = contents ? { ...contents.files } : {};
+	const baseContentsBinaries = contents?.binaries ?? {};
 	if (contents && turnReadOverlay) {
 		const layoutPath = `${folderRoot}/${SURFACE_LAYOUT_PATH}`;
 		const overlaidLayout = await turnReadOverlay.lookup(layoutPath, signal);
@@ -459,27 +441,23 @@ export async function prepareSurfaceCodingWorkspace(options: {
 	const skill =
 		view.page === "layout" ? await cloudStudioSkill(SURFACE_STARTER_SKILLS[view.starter], readSkill, signal) : null;
 
-	const stagedText = new Map<string, string | null>();
-	const stagedBytesBySha = new Map<string, { readonly bytes: Uint8Array; readonly mediaType: string }>();
-	const stagedBinaries = new Map<string, { readonly bytes: Uint8Array; readonly mediaType: string }>();
-	const stagedOpsByChangeId = new Map<string, StudioPatchOp[]>();
-	const replacedInTurnChangeIds = new Set<string>();
-	const optionGroupByChangeId = new Map<string, string | null>(
-		sessionOpenChanges.map((ch) => [ch.changeId, ch.optionGroupKey ?? null]),
-	);
-	const localSourceByPath = new Map<string, StudioInspectLocalAsset>();
-	const localSourceByChangeId = new Map<string, Map<string, StudioInspectLocalAsset>>();
+	const overlayLedger = createStudioTurnOverlayLedger({
+		folderRoot,
+		previewBaseChanges,
+		sessionOpenChanges,
+		replyChangeId,
+		...(surfaceSession.openScenesOps ? { openScenesOps: surfaceSession.openScenesOps } : {}),
+		baseReaderForPatch,
+		effectiveFolderReader,
+	});
 	const rawStageBytes = surfaceSession.stageBytes ?? surfaceSession.narrateExplainer?.stageBytes;
 	const trackedStageBytes = rawStageBytes
 		? async (bytes: Uint8Array, mediaType: string, reqSignal: AbortSignal): Promise<StudioBinaryRef> => {
 				const ref = await rawStageBytes(bytes, mediaType, reqSignal);
-				stagedBytesBySha.set(ref.fileSha256, { bytes, mediaType });
+				overlayLedger.stagedBytesBySha.set(ref.fileSha256, { bytes, mediaType });
 				return ref;
 			}
 		: undefined;
-	if (surfaceSession.openScenesOps && surfaceSession.openScenesOps.length > 0) {
-		applyStudioTextOps(stagedText, surfaceSession.openScenesOps, folderRoot);
-	}
 	const trackedSurfacePatch: SurfacePatchToolPort = {
 		async stageSurfacePatch(sessionIdArg, request, context) {
 			let effectiveRequest = request;
@@ -495,56 +473,18 @@ export async function prepareSurfaceCodingWorkspace(options: {
 				}
 			}
 			const result = await stageSurfacePatch(sessionIdArg, effectiveRequest, context);
-			const targetId = request.changeId ?? result.changeId;
-			const prevGroup = optionGroupByChangeId.get(targetId) ?? null;
-			const resolvedGroup = request.optionGroup ?? prevGroup;
-			optionGroupByChangeId.set(result.changeId, resolvedGroup);
-			if (request.replaceAll) {
-				replacedInTurnChangeIds.add(result.changeId);
-				localSourceByChangeId.delete(result.changeId);
-			}
-			const prevChangeOps = request.replaceAll ? [] : (stagedOpsByChangeId.get(result.changeId) ?? []);
-			stagedOpsByChangeId.set(result.changeId, [...prevChangeOps, ...request.ops]);
-			const perChangeLocal = localSourceByChangeId.get(result.changeId);
-			if (perChangeLocal) {
-				for (const op of request.ops) {
-					const rel = normalizeStudioRelativePath(op.path, folderRoot);
-					if (rel) perChangeLocal.delete(`${folderRoot}/${rel}`);
-				}
-			}
-			const includeInDefault = !resolvedGroup || result.changeId === replyChangeId;
-			if (includeInDefault) {
-				applyStudioTextOps(stagedText, request.ops, folderRoot);
-				for (const op of request.ops) {
-					const rel = normalizeStudioRelativePath(op.path, folderRoot);
-					if (!rel) continue;
-					const full = `${folderRoot}/${rel}`;
-					localSourceByPath.delete(full);
-					if (op.op === "delete" || op.op === "write_text" || op.op === "merge_json") {
-						stagedBinaries.delete(rel);
-					} else if (op.op === "write_file") {
-						stagedText.delete(rel);
-						const cached = stagedBytesBySha.get(op.file.fileSha256);
-						if (cached) stagedBinaries.set(rel, cached);
-						else stagedBinaries.delete(rel);
-					}
-				}
-			}
+			overlayLedger.recordBatch({
+				targetChangeId: request.changeId ?? result.changeId,
+				resultChangeId: result.changeId,
+				ops: request.ops,
+				...(request.replaceAll ? { replaceAll: true } : {}),
+				...(request.optionGroup !== undefined ? { optionGroup: request.optionGroup } : {}),
+			});
 			return result;
 		},
 	};
-	const readStudioText = async (relativePath: string, reqSignal: AbortSignal): Promise<string | null> => {
-		const rel = normalizeStudioRelativePath(relativePath, folderRoot);
-		if (!rel) return null;
-		if (stagedText.has(rel)) return stagedText.get(rel) ?? null;
-		if (!effectiveFolderReader) return null;
-		return readRawOptionalFolderText(
-			effectiveFolderReader,
-			`${folderRoot}/${rel}`,
-			MAX_STUDIO_TEXT_READ_BYTES,
-			reqSignal,
-		);
-	};
+	const readStudioText = (relativePath: string, reqSignal: AbortSignal): Promise<string | null> =>
+		overlayLedger.readText(relativePath, reqSignal);
 	const layoutStaging: SurfaceLayoutStaging | undefined = baseReaderForPatch
 		? {
 				folderRoot,
@@ -677,11 +617,10 @@ export async function prepareSurfaceCodingWorkspace(options: {
 								voiceModel: surfaceSession.voiceModel?.trim() || "chatgpt-voice",
 								voiceName: surfaceSession.voiceName?.trim() || "cove",
 								readStudioText,
-								stageBytes: voicePort.stageBytes,
+								stageBytes: trackedStageBytes ?? voicePort.stageBytes,
 								surfacePatch: trackedSurfacePatch,
 								...(voicePort.synthesizeGemini ? { synthesizeGemini: voicePort.synthesizeGemini } : {}),
 								...(synthesizeChatGptVoice ? { synthesizeChatGptVoice } : {}),
-								onStagedOps: (ops) => applyStudioTextOps(stagedText, ops, folderRoot),
 							}),
 						]
 					: [];
@@ -698,18 +637,11 @@ export async function prepareSurfaceCodingWorkspace(options: {
 							}),
 						]
 					: [];
-			const readCurrentLayoutTextStrict = async (reqSignal: AbortSignal): Promise<string | null> => {
-				if (stagedText.has(SURFACE_LAYOUT_PATH)) return stagedText.get(SURFACE_LAYOUT_PATH) ?? null;
-				if (!effectiveFolderReader) {
-					throw new Error("SURFACE_FOLDER_UNAVAILABLE");
-				}
-				return folderText(
-					effectiveFolderReader,
-					`${folderRoot}/${SURFACE_LAYOUT_PATH}`,
-					MAX_STAGED_LAYOUT_READ_BYTES,
-					reqSignal,
-				);
-			};
+			const readCurrentLayoutTextStrict = (reqSignal: AbortSignal): Promise<string | null> =>
+				overlayLedger.readText(SURFACE_LAYOUT_PATH, reqSignal, {
+					strict: true,
+					maxBytes: MAX_STAGED_LAYOUT_READ_BYTES,
+				});
 			const composeLayoutTool =
 				!isInternalReconciliation && view.page !== "report"
 					? [
@@ -733,22 +665,7 @@ export async function prepareSurfaceCodingWorkspace(options: {
 								stageBytes: trackedStageBytes,
 								surfacePatch: trackedSurfacePatch,
 								patchTracker,
-								onStagedSource: ({ destPath, sourcePath, fileSha256, changeId }) => {
-									const rel = normalizeStudioRelativePath(destPath, folderRoot);
-									if (!rel) return;
-									const full = `${folderRoot}/${rel}`;
-									const asset: StudioInspectLocalAsset = { sourcePath, sha256: fileSha256 };
-									let perChange = localSourceByChangeId.get(changeId);
-									if (!perChange) {
-										perChange = new Map<string, StudioInspectLocalAsset>();
-										localSourceByChangeId.set(changeId, perChange);
-									}
-									perChange.set(full, asset);
-									const group = optionGroupByChangeId.get(changeId) ?? null;
-									if (!group || changeId === replyChangeId) {
-										localSourceByPath.set(full, asset);
-									}
-								},
+								onStagedSource: (sourceInfo) => overlayLedger.recordLocalSource(sourceInfo),
 							}),
 						]
 					: [];
@@ -763,177 +680,22 @@ export async function prepareSurfaceCodingWorkspace(options: {
 										}
 									: {}),
 								loadSnapshot: async (reqSignal, inspectOptions) => {
-									const files: Record<string, string> = { ...baseContentsFiles };
-									const knownBinaries: Record<string, StudioInspectBinaryMeta> = {};
-									for (const [fullPath, ref] of Object.entries(contents?.binaries ?? {})) {
-										knownBinaries[fullPath] = {
-											bytes: ref.bytes,
-											mediaType: ref.mediaType,
-											inCompanyMount: true,
-										};
-									}
-									const targetChangeId = inspectOptions?.changeId;
-									const replacedTargetPrior =
-										targetChangeId && replacedInTurnChangeIds.has(targetChangeId)
-											? sessionOpenChanges.find((ch) => ch.changeId === targetChangeId)
-											: undefined;
-									const excludePriorFromOwn = Boolean(
-										replacedTargetPrior &&
-											(!replacedTargetPrior.optionGroupKey ||
-												replacedTargetPrior.changeId === replyChangeId),
-									);
-									let readOverlay = turnReadOverlay;
-									if (excludePriorFromOwn && baseReaderForPatch) {
-										const remainingOpen = sessionOpenChanges.filter((ch) => ch.changeId !== targetChangeId);
-										const filteredOwn = remainingOpen.some((ch) => ch.kind === "folder_patch")
-											? createSurfaceSessionOwnOverlay({
-													folderRoot,
-													sessionOpenChanges: remainingOpen,
-													baseReader: baseReaderForPatch,
-													replyChangeId,
-												})
-											: null;
-										if (filteredOwn) await filteredOwn.prepare(reqSignal);
-										readOverlay = chainFolderPreviewOverlays(externalPreviewOverlay, filteredOwn);
-									}
-									if (readOverlay) {
-										const overlayCandidates = new Set<string>([
-											`${folderRoot}/${SURFACE_LAYOUT_PATH}`,
-											IDENTITY_TOKENS_CSS_PATH,
-										]);
-										for (const change of [...previewBaseChanges, ...sessionOpenChanges]) {
-											for (const p of change.affectedPaths) {
-												const clean = p.replace(/^\/+|\/+$/g, "");
-												if (!clean) continue;
-												overlayCandidates.add(
-													clean.startsWith(`${folderRoot}/`) ? clean : `${folderRoot}/${clean}`,
-												);
-											}
-										}
-										for (const candidate of overlayCandidates) {
-											const looked = await readOverlay.lookup(candidate, reqSignal);
-											if (looked?.kind === "file") {
-												files[candidate] = looked.content;
-												delete knownBinaries[candidate];
-											} else if (looked?.kind === "deleted") {
-												delete files[candidate];
-												delete knownBinaries[candidate];
-											}
-										}
-									}
-									for (const change of previewBaseChanges) {
-										for (const op of change.patchManifest ?? []) {
-											const rel = normalizeStudioRelativePath(op.path, folderRoot);
-											if (!rel) continue;
-											const full = `${folderRoot}/${rel}`;
-											if (op.op === "write_file") {
-												delete files[full];
-												knownBinaries[full] = {
-													bytes: op.file.bytes,
-													mediaType: op.file.mediaType,
-													inCompanyMount: false,
-												};
-											} else if (op.op === "delete" || op.op === "write_text" || op.op === "merge_json") {
-												delete knownBinaries[full];
-											}
-										}
-									}
-									for (const change of sessionOpenChanges) {
-										if (change.optionGroupKey && change.changeId !== replyChangeId) continue;
-										if (excludePriorFromOwn && change.changeId === targetChangeId) continue;
-										for (const op of change.patchManifest ?? []) {
-											const rel = normalizeStudioRelativePath(op.path, folderRoot);
-											if (!rel) continue;
-											const full = `${folderRoot}/${rel}`;
-											if (op.op === "write_file") {
-												delete files[full];
-												knownBinaries[full] = {
-													bytes: op.file.bytes,
-													mediaType: op.file.mediaType,
-													inCompanyMount: false,
-												};
-											} else if (op.op === "delete" || op.op === "write_text" || op.op === "merge_json") {
-												delete knownBinaries[full];
-											}
-										}
-									}
-									for (const [rel, val] of stagedText) {
-										const full = `${folderRoot}/${rel}`;
-										delete knownBinaries[full];
-										if (val === null) delete files[full];
-										else files[full] = val;
-									}
-									const binaries: Record<string, { readonly bytes: Uint8Array; readonly mediaType: string }> =
-										{};
-									for (const [rel, entry] of stagedBinaries) {
-										const full = `${folderRoot}/${rel}`;
-										delete files[full];
-										binaries[full] = entry;
-										knownBinaries[full] = {
-											bytes: entry.bytes.byteLength,
-											mediaType: entry.mediaType,
-											inCompanyMount: false,
-										};
-									}
-									const localAssetPaths: Record<string, StudioInspectLocalAsset> = {};
-									for (const [full, asset] of localSourceByPath) {
-										localAssetPaths[full] = asset;
-									}
-									if (targetChangeId) {
-										const priorOpen = sessionOpenChanges.find((ch) => ch.changeId === targetChangeId);
-										const replacedInTurn = replacedInTurnChangeIds.has(targetChangeId);
-										const turnOps = stagedOpsByChangeId.get(targetChangeId) ?? [];
-										const combinedOps = [
-											...(replacedInTurn ? [] : (priorOpen?.patchManifest ?? [])),
-											...turnOps,
-										];
-										if (combinedOps.length > 0) {
-											const variantText = new Map<string, string | null>();
-											for (const [full, content] of Object.entries(files)) {
-												const rel = normalizeStudioRelativePath(full, folderRoot);
-												if (rel) variantText.set(rel, content);
-											}
-											applyStudioTextOps(variantText, combinedOps, folderRoot);
-											for (const op of combinedOps) {
-												const rel = normalizeStudioRelativePath(op.path, folderRoot);
-												if (!rel) continue;
-												const full = `${folderRoot}/${rel}`;
-												if (op.op === "write_file") {
-													delete files[full];
-													delete localAssetPaths[full];
-													const cached = stagedBytesBySha.get(op.file.fileSha256);
-													if (cached) binaries[full] = cached;
-													else delete binaries[full];
-													knownBinaries[full] = {
-														bytes: op.file.bytes,
-														mediaType: op.file.mediaType,
-														inCompanyMount: false,
-													};
-												} else {
-													delete binaries[full];
-													delete knownBinaries[full];
-													delete localAssetPaths[full];
-													const updated = variantText.get(rel);
-													if (updated === null || updated === undefined) delete files[full];
-													else files[full] = updated;
-												}
-											}
-										}
-										const changeLocal = localSourceByChangeId.get(targetChangeId);
-										if (changeLocal) {
-											for (const [full, asset] of changeLocal) {
-												localAssetPaths[full] = asset;
-											}
-										}
-									}
+									const projected = await overlayLedger.projectSnapshot({
+										baseContentsFiles,
+										baseContentsBinaries,
+										externalPreviewOverlay,
+										ownSessionOverlay,
+										...(inspectOptions?.changeId ? { targetChangeId: inspectOptions.changeId } : {}),
+										signal: reqSignal,
+									});
 									return {
 										surfaceTitle: surfaceSession.surfaceTitle,
 										folderRoot,
 										starter: view.page === "layout" ? view.starter : "custom",
-										files,
-										binaries,
-										knownBinaries,
-										localAssetPaths,
+										files: projected.files,
+										binaries: projected.binaries,
+										knownBinaries: projected.knownBinaries,
+										localAssetPaths: projected.localAssetPaths,
 									};
 								},
 							}),

@@ -1,27 +1,28 @@
-// A stand-in for Playwright in the tests of the explainer kit's voice scripts (the scripts load it through
-// QORPERA_PLAYWRIGHT). Its page runs a script's page functions in this process, over stand-ins for the few browser
-// things they use, and plays one scenario (QORPERA_VOICE_SCENARIO):
-//   captions         a started video with two captions
-//   captions-failed  a page that says its script has a mistake, with the captions it got to still in the video
-//   turn             a call in which the voice speaks one turn
-//   turn-slow-write  the same, with the turn's file written two seconds late
-//   turn-lost-write  the same, with the turn's file refused
-//   turn-stalled-write  the same, with the turn's file never written
-//   turn-last-moment-write  the same, with the turn's file written 40 ms before the recorder's wait for it ends
 const scenario = process.env.QORPERA_VOICE_SCENARIO || "turn";
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-// The last moment: the recorder's wait for a turn to be written is the one page function it calls with a number, its
-// milliseconds, so the moment 40 ms before that wait ends is known here to the millisecond.
 let lastMoment = () => {};
 const untilLastMoment = new Promise((resolve) => {
 	lastMoment = resolve;
 });
 
 function captionsPage() {
+	globalThis.window = globalThis;
+	if (scenario === "captions-isolation-broken") {
+		globalThis.__qorperaIsolationError = "RTCPeerConnection locked";
+	} else {
+		delete globalThis.__qorperaIsolationError;
+		delete globalThis.RTCPeerConnection;
+		delete globalThis.webkitRTCPeerConnection;
+		delete globalThis.RTCDataChannel;
+		delete globalThis.WebTransport;
+	}
 	globalThis.V = { segments: [{ text: "Each traveller pays one fee." }, { text: "So four friends see it." }] };
 	globalThis.captionHash = (text) => (text.startsWith("Each") ? "0000aaaa" : "0000bbbb");
 	if (scenario === "captions-languages") {
-		const texts = { en: ["Each traveller pays one fee.", "So four friends see it."], da: ["Hver rejsende betaler et gebyr.", "Fire venner ser det."] };
+		const texts = {
+			en: ["Each traveller pays one fee.", "So four friends see it."],
+			da: ["Hver rejsende betaler et gebyr.", "Fire venner ser det."],
+		};
 		const video = {
 			languages: ["en", "da"],
 			lang: "da",
@@ -36,13 +37,17 @@ function captionsPage() {
 		globalThis.V = video;
 		globalThis.captionHash = (text) => `hash${text.length}`;
 	}
-	const failed = scenario === "captions-failed" ? { textContent: "This video's script has a mistake (line 9): fee is not defined" } : null;
+	const failed =
+		scenario === "captions-failed"
+			? { textContent: "This video's script has a mistake (line 9): fee is not defined" }
+			: null;
 	globalThis.document = { querySelector: (selector) => (selector === ".vp-fail" ? failed : null) };
 }
 
 function callPage() {
-	// The sound of the call: loud while the voice speaks.
 	let loud = false;
+	let activeRecorder = null;
+	let turnSeq = 0;
 	globalThis.window = globalThis;
 	globalThis.AudioContext = class {
 		resume() {
@@ -68,10 +73,20 @@ function callPage() {
 	};
 	globalThis.MediaStream = class {};
 	globalThis.MediaRecorder = class {
+		constructor() {
+			this.state = "inactive";
+			this.id = ++turnSeq;
+		}
 		start() {
-			this.ondataavailable?.({ data: new Blob([Buffer.from("the turn's sound")]) });
+			this.state = "recording";
+			activeRecorder = this;
+			const payload =
+				scenario === "turn-rapid" ? `turn-${this.id}-sound` : "the turn's sound";
+			this.ondataavailable?.({ data: new Blob([Buffer.from(payload)]) });
 		}
 		stop() {
+			if (this.state === "inactive") throw new Error("InvalidStateError");
+			this.state = "inactive";
 			setTimeout(() => this.onstop?.(), 10);
 		}
 	};
@@ -80,9 +95,17 @@ function callPage() {
 			this.iceGatheringState = "complete";
 			this.connectionState = "new";
 			this.localDescription = null;
+			this.listeners = new Map();
 		}
 		addTrack() {}
-		addEventListener() {}
+		addEventListener(type, fn) {
+			const list = this.listeners.get(type) || [];
+			list.push(fn);
+			this.listeners.set(type, list);
+		}
+		emit(type) {
+			for (const fn of this.listeners.get(type) || []) fn();
+		}
 		createDataChannel() {
 			this.events = {};
 			return this.events;
@@ -95,9 +118,68 @@ function callPage() {
 		}
 		async setRemoteDescription() {
 			this.connectionState = "connected";
-			this.ontrack?.({ streams: [{}], track: {} });
-			// The voice speaks one turn: its start, half a second of sound, its end, then quiet.
 			const say = (type) => this.events.onmessage?.({ data: JSON.stringify({ type }) });
+			if (scenario === "turn-early-created") {
+				setTimeout(() => {
+					loud = true;
+					say("turn.created");
+				}, 80);
+				setTimeout(() => {
+					this.ontrack?.({ streams: [{}], track: {} });
+				}, 180);
+				setTimeout(() => say("turn.done"), 420);
+				setTimeout(() => {
+					loud = false;
+				}, 560);
+				return;
+			}
+			this.ontrack?.({ streams: [{}], track: {} });
+			if (scenario === "turn-rapid") {
+				setTimeout(() => {
+					loud = true;
+					say("turn.created");
+				}, 120);
+				setTimeout(() => say("turn.done"), 260);
+				setTimeout(() => {
+					say("turn.created");
+				}, 380);
+				setTimeout(() => say("turn.done"), 560);
+				setTimeout(() => {
+					loud = false;
+				}, 660);
+				return;
+			}
+			if (scenario === "turn-inactive-recorder") {
+				setTimeout(() => {
+					loud = true;
+					say("turn.created");
+				}, 120);
+				setTimeout(() => say("turn.done"), 260);
+				setTimeout(() => {
+					if (activeRecorder) activeRecorder.state = "inactive";
+					loud = false;
+				}, 420);
+				return;
+			}
+			if (scenario === "turn-blip") {
+				setTimeout(() => {
+					this.connectionState = "disconnected";
+					this.emit("connectionstatechange");
+				}, 80);
+				setTimeout(() => {
+					this.connectionState = "connected";
+					this.emit("connectionstatechange");
+				}, 220);
+				setTimeout(() => {
+					loud = true;
+					say("turn.created");
+				}, 300);
+				setTimeout(() => say("turn.done"), 480);
+				setTimeout(() => {
+					loud = false;
+				}, 600);
+				return;
+			}
 			setTimeout(() => {
 				loud = true;
 				say("turn.created");
@@ -110,8 +192,15 @@ function callPage() {
 	};
 }
 
+const asked = { launch: [], initScripts: 0, urls: [] };
+const told = () => {
+	if (process.env.QORPERA_VOICE_ASKED) require("node:fs").writeFileSync(process.env.QORPERA_VOICE_ASKED, JSON.stringify(asked));
+};
+
 const page = {
-	async goto() {
+	async goto(url) {
+		asked.urls.push(url);
+		told();
 		captionsPage();
 	},
 	async exposeFunction(name, write) {
@@ -125,15 +214,12 @@ const page = {
 		};
 	},
 	evaluate: async (run, arg) => {
+		if (scenario === "captions-hang") return new Promise(() => {});
 		if (typeof arg === "number") setTimeout(lastMoment, arg - 40);
 		return run(arg);
 	},
 };
 
-const asked = { launch: [], initScripts: 0 };
-const told = () => {
-	if (process.env.QORPERA_VOICE_ASKED) require("node:fs").writeFileSync(process.env.QORPERA_VOICE_ASKED, JSON.stringify(asked));
-};
 const context = {
 	async addInitScript(script) {
 		asked.initScripts += 1;

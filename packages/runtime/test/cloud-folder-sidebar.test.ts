@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { CloudCompanyFolderClient } from "@qorpera/runtime/cloud-company-folder-client";
+import { CloudCompanyPathNotText } from "@qorpera/runtime/cloud-company-path-gateway";
 import { CloudFolderSidebar, type CloudFolderSidebarRequest } from "@qorpera/runtime/cloud-folder-sidebar";
 import type { CloudNativeToolRun } from "@qorpera/runtime/cloud-native-tool-authority";
 import { CloudToolRefusal } from "@qorpera/runtime/cloud-native-tool-boundary";
@@ -403,4 +404,20 @@ it("finds a section ignoring runs of spaces, releases a no-op or refusal it show
 		"cannot take this change",
 	);
 	expect(full.ledger.size).toBe(0);
+});
+
+it("derives distinct release ids when replay output changes and refuses non-text sections files", async () => {
+	const f = await fixture(SEEDED);
+	const callId = randomUUID();
+	await f.raw({ action: "list" }, callId);
+	const firstId = (f.releases.at(-1) as { p_release_id: string }).p_release_id;
+	await f.raw({ action: "create_section", name: "Ops" });
+	await f.raw({ action: "list" }, callId);
+	const secondId = (f.releases.at(-1) as { p_release_id: string }).p_release_id;
+	expect(secondId).not.toBe(firstId);
+
+	vi.spyOn(f.folder, "readText").mockRejectedValueOnce(
+		new CloudCompanyPathNotText("Company folder file is not UTF-8 text"),
+	);
+	await expect(f.call({ action: "list" })).rejects.toThrow(CloudToolRefusal);
 });

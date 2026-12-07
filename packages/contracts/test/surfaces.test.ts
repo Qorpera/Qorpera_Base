@@ -17,20 +17,26 @@ import {
 	parseStepSurfaceHistoryResult,
 	parseStudioPatchOps,
 	parseSurfaceAppRuntimeConfig,
+	parseSurfaceChangeUnit,
 	parseSurfaceCombineTracksResult,
 	parseSurfacePreviewCompositionState,
 	parseSurfacePreviewFrameState,
 	parseSurfaceSession,
 	parseSurfaceSessionArtifact,
 	parseSurfaceSessionChecksSummary,
+	parseSurfaceSessionExternalPr,
+	parseSurfaceSessionImages,
 	parseSurfaceSessionProgressStep,
 	parseSurfaceSummary,
 	parseSurfaceWorkspace,
+	resolveStudioFolderPath,
 	STUDIO_BINARY_MAX_BYTES,
 	STUDIO_BINARY_MEDIA_TYPES,
+	SURFACE_IMAGE_MAX_TOTAL_BYTES,
 	SURFACE_MAX_CHANGE_PATH_CHARS,
 	SURFACE_MAX_CHANGE_PATHS,
 	SURFACE_MAX_OPTION_GROUP_TITLE_CHARS,
+	SURFACE_SESSION_IMAGES_SCHEMA,
 	surfaceChangePaths,
 } from "../src/surfaces.ts";
 
@@ -1092,6 +1098,126 @@ describe("surfaces contracts", () => {
 			changeIds: [changeId],
 			jobId,
 		});
+	});
+
+	it("enforces hardened env denylist, config limits, cumulative image bytes, timestamps, baseFiles keys, and folderRoot normalization", () => {
+		for (const forbidden of [
+			"NODE_OPTIONS",
+			"NODE_PATH",
+			"NODE_TLS_REJECT_UNAUTHORIZED",
+			"PYTHONPATH",
+			"RUBYOPT",
+			"PERL5OPT",
+			"CLASSPATH",
+			"BASH_FUNC_x",
+			"SUDO_USER",
+			"SYSTEMD_EXEC_PID",
+			"DBUS_SESSION_BUS_ADDRESS",
+			"CLAUDE_CODE",
+			"CODEX_HOME",
+			"GIT_SSH_COMMAND",
+		]) {
+			expect(isSurfaceRuntimeEnvKey(forbidden)).toBe(false);
+		}
+
+		const baseRuntimeConfig = {
+			surfaceId: randomUUID(),
+			profileId: randomUUID(),
+			siteId: randomUUID(),
+			slug: "web-app",
+			deploymentKind: "server",
+			runtimeEnvConfig: {} as Record<string, string>,
+			linkedDatabaseName: null,
+			canManage: true,
+			grants: [],
+			availableSecrets: [],
+		};
+		expect(() =>
+			parseSurfaceAppRuntimeConfig({ ...baseRuntimeConfig, runtimeEnvConfig: { API_URL: "bad\nline" } }),
+		).toThrow("runtimeConfig.runtimeEnvConfig.API_URL");
+		expect(() =>
+			parseSurfaceAppRuntimeConfig({ ...baseRuntimeConfig, runtimeEnvConfig: { API_URL: "bad\0nul" } }),
+		).toThrow("runtimeConfig.runtimeEnvConfig.API_URL");
+		const tooManyEnv: Record<string, string> = {};
+		for (let i = 0; i < 65; i += 1) tooManyEnv[`APP_KEY_${i}`] = "ok";
+		expect(() => parseSurfaceAppRuntimeConfig({ ...baseRuntimeConfig, runtimeEnvConfig: tooManyEnv })).toThrow(
+			"runtimeConfig.runtimeEnvConfig",
+		);
+		const tooLargeEnv: Record<string, string> = {};
+		for (let i = 0; i < 9; i += 1) tooLargeEnv[`BIG_KEY_${i}`] = "a".repeat(4000);
+		expect(() => parseSurfaceAppRuntimeConfig({ ...baseRuntimeConfig, runtimeEnvConfig: tooLargeEnv })).toThrow(
+			"runtimeConfig.runtimeEnvConfig",
+		);
+
+		const halfOverCap = Math.floor(SURFACE_IMAGE_MAX_TOTAL_BYTES / 2) + 1024;
+		const makeImage = (bytes: number) => ({
+			sha256: "a".repeat(64),
+			bytes,
+			mediaType: "image/png" as const,
+		});
+		const wrapImages = (images: readonly ReturnType<typeof makeImage>[]) => ({
+			schema: SURFACE_SESSION_IMAGES_SCHEMA,
+			sessionId: randomUUID(),
+			messages: [{ messageId: randomUUID(), clientInputId: randomUUID(), images }],
+		});
+		expect(parseSurfaceSessionImages(wrapImages([makeImage(halfOverCap)])).messages[0]?.images).toHaveLength(1);
+		expect(() => parseSurfaceSessionImages(wrapImages([makeImage(halfOverCap), makeImage(halfOverCap)]))).toThrow(
+			"sessionImages.messages[0].images",
+		);
+
+		expect(() =>
+			parseSurfaceSessionChecksSummary({
+				status: "passed",
+				summary: "ok",
+				updatedAt: "not-a-timestamp",
+			}),
+		).toThrow("checksSummary.updatedAt");
+		expect(() =>
+			parseSurfaceSessionExternalPr({
+				provider: "github",
+				repository: "qorpera/app",
+				number: 1,
+				url: "https://github.com/qorpera/app/pull/1",
+				state: "open",
+				headBranch: "feat",
+				baseBranch: "main",
+				updatedAt: "not-a-timestamp",
+			}),
+		).toThrow("externalPr.updatedAt");
+
+		const now = "2026-11-27T14:00:00Z";
+		const changeBase = {
+			id: randomUUID(),
+			sessionId: randomUUID(),
+			surfaceId: randomUUID(),
+			seq: 1,
+			title: "Update",
+			summary: "Summary",
+			kind: "folder_patch",
+			status: "staged",
+			parentSha: null,
+			headSha: null,
+			dependsOnChangeIds: [],
+			affectedPaths: ["a.json"],
+			diffStats: null,
+			conflictPaths: null,
+			landedChangeNumber: null,
+			canUndo: false,
+			createdAt: now,
+			resolvedAt: null,
+		};
+		expect(() => parseSurfaceChangeUnit({ ...changeBase, baseFiles: JSON.parse('{"__proto__":"x"}') })).toThrow(
+			"change.baseFiles.__proto__",
+		);
+		expect(() => parseSurfaceChangeUnit({ ...changeBase, baseFiles: { constructor: "x" } })).toThrow(
+			"change.baseFiles.constructor",
+		);
+		expect(() => parseSurfaceChangeUnit({ ...changeBase, baseFiles: { "a\0b": "x" } })).toThrow(
+			"change.baseFiles.a\0b",
+		);
+
+		expect(resolveStudioFolderPath("/identity/", "tokens.json")).toBe("identity/tokens.json");
+		expect(resolveStudioFolderPath("/identity/", "identity/tokens.json")).toBe("identity/tokens.json");
 	});
 
 	it("classifies Direct-Apply surfaces consistently with surfaceLookKind and parses version history metadata", () => {

@@ -570,7 +570,7 @@ describe("the push check against the session's secret values", () => {
 		expect(
 			checked.map((call) => call.args.slice(call.args.findIndex((arg) => arg === "rev-list" || arg === "cat-file"))),
 		).toEqual([
-			["rev-list", "--objects", head, `^${base}`, `^${last}`],
+			["rev-list", "--objects", "--end-of-options", head, `^${base}`, `^${last}`],
 			["cat-file", "--batch"],
 		]);
 		expect(checked.map((call) => [call.long, call.network, call.output?.limit])).toEqual([

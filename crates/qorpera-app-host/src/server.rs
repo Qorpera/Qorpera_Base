@@ -1,4 +1,5 @@
 use crate::lifecycle::{AppLifecycleManager, DeployRequest};
+use crate::trace::{append_server_timing, resolve_incoming, stamp_trace_id, TRACEPARENT_HEADER};
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full, Limited};
@@ -8,7 +9,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
@@ -19,6 +20,66 @@ const MAX_CONTROL_BODY_BYTES: usize = 1024 * 1024;
 const MAX_CONNS: usize = 256;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(15);
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
+
+fn accept_error_backoff(err: &std::io::Error) -> Option<Duration> {
+    if matches!(
+        err.kind(),
+        std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::BrokenPipe
+    ) {
+        None
+    } else {
+        Some(ACCEPT_ERROR_BACKOFF)
+    }
+}
+
+async fn accept_with_backoff(
+    listener: &TcpListener,
+    shutdown: &mut Option<tokio::sync::watch::Receiver<bool>>,
+) -> Option<tokio::net::TcpStream> {
+    loop {
+        let accepted = if let Some(rx) = shutdown.as_mut() {
+            if *rx.borrow() {
+                return None;
+            }
+            tokio::select! {
+                biased;
+                changed = rx.changed() => {
+                    if changed.is_err() || *rx.borrow() {
+                        return None;
+                    }
+                    continue;
+                }
+                res = listener.accept() => res,
+            }
+        } else {
+            listener.accept().await
+        };
+        match accepted {
+            Ok((stream, _peer)) => return Some(stream),
+            Err(err) => {
+                if let Some(delay) = accept_error_backoff(&err) {
+                    if let Some(rx) = shutdown.as_mut() {
+                        tokio::select! {
+                            biased;
+                            changed = rx.changed() => {
+                                if changed.is_err() || *rx.borrow() {
+                                    return None;
+                                }
+                            }
+                            _ = tokio::time::sleep(delay) => {}
+                        }
+                    } else {
+                        tokio::time::sleep(delay).await;
+                    }
+                }
+            }
+        }
+    }
+}
 
 fn full_body(bytes: impl Into<Bytes>) -> BoxBody {
     Full::new(bytes.into())
@@ -73,32 +134,7 @@ impl AppHostServer {
     ) -> tokio::task::JoinHandle<()> {
         let sem = Arc::new(Semaphore::new(MAX_CONNS));
         tokio::spawn(async move {
-            loop {
-                let stream = if let Some(rx) = shutdown.as_mut() {
-                    if *rx.borrow() {
-                        break;
-                    }
-                    tokio::select! {
-                        biased;
-                        changed = rx.changed() => {
-                            if changed.is_err() || *rx.borrow() {
-                                break;
-                            }
-                            continue;
-                        }
-                        accepted = self.listener.accept() => {
-                            match accepted {
-                                Ok((stream, _peer)) => stream,
-                                Err(_) => continue,
-                            }
-                        }
-                    }
-                } else {
-                    match self.listener.accept().await {
-                        Ok((stream, _peer)) => stream,
-                        Err(_) => continue,
-                    }
-                };
+            while let Some(stream) = accept_with_backoff(&self.listener, &mut shutdown).await {
                 let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
                     drop(stream);
                     continue;
@@ -180,6 +216,33 @@ struct StopRequest {
 }
 
 async fn handle_request(
+    manager: Arc<AppLifecycleManager>,
+    expected_token: &str,
+    body_read_timeout: Duration,
+    req: Request<Incoming>,
+) -> Response<BoxBody> {
+    let started = Instant::now();
+    let trace = resolve_incoming(req.headers().get(TRACEPARENT_HEADER).and_then(|v| v.to_str().ok()));
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let mut res = handle_request_inner(manager, expected_token, body_read_timeout, req).await;
+    let duration_ms = started.elapsed().as_secs_f64() * 1000.0;
+    stamp_trace_id(res.headers_mut(), &trace);
+    append_server_timing(res.headers_mut(), "app_host", duration_ms);
+    tracing::info!(
+        trace_id = %trace.trace_id,
+        span_id = %trace.span_id,
+        parent_span_id = trace.parent_span_id.as_deref().unwrap_or(""),
+        method = %method,
+        path = %path,
+        status = res.status().as_u16(),
+        duration_ms = (duration_ms * 10.0).round() / 10.0,
+        "app_host_request"
+    );
+    res
+}
+
+async fn handle_request_inner(
     manager: Arc<AppLifecycleManager>,
     expected_token: &str,
     body_read_timeout: Duration,
@@ -352,4 +415,27 @@ async fn handle_request(
     }
 
     json_res(StatusCode::NOT_FOUND, serde_json::json!({ "error": "not_found" }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accept_error_backoff_retries_per_conn_immediately_and_backs_off_resource_errors() {
+        for kind in [
+            std::io::ErrorKind::ConnectionReset,
+            std::io::ErrorKind::ConnectionAborted,
+            std::io::ErrorKind::BrokenPipe,
+            std::io::ErrorKind::ConnectionRefused,
+        ] {
+            let err = std::io::Error::new(kind, "transient");
+            assert_eq!(accept_error_backoff(&err), None);
+        }
+        #[cfg(unix)]
+        for errno in [libc::EMFILE, libc::ENFILE, libc::ENOMEM] {
+            let err = std::io::Error::from_raw_os_error(errno);
+            assert_eq!(accept_error_backoff(&err), Some(ACCEPT_ERROR_BACKOFF));
+        }
+    }
 }

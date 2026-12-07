@@ -1,15 +1,7 @@
-/* Qorpera interface kit: object. "What is the thing?"
- * Shows a physical thing as an object the member turns with a hand, with its parts pointed out on it.
- * The agent hands in object.json and pictures only: a turntable sprite sheet (or a still), parts with per-frame
- * tracks, facts, optional variants. Plain ES2020, no network, no libraries. */
 (() => {
 	"use strict";
 
 	const KIT = window.QORPERA_KIT || {};
-	// A concept's page is the thing itself: the Concepts viewer beside it already names the app, says what it is and
-	// who made it, so the page carries no title block and keeps almost nothing around its stage (Jonas, 13 November
-	// 2026: "get rid of it ... minimize the borders/framing around the visual we are just trying to show"). Every
-	// control, sheet and detail stays as it is. `concept` comes from the page (kitPage), never from the data.
 	const BARE = KIT.concept === true;
 	const D = document;
 	const mq = (q) => (window.matchMedia ? matchMedia(q) : { matches: false, addEventListener() {} });
@@ -23,7 +15,6 @@
 		source: "Source",
 		turn: "Turn the object",
 		empty: "Nothing to show yet.",
-		// a note to the app's owner: the button's label, naming the agent ("Ask Luna"), and what it says once sent
 		tell: "",
 		told: "",
 		nomodel: "",
@@ -31,12 +22,13 @@
 	const STATES = { known: 1, assumed: 1, unknown: 1 };
 	const SVGNS = "http://www.w3.org/2000/svg";
 	const IDLE_MS = 20000;
-	const TURN_SECONDS = 42; // one slow turn by itself
+	const TURN_SECONDS = 42;
 	const THREE_FILE = "three.js";
 	const DEG = Math.PI / 180;
 	const OPEN_VIEW = { yaw: 30, pitch: 14 };
 	const TILT = [-6 * DEG, 52 * DEG];
 	const ZOOM = [0.8, 2.2];
+	const FACE_STEPS = 12;
 	const NOMODEL = {
 		en: "The model could not be shown.",
 		da: "Modellen kunne ikke vises.",
@@ -48,7 +40,6 @@
 		es: "No se pudo mostrar el modelo.",
 	};
 
-	// ------------------------------------------------------------------ small helpers
 	const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 	const cut = (v, n) => {
 		const s = typeof v === "string" || typeof v === "number" ? String(v).replace(/\s+/g, " ").trim() : "";
@@ -72,7 +63,6 @@
 		return e;
 	}
 
-	// ------------------------------------------------------------------ style
 	const STYLE = `
 body{margin:0}
 .ok{box-sizing:border-box;min-height:100vh;padding:clamp(16px,2.6vw,36px);display:flex;flex-direction:column;gap:clamp(6px,1.2vh,14px);color:var(--q-text);background:var(--q-bg);font-family:var(--q-font);-webkit-tap-highlight-color:transparent;overflow-x:hidden}
@@ -134,9 +124,6 @@ body{margin:0}
 .ok-note p{margin:5px 0 0;font-size:15px;line-height:1.45;color:var(--q-text)}
 .ok-close{position:absolute;right:6px;top:6px;width:40px;height:40px;border:0;background:none;border-radius:12px;color:var(--q-muted);cursor:pointer;display:grid;place-items:center}
 .ok-close:hover{color:var(--q-text);background:color-mix(in srgb,var(--q-text) 6%,transparent)}
-/* a note to the app's owner, at the foot of a part's note: the reason a note did not go stands quietly beside the
-   button, over a cell that holds no height of its own, so the note (anchored by its foot on a wide screen) keeps its
-   height when it comes and goes */
 .ok-tell{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;column-gap:14px;margin-top:10px}
 .ok-tell-c{position:relative;align-self:stretch}
 .ok .ok-tell-b{display:inline-flex;align-items:center;justify-content:center;gap:8px;min-width:40px;min-height:40px;padding:0 16px 0 12px;border:0;border-radius:999px;background:color-mix(in srgb,var(--q-text) 7%,transparent);color:var(--q-text);font-size:14px;font-weight:550;line-height:1.2;cursor:pointer;transition:background .2s,opacity .2s}
@@ -195,26 +182,19 @@ body{margin:0}
 @media (prefers-reduced-motion:reduce){.ok *,.ok *::before,.ok *::after{transition:none!important;animation:none!important}}
 `;
 
-	// ------------------------------------------------------------------ a note to the app's owner
-	// qorpera.tell (RUNTIME-INTERFACE-APPS.md §3b and §5): one quiet button at the foot of a part's note, drawn only
-	// where the bridge has `tell` (an older web, or the page opened outside Qorpera, has none). It asks from a press on
-	// it alone, once per press; the member writes the note on Qorpera's bar above the page.
 	const TELL_AT = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$/;
-	// each thing's note so far, by what it is about: { busy }, { done } or { why } (the reason it did not go)
 	const TOLD = new Map();
-	// the timer that takes a thing's reason away again
 	const QUIET = new Map();
-	// a closed detail keeps no reason: it is gone at once
 	function hushTold() {
-		for (const [key, st] of TOLD)
+		for (const [key, st] of TOLD) {
 			if (st.why) {
 				clearTimeout(QUIET.get(key));
 				TOLD.delete(key);
 			}
+		}
 		for (const x of D.querySelectorAll(".ok-tell-b")) if (x.__tell) x.__tell.paint();
 	}
 	const canTell = () => !!(window.qorpera && typeof window.qorpera.tell === "function");
-	// what a note is about, as one line of at most 60 characters, cut at a word
 	function noteAbout(...parts) {
 		const chars = Array.from(parts.filter(Boolean).join(" · "));
 		if (chars.length <= 60) return chars.join("");
@@ -222,7 +202,6 @@ body{margin:0}
 		while (end > 0 && chars[end] !== " ") end--;
 		return `${(end > 0 ? chars.slice(0, end) : chars.slice(0, 59)).join("").replace(/[\s·]+$/, "")}…`;
 	}
-	// a draft for the note, as a thing's `ask` gives it: one line of at most 40 characters, or none
 	function askOf(v) {
 		const t = typeof v === "string" ? v.replace(/\s+/g, " ").trim() : "";
 		return Array.from(t).length <= 40 ? t : "";
@@ -233,10 +212,8 @@ body{margin:0}
 	};
 	function tellFoot(words, about, id, ask) {
 		if (!canTell() || !about) return null;
-		// `at` is only what goes out: the state is the thing's own, so two ids the call cannot take stay two things
 		const at = TELL_AT.test(id || "") ? id : null;
 		const key = `${id}\n${about}`;
-		// a new view of the thing starts without the reason an earlier one showed
 		if ((TOLD.get(key) || {}).why) {
 			clearTimeout(QUIET.get(key));
 			TOLD.delete(key);
@@ -246,7 +223,15 @@ body{margin:0}
 		const paint = () => {
 			const st = TOLD.get(key) || {};
 			const label = st.done ? words.told : words.tell;
-			const mark = s("svg", { viewBox: "0 0 24 24", "aria-hidden": "true", fill: "none", stroke: "currentColor", "stroke-width": "2", "stroke-linecap": "round", "stroke-linejoin": "round" });
+			const mark = s("svg", {
+				viewBox: "0 0 24 24",
+				"aria-hidden": "true",
+				fill: "none",
+				stroke: "currentColor",
+				"stroke-width": "2",
+				"stroke-linecap": "round",
+				"stroke-linejoin": "round",
+			});
 			mark.innerHTML = st.done ? TELL_ICON.tick : TELL_ICON.note;
 			b.replaceChildren(mark);
 			if (label) b.append(h("span", null, null, label));
@@ -270,7 +255,6 @@ body{margin:0}
 			const settle = (next) => {
 				clearTimeout(QUIET.get(key));
 				TOLD.set(key, next);
-				// most often the reason is the member's own "not now" of a moment ago: it goes by itself
 				if (next.why) QUIET.set(key, setTimeout(() => TOLD.get(key) === next && settle({}), 6000));
 				for (const x of D.querySelectorAll(".ok-tell-b")) if (x.__tell && x.__tell.key === key) x.__tell.paint();
 			};
@@ -286,7 +270,6 @@ body{margin:0}
 		return h("div", "ok-tell", null, [b, h("div", "ok-tell-c", null, why)]);
 	}
 
-	// ------------------------------------------------------------------ data
 	function picOf(tt, still) {
 		if (tt && typeof tt === "object" && typeof tt.picture === "string") {
 			const frames = int(tt.frames, 0, 720);
@@ -310,7 +293,7 @@ body{margin:0}
 				let id = cut(p.id, 40) || `part${i}`;
 				if (seen[id]) id = `${id}-${i}`;
 				seen[id] = 1;
-				const state = st(p.state);
+				const state = p.value === null && !STATES[p.state] ? "unknown" : st(p.state);
 				return {
 					id,
 					name: cut(p.name, 22) || "—",
@@ -334,7 +317,7 @@ body{margin:0}
 			.filter((f) => f && typeof f === "object")
 			.slice(0, 5)
 			.map((f) => {
-				const state = st(f.state);
+				const state = f.value === null && !STATES[f.state] ? "unknown" : st(f.state);
 				return { label: cut(f.label, 18) || "—", value: state === "unknown" ? "" : cut(f.value, 14), state, source: link(f.source) };
 			});
 	}
@@ -358,7 +341,9 @@ body{margin:0}
 	function normalize(raw) {
 		if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
 		const words = { ...EN };
-		if (raw.words && typeof raw.words === "object") for (const k in EN) if (typeof raw.words[k] === "string" && raw.words[k].trim()) words[k] = cut(raw.words[k], 40);
+		if (raw.words && typeof raw.words === "object") {
+			for (const k in EN) if (typeof raw.words[k] === "string" && raw.words[k].trim()) words[k] = cut(raw.words[k], 40);
+		}
 		const lang = typeof raw.lang === "string" && /^[a-z]{2,3}(-[A-Za-z]{2,4})?$/.test(raw.lang) ? raw.lang : D.documentElement.lang || "en";
 		if (!words.nomodel) words.nomodel = NOMODEL[lang.split("-")[0]] || NOMODEL.en;
 		const main = {
@@ -371,7 +356,7 @@ body{margin:0}
 			facts: factsOf(raw.facts),
 		};
 		const variants = [main];
-		if (Array.isArray(raw.variants))
+		if (Array.isArray(raw.variants)) {
 			raw.variants
 				.filter((v) => v && typeof v === "object")
 				.slice(0, 6)
@@ -386,6 +371,7 @@ body{margin:0}
 						facts: Array.isArray(v.facts) ? factsOf(v.facts) : main.facts,
 					});
 				});
+		}
 		if (!variants.some((v) => v.pic || v.model || v.parts.length || v.facts.length)) return null;
 		return {
 			lang,
@@ -398,9 +384,8 @@ body{margin:0}
 		};
 	}
 
-	// ------------------------------------------------------------------ pictures (only those the page named)
 	const media = new Map();
-	let shelf = null; // #kit-media: the page keeps it (hidden) so its pictures stay where the frame put them
+	let shelf = null;
 	function picture(path) {
 		if (media.has(path)) return media.get(path);
 		shelf = shelf || D.getElementById("kit-media");
@@ -427,7 +412,6 @@ body{margin:0}
 		media.set(path, rec);
 		return rec;
 	}
-	/** Where the object really is inside its frames, read from the picture's own alpha (once). */
 	function boundsOf(rec, pic) {
 		if (rec.bounds !== undefined) return rec.bounds;
 		rec.bounds = null;
@@ -452,8 +436,10 @@ body{margin:0}
 				const ox = (f % pic.columns) * fw;
 				const oy = Math.floor(f / pic.columns) * fh;
 				let fb = -1;
-				for (let y = fh - 1; y >= 0 && fb < 0; y--) for (let xx = 0; xx < fw; xx++) if (px[((oy + y) * c.width + ox + xx) * 4 + 3] > 60) fb = y;
-				for (let y = 0; y < fh; y++)
+				for (let y = fh - 1; y >= 0 && fb < 0; y--) {
+					for (let xx = 0; xx < fw; xx++) if (px[((oy + y) * c.width + ox + xx) * 4 + 3] > 60) fb = y;
+				}
+				for (let y = 0; y < fh; y++) {
 					for (let xx = 0; xx < fw; xx++) {
 						if (px[((oy + y) * c.width + ox + xx) * 4 + 3] <= 60) continue;
 						left = Math.min(left, xx / fw);
@@ -465,20 +451,20 @@ body{margin:0}
 							baseR = Math.max(baseR, (xx + 1) / fw);
 						}
 					}
+				}
 			}
 			if (right > left && bottom > top) rec.bounds = { left, right, top, bottom, baseL: baseL < baseR ? baseL : left, baseR: baseL < baseR ? baseR : right };
-		} catch (e) {
-			rec.bounds = null; // a picture the page may not read: fall back to the frame
+		} catch {
+			rec.bounds = null;
 		}
 		return rec.bounds;
 	}
 
-	// ------------------------------------------------------------------ the page
 	const S = {
 		data: null,
 		vi: 0,
 		sel: null,
-		was: null, // the part whose note was open, so the focus can go back to what opened it
+		was: null,
 		hot: null,
 		ang: 0,
 		vel: 0,
@@ -496,7 +482,7 @@ body{margin:0}
 		prevAng: 0,
 		lastMove: 0,
 	};
-	let R = null; // the built page's elements
+	let R = null;
 
 	const V = () => S.data.variants[S.vi];
 	const N = () => V().pic?.frames || 1;
@@ -522,8 +508,6 @@ body{margin:0}
 		const hint = h("div", "ok-hint", { "aria-hidden": "true" });
 		hint.innerHTML = `<svg width="22" height="10" viewBox="0 0 22 10" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M1 5h20M5 1 1 5l4 4M17 1l4 4-4 4"/></svg>`;
 		hint.append(h("span", null, null, d.words.drag));
-		// closed, it is inert as well as unseen: nothing in it takes the focus or is read out (a note faded out but
-		// still in the page was reachable by Shift+Tab, and its button asked about a part no longer open)
 		const note = h("div", "ok-note", { role: "status", "aria-live": "polite", inert: true });
 		view.append(shadow, object, lines, hint, note);
 		const strip = h("div", "ok-strip", { role: "group" });
@@ -547,6 +531,9 @@ body{margin:0}
 				e.preventDefault();
 			}
 		});
+		D.addEventListener("visibilitychange", () => {
+			if (!D.hidden && S.built) loop();
+		});
 		variantChips();
 		fill(true);
 		new ResizeObserver(() => layout()).observe(root);
@@ -567,14 +554,12 @@ body{margin:0}
 		});
 	}
 
-	/** Labels, strip, facts and head for the current variant. */
 	function fill(first) {
 		const d = S.data;
 		const v = V();
 		R.line.replaceChildren(v.line || "");
 		if (d.source) R.line.append("\u00a0", h("a", "ok-src", { href: d.source, title: d.words.source, "aria-label": d.words.source }, "↗"));
 		const pic = v.pic;
-		// labels
 		for (const l of R.labels) l.el.remove();
 		R.lines.replaceChildren();
 		R.labels = v.parts.map((p, i) => {
@@ -604,10 +589,13 @@ body{margin:0}
 			R.lines.append(g);
 			return { part: p, el, g, halo, lead, ring, dot, q, side: "r", y: 0, mark: null };
 		});
-		// phone strip
 		R.strip.replaceChildren(
 			...v.parts.map((p) => {
-				const b = h("button", null, { type: "button", "aria-pressed": S.sel === p.id ? "true" : "false", "data-id": p.id }, [markOf(p.state), h("span", null, null, p.name), valueOf(p, d.words)]);
+				const b = h("button", null, { type: "button", "aria-pressed": S.sel === p.id ? "true" : "false", "data-id": p.id }, [
+					markOf(p.state),
+					h("span", null, null, p.name),
+					valueOf(p, d.words),
+				]);
 				b.addEventListener("click", () => {
 					touch();
 					select(S.sel === p.id ? null : p.id, true);
@@ -616,7 +604,6 @@ body{margin:0}
 			}),
 		);
 		R.strip.setAttribute("aria-label", d.title);
-		// facts
 		R.facts.replaceChildren(
 			...v.facts.map((f, i) => {
 				const val = h("div", `ok-fv ${f.state}`);
@@ -669,7 +656,6 @@ body{margin:0}
 		return t;
 	}
 
-	/** Count a value's first number up to itself, keeping its own way of writing it. */
 	function countUp(el, text, delay) {
 		const m = /(\d+(?:[.,]\d+)?)/.exec(text);
 		if (!m || calm()) {
@@ -694,6 +680,7 @@ body{margin:0}
 		show(0);
 		const t0 = performance.now() + delay;
 		const step = (now) => {
+			if (!el.isConnected) return;
 			const t = clamp((now - t0) / 900, 0, 1);
 			show(target * ease(t));
 			if (t < 1) requestAnimationFrame(step);
@@ -702,7 +689,6 @@ body{margin:0}
 		requestAnimationFrame(step);
 	}
 
-	// ------------------------------------------------------------------ layout
 	function layout() {
 		if (!R || !S.data) return;
 		const v = V();
@@ -714,7 +700,6 @@ body{margin:0}
 		const vw = R.view.clientWidth || R.root.clientWidth;
 		const phone = innerWidth < 700;
 		R.root.classList.toggle("phone", phone);
-		// on a phone the note sits in the flow under the strip of names; on a wide screen it floats over the stage
 		if (phone && R.note.parentNode !== R.root) R.root.insertBefore(R.note, R.below);
 		else if (!phone && R.note.parentNode !== R.view) R.view.append(R.note);
 		const b = !live && rec?.ok && pic.fw ? boundsOf(rec, pic) : null;
@@ -737,7 +722,7 @@ body{margin:0}
 			const avail = innerHeight - pad * 2 - R.head.offsetHeight - R.below.offsetHeight - gap * 2;
 			hgt = Math.max(260, avail);
 			w = (hgt * fw) / fh;
-			const room = vw - 2 * 230; // room left for the object between two label columns
+			const room = vw - 2 * 230;
 			if (w * ext * 2 > room) {
 				w = Math.max(200, room / (ext * 2));
 				hgt = (w * fh) / fw;
@@ -756,7 +741,6 @@ body{margin:0}
 			R.canvas.width = cw;
 			R.canvas.height = ch;
 		}
-		// the soft contact shadow under the object
 		const baseL = b ? b.baseL : 0.3;
 		const baseR = b ? b.baseR : 0.7;
 		const ground = b ? b.bottom : 0.96;
@@ -780,7 +764,6 @@ body{margin:0}
 		draw();
 	}
 
-	/** Two tidy columns: each label gets a fixed slot beside the object, near where its part sits at the first frame. */
 	function placeLabels() {
 		const B = S.box;
 		if (!B || B.phone) return;
@@ -793,7 +776,6 @@ body{margin:0}
 			it.want = t ? B.top + t[1] * B.h : B.top + B.h / 2;
 			it.x0 = t ? t[0] : 0.5;
 		});
-		// balance the columns: move the parts nearest the middle across
 		const count = (sd) => items.filter((i) => i.side === sd).length;
 		const limit = Math.ceil(items.length / 2) + 1;
 		for (const sd of ["l", "r"]) {
@@ -809,11 +791,9 @@ body{margin:0}
 			const col = items.filter((i) => i.side === sd).sort((a, b) => a.want - b.want);
 			if (!col.length) continue;
 			const step = clamp(B.h / (col.length + 1), 46, 58);
-			// start from the wanted places, then push apart and keep inside the object's height
 			const ys = col.map((i) => i.want);
 			for (let pass = 0; pass < 40; pass++) {
 				for (let k = 1; k < ys.length; k++) if (ys[k] - ys[k - 1] < step) ys[k] = ys[k - 1] + step;
-				// keep the column centred on where its parts are, so leaders stay as level as they can
 				const drift = ys.reduce((a, y, k) => a + y - col[k].want, 0) / ys.length;
 				for (let k = 0; k < ys.length; k++) ys[k] -= drift * 0.5;
 				const lo = B.top + 24;
@@ -840,8 +820,6 @@ body{margin:0}
 				}
 			});
 		}
-		// where each leader starts: just beside the name, on its middle
-		// (offsets, not rects: the labels may still be sliding in)
 		for (const it of items) {
 			const e = it.el;
 			const n = e.querySelector(".ok-name");
@@ -850,7 +828,6 @@ body{margin:0}
 		syncLabels();
 	}
 
-	// ------------------------------------------------------------------ drawing
 	function frameRect(pic, f) {
 		const c = mod(f, pic.frames);
 		return [(c % pic.columns) * pic.fw, Math.floor(c / pic.columns) * pic.fh, pic.fw, pic.fh];
@@ -860,10 +837,9 @@ body{margin:0}
 		const W = ctx.canvas.width;
 		const H = ctx.canvas.height;
 		if (!rec.ok || !pic.fw) {
-			// a quiet placeholder where a missing picture would be
 			ctx.save();
 			ctx.globalAlpha = alpha * 0.9;
-			ctx.strokeStyle = getComputedStyle(R.hint).color; // the quiet text colour, resolved
+			ctx.strokeStyle = getComputedStyle(R.hint).color;
 			ctx.globalAlpha = alpha * 0.45;
 			ctx.lineWidth = Math.max(1, W / 300);
 			ctx.setLineDash([W / 60, W / 70]);
@@ -887,15 +863,12 @@ body{margin:0}
 			ctx.globalAlpha = alpha;
 			ctx.drawImage(rec.el, ...frameRect(pic, t > 0.98 ? f0 + 1 : f0), 0, 0, W, H);
 		} else {
-			// a true blend of two neighbouring frames: add them, weighted (premultiplied, so edges stay clean)
 			ctx.globalAlpha = alpha * (1 - t);
 			ctx.drawImage(rec.el, ...frameRect(pic, f0), 0, 0, W, H);
 			ctx.globalAlpha = alpha * t;
 			ctx.drawImage(rec.el, ...frameRect(pic, f0 + 1), 0, 0, W, H);
 		}
 	}
-	/** How far the picture is between two frames. Neighbouring frames blend while the object moves fast (it reads as
-	 * motion); turning slowly, the blend is squeezed into a short dissolve at each step; held still, one whole frame. */
 	function shown(frac) {
 		if (performance.now() - S.lastMove > 90) return frac < 0.5 ? 0 : 1;
 		const sharp = clamp(10 / (1 + S.speed), 1, 8);
@@ -938,7 +911,6 @@ body{margin:0}
 		S.dirty = false;
 	}
 
-	/** Where a part is at the current angle: [x, y, visibility 0..1] in view pixels. */
 	function where(p) {
 		if (shownRec()) {
 			const n = G.shown && G.shown.nodes.get(p.id);
@@ -976,10 +948,10 @@ body{margin:0}
 		for (const it of R.labels) {
 			const w = where(it.part);
 			const vis = w ? w[2] : 0;
-			const shown = vis > 0.02;
-			it.g.style.display = shown ? "" : "none";
+			const isShown = vis > 0.02;
+			it.g.style.display = isShown ? "" : "none";
 			it.vis = vis;
-			if (!shown) continue;
+			if (!isShown) continue;
 			const [x, y] = w;
 			it.g.style.opacity = vis.toFixed(3);
 			it.dot.setAttribute("cx", x.toFixed(1));
@@ -994,7 +966,6 @@ body{margin:0}
 				const d = `M${it.mark.x.toFixed(1)} ${it.mark.y.toFixed(1)}L${x.toFixed(1)} ${y.toFixed(1)}`;
 				it.lead.setAttribute("d", d);
 				it.halo.setAttribute("d", d);
-				// a leader that has to reach across the object to the far side steps back, so the near ones read first
 				const B = S.box;
 				const across = ((x - (B.left + B.w / 2)) * (it.side === "l" ? 1 : -1)) / Math.max(1, B.w * B.ext);
 				const hot = it.part.id === S.hot || it.part.id === S.sel;
@@ -1021,17 +992,18 @@ body{margin:0}
 		}
 	}
 
-	// ------------------------------------------------------------------ motion
 	function loop() {
 		if (S.running) return;
 		S.running = true;
 		let last = performance.now();
 		const tick = (now) => {
-			const dt = Math.min(64, now - last);
+			const dt = Math.max(0, Math.min(64, now - last));
 			last = now;
 			step(now, dt);
 			if (S.dirty) draw();
-			if (asleep()) {
+			const live = shownRec();
+			if (live && !live.faced && live.nodes.size && !S.drag && !G.anim && !G.ptrs.size && !D.hidden) stepFace(live);
+			if (asleep(now)) {
 				S.running = false;
 				return;
 			}
@@ -1069,7 +1041,6 @@ body{margin:0}
 			}
 			S.ang += S.autoV * dt;
 			if (!S.vel && !S.autoV) {
-				// come to rest on a whole frame, so the picture is never a blend at rest
 				const r = Math.round(S.ang);
 				const d = r - S.ang;
 				S.ang = Math.abs(d) < 0.004 ? r : S.ang + d * Math.min(1, dt / 90);
@@ -1078,7 +1049,7 @@ body{margin:0}
 		if (S.ang !== before) {
 			S.dirty = true;
 			S.lastMove = now;
-		} else if (now - S.lastMove < 140) S.dirty = true; // let the picture settle onto a whole frame
+		} else if (now - S.lastMove < 140) S.dirty = true;
 		S.speed += ((Math.abs(S.ang - before) / Math.max(1, dt)) * 1000 - S.speed) * Math.min(1, dt / 120);
 		S.prevAng = S.ang;
 		if (Math.abs(S.ang) > n * 1000) S.ang = mod(S.ang, n);
@@ -1095,11 +1066,12 @@ body{margin:0}
 			S.ang += d;
 			S.anim = null;
 			S.dirty = true;
+			loop();
 			return;
 		}
 		S.anim = { from: S.ang, to: S.ang + d, t0: performance.now(), dur: clamp(420 + Math.abs(d) * (360 / n) * 4.2, 450, 1150) };
+		loop();
 	}
-	/** The frame where a part faces the viewer best: the middle of its longest run of visible frames. */
 	function bestFrame(p) {
 		const pic = V().pic;
 		const tr = p.track;
@@ -1117,7 +1089,6 @@ body{margin:0}
 			}
 		}
 		if (best == null && tr.every((t) => t[2])) {
-			// always in view: turn it to where it is nearest the middle
 			let err = 9;
 			tr.forEach((t, i) => {
 				if (Math.abs(t[0] - 0.5) < err) {
@@ -1129,7 +1100,6 @@ body{margin:0}
 		return best == null ? null : Math.round(best) % n;
 	}
 
-	// ------------------------------------------------------------------ choosing
 	function hover(id) {
 		S.hot = id;
 		if (R) syncLabels();
@@ -1158,7 +1128,6 @@ body{margin:0}
 			R.note.classList.remove("open");
 			R.note.setAttribute("inert", "");
 			hushTold();
-			// the focus goes back to what opened the note, never onto a part that is no longer shown
 			if (inside) openerOf(S.was)?.focus({ preventScroll: true });
 			S.was = null;
 			return;
@@ -1172,12 +1141,10 @@ body{margin:0}
 		const close = h("button", "ok-close", { type: "button", "aria-label": d.words.close, title: d.words.close });
 		close.innerHTML = `<svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M2 2l10 10M12 2 2 12"/></svg>`;
 		close.addEventListener("click", () => select(null));
-		// with variants to choose from, the note names the one shown
 		const tell = tellFoot(d.words, noteAbout(part.name, d.variants.length > 1 ? V().name : ""), part.id, part.ask);
 		R.note.replaceChildren(head, ...(part.note ? [h("p", null, null, part.note)] : []), ...(tell ? [tell] : []), close);
 		R.note.classList.add("open");
 	}
-	/** What opens a part's note: its name beside the object, or its button in the strip on a phone. */
 	function openerOf(id) {
 		if (!id || !R) return null;
 		if (S.box?.phone) return R.strip.querySelector(`[data-id="${CSS.escape(id)}"]`);
@@ -1198,9 +1165,9 @@ body{margin:0}
 		if (S.sel && !V().parts.some((p) => p.id === S.sel)) S.sel = null;
 		fill(false);
 		if (S.sel) select(S.sel, true);
+		loop();
 	}
 
-	// ------------------------------------------------------------------ hands and keys
 	function down(e) {
 		if (shownRec()) return liveDown(e);
 		if (e.button !== 0 && e.pointerType === "mouse") return;
@@ -1208,6 +1175,7 @@ body{margin:0}
 		S.drag = { id: e.pointerId, x0: e.clientX, y0: e.clientY, a0: S.ang, moved: false, lx: e.clientX, lt: e.timeStamp, v: 0 };
 		S.anim = null;
 		S.vel = 0;
+		loop();
 	}
 	function move(e) {
 		if (shownRec()) return liveMove(e);
@@ -1218,27 +1186,30 @@ body{margin:0}
 		if (!g.moved) {
 			if (Math.abs(dx) < 6) return;
 			if (Math.abs(e.clientY - g.y0) > Math.abs(dx) && e.pointerType !== "mouse") {
-				S.drag = null; // a vertical swipe on a phone scrolls the page
+				S.drag = null;
 				return;
 			}
 			g.moved = true;
 			if (pic?.sheet) {
 				R.object.classList.add("grab");
-				try {
-					R.object.setPointerCapture(e.pointerId);
-				} catch (err) {
-					/* fine without */
+				if (typeof R.object.setPointerCapture === "function" && e.pointerId !== undefined) {
+					try {
+						R.object.setPointerCapture(e.pointerId);
+					} catch (err) {
+						if (err && err.name !== "NotFoundError" && err.name !== "InvalidStateError") console.error(err);
+					}
 				}
 			}
 		}
 		if (!pic?.sheet) return;
-		const k = (pic.frames * 0.55) / Math.max(200, S.box.w); // frames per pixel: one object-width is about half a turn
+		const k = (pic.frames * 0.55) / Math.max(200, S.box.w);
 		S.ang = g.a0 + (e.clientX - g.x0) * k;
 		const dt = Math.max(1, e.timeStamp - g.lt);
 		g.v = g.v * 0.6 + (((e.clientX - g.lx) * k) / dt) * 0.4;
 		g.lx = e.clientX;
 		g.lt = e.timeStamp;
 		S.dirty = true;
+		loop();
 		e.preventDefault();
 	}
 	function up(e) {
@@ -1248,8 +1219,12 @@ body{margin:0}
 		S.drag = null;
 		R.object.classList.remove("grab");
 		touch();
-		if (!g.moved) return tap(e);
+		if (!g.moved) {
+			loop();
+			return tap(e);
+		}
 		if (!calm() && e.timeStamp - g.lt < 90) S.vel = clamp(g.v, -0.05, 0.05);
+		loop();
 	}
 	function cancel(e) {
 		if (shownRec()) return liveCancel(e);
@@ -1293,21 +1268,26 @@ body{margin:0}
 		S.vel = 0;
 		S.autoV = 0;
 		const base = S.anim ? S.anim.to : S.ang;
-		const d = e.key === "Home" || e.key === "End" ? (() => {
-			let x = mod(target - base, n);
-			if (x > n / 2) x -= n;
-			return x;
-		})() : target - base;
+		const d =
+			e.key === "Home" || e.key === "End"
+				? (() => {
+						let x = mod(target - base, n);
+						if (x > n / 2) x -= n;
+						return x;
+					})()
+				: target - base;
 		if (calm()) {
 			S.ang = base + d;
 			S.dirty = true;
 		} else S.anim = { from: S.ang, to: base + d, t0: performance.now(), dur: 380 };
+		loop();
 	}
 
 	const G = {
 		T: null,
 		lib: null,
 		env: null,
+		envTarget: null,
 		failed: "",
 		renderer: null,
 		canvas: null,
@@ -1412,21 +1392,97 @@ body{margin:0}
 		G.env =
 			G.env ||
 			(async () => {
+				const setEnv = (target) => {
+					if (G.envTarget) G.envTarget.dispose();
+					G.envTarget = target;
+					if (G.scene) G.scene.environment = target ? target.texture : null;
+				};
 				const path = S.data.environment;
-				if (path)
+				if (path) {
 					try {
 						const url = await fileAddress(path);
 						const hdr = await new Promise((ok, no) => new T.HDRLoader().load(url, ok, undefined, no));
 						hdr.mapping = T.EquirectangularReflectionMapping;
-						G.scene.environment = G.pmrem.fromEquirectangular(hdr).texture;
+						const target = G.pmrem.fromEquirectangular(hdr);
 						hdr.dispose();
+						setEnv(target);
 						return;
-					} catch (e) {
+					} catch {
 						say(`${path} could not be read as an .hdr light, so the thing is lit by the page's own studio light.`);
 					}
-				G.scene.environment = G.pmrem.fromScene(new T.RoomEnvironment(), 0.04).texture;
+				}
+				const room = new T.RoomEnvironment();
+				const target = G.pmrem.fromScene(room, 0.04);
+				if (typeof room.dispose === "function") room.dispose();
+				setEnv(target);
 			})();
 		return G.env;
+	}
+	function disposeMaterial(mat) {
+		if (!mat) return;
+		for (const k of Object.keys(mat)) {
+			const val = mat[k];
+			if (val && typeof val === "object" && val.isTexture && typeof val.dispose === "function") val.dispose();
+		}
+		if (typeof mat.dispose === "function") mat.dispose();
+	}
+	function disposeModel(rec) {
+		if (!rec) return;
+		if (G.shown === rec) {
+			if (G.spin && rec.holder) G.spin.remove(rec.holder);
+			G.shown = null;
+		}
+		if (rec.shadowTargets) {
+			for (const rt of rec.shadowTargets) if (rt && typeof rt.dispose === "function") rt.dispose();
+			rec.shadowTargets = null;
+		}
+		if (rec.plane) {
+			if (rec.plane.geometry && typeof rec.plane.geometry.dispose === "function") rec.plane.geometry.dispose();
+			if (rec.plane.material && typeof rec.plane.material.dispose === "function") rec.plane.material.dispose();
+			rec.plane = null;
+		}
+		if (rec.meshes) {
+			for (const entry of rec.meshes) {
+				if (entry.mesh.geometry && typeof entry.mesh.geometry.dispose === "function") entry.mesh.geometry.dispose();
+				if (Array.isArray(entry.material)) for (const m of entry.material) disposeMaterial(m);
+				else disposeMaterial(entry.material);
+			}
+			rec.meshes = null;
+		}
+	}
+	function dispose3d() {
+		for (const rec of G.models.values()) disposeModel(rec);
+		G.models.clear();
+		if (G.envTarget) {
+			G.envTarget.dispose();
+			G.envTarget = null;
+		}
+		if (G.scene) G.scene.environment = null;
+		if (G.idT) {
+			G.idT.dispose();
+			G.idT = null;
+		}
+		G.idBuf = null;
+		for (const mat of G.idMats.values()) mat.dispose();
+		G.idMats.clear();
+		if (G.pmrem) {
+			G.pmrem.dispose();
+			G.pmrem = null;
+		}
+		if (G.renderer) {
+			G.renderer.dispose();
+			G.renderer = null;
+		}
+		G.env = null;
+	}
+	function evictUnusedModels(next) {
+		const active = new Set(next.variants.map((v) => v.model).filter(Boolean));
+		for (const [path, rec] of G.models) {
+			if (!active.has(path)) {
+				disposeModel(rec);
+				G.models.delete(path);
+			}
+		}
 	}
 	function modelOf(path) {
 		let rec = G.models.get(path);
@@ -1439,6 +1495,7 @@ body{margin:0}
 			await lightUp(T);
 			const url = await fileAddress(path);
 			const gltf = await new Promise((ok, no) => new T.GLTFLoader().load(url, ok, undefined, no));
+			if (!G.renderer || G.failed) return;
 			prepare(T, rec, gltf);
 			rec.ok = true;
 		})().then(
@@ -1478,8 +1535,19 @@ body{margin:0}
 		const corner = Math.max(1e-6, Math.hypot(box.max.x - box.min.x, box.max.z - box.min.z) / 2);
 		const p = new T.Vector3();
 		let reach = 0;
+		const meshes = [];
 		holder.traverse((o) => {
-			const pos = o.isMesh && o.geometry && o.geometry.attributes.position;
+			if (!o.isMesh) return;
+			const firstMat = Array.isArray(o.material) ? o.material[0] : o.material;
+			meshes.push({
+				mesh: o,
+				material: o.material,
+				visible: o.visible,
+				seeThrough: seeThrough(firstMat),
+				side: firstMat ? firstMat.side : T.FrontSide,
+				qk: 0,
+			});
+			const pos = o.geometry && o.geometry.attributes.position;
 			if (!pos) return;
 			const every = Math.max(1, Math.floor(pos.count / 60000));
 			for (let i = 0; i < pos.count; i += every) {
@@ -1493,9 +1561,11 @@ body{margin:0}
 		model.traverse((o) => {
 			const link = links && links.get(o);
 			const mesh = link && link.meshes != null && json.meshes && json.meshes[link.meshes];
-			for (const name of [o.userData && o.userData.name, o.name, mesh && mesh.name])
+			for (const name of [o.userData && o.userData.name, o.name, mesh && mesh.name]) {
 				if (typeof name === "string" && name && !names.has(name)) names.set(name, o);
+			}
 		});
+		rec.meshes = meshes;
 		rec.names = names;
 		rec.nodeNames = (json.nodes || []).map((n) => n && n.name).filter((n) => typeof n === "string" && n);
 		rec.holder = holder;
@@ -1563,7 +1633,8 @@ body{margin:0}
 			new T.ShaderMaterial({
 				uniforms: { near: { value: c.texture }, wide: { value: a.texture }, tint: { value: new T.Vector3() }, strength: { value: 0.6 } },
 				vertexShader: "varying vec2 at;void main(){at=uv;gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0);}",
-				fragmentShader: "uniform sampler2D near;uniform sampler2D wide;uniform vec3 tint;uniform float strength;varying vec2 at;void main(){float edge=1.0-smoothstep(0.3,0.5,length(at-0.5));gl_FragColor=vec4(tint,max(texture2D(near,at).a,texture2D(wide,at).a*0.5)*edge*strength);}",
+				fragmentShader:
+					"uniform sampler2D near;uniform sampler2D wide;uniform vec3 tint;uniform float strength;varying vec2 at;void main(){float edge=1.0-smoothstep(0.3,0.5,length(at-0.5));gl_FragColor=vec4(tint,max(texture2D(near,at).a,texture2D(wide,at).a*0.5)*edge*strength);}",
 				transparent: true,
 				depthWrite: false,
 				toneMapped: false,
@@ -1574,6 +1645,7 @@ body{margin:0}
 		plane.position.y = size * 0.0005;
 		rec.holder.add(plane);
 		rec.plane = plane;
+		rec.shadowTargets = [a, c];
 	}
 	function tint() {
 		const plane = G.shown && G.shown.plane;
@@ -1598,29 +1670,35 @@ body{margin:0}
 			const obj = rec.names.get(p.node) || rec.names.get(T.PropertyBinding.sanitizeNodeName(p.node));
 			if (!obj) {
 				const some = rec.nodeNames.slice(0, 16).join(", ");
-				say(`the part "${p.name}" names the node "${p.node}", which ${rec.path} does not have, so it is listed without a dot.${some ? ` Its nodes: ${some}${rec.nodeNames.length > 16 ? ", …" : ""}.` : ""}`);
+				say(
+					`the part "${p.name}" names the node "${p.node}", which ${rec.path} does not have, so it is listed without a dot.${some ? ` Its nodes: ${some}${rec.nodeNames.length > 16 ? ", …" : ""}.` : ""}`,
+				);
 				return;
 			}
-			const n = { k: i + 1, obj, c: new T.Box3().setFromObject(obj).getCenter(new T.Vector3()), best: null, set: new Set(), vis: 0, want: 0 };
+			const center = new T.Box3().setFromObject(obj).getCenter(new T.Vector3());
+			const fallbackBest = Math.hypot(center.x, center.z) > 1e-4 ? mod(Math.atan2(-center.x, center.z), TAU) : S.data.view.yaw;
+			const n = { k: i + 1, obj, c: center, best: fallbackBest, set: new Set(), vis: 0, want: 0 };
 			nodes.set(p.id, n);
 			if (!owner.has(obj)) owner.set(obj, n.k);
 		});
-		for (const n of nodes.values())
+		for (const n of nodes.values()) {
 			for (const m of nodes.values()) {
 				let o = m.obj;
 				while (o && o !== n.obj) o = o.parent;
 				if (o) n.set.add(m.k);
 			}
-		rec.holder.traverse((o) => {
-			if (!o.isMesh) return;
-			let a = o;
+		}
+		for (const entry of rec.meshes || []) {
+			let a = entry.mesh;
 			while (a && !owner.has(a)) a = a.parent;
-			o.userData.qk = a ? owner.get(a) : 0;
-		});
+			entry.qk = a ? owner.get(a) : 0;
+			entry.mesh.userData.qk = entry.qk;
+		}
 		G.spin.rotation.y = keep;
 		G.spin.updateMatrixWorld(true);
 		rec.nodes = nodes;
-		rec.faced = false;
+		rec.faced = !nodes.size;
+		rec.faceScan = nodes.size ? { step: 0, counts: new Map([...nodes.values()].map((n) => [n, new Int32Array(FACE_STEPS)])) } : null;
 	}
 	function shownRec() {
 		const path = S.data && V().model;
@@ -1650,13 +1728,14 @@ body{margin:0}
 		let x = 0;
 		let y0 = Infinity;
 		let y1 = -Infinity;
-		for (let i = 0; i < 64; i++)
+		for (let i = 0; i < 64; i++) {
 			for (const y of [0, rec.height]) {
 				t.set(Math.sin((i / 64) * TAU) * rec.r, y, Math.cos((i / 64) * TAU) * rec.r).applyMatrix4(G.camera.matrixWorldInverse);
 				x = Math.max(x, Math.abs(t.x / -t.z));
 				y0 = Math.min(y0, t.y / -t.z);
 				y1 = Math.max(y1, t.y / -t.z);
 			}
+		}
 		const share = 0.9;
 		rec.fit = { tx: x / share, ty: (y1 - y0) / 2 / share, yc: (y0 + y1) / 2, ext: share / 2 };
 		bind(rec);
@@ -1730,90 +1809,133 @@ body{margin:0}
 	function seeThrough(m) {
 		return !!m && (m.transmission > 0 || (m.transparent && m.opacity < 0.6));
 	}
-	function idRender() {
-		const T = G.T;
-		const r = G.renderer;
-		const rec = G.shown;
-		const w = Math.max(8, Math.min(320, G.w));
-		const hgt = Math.max(8, Math.round((w * G.h) / Math.max(1, G.w)));
+	function idTarget() {
+		const scale = Math.min(1, 96 / Math.max(1, G.w), 72 / Math.max(1, G.h));
+		const w = Math.max(8, Math.round(G.w * scale));
+		const hgt = Math.max(8, Math.round(G.h * scale));
 		if (!G.idT || G.idT.width !== w || G.idT.height !== hgt) {
 			if (G.idT) G.idT.dispose();
-			G.idT = new T.WebGLRenderTarget(w, hgt);
+			G.idT = new G.T.WebGLRenderTarget(w, hgt);
 			G.idBuf = new Uint8Array(w * hgt * 4);
 		}
-		const kept = [];
-		rec.holder.traverse((o) => {
-			if (!o.isMesh || o === rec.plane) return;
-			const m = Array.isArray(o.material) ? o.material[0] : o.material;
-			kept.push([o, o.material, o.visible]);
-			if (seeThrough(m) && !o.userData.qk) o.visible = false;
-			else o.material = idMat(o.userData.qk || 0, m ? m.side : T.FrontSide);
-		});
-		rec.plane.visible = false;
+		return [w, hgt];
+	}
+	function idDraw(rec) {
+		const r = G.renderer;
+		const [w, hgt] = idTarget();
+		const meshes = rec.meshes || [];
+		for (let i = 0; i < meshes.length; i++) {
+			const entry = meshes[i];
+			if (entry.seeThrough && !entry.qk) entry.mesh.visible = false;
+			else entry.mesh.material = idMat(entry.qk, entry.side);
+		}
+		if (rec.plane) rec.plane.visible = false;
 		r.setRenderTarget(G.idT);
 		r.clear();
 		r.render(G.scene, G.camera);
 		r.setRenderTarget(null);
-		for (const [o, m, seen] of kept) {
-			o.material = m;
-			o.visible = seen;
+		for (let i = 0; i < meshes.length; i++) {
+			const entry = meshes[i];
+			entry.mesh.material = entry.material;
+			entry.mesh.visible = entry.visible;
 		}
-		rec.plane.visible = true;
-		r.readRenderTargetPixels(G.idT, 0, 0, w, hgt, G.idBuf);
-		return [w, hgt, G.idBuf];
+		if (rec.plane) rec.plane.visible = true;
+		return [w, hgt];
 	}
 	function idPass() {
-		const [w, hgt, buf] = idRender();
-		const around = Math.max(2, Math.round(w * 0.012));
-		for (const n of G.shown.nodes.values()) {
+		const rec = G.shown;
+		const [w, hgt] = idTarget();
+		const around = Math.max(1, Math.round(w * 0.02));
+		const yLimit = 1 - (G.zoom > 1.01 ? 64 : 0) / Math.max(64, G.h);
+		const probes = [];
+		let minX = w;
+		let minY = hgt;
+		let maxX = -1;
+		let maxY = -1;
+		for (const n of rec.nodes.values()) {
 			const q = project(n)[2];
-			let seen = false;
-			if (q.z < 1 && Math.abs(q.x) <= 1 && Math.abs(q.y) <= 1 - (G.zoom > 1.01 ? 64 : 0) / Math.max(64, G.h)) {
+			if (q.z < 1 && Math.abs(q.x) <= 1 && Math.abs(q.y) <= yLimit) {
 				const px = Math.round(((q.x + 1) / 2) * (w - 1));
 				const py = Math.round(((q.y + 1) / 2) * (hgt - 1));
-				for (let y = Math.max(0, py - around); y <= Math.min(hgt - 1, py + around) && !seen; y++)
-					for (let x = Math.max(0, px - around); x <= Math.min(w - 1, px + around); x++)
-						if (n.set.has(Math.round(buf[(y * w + x) * 4] / 20))) {
-							seen = true;
-							break;
-						}
+				const x0 = Math.max(0, px - around);
+				const x1 = Math.min(w - 1, px + around);
+				const y0 = Math.max(0, py - around);
+				const y1 = Math.min(hgt - 1, py + around);
+				probes.push({ n, x0, x1, y0, y1 });
+				if (x0 < minX) minX = x0;
+				if (y0 < minY) minY = y0;
+				if (x1 > maxX) maxX = x1;
+				if (y1 > maxY) maxY = y1;
+			} else {
+				n.want = 0;
 			}
-			n.want = seen ? 1 : 0;
+		}
+		if (!probes.length) return;
+		idDraw(rec);
+		const rw = maxX - minX + 1;
+		const rh = maxY - minY + 1;
+		G.renderer.readRenderTargetPixels(G.idT, minX, minY, rw, rh, G.idBuf);
+		for (const probe of probes) {
+			let seen = false;
+			for (let y = probe.y0; y <= probe.y1 && !seen; y++) {
+				const rowOff = (y - minY) * rw;
+				for (let x = probe.x0; x <= probe.x1; x++) {
+					if (probe.n.set.has(Math.round(G.idBuf[(rowOff + (x - minX)) * 4] / 20))) {
+						seen = true;
+						break;
+					}
+				}
+			}
+			probe.n.want = seen ? 1 : 0;
 		}
 	}
-	function faces(rec) {
-		if (rec.faced || !rec.nodes.size) return;
-		rec.faced = true;
-		const steps = 24;
+	function stepFace(rec) {
+		const scan = rec.faceScan;
+		if (!scan || rec.faced || !S.box || !G.w || !G.h) return;
+		const i = scan.step;
 		const keep = [G.yaw, G.pitch, G.zoom];
-		const seen = new Map([...rec.nodes.values()].map((n) => [n, []]));
-		for (let i = 0; i < steps; i++) {
-			[G.yaw, G.pitch, G.zoom] = [(i / steps) * TAU, S.data.view.pitch, 1];
-			aim();
-			const [w, hgt, buf] = idRender();
-			const count = new Array(13).fill(0);
-			for (let j = 0; j < w * hgt * 4; j += 4) count[Math.min(12, Math.round(buf[j] / 20))]++;
-			for (const [n, list] of seen) list.push([...n.set].reduce((sum, k) => sum + count[k], 0));
+		[G.yaw, G.pitch, G.zoom] = [(i / FACE_STEPS) * TAU, S.data.view.pitch, 1];
+		aim();
+		const [w, hgt] = idDraw(rec);
+		G.renderer.readRenderTargetPixels(G.idT, 0, 0, w, hgt, G.idBuf);
+		const count = new Int32Array(13);
+		const len = w * hgt * 4;
+		for (let j = 0; j < len; j += 4) count[Math.min(12, Math.round(G.idBuf[j] / 20))]++;
+		for (const [n, list] of scan.counts) {
+			let sum = 0;
+			for (const k of n.set) sum += count[k];
+			list[i] = sum;
 		}
 		[G.yaw, G.pitch, G.zoom] = keep;
 		aim();
-		for (const [n, list] of seen) {
-			const top = Math.max(...list);
-			if (!top) continue;
-			let best = 0;
-			let run = 0;
-			for (let i = 0; i < steps; i++) {
-				if (list[i] < top * 0.9 || list[(i + steps - 1) % steps] >= top * 0.9) continue;
-				let k = 0;
-				while (k < steps && list[(i + k) % steps] >= top * 0.9) k++;
-				if (k > run) {
-					run = k;
-					best = i + (k - 1) / 2;
+		scan.step += 1;
+		if (scan.step >= FACE_STEPS) {
+			for (const [n, list] of scan.counts) {
+				let top = 0;
+				let topAt = 0;
+				for (let s = 0; s < FACE_STEPS; s++) {
+					if (list[s] > top) {
+						top = list[s];
+						topAt = s;
+					}
 				}
+				if (!top) continue;
+				let best = 0;
+				let run = 0;
+				for (let s = 0; s < FACE_STEPS; s++) {
+					if (list[s] < top * 0.9 || list[(s + FACE_STEPS - 1) % FACE_STEPS] >= top * 0.9) continue;
+					let k = 0;
+					while (k < FACE_STEPS && list[(s + k) % FACE_STEPS] >= top * 0.9) k++;
+					if (k > run) {
+						run = k;
+						best = s + (k - 1) / 2;
+					}
+				}
+				n.best = ((run ? best : topAt) / FACE_STEPS) * TAU;
 			}
-			n.best = ((run ? best : list.indexOf(top)) / steps) * TAU;
+			rec.faced = true;
+			rec.faceScan = null;
 		}
-		G.stale = true;
 	}
 	function renderLive(rec, now) {
 		if (G.shown !== rec) show(rec);
@@ -1864,10 +1986,34 @@ body{margin:0}
 			} else n.vis = n.want;
 		}
 	}
-	function asleep() {
-		if (!shownRec() || S.dirty || G.fading || G.stale || G.anim || G.vel || G.autoV || S.drag || S.fade || G.ptrs.size) return false;
+	function asleep(now = performance.now()) {
+		if (!S.data || D.hidden) return true;
+		const live = shownRec();
+		if (live) {
+			if (
+				S.dirty ||
+				G.fading ||
+				G.stale ||
+				G.anim ||
+				G.vel ||
+				G.autoV ||
+				S.drag ||
+				S.fade ||
+				G.ptrs.size ||
+				(!live.faced && live.nodes.size > 0)
+			) {
+				return false;
+			}
+			clearTimeout(G.resume);
+			if (!calm() && !S.sel) G.resume = setTimeout(loop, Math.max(0, IDLE_MS - (now - S.lastTouch)) + 30);
+			return true;
+		}
+		if (S.dirty || S.fade) return false;
+		if (!turnable()) return true;
+		if (S.drag || S.anim || S.vel || S.autoV || Math.abs(S.ang - Math.round(S.ang)) >= 0.004 || now - S.lastMove < 140) return false;
+		if (!calm() && !S.sel && (!S.touched || now - S.lastTouch > IDLE_MS)) return false;
 		clearTimeout(G.resume);
-		if (!calm() && !S.sel) G.resume = setTimeout(loop, Math.max(0, IDLE_MS - (performance.now() - S.lastTouch)) + 30);
+		if (!calm() && !S.sel) G.resume = setTimeout(loop, Math.max(0, IDLE_MS - (now - S.lastTouch)) + 30);
 		return true;
 	}
 	function mode() {
@@ -1916,6 +2062,7 @@ body{margin:0}
 		G.pinch = null;
 		G.anim = null;
 		S.drag = null;
+		dispose3d();
 		if (R && S.data) {
 			mode();
 			layout();
@@ -1933,9 +2080,7 @@ body{margin:0}
 	}
 	function turnToNode(part) {
 		const n = G.shown && G.shown.nodes.get(part.id);
-		if (!n) return;
-		faces(G.shown);
-		if (n.best == null) return;
+		if (!n || n.best == null) return;
 		const d = wrap(n.best - G.yaw);
 		animateTo([G.yaw + d, G.pitch, G.zoom], clamp(420 + (Math.abs(d) / DEG) * 4.2, 450, 1150));
 	}
@@ -1997,9 +2142,13 @@ body{margin:0}
 			}
 			g.moved = true;
 			R.object.classList.add("grab");
-			try {
-				R.object.setPointerCapture(e.pointerId);
-			} catch (err) {}
+			if (typeof R.object.setPointerCapture === "function" && e.pointerId !== undefined) {
+				try {
+					R.object.setPointerCapture(e.pointerId);
+				} catch (err) {
+					if (err && err.name !== "NotFoundError" && err.name !== "InvalidStateError") console.error(err);
+				}
+			}
 		}
 		const k = (Math.PI * 1.1) / Math.max(200, S.box.w);
 		G.yaw = g.yaw0 + dx * k;
@@ -2060,23 +2209,16 @@ body{margin:0}
 		animateTo(to, 380);
 	}
 
-	// ------------------------------------------------------------------ data in and out
-	/** The data; null when the file holds nothing to show, undefined when the read itself failed. */
-	async function read() {
+	async function readText() {
 		const q = window.qorpera;
-		if (!q || typeof q.read !== "function" || !KIT.app) return undefined;
-		let text;
+		if (!q || typeof q.read !== "function" || !KIT.app) return { ok: false, text: null };
 		try {
-			const r = await q.read(`apps/${KIT.app}/${KIT.data || "object.json"}`);
-			text = typeof r === "string" ? r : r && (r.text ?? r.content);
-		} catch (e) {
-			return undefined;
-		}
-		if (typeof text !== "string") return undefined;
-		try {
-			return normalize(JSON.parse(text));
-		} catch (e) {
-			return null;
+			const r = await (typeof KIT.load === "function" ? KIT.load() : q.read(`apps/${KIT.app}/${KIT.data || "object.json"}`));
+			const text = typeof r === "string" ? r : r && (r.text ?? (r.content && r.content.text) ?? r.content);
+			if (typeof text !== "string") return { ok: false, text: null };
+			return { ok: true, text };
+		} catch {
+			return { ok: false, text: null };
 		}
 	}
 	function empty(text) {
@@ -2090,16 +2232,34 @@ body{margin:0}
 		D.head.append(style);
 		let lastRead = 0;
 		let pending = null;
+		let lastText = null;
+		let loads = 0;
+		let latest = 0;
 		const refresh = async () => {
+			const mine = ++loads;
+			clearTimeout(pending);
 			pending = null;
 			lastRead = Date.now();
-			const next = await read();
-			if (!next) {
-				// keep what was last shown; a read that failed is tried again ten seconds later, until one works
+			const res = await readText();
+			if (mine < latest) return;
+			if (!res.ok) {
 				if (!S.built) empty(EN.empty);
-				if (next === undefined && !pending) pending = setTimeout(refresh, 10000);
+				if (!pending) pending = setTimeout(refresh, 10000);
 				return;
 			}
+			latest = mine;
+			if (res.text === lastText && S.built) return;
+			let next = null;
+			try {
+				next = normalize(JSON.parse(res.text));
+			} catch {
+				next = null;
+			}
+			if (!next) {
+				if (!S.built) empty(EN.empty);
+				return;
+			}
+			lastText = res.text;
 			if (!S.built) {
 				S.data = next;
 				if (next.lang) D.documentElement.lang = next.lang;
@@ -2108,6 +2268,7 @@ body{margin:0}
 			}
 			const keepVariant = V().id;
 			S.data = next;
+			evictUnusedModels(next);
 			const vi = next.variants.findIndex((v) => v.id === keepVariant);
 			S.vi = vi >= 0 ? vi : 0;
 			if (S.sel && !V().parts.some((p) => p.id === S.sel)) S.sel = null;
@@ -2115,14 +2276,15 @@ body{margin:0}
 			variantChips();
 			fill(false);
 		};
+		if (typeof KIT.onLive === "function") KIT.onLive(refresh);
 		try {
 			window.qorpera?.onChange?.(() => {
 				if (pending) return;
 				const wait = Math.max(0, 10000 - (Date.now() - lastRead));
 				pending = setTimeout(refresh, wait);
 			});
-		} catch (e) {
-			/* no live changes here */
+		} catch (err) {
+			if (err && err.name !== "TypeError") console.error(err);
 		}
 		await refresh();
 	}

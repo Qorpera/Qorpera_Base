@@ -16,12 +16,19 @@ import { interfaceEmblem } from "../../ui/interface-emblem.ts";
 import { presentationLocale, t } from "../../ui/preferences.ts";
 import type { CompanyController } from "../company.ts";
 import type { CompanyDatabases, CompanyDataCalls } from "../company-data.ts";
-import type { DataAskPlace, DataAskSend } from "../data-ask.ts";
+import { type DataAskPlace, type DataAskSend, dataAskReceiver } from "../data-ask.ts";
 import { takeWantedDataList } from "../data-page.ts";
 import { DataAskBox } from "./data-ask.ts";
 import { DataChanges } from "./data-changes.ts";
 import { type DataField, DataHome, dataGroups } from "./data-home.ts";
-import { type DataLink, DataLinked, type DataLinkedRow, tableLinks } from "./data-links.ts";
+import {
+	type DataLink,
+	DataLinked,
+	type DataLinkedRow,
+	linkedPlace,
+	linkedValueKey,
+	tableLinks,
+} from "./data-links.ts";
 import { DataParams } from "./data-params.ts";
 
 const PAGE_ROWS = 100;
@@ -130,6 +137,7 @@ interface OpenRow {
 	notice: { readonly text: string; readonly tone: "note" | "danger" } | undefined;
 	readonly notes: Map<string, string>;
 	readonly saved: Set<string>;
+	readonly savedTimers: Map<string, ReturnType<typeof setTimeout>>;
 	readonly saving: Map<string, number>;
 	readonly pending: Map<string, { value: unknown; writes: number }>;
 	gone: boolean;
@@ -265,8 +273,14 @@ function tabsOf(database: CloudMemberDatabase): Tab[] {
 	];
 }
 
+const keyIndicesOf = (columns: readonly string[], key: readonly string[]): number[] =>
+	key.map((name) => columns.indexOf(name));
+
+const keyAt = (keyIndices: readonly number[], values: readonly unknown[]): string =>
+	JSON.stringify(keyIndices.map((index) => (index >= 0 ? (values[index] ?? null) : null)));
+
 const keyOf = (columns: readonly string[], key: readonly string[], values: readonly unknown[]) =>
-	JSON.stringify(key.map((name) => values[columns.indexOf(name)] ?? null));
+	keyAt(keyIndicesOf(columns, key), values);
 
 function shownColumns(columns: readonly string[], key: readonly string[]): string[] {
 	if (columns.length < 2 || !key.includes(columns[0] ?? "")) return [...columns];
@@ -386,6 +400,19 @@ class DataListView {
 	readonly #finds = new Map<string, string>();
 	#findTimer: ReturnType<typeof setTimeout> | undefined;
 	readonly #linked: DataLinked;
+	readonly #tableTypeMaps = new Map<string, Map<string, Map<string, string>>>();
+	readonly #linkedLeadCache = new Map<string, { readonly index: number; readonly kind: Kind } | null>();
+	readonly #linkCells = new Map<
+		string,
+		{
+			readonly cell: HTMLElement;
+			readonly link: DataLink;
+			readonly value: unknown;
+			readonly database: string;
+			readonly opens: boolean;
+		}[]
+	>();
+	#envKey: string | undefined;
 	#peek: HTMLElement | undefined;
 
 	constructor(company: CompanyController, databases: CompanyDatabases, send: DataAskSend | undefined) {
@@ -400,9 +427,7 @@ class DataListView {
 		this.#linked = new DataLinked(
 			() => this.#calls(),
 			this.#lifetime.signal,
-			() => {
-				if (this.#list && !this.#open && !this.#changing && !this.#peek) this.#drawBody();
-			},
+			(resolved) => this.#patchLinkedCells(resolved),
 		);
 		this.el.addEventListener("pointerdown", (event) => {
 			if (this.#peek && !(event.target instanceof Node && this.#peek.contains(event.target))) this.#hidePeek();
@@ -430,6 +455,8 @@ class DataListView {
 
 	dispose(): void {
 		this.#lifetime.abort();
+		this.#clearSavedTimers(this.#open);
+		this.#linkCells.clear();
 		this.#changes.dispose();
 		this.#home.dispose();
 		clearTimeout(this.#findTimer);
@@ -441,16 +468,46 @@ class DataListView {
 		return this.#databases.calls();
 	}
 
+	#rebuildTypeMaps(described: CloudMemberDataDescription | null | undefined): void {
+		this.#tableTypeMaps.clear();
+		this.#linkedLeadCache.clear();
+		for (const db of described?.databases ?? []) {
+			const dbMap = new Map<string, Map<string, string>>();
+			for (const table of db.tables ?? []) {
+				const colMap = new Map<string, string>();
+				for (const col of table.columns) colMap.set(col.name, col.type);
+				dbMap.set(table.name, colMap);
+			}
+			this.#tableTypeMaps.set(db.database, dbMap);
+		}
+	}
+
+	#currentEnvKey(): string {
+		const state = this.company.store.get();
+		const receiver = dataAskReceiver(this.company);
+		return JSON.stringify([
+			presentationLocale(),
+			state.team?.capabilities.write ?? null,
+			state.accessLost ?? false,
+			receiver?.id ?? null,
+			receiver?.displayName ?? null,
+		]);
+	}
+
 	update(described: CloudMemberDataDescription | null | undefined): void {
 		const fresh = described !== this.#described;
-		if (!fresh && this.#top.childElementCount > 0) return;
+		const wanted = described ? takeWantedDataList(this.company.profile.profileId) : undefined;
+		const envKey = this.#currentEnvKey();
+		const envChanged = envKey !== this.#envKey;
+		if (!fresh && wanted === undefined && !envChanged && this.#top.childElementCount > 0) return;
 		this.#described = described;
+		this.#envKey = envKey;
 		if (fresh) {
 			this.#counted.clear();
 			this.#linked.forget();
+			this.#rebuildTypeMaps(described);
 		}
 		const databases = described?.databases ?? [];
-		const wanted = described ? takeWantedDataList(this.company.profile.profileId) : undefined;
 		if (wanted !== undefined) this.#want(databases, wanted);
 		if (!databases.some((one) => one.database === this.#database)) {
 			this.#database = databases[0]?.database;
@@ -461,6 +518,10 @@ class DataListView {
 		if (!tabs.some((tab) => tab.kind === this.#tab?.kind && tab.name === this.#tab?.name)) this.#tab = tabs[0];
 		this.#leaveSkippedHome();
 		this.#ensureList();
+		if (this.#open && (envChanged || fresh)) {
+			this.#buildRow();
+			return;
+		}
 		this.#draw();
 	}
 
@@ -744,27 +805,32 @@ class DataListView {
 		);
 		let keptTail = false;
 		if (sameSchema) {
+			const keyIndices = keyIndicesOf(first.columns, first.key);
+			const freshKeys = freshRows.map((row) => keyAt(keyIndices, row.values));
 			const boundaryRow = freshRows.at(-1);
-			const boundaryKey = boundaryRow ? keyOf(first.columns, first.key, boundaryRow.values) : null;
-			const boundaryIndex =
-				boundaryKey === null
-					? -1
-					: previousRows.findIndex((row) => keyOf(first.columns, first.key, row.values) === boundaryKey);
+			const boundaryKey = freshKeys.at(-1) ?? null;
+			const previousKeys = previousRows.map((row) => keyAt(keyIndices, row.values));
+			const boundaryIndex = boundaryKey === null ? -1 : previousKeys.indexOf(boundaryKey);
 			if (
 				boundaryIndex >= 0 &&
 				boundaryRow &&
 				JSON.stringify(previousRows[boundaryIndex]!.values) === JSON.stringify(boundaryRow.values)
 			) {
-				const seenKeys = new Set(freshRows.map((row) => keyOf(first.columns, first.key, row.values)));
+				const seenKeys = new Set(freshKeys);
 				// WHY: Keep the old tail only when every prior row through the boundary is still present, so a head row edited into the tail cannot vanish behind a stale cursor.
-				const allHeadPresent = previousRows
-					.slice(0, boundaryIndex + 1)
-					.every((row) => seenKeys.has(keyOf(first.columns, first.key, row.values)));
+				let allHeadPresent = true;
+				for (let index = 0; index <= boundaryIndex; index++) {
+					if (!seenKeys.has(previousKeys[index]!)) {
+						allHeadPresent = false;
+						break;
+					}
+				}
 				if (allHeadPresent) {
 					keptTail = true;
-					const tail = previousRows
-						.slice(boundaryIndex + 1)
-						.filter((row) => !seenKeys.has(keyOf(first.columns, first.key, row.values)));
+					const tail: Row[] = [];
+					for (let index = boundaryIndex + 1; index < previousRows.length; index++) {
+						if (!seenKeys.has(previousKeys[index]!)) tail.push(previousRows[index]!);
+					}
 					read.rows = [...freshRows, ...tail];
 					read.next = previousNext;
 					read.more = previousMore;
@@ -1324,16 +1390,52 @@ class DataListView {
 		});
 	}
 
-	#typeIn(table: string): (name: string) => string | undefined {
+	#typeIn(table: string, database = this.#database): (name: string) => string | undefined {
+		const map = database ? this.#tableTypeMaps.get(database)?.get(table) : undefined;
+		if (map) return (name) => map.get(name);
 		const columns = tableOf(this.#current(), table)?.columns;
 		return (name) => columns?.find((column) => column.name === name)?.type;
 	}
 
-	#linkedTitle(link: DataLink, linked: DataLinkedRow): string {
-		const typeOf = this.#typeIn(link.table);
+	#linkedLead(
+		database: string,
+		link: DataLink,
+		linked: DataLinkedRow,
+	): { readonly index: number; readonly kind: Kind } | null {
+		const cacheKey = `${database}\0${link.table}\0${linked.columns.join("\0")}\0${linked.key.join("\0")}`;
+		const cached = this.#linkedLeadCache.get(cacheKey);
+		if (cached !== undefined) return cached;
+		const typeOf = this.#typeIn(link.table, database);
 		const [lead] = listedColumns(linked.columns, linked.key, typeOf);
-		if (lead === undefined) return "";
-		return shownValue(linked.values[linked.columns.indexOf(lead)], columnKind(typeOf(lead) ?? "text"));
+		const computed =
+			lead === undefined ? null : { index: linked.columns.indexOf(lead), kind: columnKind(typeOf(lead) ?? "text") };
+		this.#linkedLeadCache.set(cacheKey, computed);
+		return computed;
+	}
+
+	#linkedTitle(database: string, link: DataLink, linked: DataLinkedRow): string {
+		const lead = this.#linkedLead(database, link, linked);
+		if (!lead || lead.index < 0) return "";
+		return shownValue(linked.values[lead.index], lead.kind);
+	}
+
+	#patchLinkedCells(resolved: ReadonlyMap<string, ReadonlySet<string>>): void {
+		if (!this.#list || this.#open || this.#changing) return;
+		for (const [place, keys] of resolved) {
+			for (const key of keys) {
+				const entries = this.#linkCells.get(`${place}\0${key}`);
+				if (!entries) continue;
+				for (const entry of entries) {
+					if (!entry.cell.isConnected || !entry.opens) continue;
+					const linked = this.#linked.row(entry.database, entry.link, entry.value);
+					if (!linked) continue;
+					const title = this.#linkedTitle(entry.database, entry.link, linked);
+					if (!title) continue;
+					entry.cell.classList.remove("is-number");
+					replace(entry.cell, this.#linkEl(entry.link, linked, title));
+				}
+			}
+		}
 	}
 
 	#linkEl(link: DataLink, linked: DataLinkedRow, title: string): HTMLElement {
@@ -1428,45 +1530,54 @@ class DataListView {
 		kinds: readonly Kind[],
 		opens: boolean,
 		links: readonly (DataLink | undefined)[],
+		hasAnyLinks: boolean,
+		keyIndices: readonly number[],
 	): HTMLElement {
-		const shown = indices.map((colIndex, index) => {
+		const rowKey = opens ? keyAt(keyIndices, row.values) : "";
+		if (opens && hasAnyLinks) {
+			const cells = indices.map((colIndex, index) => {
+				const value = colIndex >= 0 ? row.values[colIndex] : undefined;
+				const link = index > 0 ? links[index] : undefined;
+				const linked =
+					link && value !== null && value !== undefined ? this.#linked.row(read.database, link, value) : undefined;
+				const title = link && linked ? this.#linkedTitle(read.database, link, linked) : "";
+				const className = `data-cell${index === 0 ? " is-lead" : kinds[index] === "number" && !title ? " is-number" : ""}`;
+				const content =
+					index === 0
+						? h(
+								"button",
+								{ type: "button", class: "data-row-open", onclick: () => this.#openRow(read, row) },
+								shownValue(value, kinds[index] ?? "text") || "—",
+							)
+						: link && linked && title
+							? this.#linkEl(link, linked, title)
+							: shownValue(value, kinds[index] ?? "text");
+				const cell = h("span", { class: className }, content);
+				if (link && value !== null && value !== undefined) {
+					const cellKey = `${linkedPlace(read.database, link)}\0${linkedValueKey(value)}`;
+					let list = this.#linkCells.get(cellKey);
+					if (!list) {
+						list = [];
+						this.#linkCells.set(cellKey, list);
+					}
+					list.push({ cell, link, value, database: read.database, opens });
+				}
+				return cell;
+			});
+			return h("div", { class: "data-row is-linked", dataset: { key: rowKey } }, ...cells);
+		}
+		const cells = indices.map((colIndex, index) => {
 			const value = colIndex >= 0 ? row.values[colIndex] : undefined;
-			const link = index > 0 ? links[index] : undefined;
-			const linked =
-				link && value !== null && value !== undefined ? this.#linked.row(read.database, link, value) : undefined;
-			const title = link && linked ? this.#linkedTitle(link, linked) : "";
-			return {
-				name: `data-cell${index === 0 ? " is-lead" : kinds[index] === "number" && !title ? " is-number" : ""}`,
-				text: shownValue(value, kinds[index] ?? "text"),
-				link: link && linked && title ? this.#linkEl(link, linked, title) : undefined,
-			};
+			const className = `data-cell${index === 0 ? " is-lead" : kinds[index] === "number" ? " is-number" : ""}`;
+			return h("span", { class: className }, shownValue(value, kinds[index] ?? "text"));
 		});
-		if (opens && links.some((link, index) => index > 0 && link !== undefined))
-			return h(
-				"div",
-				{ class: "data-row is-linked", dataset: { key: keyOf(read.columns, read.key, row.values) } },
-				...shown.map((cell, index) =>
-					h(
-						"span",
-						{ class: cell.name },
-						index === 0
-							? h(
-									"button",
-									{ type: "button", class: "data-row-open", onclick: () => this.#openRow(read, row) },
-									cell.text || "—",
-								)
-							: (cell.link ?? cell.text),
-					),
-				),
-			);
-		const cells = shown.map((cell) => h("span", { class: cell.name }, cell.text));
 		return opens
 			? h(
 					"button",
 					{
 						type: "button",
 						class: "data-row",
-						dataset: { key: keyOf(read.columns, read.key, row.values) },
+						dataset: { key: rowKey },
 						onclick: () => this.#openRow(read, row),
 					},
 					...cells,
@@ -1538,9 +1649,12 @@ class DataListView {
 		if (added.length > 0) {
 			list.querySelector(".data-none")?.remove();
 			const { indices, kinds, links } = this.#listColumns(read);
+			const hasAnyLinks = links.some((link, index) => index > 0 && link !== undefined);
+			const keyIndices = keyIndicesOf(read.columns, read.key);
 			this.#wantLinked(read, added, indices, links);
 			const fragment = document.createDocumentFragment();
-			for (const row of added) fragment.append(this.#listRowEl(read, row, indices, kinds, true, links));
+			for (const row of added)
+				fragment.append(this.#listRowEl(read, row, indices, kinds, true, links, hasAnyLinks, keyIndices));
 			list.insertBefore(fragment, sentinel);
 		}
 		this.#syncMore(read);
@@ -1550,6 +1664,7 @@ class DataListView {
 	}
 
 	#listEl(read: ListRead): HTMLElement {
+		this.#linkCells.clear();
 		const { columns, indices, kinds, links } = this.#listColumns(read);
 		this.#wantLinked(read, read.rows, indices, links);
 		const template = columns
@@ -1601,7 +1716,11 @@ class DataListView {
 			}),
 		);
 		const opens = read.tab.kind === "table";
-		const rows = read.rows.map((row) => this.#listRowEl(read, row, indices, kinds, opens, links));
+		const hasAnyLinks = opens && links.some((link, index) => index > 0 && link !== undefined);
+		const keyIndices = opens ? keyIndicesOf(read.columns, read.key) : [];
+		const rows = read.rows.map((row) =>
+			this.#listRowEl(read, row, indices, kinds, opens, links, hasAnyLinks, keyIndices),
+		);
 		const none = read.rows.length === 0 && !read.loading && !read.tooLarge;
 		return h(
 			"div",
@@ -1671,6 +1790,7 @@ class DataListView {
 	}
 
 	#openAt(database: string, table: string, columns: readonly string[], key: readonly string[], row: Row): void {
+		this.#clearSavedTimers(this.#open);
 		this.#open = {
 			database,
 			table,
@@ -1681,6 +1801,7 @@ class DataListView {
 			notice: undefined,
 			notes: new Map(),
 			saved: new Set(),
+			savedTimers: new Map(),
 			saving: new Map(),
 			pending: new Map(),
 			gone: false,
@@ -1695,6 +1816,7 @@ class DataListView {
 		const read = this.#list;
 		const table = this.#table();
 		if (!read || !table || read.tab.kind !== "table" || !this.#writable()) return;
+		this.#clearSavedTimers(this.#open);
 		this.#open = {
 			database: read.database,
 			table: read.tab.name,
@@ -1705,6 +1827,7 @@ class DataListView {
 			notice: undefined,
 			notes: new Map(),
 			saved: new Set(),
+			savedTimers: new Map(),
 			saving: new Map(),
 			pending: new Map(),
 			gone: false,
@@ -1716,8 +1839,15 @@ class DataListView {
 		this.#buildRow();
 	}
 
+	#clearSavedTimers(open: OpenRow | undefined): void {
+		if (!open) return;
+		for (const timer of open.savedTimers.values()) clearTimeout(timer);
+		open.savedTimers.clear();
+	}
+
 	#close(): void {
 		if (!this.#open) return;
+		this.#clearSavedTimers(this.#open);
 		this.#open = undefined;
 		this.#rowEl = undefined;
 		this.#inputs.clear();
@@ -1954,13 +2084,21 @@ class DataListView {
 			for (const [name, text] of later) open.draft.set(name, text);
 			const rest = this.#draftValues(open);
 			open.draft.clear();
-			this.#list?.rows.unshift(open.row);
-			this.#bumpCount(1);
+			if (
+				this.#list &&
+				this.#list.database === open.database &&
+				this.#list.tab.kind === "table" &&
+				this.#list.tab.name === open.table &&
+				this.#list.find === undefined
+			) {
+				this.#list.rows.unshift(open.row);
+			}
+			this.#bumpCount(open.database, open.table, 1);
 			if (this.#open === open) {
 				this.#buildRow();
 				this.#retype(typing);
 			}
-			this.#flashSaved(open);
+			this.#flashSaved(open, Object.keys(values));
 			const filled = Object.keys(rest);
 			if (filled.length === 0) return;
 			for (const name of filled) saving(open, name, 1);
@@ -2030,7 +2168,7 @@ class DataListView {
 			for (const one of names) if ((open.saving.get(one) ?? 0) <= 1) open.saved.add(one);
 			if (this.#open === open) {
 				this.#syncRow();
-				this.#flashSaved(open);
+				this.#flashSaved(open, names);
 			}
 		} catch (error) {
 			if (this.#lifetime.signal.aborted) return;
@@ -2083,22 +2221,28 @@ class DataListView {
 		const read = this.#list;
 		if (!read || read.database !== open.database || read.tab.name !== open.table) return;
 		const mine = keyOf(open.columns, open.key, row.values);
+		const readKeyIndices = keyIndicesOf(read.columns, read.key);
 		const before = read.rows.length;
-		read.rows = read.rows.filter((one) => keyOf(read.columns, read.key, one.values) !== mine);
-		if (read.rows.length < before) this.#bumpCount(-1);
+		read.rows = read.rows.filter((one) => keyAt(readKeyIndices, one.values) !== mine);
+		if (read.rows.length < before) this.#bumpCount(open.database, open.table, -1);
 	}
 
-	#bumpCount(by: number): void {
-		const place = `${this.#database}/${this.#tab?.name}`;
+	#bumpCount(database: string, table: string, by: number): void {
+		const place = `${database}/${table}`;
 		this.#counted.set(place, (this.#counted.get(place) ?? 0) + by);
 	}
 
-	#flashSaved(open: OpenRow): void {
-		const names = [...open.saved];
-		setTimeout(() => {
-			for (const name of names) open.saved.delete(name);
-			if (this.#open === open) this.#syncRow();
-		}, SAVED_MS);
+	#flashSaved(open: OpenRow, names: readonly string[]): void {
+		for (const name of names) {
+			const existing = open.savedTimers.get(name);
+			if (existing !== undefined) clearTimeout(existing);
+			const timer = setTimeout(() => {
+				open.savedTimers.delete(name);
+				open.saved.delete(name);
+				if (this.#open === open && !this.#lifetime.signal.aborted) this.#syncRow();
+			}, SAVED_MS);
+			open.savedTimers.set(name, timer);
+		}
 	}
 
 	#syncRow(): void {
@@ -2216,36 +2360,48 @@ class DataListView {
 		if (!row?.seen || yes.disabled) return;
 		yes.disabled = true;
 		later.disabled = true;
-		const key = Object.fromEntries(
-			open.key.map((column) => [column, row.values[open.columns.indexOf(column)] ?? null]),
-		);
+		let removedRow: Row | null = null;
 		try {
 			await this.#queue(open, async () => {
+				const current = open.row;
+				if (open.gone || !current?.seen) return;
+				const key = Object.fromEntries(
+					open.key.map((column) => [column, current.values[open.columns.indexOf(column)] ?? null]),
+				);
 				await this.#calls().edit(
 					{
 						database: open.database,
 						table: open.table,
 						op: "remove",
 						key,
-						seen: open.row?.seen ?? row.seen ?? "",
+						seen: current.seen,
 					},
 					this.#lifetime.signal,
 				);
+				removedRow = current;
 			});
+			if (!removedRow) {
+				if (this.#open === open && !open.gone) {
+					yes.disabled = false;
+					later.disabled = false;
+				}
+				return;
+			}
 			this.#linked.drop(open.database, open.table);
-			this.#dropRow(open, row);
+			this.#dropRow(open, removedRow);
 			if (this.#open === open) this.#close();
 		} catch (error) {
 			if (this.#lifetime.signal.aborted) return;
 			open.asking = false;
 			const status = (error as { status?: unknown }).status;
+			const targetRow = open.row ?? row;
 			if (status === 409) {
 				this.#hideBar();
-				this.#refused(open, row, error, null);
+				this.#refused(open, targetRow, error, null);
 				return;
 			}
 			open.asking = true;
-			this.#refused(open, row, error, null);
+			this.#refused(open, targetRow, error, null);
 		}
 	}
 }

@@ -1,6 +1,4 @@
 import {
-	isSurfaceOptionGroupKey,
-	isUuid,
 	type JsonValue,
 	parseSurfaceLayout,
 	parseSurfaceLayoutColors,
@@ -26,6 +24,11 @@ import {
 	relayControlRefusal,
 } from "./cloud-native-tool-boundary.ts";
 import type { CloudRuntimeToolOperation } from "./cloud-runtime-observability.ts";
+import {
+	parseSurfaceChangeMetaArgs,
+	resolveChangeTitleAndSummary,
+	sanitizeRefusalDetail,
+} from "./cloud-surface-shared.ts";
 import {
 	checkStagedSurfaceWhys,
 	type SurfaceLayoutStaging,
@@ -107,8 +110,17 @@ function parseOperation(raw: unknown, at: number): LayoutOperation {
 			if (!isPlainRecord(raw.tab)) {
 				throw new CloudToolArgumentRefusal(`${prefix}.tab must be an object with id, title, and optional blocks`);
 			}
+			const id = requireNonEmptyString(raw.tab.id, `${prefix}.tab.id`);
+			const title = requireNonEmptyString(raw.tab.title, `${prefix}.tab.title`);
+			if (raw.tab.blocks !== undefined && !Array.isArray(raw.tab.blocks)) {
+				throw new CloudToolArgumentRefusal(`${prefix}.tab.blocks must be an array`);
+			}
 			const index = parseOptionalIndex(raw.index, `${prefix}.index`);
-			return { op: "add_tab", tab: raw.tab, ...(index !== undefined ? { index } : {}) };
+			return {
+				op: "add_tab",
+				tab: { ...raw.tab, id, title, ...(raw.tab.blocks !== undefined ? { blocks: raw.tab.blocks } : {}) },
+				...(index !== undefined ? { index } : {}),
+			};
 		}
 		case "rename_tab":
 			return {
@@ -218,8 +230,8 @@ function cloneToMutableTabs(layout: SurfaceLayout): MutableTab[] {
 function findTab(tabs: MutableTab[], tabId: string): MutableTab {
 	const found = tabs.find((tab) => tab.id === tabId);
 	if (!found) {
-		throw new CloudToolArgumentRefusal(
-			`Tab "${tabId}" does not exist. Existing tabs: ${tabs.map((tab) => tab.id).join(", ")}`,
+		throw new CloudToolRefusal(
+			`TAB_NOT_FOUND: ${sanitizeRefusalDetail(`Tab "${tabId}" does not exist. Existing tabs: ${tabs.map((tab) => tab.id).join(", ")}`)}`,
 		);
 	}
 	return found;
@@ -236,14 +248,19 @@ function applyOperations(baseLayout: SurfaceLayout, operations: readonly LayoutO
 				break;
 			case "add_tab": {
 				const rawTab = op.tab;
-				const id = requireNonEmptyString(rawTab.id, "add_tab.tab.id");
-				const title = requireNonEmptyString(rawTab.title, "add_tab.tab.title");
+				const id = typeof rawTab.id === "string" ? rawTab.id.trim() : "";
+				const title = typeof rawTab.title === "string" ? rawTab.title.trim() : "";
+				if (!id || !title) {
+					throw new CloudToolRefusal(
+						"LAYOUT_INVALID: add_tab.tab.id and add_tab.tab.title must be non-empty strings",
+					);
+				}
 				const blocks = rawTab.blocks === undefined ? [] : Array.isArray(rawTab.blocks) ? rawTab.blocks : null;
 				if (blocks === null) {
-					throw new CloudToolArgumentRefusal("add_tab.tab.blocks must be an array");
+					throw new CloudToolRefusal("LAYOUT_INVALID: add_tab.tab.blocks must be an array");
 				}
 				if (tabs.some((tab) => tab.id === id)) {
-					throw new CloudToolArgumentRefusal(`Tab "${id}" already exists`);
+					throw new CloudToolRefusal(`TAB_ALREADY_EXISTS: ${sanitizeRefusalDetail(`Tab "${id}" already exists`)}`);
 				}
 				const insertAt = op.index === undefined ? tabs.length : Math.min(op.index, tabs.length);
 				tabs.splice(insertAt, 0, { id, title, blocks: JSON.parse(JSON.stringify(blocks)) as unknown[] });
@@ -257,20 +274,20 @@ function applyOperations(baseLayout: SurfaceLayout, operations: readonly LayoutO
 			case "remove_tab": {
 				const idx = tabs.findIndex((tab) => tab.id === op.tabId);
 				if (idx < 0) {
-					throw new CloudToolArgumentRefusal(
-						`Tab "${op.tabId}" does not exist. Existing tabs: ${tabs.map((tab) => tab.id).join(", ")}`,
+					throw new CloudToolRefusal(
+						`TAB_NOT_FOUND: ${sanitizeRefusalDetail(`Tab "${op.tabId}" does not exist. Existing tabs: ${tabs.map((tab) => tab.id).join(", ")}`)}`,
 					);
 				}
 				if (tabs.length <= 1) {
-					throw new CloudToolArgumentRefusal("Cannot remove the last remaining tab in the layout");
+					throw new CloudToolRefusal("LAYOUT_INVALID: Cannot remove the last remaining tab in the layout");
 				}
 				tabs.splice(idx, 1);
 				break;
 			}
 			case "reorder_tabs": {
 				if (op.tabIds.length !== tabs.length || new Set(op.tabIds).size !== tabs.length) {
-					throw new CloudToolArgumentRefusal(
-						`reorder_tabs.tabIds must list every existing tab exactly once (${tabs.map((tab) => tab.id).join(", ")})`,
+					throw new CloudToolRefusal(
+						`LAYOUT_INVALID: ${sanitizeRefusalDetail(`reorder_tabs.tabIds must list every existing tab exactly once (${tabs.map((tab) => tab.id).join(", ")})`)}`,
 					);
 				}
 				const byId = new Map(tabs.map((tab) => [tab.id, tab]));
@@ -278,7 +295,9 @@ function applyOperations(baseLayout: SurfaceLayout, operations: readonly LayoutO
 				for (const id of op.tabIds) {
 					const found = byId.get(id);
 					if (!found) {
-						throw new CloudToolArgumentRefusal(`reorder_tabs references unknown tab "${id}"`);
+						throw new CloudToolRefusal(
+							`TAB_NOT_FOUND: ${sanitizeRefusalDetail(`reorder_tabs references unknown tab "${id}"`)}`,
+						);
 					}
 					next.push(found);
 				}
@@ -313,12 +332,14 @@ function applyOperations(baseLayout: SurfaceLayout, operations: readonly LayoutO
 						}
 					}
 					if (!replaced) {
-						throw new CloudToolArgumentRefusal(`No block with id "${op.blockId}" found on tab "${op.tabId}"`);
+						throw new CloudToolRefusal(
+							`BLOCK_NOT_FOUND: ${sanitizeRefusalDetail(`No block with id "${op.blockId}" found on tab "${op.tabId}"`)}`,
+						);
 					}
 				} else if (op.index !== undefined) {
 					if (op.index >= tab.blocks.length) {
-						throw new CloudToolArgumentRefusal(
-							`Block index ${op.index} out of range on tab "${op.tabId}" (has ${tab.blocks.length} nodes)`,
+						throw new CloudToolRefusal(
+							`BLOCK_INDEX_OUT_OF_RANGE: ${sanitizeRefusalDetail(`Block index ${op.index} out of range on tab "${op.tabId}" (has ${tab.blocks.length} nodes)`)}`,
 						);
 					}
 					tab.blocks[op.index] = replacement;
@@ -351,12 +372,14 @@ function applyOperations(baseLayout: SurfaceLayout, operations: readonly LayoutO
 						}
 					}
 					if (!removed) {
-						throw new CloudToolArgumentRefusal(`No block with id "${op.blockId}" found on tab "${op.tabId}"`);
+						throw new CloudToolRefusal(
+							`BLOCK_NOT_FOUND: ${sanitizeRefusalDetail(`No block with id "${op.blockId}" found on tab "${op.tabId}"`)}`,
+						);
 					}
 				} else if (op.index !== undefined) {
 					if (op.index >= tab.blocks.length) {
-						throw new CloudToolArgumentRefusal(
-							`Block index ${op.index} out of range on tab "${op.tabId}" (has ${tab.blocks.length} nodes)`,
+						throw new CloudToolRefusal(
+							`BLOCK_INDEX_OUT_OF_RANGE: ${sanitizeRefusalDetail(`Block index ${op.index} out of range on tab "${op.tabId}" (has ${tab.blocks.length} nodes)`)}`,
 						);
 					}
 					tab.blocks.splice(op.index, 1);
@@ -370,8 +393,8 @@ function applyOperations(baseLayout: SurfaceLayout, operations: readonly LayoutO
 					new Set(op.order).size !== tab.blocks.length ||
 					op.order.some((idx) => idx < 0 || idx >= tab.blocks.length)
 				) {
-					throw new CloudToolArgumentRefusal(
-						`reorder_blocks.order must be a permutation of 0..${Math.max(0, tab.blocks.length - 1)} on tab "${op.tabId}"`,
+					throw new CloudToolRefusal(
+						`LAYOUT_INVALID: ${sanitizeRefusalDetail(`reorder_blocks.order must be a permutation of 0..${Math.max(0, tab.blocks.length - 1)} on tab "${op.tabId}"`)}`,
 					);
 				}
 				tab.blocks = op.order.map((idx) => tab.blocks[idx]);
@@ -384,7 +407,9 @@ function applyOperations(baseLayout: SurfaceLayout, operations: readonly LayoutO
 		return parseSurfaceLayout({ schema: SURFACE_LAYOUT_SCHEMA, ...(colors && { colors }), tabs });
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
-		throw new CloudToolArgumentRefusal(`Resulting layout.json is invalid: ${message}`);
+		throw new CloudToolRefusal(
+			`LAYOUT_INVALID: ${sanitizeRefusalDetail(`Resulting layout.json is invalid: ${message}`)}`,
+		);
 	}
 }
 
@@ -399,6 +424,14 @@ function countLayoutBlocks(layout: SurfaceLayout): number {
 }
 
 export function createComposeSurfaceLayoutTool(options: ComposeSurfaceLayoutToolOptions): CloudNativeTool {
+	interface ResolvedComposeLayoutCall {
+		readonly args: ComposeLayoutArgs;
+		readonly targetChangeId: string | null;
+		readonly title: string;
+		readonly summary: string;
+	}
+	const parsedCalls = new WeakMap<object, ResolvedComposeLayoutCall>();
+
 	const parseArgs = (value: unknown): ComposeLayoutArgs => {
 		const allowed = ["operations", "title", "summary", "changeId", "createNew", "optionGroup", "optionGroupTitle"];
 		if (
@@ -413,95 +446,24 @@ export function createComposeSurfaceLayoutTool(options: ComposeSurfaceLayoutTool
 			);
 		}
 		const operations = value.operations.map((entry, idx) => parseOperation(entry, idx));
-		const title =
-			value.title === undefined
-				? undefined
-				: typeof value.title === "string" &&
-						value.title.trim().length > 0 &&
-						value.title.trim().length <= SURFACE_MAX_CHANGE_TITLE_CHARS
-					? value.title.trim()
-					: null;
-		if (title === null) {
-			throw new CloudToolArgumentRefusal(`title must be 1..${SURFACE_MAX_CHANGE_TITLE_CHARS} characters`);
-		}
-		const summary =
-			value.summary === undefined
-				? undefined
-				: typeof value.summary === "string" &&
-						value.summary.trim().length > 0 &&
-						value.summary.trim().length <= SURFACE_MAX_CHANGE_SUMMARY_CHARS
-					? value.summary.trim()
-					: null;
-		if (summary === null) {
-			throw new CloudToolArgumentRefusal(`summary must be 1..${SURFACE_MAX_CHANGE_SUMMARY_CHARS} characters`);
-		}
-		const changeId =
-			value.changeId === undefined
-				? undefined
-				: typeof value.changeId === "string" && isUuid(value.changeId.trim())
-					? value.changeId.trim().toLowerCase()
-					: null;
-		if (changeId === null) {
-			throw new CloudToolArgumentRefusal("changeId must be a valid UUID");
-		}
-		const createNew =
-			value.createNew === undefined ? false : typeof value.createNew === "boolean" ? value.createNew : null;
-		if (createNew === null) {
-			throw new CloudToolArgumentRefusal("createNew must be a boolean");
-		}
-		if (changeId && createNew) {
-			throw new CloudToolArgumentRefusal(
-				"Pass either changeId to update an existing change in place or createNew: true to add a separate new change, not both.",
-			);
-		}
-		const optionGroup =
-			value.optionGroup === undefined
-				? undefined
-				: typeof value.optionGroup === "string" && isSurfaceOptionGroupKey(value.optionGroup.trim())
-					? value.optionGroup.trim()
-					: null;
-		if (optionGroup === null) {
-			throw new CloudToolArgumentRefusal("optionGroup must be a lowercase slug");
-		}
-		const optionGroupTitle =
-			value.optionGroupTitle === undefined
-				? undefined
-				: typeof value.optionGroupTitle === "string" &&
-						value.optionGroupTitle.trim().length > 0 &&
-						value.optionGroupTitle.trim().length <= SURFACE_MAX_OPTION_GROUP_TITLE_CHARS
-					? value.optionGroupTitle.trim()
-					: null;
-		if (optionGroupTitle === null) {
-			throw new CloudToolArgumentRefusal(
-				`optionGroupTitle must be 1..${SURFACE_MAX_OPTION_GROUP_TITLE_CHARS} characters`,
-			);
-		}
-		if (optionGroupTitle && !optionGroup) {
-			throw new CloudToolArgumentRefusal("optionGroupTitle requires optionGroup");
-		}
-		return {
-			operations,
-			...(title !== undefined ? { title } : {}),
-			...(summary !== undefined ? { summary } : {}),
-			...(changeId ? { changeId } : {}),
-			createNew,
-			...(optionGroup ? { optionGroup } : {}),
-			...(optionGroupTitle ? { optionGroupTitle } : {}),
-		};
+		const meta = parseSurfaceChangeMetaArgs(value);
+		return { operations, ...meta };
 	};
 
-	const resolveTitleAndSummary = (
-		args: ComposeLayoutArgs,
-		targetChangeId: string | null,
-	): { readonly title: string; readonly summary: string } => {
-		const existing = targetChangeId ? options.patchTracker?.getChangeMeta(targetChangeId) : undefined;
-		return {
-			title: args.title ?? existing?.title ?? "Update page layout",
-			summary:
-				args.summary ??
-				existing?.summary ??
-				`Updated page layout (${args.operations.length} change${args.operations.length === 1 ? "" : "s"}).`,
-		};
+	const resolveCall = (value: unknown): ResolvedComposeLayoutCall => {
+		const args = parseArgs(value);
+		const targetChangeId = options.patchTracker
+			? options.patchTracker.resolveTargetChangeId({
+					explicitChangeId: args.changeId ?? null,
+					createNew: args.createNew,
+					optionGroup: args.optionGroup ?? null,
+				})
+			: (args.changeId ?? null);
+		const { title, summary } = resolveChangeTitleAndSummary(args, targetChangeId, options.patchTracker, {
+			title: "Update page layout",
+			summary: `Updated page layout (${args.operations.length} change${args.operations.length === 1 ? "" : "s"}).`,
+		});
+		return { args, targetChangeId, title, summary };
 	};
 
 	return {
@@ -559,35 +521,22 @@ export function createComposeSurfaceLayoutTool(options: ComposeSurfaceLayoutTool
 			},
 		},
 		parseArguments(value) {
-			const args = parseArgs(value);
-			const targetChangeId = options.patchTracker
-				? options.patchTracker.resolveTargetChangeId({
-						explicitChangeId: args.changeId ?? null,
-						createNew: args.createNew,
-						optionGroup: args.optionGroup ?? null,
-					})
-				: (args.changeId ?? null);
-			const { title, summary } = resolveTitleAndSummary(args, targetChangeId);
-			return {
-				operations: args.operations as unknown as JsonValue,
-				title,
-				summary,
-				...(targetChangeId ? { changeId: targetChangeId } : {}),
-				...(args.createNew ? { createNew: true } : {}),
-				...(args.optionGroup ? { optionGroup: args.optionGroup } : {}),
-				...(args.optionGroupTitle ? { optionGroupTitle: args.optionGroupTitle } : {}),
+			const resolved = resolveCall(value);
+			const out: Record<string, JsonValue> = {
+				operations: resolved.args.operations as unknown as JsonValue,
+				title: resolved.title,
+				summary: resolved.summary,
+				...(resolved.targetChangeId ? { changeId: resolved.targetChangeId } : {}),
+				...(resolved.args.createNew ? { createNew: true } : {}),
+				...(resolved.args.optionGroup ? { optionGroup: resolved.args.optionGroup } : {}),
+				...(resolved.args.optionGroupTitle ? { optionGroupTitle: resolved.args.optionGroupTitle } : {}),
 			};
+			parsedCalls.set(out, resolved);
+			return out;
 		},
 		async execute(rawArgs, context: CloudToolContext) {
-			const args = parseArgs(rawArgs);
-			const targetChangeId = options.patchTracker
-				? options.patchTracker.resolveTargetChangeId({
-						explicitChangeId: args.changeId ?? null,
-						createNew: args.createNew,
-						optionGroup: args.optionGroup ?? null,
-					})
-				: (args.changeId ?? null);
-			const { title, summary } = resolveTitleAndSummary(args, targetChangeId);
+			const { args, targetChangeId, title, summary } =
+				(rawArgs && typeof rawArgs === "object" ? parsedCalls.get(rawArgs) : undefined) ?? resolveCall(rawArgs);
 			let currentText: string | null;
 			try {
 				currentText = await options.readCurrentLayoutText(context.signal);

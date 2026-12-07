@@ -23,7 +23,6 @@ const RECEIPT = {
 	grantRevision: null,
 };
 
-/** A view of these files (their folders listed too), and a source that reads them from memory. */
 function stage(
 	files: Record<string, string | Buffer>,
 	options: { clock?: () => number; broken?: string[]; missing?: string[] } = {},
@@ -64,7 +63,6 @@ function stage(
 	return { tree, source, asked };
 }
 
-/** A page's hits as path, line and text. */
 const seen = (page: SearchAnswer) => page.hits.map(({ path, line, text }) => ({ path, line, text }));
 
 const request = (query: string | null, more: Partial<SearchRequest> = {}): SearchRequest => ({
@@ -80,11 +78,9 @@ const request = (query: string | null, more: Partial<SearchRequest> = {}): Searc
 	after: null,
 	...more,
 });
-/** A version 2 request (keyholes S4). */
 const request2 = (query: string | null, more: Partial<SearchRequest> = {}): SearchRequest =>
 	request(query, { version: 2, ...more });
 
-/** Every page until the end, and every hit in order. */
 async function all(source: SearchSource, first: SearchRequest): Promise<{ pages: SearchAnswer[]; hits: string[] }> {
 	const pages: SearchAnswer[] = [];
 	let next: SearchRequest | null = first;
@@ -110,7 +106,6 @@ describe("folder search", () => {
 			{ path: "docs/plan.md", line: 1, text: "The plan" },
 			{ path: "docs/plan.md", line: 3, text: "the PLAN again" },
 		]);
-		// Each hit names its version and where its line starts: "The plan\nsecond line\n" is 21 bytes.
 		expect(page.hits.map((h) => [h.version, h.offset])).toEqual([
 			[v(5), 0],
 			[v(3), 0],
@@ -126,7 +121,6 @@ describe("folder search", () => {
 			"file docs/plan.md",
 		]);
 		expect(page.reads.every((r) => r.authority === RECEIPT)).toBe(true);
-		// Case, a folder, one file, and no hit at all.
 		expect((await searchView(source, request("PLAN", { caseSensitive: true }))).hits).toHaveLength(1);
 		expect((await searchView(source, request("plan", { path: "docs/b" }))).hits).toEqual([]);
 		expect(seen(await searchView(source, request("again", { path: "docs/plan.md" })))).toEqual([
@@ -153,8 +147,6 @@ describe("folder search", () => {
 		expect(matches("d/**", "d/e/f")).toBe(true);
 		expect(matches("d/**/f", "d/f")).toBe(true);
 		expect(matches("*.md", "a\nb.md")).toBe(true);
-		// Linear time, whatever the model sends: this pattern against a long name of a's backtracks exponentially in a
-		// regular expression.
 		const started = performance.now();
 		expect(matches("*a*a*a*a*a*a*a*a*a*a*a*a*ab", "a".repeat(255))).toBe(false);
 		expect(matches("**/**/**/**/**/**/**/**/**/x", Array.from({ length: 200 }, () => "a").join("/"))).toBe(false);
@@ -180,7 +172,6 @@ describe("folder search", () => {
 			"docs/other.md": "x",
 			"plan-top.md": "x",
 		});
-		// A folder the agent may not list, shown only because it holds a readable path, is never a name hit.
 		tree.put({
 			path: "hidden-plans/plan.md",
 			kind: "file",
@@ -235,7 +226,6 @@ describe("folder search", () => {
 			"folder plans",
 		]);
 		expect(asked).toEqual([]);
-		// Text is looked for in files only: a link's target is never read as its text, nor followed.
 		const text = await searchView(p4, request("plan"));
 		expect(text.hits.map((h) => h.path)).toEqual(["docs/notes.md", "docs/plan-v2.md", "plans/a.md"]);
 		expect(text.reads.map((r) => `${r.kind} ${r.path}`)).toEqual([
@@ -248,7 +238,6 @@ describe("folder search", () => {
 		expect(new Set(asked.map((a) => a.slice(0, a.indexOf("@"))))).toEqual(
 			new Set(["docs/notes.md", "docs/plan-v2.md", "plans/a.md"]),
 		);
-		// Below protocol 4 a link is not there.
 		const below = await searchView(source, request("plan", { namesOnly: true }));
 		expect(below.hits.map((h) => h.path)).toEqual(["docs/plan-v2.md", "plans"]);
 		expect(below.reads.map((r) => `${r.kind} ${r.path}`)).toEqual([
@@ -295,7 +284,6 @@ describe("folder search", () => {
 		expect(first.next).not.toBeNull();
 		const { hits } = await all(source, request("plan"));
 		expect(hits).toEqual(["a.md:1:one plan", "a.md:3:three plan", "b.md:1:plan b", "c.md:1:plan c"]);
-		// A cursor into a.md's old version: its new version is searched from its start.
 		tree.put({ path: "a.md", kind: "file", version: v(99), manifestSha256: "f".repeat(64), bytes: 24 });
 		const resumed = await searchView(
 			{ ...source, now: () => 0 },
@@ -359,7 +347,6 @@ describe("folder search", () => {
 			[3, 6 + long.length + 1],
 		]);
 		expect(page.hits[0]!.text).toContain("plan");
-		// A match that straddles two stretches of a long line is found.
 		const split = `${"y".repeat(38)}plan${"y".repeat(100)}`;
 		const straddle = stage({ "b.txt": `${split}\n` });
 		expect(
@@ -368,7 +355,6 @@ describe("folder search", () => {
 	});
 
 	it("never decodes a character a long line's stretch cut in two", async () => {
-		// "plan" just before a four-byte character, at every alignment against the stretches' ends.
 		for (let pad = 20; pad <= 80; pad++) {
 			const { source } = stage({ "a.txt": `${"x".repeat(pad)}plan\u{1F600}${"y".repeat(60)}\n` });
 			const page = await searchView({ ...source, longestLine: 40 }, request("plan"));
@@ -413,14 +399,13 @@ describe("folder search", () => {
 
 	it("gives the node's event loop a turn while it works, and always moves the search on", async () => {
 		const files: Record<string, string> = {};
-		for (let i = 0; i < 20_000; i++) files[`f/${String(i).padStart(6, "0")}.md`] = "x";
+		for (let i = 0; i < 80_000; i++) files[`f/${String(i).padStart(6, "0")}.md`] = "x";
 		const { source } = stage(files);
 		let turns = 0;
 		const ticker = setInterval(() => turns++, 1);
 		await searchView({ ...source, sliceMs: 60_000 }, request("zzz", { namesOnly: true }));
 		clearInterval(ticker);
 		expect(turns).toBeGreaterThan(0);
-		// A clock already past every deadline: each page still moves on, and the pages together cover everything.
 		const late = stage(
 			{ "a.md": "plan", "b.md": "plan", "c/d.md": "plan" },
 			{ clock: () => Number.MAX_SAFE_INTEGER },
@@ -445,7 +430,6 @@ describe("folder search", () => {
 			"b/e.md": "x",
 		});
 		const all = [...tree.walk("")].map((e) => e.path);
-		// A cursor never names the root (the request's parser refuses an empty path).
 		for (const from of [...all.filter((p) => p !== ""), "a/m", "a/zz", "b/c/a", "zz", "a"]) {
 			const expected = all.filter((p) => p !== "" && treeOrder(p, from) >= 0);
 			expect(
@@ -464,7 +448,6 @@ describe("folder search", () => {
 	});
 });
 
-/** Every page of a search until its end, by any clock, with each page's hits in full (context lines too). */
 async function pages(source: SearchSource, first: SearchRequest): Promise<SearchAnswer[]> {
 	const out: SearchAnswer[] = [];
 	let next: SearchRequest | null = first;
@@ -477,7 +460,6 @@ async function pages(source: SearchSource, first: SearchRequest): Promise<Search
 	return out;
 }
 
-/** The files a files-only search counted, a file a page ended inside counted on by the next as one. */
 function counted(answers: readonly SearchAnswer[]): { path: string; count: number }[] {
 	const out: { path: string; count: number }[] = [];
 	let open: SearchFile | undefined;
@@ -491,7 +473,6 @@ function counted(answers: readonly SearchAnswer[]): { path: string; count: numbe
 }
 
 const payload = (body: Record<string, unknown>) => encodeJson(Kind.search, body).subarray(5);
-/** A clock a second later at each look: every page's time is up at its first check. */
 function ticking(): () => number {
 	let t = 0;
 	return () => {
@@ -551,9 +532,7 @@ describe("folder search, version 2 (keyholes S4)", () => {
 		expect(answers[0]!.hits.length).toBeGreaterThan(500);
 		for (const page of answers) expect(shown(page)).toBeLessThanOrEqual(SHOWN_BYTES);
 		expect(shown(answers[0]!)).toBeGreaterThan(SHOWN_BYTES - 100);
-		// A version 2 answer always says what it counted.
 		expect(answers[0]).toMatchObject({ files: [], longLines: 0 });
-		// Version 1 keeps its 6 KiB pages and its answer's shape.
 		const old = await searchView(source, request("plan"));
 		expect(Buffer.byteLength(JSON.stringify(old.hits))).toBeLessThanOrEqual(6 * 1024 + 200);
 		expect(Object.keys(old).sort()).toEqual(["binary", "hits", "next", "reads", "searched", "unreadable"]);
@@ -581,7 +560,6 @@ describe("folder search, version 2 (keyholes S4)", () => {
 			const { source } = stage({ "a.md": text });
 			const page = await searchView({ ...source, pieceBytes }, request2("plan", { context: 2 }));
 			expect(shown(page), `pieces of ${pieceBytes}`).toEqual(expected);
-			// The run shows a page in part and goes on from the first hit it left out, from its first line before.
 			const third = page.hits[2]!;
 			const rest = await searchView(
 				{ ...source, pieceBytes },
@@ -597,7 +575,6 @@ describe("folder search, version 2 (keyholes S4)", () => {
 			);
 			expect(shown(rest)).toEqual(expected.slice(2));
 		}
-		// Pages that end on time keep every line around every hit: each goes on from the lines before the next hit.
 		const late = stage({ "a.md": text, "b.md": text });
 		const timed = await pages({ ...late.source, now: ticking(), pieceBytes: 8 }, request2("plan", { context: 2 }));
 		expect(timed.length).toBeGreaterThan(2);
@@ -625,7 +602,6 @@ describe("folder search, version 2 (keyholes S4)", () => {
 			{ path: "c/d.md", count: 1 },
 			{ path: "e.md", count: 250 },
 		]);
-		// Many files fill a page by their lines too.
 		const files: Record<string, string> = {};
 		for (let i = 0; i < 2_000; i++) files[`f/${String(i).padStart(5, "0")}-${"n".repeat(40)}.md`] = "plan\n";
 		const many = await pages(stage(files).source, request2("plan", { filesOnly: true }));
@@ -660,8 +636,6 @@ describe("folder search, version 2 (keyholes S4)", () => {
 			expect(
 				text(await searchView(source, request2("^pl[a-z]n( b)?$", { regex: true, caseSensitive: true }))),
 			).toEqual([]);
-			// A final sigma is a sigma to a search that is not case-sensitive, in the text as in the pattern or query
-			// (review r9 of #1698: the text lowercased whole gave ς at a word's end, the pattern letter by letter σ).
 			const greek = stage({ "g.md": "ΟΣ\nΟΣΟ\nκόσμος\nάλλο\n" });
 			const sigma = ["g.md:1:ΟΣ", "g.md:2:ΟΣΟ", "g.md:3:κόσμος"];
 			expect(text(await searchView(greek.source, request2("ΟΣ", { regex: true })))).toEqual(sigma);
@@ -672,7 +646,6 @@ describe("folder search, version 2 (keyholes S4)", () => {
 					(h) => h.path,
 				),
 			).toEqual(["plan-x.md", "plans"]);
-			// What RE2 refuses is refused before any work, with why.
 			for (const [pattern, code] of [
 				["(a)\\1", "REGEX_BACKREFERENCE"],
 				["a(?=b)", "REGEX_LOOKAROUND"],
@@ -689,7 +662,6 @@ describe("folder search, version 2 (keyholes S4)", () => {
 				await expect(searchView(source, request2(pattern, { regex: true })), pattern).rejects.toThrow(
 					new RegExp(`^${code}: `),
 				);
-			// Linear, whatever the pattern: what backtracks exponentially elsewhere takes no time here.
 			const evil = stage({ "e.txt": `${"a".repeat(200_000)}\n` });
 			const started = performance.now();
 			const none = await searchView(
@@ -704,7 +676,6 @@ describe("folder search, version 2 (keyholes S4)", () => {
 	it.runIf(linearRegexAvailable())(
 		"searches whole lines only with a pattern: a line too long is read past, unsearched, and counted",
 		async () => {
-			// Its anchors and word boundaries are never judged at a stretch's end: END$ in a line that goes on is no hit.
 			const long = `${"x".repeat(100)}plan END${"x".repeat(100)}ENDsuffix`;
 			const { source } = stage({ "a.txt": `first\n${long}\nplan three END\ntail` });
 			for (const pattern of ["pl.n", "END$", "\\bEND\\b"]) {
@@ -715,7 +686,6 @@ describe("folder search, version 2 (keyholes S4)", () => {
 				).toEqual([3]);
 				expect(page.longLines).toBe(1);
 			}
-			// Its lines around a hit are kept as any line's: the long one shows its start.
 			const around = await searchView(
 				{ ...source, longestLine: 40 },
 				request2("three", { regex: true, context: 1 }),
@@ -725,7 +695,6 @@ describe("folder search, version 2 (keyholes S4)", () => {
 				before: [expect.stringMatching(/^x{40,}$/)],
 				after: ["tail"],
 			});
-			// Text is still searched in stretches, as before.
 			const literal = await searchView({ ...source, longestLine: 40 }, request2("plan"));
 			expect(literal.hits.map((h) => h.line)).toEqual([2, 3]);
 			expect(literal.longLines).toBe(0);
@@ -733,7 +702,6 @@ describe("folder search, version 2 (keyholes S4)", () => {
 	);
 
 	it.runIf(linearRegexAvailable())("judges a pattern's line by its own length, however the pieces fall", async () => {
-		// With lines of at most 40 bytes searched: 41 x's are too long, 40 are not, wherever the line starts.
 		const lines = (prefix: string) => `${prefix}${"x".repeat(41)}\n${"x".repeat(40)}\nb\n${"x".repeat(41)}`;
 		for (const prefix of ["", "a\n", "ab\n"])
 			for (const pieceBytes of [7, 16, 41, 64, 4096]) {
@@ -748,7 +716,6 @@ describe("folder search, version 2 (keyholes S4)", () => {
 					`${JSON.stringify(prefix)} in pieces of ${pieceBytes}`,
 				).toEqual([2 + at]);
 				expect(page.longLines).toBe(2);
-				// So are they when the pattern matches nothing anywhere.
 				const none = await searchView({ ...source, pieceBytes, longestLine: 40 }, request2("^q$", { regex: true }));
 				expect(none.hits).toEqual([]);
 				expect(none.longLines, `${JSON.stringify(prefix)} in pieces of ${pieceBytes}, no match`).toBe(2);
@@ -787,7 +754,6 @@ describe("folder search, version 2 (keyholes S4)", () => {
 			["(?:ab|cd){2}", "ABCD"],
 			["ß", "ẞ"],
 			["a.c", "A\nC"],
-			// A final sigma (review r9 of #1698): JavaScript's /iu folds ς, σ and Σ alike, and so does foldText.
 			["ΟΣ", "ΟΣ"],
 			["ος", "ΚΟΣΜΟΣ"],
 			["[ς]", "Σ"],
@@ -909,5 +875,54 @@ describe("folder search, version 2 (keyholes S4)", () => {
 		expect(uniHit.hits[0]!.text.endsWith("…")).toBe(true);
 		expect(Array.from(uniHit.hits[0]!.text).length).toBe(202);
 		expect(uniHit.hits[0]!.text.includes("\uFFFD")).toBe(false);
+	});
+
+	it("walks subtrees with treeOrder across '-' vs '/' boundaries and routes read-ahead with bulk priority", async () => {
+		const tree = new ViewTree();
+		tree.put({ path: "a", kind: "folder", version: v(1), authority: RECEIPT });
+		tree.put({ path: "a/b", kind: "file", version: v(2), bytes: 1, authority: RECEIPT });
+		tree.put({ path: "a-c", kind: "folder", version: v(3), authority: RECEIPT });
+		tree.put({ path: "a-c/d.txt", kind: "file", version: v(4), bytes: 1, authority: RECEIPT });
+		expect([...tree.walk("a-c", "a/b")].map((e) => e.path)).toEqual(["a-c", "a-c/d.txt"]);
+		expect([...tree.walk("", "a/b")].map((e) => e.path)).toEqual(["a/b", "a-c", "a-c/d.txt"]);
+		expect(treeOrder("a/b", "a-c")).toBeLessThan(0);
+
+		const files: Record<string, string> = {};
+		const bigPage = Array.from({ length: 1200 }, (_, i) => `match line ${i} payload ${"x".repeat(24)}`).join("\n");
+		files["f00.txt"] = `${bigPage}\n`;
+		for (let i = 1; i <= 10; i++) files[`f${String(i).padStart(2, "0")}.txt`] = `match in file ${i}\n`;
+		const staged = stage(files);
+		const calls: { path: string; priority: string | undefined }[] = [];
+		const trackedSource: SearchSource = {
+			...staged.source,
+			read: async (entry, offset, length, priority) => {
+				calls.push({ path: entry.path, priority });
+				return staged.source.read(entry, offset, length, priority);
+			},
+		};
+		const page = await searchView(trackedSource, request2("match"));
+		expect(page.hits.length).toBeGreaterThan(0);
+		expect(page.next).not.toBeNull();
+		expect(calls[0]).toEqual({ path: "f00.txt", priority: "interactive" });
+		const uniquePrefetched = new Set(calls.filter((c) => c.path !== "f00.txt").map((c) => c.path));
+		expect(uniquePrefetched.size).toBeLessThanOrEqual(2);
+		for (const call of calls.filter((c) => c.path !== "f00.txt")) expect(call.priority).toBe("bulk");
+
+		const manyFiles: Record<string, string> = {};
+		for (let i = 0; i < 12; i++) manyFiles[`m${String(i).padStart(2, "0")}.txt`] = "no hit here\n";
+		const stagedMany = stage(manyFiles);
+		const manyCalls: { path: string; priority: string | undefined }[] = [];
+		await searchView(
+			{
+				...stagedMany.source,
+				read: async (entry, offset, length, priority) => {
+					manyCalls.push({ path: entry.path, priority });
+					return stagedMany.source.read(entry, offset, length, priority);
+				},
+			},
+			request2("missing"),
+		);
+		expect(manyCalls[0]).toEqual({ path: "m00.txt", priority: "interactive" });
+		expect(manyCalls.some((c) => c.path !== "m00.txt" && c.priority === "bulk")).toBe(true);
 	});
 });

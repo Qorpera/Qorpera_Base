@@ -426,4 +426,103 @@ describe("maskCodingChannelExecLines", () => {
 		expect(byProc.get("s-1025")).toBe("top-sec");
 		expect(byProc.size).toBe(1026);
 	});
+
+	it("skips raw base64 payload keys in metadata masking and reuses stateless maskText without per-field stream allocations", async () => {
+		const secret = "top-secret-token-12345678";
+		const mask = new CodingSecretMask([secret]);
+		const seenMetaTexts: string[] = [];
+		const origMaskText = mask.maskText.bind(mask);
+		mask.maskText = (text: string) => {
+			seenMetaTexts.push(text);
+			return origMaskText(text);
+		};
+		let createdStreams = 0;
+		const createMask = () => {
+			createdStreams += 1;
+			return mask.stream();
+		};
+		const readProcessById = new Map<string, string>([["50", "p-read"]]);
+		const outputPayloadB64 = Buffer.from(`out=${secret}`).toString("base64");
+		const readPayloadB64 = Buffer.from(`read=${secret}`).toString("base64");
+		const filePayloadB64 = Buffer.from(`file=${secret}`).toString("base64");
+		const rawLines = [
+			JSON.stringify({
+				method: "process/output",
+				params: { processId: "p-out", stream: "stdout", note: `meta ${secret}`, chunk: outputPayloadB64 },
+			}),
+			JSON.stringify({
+				method: "process/output",
+				params: { processId: "p-out", stream: "stdout", note: "second", chunk: outputPayloadB64 },
+			}),
+			JSON.stringify({
+				id: 50,
+				result: {
+					note: `resp ${secret}`,
+					chunks: [{ seq: 1, stream: "stdout", tag: `tag ${secret}`, chunk: readPayloadB64 }],
+					closed: true,
+				},
+			}),
+			JSON.stringify({
+				id: 51,
+				result: { path: `/tmp/${secret}.txt`, dataBase64: filePayloadB64 },
+			}),
+		];
+		const collected: Record<string, unknown>[] = [];
+		for await (const line of maskCodingChannelExecLines(
+			(async function* () {
+				for (const l of rawLines) yield l;
+			})(),
+			createMask,
+			readProcessById,
+		)) {
+			collected.push(JSON.parse(line) as Record<string, unknown>);
+		}
+		expect(createdStreams).toBe(2);
+		expect(seenMetaTexts).not.toContain(outputPayloadB64);
+		expect(seenMetaTexts).not.toContain(readPayloadB64);
+		expect(seenMetaTexts).not.toContain(filePayloadB64);
+		expect((collected[0]?.params as { note: string; chunk: string }).note).toBe("meta ***");
+		expect(Buffer.from((collected[0]?.params as { chunk: string }).chunk, "base64").toString("utf8")).toBe("out=***");
+		const readRes = collected.find((m) => m.id === 50)?.result as {
+			note: string;
+			chunks: { tag: string; chunk: string }[];
+		};
+		expect(readRes.note).toBe("resp ***");
+		expect(readRes.chunks[0]?.tag).toBe("tag ***");
+		expect(Buffer.from(readRes.chunks[0]!.chunk, "base64").toString("utf8")).toBe("read=***");
+		const fileRes = collected.find((m) => m.id === 51)?.result as { path: string; dataBase64: string };
+		expect(fileRes.path).toBe("/tmp/***.txt");
+		expect(Buffer.from(fileRes.dataBase64, "base64").toString("utf8")).toBe("file=***");
+	});
+
+	it("never emits synthetic process/output notifications when unclosed process/read streams are evicted or hit EOF", async () => {
+		const secret = "top-secret-token-12345678";
+		const mask = new CodingSecretMask([secret]);
+		const rawLines: string[] = [];
+		const readProcessById = new Map<string, string>();
+		for (let i = 0; i < 1026; i += 1) {
+			readProcessById.set(String(i), `p-read-${i}`);
+			rawLines.push(
+				JSON.stringify({
+					id: i,
+					result: {
+						chunks: [{ seq: 1, stream: "stdout", chunk: Buffer.from("top-sec").toString("base64") }],
+						closed: false,
+					},
+				}),
+			);
+		}
+		const collected: Record<string, unknown>[] = [];
+		for await (const line of maskCodingChannelExecLines(
+			(async function* () {
+				for (const l of rawLines) yield l;
+			})(),
+			() => mask.stream(),
+			readProcessById,
+		)) {
+			collected.push(JSON.parse(line) as Record<string, unknown>);
+		}
+		expect(collected).toHaveLength(1026);
+		expect(collected.some((m) => m.method === "process/output")).toBe(false);
+	});
 });

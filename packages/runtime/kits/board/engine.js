@@ -1,9 +1,3 @@
-/* Qorpera interface kit "board": real things as pictures a founder compares or chooses between.
-   One engine, three modes chosen by the data's `mode`:
-     scale   things standing on one true scale (a shelf), unknown values in a dashed bay;
-     choose  two to four directions side by side, each its own world, one of them chosen through the agent's question;
-     wall    a masonry wall of reference pictures.
-   The agent writes only board.json and the pictures. Plain ES2020, no network, colours from Qorpera's base style. */
 (() => {
 	"use strict";
 	if (window.__qorperaBoardKit) return;
@@ -11,10 +5,6 @@
 
 	const D = document;
 	const KIT = window.QORPERA_KIT || {};
-	/* A concept's page is the thing itself: the Concepts viewer beside it already names the app, says what it is and
-	   who made it, so the page carries no title block and keeps almost nothing around its stage (Jonas, 13 November
-	   2026: "get rid of it ... minimize the borders/framing around the visual we are just trying to show"). Every
-	   control, sheet and detail stays as it is. `concept` comes from the page (kitPage), never from the data. */
 	const BARE = KIT.concept === true;
 	const RM = window.matchMedia ? window.matchMedia("(prefers-reduced-motion: reduce)") : null;
 	const calm = () => !!(RM && RM.matches);
@@ -38,14 +28,11 @@
 		keep: "Keep",
 		drop: "Drop",
 		empty: "Nothing to show yet.",
-		// a note to the app's owner: the button's label, naming the agent ("Ask Luna"), and what it says once sent
 		tell: "",
 		told: "",
 	};
 	let WORDS = { ...BASE_WORDS };
 	let LANG = "en";
-
-	/* ---------------------------------------------------------------- style */
 
 	const STYLE = `
 body{margin:0}
@@ -74,7 +61,6 @@ body{margin:0}
 @keyframes bk-rise{from{opacity:0;transform:translateY(18px)}to{opacity:1;transform:none}}
 @keyframes bk-fade{from{opacity:0}to{opacity:1}}
 
-/* scale */
 .bk-chips{display:flex;flex-wrap:wrap;gap:8px;justify-content:flex-end;max-width:100%}
 .bk-chip{flex:0 0 auto;display:inline-flex;align-items:center;gap:8px;min-height:40px;padding:0 16px;border-radius:999px;background:var(--q-surface);box-shadow:inset 0 0 0 1px var(--hair);font-size:14px;font-weight:550;white-space:nowrap;transition:background .25s,color .25s,box-shadow .25s}
 .bk-chip:hover{box-shadow:inset 0 0 0 1px var(--rule)}
@@ -180,7 +166,6 @@ body{margin:0}
 .bk-sfoot{padding:12px 20px calc(16px + env(safe-area-inset-bottom,0px))}
 }
 
-/* choose */
 .bk-choose{padding-top:0;padding-bottom:0;gap:clamp(14px,2.2vh,22px)}
 .bk-panels{flex:1 1 auto;display:flex;min-height:480px;margin:0 calc(-1 * var(--pad))}
 .bk-panel,.bk-world{--bg:var(--q-surface);--ink:var(--q-text);--soft:color-mix(in srgb,var(--ink) 66%,var(--bg));--faint:color-mix(in srgb,var(--ink) 12%,transparent)}
@@ -261,11 +246,10 @@ body{margin:0}
 .bk-reason::before{content:"";display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--q-bad);margin-right:8px;vertical-align:1px}
 @media (max-width:760px){
 .bk-panels{flex-direction:column;min-height:0;flex:0 0 auto}
-/* a concept has nothing but its worlds: on a phone they share the screen instead of leaving a band under them */
 .bk--bare.bk-choose .bk-panels{min-height:100vh;flex:1 1 auto}
 .bk--bare.bk-choose .bk-panel{flex:1 1 auto}
 .bk-panel{flex:0 0 auto;min-height:max(210px,25vh);flex-direction:row;flex-wrap:wrap;align-items:center;justify-content:flex-start;text-align:left;gap:12px 18px;padding:20px var(--pad) 26px}
-.bk-panel+.bk-panel{box-shadow:inset 0 1px 0 var(--faint)}
+.bk-panel+.bk-panel{box-shadow:inset 1px 0 0 var(--faint)}
 .bk-ptop{flex:1 0 100%;min-height:0;order:0}
 .bk-ptop:empty{display:none}
 .bk-pmid{flex:1 1 0;align-items:flex-start;gap:6px;order:1}
@@ -301,7 +285,6 @@ body{margin:0}
 .bk-panels.is-pics .bk-pline{font-size:14px;max-width:48ch;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .bk-panels.is-pics .bk-strip{height:6px}
 
-/* wall */
 .bk-wall{columns:4 220px;column-gap:14px}
 .bk-tile{position:relative;display:block;width:100%;margin:0 0 14px;break-inside:avoid;border-radius:12px;overflow:hidden;background:var(--q-surface);transition:transform .35s var(--ease),opacity .35s,filter .35s}
 .bk-tile>img,.bk-tile>.bk-ph{display:block;width:100%;height:auto;transition:transform .6s var(--ease)}
@@ -331,8 +314,6 @@ body{margin:0}
 .bk-light .bk-x{top:var(--pad);right:var(--pad);background:var(--q-surface);box-shadow:inset 0 0 0 1px var(--hair)}
 @media (max-width:640px){.bk-wall{columns:2 140px;column-gap:10px}.bk-tile{margin-bottom:10px}.bk-tov{opacity:1;transform:none;padding:22px 10px 9px}.bk-tnote{display:none}.bk-nav{top:auto;bottom:var(--pad)}}
 
-/* a note to the app's owner, at the foot of a thing's detail: the reason a note did not go stands quietly beside the
-   button, over a cell that holds no height of its own, so nothing moves when it comes and goes */
 .bk-tell{--tk:var(--q-text);display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;column-gap:14px;margin-top:22px}
 .bk-tell-c{position:relative;align-self:stretch}
 .bk-tell-b{display:inline-flex;align-items:center;justify-content:center;gap:8px;min-width:40px;min-height:40px;padding:0 16px 0 12px;border-radius:999px;font-size:14px;font-weight:550;line-height:1.2;color:var(--tk);background:color-mix(in srgb,var(--tk) 7%,transparent);transition:background .2s,opacity .2s}
@@ -356,8 +337,6 @@ body{margin:0}
 .bk *,.bk *::before,.bk *::after{animation:none!important;transition-duration:0s!important;transition-delay:0s!important}
 .bk-rail{transform:translateX(100%)}
 }`;
-
-	/* -------------------------------------------------------------- helpers */
 
 	function h(tag, cls, attrs, ...kids) {
 		const el = D.createElement(tag);
@@ -416,12 +395,22 @@ body{margin:0}
 		const s = txt(v);
 		return s && s.length <= 120 && /^[\w\s,'"-]+$/.test(s) ? s : "";
 	};
-	const fmt = (n, digits) =>
-		new Intl.NumberFormat(LANG, digits === undefined ? { maximumFractionDigits: 2 } : { minimumFractionDigits: digits, maximumFractionDigits: digits }).format(n);
+	const NF = new Map();
+	function fmt(n, digits) {
+		const key = `${LANG}:${digits === undefined ? "d" : digits}`;
+		let f = NF.get(key);
+		if (!f) {
+			f = new Intl.NumberFormat(
+				LANG,
+				digits === undefined ? { maximumFractionDigits: 2 } : { minimumFractionDigits: digits, maximumFractionDigits: digits },
+			);
+			NF.set(key, f);
+		}
+		return f.format(n);
+	}
 	const clamp = (v, lo, hi) => Math.min(Math.max(v, lo), hi);
 	const isVideo = (p) => /\.(mp4|webm)$/i.test(p || "");
 
-	/* Colours of an option's own world (content colours from the data). */
 	function rgb(c) {
 		return [1, 3, 5].map((i) => Number.parseInt(c.slice(i, i + 2), 16));
 	}
@@ -436,7 +425,6 @@ body{margin:0}
 		const [lo, hi] = [lum(a), lum(b)].sort((x, y) => x - y);
 		return (hi + 0.05) / (lo + 0.05);
 	};
-	/** The same hue at another lightness: a readable ink for a background that brought no palette. */
 	function relight(c, l) {
 		const [r, g, b] = rgb(c).map((v) => v / 255);
 		const max = Math.max(r, g, b);
@@ -447,10 +435,17 @@ body{margin:0}
 		const s = d ? d / (1 - Math.abs(max + min - 1)) : 0;
 		const sat = Math.min(s, 0.35);
 		const C = (1 - Math.abs(2 * l - 1)) * sat;
-		const X = C * (1 - Math.abs(((hue % 6) + 6) % 2 - 1));
+		const X = C * (1 - Math.abs((((hue % 6) + 6) % 2) - 1));
 		const m = l - C / 2;
 		const k = Math.floor(((hue % 6) + 6) % 6);
-		const [R, G, B] = [[C, X, 0], [X, C, 0], [0, C, X], [0, X, C], [X, 0, C], [C, 0, X]][k];
+		const [R, G, B] = [
+			[C, X, 0],
+			[X, C, 0],
+			[0, C, X],
+			[0, X, C],
+			[X, 0, C],
+			[C, 0, X],
+		][k];
 		return `#${[R, G, B].map((v) => Math.round((v + m) * 255).toString(16).padStart(2, "0")).join("")}`;
 	}
 	function worldColours(el, o) {
@@ -467,7 +462,6 @@ body{margin:0}
 		el.style.setProperty("--ink", ink);
 	}
 
-	/* Pictures and videos exist only where the page named them when it opened: find the element, never load a path. */
 	function mediaFor(path) {
 		const p = txt(path);
 		const box = D.getElementById("kit-media");
@@ -511,7 +505,6 @@ body{margin:0}
 		if (src && src.naturalWidth > 0 && src.naturalHeight > 0) return src.naturalWidth / src.naturalHeight;
 		return fallback;
 	}
-	/** The visible part of a cut-out (its box without transparent margins), and whether it is a plain photo. */
 	const TRIMS = new Map();
 	function trimOf(img) {
 		if (!img || img.tagName !== "IMG" || !img.complete || !img.naturalWidth) return null;
@@ -531,15 +524,18 @@ body{margin:0}
 			const alpha = (x, y) => a[(y * w + x) * 4 + 3];
 			const photo = [alpha(0, 0), alpha(w - 1, 0), alpha(0, hh - 1), alpha(w - 1, hh - 1)].every((v) => v > 240);
 			let [x0, y0, x1, y1] = [w, hh, -1, -1];
-			if (!photo)
-				for (let y = 0; y < hh; y++)
-					for (let x = 0; x < w; x++)
+			if (!photo) {
+				for (let y = 0; y < hh; y++) {
+					for (let x = 0; x < w; x++) {
 						if (alpha(x, y) > 20) {
 							if (x < x0) x0 = x;
 							if (x > x1) x1 = x;
 							if (y < y0) y0 = y;
 							if (y > y1) y1 = y;
 						}
+					}
+				}
+			}
 			out = { photo, x: 0, y: 0, w: 1, h: 1 };
 			if (!photo && x1 >= x0 && y1 >= y0) {
 				x0 = Math.max(0, x0 - 1);
@@ -554,7 +550,6 @@ body{margin:0}
 		TRIMS.set(key, out);
 		return out;
 	}
-	/** Sizes a picture's box to pw×ph showing only the picture's visible part. */
 	function fitPicture(box, img, pw, ph) {
 		box.style.width = `${Math.round(pw)}px`;
 		box.style.height = `${Math.round(ph)}px`;
@@ -576,11 +571,13 @@ body{margin:0}
 		return Number.isFinite(a) && a > 0 ? a : fallback;
 	}
 	function play(v) {
-		if (!v || calm()) return;
+		if (!v || calm() || typeof v.play !== "function") return;
 		try {
 			const p = v.play();
 			if (p && p.catch) p.catch(() => {});
-		} catch {}
+		} catch (err) {
+			if (err && err.name !== "NotAllowedError" && err.name !== "AbortError") console.error(err);
+		}
 	}
 	function qMark() {
 		return h("span", "bk-q", { role: "img", "aria-label": WORDS.unknown }, "?");
@@ -589,7 +586,6 @@ body{margin:0}
 		if (!href) return null;
 		return h("a", "bk-src", { href, target: "_blank", rel: "noopener", title: WORDS.source, "aria-label": `${WORDS.source}: ${name}` }, "↗");
 	}
-	/** Counts the number inside a text up to its figure, keeping the text as written. */
 	function countUp(el, text, delay) {
 		el.textContent = text;
 		if (calm()) return;
@@ -627,25 +623,19 @@ body{margin:0}
 		return head;
 	}
 
-	/* A note to the app's owner (qorpera.tell, RUNTIME-INTERFACE-APPS.md §3b and §5): one quiet button at the foot of a
-	   thing's detail, drawn only where the bridge has `tell` (an older web, or the page opened outside Qorpera, has none).
-	   It asks from a press on it alone, once per press; the member writes the note on Qorpera's bar above the page. */
 	const TELL_AT = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$/;
-	/** Each thing's note so far, by what it is about: { busy }, { done } or { why } (the reason it did not go). */
 	const TOLD = new Map();
-	/** The timer that takes a thing's reason away again. */
 	const QUIET = new Map();
-	/** A closed detail keeps no reason: it is gone at once. */
 	function hushTold() {
-		for (const [key, st] of TOLD)
+		for (const [key, st] of TOLD) {
 			if (st.why) {
 				clearTimeout(QUIET.get(key));
 				TOLD.delete(key);
 			}
+		}
 		for (const x of D.querySelectorAll(".bk-tell-b")) if (x.__tell) x.__tell.paint();
 	}
 	const canTell = () => !!(window.qorpera && typeof window.qorpera.tell === "function");
-	/** What a note is about, as one line of at most 60 characters, cut at a word. */
 	function noteAbout(...parts) {
 		const chars = Array.from(parts.filter(Boolean).join(" · "));
 		if (chars.length <= 60) return chars.join("");
@@ -653,17 +643,14 @@ body{margin:0}
 		while (end > 0 && chars[end] !== " ") end--;
 		return `${(end > 0 ? chars.slice(0, end) : chars.slice(0, 59)).join("").replace(/[\s·]+$/, "")}…`;
 	}
-	/** A draft for the note, as a thing's `ask` gives it: one line of at most 40 characters, or none. */
 	function askOf(v) {
 		const s = typeof v === "string" ? txt(v) : "";
 		return Array.from(s).length <= 40 ? s : "";
 	}
 	function tellFoot(about, id, ask) {
 		if (!canTell() || !about) return null;
-		// `at` is only what goes out: the state is the thing's own, so two ids the call cannot take stay two things
 		const at = TELL_AT.test(id || "") ? id : null;
 		const key = `${id}\n${about}`;
-		// a new view of the thing starts without the reason an earlier one showed
 		if ((TOLD.get(key) || {}).why) {
 			clearTimeout(QUIET.get(key));
 			TOLD.delete(key);
@@ -695,7 +682,6 @@ body{margin:0}
 			const settle = (next) => {
 				clearTimeout(QUIET.get(key));
 				TOLD.set(key, next);
-				// most often the reason is the member's own "not now" of a moment ago: it goes by itself
 				if (next.why) QUIET.set(key, setTimeout(() => TOLD.get(key) === next && settle({}), 6000));
 				for (const el of D.querySelectorAll(".bk-tell-b")) if (el.__tell && el.__tell.key === key) el.__tell.paint();
 			};
@@ -710,8 +696,6 @@ body{margin:0}
 		paint();
 		return h("div", "bk-tell", null, b, h("div", "bk-tell-c", null, why));
 	}
-
-	/* ---------------------------------------------------------------- data */
 
 	function normalize(d) {
 		if (!d || typeof d !== "object" || Array.isArray(d)) throw new Error("not a board");
@@ -777,19 +761,25 @@ body{margin:0}
 				};
 			});
 		const vals = items.map((it) => it.value).filter((v) => v !== null);
-		const axesIn = Array.isArray(d.axis) ? d.axis : d.axis && typeof d.axis === "object" ? [d.axis] : [{}];
-		const axes = axesIn
+		const axesIn = (Array.isArray(d.axis) ? d.axis : d.axis && typeof d.axis === "object" ? [d.axis] : [{}])
 			.filter((a) => a && typeof a === "object")
-			.slice(0, 3)
-			.map((a, i) => {
-				let min = num(a.min);
-				let max = num(a.max);
-				if (min === null) min = vals.length && Math.min(...vals) < 0 ? niceFloor(Math.min(...vals)) : 0;
-				if (max === null || max <= min) max = vals.length ? niceCeil(Math.max(...vals, min + 1) * 1.08) : min + 100;
-				if (max <= min) max = min + 1;
-				return { id: txt(a.id) || String(i), label: clip(a.label, 36), unit: clip(a.unit, 10), min, max };
-			});
-		if (!axes.length) axes.push({ id: "0", label: "", unit: "", min: 0, max: vals.length ? niceCeil(Math.max(...vals) * 1.08) : 100 });
+			.slice(0, 3);
+		const rawAxes = (axesIn.length ? axesIn : [{}]).map((a, i) => ({ raw: a, id: txt(a.id) || String(i) }));
+		const axisVals = rawAxes.map(() => []);
+		for (const it of items) {
+			if (it.value === null || it.state === "unknown") continue;
+			const k = rawAxes.findIndex((a) => a.id === it.axis);
+			axisVals[k >= 0 ? k : 0].push(it.value);
+		}
+		const axes = rawAxes.map(({ raw: a, id }, i) => {
+			const av = axisVals[i];
+			let min = num(a.min);
+			let max = num(a.max);
+			if (min === null) min = av.length && Math.min(...av) < 0 ? niceFloor(Math.min(...av)) : 0;
+			if (max === null || max <= min) max = av.length ? niceCeil(Math.max(...av, min + 1) * 1.08) : min + 100;
+			if (max <= min) max = min + 1;
+			return { id, label: clip(a.label, 36), unit: clip(a.unit, 10), min, max };
+		});
 		const groups = list(d.groups)
 			.filter((g) => g && typeof g === "object" && txt(g.id))
 			.slice(0, 6)
@@ -803,7 +793,18 @@ body{margin:0}
 		let mode = ["scale", "choose", "wall"].includes(d.mode) ? d.mode : null;
 		if (!mode) mode = items.some((it) => it.palette.length || it.logo) ? "choose" : vals.length ? "scale" : "wall";
 		const chosen = txt(d.chosen);
-		return { lang, words, mode, title: clip(d.title, 40), line: clip(d.line, 60), axes, groups, items, question: txt(d.question), chosen: items.some((it) => it.id === chosen) ? chosen : null };
+		return {
+			lang,
+			words,
+			mode,
+			title: clip(d.title, 40),
+			line: clip(d.line, 60),
+			axes,
+			groups,
+			items,
+			question: txt(d.question),
+			chosen: items.some((it) => it.id === chosen) ? chosen : null,
+		};
 	}
 	function niceStep(span, count) {
 		const raw = span / Math.max(1, count);
@@ -820,9 +821,6 @@ body{margin:0}
 		return Math.floor(v / s) * s;
 	}
 
-	/* --------------------------------------------------------- mode: scale */
-
-	/** Places blocks of a board in tiers so none overlaps, each as near its exact point as it can be. */
 	function placeBoard(blocks, width, tiers, gap) {
 		const order = blocks.slice().sort((a, b) => a.x - b.x);
 		const right = new Array(tiers).fill(Number.NEGATIVE_INFINITY);
@@ -844,18 +842,17 @@ body{margin:0}
 		}
 		let disp = 0;
 		let over = 0;
-		// from the top tier down: a lower block keeps clear of the hairlines that run down past it from above
 		for (let t = tiers - 1; t >= 0; t--) {
 			const guards = [];
-			for (let u = t + 1; u < tiers; u++)
+			for (let u = t + 1; u < tiers; u++) {
 				for (const b of rows[u]) {
 					const lo = Math.min(b.p, b.x);
 					const hi = Math.max(b.p, b.x);
 					guards.push({ x: (lo + hi) / 2, w: hi - lo + 8, weight: 60, guard: true });
 				}
+			}
 			const outside = () => rows[t].some((b) => b.p - b.w / 2 < -0.5 || b.p + b.w / 2 > width + 0.5);
 			repel(rows[t].concat(guards).sort((a, b) => a.x - b.x), 0, width, gap);
-			// keeping clear of a hairline never pushes a block off the board; the label hides the line instead
 			if (guards.length && outside()) repel(rows[t], 0, width, gap);
 			for (const b of rows[t]) {
 				disp = Math.max(disp, Math.abs(b.p - b.x) / b.w);
@@ -957,7 +954,6 @@ body{margin:0}
 		const shown = boards.filter((b, i) => b.items.length || (i === 0 && !bay.length));
 		const ordered = shown.flatMap((b) => b.items.slice().sort((a, z) => a.d.value - z.d.value)).concat(bay);
 
-		// boards: label, plank, ticks
 		shown.forEach((b, bi) => {
 			const unit = b.ax.unit;
 			const label = h("div", "bk-blabel", { "aria-hidden": "true" });
@@ -987,7 +983,6 @@ body{margin:0}
 			bayLabel = h("div", "bk-blabel", { "aria-hidden": "true" }, WORDS.notKnown);
 			shelf.append(bayEl, bayLabel);
 		}
-		// items
 		ordered.forEach((it, i) => {
 			const d = it.d;
 			const valText = it.bay ? "" : d.valueText || `${fmt(d.value)}${boardOf(d).ax.unit ? ` ${boardOf(d).ax.unit}` : ""}`;
@@ -1066,12 +1061,10 @@ body{margin:0}
 			shelf.append(btn);
 		});
 
-		// the sheet
 		const scrim = h("div", "bk-scrim", { "aria-hidden": "true" });
 		const sheet = h("aside", "bk-sheet", { role: "dialog", "aria-modal": "false", "aria-hidden": "true", "aria-label": m.title || "" });
 		const x = h("button", "bk-x", { type: "button", "aria-label": WORDS.close, title: WORDS.close }, ICON.close());
 		const body = h("div", "bk-sbody");
-		// the sheet's foot stays in view under what scrolls: the note to the app's owner
 		const foot = h("div", "bk-sfoot");
 		sheet.append(x, body, foot);
 		root.append(scrim, sheet);
@@ -1216,7 +1209,6 @@ body{margin:0}
 			on,
 		);
 
-		/* layout */
 		const DESK = { labelRow: 30, ruler: 40, stem: 15, tierGap: 22, gapB: 30, bayGap: 26, bayPad: 26, minPic: 70, maxPic: 250, labGap: 10, gap: 22 };
 		const PHONE = { labelRow: 28, ruler: 36, stem: 13, tierGap: 16, gapB: 24, bayGap: 0, bayPad: 14, minPic: 56, maxPic: 96, labGap: 8, gap: 12 };
 		let raf = 0;
@@ -1231,12 +1223,10 @@ body{margin:0}
 			const G = phone ? PHONE : DESK;
 			for (const it of ordered) {
 				it.aspect = clamp(visibleAspect(it.img, aspectOf(it.d.picture, 1.3)), 0.4, 3.2);
-				// measured once with the final text (a value may be counting up later)
 				if (!it.lw) it.lw = Math.ceil(Math.max(it.name.getBoundingClientRect().width, it.val.getBoundingClientRect().width));
 				it.lh = it.lab.offsetHeight;
 			}
 			const labH = Math.max(...ordered.map((it) => it.lh), 40);
-			// a picture fits a box picH tall and capW wide; very wide things get shorter, not wider than their share
 			let capW = 9999;
 			const picBox = (it, picH) => {
 				const ph = Math.min(picH, capW / it.aspect);
@@ -1251,26 +1241,27 @@ body{margin:0}
 				const n = Math.max(1, shown.length);
 				const boardH = (H - (n - 1) * G.gapB) / n;
 				const area = boardH - G.labelRow - G.ruler;
-				for (const share of [0.7, 1.2, 1.9])
-				for (const T of [1, 2, 3])
-					for (const s of [1, 0.88, 0.76, 0.64]) {
-						capW = clamp((W - (bay.length ? 260 : 0)) / (most + share), 150, 460);
-						const picH = Math.floor(Math.min(G.maxPic, (area - G.stem - (T - 1) * G.tierGap) / T - labH - G.labGap) * s);
-						if (picH < G.minPic) continue;
-						const bw = bay.length ? bayInner(picH) + 2 * G.bayPad : 0;
-						const width = shown.length ? W - (bw ? bw + G.bayGap : 0) : 0;
-						if (shown.length && width < 160) continue;
-						// bigger pictures are better; fewer tiers are better; so is standing close to one's own point
-						const fill = ordered.reduce((sum, it) => sum + picBox(it, picH).ph, 0) / ordered.length / Math.max(1, Math.min(G.maxPic, area - G.stem - labH - G.labGap));
-						let cost = (T - 1) * 0.6 + (1 - fill) * 1.4;
-						for (const b of shown) {
-							b.blocks = b.items.map((it) => ({ it, w: blockW(it, picH), x: xOf(b, it, width) }));
-							const r = placeBoard(b.blocks, width, T, G.gap);
-							cost += Math.max(0, r.disp - 0.22) * 2.4 + Math.max(0, r.over) * 14;
-							b.plan = b.blocks.map((k) => ({ ...k }));
+				for (const share of [0.7, 1.2, 1.9]) {
+					for (const T of [1, 2, 3]) {
+						for (const s of [1, 0.88, 0.76, 0.64]) {
+							capW = clamp((W - (bay.length ? 260 : 0)) / (most + share), 150, 460);
+							const picH = Math.floor(Math.min(G.maxPic, (area - G.stem - (T - 1) * G.tierGap) / T - labH - G.labGap) * s);
+							if (picH < G.minPic) continue;
+							const bw = bay.length ? bayInner(picH) + 2 * G.bayPad : 0;
+							const width = shown.length ? W - (bw ? bw + G.bayGap : 0) : 0;
+							if (shown.length && width < 160) continue;
+							const fill = ordered.reduce((sum, it) => sum + picBox(it, picH).ph, 0) / ordered.length / Math.max(1, Math.min(G.maxPic, area - G.stem - labH - G.labGap));
+							let cost = (T - 1) * 0.6 + (1 - fill) * 1.4;
+							for (const b of shown) {
+								b.blocks = b.items.map((it) => ({ it, w: blockW(it, picH), x: xOf(b, it, width) }));
+								const r = placeBoard(b.blocks, width, T, G.gap);
+								cost += Math.max(0, r.disp - 0.22) * 2.4 + Math.max(0, r.over) * 14;
+								b.plan = b.blocks.map((k) => ({ ...k }));
+							}
+							if (!best || cost < best.cost - 1e-9) best = { cost, T, picH, bw, width, boardH, capW, plans: shown.map((b) => b.plan) };
 						}
-						if (!best || cost < best.cost - 1e-9) best = { cost, T, picH, bw, width, boardH, capW, plans: shown.map((b) => b.plan) };
 					}
+				}
 				if (!best) {
 					const picH = G.minPic;
 					const bw = bay.length ? bayInner(picH) + 2 * G.bayPad : 0;
@@ -1297,10 +1288,8 @@ body{margin:0}
 				}
 				shelf.style.height = "";
 			} else {
-				// phone: boards stacked, each as tall as its tiers need; the bay is a row under them
 				let y = 0;
 				capW = clamp(W / 2.5, 110, 200);
-				// one picture size for every board: the smallest any board needs to stand without running off the side
 				let picH = Math.floor(G.maxPic * 0.62);
 				for (const s of [1, 0.86, 0.74, 0.62]) {
 					const ph = Math.floor(G.maxPic * s);
@@ -1369,7 +1358,6 @@ body{margin:0}
 			}
 			for (const k of plan) {
 				const it = k.it;
-				// a block pushed aside to make room rises a little, so its hairline falls steeply to its point
 				const lift = tiers === 1 ? Math.min(Math.max(0, Math.abs(k.p - k.x) - 24) * 0.5, Math.max(0, head - 4), 56) : 0;
 				const bottom = plankY - G.stem - lift - k.tier * (bh + G.tierGap);
 				sizeItem(it, k.w, picH, picBox);
@@ -1430,9 +1418,7 @@ body{margin:0}
 		};
 	}
 
-	/* -------------------------------------------------------- mode: choose */
-
-	function viewChoose(root, m, keep, first) {
+	function viewChoose(root, m, keep) {
 		const ac = new AbortController();
 		const on = { signal: ac.signal };
 		const opts = m.items.slice(0, 4);
@@ -1444,7 +1430,12 @@ body{margin:0}
 		const pics = opts.length > 0 && opts.every((o) => o.poster || o.video);
 		row.classList.toggle("is-pics", pics);
 		const panels = opts.map((o, i) => {
-			const p = h("button", "bk-panel", { type: "button", "data-id": o.id, "aria-haspopup": "dialog", "aria-label": `${o.name}${o.recommended ? `, ${rec(o)}` : ""}${o.line ? `. ${o.line}` : ""}` });
+			const p = h("button", "bk-panel", {
+				type: "button",
+				"data-id": o.id,
+				"aria-haspopup": "dialog",
+				"aria-label": `${o.name}${o.recommended ? `, ${rec(o)}` : ""}${o.line ? `. ${o.line}` : ""}`,
+			});
 			p.style.setProperty("--i", i);
 			worldColours(p, o);
 			const top = h("span", "bk-ptop");
@@ -1564,11 +1555,16 @@ body{margin:0}
 			if (world) world.update();
 		}
 		let retry = 0;
+		let askSeq = 0;
+		let askLatest = 0;
 		async function ask() {
+			const mine = ++askSeq;
 			clearTimeout(retry);
-			if (!window.qorpera || typeof window.qorpera.questions !== "function") return;
+			if (ac.signal.aborted || !window.qorpera || typeof window.qorpera.questions !== "function") return;
 			try {
 				const qs = list(await window.qorpera.questions()).filter((q) => q && q.id && Array.isArray(q.options));
+				if (ac.signal.aborted || mine < askLatest) return;
+				askLatest = mine;
 				const ids = opts.map((o) => o.id);
 				S.q =
 					(m.question ? qs.find((q) => q.id === m.question) : null) ||
@@ -1576,23 +1572,24 @@ body{margin:0}
 					qs.find((q) => q.options.some((x) => ids.includes(String(x.value)))) ||
 					null;
 			} catch {
-				// keep the question the page shows, and ask again ten seconds later, until a read works
-				if (!ac.signal.aborted) retry = setTimeout(ask, 10000);
+				if (!ac.signal.aborted && mine >= askLatest) retry = setTimeout(ask, 10000);
 				return;
 			}
-			if (world) world.update();
+			if (!ac.signal.aborted && world) world.update();
 		}
 		async function choose(o) {
 			if (!S.q || S.saving) return;
 			S.saving = o.id;
 			S.reason[o.id] = "";
-			world && world.update();
+			if (world) world.update();
 			try {
 				await window.qorpera.answer(S.q.id, o.id);
+				if (ac.signal.aborted) return;
 				S.chosen = o.id;
 				app.chosen = o.id;
 				S.q = null;
 			} catch (e) {
+				if (ac.signal.aborted) return;
 				S.reason[o.id] = clip((e && e.message) || String(e || ""), 140) || "—";
 			}
 			S.saving = null;
@@ -1614,7 +1611,6 @@ body{margin:0}
 			topR.append(chosenMark);
 			inner.append(h("div", "bk-wtop", null, back, topR));
 			const bodyEl = h("div", "bk-wbody");
-			// viewer: the video first, then the gallery
 			const viewer = h("div", "bk-viewer");
 			const main = h("div", "bk-main");
 			const shots = [];
@@ -1627,7 +1623,7 @@ body{margin:0}
 				if (k === shown || !shots[k]) return;
 				shown = k;
 				const s = shots[k];
-				const el = isVideo(s.src) ? video(s.src) : picture(s.src, s.caption || o.name);
+				const el = isVideo(s.src) ? video(s.src) || placeholder() : picture(s.src, s.caption || o.name);
 				if (el.tagName === "VIDEO") {
 					if (calm()) el.controls = true;
 					if (k === 0 && o.poster && mediaFor(o.poster)) el.poster = (mediaFor(o.poster) || {}).src || "";
@@ -1637,7 +1633,7 @@ body{margin:0}
 				main.replaceChildren(el);
 				thumbs.querySelectorAll(".bk-thumb").forEach((t, j) => t.setAttribute("aria-current", String(j === k)));
 			};
-			if (shots.length > 1)
+			if (shots.length > 1) {
 				shots.forEach((s, k) => {
 					const face = h("span");
 					if (isVideo(s.src)) face.append(o.poster ? picture(o.poster, "") : h("span"), h("span", "bk-play", null, ICON.play()));
@@ -1646,6 +1642,7 @@ body{margin:0}
 					t.addEventListener("click", () => show(k), on);
 					thumbs.append(t);
 				});
+			}
 			if (shots.length) {
 				viewer.append(main);
 				if (shots.length > 1) viewer.append(thumbs);
@@ -1671,7 +1668,9 @@ body{margin:0}
 			if (o.line) side.append(h("p", "bk-wline", null, o.line));
 			if (o.palette.length) {
 				const sws = h("div", "bk-sws");
-				for (const c of o.palette) sws.append(h("div", "bk-sw", null, Object.assign(h("i"), { style: `background:${c.hex}` }), c.name ? h("b", null, null, c.name) : null, h("small", null, null, c.hex)));
+				for (const c of o.palette) {
+					sws.append(h("div", "bk-sw", null, Object.assign(h("i"), { style: `background:${c.hex}` }), c.name ? h("b", null, null, c.name) : null, h("small", null, null, c.hex)));
+				}
 				side.append(h("section", "bk-sec", null, h("h3", null, null, WORDS.colours), sws));
 			}
 			if (o.type) {
@@ -1696,7 +1695,6 @@ body{margin:0}
 			root.append(w);
 			function update() {
 				chosenMark.classList.toggle("is-on", S.chosen === o.id);
-				// the note's button stays where it is (and keeps the focus): only what answers the question is drawn again
 				for (const c of [...act.childNodes]) if (c !== tell) c.remove();
 				const put = (el) => act.insertBefore(el, tell);
 				if (S.chosen === o.id) {
@@ -1778,21 +1776,26 @@ body{margin:0}
 				ac.abort();
 				clearTimeout(retry);
 				if (watch) watch.disconnect();
-				if (world) world.remove(true);
+				if (world) {
+					world.remove(true);
+					world = null;
+				}
 			},
 		};
 	}
 
-	/* ---------------------------------------------------------- mode: wall */
-
-	function viewWall(root, m, keep, first) {
+	function viewWall(root, m, keep) {
 		const ac = new AbortController();
 		const on = { signal: ac.signal };
 		root.append(makeHead(m));
 		const grid = h("div", "bk-wall");
 		root.append(grid);
 		const tiles = m.items.map((d, i) => {
-			const t = h("button", `bk-tile${d.mark ? ` is-${d.mark}` : ""}`, { type: "button", "aria-label": `${d.name}${d.mark ? `, ${WORDS[d.mark]}` : ""}`, "aria-haspopup": "dialog" });
+			const t = h("button", `bk-tile${d.mark ? ` is-${d.mark}` : ""}`, {
+				type: "button",
+				"aria-label": `${d.name}${d.mark ? `, ${WORDS[d.mark]}` : ""}`,
+				"aria-haspopup": "dialog",
+			});
 			t.style.setProperty("--i", i);
 			const img = picture(d.picture, d.name);
 			const cut = () => {
@@ -1875,9 +1878,7 @@ body{margin:0}
 		};
 	}
 
-	/* ------------------------------------------------------------ the page */
-
-	const app = { text: null, model: null, view: null, root: null, mounted: false, chosen: null, last: 0, timer: 0 };
+	const app = { text: null, model: null, view: null, root: null, mounted: false, chosen: null, last: 0, timer: 0, loads: 0, latest: 0 };
 
 	function ensureStyle() {
 		if (D.getElementById("bk-style")) return;
@@ -1921,19 +1922,22 @@ body{margin:0}
 		if (first) setTimeout(() => root.classList.remove("is-first"), 2400);
 	}
 	async function load() {
+		const mine = ++app.loads;
 		app.last = Date.now();
 		let text;
 		try {
 			if (!window.qorpera || typeof window.qorpera.read !== "function") throw new Error("no bridge");
-			const got = await window.qorpera.read(`apps/${KIT.app}/${KIT.data || "board.json"}`);
-			text = typeof got === "string" ? got : got && typeof got === "object" ? got.text || got.content || "" : "";
+			const got = await (typeof KIT.load === "function" ? KIT.load() : window.qorpera.read(`apps/${KIT.app}/${KIT.data || "board.json"}`));
+			if (mine < app.latest) return;
+			text = typeof got === "string" ? got : got && typeof got === "object" ? got.text ?? (got.content && got.content.text) ?? got.content ?? "" : "";
 		} catch {
+			if (mine < app.latest) return;
 			if (!app.model) empty();
-			// keep what is shown, and read again ten seconds later, until a read works
 			clearTimeout(app.timer);
 			app.timer = setTimeout(load, 10000);
 			return;
 		}
+		app.latest = mine;
 		let model = null;
 		if (text !== app.text) {
 			try {
@@ -1943,14 +1947,14 @@ body{margin:0}
 			}
 		}
 		if (!model) {
-			// the page stays as it is, but open questions come and go by themselves: read them again
 			if (app.view && app.view.refresh) app.view.refresh();
 			return;
 		}
 		app.text = text;
 		try {
 			mount(model);
-		} catch {
+		} catch (err) {
+			console.error("Board kit mount error:", err);
 			if (!app.root) empty();
 		}
 	}
@@ -1961,9 +1965,12 @@ body{margin:0}
 	function start() {
 		ensureStyle();
 		load();
+		if (typeof KIT.onLive === "function") KIT.onLive(load);
 		try {
 			if (window.qorpera && typeof window.qorpera.onChange === "function") window.qorpera.onChange(changed);
-		} catch {}
+		} catch (err) {
+			if (err && err.name !== "TypeError") console.error(err);
+		}
 	}
 	if (D.readyState === "loading") D.addEventListener("DOMContentLoaded", start, { once: true });
 	else start();

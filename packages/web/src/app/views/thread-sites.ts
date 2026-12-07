@@ -6,7 +6,6 @@ import { changeError, hasPassword, shownLink, siteEmblem, stateOf, toClipboard }
 
 export type ThreadSitesClient = Pick<WebSites, "list" | "password"> & Partial<Pick<WebSites, "access">>;
 
-/** How long the address line says what a press on the key did. */
 const SAID_MS = 2000;
 
 export class ThreadSites {
@@ -17,15 +16,11 @@ export class ThreadSites {
 	readonly #lifetime = new AbortController();
 	#sites: readonly CompanySite[] = [];
 	#takenDown: ReadonlyMap<string, CompanySiteTakedown> = new Map();
-	/** What the list says that a card's matching follows: a change draws the thread's messages again. */
 	#key = "";
 	#manage: boolean;
 	#answers = "";
-	/** The site whose password is being read and copied: its key is off meanwhile. */
 	#copying: string | undefined;
-	/** What a press on a site's key did, said on its address line for a moment. */
 	readonly #said = new Map<string, { text: string; error: boolean }>();
-	/** The cards drawn, each with its site's id: drawn again in place, and let go once it has left the thread. */
 	readonly #cards = new Map<HTMLElement, string>();
 	#reading: Promise<void> | undefined;
 
@@ -53,17 +48,14 @@ export class ThreadSites {
 		this.#said.clear();
 	}
 
-	/** What a message's links are matched against: part of the key of each message that has a link. */
 	get key(): string {
 		return this.#key;
 	}
 
-	/** The company's site a link leads to, or undefined. */
 	match(href: string): CompanySite | undefined {
 		return siteOfLink(this.#sites, href);
 	}
 
-	/** A card for a site, drawn now and again whenever what it shows changes. */
 	card(site: CompanySite): HTMLElement {
 		const card = h("div", { class: "app-card site-card", dataset: { siteId: site.id } });
 		this.#cards.set(card, site.id);
@@ -71,8 +63,6 @@ export class ThreadSites {
 		return card;
 	}
 
-	/** Draws the cards again when the member's authority changed (the team read after the thread, or a role change): the
-	 * key is an owner's or admin's alone. */
 	update(): void {
 		if (this.#lifetime.signal.aborted) return;
 		const manage = this.#canManage();
@@ -85,7 +75,6 @@ export class ThreadSites {
 	#read(): Promise<void> {
 		this.#reading ??= (async () => {
 			try {
-				// Which sites Qorpera took down, read beside the list; a read that fails keeps what the last one said.
 				const access = this.#client.access?.(this.#lifetime.signal).catch(() => undefined);
 				const sites = await this.#client.list(this.#lifetime.signal);
 				const read = await access;
@@ -99,7 +88,6 @@ export class ThreadSites {
 				}
 				this.#drawAll();
 			} catch {
-				// No answer: the cards keep what the last read said.
 			} finally {
 				this.#reading = undefined;
 			}
@@ -118,10 +106,6 @@ export class ThreadSites {
 		return answer === "private" ? h("span", { class: "site-state is-not-live" }, t("Not live yet")) : null;
 	}
 
-	/** Draws every card again; the keyboard stays on the key it was on. A card not in the page is let go: its message was
-	 * drawn again, or left the thread. Every redraw comes after the task that made a card and put it in its message (a
-	 * read, the window's focus, a change of role, a key's line), so a card that is not in the page by then never will be
-	 * (review r1 of #1848, F2). */
 	#drawAll(): void {
 		this.#answers = this.#answersKey();
 		for (const [card, id] of [...this.#cards]) {
@@ -130,7 +114,6 @@ export class ThreadSites {
 		}
 	}
 
-	/** How many cards the thread keeps drawing (for its tests). */
 	get drawn(): number {
 		return this.#cards.size;
 	}
@@ -201,7 +184,6 @@ export class ThreadSites {
 		if (keyed && key && !key.disabled) key.focus({ preventScroll: true });
 	}
 
-	/** Says on a site's address line what its key did, for a moment. */
 	#say(id: string, text: string, error: boolean): void {
 		const said = { text, error };
 		this.#said.set(id, said);

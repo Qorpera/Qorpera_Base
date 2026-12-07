@@ -1,0 +1,12 @@
+{
+	"schema": "qorpera.bench-budgets/v1",
+	"budgetsMs": {
+		"sql_batch_planner": 250,
+		"base64_payload_validation": 150,
+		"company_data_sql_scanner": 150,
+		"trace_context_roundtrip": 250,
+		"trace_recorder_hot_path": 250,
+		"schema_dsl_validation": 250,
+		"rpc_catalog_lookup_validation": 250
+	}
+}

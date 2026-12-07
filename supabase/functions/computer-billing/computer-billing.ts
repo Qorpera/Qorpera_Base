@@ -1,29 +1,14 @@
-/* Computer hours payments (build step 4b; contract section 19, 2026-09-28 amendment "computer
- * hours", item 8; design deploy/first-node/RUNTIME-COMPUTER-HOURS.md "Payments").
- *
- * Three routes:
- * - POST /checkout {itemKey, profileId?}: a signed-in member starts Stripe Checkout for a plan, or,
- *   as a founder, for credits for their company. Returns {url}.
- * - POST /portal: a member with a Stripe customer opens Stripe's billing page. Returns {url}.
- * - POST /webhook: Stripe's events. Each is verified, recorded once, re-read from Stripe and turned
- *   into sources of hours through the database's billing door. Unknown or unsupported events are
- *   recorded (ignored, or for review) and still answered 2xx; only a passing failure (Stripe or the
- *   database unreachable, or Stripe refusing our key) answers 5xx, so Stripe retries. An event left
- *   for review runs again when it is resent from Stripe's dashboard.
- * Card data never passes through here: Stripe's own pages take it.
- *
- * Good will (good-will.ts) shares the function: POST /good-will-card for a founder's card page, POST
- * /good-will-invoices for the database's clock, and its events on /webhook. */
-
+import { createHmac } from "node:crypto";
 import { withTimeoutScope } from "../_shared/abort-timeout.ts";
 import {
+	allowedOriginSet,
 	BodyTooLargeError,
 	constantTimeEqual,
-	DEFAULT_BODY_READ_TIMEOUT_MS,
 	readBoundedBytes,
+	readBoundedRequestBody,
 	sha256Hex,
+	sha256HexSync,
 } from "../_shared/http-guards.ts";
-export { sha256Hex };
 import {
 	applyGoodWillCard,
 	applyGoodWillInvoice,
@@ -33,85 +18,54 @@ import {
 	startGoodWillCard,
 } from "./good-will.ts";
 
+export { sha256Hex };
+
 export const STRIPE_API_VERSION = "2026-08-26.dahlia";
 const SIGNATURE_TOLERANCE_SECONDS = 300;
 const STRIPE_TIMEOUT_MS = 20_000;
+const STRIPE_PRICE_CACHE_TTL_MS = 60_000;
+const STRIPE_PRICE_CACHE_MAX = 64;
 const CREDIT_CHECKOUT_SECONDS = 3600;
 const MAX_WEBHOOK_BODY_BYTES = 512 * 1024;
 const MAX_MEMBER_BODY_BYTES = 16 * 1024;
-const UTF8_ENCODER = new TextEncoder();
+const ROUTE_PATTERN = /^(?:\/functions\/v1)?\/computer-billing\/([a-z-]+)\/?$/;
 const UTF8_FATAL_DECODER = new TextDecoder("utf-8", { fatal: true });
 const UTF8_LENIENT_DECODER = new TextDecoder("utf-8");
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
-function isTimeoutOrAbortError(error: unknown): boolean {
-	if (error instanceof DOMException && (error.name === "TimeoutError" || error.name === "AbortError")) return true;
-	return error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
-}
-
-async function readRequestBodyText(
-	request: Request,
-	maxBytes: number,
-	fatal = true,
-	timeoutMs = DEFAULT_BODY_READ_TIMEOUT_MS,
-): Promise<{ readonly ok: true; readonly text: string } | { readonly ok: false; readonly status: 400 | 408 | 413 }> {
-	let bytes: Uint8Array;
-	try {
-		bytes = await readBoundedBytes(request, maxBytes, {
-			timeoutMs,
-			signal: request.signal,
-		});
-	} catch (error) {
-		if (error instanceof BodyTooLargeError) return { ok: false, status: 413 };
-		if (request.signal.aborted || isTimeoutOrAbortError(error)) return { ok: false, status: 408 };
-		return { ok: false, status: 400 };
-	}
-	try {
-		return { ok: true, text: (fatal ? UTF8_FATAL_DECODER : UTF8_LENIENT_DECODER).decode(bytes) };
-	} catch {
-		return { ok: false, status: 400 };
-	}
-}
-
 type Json = Record<string, unknown>;
 
-/** The database's billing door: qorpera_computer_billing(key, method, args). */
 export interface BillingStore {
-	call(method: string, args: Json): Promise<Json>;
+	call(method: string, args: Json, signal?: AbortSignal): Promise<Json>;
 }
 
 export interface StripeApi {
-	get(path: string): Promise<Json>;
-	post(path: string, form: Record<string, string>, idempotencyKey?: string): Promise<Json>;
+	get(path: string, signal?: AbortSignal): Promise<Json>;
+	post(path: string, form: Record<string, string>, idempotencyKey?: string, signal?: AbortSignal): Promise<Json>;
 }
 
 export interface MemberAuth {
-	/** The signed-in member behind a bearer token, or null. */
-	member(token: string): Promise<{ id: string; email: string } | null>;
+	member(token: string, signal?: AbortSignal): Promise<{ id: string; email: string } | null>;
 }
 
 export interface BillingOptions {
 	livemode: boolean;
 	webhookSecret: string;
-	/** Where Checkout and the billing page return to (the web app's Plan & usage). */
 	returnUrl: string;
 	portalConfiguration?: string;
 	allowedOrigins: readonly string[];
-	/** The key the database's clock presents (x-qorpera-billing-key) to ask for good will invoices. */
 	billingKey?: string;
 	nowSeconds?: () => number;
 }
 
 export interface BillingDependencies {
 	store: BillingStore;
-	/** The database's good will door: qorpera_good_will_billing(key, method, args). */
 	goodWill?: BillingStore;
 	stripe: StripeApi;
 	auth: MemberAuth;
 	options: BillingOptions;
 }
 
-/** A Stripe answer that is not 2xx. */
 export class StripeRequestError extends Error {
 	readonly status: number;
 	constructor(status: number, message: string) {
@@ -121,7 +75,6 @@ export class StripeRequestError extends Error {
 	}
 }
 
-/** A refusal or failure from the database's billing door. */
 export class BillingStoreError extends Error {
 	readonly code: string | undefined;
 	constructor(code: string | undefined, message: string) {
@@ -131,28 +84,10 @@ export class BillingStoreError extends Error {
 	}
 }
 
-function hex(buffer: ArrayBuffer): string {
-	return [...new Uint8Array(buffer)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
-}
+const VERIFIED_PRICE_CACHE = new WeakMap<StripeApi, Map<string, { readonly price: Json; readonly expiresAt: number }>>();
 
-let cachedStripeHmacKey: { readonly secret: string; readonly key: Promise<CryptoKey> } | undefined;
-
-function stripeHmacKey(secret: string): Promise<CryptoKey> {
-	if (!cachedStripeHmacKey || cachedStripeHmacKey.secret !== secret) {
-		const key = crypto.subtle
-			.importKey("raw", UTF8_ENCODER.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"])
-			.catch((error) => {
-				if (cachedStripeHmacKey?.secret === secret) cachedStripeHmacKey = undefined;
-				throw error;
-			});
-		cachedStripeHmacKey = { secret, key };
-	}
-	return cachedStripeHmacKey.key;
-}
-
-/** Stripe-Signature: t=<unix>,v1=<hex>[,v1=<hex>...]; HMAC-SHA256 of `${t}.${rawBody}`. */
 export async function verifyStripeSignature(
-	rawBody: string,
+	rawBody: string | Uint8Array,
 	header: string | null,
 	secret: string,
 	nowSeconds: number,
@@ -167,12 +102,15 @@ export async function verifyStripeSignature(
 	}
 	if (timestamp === undefined || signatures.length === 0 || signatures.length > 20) return false;
 	if (Math.abs(nowSeconds - timestamp) > SIGNATURE_TOLERANCE_SECONDS) return false;
-	const key = await stripeHmacKey(secret);
-	const expected = hex(await crypto.subtle.sign("HMAC", key, UTF8_ENCODER.encode(`${timestamp}.${rawBody}`)));
-	return signatures.some((signature) => constantTimeEqual(signature, expected));
+	const hmac = createHmac("sha256", secret).update(`${timestamp}.`, "utf8");
+	const expected = (typeof rawBody === "string" ? hmac.update(rawBody, "utf8") : hmac.update(rawBody)).digest("hex");
+	let matched = false;
+	for (const signature of signatures) {
+		if (constantTimeEqual(signature, expected)) matched = true;
+	}
+	return matched;
 }
 
-/** Stripe's REST API with a pinned version, form-encoded requests and idempotency keys. */
 export function createStripeApi(secretKey: string, fetchImpl: typeof fetch = fetch): StripeApi {
 	const headers = (idempotencyKey?: string): Record<string, string> => ({
 		authorization: `Bearer ${secretKey}`,
@@ -211,31 +149,36 @@ export function createStripeApi(secretKey: string, fetchImpl: typeof fetch = fet
 		return body as Json;
 	};
 	return {
-		// A request Stripe does not answer in time is a passing failure (a webhook is retried).
-		async get(path) {
-			return withTimeoutScope(STRIPE_TIMEOUT_MS, async (signal) =>
-				answer(
-					await fetchImpl(`https://api.stripe.com${path}`, {
-						headers: headers(),
-						redirect: "error",
+		async get(path, parentSignal) {
+			return withTimeoutScope(
+				STRIPE_TIMEOUT_MS,
+				async (signal) =>
+					answer(
+						await fetchImpl(`https://api.stripe.com${path}`, {
+							headers: headers(),
+							redirect: "error",
+							signal,
+						}),
 						signal,
-					}),
-					signal,
-				),
+					),
+				parentSignal,
 			);
 		},
-		async post(path, form, idempotencyKey) {
-			return withTimeoutScope(STRIPE_TIMEOUT_MS, async (signal) =>
-				answer(
-					await fetchImpl(`https://api.stripe.com${path}`, {
-						method: "POST",
-						headers: { ...headers(idempotencyKey), "content-type": "application/x-www-form-urlencoded" },
-						body: new URLSearchParams(form).toString(),
-						redirect: "error",
+		async post(path, form, idempotencyKey, parentSignal) {
+			return withTimeoutScope(
+				STRIPE_TIMEOUT_MS,
+				async (signal) =>
+					answer(
+						await fetchImpl(`https://api.stripe.com${path}`, {
+							method: "POST",
+							headers: { ...headers(idempotencyKey), "content-type": "application/x-www-form-urlencoded" },
+							body: new URLSearchParams(form).toString(),
+							redirect: "error",
+							signal,
+						}),
 						signal,
-					}),
-					signal,
-				),
+					),
+				parentSignal,
 			);
 		},
 	};
@@ -263,7 +206,7 @@ function json(value: unknown, status: number, headers: Record<string, string> = 
 function corsHeaders(request: Request, options: BillingOptions): Record<string, string> | undefined {
 	const origin = request.headers.get("origin");
 	if (!origin) return {};
-	if (!options.allowedOrigins.includes(origin)) return undefined;
+	if (!allowedOriginSet(options.allowedOrigins).has(origin)) return undefined;
 	return {
 		"access-control-allow-origin": origin,
 		"access-control-allow-methods": "POST, OPTIONS",
@@ -278,8 +221,6 @@ function bearer(request: Request): string | undefined {
 	return header?.startsWith("Bearer ") ? header.slice(7).trim() || undefined : undefined;
 }
 
-/** A passing failure: Stripe or the database could not answer now, or Stripe refused our key (a
- * rolled or expired key, a restricted key missing a permission). Stripe should retry. */
 function isPassing(error: unknown): boolean {
 	if (error instanceof StripeRequestError) return error.status >= 500 || [401, 403, 409, 429].includes(error.status);
 	if (error instanceof BillingStoreError)
@@ -287,21 +228,46 @@ function isPassing(error: unknown): boolean {
 	return true;
 }
 
-function goodWillDeps(deps: BillingDependencies): GoodWillDependencies | undefined {
+function goodWillDeps(deps: BillingDependencies, signal?: AbortSignal): GoodWillDependencies | undefined {
 	return deps.goodWill
 		? {
 				goodWill: deps.goodWill,
 				stripe: deps.stripe,
 				livemode: deps.options.livemode,
 				returnUrl: deps.options.returnUrl,
+				signal,
 			}
 		: undefined;
 }
 
-/** The return URL with a query appended. The web app's return is a hash route
- * (https://app.qorpera.com/#/account), so the query lands after the hash, where the app reads it. */
 function returnUrl(base: string, query: string): string {
 	return `${base}${base.includes("?") ? "&" : "?"}${query}`;
+}
+
+function bodyErrorResponse(status: 400 | 408 | 413, cors: Record<string, string> = {}): Response {
+	return json(
+		{
+			error:
+				status === 413
+					? "Request body too large"
+					: status === 408
+						? "Request body timed out"
+						: "Invalid request body",
+		},
+		status,
+		cors,
+	);
+}
+
+function stripePriceMatches(price: Json, kind: "plan" | "credits", priceMinor: unknown): boolean {
+	const recurring = object(price.recurring);
+	return (
+		price.active === true &&
+		price.currency === "dkk" &&
+		price.unit_amount === priceMinor &&
+		price.tax_behavior === "exclusive" &&
+		(kind === "plan" ? recurring?.interval === "month" && recurring?.interval_count === 1 : price.type === "one_time")
+	);
 }
 
 async function startCheckout(
@@ -310,26 +276,19 @@ async function startCheckout(
 	cors: Record<string, string>,
 ): Promise<Response> {
 	const token = bearer(request);
-	const member = token ? await deps.auth.member(token) : null;
+	const member = token ? await deps.auth.member(token, request.signal) : null;
 	if (!member) return json({ error: "Sign in to buy computer hours" }, 401, cors);
-	const rawBody = await readRequestBodyText(request, MAX_MEMBER_BODY_BYTES, true);
-	if (!rawBody.ok) {
-		return json(
-			{
-				error:
-					rawBody.status === 413
-						? "Request body too large"
-						: rawBody.status === 408
-							? "Request body timed out"
-							: "Invalid request body",
-			},
-			rawBody.status,
-			cors,
-		);
+	const rawBody = await readBoundedRequestBody(request, MAX_MEMBER_BODY_BYTES);
+	if (!rawBody.ok) return bodyErrorResponse(rawBody.status, cors);
+	let bodyText: string;
+	try {
+		bodyText = UTF8_FATAL_DECODER.decode(rawBody.bytes);
+	} catch {
+		return bodyErrorResponse(400, cors);
 	}
 	let body: Json | undefined;
 	try {
-		body = object(JSON.parse(rawBody.text));
+		body = object(JSON.parse(bodyText));
 	} catch {
 		body = undefined;
 	}
@@ -338,40 +297,62 @@ async function startCheckout(
 	if (!itemKey || !/^[a-z][a-z0-9_]{0,31}$/.test(itemKey) || (profileId !== undefined && !UUID.test(profileId)))
 		return json({ error: "Choose a plan or a pack of hours" }, 400, cors);
 	const { livemode } = deps.options;
-	const begin = await deps.store.call("checkout_begin", { userId: member.id, itemKey, profileId, livemode });
+	const begin = await deps.store.call("checkout_begin", { userId: member.id, itemKey, profileId, livemode }, request.signal);
 	if (string(begin.refused)) return json({ refused: begin.refused }, 409, cors);
 	const checkoutId = string(begin.checkoutId);
 	const priceId = string(begin.priceId);
 	const kind = string(begin.kind);
 	if (!checkoutId || !priceId || (kind !== "plan" && kind !== "credits"))
 		throw new BillingStoreError(undefined, "Checkout could not begin");
-	let customerId = string(begin.customerId);
-	if (!customerId) {
+	const existingCustomerId = string(begin.customerId);
+	const nowSeconds = deps.options.nowSeconds?.() ?? Math.floor(Date.now() / 1000);
+	const nowMs = nowSeconds * 1000;
+
+	const resolveCustomerId = async (): Promise<string> => {
+		if (existingCustomerId) return existingCustomerId;
 		const customer = await deps.stripe.post(
 			"/v1/customers",
 			{ email: member.email, "metadata[qorpera_user_id]": member.id },
 			`qorpera-customer-${member.id}-${livemode ? "live" : "test"}`,
+			request.signal,
 		);
-		const saved = await deps.store.call("customer_set", {
-			userId: member.id,
-			customerId: string(customer.id),
-			livemode,
-		});
-		customerId = string(saved.customerId);
-		if (!customerId) throw new BillingStoreError(undefined, "Stripe customer was not saved");
+		const saved = await deps.store.call(
+			"customer_set",
+			{
+				userId: member.id,
+				customerId: string(customer.id),
+				livemode,
+			},
+			request.signal,
+		);
+		const savedId = string(saved.customerId);
+		if (!savedId) throw new BillingStoreError(undefined, "Stripe customer was not saved");
+		return savedId;
+	};
+
+	const resolvePrice = async (): Promise<{ readonly price: Json; readonly fromCache: boolean }> => {
+		const cache = VERIFIED_PRICE_CACHE.get(deps.stripe);
+		const cached = cache?.get(priceId);
+		if (cached && cached.expiresAt > nowMs) return { price: cached.price, fromCache: true };
+		const fetched = await deps.stripe.get(`/v1/prices/${encodeURIComponent(priceId)}`, request.signal);
+		return { price: fetched, fromCache: false };
+	};
+
+	const [customerId, resolvedPrice] = await Promise.all([resolveCustomerId(), resolvePrice()]);
+	if (!stripePriceMatches(resolvedPrice.price, kind, begin.priceMinor))
+		return json({ error: "This offer is not available right now" }, 503, cors);
+	if (!resolvedPrice.fromCache) {
+		let cache = VERIFIED_PRICE_CACHE.get(deps.stripe);
+		if (!cache) {
+			cache = new Map();
+			VERIFIED_PRICE_CACHE.set(deps.stripe, cache);
+		}
+		if (cache.size >= STRIPE_PRICE_CACHE_MAX) {
+			const oldest = cache.keys().next().value;
+			if (oldest !== undefined) cache.delete(oldest);
+		}
+		cache.set(priceId, { price: resolvedPrice.price, expiresAt: nowMs + STRIPE_PRICE_CACHE_TTL_MS });
 	}
-	// Stripe's price must still be what the catalog sells.
-	const price = await deps.stripe.get(`/v1/prices/${encodeURIComponent(priceId)}`);
-	const recurring = object(price.recurring);
-	const priceMatches =
-		price.active === true &&
-		price.currency === "dkk" &&
-		price.unit_amount === begin.priceMinor &&
-		price.tax_behavior === "exclusive" &&
-		(kind === "plan"
-			? recurring?.interval === "month" && recurring?.interval_count === 1
-			: price.type === "one_time");
-	if (!priceMatches) return json({ error: "This offer is not available right now" }, 503, cors);
 	const metadata: Record<string, string> = {
 		qorpera_checkout_id: checkoutId,
 		qorpera_user_id: member.id,
@@ -401,16 +382,13 @@ async function startCheckout(
 	}
 	if (kind === "credits") {
 		form["invoice_creation[enabled]"] = "true";
-		// A pack is bought for one company: its page closes after an hour (Stripe's default is 24),
-		// so a company deleted meanwhile is rarely paid for; one that is still gets review and a refund.
-		const now = deps.options.nowSeconds?.() ?? Math.floor(Date.now() / 1000);
-		form.expires_at = String(now + CREDIT_CHECKOUT_SECONDS);
+		form.expires_at = String(nowSeconds + CREDIT_CHECKOUT_SECONDS);
 	}
-	const session = await deps.stripe.post("/v1/checkout/sessions", form, `qorpera-checkout-${checkoutId}`);
+	const session = await deps.stripe.post("/v1/checkout/sessions", form, `qorpera-checkout-${checkoutId}`, request.signal);
 	const sessionId = string(session.id);
 	const url = string(session.url);
 	if (!sessionId || !url) throw new StripeRequestError(502, "Stripe returned no checkout page");
-	await deps.store.call("checkout_attach", { checkoutId, sessionId });
+	await deps.store.call("checkout_attach", { checkoutId, sessionId }, request.signal);
 	return json({ url }, 200, cors);
 }
 
@@ -420,16 +398,21 @@ async function openPortal(
 	cors: Record<string, string>,
 ): Promise<Response> {
 	const token = bearer(request);
-	const member = token ? await deps.auth.member(token) : null;
+	const member = token ? await deps.auth.member(token, request.signal) : null;
 	if (!member) return json({ error: "Sign in to manage payments" }, 401, cors);
-	const found = await deps.store.call("customer_get", { userId: member.id, livemode: deps.options.livemode });
+	const found = await deps.store.call("customer_get", { userId: member.id, livemode: deps.options.livemode }, request.signal);
 	const customerId = string(found.customerId);
 	if (!customerId) return json({ refused: "no_customer" }, 409, cors);
-	const session = await deps.stripe.post("/v1/billing_portal/sessions", {
-		customer: customerId,
-		return_url: deps.options.returnUrl,
-		...(deps.options.portalConfiguration ? { configuration: deps.options.portalConfiguration } : {}),
-	});
+	const session = await deps.stripe.post(
+		"/v1/billing_portal/sessions",
+		{
+			customer: customerId,
+			return_url: deps.options.returnUrl,
+			...(deps.options.portalConfiguration ? { configuration: deps.options.portalConfiguration } : {}),
+		},
+		undefined,
+		request.signal,
+	);
 	const url = string(session.url);
 	if (!url) throw new StripeRequestError(502, "Stripe returned no billing page");
 	return json({ url }, 200, cors);
@@ -458,16 +441,16 @@ interface SubscriptionFacts {
 	latestInvoice?: string;
 }
 
-/** Re-reads a subscription and records its newest state. */
 async function syncSubscription(
 	subscriptionId: string,
 	eventCreated: string,
 	deps: BillingDependencies,
+	signal?: AbortSignal,
 ): Promise<SubscriptionFacts | Outcome> {
 	const { livemode } = deps.options;
-	const subscription = await deps.stripe.get(`/v1/subscriptions/${encodeURIComponent(subscriptionId)}`);
+	const subscription = await deps.stripe.get(`/v1/subscriptions/${encodeURIComponent(subscriptionId)}`, signal);
 	const customerId = string(subscription.customer) ?? string(object(subscription.customer)?.id);
-	const userId = customerId ? string((await deps.store.call("customer_user", { customerId })).userId) : undefined;
+	const userId = customerId ? string((await deps.store.call("customer_user", { customerId }, signal)).userId) : undefined;
 	if (!userId) return review(`subscription ${subscriptionId} belongs to no known member`);
 	const items = object(subscription.items)?.data;
 	const item = Array.isArray(items) && items.length === 1 ? object(items[0]) : undefined;
@@ -476,19 +459,23 @@ async function syncSubscription(
 	const periodEnd = isoFromUnix(item?.current_period_end);
 	if (!priceId || !periodStart || !periodEnd)
 		return review(`subscription ${subscriptionId} has no single priced item`);
-	const itemKey = string((await deps.store.call("catalog_item_by_price", { priceId, livemode })).itemKey);
+	const itemKey = string((await deps.store.call("catalog_item_by_price", { priceId, livemode }, signal)).itemKey);
 	if (!itemKey) return review(`subscription ${subscriptionId} uses an unknown price`);
-	const state = await deps.store.call("subscription_state", {
-		subscriptionId,
-		userId,
-		itemKey,
-		status: string(subscription.status) ?? "unknown",
-		periodStart,
-		periodEnd,
-		cancelAtPeriodEnd: subscription.cancel_at_period_end === true || subscription.cancel_at != null,
-		eventCreated,
-		livemode,
-	});
+	const state = await deps.store.call(
+		"subscription_state",
+		{
+			subscriptionId,
+			userId,
+			itemKey,
+			status: string(subscription.status) ?? "unknown",
+			periodStart,
+			periodEnd,
+			cancelAtPeriodEnd: subscription.cancel_at_period_end === true || subscription.cancel_at != null,
+			eventCreated,
+			livemode,
+		},
+		signal,
+	);
 	if (string(state.refused)) return review(`subscription ${subscriptionId}: ${state.refused}`);
 	return {
 		subscriptionId,
@@ -536,10 +523,14 @@ function invoiceSubscription(invoice: Json): string | undefined {
 		: undefined;
 }
 
-async function itemKeyOf(priceId: string | undefined, deps: BillingDependencies): Promise<string | undefined> {
+async function itemKeyOf(
+	priceId: string | undefined,
+	deps: BillingDependencies,
+	signal?: AbortSignal,
+): Promise<string | undefined> {
 	if (!priceId) return undefined;
 	return string(
-		(await deps.store.call("catalog_item_by_price", { priceId, livemode: deps.options.livemode })).itemKey,
+		(await deps.store.call("catalog_item_by_price", { priceId, livemode: deps.options.livemode }, signal)).itemKey,
 	);
 }
 
@@ -548,98 +539,111 @@ async function applyInvoice(
 	invoiceId: string,
 	created: string,
 	deps: BillingDependencies,
+	signal?: AbortSignal,
 ): Promise<Outcome> {
 	const { livemode } = deps.options;
-	const invoice = await deps.stripe.get(`/v1/invoices/${encodeURIComponent(invoiceId)}`);
+	const invoice = await deps.stripe.get(`/v1/invoices/${encodeURIComponent(invoiceId)}`, signal);
 	const type = string(event.type);
-	const goodWill = goodWillDeps(deps);
+	const goodWill = goodWillDeps(deps, signal);
 	if (isGoodWill(invoice) && goodWill) return applyGoodWillInvoice(type ?? "", invoice, goodWill);
 	const subscriptionId = invoiceSubscription(invoice);
 	if (!subscriptionId) return ignored("not a subscription invoice");
 	const reason = string(invoice.billing_reason);
 	if (type === "invoice.created" && reason !== "subscription_cycle") return ignored(`created ${reason}`);
-	const facts = await syncSubscription(subscriptionId, created, deps);
+	const facts = await syncSubscription(subscriptionId, created, deps, signal);
 	if ("outcome" in facts) return facts;
 	const lines = invoiceLines(invoice);
 	if (reason === "subscription_create" || reason === "subscription_cycle") {
 		if (type === "invoice.paid" && invoice.status !== "paid") return ignored("invoice not paid");
-		// A renewal whose invoice already failed (a resent event, say) gets no period.
 		if (invoice.status === "uncollectible" || invoice.status === "void")
 			return ignored(`${reason} invoice ${invoice.status}`);
-		// The service period comes from the plan's line, not the invoice's own window.
 		const line = lines.find((candidate) => candidate.priceId && !candidate.proration && candidate.amount >= 0);
 		// WHY: Reuse the catalog item already resolved in syncSubscription when the invoice line carries the same priceId.
 		const itemKey =
-			(line?.priceId === facts.priceId ? facts.itemKey : await itemKeyOf(line?.priceId, deps)) ?? facts.itemKey;
-		const result = await deps.store.call("plan_period", {
-			subscriptionId,
-			itemKey,
-			periodStart: line?.periodStart ?? facts.periodStart,
-			periodEnd: line?.periodEnd ?? facts.periodEnd,
-			invoiceId,
-			livemode,
-		});
-		// Stripe keeps invoicing an unpaid subscription and leaves a cancelled one's invoice open:
-		// no new period. Paying such an invoice is for review, so the member is not left without hours.
+			(line?.priceId === facts.priceId ? facts.itemKey : await itemKeyOf(line?.priceId, deps, signal)) ?? facts.itemKey;
+		const result = await deps.store.call(
+			"plan_period",
+			{
+				subscriptionId,
+				itemKey,
+				periodStart: line?.periodStart ?? facts.periodStart,
+				periodEnd: line?.periodEnd ?? facts.periodEnd,
+				invoiceId,
+				livemode,
+			},
+			signal,
+		);
 		if (string(result.skipped))
 			return type === "invoice.paid"
 				? review(`${reason} invoice ${invoiceId} was paid, but the ${String(result.skipped)} gets no period`)
 				: ignored(`${reason} period: ${result.skipped}`);
-		// A renewal withdrawn after its payment failed stays withdrawn; paying it later is for review.
 		if (result.withdrawn === true && type === "invoice.paid")
 			return review(`${reason} period ${String(result.reference)} was paid after it was withdrawn`);
 		return fromRefusal(result, `${reason} period`);
 	}
 	if (reason === "subscription_update" && type === "invoice.paid") {
-		// A plan change billed at once: a credit line for the old plan, a charge line for the new one.
-		// The new plan's line ends where the period ends; the database finds that period and refuses a
-		// payment outside it, a change that lowers the hours, and a second change in the period.
 		const from = lines.find((line) => line.proration && line.amount < 0);
 		const to = lines.find((line) => line.proration && line.amount > 0);
-		const fromItemKey = await itemKeyOf(from?.priceId, deps);
-		const toItemKey = await itemKeyOf(to?.priceId, deps);
+		const [fromItemKey, toItemKey] = await Promise.all([
+			from?.priceId === facts.priceId ? Promise.resolve(facts.itemKey) : itemKeyOf(from?.priceId, deps, signal),
+			to?.priceId === facts.priceId ? Promise.resolve(facts.itemKey) : itemKeyOf(to?.priceId, deps, signal),
+		]);
 		if (!fromItemKey || !toItemKey || !to?.periodEnd) return review("plan change without a readable proration");
 		const paidAt = isoFromUnix(object(invoice.status_transitions)?.paid_at) ?? created;
-		const result = await deps.store.call("plan_upgrade", {
-			subscriptionId,
-			fromItemKey,
-			toItemKey,
-			periodEnd: to.periodEnd,
-			paidAt,
-			invoiceId,
-			livemode,
-		});
+		const result = await deps.store.call(
+			"plan_upgrade",
+			{
+				subscriptionId,
+				fromItemKey,
+				toItemKey,
+				periodEnd: to.periodEnd,
+				paidAt,
+				invoiceId,
+				livemode,
+			},
+			signal,
+		);
 		return fromRefusal(result, `plan change ${fromItemKey} to ${toItemKey}`);
 	}
 	return ignored(`invoice ${reason}`);
 }
 
-/** A renewal whose payment finally failed: its period's unused hours are withdrawn. */
-async function withdrawFailedRenewal(invoiceId: string | undefined, deps: BillingDependencies): Promise<Outcome> {
+async function withdrawFailedRenewal(
+	invoiceId: string | undefined,
+	deps: BillingDependencies,
+	signal?: AbortSignal,
+): Promise<Outcome> {
 	if (!invoiceId) return ignored("no invoice");
-	const invoice = await deps.stripe.get(`/v1/invoices/${encodeURIComponent(invoiceId)}`);
+	const invoice = await deps.stripe.get(`/v1/invoices/${encodeURIComponent(invoiceId)}`, signal);
 	const subscriptionId = invoiceSubscription(invoice);
 	if (!subscriptionId || invoice.billing_reason !== "subscription_cycle") return ignored("not a renewal");
 	if (invoice.status === "paid" || invoice.status === "void") return ignored(`renewal ${invoice.status}`);
 	const line = invoiceLines(invoice).find((candidate) => candidate.priceId && !candidate.proration);
 	if (!line?.periodStart) return review(`renewal ${invoiceId} has no period`);
-	const result = await deps.store.call("plan_failed", {
-		subscriptionId,
-		periodStart: line.periodStart,
-		livemode: deps.options.livemode,
-	});
+	const result = await deps.store.call(
+		"plan_failed",
+		{
+			subscriptionId,
+			periodStart: line.periodStart,
+			livemode: deps.options.livemode,
+		},
+		signal,
+	);
 	return applied(`renewal withdrawn: ${String(result.withdrawn ?? 0)}`);
 }
 
-/** The subscription invoice a payment paid, if any (Charges and PaymentIntents no longer name it). */
-async function invoiceOfPayment(paymentIntentId: string, deps: BillingDependencies): Promise<string | undefined> {
+async function invoiceOfPayment(
+	paymentIntentId: string,
+	deps: BillingDependencies,
+	signal?: AbortSignal,
+): Promise<string | undefined> {
 	const query = new URLSearchParams({
 		"payment[type]": "payment_intent",
 		"payment[payment_intent]": paymentIntentId,
 		status: "paid",
 		limit: "10",
 	});
-	const payments = (await deps.stripe.get(`/v1/invoice_payments?${query}`)).data;
+	const payments = (await deps.stripe.get(`/v1/invoice_payments?${query}`, signal)).data;
 	if (!Array.isArray(payments)) return undefined;
 	for (const value of payments) {
 		const invoice = object(value)?.invoice;
@@ -649,23 +653,21 @@ async function invoiceOfPayment(paymentIntentId: string, deps: BillingDependenci
 	return undefined;
 }
 
-/** The purchase a payment made: a credit pack by its PaymentIntent, plan hours by their invoice. */
-async function purchaseOf(paymentIntentId: string, deps: BillingDependencies): Promise<Json> {
+async function purchaseOf(paymentIntentId: string, deps: BillingDependencies, signal?: AbortSignal): Promise<Json> {
 	return {
 		paymentIntentId,
-		invoiceId: (await invoiceOfPayment(paymentIntentId, deps)) ?? null,
+		invoiceId: (await invoiceOfPayment(paymentIntentId, deps, signal)) ?? null,
 		livemode: deps.options.livemode,
 	};
 }
 
-/** A dispute's effect, from the status Stripe reports now (events can arrive late or out of order). */
 function disputeEffect(status: unknown): "open" | "won" | "lost" {
 	if (status === "won" || status === "warning_closed" || status === "prevented") return "won";
 	if (status === "lost") return "lost";
 	return "open";
 }
 
-async function applyEvent(event: Json, deps: BillingDependencies): Promise<Outcome> {
+async function applyEvent(event: Json, deps: BillingDependencies, signal?: AbortSignal): Promise<Outcome> {
 	const { livemode } = deps.options;
 	const type = string(event.type) ?? "";
 	const data = object(object(event.data)?.object);
@@ -675,64 +677,67 @@ async function applyEvent(event: Json, deps: BillingDependencies): Promise<Outco
 	switch (type) {
 		case "checkout.session.completed":
 		case "checkout.session.async_payment_succeeded": {
-			const session = await deps.stripe.get(`/v1/checkout/sessions/${encodeURIComponent(id)}`);
-			const goodWill = goodWillDeps(deps);
+			const session = await deps.stripe.get(`/v1/checkout/sessions/${encodeURIComponent(id)}`, signal);
+			const goodWill = goodWillDeps(deps, signal);
 			if (session.mode === "setup" && isGoodWill(session) && goodWill) return applyGoodWillCard(session, goodWill);
 			if (session.mode !== "payment") return ignored("plan checkouts are paid through invoices");
 			if (session.payment_status !== "paid" && session.payment_status !== "no_payment_required")
 				return ignored(`payment ${String(session.payment_status)}`);
 			const paymentIntentId = string(session.payment_intent) ?? string(object(session.payment_intent)?.id);
 			if (!paymentIntentId) return review(`checkout ${id} has no payment`);
-			const result = await deps.store.call("credits_paid", {
-				sessionId: id,
-				paymentIntentId,
-				paidAt: created,
-				livemode,
-			});
+			const result = await deps.store.call(
+				"credits_paid",
+				{
+					sessionId: id,
+					paymentIntentId,
+					paidAt: created,
+					livemode,
+				},
+				signal,
+			);
 			return fromRefusal(result, "credits");
 		}
 		case "invoice.created":
 		case "invoice.paid":
-			return applyInvoice(event, id, created, deps);
+			return applyInvoice(event, id, created, deps, signal);
 		case "invoice.payment_failed": {
-			// Only good will's: a plan's failed renewal is withdrawn when Stripe gives up on it.
-			const invoice = await deps.stripe.get(`/v1/invoices/${encodeURIComponent(id)}`);
-			const goodWill = goodWillDeps(deps);
+			const invoice = await deps.stripe.get(`/v1/invoices/${encodeURIComponent(id)}`, signal);
+			const goodWill = goodWillDeps(deps, signal);
 			return isGoodWill(invoice) && goodWill ? applyGoodWillInvoice(type, invoice, goodWill) : ignored("payment failed");
 		}
 		case "invoice.marked_uncollectible":
-			return withdrawFailedRenewal(id, deps);
+			return withdrawFailedRenewal(id, deps, signal);
 		case "customer.subscription.created":
 		case "customer.subscription.updated":
 		case "customer.subscription.deleted": {
-			const facts = await syncSubscription(id, created, deps);
+			const facts = await syncSubscription(id, created, deps, signal);
 			if ("outcome" in facts) return facts;
 			if (type === "customer.subscription.deleted" || facts.status === "unpaid" || facts.status === "canceled")
-				return withdrawFailedRenewal(facts.latestInvoice, deps);
+				return withdrawFailedRenewal(facts.latestInvoice, deps, signal);
 			return applied(`subscription ${facts.status}`);
 		}
 		case "charge.refunded": {
-			const charge = await deps.stripe.get(`/v1/charges/${encodeURIComponent(id)}`);
+			const charge = await deps.stripe.get(`/v1/charges/${encodeURIComponent(id)}`, signal);
 			const paymentIntentId = string(charge.payment_intent) ?? string(object(charge.payment_intent)?.id);
 			if (!paymentIntentId || !(typeof charge.amount_refunded === "number" && charge.amount_refunded > 0))
 				return ignored("nothing refunded");
-			const result = await deps.store.call("refund", await purchaseOf(paymentIntentId, deps));
+			const result = await deps.store.call("refund", await purchaseOf(paymentIntentId, deps, signal), signal);
 			if (result.matched === 0) return review(`refund of ${paymentIntentId} matched no purchase`);
 			return applied(`refund withdrew ${String(result.changed ?? 0)}`);
 		}
 		case "charge.dispute.created":
 		case "charge.dispute.updated":
 		case "charge.dispute.closed": {
-			const dispute = await deps.stripe.get(`/v1/disputes/${encodeURIComponent(id)}`);
+			const dispute = await deps.stripe.get(`/v1/disputes/${encodeURIComponent(id)}`, signal);
 			let paymentIntentId = string(dispute.payment_intent) ?? string(object(dispute.payment_intent)?.id);
 			const chargeId = string(dispute.charge) ?? string(object(dispute.charge)?.id);
 			if (!paymentIntentId && chargeId) {
-				const charge = await deps.stripe.get(`/v1/charges/${encodeURIComponent(chargeId)}`);
+				const charge = await deps.stripe.get(`/v1/charges/${encodeURIComponent(chargeId)}`, signal);
 				paymentIntentId = string(charge.payment_intent) ?? string(object(charge.payment_intent)?.id);
 			}
 			if (!paymentIntentId) return review(`dispute ${id} has no payment`);
 			const status = disputeEffect(dispute.status);
-			const result = await deps.store.call("dispute", { ...(await purchaseOf(paymentIntentId, deps)), status });
+			const result = await deps.store.call("dispute", { ...(await purchaseOf(paymentIntentId, deps, signal)), status }, signal);
 			if (result.matched === 0) return review(`dispute ${id} (${String(dispute.status)}) matched no purchase`);
 			return applied(`dispute ${String(dispute.status)}: ${String(result.changed ?? 0)}`);
 		}
@@ -742,24 +747,12 @@ async function applyEvent(event: Json, deps: BillingDependencies): Promise<Outco
 }
 
 async function receiveWebhook(request: Request, deps: BillingDependencies): Promise<Response> {
-	const rawBody = await readRequestBodyText(request, MAX_WEBHOOK_BODY_BYTES, false);
-	if (!rawBody.ok) {
-		return json(
-			{
-				error:
-					rawBody.status === 413
-						? "Request body too large"
-						: rawBody.status === 408
-							? "Request body timed out"
-							: "Invalid request body",
-			},
-			rawBody.status,
-		);
-	}
+	const rawBody = await readBoundedRequestBody(request, MAX_WEBHOOK_BODY_BYTES);
+	if (!rawBody.ok) return bodyErrorResponse(rawBody.status);
 	const nowSeconds = deps.options.nowSeconds?.() ?? Math.floor(Date.now() / 1000);
 	if (
 		!(await verifyStripeSignature(
-			rawBody.text,
+			rawBody.bytes,
 			request.headers.get("stripe-signature"),
 			deps.options.webhookSecret,
 			nowSeconds,
@@ -768,7 +761,7 @@ async function receiveWebhook(request: Request, deps: BillingDependencies): Prom
 		return json({ error: "Invalid signature" }, 400);
 	let event: Json | undefined;
 	try {
-		event = object(JSON.parse(rawBody.text));
+		event = object(JSON.parse(UTF8_LENIENT_DECODER.decode(rawBody.bytes)));
 	} catch {
 		event = undefined;
 	}
@@ -776,60 +769,55 @@ async function receiveWebhook(request: Request, deps: BillingDependencies): Prom
 	const type = string(event?.type);
 	if (!event || !eventId || !/^evt_[A-Za-z0-9]{1,250}$/.test(eventId) || !type)
 		return json({ error: "Not an event" }, 400);
-	// A test event at a live endpoint, or the other way round, is acknowledged and left alone.
 	if (event.livemode !== deps.options.livemode) return json({ received: true, ignored: "other mode" }, 200);
 	const livemode = deps.options.livemode;
-	const begun = await deps.store.call("event_begin", {
-		eventId,
-		type,
-		livemode,
-		bodySha256: await sha256Hex(rawBody.text),
-	});
+	const begun = await deps.store.call(
+		"event_begin",
+		{
+			eventId,
+			type,
+			livemode,
+			bodySha256: sha256HexSync(rawBody.bytes),
+		},
+		request.signal,
+	);
 	if (begun.state === "finished") return json({ received: true, duplicate: true }, 200);
 	let outcome: Outcome;
 	try {
-		outcome = await applyEvent(event, deps);
+		outcome = await applyEvent(event, deps, request.signal);
 	} catch (error) {
 		if (isPassing(error)) throw error;
 		outcome = review(error instanceof Error ? error.message : String(error));
 	}
-	await deps.store.call("event_finish", { eventId, outcome: outcome.outcome, detail: outcome.detail ?? null });
+	await deps.store.call("event_finish", { eventId, outcome: outcome.outcome, detail: outcome.detail ?? null }, request.signal);
 	return json({ received: true, outcome: outcome.outcome }, 200);
 }
 
-/** The database's clock asks for good will invoices with the billing key. */
 async function goodWillInvoices(request: Request, deps: BillingDependencies): Promise<Response> {
 	const key = request.headers.get("x-qorpera-billing-key") ?? "";
-	const goodWill = goodWillDeps(deps);
+	const goodWill = goodWillDeps(deps, request.signal);
 	if (!deps.options.billingKey || !goodWill || !constantTimeEqual(key, deps.options.billingKey))
 		return json({ error: "Not allowed" }, 403);
 	return json(await sendGoodWillInvoices(goodWill), 200);
 }
 
 async function goodWillCard(request: Request, deps: BillingDependencies, cors: Record<string, string>): Promise<Response> {
-	const goodWill = goodWillDeps(deps);
+	const goodWill = goodWillDeps(deps, request.signal);
 	if (!goodWill) return json({ error: "Not found" }, 404, cors);
 	const token = bearer(request);
-	const member = token ? await deps.auth.member(token) : null;
+	const member = token ? await deps.auth.member(token, request.signal) : null;
 	if (!member) return json({ error: "Sign in to add a card" }, 401, cors);
-	const rawBody = await readRequestBodyText(request, MAX_MEMBER_BODY_BYTES, true);
-	if (!rawBody.ok) {
-		return json(
-			{
-				error:
-					rawBody.status === 413
-						? "Request body too large"
-						: rawBody.status === 408
-							? "Request body timed out"
-							: "Invalid request body",
-			},
-			rawBody.status,
-			cors,
-		);
+	const rawBody = await readBoundedRequestBody(request, MAX_MEMBER_BODY_BYTES);
+	if (!rawBody.ok) return bodyErrorResponse(rawBody.status, cors);
+	let bodyText: string;
+	try {
+		bodyText = UTF8_FATAL_DECODER.decode(rawBody.bytes);
+	} catch {
+		return bodyErrorResponse(400, cors);
 	}
 	let body: Json | undefined;
 	try {
-		body = object(JSON.parse(rawBody.text));
+		body = object(JSON.parse(bodyText));
 	} catch {
 		body = undefined;
 	}
@@ -837,10 +825,8 @@ async function goodWillCard(request: Request, deps: BillingDependencies, cors: R
 	return json(answer.body, answer.status, cors);
 }
 
-/** The Edge Function: /checkout, /portal, /good-will-card, /good-will-invoices and /webhook. */
 export async function handleComputerBilling(request: Request, deps: BillingDependencies): Promise<Response> {
-	const route = new URL(request.url).pathname.replace(/\/+$/, "").split("/").pop();
-	// The member's routes answer every outcome, errors too, with the headers the browser needs to read it.
+	const route = ROUTE_PATTERN.exec(new URL(request.url).pathname)?.[1];
 	const server = route === "webhook" || route === "good-will-invoices";
 	const cors = server ? {} : corsHeaders(request, deps.options);
 	try {
@@ -860,9 +846,8 @@ export async function handleComputerBilling(request: Request, deps: BillingDepen
 		if (route === "good-will-card") return await goodWillCard(request, deps, cors);
 		return json({ error: "Not found" }, 404, cors);
 	} catch (error) {
-		// Passing failures answer 5xx: a webhook is retried by Stripe, a member can try again.
 		const message = error instanceof Error ? error.message : String(error);
-		console.error(`computer-billing ${route}: ${message}`);
+		console.error(`computer-billing ${route ?? "unknown"}: ${message}`);
 		return json(
 			{ error: "Payments are unavailable right now" },
 			error instanceof StripeRequestError && error.status < 500 && error.status !== 429 ? 502 : 503,

@@ -65,9 +65,7 @@ const TOKEN = /^[A-Za-z0-9_-]{32}$/;
 const MEMBER_PASS = /^[A-Za-z0-9_-]{43}$/;
 const AUTH_MODES = new Set(["password", "company_member", "public"]);
 const GATE_COOKIE_NAMES = new Set([GATE_COOKIE.toLowerCase(), SITE_HOST_COOKIE.toLowerCase()]);
-/** A claim or a key as the database makes them (base64url or hex), and as a Bearer header carries them. */
 const SECRET = /^[A-Za-z0-9._~+/-]{16,512}={0,2}$/;
-/** A link program's id: 32 random bytes in base64url, made once per process. */
 const PROGRAM_ID = /^[A-Za-z0-9_-]{43}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const JWT = /^[A-Za-z0-9_-]+\.([A-Za-z0-9_-]+)\.[A-Za-z0-9_-]+$/;
@@ -95,7 +93,6 @@ const WS_HANDSHAKE_DROPPED = new Set([
 const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
 const EMPTY = Buffer.alloc(0);
 
-/** Headers that belong to one connection, never passed on (RFC 9110 7.6.1), either way. */
 const HOP_BY_HOP = new Set([
 	"connection",
 	"keep-alive",
@@ -108,7 +105,6 @@ const HOP_BY_HOP = new Set([
 	"proxy-authorization",
 	"http2-settings",
 ]);
-/** A visitor's headers the relay sets itself (or never passes): the app's proxy headers come only from here. */
 const VISITOR_DROPPED = new Set([
 	"host",
 	"expect",
@@ -120,7 +116,6 @@ const VISITOR_DROPPED = new Set([
 	"x-forwarded-prefix",
 	"x-real-ip",
 ]);
-/** An app's caching headers: never passed on, the relay's own go in their place. */
 const APP_CACHE_HEADERS = new Set([
 	"cache-control",
 	"expires",
@@ -128,22 +123,17 @@ const APP_CACHE_HEADERS = new Set([
 	"cloudflare-cdn-cache-control",
 	"surrogate-control",
 ]);
-/** Every forwarded answer: the visitor's browser may keep it (and ask again each time), no shared cache may. */
 export const FORWARDED_CACHE_HEADERS = Object.freeze([
 	["cache-control", "private, no-cache"],
 	["cdn-cache-control", "no-store"],
 ]);
-/** An answer the app said must never be stored: the browser does not keep it either. */
 export const NO_STORE_CACHE_HEADERS = Object.freeze([
 	["cache-control", "private, no-store"],
 	["cdn-cache-control", "no-store"],
 ]);
 
-/** What the platform's own pages are served with: no script, no framing, forms only to this origin. */
 export const PAGE_SECURITY_POLICY =
 	"default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
-
-// --- Hosts, cookies and headers ---------------------------------------------------------------------------------------
 
 function escapeRegExp(text) {
 	return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -499,15 +489,8 @@ export function wsResponseHeaders(pairs) {
 	return headers;
 }
 
-/** Methods that change nothing by HTTP's rules: forwarded whoever sent them. */
 const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 
-/** Whether a request is a change sent from another site, which the relay refuses before anyone sees it: a method other
- * than GET, HEAD and OPTIONS whose Sec-Fetch-Site (set by the browser, never by a page) is same-site or cross-site, or
- * whose Origin is there and is not exactly https://<host>. An Origin of "null" is the browser hiding the origin under
- * the page's referrer policy (no-referrer, as helmet's default sets it), on a request to its own origin too: it passes
- * only when Sec-Fetch-Site says same-origin. A request with neither header passes (old browsers, other programs, which
- * carry no visitor's cookie by themselves). `host` is the app host, lower case. */
 export function changeFromAnotherSite(method, headers, host) {
 	if (SAFE_METHODS.has(method)) return false;
 	const site = headers["sec-fetch-site"];
@@ -517,30 +500,23 @@ export function changeFromAnotherSite(method, headers, host) {
 	return !(origin === "null" && site === "same-origin");
 }
 
-/** The path the password form sends a visitor back to: a path on this host (never another host, never the platform's
- * own), else "/". */
 export function safeNext(value) {
 	if (typeof value !== "string" || value.length > MAX_NEXT || !/^\/(?![/\\])[\x21-\x7e]*$/.test(value)) return "/";
 	if (value.includes("\\") || isPlatformPath(value.split("?")[0])) return "/";
 	return value;
 }
 
-/** Whether a path's first segment is the platform's (/.qorpera/), however it is spelled. */
 function isPlatformPath(path) {
 	const first = path.split("/")[1] ?? "";
 	let decoded = first;
 	try {
 		decoded = decodeURIComponent(first);
-	} catch {
-		// Kept as it came.
-	}
+	} catch {}
 	return decoded.toLowerCase() === ".qorpera";
 }
 
 const IPV4 = /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
 
-/** The group an address's refused connects are counted in: an IPv4 address itself, an IPv6 address's /64 (one host
- * holds a whole /64), "" for none. Takes clientAddress's canonical forms. */
 export function addressGroup(address) {
 	if (!address.includes(":")) return address;
 	const [head, tail = ""] = address.split("::");
@@ -555,8 +531,6 @@ export function addressGroup(address) {
 		.join(":")}::/64`;
 }
 
-/** The visitor's address (as site-serve's): CF-Connecting-IP, which Cloudflare's edge sets, when it holds exactly one
- * IPv4 or IPv6 address (IPv6 canonical, an IPv4-mapped one as its IPv4); else "". Never X-Forwarded-For. */
 export function clientAddress(header) {
 	const value = String(header ?? "").trim();
 	if (IPV4.test(value)) return value;
@@ -574,8 +548,6 @@ export function clientAddress(header) {
 	return [high >> 8, high & 255, low >> 8, low & 255].join(".");
 }
 
-// --- WebSocket (RFC 6455, the server's side) --------------------------------------------------------------------------
-
 export class WebSocketError extends Error {
 	constructor(code, message) {
 		super(message);
@@ -583,7 +555,6 @@ export class WebSocketError extends Error {
 	}
 }
 
-/** Sec-WebSocket-Accept for a handshake's headers, or null when they are no WebSocket version 13 handshake. */
 export function acceptKey(headers) {
 	const key = headers["sec-websocket-key"];
 	const connection = String(headers.connection ?? "")
@@ -603,7 +574,6 @@ export function acceptKey(headers) {
 		.digest("base64");
 }
 
-/** One frame: FIN set unless `fin` is false, masked with `mask` (4 bytes) when given (a client's frame). */
 export function encodeFrame(opcode, payload = EMPTY, { mask = null, fin = true } = {}) {
 	const length = payload.length;
 	const extra = length < 126 ? 0 : length < 65536 ? 2 : 8;
@@ -634,9 +604,6 @@ function unmaskInto(source, offset, length, maskAt, target) {
 	for (; index < length; index++) target[index] ^= source[maskAt + (index & 3)];
 }
 
-/** The frame at the start of `buffer`: {fin, opcode, payload (unmasked), size (bytes it took)}, or null until all of
- * it has arrived. Throws a WebSocketError (with the close code) for a frame RFC 6455 refuses, a frame that is not
- * masked as `masked` says, or a payload over `maxPayload`. */
 export function decodeFrame(buffer, { maxPayload = MAX_FRAME_BYTES, masked = true } = {}) {
 	if (buffer.length < 2) return null;
 	const fin = (buffer[0] & 0x80) !== 0;
@@ -669,7 +636,6 @@ export function decodeFrame(buffer, { maxPayload = MAX_FRAME_BYTES, masked = tru
 	return { fin, opcode, payload, size: offset + length };
 }
 
-/** One message: the type, the stream id, the payload. */
 export function encodeMessage(type, stream, payload = EMPTY) {
 	const head = Buffer.alloc(5);
 	head[0] = type;
@@ -723,8 +689,6 @@ export function decodeWsClose(payload) {
 	return { code, reason };
 }
 
-/** The server's side of one upgraded connection: binary messages in and out, pings answered (a few a second), a close
- * handshake. A peer that lets more than `maxQueued` bytes pile up unread is cut off. */
 export class WebSocketConnection {
 	#socket;
 	#chunks = [];
@@ -739,6 +703,8 @@ export class WebSocketConnection {
 	#pings = 0;
 	#pingSecond = 0;
 	#closeTimer = null;
+	#paused = false;
+	#draining = false;
 	closing = false;
 	closed = false;
 	lastSeen = Date.now();
@@ -768,7 +734,6 @@ export class WebSocketConnection {
 		socket.setKeepAlive(true, 30_000);
 		socket.on("data", (chunk) => this.#read(chunk));
 		socket.on("drain", () => this.onDrain());
-		// http.Server's sockets stay half open after the peer's FIN: a program that went away is gone at once.
 		socket.on("end", () => socket.end());
 		socket.on("error", () => socket.destroy());
 		socket.on("close", () => {
@@ -787,7 +752,7 @@ export class WebSocketConnection {
 			queueMicrotask(() => {
 				if (this.closed) return;
 				this.#drain();
-				if (!this.closed) socket.resume();
+				if (!this.closed && !this.#paused) socket.resume();
 			});
 		} else {
 			socket.resume();
@@ -802,7 +767,6 @@ export class WebSocketConnection {
 		return Boolean(this.#socket.writableNeedDrain);
 	}
 
-	/** Writes a frame unless the peer has let too much pile up: then the connection ends at once. */
 	#write(frame) {
 		if (this.#socket.destroyed) return false;
 		if (this.#socket.writableLength + frame.length > this.#maxQueued) {
@@ -810,6 +774,30 @@ export class WebSocketConnection {
 			return false;
 		}
 		return this.#socket.write(frame);
+	}
+
+	#writeParts(head, payload) {
+		if (this.#socket.destroyed) return false;
+		const total = head.length + payload.length;
+		if (this.#socket.writableLength + total > this.#maxQueued) {
+			this.terminate();
+			return false;
+		}
+		if (payload.length === 0) return this.#socket.write(head);
+		if (typeof this.#socket.cork === "function" && typeof this.#socket.uncork === "function") {
+			this.#socket.cork();
+			try {
+				const r1 = this.#socket.write(head);
+				const r2 = this.#socket.write(payload);
+				return r1 && r2;
+			} finally {
+				this.#socket.uncork();
+			}
+		}
+		const combined = Buffer.allocUnsafe(total);
+		head.copy(combined, 0);
+		payload.copy(combined, head.length);
+		return this.#socket.write(combined);
 	}
 
 	#peekHeaderBytes(count) {
@@ -860,16 +848,18 @@ export class WebSocketConnection {
 	}
 
 	#drain() {
+		if (this.#draining) return;
+		this.#draining = true;
 		try {
 			for (;;) {
-				if (this.closed) return;
+				if (this.closed || this.#paused) return;
 				const needed = this.#nextFrameLength();
 				if (needed === null || this.#buffered < needed) return;
 				const buffer = this.#chunks.length === 1 ? this.#chunks[0] : Buffer.concat(this.#chunks, this.#buffered);
 				const frame = decodeFrame(buffer, { maxPayload: this.#maxPayload });
 				if (!frame) return;
 				const rest = buffer.subarray(frame.size);
-				this.#chunks = rest.length > 0 ? [rest] : [];
+				this.#chunks = rest.length > 0 ? [rest.length * 4 < buffer.byteLength ? Buffer.from(rest) : rest] : [];
 				this.#buffered = rest.length;
 				this.#frame(frame);
 			}
@@ -884,6 +874,8 @@ export class WebSocketConnection {
 			const reason = error instanceof WebSocketError ? error.message : "protocol error";
 			this.onProtocolError(code, reason);
 			this.close(code, reason);
+		} finally {
+			this.#draining = false;
 		}
 	}
 
@@ -901,7 +893,6 @@ export class WebSocketConnection {
 	#frame({ fin, opcode, payload }) {
 		this.lastSeen = Date.now();
 		if (opcode === 0x8) {
-			// The peer's close: answered with its code (when it sent one), then the TCP connection ends.
 			if (payload.length === 1) throw new WebSocketError(1002, "invalid close frame");
 			let code = 1000;
 			let reason = "";
@@ -951,7 +942,6 @@ export class WebSocketConnection {
 			this.#fragmentOpcode = 0x2;
 			return;
 		}
-		// A continuation.
 		if (!this.#fragments) throw new WebSocketError(1002, "a continuation without a message");
 		this.#fragmentBytes += payload.length;
 		if (this.#fragmentBytes > this.#maxPayload) throw new WebSocketError(1009, "message too large");
@@ -965,10 +955,34 @@ export class WebSocketConnection {
 		this.#deliver(message, messageOpcode);
 	}
 
-	/** Sends one binary message; false when the socket's buffer is full (onDrain follows). */
 	send(message, opcode = 0x2) {
 		if (this.closing || this.closed) return true;
-		return this.#write(encodeFrame(opcode, message));
+		const length = message.length;
+		const extra = length < 126 ? 0 : length < 65536 ? 2 : 8;
+		const head = Buffer.allocUnsafe(2 + extra);
+		head[0] = 0x80 | opcode;
+		head[1] = extra === 0 ? length : extra === 2 ? 126 : 127;
+		if (extra === 2) head.writeUInt16BE(length, 2);
+		if (extra === 8) head.writeBigUInt64BE(BigInt(length), 2);
+		return this.#writeParts(head, message);
+	}
+
+	sendTunnel(type, stream, payload = EMPTY, prefixByte = -1) {
+		if (this.closing || this.closed) return true;
+		const hasPrefix = prefixByte >= 0;
+		const tunnelHeaderLen = hasPrefix ? 6 : 5;
+		const wsPayloadLen = tunnelHeaderLen + payload.length;
+		const extra = wsPayloadLen < 126 ? 0 : wsPayloadLen < 65536 ? 2 : 8;
+		const head = Buffer.allocUnsafe(2 + extra + tunnelHeaderLen);
+		head[0] = 0x82;
+		head[1] = extra === 0 ? wsPayloadLen : extra === 2 ? 126 : 127;
+		if (extra === 2) head.writeUInt16BE(wsPayloadLen, 2);
+		if (extra === 8) head.writeBigUInt64BE(BigInt(wsPayloadLen), 2);
+		const at = 2 + extra;
+		head[at] = type;
+		head.writeUInt32BE(stream, at + 1);
+		if (hasPrefix) head[at + 5] = prefixByte;
+		return this.#writeParts(head, payload);
 	}
 
 	ping(payload = EMPTY) {
@@ -989,15 +1003,22 @@ export class WebSocketConnection {
 	}
 
 	pause() {
+		if (this.#paused) return;
+		this.#paused = true;
 		this.#socket.pause();
 	}
 
 	resume() {
-		this.#socket.resume();
+		if (!this.#paused) {
+			if (!this.closed) this.#socket.resume();
+			return;
+		}
+		this.#paused = false;
+		if (this.closed) return;
+		if (this.#buffered > 0) this.#drain();
+		if (!this.closed && !this.#paused) this.#socket.resume();
 	}
 }
-
-// --- Database answers -------------------------------------------------------------------------------------------------
 
 class InvalidAnswer extends Error {}
 
@@ -1108,7 +1129,6 @@ export function parseUnlockAnswer(value) {
 	return { state, retryAfter: Math.max(1, answer.retryAfter) };
 }
 
-/** The role a JWT's claims name, or null when it is no JWT. Its signature is the database's to check. */
 export function jwtRole(token) {
 	const claims = JWT.exec(String(token))?.[1];
 	if (!claims) return null;
@@ -1120,14 +1140,10 @@ export function jwtRole(token) {
 	}
 }
 
-/** The headers every RPC travels with: the stack's anon key for the gateway, the relay's own JWT for the database. */
 export function relayHeaders(apiKey, relayJwt) {
 	return { apikey: apiKey, authorization: `Bearer ${relayJwt}` };
 }
 
-// --- Pages ------------------------------------------------------------------------------------------------------------
-
-/** Danish when the visitor's first preference between Danish and English is Danish (as site-serve's). */
 export function language(header) {
 	const tags = String(header ?? "")
 		.split(",")
@@ -1207,7 +1223,6 @@ export function escapeHtml(value) {
 	);
 }
 
-// site-serve's look, exactly.
 const STYLE = `:root{color-scheme:light dark;--bg:#f6f5f2;--card:#fff;--text:#1d1c1a;--muted:#6b6862;--line:#dcd9d2;--accent:#1d1c1a;--accent-text:#fff;--error:#b3261e}
 @media (prefers-color-scheme:dark){:root{--bg:#161615;--card:#20201e;--text:#edebe6;--muted:#a4a19a;--line:#3a3935;--accent:#edebe6;--accent-text:#161615;--error:#f2b8b5}}
 *{box-sizing:border-box}html,body{margin:0;height:100%}
@@ -1227,7 +1242,6 @@ function page(lang, title, body, referrer = "no-referrer") {
 `;
 }
 
-/** The password page: its referrer policy is same-origin, so the form's POST carries this host's origin. */
 export function passwordPage(lang, next, error) {
 	const text = TEXT[lang];
 	return page(
@@ -1273,8 +1287,6 @@ function answer(req, res, status, html, extra = {}, referrer = "no-referrer") {
 	res.end(req.method === "HEAD" ? undefined : body);
 }
 
-/** An answer written on an upgrade's raw socket (no HTTP response object there), then the socket is closed: it may be
- * paused, and http.Server's sockets wait half open for the peer's FIN otherwise. */
 function rawAnswer(socket, status, html, extra = {}) {
 	if (socket.destroyed) return;
 	const body = Buffer.from(html);
@@ -1297,7 +1309,6 @@ function rawAnswer(socket, status, html, extra = {}) {
 	);
 }
 
-/** Reads a body up to `limit` bytes: null when it is longer (the rest is read and dropped) or cut off. */
 function readBody(req, limit) {
 	return new Promise((resolve) => {
 		const declared = req.headers["content-length"];
@@ -1343,8 +1354,6 @@ async function readLimited(response, limit) {
 	return new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks));
 }
 
-// --- The relay --------------------------------------------------------------------------------------------------------
-
 class Program {
 	constructor(slug, ws, { id, key, siteId, port, nextCheckAt, authMode = "password", domains = [] }) {
 		this.slug = slug;
@@ -1380,8 +1389,8 @@ class Program {
 		this.swapPending = null;
 	}
 
-	send(type, stream, payload = EMPTY) {
-		return this.ws.send(encodeMessage(type, stream, payload));
+	send(type, stream, payload = EMPTY, prefixByte = -1) {
+		return this.ws.sendTunnel(type, stream, payload, prefixByte);
 	}
 
 	allocate() {
@@ -1399,11 +1408,15 @@ class Program {
 				continue;
 			}
 			const type = entry.type ?? TYPE.body;
+			const isWsData = type === TYPE.wsData;
 			while (entry.offset < entry.slices.length) {
 				const slice = entry.slices[entry.offset];
-				if (this.ws.needsDrain && this.ws.queuedBytes + slice.length > highWater) return;
+				const payload = isWsData ? slice.data : slice;
+				const prefixByte = isWsData ? slice.opcode : -1;
+				const wireBytes = isWsData ? payload.length + 1 : payload.length;
+				if (this.ws.needsDrain && this.ws.queuedBytes + wireBytes > highWater) return;
 				entry.offset++;
-				const room = this.send(type, entry.id, slice);
+				const room = this.send(type, entry.id, payload, prefixByte);
 				if (this.ws.closed) return;
 				if (!room || (this.ws.needsDrain && this.ws.queuedBytes >= highWater)) return;
 			}
@@ -1599,9 +1612,24 @@ export function createRelay({
 	}
 
 	async function sessionLookup(lookupKey, token, fresh = false) {
-		const id = `${lookupKey} ${token ?? "-"}`;
+		const publicId = `${lookupKey} -`;
+		const id = token === null || token === undefined ? publicId : `${lookupKey} ${token}`;
 		const now = Date.now();
 		if (!fresh) {
+			if (id !== publicId) {
+				const cachedPublic = sessions.get(publicId);
+				if (cachedPublic) {
+					if (cachedPublic.until > now) {
+						if (cachedPublic.info.authMode === "public") {
+							sessions.delete(publicId);
+							sessions.set(publicId, cachedPublic);
+							return cachedPublic.info;
+						}
+					} else {
+						sessions.delete(publicId);
+					}
+				}
+			}
 			const open = sessions.get(id);
 			if (open) {
 				if (open.until > now) {
@@ -1621,6 +1649,10 @@ export function createRelay({
 		} else {
 			sessions.delete(id);
 			lockedSessions.delete(id);
+			if (id !== publicId) {
+				sessions.delete(publicId);
+				lockedSessions.delete(publicId);
+			}
 		}
 		const lookup = (async () => {
 			const result = parseSessionAnswer(await rpc("qorpera_site_app_session", { p_slug: lookupKey, p_token: token }));
@@ -1641,9 +1673,11 @@ export function createRelay({
 							slug: result.slug ?? null,
 						};
 			const until = Date.now() + (info.open ? sessionCacheMs : lockedCacheMs);
+			const cacheId = info.open && info.authMode === "public" ? publicId : id;
 			if (info.open) {
-				lockedSessions.delete(id);
-				keep(sessions, id, { until, info }, maxSessionsKept);
+				lockedSessions.delete(cacheId);
+				if (cacheId !== id) lockedSessions.delete(id);
+				keep(sessions, cacheId, { until, info }, maxSessionsKept);
 			} else {
 				sessions.delete(id);
 				keep(lockedSessions, id, { until, info }, maxSessionsKept);
@@ -1825,23 +1859,36 @@ export function createRelay({
 		const program = programs.get(site.slug);
 		const tokens = authTokens(req.headers.cookie);
 		let lockedAuthMode = program?.authMode ?? "password";
+		if (program?.authMode === "public") {
+			const info = await sessionLookup(site.lookupKey, null);
+			if (info.open) {
+				program.authMode = info.authMode;
+				if (info.authMode === "public") {
+					const releasePublic = admitPublic(clientAddress(req.headers["cf-connecting-ip"]), site.slug);
+					if (!releasePublic)
+						return answer(req, res, 429, messagePage(lang, text.unavailable, text.again), { "retry-after": "30" });
+					return serve(req, res, lang, site, null, info, releasePublic);
+				}
+				return serve(req, res, lang, site, null, info);
+			}
+			if (info.authMode) {
+				lockedAuthMode = info.authMode;
+				program.authMode = info.authMode;
+			}
+		}
 		for (const token of tokens) {
 			const info = await sessionLookup(site.lookupKey, token);
 			if (info.open) {
 				if (program) program.authMode = info.authMode;
+				if (info.authMode === "public") {
+					const releasePublic = admitPublic(clientAddress(req.headers["cf-connecting-ip"]), site.slug);
+					if (!releasePublic)
+						return answer(req, res, 429, messagePage(lang, text.unavailable, text.again), { "retry-after": "30" });
+					return serve(req, res, lang, site, null, info, releasePublic);
+				}
 				return serve(req, res, lang, site, token, info);
 			}
 			if (info.authMode) lockedAuthMode = info.authMode;
-		}
-		if (program?.authMode === "public") {
-			const info = await sessionLookup(site.lookupKey, null);
-			if (info.open) {
-				const releasePublic = admitPublic(clientAddress(req.headers["cf-connecting-ip"]), site.slug);
-				if (!releasePublic)
-					return answer(req, res, 429, messagePage(lang, text.unavailable, text.again), { "retry-after": "30" });
-				return serve(req, res, lang, site, null, info, releasePublic);
-			}
-			lockedAuthMode = info.authMode;
 		}
 		return lockedAnswer(req, res, lang, tokens.length > 0, lockedAuthMode);
 	}
@@ -2021,6 +2068,7 @@ export function createRelay({
 		const isPublic = info.authMode === "public";
 		const maxStreamBuffered = Math.max(streamWindowBytes * 2, 512 * 1024);
 		let answered = false;
+		let upstreamEnded = false;
 		let isEventStream = false;
 		let over = false;
 		let waitingDrain = false;
@@ -2106,6 +2154,7 @@ export function createRelay({
 		const done = () => {
 			if (over) return;
 			over = true;
+			res.off("finish", done);
 			if (timer) {
 				clearTimeout(timer);
 				timer = null;
@@ -2128,8 +2177,9 @@ export function createRelay({
 		};
 		const fail = (status, title, lead, { tellProgram = true } = {}) => {
 			if (over) return;
+			const shouldReset = tellProgram && !upstreamEnded;
 			done();
-			if (tellProgram && !program.ws.closed) program.send(TYPE.reset, id);
+			if (shouldReset && !program.ws.closed) program.send(TYPE.reset, id);
 			req.resume();
 			if (answered) res.destroy();
 			else answer(req, res, status, messagePage(lang, title, lead), { connection: "close" });
@@ -2138,6 +2188,7 @@ export function createRelay({
 		const broken = () => fail(502, text.notAnswering, text.notAnsweringLead);
 		program.streams.set(id, {
 			response(payload) {
+				if (over || upstreamEnded) return;
 				if (answered) return broken();
 				let head;
 				try {
@@ -2161,6 +2212,7 @@ export function createRelay({
 				startSseKeepalive();
 			},
 			body(payload) {
+				if (over || upstreamEnded) return;
 				if (!answered) return broken();
 				creditRemaining -= payload.length;
 				if (creditRemaining < 0) {
@@ -2207,15 +2259,44 @@ export function createRelay({
 				if (!waitingDrain && pendingWindow >= windowUpdateThreshold) flushWindow();
 			},
 			end() {
+				if (over || upstreamEnded) return;
 				if (!answered) return broken();
+				res.once("finish", done);
 				try {
 					res.end();
 				} catch {
+					res.off("finish", done);
 					return broken();
 				}
-				done();
+				upstreamEnded = true;
+				if (over) return;
+				if (timer) {
+					clearTimeout(timer);
+					timer = null;
+				}
+				if (sseKeepaliveTimer) {
+					clearInterval(sseKeepaliveTimer);
+					sseKeepaliveTimer = null;
+				}
+				if (reqPaused && !reqEnded) {
+					reqPaused = false;
+					req.resume();
+				}
+				if (res.writableFinished) {
+					done();
+					return;
+				}
+				syncBuffered(res.writableLength);
+				if (!waitingDrain) {
+					waitingDrain = true;
+					stalledAt = Date.now();
+					lastStalledWritable = Math.max(0, res.writableLength);
+					lastStalledQueue = socketWriteQueue(res);
+					armStalledTimer(Math.min(pausedMs, sharedPausedMs));
+				}
 			},
 			reset() {
+				if (over || upstreamEnded) return;
 				fail(502, text.notAnswering, text.notAnsweringLead, { tellProgram: false });
 			},
 			gone() {
@@ -2229,6 +2310,7 @@ export function createRelay({
 		res.on("drain", () => {
 			if (over) return;
 			syncBuffered(res.writableLength);
+			if (upstreamEnded) return;
 			waitingDrain = false;
 			clearStalledTimer();
 			armTimer();
@@ -2236,8 +2318,9 @@ export function createRelay({
 		});
 		res.on("close", () => {
 			if (over) return;
+			const shouldReset = !upstreamEnded;
 			done();
-			if (!program.ws.closed) program.send(TYPE.reset, id);
+			if (shouldReset && !program.ws.closed) program.send(TYPE.reset, id);
 		});
 		program.send(
 			TYPE.head,
@@ -2268,10 +2351,10 @@ export function createRelay({
 				id,
 				slices,
 				offset: 0,
-				isOver: () => over,
+				isOver: () => over || upstreamEnded,
 				onDrained: () => {
 					uploadEntry = null;
-					if (over) return;
+					if (over || upstreamEnded) return;
 					if (reqEnded) {
 						if (!program.ws.closed) program.send(TYPE.end, id);
 					} else if (reqPaused) {
@@ -2283,7 +2366,7 @@ export function createRelay({
 			program.uploadQueue.push(uploadEntry);
 		};
 		req.on("data", (chunk) => {
-			if (over) return;
+			if (over || upstreamEnded) return;
 			received += chunk.length;
 			if (received > boundedMaxBodyBytes) return fail(413, text.tooLarge, text.tooLargeLead);
 			const slices = [];
@@ -2296,7 +2379,7 @@ export function createRelay({
 					return queueSlices(slices.slice(i));
 				}
 				const room = program.send(TYPE.body, id, slice);
-				if (over || program.ws.closed) return;
+				if (over || upstreamEnded || program.ws.closed) return;
 				if (!room || (program.ws.needsDrain && program.ws.queuedBytes >= uploadHighWater)) {
 					const rest = slices.slice(i + 1);
 					if (rest.length > 0) return queueSlices(rest);
@@ -2307,10 +2390,10 @@ export function createRelay({
 							id,
 							slices: [],
 							offset: 0,
-							isOver: () => over,
+							isOver: () => over || upstreamEnded,
 							onDrained: () => {
 								uploadEntry = null;
-								if (over) return;
+								if (over || upstreamEnded) return;
 								if (reqEnded) {
 									if (!program.ws.closed) program.send(TYPE.end, id);
 								} else if (reqPaused) {
@@ -2327,7 +2410,7 @@ export function createRelay({
 		});
 		req.on("end", () => {
 			reqEnded = true;
-			if (!over && !uploadEntry && !program.ws.closed) program.send(TYPE.end, id);
+			if (!over && !upstreamEnded && !uploadEntry && !program.ws.closed) program.send(TYPE.end, id);
 		});
 	}
 
@@ -2556,32 +2639,30 @@ export function createRelay({
 				program.wsStreams.add(wsTracker);
 				visitorWs.onMessage = (message, opcode) => {
 					if (over || visitorClosed || program.ws.closed) return;
-					const frame = Buffer.allocUnsafe(1 + message.length);
-					frame[0] = opcode;
-					message.copy(frame, 1);
+					const wireBytes = 1 + message.length;
 					if (wsUploadEntry || program.uploadQueue.length > 0) {
-						if (wsPendingBytes + frame.length > maxWsQueuedBytes) {
+						if (wsPendingBytes + wireBytes > maxWsQueuedBytes) {
 							dropSlowVisitor(1008, "slow consumer");
 							return;
 						}
-						wsPendingBytes += frame.length;
-						queueFrame(frame);
+						wsPendingBytes += wireBytes;
+						queueFrame({ opcode, data: message });
 						return;
 					}
-					if (program.ws.needsDrain && program.ws.queuedBytes + frame.length > uploadHighWater) {
-						if (wsPendingBytes + frame.length > maxWsQueuedBytes) {
+					if (program.ws.needsDrain && program.ws.queuedBytes + wireBytes > uploadHighWater) {
+						if (wsPendingBytes + wireBytes > maxWsQueuedBytes) {
 							dropSlowVisitor(1008, "slow consumer");
 							return;
 						}
-						wsPendingBytes += frame.length;
-						queueFrame(frame);
+						wsPendingBytes += wireBytes;
+						queueFrame({ opcode, data: message });
 						return;
 					}
-					if (program.ws.queuedBytes + frame.length + 19 > maxQueuedBytes) {
+					if (program.ws.queuedBytes + wireBytes + 19 > maxQueuedBytes) {
 						closeBoth(1009, "message too large");
 						return;
 					}
-					const room = program.send(TYPE.wsData, id, frame);
+					const room = program.send(TYPE.wsData, id, message, opcode);
 					if (over || program.ws.closed) return;
 					if (!room || (program.ws.needsDrain && program.ws.queuedBytes >= uploadHighWater)) queueFrame(null);
 				};
@@ -2712,22 +2793,29 @@ export function createRelay({
 			let matchedToken = null;
 			let info = null;
 			let lockedAuthMode = program?.authMode ?? "password";
-			for (const token of tokens) {
-				const found = await sessionLookup(site.lookupKey, token);
-				if (socket.destroyed) return;
-				if (found.open) {
-					matchedToken = token;
-					info = found;
-					if (program) program.authMode = found.authMode;
-					break;
-				}
-				if (found.authMode) lockedAuthMode = found.authMode;
-			}
-			if (!info && program?.authMode === "public") {
+			if (program?.authMode === "public") {
 				const found = await sessionLookup(site.lookupKey, null);
 				if (socket.destroyed) return;
-				if (found.open) info = found;
-				else lockedAuthMode = found.authMode;
+				if (found.open) {
+					info = found;
+					program.authMode = found.authMode;
+				} else if (found.authMode) {
+					lockedAuthMode = found.authMode;
+					program.authMode = found.authMode;
+				}
+			}
+			if (!info) {
+				for (const token of tokens) {
+					const found = await sessionLookup(site.lookupKey, token);
+					if (socket.destroyed) return;
+					if (found.open) {
+						matchedToken = found.authMode === "public" ? null : token;
+						info = found;
+						if (program) program.authMode = found.authMode;
+						break;
+					}
+					if (found.authMode) lockedAuthMode = found.authMode;
+				}
 			}
 			if (!originPresent) {
 				const allowedAbsentOrigin = info?.open && info.authMode === "public" && !req.headers.cookie;

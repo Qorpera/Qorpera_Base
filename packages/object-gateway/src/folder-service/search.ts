@@ -1,85 +1,73 @@
 import { setImmediate as nextTurn } from "node:timers/promises";
 import type { CoreReceipt } from "./core.ts";
-import { ObjectIntegrityError, ObjectMissingError } from "./objects.ts";
+import { ObjectIntegrityError, ObjectMissingError, type ReadPriority } from "./objects.ts";
 import type { SearchCursor, SearchRequest } from "./protocol.ts";
 import { compilePattern, foldText } from "./regex.ts";
-import { byteOrder, type TreeEntry, type ViewTree } from "./view-tree.ts";
+import { type TreeEntry, treeOrder, type ViewTree } from "./view-tree.ts";
 
-/**
- * A run's search over its own view (F3 `company_search`; deploy/first-node/RUNTIME-FOLDER-SERVICE.md, "Server-side
- * search"). The founder's "Light threads" decision (2 October 2026) gives a chat turn no shell: an agent searches the
- * company folder here, on its node, with the view its run opened, so a folder shared with only some agents is
- * searched exactly for them.
- *
- * Text (or, version 2, a regular expression: regex.ts) in the lines of text files, or in the names of files, folders
- * and links, in the order a machine lists them; version 2 also finds names by glob alone, counts each file's matching
- * lines instead of showing them (`filesOnly`), and shows lines around each hit (`context`). A link is found by its name
- * only, never by its target, and never walked through (protocol 4; below it the search leaves links out).
- * One call is one page of the search: it answers when its hits fill the answer, when it has drawn on as many paths as
- * one answer carries, or after about two seconds of work, with where to go on. There is no end the search stops at.
- * The node's event loop serves every machine on the node, so a page gives it a turn every few milliseconds, and no
- * step of a page (a glob, a line, a regular expression) costs more than linear time.
- *
- * Every path an answer drew on is in its `reads`, with its receipt: each folder whose names were looked through, each
- * file whose bytes were read (binary ones too: that they are binary was read from them), and each entry whose name is
- * a hit. A folder shown only because it holds readable paths (no version of its own) is never a name hit. The run
- * releases them with the run actor under the hash of the text it shows, before the model sees it. `next` names a path
- * the page did not draw on: a client never shows it (the run seals it).
- */
+export { treeOrder };
 
-/** About how long one call works before it answers with where to go on. */
 export const SEARCH_SLICE_MS = 2_000;
-/** How long a page works before it gives the node's event loop a turn. */
 const TURN_MS = 10;
-/** The JSON a version 1 page's hits may take: its runtime showed them in one tool result of 8 KiB. */
 const HITS_BYTES = 6 * 1024;
-/** What a version 2 page's hits may show, measured as the run shows them (each line's path, number and text, context
- * lines too; each file's path and count): about one tool result of 32 KiB, less its envelope and escaping. */
 export const SHOWN_BYTES = 26 * 1024;
-/** A hit's text, and a context line's: the line around its first match, or a context line's start. */
 const HIT_CHARS = 200;
-/** Paths one answer draws on at most, by count and by their encoded size: the answer always fits one frame (2 MiB),
- * however long the paths. */
 const READS_PER_ANSWER = 4_000;
 const READS_BYTES = 1024 * 1024;
-/** A file with a NUL byte in its first this many bytes is binary: it is not searched. */
 const BINARY_PROBE = 8 * 1024;
-/** Bytes read from a file at a time. A line longer than LONGEST_LINE is searched as it comes, a stretch at a time,
- * keeping the query's length of its end so a match across two stretches is found; its number stays one line. */
 const PIECE_BYTES = 4 * 1024 * 1024;
 const LONGEST_LINE = 1024 * 1024;
-/** A regular expression reads smaller pieces: V8's linear engine runs a piece in one step, about 20 ms a MiB. It sees
- * whole lines only, so it never judges `$`, `^` or `\b` at a stretch's end: a line of more than LONGEST_LINE bytes (its
- * newline not counted) is not searched by it, however the pieces fall, and the page counts such lines (`longLines`),
- * so the run says so. */
 const REGEX_PIECE_BYTES = 256 * 1024;
-/** Files whose first piece is asked for ahead of the one being searched. */
 const AHEAD = 8;
+
+const authorityBytesCache = new WeakMap<CoreReceipt, number>();
+
+function isPlainAscii(text: string): boolean {
+	for (let i = 0; i < text.length; i++) {
+		const code = text.charCodeAt(i);
+		if (code < 0x20 || code > 0x7e || code === 0x22 || code === 0x5c) return false;
+	}
+	return true;
+}
+
+function jsonInnerBytes(text: string): number {
+	return isPlainAscii(text) ? text.length : Buffer.byteLength(JSON.stringify(text)) - 2;
+}
+
+function authorityExtraBytes(authority: CoreReceipt | undefined): number {
+	if (authority === undefined) return 0;
+	let cached = authorityBytesCache.get(authority);
+	if (cached === undefined) {
+		cached = 13 + Buffer.byteLength(JSON.stringify(authority));
+		authorityBytesCache.set(authority, cached);
+	}
+	return cached;
+}
+
+export function readEncodedBytes(entry: TreeEntry): number {
+	if (entry.version === "") return 0;
+	return (
+		34 +
+		jsonInnerBytes(entry.path) +
+		entry.kind.length +
+		jsonInnerBytes(entry.version) +
+		authorityExtraBytes(entry.authority)
+	);
+}
 
 export interface SearchHit {
 	readonly path: string;
 	readonly kind: "file" | "folder" | "symlink";
-	/** The line's number, from 1; 0 for a name. */
 	readonly line: number;
-	/** The line around its match; empty for a name (the path is the hit). */
 	readonly text: string;
-	/** The version searched, and the byte its line starts at (0 for a name): where to go on from this hit, should the
-	 * run show only the hits before it. */
 	readonly version: string;
 	readonly offset: number;
-	/** A link's target, as written (a name hit on a link). */
 	readonly target?: string;
-	/** Version 2 with `context`: the lines just before the hit (none shown before, none another hit's), and those just
-	 * after it up to the next hit, each cut to its first 200 characters; `from` is the byte the first line before starts
-	 * at, where to go on from to show this hit with them. */
 	readonly before?: readonly string[];
 	readonly after?: readonly string[];
 	readonly from?: number;
 }
 
-/** Version 2 with `filesOnly`: a file with a match, and how many of its lines match, from where this page began in it;
- * `partial`: the page ended inside the file, and the next page counts on from there. A page that began inside a file
- * gives it an entry at its end even with no match there (count 0), so the run can close the count it carried. */
 export interface SearchFile {
 	readonly path: string;
 	readonly version: string;
@@ -96,15 +84,10 @@ export interface SearchRead {
 
 export interface SearchAnswer {
 	readonly hits: readonly SearchHit[];
-	/** Version 2 only: the files a `filesOnly` page counted (empty otherwise). */
 	readonly files?: readonly SearchFile[];
-	/** Files whose text this call searched (in full or from where the last call left them). */
 	readonly searched: number;
-	/** Binary files passed over. */
 	readonly binary: number;
-	/** Files passed over because their bytes are missing from the storage server or fail their check (logged). */
 	readonly unreadable: number;
-	/** Version 2 only: lines over LONGEST_LINE a regular expression did not search (REGEX_PIECE_BYTES). */
 	readonly longLines?: number;
 	readonly reads: readonly SearchRead[];
 	readonly next: SearchCursor | null;
@@ -112,42 +95,18 @@ export interface SearchAnswer {
 
 export interface SearchSource {
 	readonly tree: ViewTree;
-	/** Links are found (protocol 4); otherwise they are left out. */
 	readonly links?: boolean;
-	/** Up to `length` bytes of a file's version from `offset`. */
-	read(entry: TreeEntry, offset: number, length: number): Promise<Buffer>;
+	read(entry: TreeEntry, offset: number, length: number, priority?: ReadPriority): Promise<Buffer>;
 	readonly now: () => number;
-	/** Throws once the view may no longer be served (closed, or past its confirmed lease): checked at every turn. */
 	readonly serving?: () => void;
 	readonly log?: (line: string) => void;
 	readonly sliceMs?: number;
-	/** Bytes read at a time, and the length past which a line is searched in stretches (tests make them small). */
 	readonly pieceBytes?: number;
 	readonly longestLine?: number;
 }
 
 const SURROGATE = /[\uD800-\uDFFF]/;
 
-/** Depth-first order of two paths: name by name, a folder before what it holds. */
-export function treeOrder(a: string, b: string): number {
-	if (a === b) return 0;
-	let ai = 0;
-	let bi = 0;
-	for (;;) {
-		const aSlash = a.indexOf("/", ai);
-		const bSlash = b.indexOf("/", bi);
-		const aEnd = aSlash < 0 ? a.length : aSlash;
-		const bEnd = bSlash < 0 ? b.length : bSlash;
-		const order = byteOrder(a.slice(ai, aEnd), b.slice(bi, bEnd));
-		if (order !== 0) return order;
-		if (aSlash < 0 || bSlash < 0) return aSlash < 0 ? (bSlash < 0 ? 0 : -1) : 1;
-		ai = aSlash + 1;
-		bi = bSlash + 1;
-	}
-}
-
-/** A compiled glob: its '/'-separated parts, each a name pattern (code points) or `**` (any number of folders). A
- * glob without '/' is matched against a path's name alone. */
 interface SingleGlob {
 	readonly parts: readonly (readonly string[] | "**")[];
 	readonly nameOnly: boolean;
@@ -203,8 +162,6 @@ export function compileGlob(glob: string): Glob {
 	return { includes, excludes };
 }
 
-/** One name against one pattern: `*` any run of characters (a `**` inside a name is the same), `?` any one, the rest
- * literal. The two-pointer walk with one place to go back to: at most name × pattern steps, never exponential. */
 function nameMatches(pattern: readonly string[], name: readonly string[]): boolean {
 	let p = 0;
 	let n = 0;
@@ -226,8 +183,6 @@ function nameMatches(pattern: readonly string[], name: readonly string[]): boole
 	return p === pattern.length;
 }
 
-/** A path (relative to the search) against a glob: the same walk over the path's names, `**` standing for any run of
- * them. */
 function singleGlobMatches(glob: SingleGlob, path: string): boolean {
 	if (glob.nameOnly) {
 		const slash = path.lastIndexOf("/");
@@ -266,14 +221,10 @@ export function globMatches(glob: Glob, path: string): boolean {
 	return !glob.excludes.some((g) => singleGlobMatches(g, path));
 }
 
-/** What a hit shows, as the run lays it out (`path:line: text`, a context line `path-line- text`, a name as its path,
- * a link as `path -> "target"`, a file as `path: count`), in bytes: the measure of a version 2 page. */
 function shownLine(path: string, line: number, text: string): number {
 	return Buffer.byteLength(path) + String(line).length + Buffer.byteLength(text) + 4;
 }
 
-/** A line of a file in hand, as a context line shows it: its first HIT_CHARS characters, control characters as
- * spaces. */
 function contextText(bytes: Buffer): string {
 	const chars = Array.from(
 		bytes
@@ -284,17 +235,12 @@ function contextText(bytes: Buffer): string {
 	return chars.length <= HIT_CHARS ? chars.join("") : `${chars.slice(0, HIT_CHARS).join("")}…`;
 }
 
-/** A line not yet shown, kept as context for the next hit: its text and the byte it starts at. */
 interface ContextLine {
 	readonly text: string;
 	readonly start: number;
 }
 
-/** One page of the search. Throws what reading a file threw, except a file whose bytes are missing or fail their
- * check, which is passed over (not read) and logged; a pattern that is not one this search runs is a
- * SearchPatternError (regex.ts). */
 export async function searchView(source: SearchSource, request: SearchRequest): Promise<SearchAnswer> {
-	// Version 1 has none of version 2's parts, whatever else the request holds.
 	const v2 = request.version === 2;
 	const regex = v2 && request.regex;
 	const filesOnly = v2 && request.filesOnly;
@@ -313,7 +259,6 @@ export async function searchView(source: SearchSource, request: SearchRequest): 
 	let longLines = 0;
 	let examined = 0;
 	let turnAt = performance.now();
-	/** Gives the event loop a turn once this page has worked TURN_MS, and stops if the view may no longer be served. */
 	const turn = async (): Promise<void> => {
 		if (performance.now() - turnAt < TURN_MS) return;
 		await nextTurn();
@@ -322,7 +267,6 @@ export async function searchView(source: SearchSource, request: SearchRequest): 
 	};
 	const glob = request.glob === null ? undefined : compileGlob(request.glob);
 	const fold = (text: string): string => (request.caseSensitive ? text : foldText(text));
-	/** Where the first match in folded text starts, or -1; a find (no query) matches every name. */
 	const query = request.query;
 	let find: (folded: string) => number = () => 0;
 	if (query !== null && regex) {
@@ -346,8 +290,6 @@ export async function searchView(source: SearchSource, request: SearchRequest): 
 		if (queryBytes !== undefined) return chunk.indexOf(queryBytes) >= 0;
 		return find(fold(chunk.toString("utf8"))) >= 0;
 	};
-	/** Bytes of a long line's end kept for a match across two stretches: the query's longest UTF-8 form (a regular
-	 * expression searches no long line). */
 	const overlap = Buffer.byteLength(query ?? "") * 3 + 4;
 	const budget = v2 ? SHOWN_BYTES : HITS_BYTES;
 	const matchesGlob = (entry: TreeEntry): boolean => {
@@ -356,24 +298,21 @@ export async function searchView(source: SearchSource, request: SearchRequest): 
 		return globMatches(glob, request.path === "" ? entry.path : entry.path.slice(request.path.length + 1));
 	};
 	const read = (entry: TreeEntry): void => {
-		if (entry.version === "") return; // the root, or a folder shown only because it holds readable paths
-		const drawn: SearchRead = {
+		if (entry.version === "") return;
+		reads.push({
 			path: entry.path,
 			kind: entry.kind,
 			version: entry.version,
 			...(entry.authority === undefined ? {} : { authority: entry.authority }),
-		};
-		reads.push(drawn);
-		readBytes += Buffer.byteLength(JSON.stringify(drawn));
+		});
+		readBytes += readEncodedBytes(entry);
 	};
-	/** Adds a hit, or says the answer is full. */
 	const hit = (shown: SearchHit): boolean => {
 		const bytes = v2
 			? shown.line === 0
 				? Buffer.byteLength(shown.path) +
 					(shown.target === undefined ? 2 : Buffer.byteLength(JSON.stringify(shown.target)) + 6)
 				: shownLine(shown.path, shown.line, shown.text) +
-					// With context, its lines before, and a `--` between hits whose lines do not join.
 					(shown.before === undefined
 						? 0
 						: shown.before.reduce((sum, text) => sum + shownLine(shown.path, shown.line, text), 3))
@@ -395,8 +334,6 @@ export async function searchView(source: SearchSource, request: SearchRequest): 
 		});
 	const nameFound = (entry: TreeEntry, globMatched: boolean): boolean =>
 		globMatched && find(fold(entry.path.slice(entry.path.lastIndexOf("/") + 1))) >= 0;
-	/** A page, only while the view may still be served: a view that closed, or whose lease lapsed, while the page's last
-	 * read was awaited gets no hits. */
 	const answer = (next: SearchCursor | null): SearchAnswer => {
 		source.serving?.();
 		return v2
@@ -410,14 +347,21 @@ export async function searchView(source: SearchSource, request: SearchRequest): 
 		line,
 	});
 
-	// The walk, from where the last call left it (straight there, not past what came before), with the next files'
-	// first pieces asked for ahead.
 	const after = request.after;
 	const walk = source.tree.walk(request.path, after?.path);
 	const ahead: { readonly entry: TreeEntry; readonly globMatched: boolean; readonly isText: boolean }[] = [];
 	let exhausted = false;
+	const nearStop = (): boolean =>
+		examined > 0 &&
+		(reads.length >= READS_PER_ANSWER ||
+			readBytes >= READS_BYTES ||
+			source.now() >= deadline ||
+			(hits.length > 0 && hitBytes >= budget) ||
+			(filesOnly && hitBytes >= budget));
 	const pull = () => {
-		while (!exhausted && ahead.length <= AHEAD) {
+		const stop = nearStop();
+		const limit = stop ? 1 : Math.min(AHEAD + 1, searched + 1);
+		while (!exhausted && ahead.length < limit) {
 			const next = walk.next();
 			if (next.done) {
 				exhausted = true;
@@ -427,9 +371,8 @@ export async function searchView(source: SearchSource, request: SearchRequest): 
 			const globMatched = matchesGlob(entry);
 			const isText = !request.namesOnly && entry.kind === "file" && entry.bytes > 0 && globMatched;
 			ahead.push({ entry, globMatched, isText });
-			// Only to warm the node's memory: what this read brings is read again, checked, when its turn comes.
-			if (isText && !(after && entry.path === after.path))
-				void source.read(entry, 0, pieceBytes).catch(() => undefined);
+			if (!stop && ahead.length > 1 && isText && !(after && entry.path === after.path))
+				void source.read(entry, 0, pieceBytes, "bulk").catch(() => undefined);
 		}
 		return ahead.shift();
 	};
@@ -437,10 +380,7 @@ export async function searchView(source: SearchSource, request: SearchRequest): 
 	for (let item = pull(); item; item = pull()) {
 		const { entry, globMatched, isText } = item;
 		await turn();
-		// A link below protocol 4 is not there: never drawn on, nor where a page goes on from.
 		if (entry.kind === "symlink" && !source.links) continue;
-		// A page ends once it has moved the search on: never before its first entry. A files-only page ends before a
-		// file whose line it might not have room for.
 		if (
 			examined > 0 &&
 			(reads.length >= READS_PER_ANSWER ||
@@ -451,9 +391,7 @@ export async function searchView(source: SearchSource, request: SearchRequest): 
 			return answer(at(entry));
 		examined++;
 		if (entry.kind === "folder") {
-			// Its names are looked through (to walk it, and for name hits beneath it).
 			read(entry);
-			// A folder with a version of its own is a name hit (its read is the one above).
 			if (request.namesOnly && entry.path !== request.path && entry.version !== "" && nameFound(entry, globMatched))
 				if (!nameHit(entry)) return answer(at(entry));
 			continue;
@@ -461,59 +399,41 @@ export async function searchView(source: SearchSource, request: SearchRequest): 
 		if (request.namesOnly) {
 			if (nameFound(entry, globMatched)) {
 				if (!nameHit(entry)) return answer(at(entry));
-				// The name is shown: the entry is read.
 				read(entry);
 			}
 			continue;
 		}
 		if (!isText) continue;
 		const resume = after && entry.path === after.path && entry.version === after.version ? after : undefined;
-		/** The next byte to read; the number of whole lines before the line in hand, and where that line starts. */
 		let offset = resume?.offset ?? 0;
 		let line = resume?.line ?? 0;
 		let lineStart = offset;
-		/** Where a page that ends inside this file must go on from to have moved the search on: past the byte it began
-		 * at in it, when the file is the page's first entry. A page out of time goes on reading until it may stop there
-		 * with the lines before the next hit kept (`here`). */
 		const floor = examined === 1 ? offset : -1;
-		/** Files only: the page began inside this file, so its count goes on one a page before it gave. */
 		const continued = resume !== undefined && (resume.offset > 0 || resume.line > 0);
-		/** The line in hand: its bytes not yet searched (all of it, or for a long line the stretch's end kept for a
-		 * match across stretches), and whether it is long (searched in stretches) or already has its hit. */
 		let carry: Buffer = Buffer.alloc(0);
 		let long = false;
 		let lineHit = false;
-		/** The line in hand is too long for a regular expression: read to its end, not searched (and counted). */
 		let unsearched = false;
-		/** A pattern's line, whole in hand: one longer than LONGEST_LINE is not searched. */
 		const tooLong = (lineBytes: Buffer): void => {
 			if (!regex || unsearched || lineBytes.byteLength <= longestLine) return;
 			unsearched = true;
 			longLines++;
 		};
-		/** A long line's start, as a context line shows it. */
 		let head = "";
 		let started = false;
 		let skipped = false;
-		/** Files only: lines with a match, from where this page began in the file. */
 		let count = 0;
-		/** Context: the lines not yet shown just before the line in hand (at most `context`), and the last hit while it
-		 * still takes lines after it. */
 		let ring: ContextLine[] = [];
 		let open: { readonly path: string; readonly after: string[] } | undefined;
 		let wanted = 0;
-		/** Where to go on from to search the line in hand with the lines before it a hit would show: never at or before
-		 * the floor (a page that ends at a hit has a hit before it, after which those lines start). */
 		const here = (): SearchCursor => {
 			const first = ring[0];
 			return first ? at(entry, first.start, line - ring.length) : at(entry, lineStart, line);
 		};
-		/** A page that ends inside the file: a files-only page says what it counted so far. */
 		const cut = (cursor: SearchCursor): SearchAnswer => {
 			if (count > 0) files.push({ path: entry.path, version: entry.version, count, partial: true });
 			return answer(cursor);
 		};
-		/** A line of the file ended that is not a hit: a line after the last hit, or one to show before the next. */
 		const ended = (textOf: () => string): void => {
 			if (context === 0) return;
 			if (open && wanted > 0) {
@@ -526,9 +446,7 @@ export async function searchView(source: SearchSource, request: SearchRequest): 
 			ring.push({ text: textOf(), start: lineStart });
 			if (ring.length > context) ring.shift();
 		};
-		/** Searches a stretch of the line in hand; false when the answer is full (the page ends at this line). */
 		const stretch = (bytes: Buffer): boolean => {
-			// An empty line holds no text, but a pattern may match it (`^$`).
 			if (lineHit || unsearched || (bytes.byteLength === 0 && !regex)) return true;
 			const textLine = bytes.toString("utf8");
 			const found = find(fold(textLine));
@@ -560,8 +478,7 @@ export async function searchView(source: SearchSource, request: SearchRequest): 
 		for (;;) {
 			let piece: Buffer;
 			try {
-				piece = await source.read(entry, offset, pieceBytes);
-				// The view may have closed, or its lease lapsed, while the read was awaited.
+				piece = await source.read(entry, offset, pieceBytes, "interactive");
 				source.serving?.();
 			} catch (error) {
 				if (error instanceof ObjectIntegrityError || error instanceof ObjectMissingError) {
@@ -584,13 +501,10 @@ export async function searchView(source: SearchSource, request: SearchRequest): 
 			const end = offset + piece.byteLength;
 			const last = end >= entry.bytes || piece.byteLength === 0;
 			const bytes = carry.byteLength === 0 ? piece : Buffer.concat([carry, piece]);
-			// `bytes` starts `carry` bytes before `offset`; its whole lines end at its last newline.
 			const base = offset - carry.byteLength;
 			const cutAt = bytes.lastIndexOf(0x0a) + 1;
-			// Most stretches hold no match: those only count their lines (and keep their last lines as context).
 			const whole = bytes.subarray(0, cutAt);
 			if (cutAt > 0 && !lineHit && !long && wanted === 0 && !chunkHasMatch(whole)) {
-				// A pattern's line too long to search is counted here too, though nothing in it matched.
 				let from = 0;
 				for (let newline = whole.indexOf(0x0a); newline >= 0; newline = whole.indexOf(0x0a, from)) {
 					if (regex && newline - from > longestLine) longLines++;
@@ -621,13 +535,11 @@ export async function searchView(source: SearchSource, request: SearchRequest): 
 					lineHit = false;
 					unsearched = false;
 					start = stop + 1;
-					// Many lines with a match in one stretch (a count, or context) take their turns too.
 					if (performance.now() - turnAt >= TURN_MS) await turn();
 				}
 			}
 			const rest = bytes.subarray(cutAt);
 			if (last) {
-				// The last line, with no newline after it.
 				if (rest.byteLength > 0) {
 					tooLong(rest);
 					if (!stretch(rest)) return cut(here());
@@ -636,11 +548,7 @@ export async function searchView(source: SearchSource, request: SearchRequest): 
 				}
 				break;
 			}
-			// A long line, with no newline yet: for text more than LONGEST_LINE - 1 bytes of it, for a pattern more than
-			// LONGEST_LINE (it is then too long, whatever follows).
 			if (rest.byteLength >= longestLine + (regex ? 1 : 0)) {
-				// Searched as it comes up to its last whole character, keeping its end (with a character the piece cut in
-				// two) for a match across stretches; a pattern's, read to its end unsearched.
 				const whole = wholeUtf8(rest);
 				if (!long && context > 0) head = contextText(rest.subarray(0, whole));
 				long = true;
@@ -656,8 +564,6 @@ export async function searchView(source: SearchSource, request: SearchRequest): 
 			} else carry = rest;
 			offset = end;
 			await turn();
-			// Out of time, between lines only: a long line in hand is finished first, so no hit is shown twice, and so are
-			// the lines after the last hit; and only once going on from the lines before the next hit moves the search on.
 			if (!long && cutAt > 0 && wanted === 0 && (ring[0]?.start ?? lineStart) > floor && source.now() >= deadline)
 				return cut(here());
 		}
@@ -670,7 +576,6 @@ export async function searchView(source: SearchSource, request: SearchRequest): 
 	return answer(null);
 }
 
-/** The length of `bytes` up to the end of its last whole UTF-8 character: a character cut at the end is left out. */
 function wholeUtf8(bytes: Buffer): number {
 	let start = bytes.byteLength;
 	while (start > 0 && bytes.byteLength - start < 3 && (bytes[start - 1]! & 0xc0) === 0x80) start--;
@@ -683,8 +588,6 @@ function wholeUtf8(bytes: Buffer): number {
 const CONTROL_CHARS = /[\u0000-\u0008\u000a-\u001f\u007f]/g;
 const NON_ASCII = /[^\x00-\x7f]/;
 
-/** A line as a hit shows it: around its first match, at most HIT_CHARS long, control characters as spaces. `found` is
- * the match's index in the folded line, placed back on the line's own characters. */
 function around(line: string, found: number, caseSensitive: boolean): string {
 	if (line.length <= HIT_CHARS) return line.replace(CONTROL_CHARS, " ");
 	// WHY: avoid 1M-element Array.from() allocations on long minified lines under --jitless while matching codepoint slicing.

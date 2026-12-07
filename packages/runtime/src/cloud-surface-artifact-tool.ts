@@ -1,22 +1,14 @@
 import { createHash } from "node:crypto";
 import { APP_ICONS_FOLDER } from "@qorpera/cloud-client/app-icons";
 import {
-	CLOUD_CODING_COMMAND_PAGE_BYTES,
-	type CloudCodingCommandReceipt,
-	isSurfaceOptionGroupKey,
-	isUuid,
 	type JsonValue,
-	parseCloudCodingCommandRead,
-	parseCloudCodingCommandReceipt,
 	type StudioBinaryRef,
 	SURFACE_LAYOUT_PATH,
 	SURFACE_MAX_CHANGE_SUMMARY_CHARS,
 	SURFACE_MAX_CHANGE_TITLE_CHARS,
 	SURFACE_MAX_OPTION_GROUP_TITLE_CHARS,
 } from "@qorpera/contracts";
-import { cloudControlPause } from "./cloud-control-errors.ts";
 import { FolderImageRefusal, type FolderImageView, folderImageView, oneImageAtATime } from "./cloud-folder-images.ts";
-import { cloudToolRequest } from "./cloud-native-tool-authority.ts";
 import {
 	type CloudNativeTool,
 	CloudToolArgumentRefusal,
@@ -27,6 +19,12 @@ import {
 } from "./cloud-native-tool-boundary.ts";
 import type { CloudRuntimeToolOperation } from "./cloud-runtime-observability.ts";
 import type { StudioChatGptVoiceMachine } from "./cloud-studio-voice-recorder.ts";
+import {
+	parseSurfaceChangeMetaArgs,
+	resolveChangeTitleAndSummary,
+	runStudioCodingCommand,
+	shellQuote,
+} from "./cloud-surface-shared.ts";
 import type { SurfacePatchSessionTracker, SurfacePatchToolPort } from "./cloud-surface-tools.ts";
 
 export const STUDIO_STAGE_ARTIFACT_SCHEMA = "qorpera.studio-surface-artifact/v1";
@@ -37,7 +35,6 @@ const MAX_ARTIFACT_PATH_CHARS = 256;
 const MAX_SOURCE_PATH_CHARS = 512;
 const MAX_BASE64_BYTES = Math.ceil(MAX_STUDIO_ARTIFACT_BINARY_BYTES / 3) * 4 + 128;
 const READ_TIMEOUT_MS = 30_000;
-const CANCEL_ON_ABORT_MS = 5_000;
 const CONTROL_CHAR = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
 const ARTIFACT_PAYLOAD = /^QORPERA_ART:([1-9][0-9]{0,7}):([0-9a-f]{64}):\n([A-Za-z0-9+/]*={0,2})$/;
 
@@ -149,10 +146,6 @@ function defaultArtifactTitleAndSummary(
 		title: (stem ? `Add ${stem}` : "Add artifact").slice(0, SURFACE_MAX_CHANGE_TITLE_CHARS),
 		summary: "Staged artifact in Preview.",
 	};
-}
-
-function shellQuote(value: string): string {
-	return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
 function fileExt(path: string): string {
@@ -323,107 +316,21 @@ async function readFileFromCodingMachine(options: {
 	readonly pollMs: number;
 }): Promise<Buffer> {
 	const { machine, sourcePath, maxBytes, callId, context, pollMs } = options;
-	const { scope, identity, operations, gateway } = machine;
-	const target = { schema: "qorpera.coding-command-target/v1", ...scope };
-	const key = `studio-art:${createHash("sha256").update(`${identity.runId}:${callId}:${sourcePath}`).digest("hex").slice(0, 28)}`;
+	const key = `studio-art:${createHash("sha256").update(`${machine.identity.runId}:${callId}:${sourcePath}`).digest("hex").slice(0, 28)}`;
 	const command = `if [ -x /usr/bin/node ]; then NODE_BIN=/usr/bin/node; else NODE_BIN=node; fi; NODE_OPTIONS= "$NODE_BIN" -e ${shellQuote(READ_ARTIFACT_SCRIPT)} -- ${maxBytes} ${shellQuote(sourcePath)} 2>/dev/null`;
-
-	const checkedReceipt = (value: unknown, commandId: string, inputSha256?: string): CloudCodingCommandReceipt => {
-		const receipt = parseCloudCodingCommandReceipt(value);
-		if (
-			receipt.workerId !== scope.workerId ||
-			receipt.commandId !== commandId ||
-			(inputSha256 !== undefined && receipt.inputSha256 !== inputSha256)
-		) {
-			throw new Error("Coding command result differs");
-		}
-		return receipt;
-	};
-
-	const cancelOnAbort = async (commandId: string): Promise<void> => {
-		const controller = new AbortController();
-		const timer = setTimeout(() => controller.abort(), CANCEL_ON_ABORT_MS);
-		timer.unref?.();
-		try {
-			await gateway.cancel(scope, commandId, controller.signal);
-		} catch {
-			return;
-		} finally {
-			clearTimeout(timer);
-		}
-	};
-
-	const childObservation = context.observation?.child("coding_run_command");
-	let startedRunningId: string | null = null;
-	let startContent: { kind: string; value?: unknown };
-	try {
-		startContent = await operations.execute({
-			operation: {
-				tool: "coding_run_command",
-				toolVersion: "v1",
-				logicalOperationKey: key,
-				arguments: { operationKey: key, command, timeoutMs: READ_TIMEOUT_MS },
-				target,
-				requiresCompanyRevision: false,
-			},
-			authorize: (_operation, admitted, authSignal) => gateway.authorize(scope, admitted, authSignal),
-			perform: async (_operation, effect) => {
-				const started = checkedReceipt(
-					await gateway.start(
-						scope,
-						{
-							commandId: effect.receiptId,
-							inputSha256: effect.inputSha256,
-							command,
-							timeoutMs: READ_TIMEOUT_MS,
-						},
-						effect.signal,
-					),
-					effect.receiptId,
-					effect.inputSha256,
-				);
-				if (started.state === "running") startedRunningId = started.commandId;
-				return { content: { kind: "json", value: started as unknown as JsonValue } };
-			},
-			signal: context.signal,
-			...(childObservation ? { observation: childObservation } : {}),
-		});
-	} catch (error) {
-		if (context.signal.aborted && startedRunningId !== null) await cancelOnAbort(startedRunningId);
-		throw error;
-	}
-	if (startContent.kind !== "json") throw new Error("Coding command result differs");
-	let current = parseCloudCodingCommandReceipt(startContent.value);
-
-	const readReceipt = async (commandId: string, offset: number, limit: number): Promise<CloudCodingCommandReceipt> => {
-		const parsed = parseCloudCodingCommandRead({ commandId, offset, limit });
-		return checkedReceipt(
-			await cloudToolRequest((requestSignal) => gateway.read(scope, parsed, requestSignal), context.signal),
-			commandId,
-		);
-	};
-
-	const deadline = Date.now() + READ_TIMEOUT_MS + 5_000;
-	let delay = pollMs;
-	while (current.state === "running") {
-		if (context.signal.aborted) {
-			await cancelOnAbort(current.commandId);
-			context.signal.throwIfAborted();
-		}
-		const remaining = deadline - Date.now();
-		if (remaining <= 0) {
-			await cancelOnAbort(current.commandId);
-			throw new CloudToolRefusal("ARTIFACT_TIMEOUT: reading the artifact from the coding machine timed out.");
-		}
-		try {
-			await cloudControlPause(Math.min(delay, remaining), context.signal);
-		} catch (error) {
-			if (context.signal.aborted) await cancelOnAbort(current.commandId);
-			throw error;
-		}
-		delay = Math.min(1000, Math.max(pollMs, Math.round(delay * 1.5)));
-		current = await readReceipt(current.commandId, current.log.totalBytes, 4);
-	}
+	const current = await runStudioCodingCommand({
+		machine,
+		key,
+		command,
+		timeoutMs: READ_TIMEOUT_MS,
+		maxOutputBytes: MAX_BASE64_BYTES,
+		context,
+		pollMs,
+		timeoutRefusal: "ARTIFACT_TIMEOUT: reading the artifact from the coding machine timed out.",
+		tooLargeRefusal: "ARTIFACT_TOO_LARGE: artifact output exceeded transfer limit.",
+		incompleteOutputRefusal: "ARTIFACT_UNAVAILABLE: artifact output could not be read completely.",
+		skipOutputWhenFailed: true,
+	});
 
 	if (current.state === "failed") {
 		if (current.exitCode === 43) {
@@ -450,41 +357,8 @@ async function readFileFromCodingMachine(options: {
 	if (current.state !== "succeeded") {
 		throw new CloudToolRefusal(`ARTIFACT_UNAVAILABLE: reading "${sourcePath}" did not complete (${current.state}).`);
 	}
-	if (current.log.limitReached || current.log.gapBytes !== undefined || current.log.totalBytes > MAX_BASE64_BYTES) {
-		throw new CloudToolRefusal("ARTIFACT_TOO_LARGE: artifact output exceeded transfer limit.");
-	}
 
-	const chunks: string[] = [];
-	let cursor = 0;
-	let collectedBytes = 0;
-	if (current.log.offset === 0 && current.output.length > 0) {
-		chunks.push(current.output);
-		collectedBytes = Buffer.byteLength(current.output, "utf8");
-		cursor = current.log.nextOffset;
-	}
-	const total = current.log.totalBytes;
-	while (cursor < total) {
-		context.signal.throwIfAborted();
-		const page = await readReceipt(
-			current.commandId,
-			cursor,
-			Math.max(4, Math.min(CLOUD_CODING_COMMAND_PAGE_BYTES, total - cursor)),
-		);
-		if (page.log.limitReached || page.log.gapBytes !== undefined || page.log.totalBytes !== total) {
-			throw new CloudToolRefusal("ARTIFACT_UNAVAILABLE: artifact output changed while reading.");
-		}
-		if (page.log.offset !== cursor || page.log.nextOffset <= cursor) {
-			throw new CloudToolRefusal("ARTIFACT_UNAVAILABLE: artifact output could not be read completely.");
-		}
-		collectedBytes += Buffer.byteLength(page.output, "utf8");
-		if (collectedBytes > MAX_BASE64_BYTES) {
-			throw new CloudToolRefusal("ARTIFACT_TOO_LARGE: artifact output exceeded transfer limit.");
-		}
-		chunks.push(page.output);
-		cursor = page.log.nextOffset;
-	}
-
-	const bytes = decodeArtifactOutput(chunks.join(""));
+	const bytes = decodeArtifactOutput(current.output);
 	if (!bytes) {
 		throw new CloudToolRefusal("ARTIFACT_UNREADABLE: artifact transfer payload was invalid or truncated.");
 	}
@@ -492,6 +366,14 @@ async function readFileFromCodingMachine(options: {
 }
 
 export function createStageSurfaceArtifactTool(options: StageSurfaceArtifactToolOptions): CloudNativeTool {
+	interface ResolvedArtifactCall {
+		readonly args: StageArtifactArgs;
+		readonly targetChangeId: string | null;
+		readonly title: string;
+		readonly summary: string;
+	}
+	const parsedCalls = new WeakMap<object, ResolvedArtifactCall>();
+
 	const parseArgs = (value: unknown): StageArtifactArgs => {
 		const allowed = [
 			"sourcePath",
@@ -519,95 +401,22 @@ export function createStageSurfaceArtifactTool(options: StageSurfaceArtifactTool
 		const { sourcePath, ext } = normalizeArtifactSourcePath(rec.sourcePath);
 		const spec = ARTIFACT_FORMATS[ext]!;
 		const destPath = normalizeArtifactDestPath(rec.destPath, options.folderRoot, spec.mediaType);
-		const title =
-			rec.title === undefined
-				? undefined
-				: typeof rec.title === "string" &&
-						rec.title.trim().length > 0 &&
-						rec.title.trim().length <= SURFACE_MAX_CHANGE_TITLE_CHARS
-					? rec.title.trim()
-					: null;
-		if (title === null) {
-			throw new CloudToolArgumentRefusal(`title must be 1..${SURFACE_MAX_CHANGE_TITLE_CHARS} characters`);
-		}
-		const summary =
-			rec.summary === undefined
-				? undefined
-				: typeof rec.summary === "string" &&
-						rec.summary.trim().length > 0 &&
-						rec.summary.trim().length <= SURFACE_MAX_CHANGE_SUMMARY_CHARS
-					? rec.summary.trim()
-					: null;
-		if (summary === null) {
-			throw new CloudToolArgumentRefusal(`summary must be 1..${SURFACE_MAX_CHANGE_SUMMARY_CHARS} characters`);
-		}
-		const changeId =
-			rec.changeId === undefined
-				? undefined
-				: typeof rec.changeId === "string" && isUuid(rec.changeId.trim())
-					? rec.changeId.trim().toLowerCase()
-					: null;
-		if (changeId === null) {
-			throw new CloudToolArgumentRefusal("changeId must be a valid UUID");
-		}
-		const createNew = rec.createNew === undefined ? false : typeof rec.createNew === "boolean" ? rec.createNew : null;
-		if (createNew === null) {
-			throw new CloudToolArgumentRefusal("createNew must be a boolean");
-		}
-		if (changeId && createNew) {
-			throw new CloudToolArgumentRefusal(
-				"Pass either changeId to update an existing change in place or createNew: true to add a separate new change, not both.",
-			);
-		}
-		const optionGroup =
-			rec.optionGroup === undefined
-				? undefined
-				: typeof rec.optionGroup === "string" && isSurfaceOptionGroupKey(rec.optionGroup.trim())
-					? rec.optionGroup.trim()
-					: null;
-		if (optionGroup === null) {
-			throw new CloudToolArgumentRefusal("optionGroup must be a lowercase slug");
-		}
-		const optionGroupTitle =
-			rec.optionGroupTitle === undefined
-				? undefined
-				: typeof rec.optionGroupTitle === "string" &&
-						rec.optionGroupTitle.trim().length > 0 &&
-						rec.optionGroupTitle.trim().length <= SURFACE_MAX_OPTION_GROUP_TITLE_CHARS
-					? rec.optionGroupTitle.trim()
-					: null;
-		if (optionGroupTitle === null) {
-			throw new CloudToolArgumentRefusal(
-				`optionGroupTitle must be 1..${SURFACE_MAX_OPTION_GROUP_TITLE_CHARS} characters`,
-			);
-		}
-		if (optionGroupTitle && !optionGroup) {
-			throw new CloudToolArgumentRefusal("optionGroupTitle requires optionGroup");
-		}
-		return {
-			sourcePath,
-			destPath,
-			ext,
-			spec,
-			...(title !== undefined ? { title } : {}),
-			...(summary !== undefined ? { summary } : {}),
-			...(changeId ? { changeId } : {}),
-			createNew,
-			...(optionGroup ? { optionGroup } : {}),
-			...(optionGroupTitle ? { optionGroupTitle } : {}),
-		};
+		const meta = parseSurfaceChangeMetaArgs(rec);
+		return { sourcePath, destPath, ext, spec, ...meta };
 	};
 
-	const resolveTitleAndSummary = (
-		args: StageArtifactArgs,
-		targetChangeId: string | null,
-	): { readonly title: string; readonly summary: string } => {
-		const existing = targetChangeId ? options.patchTracker?.getChangeMeta(targetChangeId) : undefined;
+	const resolveCall = (value: unknown): ResolvedArtifactCall => {
+		const args = parseArgs(value);
+		const targetChangeId = options.patchTracker
+			? options.patchTracker.resolveTargetChangeId({
+					explicitChangeId: args.changeId ?? null,
+					createNew: args.createNew,
+					optionGroup: args.optionGroup ?? null,
+				})
+			: (args.changeId ?? null);
 		const fallback = defaultArtifactTitleAndSummary(args.destPath, args.ext, args.spec);
-		return {
-			title: args.title ?? existing?.title ?? fallback.title,
-			summary: args.summary ?? existing?.summary ?? fallback.summary,
-		};
+		const { title, summary } = resolveChangeTitleAndSummary(args, targetChangeId, options.patchTracker, fallback);
+		return { args, targetChangeId, title, summary };
 	};
 
 	return {
@@ -673,36 +482,23 @@ export function createStageSurfaceArtifactTool(options: StageSurfaceArtifactTool
 			},
 		},
 		parseArguments(value) {
-			const args = parseArgs(value);
-			const targetChangeId = options.patchTracker
-				? options.patchTracker.resolveTargetChangeId({
-						explicitChangeId: args.changeId ?? null,
-						createNew: args.createNew,
-						optionGroup: args.optionGroup ?? null,
-					})
-				: (args.changeId ?? null);
-			const { title, summary } = resolveTitleAndSummary(args, targetChangeId);
-			return {
-				sourcePath: args.sourcePath,
-				destPath: args.destPath,
-				title,
-				summary,
-				...(targetChangeId ? { changeId: targetChangeId } : {}),
-				...(args.createNew ? { createNew: true } : {}),
-				...(args.optionGroup ? { optionGroup: args.optionGroup } : {}),
-				...(args.optionGroupTitle ? { optionGroupTitle: args.optionGroupTitle } : {}),
+			const resolved = resolveCall(value);
+			const out: Record<string, JsonValue> = {
+				sourcePath: resolved.args.sourcePath,
+				destPath: resolved.args.destPath,
+				title: resolved.title,
+				summary: resolved.summary,
+				...(resolved.targetChangeId ? { changeId: resolved.targetChangeId } : {}),
+				...(resolved.args.createNew ? { createNew: true } : {}),
+				...(resolved.args.optionGroup ? { optionGroup: resolved.args.optionGroup } : {}),
+				...(resolved.args.optionGroupTitle ? { optionGroupTitle: resolved.args.optionGroupTitle } : {}),
 			};
+			parsedCalls.set(out, resolved);
+			return out;
 		},
 		async execute(rawArgs, context: CloudToolContext) {
-			const args = parseArgs(rawArgs);
-			const targetChangeId = options.patchTracker
-				? options.patchTracker.resolveTargetChangeId({
-						explicitChangeId: args.changeId ?? null,
-						createNew: args.createNew,
-						optionGroup: args.optionGroup ?? null,
-					})
-				: (args.changeId ?? null);
-			const { title, summary } = resolveTitleAndSummary(args, targetChangeId);
+			const { args, targetChangeId, title, summary } =
+				(rawArgs && typeof rawArgs === "object" ? parsedCalls.get(rawArgs) : undefined) ?? resolveCall(rawArgs);
 			const rawBytes = await readFileFromCodingMachine({
 				machine: options.machine,
 				sourcePath: args.sourcePath,
@@ -766,7 +562,9 @@ export function createStageSurfaceArtifactTool(options: StageSurfaceArtifactTool
 			let view: FolderImageView | null = null;
 			if (args.spec.kind === "raster") {
 				try {
-					view = await oneImageAtATime(context.signal, async () => folderImageView(rawBytes));
+					view = await oneImageAtATime(context.signal, async () =>
+						folderImageView(rawBytes, { fastPathValidPng: true }),
+					);
 				} catch (error) {
 					if (!(error instanceof FolderImageRefusal)) throw error;
 					throw new CloudToolRefusal(

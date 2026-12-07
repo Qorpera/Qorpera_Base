@@ -18,44 +18,16 @@ import {
 } from "./cloud-native-tool-boundary.ts";
 import { fitsOneResult } from "./cloud-worker-tools.ts";
 
-/**
- * `company_search` (F3; deploy/first-node/RUNTIME-FOLDER-SERVICE.md, "Server-side search"). The founder's "Light
- * threads" decision (2 October 2026) gives a chat turn no shell: the agent searches the company folder on its node's
- * folder service, with the view its run opened, so a folder shared with only some agents is searched exactly for them.
- *
- * The native host opens the run's view once (`qorpera_folder_run_view_open`) and keeps one connection to the node
- * through its slot's relay socket for the run; the node lists the view once and keeps it current. Each call asks the
- * node for pages of the search, one after another, until it has about a result's worth to show, the search ends, or
- * about 10 s passed, and gives a cursor to go on when there is more (keyholes S4). Before the model sees the answer,
- * everything it drew on (each folder looked through, each file read) is released with the run actor under the hash of
- * the exact text shown, and the answer cites the release.
- *
- * The node says in its hello's answer which search it speaks (`search`): version 2 (keyholes S4) takes a regular
- * expression, context lines, files only and a find by glob alone, and answers larger pages; a node that says nothing
- * speaks version 1, and is asked only what version 1 takes.
- */
-
-/** The node's folder protocol (packages/object-gateway/src/folder-service/protocol.ts): a u32 big-endian length of
- * the type byte and the payload, the type byte, then JSON. At 4 the node finds links by name, with their targets
- * (deploy/first-node/RUNTIME-FOLDER-LINKS.md). */
 const PROTOCOL = 4;
 const KIND = { hello: 0x48, helloOk: 0x68, search: 0x53, found: 0x73, error: 0x65 } as const;
 const MAX_PAYLOAD = 2 * 1024 * 1024;
-/** How long the node may take to answer a hello (it lists the whole view the first time, which a large folder takes a
- * while for, and throws away if the caller leaves) and a page (about 2 s of work, after any wait for its turn on the
- * node). The end of the run's tool session cuts either short. */
 const HELLO_MS = 600_000;
 const PAGE_MS = 60_000;
-/** One call asks for at most this many pages, and none once this long has passed since it began or once what it has
- * shows this many bytes (a page of a version 2 node shows about 26 KiB, of a version 1 node about 4 KiB). */
 const CALL_PAGES = 6;
 const CALL_MS = 10_000;
 const CALL_FILL = 20 * 1024;
-/** Codes the node answers one request with, leaving the connection usable. */
 const REQUEST_ERRORS = ["NOT_FOUND", "BAD_REQUEST", "UNAVAILABLE", "DENIED"];
-/** What the core records in one release; more reads go in several, all with the answer's hash. */
 const MAX_RELEASED = 10_000;
-/** A read whose receipt the node did not have: the core checks such a path again at release. */
 const NO_RECEIPT: CloudCompanyFolderAuthority = {
 	resourceId: "00000000-0000-0000-0000-000000000000",
 	resourceRevision: 0,
@@ -63,12 +35,9 @@ const NO_RECEIPT: CloudCompanyFolderAuthority = {
 	grantRevision: null,
 };
 const MAX_QUERY = 256;
-/** Lines of context around a hit, at most (the node's MAX_SEARCH_CONTEXT). */
 const MAX_CONTEXT = 5;
-/** A link's target, in UTF-8 bytes (the core's limit). */
 const MAX_TARGET = 4095;
 
-/** Where a search goes on (the node's `SearchCursor`). */
 interface SearchCursor {
 	readonly path: string;
 	readonly version: string;
@@ -76,13 +45,11 @@ interface SearchCursor {
 	readonly line: number;
 }
 
-/** What the node's hello said of its search; version 1 when it said nothing. */
 interface SearchSupport {
 	readonly version: number;
 	readonly regex: boolean;
 }
 
-/** A search as the tool asks it; shaped for the node's version when sent. */
 interface SearchAsk {
 	readonly query: string | null;
 	readonly regex: boolean;
@@ -102,16 +69,12 @@ interface SearchHit {
 	readonly text: string;
 	readonly version: string;
 	readonly offset: number;
-	/** A link's target, as written (a link is found by its name only). */
 	readonly target?: string;
-	/** Context (version 2): the lines just before and after the hit, and the byte the first line before starts at. */
 	readonly before?: readonly string[];
 	readonly after?: readonly string[];
 	readonly from?: number;
 }
 
-/** A file a files-only search counted: its matching lines, from where its page began in it; `partial` when the
- * count goes on in the next page. A page that began inside the file ends its count, 0 when nothing more matched. */
 interface SearchFile {
 	readonly path: string;
 	readonly version: string;
@@ -129,20 +92,14 @@ interface SearchPage {
 	readonly files?: readonly SearchFile[];
 	readonly searched: number;
 	readonly binary: number;
-	/** Lines over 1 MiB a regular expression did not search. */
 	readonly longLines?: number;
 	readonly reads: readonly CloudCompanyFolderRelease[];
 	readonly next: SearchCursor | null;
-	/** The runtime's, never the node's: files an earlier answer showed part of that this one could not go on in. */
 	readonly restarted?: readonly SearchRestart[];
 }
 
-/** A file an earlier answer ended inside, that the search could not go on in at the version that answer showed: it
- * changed meanwhile (the node searched its new version from its start), or it is not there to search any more (gone,
- * emptied, or no longer the run's to read). */
 interface SearchRestart {
 	readonly path: string;
-	/** The node read another version of it. */
 	readonly changed: boolean;
 }
 
@@ -151,8 +108,6 @@ interface Frame {
 	readonly body: Record<string, unknown>;
 }
 
-/** The node answered with one of its error codes; `detail` is its own message when it is one of the search's coded
- * ones (`REGEX_…: …`, `SEARCH_…: …`), which say what to change. */
 class FolderLinkError extends Error {
 	readonly code: string;
 	readonly detail: string | undefined;
@@ -164,7 +119,6 @@ class FolderLinkError extends Error {
 	}
 }
 
-/** One connection to the node's folder service, through the slot's relay; any fault ends it. */
 class FolderLink {
 	readonly #socket: Socket;
 	readonly #chunks: Buffer[] = [];
@@ -174,7 +128,6 @@ class FolderLink {
 	readonly #frames: Frame[] = [];
 	#waiting: ((frame: Frame | undefined) => void) | undefined;
 	#closed = false;
-	/** Which search the node speaks, from its hello's answer. */
 	search: SearchSupport = { version: 1, regex: false };
 
 	private constructor(socket: Socket) {
@@ -265,26 +218,34 @@ class FolderLink {
 		return { kind: assembled[4]!, payload: assembled.subarray(5) };
 	}
 
-	/** Connects through the relay and presents the run's view. Throws the node's refusal as a FolderLinkError. */
 	static async open(
 		path: string,
 		view: { environmentId: string } & CloudCompanyFolderRunView,
 		signal: AbortSignal,
 	): Promise<FolderLink> {
+		signal.throwIfAborted();
 		const socket = connect(path);
 		const opened = await new Promise<boolean>((resolve) => {
+			let settled = false;
 			const done = (value: boolean): void => {
+				if (settled) return;
+				settled = true;
+				socket.removeListener("connect", onConnect);
+				socket.removeListener("error", onError);
 				signal.removeEventListener("abort", aborted);
 				resolve(value);
 			};
+			const onConnect = (): void => done(true);
+			const onError = (): void => done(false);
 			const aborted = (): void => done(false);
-			socket.once("connect", () => done(true));
-			socket.once("error", () => done(false));
+			socket.once("connect", onConnect);
+			socket.once("error", onError);
 			signal.addEventListener("abort", aborted, { once: true });
 			if (signal.aborted) done(false);
 		});
 		if (!opened) {
 			socket.destroy();
+			signal.throwIfAborted();
 			throw new FolderLinkError("UNAVAILABLE", "The folder relay is not there");
 		}
 		const link = new FolderLink(socket);
@@ -303,6 +264,7 @@ class FolderLink {
 			return link;
 		}
 		link.close();
+		signal.throwIfAborted();
 		throw answerError(answer);
 	}
 
@@ -320,7 +282,6 @@ class FolderLink {
 		this.#socket.write(frame);
 	}
 
-	/** The next frame, or undefined once closed, aborted or past `ms`. */
 	next(ms: number, signal: AbortSignal): Promise<Frame | undefined> {
 		const frame = this.#frames.shift();
 		if (frame) return Promise.resolve(frame);
@@ -365,8 +326,6 @@ function answerError(frame: Frame | undefined): FolderLinkError {
 	return new FolderLinkError("UNAVAILABLE", "The node did not answer");
 }
 
-/** A search shaped for the node: version 2's request when the node speaks it, else version 1's, which takes text or
- * names only. */
 function shaped(ask: SearchAsk, support: SearchSupport): Record<string, unknown> {
 	if (support.version >= 2) {
 		if (ask.regex && !support.regex)
@@ -404,7 +363,6 @@ function shaped(ask: SearchAsk, support: SearchSupport): Record<string, unknown>
 	};
 }
 
-/** The run's search: its view and its connection, opened when first needed and again after either ended. */
 export class CloudFolderSearch {
 	readonly #socketPath: string;
 	readonly #folder: CloudCompanyFolderClient;
@@ -413,11 +371,7 @@ export class CloudFolderSearch {
 	#view: CloudCompanyFolderRunView | undefined;
 	#link: FolderLink | undefined;
 	#closed = false;
-	/** Calls go one at a time: the node answers a connection's requests in turn, and one view serves the run. */
 	#turn: Promise<unknown> = Promise.resolve();
-	/** Where each answer said to go on, the search it belongs to, a file count it showed as going on, and whether an
-	 * answer showed part of the file the cursor is inside (`shown`), kept here: the model holds only an opaque token, so
-	 * it never reads (or forges) a path the answer did not show. Kept for the run. */
 	readonly #cursors = new Map<
 		string,
 		{
@@ -441,30 +395,22 @@ export class CloudFolderSearch {
 		this.#now = options.now ?? Date.now;
 	}
 
-	/** One call's search, after any call asked for before it: its pages, one after another, as one answer. `shown`: an
-	 * earlier answer showed part of the file `ask.after` is inside. */
 	search(ask: SearchAsk, signal: AbortSignal, shown = false): Promise<SearchPage> {
 		const call = this.#turn.then(() => this.#search(ask, signal, shown));
 		this.#turn = call.catch(() => undefined);
 		return call;
 	}
 
-	/** Pages until the answer has about a result's worth (CALL_FILL), the search ends, CALL_PAGES were asked or CALL_MS
-	 * passed. A later page that fails ends the call with what came before it, and its cursor where that page began. */
 	async #search(ask: SearchAsk, signal: AbortSignal, shown: boolean): Promise<SearchPage> {
-		// A call cancelled while it waited its turn sends nothing.
 		signal.throwIfAborted();
 		const started = this.#now();
 		let answer = await this.#page(ask, signal);
-		// The file the call's cursor is inside, of which an earlier answer showed part: the node goes on in it only at
-		// that version, and says nothing when it did not, so the answer does. A cursor inside a file is no proof the model
-		// saw any of it (the search may have run out of time there before a hit, or the fitting left out its first hit):
-		// then there is nothing to take back, and nothing is said (release review r2 of #1731).
 		const earlier = shown && ask.after && (ask.after.offset > 0 || ask.after.line > 0) ? ask.after : undefined;
 		if (earlier && !wentOn(earlier, answer)) answer = { ...answer, restarted: [restartOf(earlier, answer)] };
+		let accumulatedBytes = shownBytes(answer);
 		for (
 			let pages = 1;
-			answer.next && pages < CALL_PAGES && shownBytes(answer) < CALL_FILL && this.#now() - started < CALL_MS;
+			answer.next && pages < CALL_PAGES && accumulatedBytes < CALL_FILL && this.#now() - started < CALL_MS;
 			pages++
 		) {
 			let page: SearchPage;
@@ -473,28 +419,37 @@ export class CloudFolderSearch {
 			} catch (error) {
 				if (signal.aborted || !(error instanceof FolderLinkError || error instanceof CloudCompanyFolderError))
 					throw error;
-				// The search's own path is gone (deleted, or no longer the run's to read) since the call's first page:
-				// everything the answer had is from under it, so none of it is shown or released, and the call answers as
-				// its first page would have (review r9 of #1698).
 				if (error instanceof FolderLinkError && error.code === "NOT_FOUND") throw error;
 				break;
 			}
-			// The file this answer ended inside changed or went away before the next page: what the answer showed of its
-			// old version is left out, and not released, so one answer never shows two versions of a file (the node
-			// searched the new one from its start). When an earlier answer showed part of it too, the answer says so.
 			const at = answer.next as SearchCursor;
-			if (!wentOn(at, page)) {
+			const dropped = !wentOn(at, page);
+			if (dropped) {
 				answer = without(answer, at);
 				if (earlier && earlier.path === at.path && earlier.version === at.version)
 					answer = { ...answer, restarted: [...(answer.restarted ?? []), restartOf(at, page)] };
 			}
+			const prevLastHit = answer.hits.at(-1);
+			const prevLastFile = answer.files?.at(-1);
+			const mergedPartialFile =
+				prevLastFile?.partial === true &&
+				page.files?.[0] !== undefined &&
+				page.files[0].path === prevLastFile.path &&
+				page.files[0].version === prevLastFile.version;
 			answer = mergePages(answer, page);
+			if (dropped || mergedPartialFile) {
+				accumulatedBytes = shownBytes(answer);
+			} else {
+				const prevSpan = prevLastHit ? hitSpan(prevLastHit) : undefined;
+				const nextSpan = page.hits[0] ? hitSpan(page.hits[0]) : undefined;
+				const sepBytes =
+					prevSpan && nextSpan && (nextSpan[0] !== prevSpan[0] || nextSpan[1] > prevSpan[2] + 1) ? 3 : 0;
+				accumulatedBytes += sepBytes + shownBytes(page);
+			}
 		}
 		return answer;
 	}
 
-	/** A view the node no longer serves (closed or superseded) is opened again once. A page that did not come back
-	 * ends the connection, so a late answer never reaches the next request. */
 	async #page(ask: SearchAsk, signal: AbortSignal): Promise<SearchPage> {
 		for (let attempt = 0; ; attempt++) {
 			try {
@@ -503,8 +458,8 @@ export class CloudFolderSearch {
 				const answer = await link.next(PAGE_MS, signal);
 				if (answer?.kind === KIND.found) return parsePage(answer.body, link.search.version >= 2);
 				const error = answerError(answer);
-				// Only the node's own answer to this request leaves the connection usable; anything else ends it.
 				if (answer?.kind !== KIND.error || !REQUEST_ERRORS.includes(error.code)) link.close();
+				signal.throwIfAborted();
 				throw error;
 			} catch (error) {
 				if (error instanceof FolderLinkError && error.code === "VIEW_CLOSED" && attempt === 0) {
@@ -530,8 +485,6 @@ export class CloudFolderSearch {
 		return this.#link;
 	}
 
-	/** A token for where an answer of `search` said to go on, with the count it showed as going on there, and whether
-	 * an answer showed part of the file it is inside. */
 	seal(cursor: SearchCursor, search: string, carried?: SearchFile, shown = false, priorCount?: CountTotal): string {
 		const token = randomBytes(12).toString("base64url");
 		this.#cursors.set(token, {
@@ -544,7 +497,6 @@ export class CloudFolderSearch {
 		return token;
 	}
 
-	/** Where a token said to go on, if this run gave it for this same search. */
 	open(
 		token: string,
 		search: string,
@@ -574,13 +526,10 @@ export class CloudFolderSearch {
 	}
 }
 
-/** Whether a page went on in the file a cursor names at the cursor's version: a node reads (and so names among its
- * reads) every file it searches, the one it goes on in too. */
 function wentOn(at: SearchCursor, page: SearchPage): boolean {
 	return page.reads.some((read) => read.path === at.path && read.version === at.version);
 }
 
-/** An answer without what it showed of one version of a file, and without its read of it. */
 function without(page: SearchPage, at: SearchCursor): SearchPage {
 	const other = (item: { readonly path: string; readonly version: string | null }) =>
 		item.path !== at.path || item.version !== at.version;
@@ -596,7 +545,6 @@ function restartOf(at: SearchCursor, page: SearchPage): SearchRestart {
 	return { path: at.path, changed: page.reads.some((read) => read.path === at.path) };
 }
 
-/** Two pages as one answer: a file the first page ended inside, counted on by the second, is one file. */
 function mergePages(a: SearchPage, b: SearchPage): SearchPage {
 	const files = [...(a.files ?? [])];
 	let rest = b.files ?? [];
@@ -641,13 +589,11 @@ function parsePage(body: Record<string, unknown>, v2: boolean): SearchPage {
 			version: text(h.version, 64),
 			offset: count(h.offset),
 		};
-		// Context lines come only from a version 2 node, and only with a line.
 		if (h.before !== undefined || h.after !== undefined || h.from !== undefined) {
 			if (!v2 || found.line === 0 || found.kind !== "file") bad();
 			return { ...found, before: lines(h.before), after: lines(h.after), from: count(h.from) };
 		}
 		if (found.kind !== "symlink") return h.target === undefined ? found : bad();
-		// A link is a name hit, with its target as the core keeps it.
 		const target = h.target;
 		if (
 			found.line !== 0 ||
@@ -661,7 +607,6 @@ function parsePage(body: Record<string, unknown>, v2: boolean): SearchPage {
 	});
 	const files = (v2 && Array.isArray(body.files) ? (body.files as unknown[]) : []).map((item): SearchFile => {
 		const f = item as Record<string, unknown>;
-		// A count goes on only from a match; a count of 0 ends one a page before it gave.
 		if (!f || typeof f !== "object" || (f.partial !== undefined && (f.partial !== true || count(f.count) === 0)))
 			bad();
 		const file = { path: text(f.path, 4096), version: text(f.version, 64), count: count(f.count) };
@@ -723,25 +668,27 @@ function cursorOf(value: unknown): SearchCursor | undefined {
 	return { path: c.path, version: c.version, offset: c.offset as number, line: c.line as number };
 }
 
-/** Where to go on to show a hit that did not fit: from its line, or with context from its first line before (or, for
- * a name, the entry itself). */
 function resumeAt(hit: SearchHit): SearchCursor {
 	if (hit.line === 0) return { path: hit.path, version: hit.version, offset: 0, line: 0 };
 	const before = hit.before?.length ?? 0;
 	return { path: hit.path, version: hit.version, offset: hit.from ?? hit.offset, line: hit.line - 1 - before };
 }
 
-/** One hit or one file of an answer, as its lines, and where to go on to show it when it is left out. */
 interface Unit {
 	readonly lines: readonly string[];
 	readonly resume: SearchCursor;
-	/** Its first and last line numbers in its file (a text hit with context), to join it to the next. */
 	readonly span?: readonly [string, number, number];
 	readonly fileCount?: number;
 	readonly filePartial?: boolean;
 }
 
-/** A link shows what it names, quoted as JSON: its target is kept exactly, spaces and line breaks too. */
+function hitSpan(h: SearchHit): readonly [string, number, number] | undefined {
+	const before = h.before ?? [];
+	const after = h.after ?? [];
+	if (h.line === 0 || (before.length === 0 && after.length === 0 && h.before === undefined)) return undefined;
+	return [h.path, h.line - before.length, h.line + after.length];
+}
+
 function hitLine(h: SearchHit, text = h.kind === "symlink" ? JSON.stringify(h.target) : h.text): string {
 	return h.kind === "symlink"
 		? `${h.path} -> ${text}`
@@ -755,7 +702,6 @@ function hitUnit(h: SearchHit, withContext = true): Unit {
 	const after = (withContext && h.after) || [];
 	if (h.line === 0 || (before.length === 0 && after.length === 0 && h.before === undefined))
 		return { lines: [hitLine(h)], resume: resumeAt(h) };
-	// rg's form: a context line is path-line- text.
 	return {
 		lines: [
 			...before.map((text, i) => `${h.path}-${h.line - before.length + i}- ${text}`),
@@ -776,26 +722,10 @@ function fileUnit(f: SearchFile): Unit {
 	};
 }
 
-/** The lines of units in order; with context, `--` between hits whose lines do not join (rg's form). */
-function joined(units: readonly Unit[]): string[] {
-	const out: string[] = [];
-	let last: readonly [string, number, number] | undefined;
-	for (const unit of units) {
-		if (unit.span && last && (unit.span[0] !== last[0] || unit.span[1] > last[2] + 1)) out.push("--");
-		out.push(...unit.lines);
-		last = unit.span;
-	}
-	return out;
-}
-
 function unitsOf(page: SearchPage): Unit[] {
-	// A count of 0 that closed nothing shown says nothing.
 	return [...page.hits.map((h) => hitUnit(h)), ...(page.files ?? []).filter((f) => f.count > 0).map(fileUnit)];
 }
 
-/** An answer that goes on inside the file a count was carried into (the cursor's): the count it showed before is the
- * start of this one, which then shows the file's whole count, or that it still goes on. A file whose version changed
- * since is counted from its start, so the count carried no longer holds. */
 function withCarried(page: SearchPage, carried: SearchFile | undefined): SearchPage {
 	if (!carried) return page;
 	const first = page.files?.[0];
@@ -806,20 +736,35 @@ function withCarried(page: SearchPage, carried: SearchFile | undefined): SearchP
 	return page;
 }
 
-/** The bytes an answer's lines take as shown, before its fitting: what a call measures to ask for another page. */
 function shownBytes(page: SearchPage): number {
-	return joined(unitsOf(page)).reduce((sum, line) => sum + Buffer.byteLength(line) + 1, 0);
+	let total = 0;
+	let last: readonly [string, number, number] | undefined;
+	for (const h of page.hits) {
+		const unit = hitUnit(h);
+		if (unit.span && last && (unit.span[0] !== last[0] || unit.span[1] > last[2] + 1)) total += 3;
+		for (const line of unit.lines) total += Buffer.byteLength(line) + 1;
+		last = unit.span;
+	}
+	for (const f of page.files ?? []) {
+		if (f.count <= 0) continue;
+		const line = `${f.path}: ${f.count}${f.partial ? " so far (the count goes on with the cursor)" : ""}`;
+		total += Buffer.byteLength(line) + 1;
+		last = undefined;
+	}
+	return total;
 }
 
-/** Whether a cursor is inside this version of this file. */
 function inFile(file: { readonly path: string; readonly version: string }, cursor: SearchCursor): boolean {
 	return cursor.path === file.path && cursor.version === file.version;
 }
 
-/** The text the model is shown of one answer, fitted to one tool result: hits (or files) that do not fit go to the
- * next call, and the first is always shown (without its context lines, its line cut, and at worst its path, if that
- * is what fits). `seal` turns where to go on into the token the model passes back, with the file count the answer
- * shows as going on there, and whether the answer shows anything of the file (at that version) the cursor is inside. */
+interface LaidAnswer {
+	readonly prefix: string;
+	readonly text: string;
+	readonly next: SearchCursor | null;
+	readonly totals?: { readonly lines: number; readonly files: number; readonly hasPartial: boolean };
+}
+
 export function folderSearchText(
 	page: SearchPage,
 	seal: (cursor: SearchCursor, carried?: SearchFile, shown?: boolean, priorCount?: CountTotal) => string,
@@ -836,82 +781,119 @@ export function folderSearchText(
 			: `${path} is not as the last answer saw it (changed, emptied, gone, or no longer yours to read): what that answer showed of it may not hold.`;
 	});
 	const notes = restarted.length > 0 ? `${restarted.join("\n")}\n\n` : "";
-	const totalsOf = (shownUnits: readonly Unit[]) => {
-		let pageLines = 0;
-		let pageFiles = 0;
-		let hasPartial = false;
-		for (const u of shownUnits) {
-			if (u.fileCount !== undefined) {
-				pageLines += u.fileCount;
-				pageFiles += 1;
-				if (u.filePartial) hasPartial = true;
-			}
+	const allLines: string[] = [];
+	const unitLineEnds = new Int32Array(units.length + 1);
+	const prefixLines = countOnly ? new Int32Array(units.length + 1) : undefined;
+	const prefixFiles = countOnly ? new Int32Array(units.length + 1) : undefined;
+	const prefixPartials = countOnly ? new Int32Array(units.length + 1) : undefined;
+	let lastSpan: readonly [string, number, number] | undefined;
+	for (let i = 0; i < units.length; i++) {
+		const unit = units[i]!;
+		if (unit.span && lastSpan && (unit.span[0] !== lastSpan[0] || unit.span[1] > lastSpan[2] + 1)) {
+			allLines.push("--");
 		}
-		return {
-			lines: (priorCount?.lines ?? 0) + pageLines,
-			files: (priorCount?.files ?? 0) + pageFiles,
-			hasPartial,
-		};
-	};
-	const lay = (shown: number, first?: Unit, token = "x".repeat(16)) => {
-		const shownUnits = units.slice(0, shown).map((u, i) => (i === 0 && first !== undefined ? first : u));
-		const lines = joined(shownUnits);
+		for (const line of unit.lines) allLines.push(line);
+		lastSpan = unit.span;
+		unitLineEnds[i + 1] = allLines.length;
+		if (prefixLines && prefixFiles && prefixPartials) {
+			prefixLines[i + 1] = prefixLines[i]! + (unit.fileCount ?? 0);
+			prefixFiles[i + 1] = prefixFiles[i]! + (unit.fileCount !== undefined ? 1 : 0);
+			prefixPartials[i + 1] = prefixPartials[i]! + (unit.filePartial ? 1 : 0);
+		}
+	}
+	const passed =
+		longLines > 0
+			? `; ${longLines} line${longLines === 1 ? "" : "s"} over 1 MiB not searched by the pattern (search them as text, or read them)`
+			: "";
+	const placeholderToken = "x".repeat(16);
+	const lay = (shown: number, first?: Unit): LaidAnswer => {
+		const lines = first !== undefined && shown === 1 ? first.lines : allLines.slice(0, unitLineEnds[shown]!);
 		const cut = shown < units.length;
 		const next = cut ? units[shown]!.resume : page.next;
-		const passed =
-			longLines > 0
-				? `; ${longLines} line${longLines === 1 ? "" : "s"} over 1 MiB not searched by the pattern (search them as text, or read them)`
-				: "";
 		const counts = cut
 			? `Part of the answer${passed}`
 			: `${page.searched} file${page.searched === 1 ? "" : "s"} searched` +
 				(page.binary > 0 ? `, ${page.binary} binary passed over` : "") +
 				passed;
-		const more = next ? `. More: call again with cursor ${token}` : ". Nothing more.";
 		let body = lines.length === 0 ? "No matches here." : lines.join("\n");
-		const totals = countOnly ? totalsOf(shownUnits) : undefined;
-		if (totals && totals.lines > 0) {
-			const partial = cut || next !== null || totals.hasPartial;
-			const summary = `${totals.lines} matching line${totals.lines === 1 ? "" : "s"} in ${totals.files} file${totals.files === 1 ? "" : "s"}${partial ? " so far" : ""}`;
-			body = lines.length === 0 ? `${summary}\nNo more matches here.` : `${summary}\n${body}`;
+		let totals: { readonly lines: number; readonly files: number; readonly hasPartial: boolean } | undefined;
+		if (countOnly) {
+			if (first !== undefined && shown === 1) {
+				totals = {
+					lines: (priorCount?.lines ?? 0) + (first.fileCount ?? 0),
+					files: (priorCount?.files ?? 0) + (first.fileCount !== undefined ? 1 : 0),
+					hasPartial: first.filePartial === true,
+				};
+			} else {
+				totals = {
+					lines: (priorCount?.lines ?? 0) + prefixLines![shown]!,
+					files: (priorCount?.files ?? 0) + prefixFiles![shown]!,
+					hasPartial: prefixPartials![shown]! > 0,
+				};
+			}
+			if (totals.lines > 0) {
+				const partial = cut || next !== null || totals.hasPartial;
+				const summary = `${totals.lines} matching line${totals.lines === 1 ? "" : "s"} in ${totals.files} file${totals.files === 1 ? "" : "s"}${partial ? " so far" : ""}`;
+				body = lines.length === 0 ? `${summary}\nNo more matches here.` : `${summary}\n${body}`;
+			}
 		}
+		const prefix = `${body}\n\n${notes}${counts}`;
+		const more = next ? `. More: call again with cursor ${placeholderToken}` : ". Nothing more.";
 		return {
-			text: `${body}\n\n${notes}${counts}${more}`,
+			prefix,
+			text: `${prefix}${more}`,
 			next,
 			totals,
 		};
 	};
 	const last = page.files?.at(-1);
-	const sealed = (shown: number, first?: Unit): string => {
-		const { text, next, totals } = lay(shown, first);
-		if (!next) return text;
-		// A count shown as going on goes on with the cursor, when the answer showed it (nothing after it was cut).
+	const finish = (shown: number, laid: LaidAnswer): string => {
+		if (!laid.next) return laid.text;
 		const carried = shown === units.length && last?.partial ? last : undefined;
-		const showsFile = units.slice(0, shown).some((unit) => inFile(unit.resume, next));
+		let showsFile = false;
+		for (let i = 0; i < shown; i++) {
+			if (inFile(units[i]!.resume, laid.next)) {
+				showsFile = true;
+				break;
+			}
+		}
 		// WHY: subtract carried partial file from priorCount so the next page's withCarried merge does not double-count it.
-		const nextPrior: CountTotal | undefined = totals
+		const nextPrior: CountTotal | undefined = laid.totals
 			? {
-					lines: Math.max(0, totals.lines - (carried?.count ?? 0)),
-					files: Math.max(0, totals.files - (carried ? 1 : 0)),
+					lines: Math.max(0, laid.totals.lines - (carried?.count ?? 0)),
+					files: Math.max(0, laid.totals.files - (carried ? 1 : 0)),
 				}
 			: undefined;
-		return lay(shown, first, seal(next, carried, showsFile, nextPrior)).text;
+		const token = seal(laid.next, carried, showsFile, nextPrior);
+		return `${laid.prefix}. More: call again with cursor ${token}`;
 	};
-	let low = units.length === 0 ? 0 : 1;
-	let high = units.length;
-	while (low < high) {
-		const middle = Math.ceil((low + high) / 2);
-		if (fitsOneResult(lay(middle).text)) low = middle;
-		else high = middle - 1;
+	const whole = lay(units.length);
+	if (units.length === 0 || fitsOneResult(whole.text)) return finish(units.length, whole);
+
+	if (units.length > 1) {
+		const single = lay(1);
+		if (fitsOneResult(single.text)) {
+			let low = 1;
+			let high = units.length - 1;
+			let best = single;
+			while (low < high) {
+				const middle = Math.ceil((low + high) / 2);
+				const candidate = lay(middle);
+				if (fitsOneResult(candidate.text)) {
+					low = middle;
+					best = candidate;
+				} else {
+					high = middle - 1;
+				}
+			}
+			return finish(low, best);
+		}
 	}
-	const shown = low;
-	if (shown === 0 || fitsOneResult(lay(shown).text)) return sealed(shown);
-	// One that does not fit whole: a hit without its context lines, then its line (or a link's target) shorter and
-	// shorter, then its path.
 	const hit = page.hits[0];
 	if (hit && (hit.before?.length || hit.after?.length)) {
 		const bare = hitUnit(hit, false);
-		if (fitsOneResult(lay(1, bare).text)) return sealed(1, bare);
+		const laid = lay(1, bare);
+		if (fitsOneResult(laid.text)) return finish(1, laid);
 	}
 	const only = (line: string): Unit => ({
 		lines: [line],
@@ -928,19 +910,19 @@ export function folderSearchText(
 			const first = only(
 				hitLine(hit, link ? `${JSON.stringify(kept)}${cut ? "… (target cut)" : ""}` : `${kept}${cut ? "…" : ""}`),
 			);
-			if (fitsOneResult(lay(1, first).text)) return sealed(1, first);
+			const laid = lay(1, first);
+			if (fitsOneResult(laid.text)) return finish(1, laid);
 		}
 	}
 	const path = Array.from(hit?.path ?? page.files?.[0]?.path ?? "");
 	for (let keep = path.length; keep > 0; keep = Math.floor(keep / 2)) {
 		const first = only(`${path.slice(0, keep).join("")}… (path cut)`);
-		if (fitsOneResult(lay(1, first).text)) return sealed(1, first);
+		const laid = lay(1, first);
+		if (fitsOneResult(laid.text)) return finish(1, laid);
 	}
-	return sealed(0);
+	return finish(0, lay(0));
 }
 
-/** The release ids of one answer: derived from the run, the call and the text shown, so a replay of the same answer
- * reuses them and one that shows something else gets its own. */
 function releaseId(runId: string, callId: string, outputSha256: string, part: number): string {
 	const hex = createHash("sha256")
 		.update(`qorpera.folder-search-release/v1:${runId}:${callId}:${outputSha256}:${part}`)
@@ -1003,17 +985,17 @@ function hasUppercaseLiteral(query: string, isRegex: boolean): boolean {
 		if (c === "\\") {
 			const next = chars[i + 1];
 			if (next === undefined) break;
-			if (next === "x") {
+			if (next === "x" || next === "u" || next === "p" || next === "P") {
 				if (chars[i + 2] === "{") {
 					const close = chars.indexOf("}", i + 3);
 					i = close < 0 ? i + 2 : close + 1;
-				} else {
+				} else if (next === "x") {
 					i += 4;
+				} else if (next === "u") {
+					i += 6;
+				} else {
+					i += 2;
 				}
-				continue;
-			}
-			if (next === "u") {
-				i += 6;
 				continue;
 			}
 			if (next === "c") {
@@ -1024,6 +1006,20 @@ function hasUppercaseLiteral(query: string, isRegex: boolean): boolean {
 			continue;
 		}
 		if (c === "(" && chars[i + 1] === "?") {
+			if (chars[i + 2] === "<" && chars[i + 3] !== "=" && chars[i + 3] !== "!") {
+				const close = chars.indexOf(">", i + 3);
+				if (close >= 0) {
+					i = close + 1;
+					continue;
+				}
+			}
+			if (chars[i + 2] === "P" && chars[i + 3] === "<") {
+				const close = chars.indexOf(">", i + 4);
+				if (close >= 0) {
+					i = close + 1;
+					continue;
+				}
+			}
 			let j = i + 2;
 			while (j < chars.length && /[A-Za-z-]/.test(chars[j]!)) j++;
 			if (j > i + 2 && (chars[j] === ")" || chars[j] === ":")) {
@@ -1263,6 +1259,7 @@ export function cloudFolderSearchTool(options: {
 				);
 				page = withCarried(page, opened?.carried);
 			} catch (error) {
+				if (context.signal.aborted) context.signal.throwIfAborted();
 				if (!(error instanceof FolderLinkError) && !(error instanceof CloudCompanyFolderError)) throw error;
 				const code = error instanceof FolderLinkError ? error.code : "";
 				const detail = error instanceof FolderLinkError ? error.detail : undefined;
@@ -1297,7 +1294,6 @@ export function cloudFolderSearchTool(options: {
 					opened?.priorCount,
 				),
 			);
-			// Released before the model sees the answer, under the hash of exactly this text; cited by its first release.
 			let companyReadId: string | undefined;
 			const outputSha256 = createHash("sha256").update(text, "utf8").digest("hex");
 			try {

@@ -4,6 +4,9 @@ import {
 	codeChecksWallBudget,
 	expandCodeCheckNeeds,
 	filterCodeChecksByPaths,
+	isCodeCheckEnvNameAllowed,
+	isCodeCheckSecretNameAllowed,
+	isWorkspaceRelativePath,
 	matchCheckGlob,
 	parseCheckFailureArtifacts,
 	parseCodeChecksBytes,
@@ -299,6 +302,95 @@ describe("cloud-code-checks canonical parser and v2 schema", () => {
 			expect(codes).toContain("MISSING_KEY /preview");
 		}
 	});
+
+	it("enforces wall-time budget for exclusive DAG checks and maxParallel=1 and guards cycles", () => {
+		const tenExclusive = parseCodeChecksText(
+			JSON.stringify({
+				checks: Array.from({ length: 10 }, (_, i) => ({
+					name: `ex${i}`,
+					run: "true",
+					timeoutSeconds: 600,
+					needs: [],
+					exclusive: true,
+				})),
+			}),
+		);
+		expect(tenExclusive.ok).toBe(false);
+		if (!tenExclusive.ok) {
+			expect(tenExclusive.problems[0]?.code).toBe("TOO_LONG");
+			expect(tenExclusive.problems[0]?.message).toContain("6000 s");
+		}
+
+		const serialMaxParallel = parseCodeChecksText(
+			JSON.stringify({
+				maxParallel: 1,
+				checks: Array.from({ length: 12 }, (_, i) => ({
+					name: `s${i}`,
+					run: "true",
+					timeoutSeconds: 600,
+					needs: [],
+				})),
+			}),
+		);
+		expect(serialMaxParallel.ok).toBe(false);
+		if (!serialMaxParallel.ok) {
+			expect(serialMaxParallel.problems[0]?.code).toBe("TOO_LONG");
+			expect(serialMaxParallel.problems[0]?.message).toContain("7200 s");
+		}
+
+		const cyclicChecks = [
+			{ name: "a", run: "true", timeoutSeconds: 60, cwd: ".", needs: ["b"] },
+			{ name: "b", run: "true", timeoutSeconds: 60, cwd: ".", needs: ["a"] },
+		];
+		const cyclicBudget = codeChecksWallBudget(cyclicChecks, [[1], [0]], 2);
+		expect(cyclicBudget.wallSeconds).toBeGreaterThanOrEqual(60);
+	});
+
+	it("rejects interpreter, shell, privilege, and agent reserved env and secret names consistently", () => {
+		const forbidden = [
+			"NODE_OPTIONS",
+			"NODE_PATH",
+			"NODE_TLS_REJECT_UNAUTHORIZED",
+			"PYTHONPATH",
+			"PYTHONSTARTUP",
+			"RUBYOPT",
+			"PERL5OPT",
+			"CLASSPATH",
+			"LD_PRELOAD",
+			"PATH",
+			"BASH_FUNC_evil",
+			"GIT_SSH_COMMAND",
+			"CLAUDE_CODE",
+			"CODEX_HOME",
+			"SUDO_USER",
+			"SYSTEMD_EXEC_PID",
+			"DBUS_SESSION_BUS_ADDRESS",
+			"QORPERA_TOKEN",
+		];
+		for (const name of forbidden) {
+			expect(isCodeCheckEnvNameAllowed(name)).toBe(false);
+			expect(isCodeCheckSecretNameAllowed(name)).toBe(false);
+		}
+		expect(isCodeCheckEnvNameAllowed("MY_APP_FLAG")).toBe(true);
+		expect(isCodeCheckSecretNameAllowed("NPM_TOKEN")).toBe(true);
+	});
+
+	it("rejects glob patterns exceeding 32 brace expansions at parse time", () => {
+		expect(isWorkspaceRelativePath("{a,b}/{c,d}/{e,f}/{g,h}/{i,j}.ts", true)).toBe(true);
+		expect(isWorkspaceRelativePath("{a,b}/{c,d}/{e,f}/{g,h}/{i,j}/{k,l}.ts", true)).toBe(false);
+		expect(isWorkspaceRelativePath(`{${Array.from({ length: 33 }, (_, i) => `k${i}`).join(",")}}.ts`, true)).toBe(
+			false,
+		);
+		const bad = parseCodeChecksText(
+			JSON.stringify({
+				checks: [{ name: "t", run: "true", paths: ["{a,b}/{c,d}/{e,f}/{g,h}/{i,j}/{k,l}.ts"] }],
+			}),
+		);
+		expect(bad.ok).toBe(false);
+		if (!bad.ok) {
+			expect(bad.problems[0]?.code).toBe("INVALID_PATH");
+		}
+	});
 });
 
 describe("DAG budget, transitive needs, and path filtering", () => {
@@ -461,5 +553,42 @@ describe("structured failure artifact parsers", () => {
 				{ format: "vitest-json", content: vitestJson },
 			]),
 		).toHaveLength(1);
+	});
+
+	it("parses JUnit XML with unescaped > in attributes, self-closing failures, comments, and tags inside CDATA", () => {
+		const xml = `<?xml version="1.0"?>
+<testsuite name="s">
+  <!-- <testcase name="commented"><failure message="ignore" /></testcase> -->
+  <testcase name="a -> b">
+    <failure message="Expected x > 0" />
+  </testcase>
+  <testcase name="arrow => fn">
+    <failure><![CDATA[Rendered <Error>boom</Error> at x > 1]]></failure>
+  </testcase>
+</testsuite>`;
+		expect(parseJunitXmlFailedTests(xml)).toEqual([
+			{ suite: "s", name: "a -> b", message: "Expected x > 0" },
+			{ suite: "s", name: "arrow => fn", message: "Rendered <Error>boom</Error> at x > 1" },
+		]);
+	});
+
+	it("recovers after truncated or unclosed YAML diagnostic blocks in TAP output", () => {
+		const tap = [
+			"TAP version 14",
+			"not ok 1 - first fail",
+			"  ---",
+			"  message: 'first boom'",
+			"not ok 2 - second fail",
+			"  ---",
+			"  message: 'second boom'",
+			"  ...",
+			"ok 3 - passes",
+			"not ok 4 - third fail",
+		].join("\n");
+		expect(parseTapFailedTests(tap)).toEqual([
+			{ name: "first fail", message: "first boom" },
+			{ name: "second fail", message: "second boom" },
+			{ name: "third fail" },
+		]);
 	});
 });

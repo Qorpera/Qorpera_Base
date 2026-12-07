@@ -10,6 +10,10 @@
 		".": {
 			"types": "./dist/index.d.ts",
 			"import": "./dist/index.js"
+		},
+		"./rpc-catalog": {
+			"types": "./dist/rpc-catalog.d.ts",
+			"import": "./dist/rpc-catalog.js"
 		}
 	},
 	"files": [

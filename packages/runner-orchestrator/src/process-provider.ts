@@ -1,26 +1,17 @@
 import { type ChildProcess, spawn } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
 import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { isAbsolute, join, resolve } from "node:path";
-import { isUuidAnyCase, parseRecord } from "@qorpera/contracts";
 import { withTimeoutScope } from "./abort-scope.ts";
 import type { ServiceHttpFetch } from "./http-transport.ts";
 import type { CloudRunnerAssignmentDelivery, CloudRunnerInstance, CloudRunnerWork } from "./orchestrator.ts";
 import { validateCloudRunnerWork } from "./orchestrator.ts";
 import type { CloudRunnerProviderServiceBackend } from "./provider-service.ts";
+import { exactRunner, sha256Hex, supabaseServiceHeaders, token } from "./provider-shared.ts";
 
 const TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 const IMAGE_PATTERN = /^[a-z0-9][a-z0-9._:/-]*@sha256:[0-9a-f]{64}$/;
 const RUNTIME_START_TIMEOUT_MS = 30_000;
-
-function supabaseServiceHeaders(serviceKey: string): Record<string, string> {
-	const headers: Record<string, string> = { apikey: serviceKey };
-	if (serviceKey.startsWith("eyJ") && serviceKey.split(".").length === 3) {
-		headers.authorization = `Bearer ${serviceKey}`;
-	}
-	return headers;
-}
 
 export interface ProcessCloudRunnerProviderConfig {
 	adapterId: string;
@@ -54,15 +45,6 @@ interface ProcessRuntime {
 	nativeExit: Promise<void>;
 }
 
-function providerUuid(value: unknown, label: string): string {
-	if (!isUuidAnyCase(value)) throw new Error(`${label} is invalid`);
-	return value;
-}
-
-function token(): string {
-	return randomBytes(32).toString("base64url");
-}
-
 async function privateToken(path: string): Promise<string> {
 	try {
 		const existing = (await readFile(path, "utf-8")).trim();
@@ -91,36 +73,6 @@ async function reserveLoopbackPort(): Promise<number> {
 	return address.port;
 }
 
-function exactRunner(value: unknown, work: CloudRunnerWork, adapterId: string): CloudRunnerInstance {
-	const input = parseRecord(value, "Provisioned runner");
-	if (
-		input.runner_kind !== "qorpera_computer" ||
-		input.provider_adapter !== adapterId ||
-		input.status === "revoked" ||
-		input.compute_identity_id !== work.computeIdentityId ||
-		input.logical_computer_id !== (work.logicalComputerId ?? null) ||
-		input.worker_class !== work.workerClass ||
-		input.template_key !== work.computeTemplateKey ||
-		input.template_version !== work.computeTemplateVersion ||
-		input.compute_policy_sha256 !== work.computePolicySha256 ||
-		!Array.isArray(input.capabilities) ||
-		!input.capabilities.includes(work.requiredCapability)
-	) {
-		throw new Error("Provisioned runner does not match immutable compute authority");
-	}
-	return {
-		runnerId: providerUuid(input.runner_id, "Provisioned runner id"),
-		...(work.logicalComputerId ? { logicalComputerId: work.logicalComputerId } : {}),
-		...(work.computeIdentityId ? { computeIdentityId: work.computeIdentityId } : {}),
-		workerClass: work.workerClass as "managed_sandbox" | "company_computer",
-		providerAdapter: adapterId,
-		capabilities: input.capabilities as CloudRunnerInstance["capabilities"],
-		templateKey: work.computeTemplateKey as string,
-		templateVersion: work.computeTemplateVersion as string,
-		policySha256: work.computePolicySha256 as string,
-	};
-}
-
 async function stopProcess(child: ChildProcess, exit: Promise<void>): Promise<void> {
 	if (child.exitCode !== null || child.signalCode !== null) return exit;
 	child.kill("SIGTERM");
@@ -145,6 +97,7 @@ export class ProcessCloudRunnerProviderBackend implements CloudRunnerProviderSer
 	readonly #config: ProcessCloudRunnerProviderConfig;
 	readonly #fetch: ServiceHttpFetch;
 	readonly #runtimes = new Map<string, ProcessRuntime>();
+	readonly #acquiring = new Set<string>();
 
 	constructor(config: ProcessCloudRunnerProviderConfig, fetchImplementation: ServiceHttpFetch = fetch) {
 		if (!/^[a-z][a-z0-9_-]{0,63}$/.test(config.adapterId)) throw new Error("Provider adapter id is invalid");
@@ -199,173 +152,173 @@ export class ProcessCloudRunnerProviderBackend implements CloudRunnerProviderSer
 			}
 			return current.runner;
 		}
-		if (current) {
-			await stopRuntime(current);
-			this.#runtimes.delete(acquisitionId);
-		}
-		if (this.#runtimes.size > 0) {
+		if (this.#acquiring.size > 0 || this.#runtimes.size > (current ? 1 : 0)) {
 			throw new Error("Dedicated native provider machine is already running another acquisition");
 		}
-		const root = resolve(this.#config.stateRoot, acquisitionId);
-		const credentials = join(root, "credentials");
-		const runtimeTemporaryRoot = join(this.#config.temporaryRoot, acquisitionId);
-		await mkdir(credentials, { recursive: true, mode: 0o700 });
-		await mkdir(runtimeTemporaryRoot, { recursive: true, mode: 0o700 });
-		await chmod(credentials, 0o700);
-		const activationToken = await privateToken(join(credentials, "qorpera-runner-activation"));
-		const assignmentToken = await privateToken(join(credentials, "qorpera-runner-assignment"));
-		const nativeBridgeToken = await privateToken(join(credentials, "qorpera-native-bridge"));
-		const runner = exactRunner(
-			await this.#rpc(
-				"qorpera_provision_execution_runner",
-				{
-					p_run_id: work.runId,
-					p_client_runner_id: acquisitionId,
-					p_provider_adapter: this.adapterId,
-					p_activation_token_sha256: createHash("sha256").update(activationToken).digest("hex"),
-				},
-				signal,
-			),
-			work,
-			this.adapterId,
-		);
-		const nativePort = await reserveLoopbackPort();
-		const nativeTemporaryRoot = join(runtimeTemporaryRoot, "native");
-		await mkdir(nativeTemporaryRoot, { recursive: true, mode: 0o700 });
-		const nativeChild = spawn(process.execPath, [this.#config.nativeProviderModulePath], {
-			cwd: root,
-			env: {
-				PATH: process.env.PATH ?? "",
-				QORPERA_SUPABASE_URL: this.#config.supabaseUrl,
-				// G2-5: the native host holds no service key (it refuses one).
-				QORPERA_NATIVE_PROVIDER_MASTER_KEY_FILE: this.#config.nativeProviderMasterKeyFile,
-				QORPERA_NATIVE_PROVIDER_BRIDGE_TOKEN: nativeBridgeToken,
-				QORPERA_NATIVE_PROVIDER_EXECUTION_BOUNDARY: this.#config.nativeExecutionBoundary,
-				QORPERA_NATIVE_PROVIDER_COMPUTE_IDENTITY_ID: work.computeIdentityId,
-				QORPERA_NATIVE_PROVIDER_HOST: "127.0.0.1",
-				QORPERA_NATIVE_PROVIDER_PORT: String(nativePort),
-				QORPERA_NATIVE_PROVIDER_TEMPORARY_ROOT: nativeTemporaryRoot,
-				QORPERA_CODEX_PATH: this.#config.codexPath,
-				QORPERA_CLAUDE_PATH: this.#config.claudePath,
-			},
-			stdio: ["ignore", "pipe", "pipe"],
-			windowsHide: true,
-		});
-		let output = "";
-		const append = (chunk: Buffer): void => {
-			output = `${output}${chunk.toString("utf-8")}`.slice(-16_384);
-		};
-		nativeChild.stdout?.on("data", append);
-		nativeChild.stderr?.on("data", append);
-		const nativeExit = new Promise<void>((resolveExit) => nativeChild.once("close", () => resolveExit()));
+		this.#acquiring.add(acquisitionId);
 		try {
-			const deadline = Date.now() + RUNTIME_START_TIMEOUT_MS;
-			while (Date.now() < deadline) {
-				if (signal.aborted) throw signal.reason;
-				if (nativeChild.exitCode !== null || nativeChild.signalCode !== null) {
-					throw new Error(`Native provider sidecar exited during startup: ${output.trim().slice(0, 1000)}`);
-				}
-				try {
-					const ready = await withTimeoutScope(signal, 500, async (checked) => {
-						const response = await this.#fetch(`http://127.0.0.1:${nativePort}/healthz`, {
-							signal: checked,
-						});
-						await response.body?.cancel().catch(() => undefined);
-						return response.ok;
-					});
-					if (ready) break;
-				} catch {
-					// The native sidecar is still starting.
-				}
-				await new Promise((resolveWait) => setTimeout(resolveWait, 100));
+			if (current) {
+				await stopRuntime(current);
+				this.#runtimes.delete(acquisitionId);
 			}
-			if (Date.now() >= deadline) throw new Error("Native provider sidecar did not become ready");
-		} catch (error) {
-			await stopProcess(nativeChild, nativeExit);
-			throw error;
-		}
-		const port = await reserveLoopbackPort();
-		const configPath = join(root, "runner-config.json");
-		await writeFile(
-			configPath,
-			`${JSON.stringify(
-				{
-					schema: "qorpera.ephemeral-runner-service/v1",
-					base_url: this.#config.supabaseUrl,
-					publishable_key: this.#config.supabasePublishableKey,
-					runner_id: runner.runnerId,
-					authority_state_path: join(root, "runner-authority.json"),
-					temporary_root: runtimeTemporaryRoot,
-					image: this.#config.image,
-					podman_path: this.#config.podmanPath,
-					entrypoint: this.#config.entrypoint,
-					capabilities: [...runner.capabilities],
-					job_types: [work.jobType],
-					platform: this.#config.platform,
-					runner_version: this.#config.runnerVersion,
-					native_bridge_url: `http://127.0.0.1:${nativePort}/`,
-					native_bridge_boundary: this.#config.nativeExecutionBoundary,
-					assignment_host: "127.0.0.1",
-					assignment_port: port,
-					max_assignments: 1,
-					environment: {},
+			const root = resolve(this.#config.stateRoot, acquisitionId);
+			const credentials = join(root, "credentials");
+			const runtimeTemporaryRoot = join(this.#config.temporaryRoot, acquisitionId);
+			await mkdir(credentials, { recursive: true, mode: 0o700 });
+			await mkdir(runtimeTemporaryRoot, { recursive: true, mode: 0o700 });
+			await chmod(credentials, 0o700);
+			const activationToken = await privateToken(join(credentials, "qorpera-runner-activation"));
+			const assignmentToken = await privateToken(join(credentials, "qorpera-runner-assignment"));
+			const nativeBridgeToken = await privateToken(join(credentials, "qorpera-native-bridge"));
+			const runner = exactRunner(
+				await this.#rpc(
+					"qorpera_provision_execution_runner",
+					{
+						p_run_id: work.runId,
+						p_client_runner_id: acquisitionId,
+						p_provider_adapter: this.adapterId,
+						p_activation_token_sha256: sha256Hex(activationToken),
+					},
+					signal,
+				),
+				work,
+				this.adapterId,
+			);
+			const nativePort = await reserveLoopbackPort();
+			const nativeTemporaryRoot = join(runtimeTemporaryRoot, "native");
+			await mkdir(nativeTemporaryRoot, { recursive: true, mode: 0o700 });
+			const nativeChild = spawn(process.execPath, [this.#config.nativeProviderModulePath], {
+				cwd: root,
+				env: {
+					PATH: process.env.PATH ?? "",
+					QORPERA_SUPABASE_URL: this.#config.supabaseUrl,
+					QORPERA_NATIVE_PROVIDER_MASTER_KEY_FILE: this.#config.nativeProviderMasterKeyFile,
+					QORPERA_NATIVE_PROVIDER_BRIDGE_TOKEN: nativeBridgeToken,
+					QORPERA_NATIVE_PROVIDER_EXECUTION_BOUNDARY: this.#config.nativeExecutionBoundary,
+					QORPERA_NATIVE_PROVIDER_COMPUTE_IDENTITY_ID: work.computeIdentityId,
+					QORPERA_NATIVE_PROVIDER_HOST: "127.0.0.1",
+					QORPERA_NATIVE_PROVIDER_PORT: String(nativePort),
+					QORPERA_NATIVE_PROVIDER_TEMPORARY_ROOT: nativeTemporaryRoot,
+					QORPERA_CODEX_PATH: this.#config.codexPath,
+					QORPERA_CLAUDE_PATH: this.#config.claudePath,
 				},
-				null,
-				2,
-			)}\n`,
-			{ encoding: "utf-8", mode: 0o600 },
-		);
-		const child = spawn(process.execPath, [this.#config.runnerModulePath], {
-			cwd: root,
-			env: {
-				PATH: process.env.PATH ?? "",
-				QORPERA_RUNNER_CONFIG: configPath,
-				CREDENTIALS_DIRECTORY: credentials,
-			},
-			stdio: ["ignore", "pipe", "pipe"],
-			windowsHide: true,
-		});
-		child.stdout?.on("data", append);
-		child.stderr?.on("data", append);
-		const exit = new Promise<void>((resolveExit) => child.once("close", () => resolveExit()));
-		const runtime: ProcessRuntime = {
-			acquisitionId,
-			runner,
-			work: structuredClone(work),
-			assignmentToken,
-			port,
-			child,
-			exit,
-			nativeChild,
-			nativeExit,
-		};
-		this.#runtimes.set(acquisitionId, runtime);
-		try {
-			const deadline = Date.now() + RUNTIME_START_TIMEOUT_MS;
-			while (Date.now() < deadline) {
-				if (signal.aborted) throw signal.reason;
-				if (child.exitCode !== null || child.signalCode !== null) {
-					throw new Error(`Ephemeral runner exited during startup: ${output.trim().slice(0, 1000)}`);
-				}
-				try {
-					const ready = await withTimeoutScope(signal, 500, async (checked) => {
-						const response = await this.#fetch(`http://127.0.0.1:${port}/healthz`, {
-							signal: checked,
+				stdio: ["ignore", "pipe", "pipe"],
+				windowsHide: true,
+			});
+			let output = "";
+			const append = (chunk: Buffer): void => {
+				output = `${output}${chunk.toString("utf-8")}`.slice(-16_384);
+			};
+			nativeChild.stdout?.on("data", append);
+			nativeChild.stderr?.on("data", append);
+			const nativeExit = new Promise<void>((resolveExit) => nativeChild.once("close", () => resolveExit()));
+			try {
+				const deadline = Date.now() + RUNTIME_START_TIMEOUT_MS;
+				while (Date.now() < deadline) {
+					if (signal.aborted) throw signal.reason;
+					if (nativeChild.exitCode !== null || nativeChild.signalCode !== null) {
+						throw new Error(`Native provider sidecar exited during startup: ${output.trim().slice(0, 1000)}`);
+					}
+					try {
+						const ready = await withTimeoutScope(signal, 500, async (checked) => {
+							const response = await this.#fetch(`http://127.0.0.1:${nativePort}/healthz`, {
+								signal: checked,
+							});
+							await response.body?.cancel().catch(() => undefined);
+							return response.ok;
 						});
-						await response.body?.cancel().catch(() => undefined);
-						return response.ok;
-					});
-					if (ready) return runner;
-				} catch {
-					// The runner activates before opening its loopback assignment inbox.
+						if (ready) break;
+					} catch {}
+					await new Promise((resolveWait) => setTimeout(resolveWait, 100));
 				}
-				await new Promise((resolveWait) => setTimeout(resolveWait, 100));
+				if (Date.now() >= deadline) throw new Error("Native provider sidecar did not become ready");
+			} catch (error) {
+				await stopProcess(nativeChild, nativeExit);
+				throw error;
 			}
-			throw new Error("Ephemeral runner did not open its assignment inbox");
-		} catch (error) {
-			await stopRuntime(runtime);
-			this.#runtimes.delete(acquisitionId);
-			throw error;
+			const port = await reserveLoopbackPort();
+			const configPath = join(root, "runner-config.json");
+			await writeFile(
+				configPath,
+				`${JSON.stringify(
+					{
+						schema: "qorpera.ephemeral-runner-service/v1",
+						base_url: this.#config.supabaseUrl,
+						publishable_key: this.#config.supabasePublishableKey,
+						runner_id: runner.runnerId,
+						authority_state_path: join(root, "runner-authority.json"),
+						temporary_root: runtimeTemporaryRoot,
+						image: this.#config.image,
+						podman_path: this.#config.podmanPath,
+						entrypoint: this.#config.entrypoint,
+						capabilities: [...runner.capabilities],
+						job_types: [work.jobType],
+						platform: this.#config.platform,
+						runner_version: this.#config.runnerVersion,
+						native_bridge_url: `http://127.0.0.1:${nativePort}/`,
+						native_bridge_boundary: this.#config.nativeExecutionBoundary,
+						assignment_host: "127.0.0.1",
+						assignment_port: port,
+						max_assignments: 1,
+						environment: {},
+					},
+					null,
+					2,
+				)}\n`,
+				{ encoding: "utf-8", mode: 0o600 },
+			);
+			const child = spawn(process.execPath, [this.#config.runnerModulePath], {
+				cwd: root,
+				env: {
+					PATH: process.env.PATH ?? "",
+					QORPERA_RUNNER_CONFIG: configPath,
+					CREDENTIALS_DIRECTORY: credentials,
+				},
+				stdio: ["ignore", "pipe", "pipe"],
+				windowsHide: true,
+			});
+			child.stdout?.on("data", append);
+			child.stderr?.on("data", append);
+			const exit = new Promise<void>((resolveExit) => child.once("close", () => resolveExit()));
+			const runtime: ProcessRuntime = {
+				acquisitionId,
+				runner,
+				work: structuredClone(work),
+				assignmentToken,
+				port,
+				child,
+				exit,
+				nativeChild,
+				nativeExit,
+			};
+			this.#runtimes.set(acquisitionId, runtime);
+			try {
+				const deadline = Date.now() + RUNTIME_START_TIMEOUT_MS;
+				while (Date.now() < deadline) {
+					if (signal.aborted) throw signal.reason;
+					if (child.exitCode !== null || child.signalCode !== null) {
+						throw new Error(`Ephemeral runner exited during startup: ${output.trim().slice(0, 1000)}`);
+					}
+					try {
+						const ready = await withTimeoutScope(signal, 500, async (checked) => {
+							const response = await this.#fetch(`http://127.0.0.1:${port}/healthz`, {
+								signal: checked,
+							});
+							await response.body?.cancel().catch(() => undefined);
+							return response.ok;
+						});
+						if (ready) return runner;
+					} catch {}
+					await new Promise((resolveWait) => setTimeout(resolveWait, 100));
+				}
+				throw new Error("Ephemeral runner did not open its assignment inbox");
+			} catch (error) {
+				await stopRuntime(runtime);
+				this.#runtimes.delete(acquisitionId);
+				throw error;
+			}
+		} finally {
+			this.#acquiring.delete(acquisitionId);
 		}
 	}
 

@@ -2,7 +2,8 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import ts from "typescript";
 
-const ignoredDirectories = new Set([".git", "coverage", "dist", "node_modules"]);
+const ignoredDirectories = new Set([".artifacts", ".git", "coverage", "dist", "node_modules", "target", "vendor"]);
+const RELATIVE_JS_HINT = /['"`]\.\.?\/[^'"`\r\n]*\.js(?:[?#][^'"`\r\n]*)?['"`]/;
 const files = [];
 
 function collectTypescriptFiles(directory) {
@@ -36,6 +37,7 @@ collectTypescriptFiles(".");
 
 for (const file of files.sort()) {
 	const sourceText = readFileSync(file, "utf8");
+	if (!sourceText.includes(".js") || !RELATIVE_JS_HINT.test(sourceText)) continue;
 	const sourceFile = ts.createSourceFile(file, sourceText, ts.ScriptTarget.Latest, true);
 
 	function checkSpecifier(node) {

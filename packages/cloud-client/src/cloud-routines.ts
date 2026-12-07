@@ -1,15 +1,9 @@
-/** Cloud routines: standing work an agent does on a schedule, when a Company
- * File path changes, or when one of the company's hooks receives an event. The
- * cloud owns scheduling and delivery; a client only states intent. Shared by
- * every member client. */
-
 import { POSTGRES_UUID_PATTERN as HOOK_ID, isRecord, isUuid } from "@qorpera/contracts";
 
 const LOCAL_TIME = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
 const INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 const LISTENER_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const EVENT_TYPE = /^[\x21-\x7e]{1,128}$/;
-/** The cloud's closed form for a dynamic routine's next run. */
 const ONCE_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$/;
 const CODE_CHANGE_REPO = /^[a-z0-9]([a-z0-9-]{0,37}[a-z0-9])?\/[a-z0-9_][a-z0-9_.-]{0,99}$/;
 const CODE_CHANGE_EVENTS = ["landed", "undone", "checks_failed", "conflict"] as const;
@@ -31,7 +25,6 @@ export const CLOUD_ROUTINE_WEEKDAYS = [
 	"saturday",
 ] as const;
 export type CloudRoutineWeekday = (typeof CLOUD_ROUTINE_WEEKDAYS)[number];
-/** Omitted means a final reply is required; `silent` is the only way to stay quiet. */
 export type CloudRoutineReplyPolicy = "optional" | "required" | "silent";
 
 export type CloudRoutineCheckBeforeWake =
@@ -83,8 +76,6 @@ export interface CloudRoutineFileTrigger extends TriggerBase {
 	match: "exact" | "subtree";
 	timeZone: string;
 }
-/** Events that other services send to one of the company's hooks; `only` keeps
- * the listed event types. Agents set these up; the member editor shows them. */
 export interface CloudRoutineEventTrigger extends TriggerBase {
 	kind: "listener";
 	source: "event";
@@ -114,14 +105,10 @@ export interface CloudRoutineDataChangeTrigger extends TriggerBase {
 	operations?: ("insert" | "update" | "delete")[];
 	timeZone: string;
 }
-/** A dynamic routine's one next run. It has no cadence: each run of the agent
- * chooses the next one, or concludes the routine. */
 export interface CloudRoutineOnceTrigger extends TriggerBase {
 	kind: "once";
 	at: string;
 	timeZone: string;
-	/** A listener: the folder key of a todo or human task; the run comes as soon as nothing open is left there, and at
-	 * `at` at the latest. */
 	after?: string;
 }
 export type CloudRoutineTrigger =
@@ -141,8 +128,6 @@ export interface CloudRoutine {
 	routineId: string;
 	clientRoutineId: string;
 	version: number;
-	/** expired: a finite or time-bounded routine that has ended; concluded: its agent
-	 * ended it (conclusion says why). Neither schedules anything more. */
 	status: "active" | "paused" | "expired" | "concluded" | "retired";
 	staffAgentId: string;
 	title: string;
@@ -159,15 +144,12 @@ export interface CloudRoutine {
 	reviewerStaffIds: string[];
 	createdAt: string;
 	updatedAt: string;
-	/** When the routine runs next, if it is active and that is known. */
 	nextRunAt: string | null;
-	/** The agent's one-sentence reason, when it concluded the routine. */
 	conclusion: string | null;
 }
 
 export interface CloudRoutineOccurrence {
 	occurrenceId: string;
-	/** Absent for wakes that do not come from a routine. */
 	routineId: string | null;
 	routineVersion: number | null;
 	triggerId: string | null;
@@ -282,7 +264,6 @@ function parseCheckBeforeWake(value: unknown): CloudRoutineCheckBeforeWake {
 	invalid("routine checkBeforeWake");
 }
 
-/** Mirrors the cloud's trigger rules so a member sees a refusal before the write. */
 export function parseCloudRoutineTrigger(value: unknown): CloudRoutineTrigger {
 	const input = routineRecord(value, "routine trigger");
 	const reply = input.replyPolicy;
@@ -588,7 +569,6 @@ export function parseCloudRoutine(value: unknown): CloudRoutine {
 		reviewerStaffIds: (input.reviewer_staff_ids as unknown[]).map((id) => routineUuid(id, "routine reviewer")),
 		createdAt: instant(input.created_at, "routine creation time"),
 		updatedAt: instant(input.updated_at, "routine update time"),
-		// Absent from a cloud older than dynamic routines.
 		nextRunAt: input.next_run_at == null ? null : instant(input.next_run_at, "routine next run"),
 		conclusion: input.conclusion == null ? null : text(input.conclusion, "routine conclusion", 2000),
 	};
@@ -610,8 +590,6 @@ export function parseCloudRoutineOccurrence(value: unknown): CloudRoutineOccurre
 	};
 }
 
-/** Interface text in the caller's language: the key is the English sentence,
- * `{name}` placeholders take the values. English when none is passed. */
 export type CloudRoutineText = (source: string, values?: Record<string, string | number>) => string;
 
 const english: CloudRoutineText = (source, values) =>
@@ -619,7 +597,6 @@ const english: CloudRoutineText = (source, values) =>
 		? source.replace(/\{(\w+)\}/g, (field, name: string) => (name in values ? String(values[name]) : field))
 		: source;
 
-/** A weekday's short name ("Mon"). */
 export function cloudRoutineWeekdayName(day: CloudRoutineWeekday, t: CloudRoutineText = english): string {
 	switch (day) {
 		case "sunday":
@@ -655,8 +632,6 @@ function weekdayWords(days: readonly CloudRoutineWeekday[], t: CloudRoutineText)
 				.join(", ");
 }
 
-/** Plain words for a trigger, in the viewer's language of days and clocks;
- * pass the interface's translation to have them in its language. */
 export function describeCloudRoutineTrigger(trigger: CloudRoutineTrigger, t: CloudRoutineText = english): string {
 	if (trigger.kind === "once") return t("The agent picks each next run");
 	if (trigger.kind === "listener") {
@@ -713,8 +688,7 @@ export class CloudRoutineClient {
 			signal,
 		);
 		if (!Array.isArray(value) || value.length > 4096) invalid("routine list");
-		// One row this client cannot read (a newer cloud's shape) must not hide the others,
-		// but it is reported, so a broken reader is not mistaken for missing routines.
+		// WHY: Skip unreadable rows from newer clouds so they do not hide valid routines, while logging a warning.
 		let unreadable = 0;
 		const routines = (value as unknown[]).flatMap((row) => {
 			try {

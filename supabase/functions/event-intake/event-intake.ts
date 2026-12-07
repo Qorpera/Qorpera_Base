@@ -1,15 +1,11 @@
 import { Buffer } from "node:buffer";
-import { BodyTooLargeError, DEFAULT_BODY_READ_TIMEOUT_MS, readBoundedBytes } from "../_shared/http-guards.ts";
+import { readBoundedRequestBody } from "../_shared/http-guards.ts";
 
 export const MAX_BODY_BYTES = 256 * 1024;
 const MAX_HEADER_VALUE = 2048;
-// The database stores headers as jsonb text (at most 8192 bytes), which adds a space after each
-// colon and comma; 8000 bytes of compact JSON always fits.
 const MAX_HEADERS_JSON_BYTES = 8000;
 const ADDRESS = /\/event-intake\/([A-Za-z0-9_-]{43})\/?$/;
-const UTF8_ENCODER = new TextEncoder();
 
-/** The headers the intake keeps; the database refuses any other (qorpera_event_kept_headers). */
 export const KEPT_HEADERS: readonly string[] = [
 	"content-type",
 	"user-agent",
@@ -33,7 +29,6 @@ export const KEPT_HEADERS: readonly string[] = [
 
 type Json = Record<string, unknown>;
 
-/** The database's intake door: qorpera_receive_event(address, content type, headers, body). */
 export interface IntakeStore {
 	receive(
 		address: string,
@@ -44,7 +39,6 @@ export interface IntakeStore {
 	): Promise<Json>;
 }
 
-/** A refusal or failure from the intake door; code is the Postgres SQLSTATE when there is one. */
 export class IntakeStoreError extends Error {
 	readonly code: string | undefined;
 	constructor(code: string | undefined, message: string) {
@@ -65,30 +59,6 @@ export function base64(bytes: Uint8Array): string {
 	return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64");
 }
 
-function isTimeoutOrAbortError(error: unknown): boolean {
-	if (error instanceof DOMException && (error.name === "TimeoutError" || error.name === "AbortError")) return true;
-	return error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
-}
-
-async function readBody(
-	request: Request,
-	limit: number,
-	timeoutMs = DEFAULT_BODY_READ_TIMEOUT_MS,
-): Promise<{ readonly ok: true; readonly bytes: Uint8Array } | { readonly ok: false; readonly status: 400 | 408 | 413 }> {
-	try {
-		const bytes = await readBoundedBytes(request, limit, {
-			timeoutMs,
-			signal: request.signal,
-		});
-		return { ok: true, bytes };
-	} catch (error) {
-		if (error instanceof BodyTooLargeError) return { ok: false, status: 413 };
-		if (request.signal.aborted || isTimeoutOrAbortError(error)) return { ok: false, status: 408 };
-		return { ok: false, status: 400 };
-	}
-}
-
-/** The kept headers, lowercased, each at most 2048 characters (longer values are dropped). */
 export function keptHeaders(headers: Headers): Record<string, string> {
 	const kept: Record<string, string> = {};
 	for (const name of KEPT_HEADERS) {
@@ -109,15 +79,14 @@ const OUTCOMES: Record<string, { status: number; body: Json; headers?: Record<st
 	unavailable: { status: 503, body: { error: "Events are unavailable right now" }, headers: { "retry-after": "300" } },
 };
 
-/** The Edge Function. */
 export async function handleEventIntake(request: Request, store: IntakeStore): Promise<Response> {
 	const address = ADDRESS.exec(new URL(request.url).pathname)?.[1];
 	if (!address) return json({ error: "This is not a hook address" }, 404);
 	if (request.method !== "POST") return json({ error: "Method not allowed" }, 405, { allow: "POST" });
 	const headers = keptHeaders(request.headers);
-	if (UTF8_ENCODER.encode(JSON.stringify(headers)).length > MAX_HEADERS_JSON_BYTES)
+	if (Buffer.byteLength(JSON.stringify(headers), "utf8") > MAX_HEADERS_JSON_BYTES)
 		return json({ error: "The headers are too large" }, 431);
-	const read = await readBody(request, MAX_BODY_BYTES);
+	const read = await readBoundedRequestBody(request, MAX_BODY_BYTES);
 	if (!read.ok) {
 		if (read.status === 413) return json({ error: "The body is over 256 KiB" }, 413);
 		if (read.status === 408) return json({ error: "Request body timed out" }, 408);
@@ -147,7 +116,7 @@ export async function handleEventIntake(request: Request, store: IntakeStore): P
 		console.error(`event-intake: unexpected outcome ${JSON.stringify(result.outcome)}`);
 		return json({ error: "Events are unavailable right now" }, 503);
 	}
-	const retryAfter =
+	const retryAfter: Record<string, string> =
 		typeof result.retryAfterSeconds === "number" && Number.isInteger(result.retryAfterSeconds)
 			? { "retry-after": String(result.retryAfterSeconds) }
 			: {};

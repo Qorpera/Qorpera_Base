@@ -1,61 +1,58 @@
-/* Dragging agents, group chats and member contacts in the rail: between sections, into
- * or out of the pinned row, and up or down inside one. Rows carry data-agent-id, for a
- * group chat data-room-id, or for a contact data-member-id; the places they can land
- * carry data-drop-zone ("pinned", "section:<id>", "unassigned" or, for contacts,
- * "members"). The list says what kind is dragged (data-dragging), so a zone that takes
- * only that kind can show itself. The rows make way while a row is dragged, as the
- * apps drawer's icons do (Jonas, 10 Nov 2026: "I prefer the style used when reordering
- * the interfaces with immediate orderswitching"): the row lifts off as an image under
- * the pointer, an empty space of its shape stands where it would land, and the rows
- * around glide to open and close it. Letting go drops it into that space. Off the rail
- * the space goes back to where the row started, and Escape puts everything back. A
- * press that never moves stays an ordinary click. While a row is lifted the rail is not
- * drawn afresh (the hooks' `end` draws what changed meanwhile). */
-
 import { easing, reducedMotion } from "./motion.ts";
 import { uiScale } from "./scale.ts";
 
 export interface RailDrop {
-	/** The agent, group chat or contact dropped. */
 	itemId: string;
 	kind: RailDragKind;
 	zone: string;
-	/** The zone's agents, group chats and contacts after the drop, the dragged one included, in order. */
 	order: string[];
 }
 
 export type RailDragKind = "agent" | "room" | "member" | "surface";
 
 export interface RailDragHooks {
-	/** Whether this item can be picked up now (no search running, the sidebar is loaded…). */
 	canDrag(itemId: string): boolean;
-	/** Whether the item may land in this zone. */
 	accepts(zone: string, itemId: string): boolean;
-	/** Told before anything on the screen moves: the row still stands in the zone it left, so what it left behind
-	 * can be read off the list. */
 	drop(drop: RailDrop): void;
-	/** A drag ended, however it ended (dropped, put back, given up): the rail may draw again. */
 	end(): void;
 }
 
-/** What the rail drags: agents, group chats and member contacts. */
 export const RAIL_ITEM = "[data-agent-id], [data-room-id], [data-member-id], [data-surface-id]";
 export const railItemId = (element: HTMLElement) =>
 	element.dataset.agentId ?? element.dataset.roomId ?? element.dataset.memberId ?? element.dataset.surfaceId;
-const itemSelector = (itemId: string) =>
-	`[data-agent-id="${itemId}"], [data-room-id="${itemId}"], [data-member-id="${itemId}"], [data-surface-id="${itemId}"]`;
-/** What glides when the space moves: every row and card, and the titles and slots between them. */
+
+function escapeAttrValue(value: string): string {
+	return typeof CSS !== "undefined" && typeof CSS.escape === "function"
+		? CSS.escape(value)
+		: value.replace(/["\\]/g, "\\$&");
+}
+
+const itemSelector = (itemId: string) => {
+	const escaped = escapeAttrValue(itemId);
+	return `[data-agent-id="${escaped}"], [data-room-id="${escaped}"], [data-member-id="${escaped}"], [data-surface-id="${escaped}"]`;
+};
+
 const LEAVES =
 	".rail-row, .rail-pin, .rail-section-title, .rail-hidden-toggle, .rail-drop-slot, .rail-empty, .rail-surface-item";
 
-/** Design pixels: how far a press moves before it drags, and the band at the list's edges that scrolls it. */
 const THRESHOLD = 6;
 const EDGE = 40;
-/** Design pixels: how near the rows' top the pointer comes before an empty pinned row opens to take a card. */
 const PIN_REACH = 10;
-/** As the apps drawer: the rows' glide, and the image's flight into its place. */
 const GLIDE_MS = 260;
 const SETTLE_MS = 220;
+
+interface ZoneItemBox {
+	readonly item: HTMLElement;
+	readonly rect: DOMRect;
+}
+
+interface GeometryCache {
+	listRect?: DOMRect;
+	pinnedEl?: HTMLElement | null;
+	pinnedRect?: DOMRect;
+	belowPinnedRect?: DOMRect;
+	readonly zoneItems: Map<HTMLElement, readonly ZoneItemBox[]>;
+}
 
 interface Active {
 	itemId: string;
@@ -64,20 +61,17 @@ interface Active {
 	start: { x: number; y: number };
 	offset: { x: number; y: number };
 	source: HTMLElement;
-	/** The row's size at the lift: hidden, it measures nothing. */
 	size?: DOMRect;
 	ghost?: HTMLElement;
-	/** The empty space where the row would land. */
 	gap?: HTMLElement;
-	/** Where the row stood at the lift: its zone (none for Hidden agents) and its place there. */
 	home?: { zone: HTMLElement | undefined; index: number };
 	zone?: HTMLElement;
 	index?: number;
 	lastX: number;
 	lastY: number;
+	geometry: GeometryCache;
 }
 
-/** Where an element is laid out, on screen: its box without the glide it may be in the middle of. */
 function layoutRect(element: HTMLElement): DOMRect {
 	const rect = element.getBoundingClientRect();
 	const moved = getComputedStyle(element).translate;
@@ -89,16 +83,15 @@ function layoutRect(element: HTMLElement): DOMRect {
 export class RailDrag {
 	readonly #list: HTMLElement;
 	readonly #hooks: () => RailDragHooks;
+	readonly #signal: AbortSignal;
 	#active: Active | undefined;
 	#frame = 0;
-	/** The glides running now, one per element, so a new move starts each from where it is. */
 	readonly #glides = new Map<Element, Animation>();
 
 	constructor(list: HTMLElement, hooks: () => RailDragHooks, signal: AbortSignal) {
 		this.#list = list;
 		this.#hooks = hooks;
-		// Agent, group chat and contact links and their figures are natively draggable; the rail
-		// drags those itself. Other links keep the browser's own dragging.
+		this.#signal = signal;
 		list.addEventListener(
 			"dragstart",
 			(event) => {
@@ -107,6 +100,8 @@ export class RailDrag {
 			{ signal },
 		);
 		list.addEventListener("pointerdown", (event) => this.#press(event), { signal });
+		list.addEventListener("scroll", () => this.#invalidateGeometry(), { signal, passive: true, capture: true });
+		window.addEventListener("resize", () => this.#invalidateGeometry(), { signal, passive: true });
 		document.addEventListener("pointermove", (event) => this.#move(event), { signal });
 		document.addEventListener("pointerup", (event) => this.#release(event), { signal });
 		document.addEventListener("pointercancel", () => this.cancel(), { signal });
@@ -122,22 +117,30 @@ export class RailDrag {
 			{ capture: true, signal },
 		);
 		window.addEventListener("blur", () => this.cancel(), { signal });
-		signal.addEventListener("abort", () => this.cancel());
+		signal.addEventListener("abort", () => this.cancel(), { once: true });
 	}
 
-	/** The item being dragged, once the pointer has moved far enough. */
 	get dragging(): string | undefined {
 		return this.#active?.ghost ? this.#active.itemId : undefined;
 	}
 
-	/** Puts the row back where it stood at the lift, and drops a press not lifted yet. */
 	cancel(): void {
 		const active = this.#active;
 		if (!active) return;
 		this.#active = undefined;
 		if (!active.ghost) return;
-		this.#land(active, active.source, () => active.gap?.remove());
+		this.#land(active, active.source, () => active.gap?.remove(), this.#signal.aborted);
 		this.#hooks().end();
+	}
+
+	#invalidateGeometry(): void {
+		const geometry = this.#active?.geometry;
+		if (!geometry) return;
+		geometry.listRect = undefined;
+		geometry.pinnedEl = undefined;
+		geometry.pinnedRect = undefined;
+		geometry.belowPinnedRect = undefined;
+		geometry.zoneItems.clear();
 	}
 
 	#compact(): boolean {
@@ -166,11 +169,11 @@ export class RailDrag {
 			source,
 			lastX: event.clientX,
 			lastY: event.clientY,
+			geometry: { zoneItems: new Map() },
 		};
 	}
 
 	#begin(active: Active): void {
-		// A redraw between the press and the first move may have rebuilt the row.
 		if (!active.source.isConnected) {
 			const source = this.#list.querySelector<HTMLElement>(itemSelector(active.itemId));
 			if (!source || !this.#hooks().canDrag(active.itemId)) {
@@ -182,7 +185,6 @@ export class RailDrag {
 		const rect = active.source.getBoundingClientRect();
 		const ghost = active.source.cloneNode(true) as HTMLElement;
 		ghost.classList.add("rail-drag-ghost");
-		// Outside the rail the ghost would lose the collapsed rail's layout.
 		ghost.classList.toggle("compact", this.#compact());
 		ghost.classList.remove("active", "menu-open", "is-drag-source", "is-drag-landing");
 		ghost.removeAttribute("href");
@@ -191,7 +193,6 @@ export class RailDrag {
 		ghost.style.width = `${rect.width}px`;
 		ghost.style.height = `${rect.height}px`;
 		active.size = rect;
-		// A clone copies no pixels: the figure's canvas is drawn again from the row's.
 		const drawn = active.source.querySelectorAll("canvas");
 		ghost.querySelectorAll("canvas").forEach((canvas, index) => {
 			const from = drawn[index];
@@ -199,7 +200,6 @@ export class RailDrag {
 		});
 		document.body.append(ghost);
 		active.ghost = ghost;
-		// The row leaves the list and an empty space of its size takes its place, so nothing moves yet.
 		const zone = active.source.closest<HTMLElement>("[data-drop-zone]") ?? undefined;
 		const gap = document.createElement("div");
 		gap.className = "rail-drop-gap";
@@ -217,17 +217,25 @@ export class RailDrag {
 		this.#list.dataset.dragging = active.kind;
 		document.documentElement.classList.add("rail-drag-active");
 		getSelection()?.removeAllRanges();
+		this.#invalidateGeometry();
 		this.#scrollLoop();
 	}
 
-	/** The zone's rows or cards in order, the dragged one left out and its space in its place. */
 	#items(zone: HTMLElement, active: Active): HTMLElement[] {
 		return [...zone.querySelectorAll<HTMLElement>(`${RAIL_ITEM}, .rail-drop-gap`)].filter(
 			(item) => item !== active.source && item.parentElement?.closest(`${RAIL_ITEM}, [data-drop-zone]`) === zone,
 		);
 	}
 
-	/** Gives the space the shape of what stands in `zone`: a card in the pinned row, a row elsewhere. */
+	#zoneItemBoxes(zone: HTMLElement, active: Active): readonly ZoneItemBox[] {
+		const cached = active.geometry.zoneItems.get(zone);
+		if (cached) return cached;
+		const items = this.#items(zone, active).filter((item) => item !== active.gap);
+		const boxes = items.map((item) => ({ item, rect: layoutRect(item) }));
+		active.geometry.zoneItems.set(zone, boxes);
+		return boxes;
+	}
+
 	#shape(active: Active, zone: HTMLElement | undefined): void {
 		const gap = active.gap!;
 		const card = zone?.dataset.dropZone === "pinned";
@@ -237,7 +245,6 @@ export class RailDrag {
 			? undefined
 			: ((zone ?? this.#list).querySelector<HTMLElement>(`${like}:not(.is-drag-source)`) ??
 				this.#list.querySelector<HTMLElement>(`${like}:not(.is-drag-source)`));
-		// With nothing of that shape to measure, the stylesheet's size stands.
 		const rect = sample ? sample.getBoundingClientRect() : active.source.matches(like) ? active.size : undefined;
 		gap.style.width = card && rect?.width ? `${rect.width}px` : "";
 		gap.style.height = rect?.height ? `${rect.height}px` : "";
@@ -258,33 +265,27 @@ export class RailDrag {
 		this.#target(event.clientX, event.clientY);
 	}
 
-	/** Finds the zone under the pointer and the place in it, and moves the space there. Over
-	 * the rail but no zone (or one that takes no more), the space stays where it is; off the
-	 * rail it goes back to where the row started. */
 	#target(x: number, y: number): void {
 		const active = this.#active!;
-		const listRect = this.#list.getBoundingClientRect();
+		active.geometry.listRect ??= this.#list.getBoundingClientRect();
+		const listRect = active.geometry.listRect;
 		const inside = x >= listRect.left && x <= listRect.right && y >= listRect.top && y <= listRect.bottom;
 		if (!inside) {
 			this.#put(active, active.home!.zone, active.home!.index);
 			return;
 		}
 		this.#reach(active, y);
-		// The zones themselves never glide, so they say where the pointer is in the list as it stands, whatever
-		// row is passing over it.
 		const zone = document
 			.elementsFromPoint(x, y)
 			.find(
 				(element): element is HTMLElement => element.matches("[data-drop-zone]") && this.#list.contains(element),
 			);
 		if (!zone || !this.#hooks().accepts(zone.dataset.dropZone!, active.itemId)) return;
-		const items = this.#items(zone, active).filter((item) => item !== active.gap);
-		// The collapsed rail stacks pinned figures in a column: they order like rows there.
+		const boxes = this.#zoneItemBoxes(zone, active);
 		const grid = zone.dataset.dropZone === "pinned" && !this.#compact();
-		let index = items.length;
-		for (const [position, item] of items.entries()) {
-			// Where the rows will stand, not where a glide has them now, so a move never undoes itself.
-			const rect = layoutRect(item);
+		let index = boxes.length;
+		for (let position = 0; position < boxes.length; position++) {
+			const rect = boxes[position]!.rect;
 			const before = grid
 				? y < rect.top || (y <= rect.bottom && x < rect.left + rect.width / 2)
 				: y < rect.top + rect.height / 2;
@@ -296,24 +297,32 @@ export class RailDrag {
 		this.#put(active, zone, index);
 	}
 
-	/** An empty pinned row (or one whose only card is lifted) opens only when the pointer comes up to it, so
-	 * lifting a row never pushes the list down under the pointer. It closes once the pointer is a little past it. */
 	#reach(active: Active, y: number): void {
-		const pinned = this.#list.querySelector<HTMLElement>(':scope > [data-drop-zone="pinned"]');
+		const { geometry } = active;
+		if (geometry.pinnedEl === undefined) {
+			geometry.pinnedEl = this.#list.querySelector<HTMLElement>(':scope > [data-drop-zone="pinned"]');
+		}
+		const pinned = geometry.pinnedEl;
 		const open = this.#list.classList.contains("rail-pin-open");
 		let want = false;
 		if (pinned && this.#hooks().accepts("pinned", active.itemId)) {
 			const margin = PIN_REACH * uiScale();
-			if (open) want = y <= pinned.getBoundingClientRect().bottom + margin;
-			else {
-				const below = pinned.nextElementSibling;
-				want = below ? y < layoutRect(below as HTMLElement).top + margin : true;
+			if (open) {
+				geometry.pinnedRect ??= pinned.getBoundingClientRect();
+				want = y <= geometry.pinnedRect.bottom + margin;
+			} else {
+				const below = pinned.nextElementSibling as HTMLElement | null;
+				if (below) {
+					geometry.belowPinnedRect ??= layoutRect(below);
+					want = y < geometry.belowPinnedRect.top + margin;
+				} else {
+					want = true;
+				}
 			}
 		}
 		if (want !== open) this.#glide(() => this.#list.classList.toggle("rail-pin-open", want));
 	}
 
-	/** Moves the space to `index` in `zone` (none: back to where the row started), the rows gliding. */
 	#put(active: Active, zone: HTMLElement | undefined, index: number): void {
 		const gap = active.gap!;
 		if (zone !== active.zone) {
@@ -341,7 +350,6 @@ export class RailDrag {
 			this.#shape(active, home ? active.home!.zone : zone);
 			if (place) place[0][place[1]](gap);
 			else if (zone) {
-				// An empty zone: the space goes where its rows would be.
 				const slot = zone.querySelector(":scope > .rail-drop-slot");
 				if (slot) slot.before(gap);
 				else (zone.querySelector(".rail-section-list") ?? zone).append(gap);
@@ -349,24 +357,38 @@ export class RailDrag {
 		});
 	}
 
-	/** Runs `change` and lets every row it moves glide from where it stood. */
-	#glide(change: () => void): void {
+	#glide(change: () => void, skipAnimation = false): void {
 		const leaves = [...this.#list.querySelectorAll<HTMLElement>(LEAVES)];
-		const from = new Map(leaves.map((leaf) => [leaf, leaf.getBoundingClientRect()]));
+		const from = new Map<HTMLElement, DOMRect>();
+		if (!skipAnimation && !reducedMotion()) {
+			for (const leaf of leaves) from.set(leaf, leaf.getBoundingClientRect());
+		}
 		change();
-		if (reducedMotion()) return;
-		const curve = easing("--ease-spring");
+		this.#invalidateGeometry();
+		if (skipAnimation || reducedMotion()) {
+			for (const anim of this.#glides.values()) anim.cancel();
+			this.#glides.clear();
+			return;
+		}
+		const connected: HTMLElement[] = [];
 		for (const leaf of leaves) {
 			if (!leaf.isConnected || typeof leaf.animate !== "function") continue;
-			// A glide still running starts again from where it has the row now.
 			this.#glides.get(leaf)?.cancel();
+			connected.push(leaf);
+		}
+		const moves: { readonly leaf: HTMLElement; readonly dx: number; readonly dy: number }[] = [];
+		for (const leaf of connected) {
 			const was = from.get(leaf)!;
 			const now = leaf.getBoundingClientRect();
-			// What was not drawn before (the opened pinned row's slot) or is not drawn now has nowhere to glide from.
 			if (!was.width || !was.height || !now.width || !now.height) continue;
 			const dx = was.left - now.left;
 			const dy = was.top - now.top;
 			if (Math.abs(dx) < 1 && Math.abs(dy) < 1) continue;
+			moves.push({ leaf, dx, dy });
+		}
+		if (!moves.length) return;
+		const curve = easing("--ease-spring");
+		for (const { leaf, dx, dy } of moves) {
 			const glide = leaf.animate([{ translate: `${dx}px ${dy}px` }, { translate: "0 0" }], {
 				duration: GLIDE_MS,
 				easing: curve,
@@ -380,13 +402,13 @@ export class RailDrag {
 		}
 	}
 
-	/** Near the top or bottom edge the list scrolls under the pointer. */
 	#scrollLoop(): void {
 		const step = () => {
 			const active = this.#active;
 			if (!active?.ghost) return;
 			const dock = this.#dockAt(active.lastX, active.lastY);
 			if ((dock && this.#edgeScroll(dock, active.lastY)) || this.#edgeScroll(this.#list, active.lastY)) {
+				this.#invalidateGeometry();
 				this.#target(active.lastX, active.lastY);
 			}
 			this.#frame = requestAnimationFrame(step);
@@ -409,8 +431,7 @@ export class RailDrag {
 		return scroller.scrollTop !== before;
 	}
 
-	// WHY: the rail's dock (Agents and Members) scrolls by itself inside the list: over it the dock scrolls first, and
-	// the list once the dock can go no further.
+	// WHY: The rail dock scrolls independently inside the list, so over it the dock scrolls first before the outer list.
 	#dockAt(x: number, y: number): HTMLElement | undefined {
 		return document
 			.elementsFromPoint?.(x, y)
@@ -424,7 +445,6 @@ export class RailDrag {
 			this.#active = undefined;
 			return;
 		}
-		// The press ends on a link: that click is the drop, not a navigation.
 		const swallow = (click: MouseEvent) => {
 			click.preventDefault();
 			click.stopPropagation();
@@ -439,8 +459,6 @@ export class RailDrag {
 		this.#active = undefined;
 		const gap = active.gap!;
 		const order = this.#items(zone, active).map((item) => (item === gap ? active.itemId : railItemId(item)!));
-		// A row that lands among rows takes the space itself, so the drop moves nothing on the screen. A row
-		// pinned or unpinned changes shape: the space holds its place until the rail draws the new card or row.
 		const same = gap.classList.contains("is-pin") === active.source.classList.contains("rail-pin");
 		const hooks = this.#hooks();
 		hooks.drop({ itemId: active.itemId, kind: active.kind, zone: zone.dataset.dropZone!, order });
@@ -448,7 +466,6 @@ export class RailDrag {
 			gap.replaceWith(active.source);
 			active.source.classList.replace("is-drag-source", "is-drag-landing");
 		}
-		// Drawn now, the rail stands as it will (the drop drew the change at once).
 		hooks.end();
 		gap.remove();
 		const selector = itemSelector(active.itemId);
@@ -461,32 +478,28 @@ export class RailDrag {
 		this.#land(active, landed);
 	}
 
-	/** The list is an ordinary list again (after `change`), its rows gliding there, and the image flies into
-	 * `landed`, which shows when it gets there. */
-	#land(active: Active, landed: HTMLElement, change?: () => void): void {
+	#land(active: Active, landed: HTMLElement, change?: () => void, immediate = false): void {
 		cancelAnimationFrame(this.#frame);
 		document.documentElement.classList.remove("rail-drag-active");
 		const ghost = active.ghost!;
-		// The row comes back into the list unseen, keeping its space, so it can glide like the rest.
 		this.#glide(() => {
 			change?.();
 			active.zone?.classList.remove("is-drop-target");
 			this.#list.classList.remove("rail-dragging", "rail-pin-open");
 			delete this.#list.dataset.dragging;
 			active.source.classList.remove("is-drag-source");
-			if (landed.isConnected) landed.classList.add("is-drag-landing");
-		});
+			if (!immediate && landed.isConnected) landed.classList.add("is-drag-landing");
+		}, immediate);
 		const done = () => {
 			ghost.remove();
 			landed.classList.remove("is-drag-landing");
 		};
-		if (!landed.isConnected || reducedMotion() || typeof ghost.animate !== "function") {
+		if (immediate || !landed.isConnected || reducedMotion() || typeof ghost.animate !== "function") {
 			done();
 			return;
 		}
 		const to = layoutRect(landed);
 		const from = ghost.getBoundingClientRect();
-		// A card that lands as a row (or a row as a card) has another shape: the image fades on its way.
 		const fits = Math.abs(to.width - from.width) < 2 && Math.abs(to.height - from.height) < 2;
 		const left = to.left + (to.width - from.width) / 2;
 		const top = to.top + (to.height - from.height) / 2;
@@ -499,7 +512,6 @@ export class RailDrag {
 		);
 		flight.addEventListener?.("finish", done);
 		flight.addEventListener?.("cancel", done);
-		// However the flight ends (a hidden tab runs no animations), the row shows.
 		setTimeout(done, SETTLE_MS + 200);
 	}
 }

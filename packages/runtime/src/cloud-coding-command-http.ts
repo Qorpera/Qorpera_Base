@@ -160,8 +160,6 @@ function validToken(value: string): boolean {
 	return isValidBase64UrlToken(value);
 }
 
-/** The receipt with nothing of its command (F3 5g-5): none of its output, nor how much it printed or lost, nor whether
- * or how it ended, whatever page was asked. */
 function hiddenReceipt(receipt: CloudCodingCommandReceipt, state: CloudCodingCommandHidden): CloudCodingCommandReceipt {
 	return parseCloudCodingCommandReceipt({
 		...receipt,
@@ -179,18 +177,12 @@ function isHidden(receipt: CloudCodingCommandReceipt): boolean {
 	);
 }
 
-/** Credential and binding are host-only; no model argument chooses a host,
- * route, VM or cloud authority. There are no automatic effect retries. */
 export function createHttpCloudCodingCommandGateway(options: {
 	url: string;
 	token: string;
 	binding: CloudNativeToolBinding;
-	/** G2-6b: the run's holder credential, read per request (NativeHostDispatch.holderHeader). Null only for an
-	 * executor forwarding to its peer, which holds no run's lease. */
 	holder: (() => string) | null;
 	authorize: CloudCodingCommandGateway["authorize"];
-	/** What the executors said they take for a page (keyholes S1): one per process, shared by its gateways. A gateway
-	 * without it learns only from its own answers. */
 	pages?: CloudCommandPages;
 	allowLoopback?: boolean;
 	fetch?: typeof fetch;
@@ -207,11 +199,9 @@ export function createHttpCloudCodingCommandGateway(options: {
 		admittedScope: CloudCodingCommandScope,
 		input: CommandInput | CloudCodingCommandRead,
 		signal: AbortSignal,
-		/** Set when the executor answered with a refusal of its own (4xx), not a proxy's or a server's failure (5xx). */
 		answer: { refused: boolean } = { refused: false },
 	): Promise<unknown> => {
 		try {
-			// A read asks the executor for no more than it said it takes; a smaller page answers it as well.
 			const read = action === "read" ? parseCloudCodingCommandRead(input) : undefined;
 			const asked = read ? { ...read, limit: Math.min(read.limit ?? 4096, pages.of(origin)) } : input;
 			const admitted = parseRequest(
@@ -247,7 +237,6 @@ export function createHttpCloudCodingCommandGateway(options: {
 						(admitted.action === "start" && receipt.inputSha256 !== admitted.input.inputSha256)
 					)
 						throw new Error(ERROR);
-					// A receipt that shows nothing of its command answers any page (F3 5g-5).
 					if (
 						admitted.action === "read" &&
 						!isHidden(receipt) &&
@@ -264,17 +253,12 @@ export function createHttpCloudCodingCommandGateway(options: {
 			throw new Error(ERROR);
 		}
 	};
-	/** A call; a read once more when the executor stopped saying what it takes (one rolled back under this process),
-	 * since such an executor refuses a page past what it takes and says nothing, and a refused read showed nothing. A
-	 * failure that is not the executor's refusal (5xx, no answer) is never asked again. */
 	const request = async (
 		action: "start" | "read" | "cancel",
 		admittedScope: CloudCodingCommandScope,
 		input: CommandInput | CloudCodingCommandRead,
 		signal: AbortSignal,
 	): Promise<unknown> => {
-		// What a read may ask the executor for now; nothing for any other call, or a read that does not parse (`send`
-		// refuses it).
 		const limit = (): number => {
 			try {
 				return action === "read" ? Math.min(parseCloudCodingCommandRead(input).limit ?? 4096, pages.of(origin)) : 0;
@@ -299,14 +283,9 @@ export function createHttpCloudCodingCommandGateway(options: {
 	});
 }
 
-/** How a command's receipt shows nothing of the command (F3 5g-5): `machine_stopped` for one started on a disk its
- * machine no longer has, or on another machine; `unconfirmed` for one the host can say nothing of now. */
 export type CloudCodingCommandHidden = "machine_stopped" | "unconfirmed";
-/** A call's work on the executor that holds the command's machine. */
 export interface CloudCodingCommandExecution {
 	readonly receipt: unknown;
-	/** Whether the receipt shows nothing of its command, and as what; undefined when it shows it. The service asks it
-	 * once, after its final authorization and right before it sends the answer: the one check that decides it. */
 	hidden(signal: AbortSignal): Promise<CloudCodingCommandHidden | undefined>;
 }
 
@@ -330,38 +309,19 @@ export interface CloudCodingCommandAuthority {
 
 export interface CloudCodingCommandServiceOptions {
 	token: string;
-	/** G2-6b: whether the request's holder credential (x-qorpera-identity) holds its binding's run lease
-	 * (qorpera_native_binding_proven), asked before anything else about the binding. It resolves only for a proven
-	 * binding. Null only on the executors' peer listener: its own token is held by executors alone, and each proved the
-	 * guest's holder at its own ingress before forwarding. */
 	proveBinding: ((binding: CloudNativeToolBinding, holder: string, signal: AbortSignal) => Promise<void>) | null;
-	/** Recheck the current native binding, request lease, worker/VM/turn and
-	 * original command receipt. For start also compare command+timeout against
-	 * its canonical admitted arguments. Return the original command input hash. */
 	authorize(
 		request: CloudCodingCommandHttpRequest,
 		signal: AbortSignal,
 		holder?: string | null,
 	): Promise<CloudCodingCommandAuthority>;
-	/** Trusted host composition constructs the fixed LXD guest transport after
-	 * SQL authority checks; never execute a shell on the host. */
 	execute(
 		request: CloudCodingCommandHttpRequest,
 		signal: AbortSignal,
 		authority?: CloudCodingCommandAuthority,
 	): Promise<CloudCodingCommandExecution>;
 	consolidatedCodingAuth?: boolean;
-	/** Company machines' commands on the same ingress (/v1/machine-commands/*),
-	 * when this executor routes them. */
 	machines?: CloudMachineCommandServiceOptions;
-	/**
-	 * The agent's home on the same ingress (slice 1): the one route that keeps a channel open, so a run's Codex can
-	 * run its own shell and file tools on its machine. `authorize` is SQL's
-	 * (`qorpera_authorize_home_session`), asked after the holder is proven and before a byte reaches the machine;
-	 * `open` starts `codex exec-server --listen stdio` on the machine as its agent account (or, for a channel of kind
-	 * `sftp`, OpenSSH's `sftp-server`: Claude Code's file channel, slice C1), on this node's own machine
-	 * or, for a machine another node holds, through that node's peer listener (as a machine command is forwarded).
-	 */
 	home?: {
 		authorize(
 			request: { binding: CloudNativeToolBinding; machineId: string; sessionId: string },
@@ -386,7 +346,6 @@ export interface CloudCodingCommandServiceOptions {
 	};
 	host?: "127.0.0.1" | "::1";
 	port?: number;
-	/** How often an open home channel says it is still there (CLOUD_HOME_CHANNEL_KEEPALIVE): the tests' own shorter one. */
 	homeKeepAliveMs?: number;
 }
 
@@ -398,8 +357,6 @@ async function readRequest(request: IncomingMessage, signal: AbortSignal): Promi
 		tooLargeError: ERROR,
 	});
 }
-/** One JSON answer, within its bound: a receipt's (128 KiB), or a screen's with its picture (machine_screen). Each says
- * what a page of a command's log may ask this executor for (keyholes S1). */
 function replyJson(reply: ServerResponse, status: number, value: unknown, limit = RESULT_LIMIT): void {
 	writeJsonResponse(reply, status, value, {
 		maxBytes: limit,
@@ -407,8 +364,6 @@ function replyJson(reply: ServerResponse, status: number, value: unknown, limit 
 		headers: { [CLOUD_COMMAND_PAGE_HEADER]: String(CLOUD_CODING_COMMAND_PAGE_BYTES) },
 	});
 }
-/** Loopback-only backend for a separately configured TLS proxy; the bearer
- * credential comes from private systemd credential provisioning. */
 export class HttpCloudCodingCommandService {
 	readonly #options: CloudCodingCommandServiceOptions;
 	readonly #token: Buffer;
@@ -454,12 +409,6 @@ export class HttpCloudCodingCommandService {
 		socket.once("close", () => clearTimeout(timer));
 	}
 
-	/**
-	 * One run's channel to its home (slice 1), on an upgraded socket: the transport token, then the run's holder
-	 * proven as every other route proves it, then the handshake line, then SQL's authority for this session, and only
-	 * then the machine. Anything that does not hold ends the socket with one line saying why, in the words the host
-	 * gives the model, and never an address, a token or a session of another run.
-	 */
 	async #home(request: IncomingMessage, socket: Socket, head: Buffer): Promise<void> {
 		const home = this.#options.home;
 		const codingChannel = this.#options.codingChannel;
@@ -478,6 +427,7 @@ export class HttpCloudCodingCommandService {
 		socket.on("error", () => undefined);
 		if (head.byteLength > 0) socket.unshift(head);
 		let endedGracefully = false;
+		let headersFlushed = false;
 		const endGracefully = (payload: string): void => {
 			endedGracefully = true;
 			socket.end(payload);
@@ -553,6 +503,7 @@ export class HttpCloudCodingCommandService {
 					{ binding, holder, kind: homeHandshake.kind ?? "exec" },
 					controller.signal,
 				);
+				headersFlushed = true;
 				socket.write(
 					`${JSON.stringify({ ok: true, sessionId: authority.sessionId, machine: authority.machine })}\n`,
 				);
@@ -576,21 +527,20 @@ export class HttpCloudCodingCommandService {
 					{ binding, scope: codingHandshake.scope, holder, kind },
 					controller.signal,
 				);
+				headersFlushed = true;
 				socket.write(`${JSON.stringify({ ok: true, workerId: authority.workerId, vmId: authority.vmId })}\n`);
 			} else {
 				endGracefully(`${JSON.stringify({ ok: false, reason: "unavailable" })}\n`);
 				return;
 			}
-			// A front ends an upgraded connection that is quiet for its read timeout: while the channel is open this end
-			// says it is there, and the run's own such lines go no further than here.
 			stopKeepAlive = cloudHomeChannelKeepAlive(
 				socket,
 				this.#options.homeKeepAliveMs ?? CLOUD_HOME_CHANNEL_KEEPALIVE_MS,
 			);
-			const machine = side;
-			// Either side ending ends the other (review round 1, F3): the exec-server on the machine waits on its
-			// stdin, so a run's slot that went must not leave a process running there, and a machine whose channel
-			// closed must not leave the slot waiting for an answer that cannot come.
+			const machine = side as CloudHomeChannelSide & {
+				write(line: string): unknown;
+				drain?(drainSignal: AbortSignal): Promise<boolean>;
+			};
 			const fromMachine = (async () => {
 				try {
 					for await (const line of machine.lines) {
@@ -611,20 +561,31 @@ export class HttpCloudCodingCommandService {
 				}
 			})();
 			try {
-				for await (const line of cloudHomeChannelWithoutKeepAlive(clientLines)) machine.write(line);
+				for await (const line of cloudHomeChannelWithoutKeepAlive(clientLines)) {
+					if (controller.signal.aborted) break;
+					const result: unknown = machine.write(line);
+					if (result instanceof Promise) {
+						const settled: unknown = await result;
+						if (settled === false) break;
+					} else if (result === false && machine.drain) {
+						if (!(await machine.drain(controller.signal))) break;
+					}
+				}
 			} finally {
 				await side.close().catch(() => undefined);
 				side = undefined;
 			}
 			await fromMachine.catch(() => undefined);
 		} catch (error) {
-			// A peer's refusal keeps its reason, so the run's host can tell the model which it is; anything else is
-			// only "unavailable", never the error's own words.
-			const reason =
-				error instanceof CloudHomeChannelRefused && CLOUD_HOME_CHANNEL_REASON.test(error.reason)
-					? error.reason
-					: "unavailable";
-			if (socket.writable) endGracefully(`${JSON.stringify({ ok: false, reason })}\n`);
+			if (!headersFlushed && socket.writable) {
+				const reason =
+					error instanceof CloudHomeChannelRefused && CLOUD_HOME_CHANNEL_REASON.test(error.reason)
+						? error.reason
+						: "unavailable";
+				endGracefully(`${JSON.stringify({ ok: false, reason })}\n`);
+			} else {
+				socket.destroy();
+			}
 		} finally {
 			stopKeepAlive();
 			socket.removeListener("close", onSocketClose);
@@ -643,8 +604,6 @@ export class HttpCloudCodingCommandService {
 		const server = createServer((request, reply) => {
 			void this.#handle(request, reply);
 		});
-		// The home's channel (slice 1). An upgraded socket leaves the per-request bounds below behind, which a channel
-		// that lives as long as a model's turn cannot keep; every other route stays exactly as it is.
 		if (this.#options.home || this.#options.codingChannel)
 			server.on("upgrade", (request, socket, head) => void this.#home(request, socket as Socket, head));
 		this.#server = server;
@@ -706,35 +665,28 @@ export class HttpCloudCodingCommandService {
 				? /^\/v1\/machine-commands\/(start|read|cancel)$/.exec(request.url ?? "")
 				: null;
 			const wakeRoute = this.#options.machines?.wake && request.url === "/v1/machine-commands/wake";
-			// save_coding_value (20260930705000): the machine's clipboard helper, for one executing receipt.
 			const codingValueRoute =
 				this.#options.machines?.codingValue && request.url === "/v1/machine-commands/coding-value";
 			const accountFillRoute =
 				this.#options.machines?.accountFill && request.url === "/v1/machine-commands/account-fill";
-			// machine_screen (20260930708000): the machine's screen helper, for a look or one executing receipt.
 			const screenRoute = this.#options.machines?.screen && request.url === "/v1/machine-commands/screen";
 			const appRoute = this.#options.machines?.app && request.url === "/v1/machine-commands/app";
-			// A member's look (20260930712000): on the peer listener only (no run's lease to prove), from another executor.
 			const memberScreenRoute =
 				this.#options.proveBinding === null &&
 				this.#options.machines?.memberScreen &&
 				request.url === "/v1/machine-commands/member-screen";
-			// A member's action (20260930713000): on the peer listener only, from another executor, as the look.
 			const memberActRoute =
 				this.#options.proveBinding === null &&
 				this.#options.machines?.memberAct &&
 				request.url === "/v1/machine-commands/member-act";
-			// A member's start of the desktop (20260930714000): on the peer listener only, from another executor, as the look.
 			const memberStartRoute =
 				this.#options.proveBinding === null &&
 				this.#options.machines?.memberStart &&
 				request.url === "/v1/machine-commands/member-start";
-			// A member's pointer move (20260930744000): on the peer listener only, from another executor, as the look.
 			const memberPointerRoute =
 				this.#options.proveBinding === null &&
 				this.#options.machines?.memberPointer &&
 				request.url === "/v1/machine-commands/member-pointer";
-			// A member's live picture (20260930745000): on the peer listener only, from the executor that admitted the stream.
 			const memberStreamRoute =
 				this.#options.proveBinding === null &&
 				this.#options.machines?.memberStream &&
@@ -761,8 +713,6 @@ export class HttpCloudCodingCommandService {
 			)
 				throw new Error(ERROR);
 			const body = await readRequest(request, controller.signal);
-			// G2-6b: the run's own lease proves the binding before either route asks anything about it (a machine
-			// start's authorization already records the command).
 			if (this.#options.proveBinding !== null && !(route && this.#options.consolidatedCodingAuth))
 				await this.#options.proveBinding(
 					parseCloudNativeToolBinding((body as { binding?: unknown } | null)?.binding),
@@ -787,7 +737,6 @@ export class HttpCloudCodingCommandService {
 						),
 					);
 				} catch (error) {
-					// Only a refusal the agent can act on is told apart, by its fixed code.
 					if (!(error instanceof CloudMachineCodingValueRefusal)) throw error;
 					replyJson(reply, 409, { code: error.code });
 				}
@@ -805,7 +754,6 @@ export class HttpCloudCodingCommandService {
 						),
 					);
 				} catch (error) {
-					// Only a refusal the agent can act on is told apart, by its fixed code (and the vault's own words).
 					if (!(error instanceof CloudMachineAccountFillRefusal)) throw error;
 					replyJson(reply, 409, {
 						code: error.code,
@@ -827,7 +775,6 @@ export class HttpCloudCodingCommandService {
 						CLOUD_MACHINE_SCREEN_RESPONSE_LIMIT,
 					);
 				} catch (error) {
-					// Only a refusal the agent can act on is told apart, by its fixed code.
 					if (!(error instanceof CloudMachineScreenRefusal)) throw error;
 					replyJson(reply, 409, { code: error.code });
 				}
@@ -861,14 +808,12 @@ export class HttpCloudCodingCommandService {
 						CLOUD_MACHINE_SCREEN_RESPONSE_LIMIT,
 					);
 				} catch (error) {
-					// Only a refusal the member's window acts on is told apart, by its fixed code.
 					if (!(error instanceof CloudMemberMachineScreenRefusal)) throw error;
 					replyJson(reply, 409, { code: error.code });
 				}
 				return;
 			}
 			if (memberActRoute && this.#options.machines?.memberAct) {
-				// The body holds what the member typed: it is read here and passed on, and never logged or answered.
 				const admitted = parseCloudMemberMachineActPeerRequest(body);
 				try {
 					replyJson(
@@ -880,7 +825,6 @@ export class HttpCloudCodingCommandService {
 						),
 					);
 				} catch (error) {
-					// Only a refusal the member's window acts on is told apart, by its fixed code.
 					if (!(error instanceof CloudMemberMachineActRefusal)) throw error;
 					replyJson(reply, 409, { code: error.code });
 				}
@@ -888,8 +832,6 @@ export class HttpCloudCodingCommandService {
 			}
 			if (memberStreamRoute && this.#options.machines?.memberStream) {
 				const admitted = parseCloudMemberMachineStreamPeerRequest(body);
-				// A live picture lasts while it is watched (its own bound, 8 h), not a command's 30 s; it ends when the asking
-				// executor closes its request.
 				clearTimeout(timeout);
 				let begun = false;
 				const begin = () => {
@@ -904,9 +846,6 @@ export class HttpCloudCodingCommandService {
 					send: async (message: Buffer) => {
 						if (controller.signal.aborted) throw new Error(ERROR);
 						begin();
-						// The head and the picture as writes in one, corked: the picture's bytes are never copied here. Waiting
-						// for the asking executor to drain ends with this request too: nothing of it waits past the stream's end
-						// (review r2 F3 of #1746); and at most MEMBER_STREAM_UNFLUSHED_MESSAGES wait unflushed.
 						await writeMemberStreamMessage(
 							reply,
 							way,
@@ -920,7 +859,6 @@ export class HttpCloudCodingCommandService {
 				try {
 					reason = await this.#options.machines.memberStream(admitted, sink, controller.signal);
 				} catch (error) {
-					// Only a refusal before anything was sent is told apart, by its fixed code.
 					if (!begun && error instanceof CloudMemberMachinePointerRefusal) {
 						replyJson(reply, 409, { code: error.code });
 						return;
@@ -944,7 +882,6 @@ export class HttpCloudCodingCommandService {
 						),
 					);
 				} catch (error) {
-					// Only a refusal the member's window acts on is told apart, by its fixed code.
 					if (!(error instanceof CloudMemberMachinePointerRefusal)) throw error;
 					replyJson(reply, 409, { code: error.code });
 				}
@@ -962,7 +899,6 @@ export class HttpCloudCodingCommandService {
 						),
 					);
 				} catch (error) {
-					// Only a refusal the member's window acts on is told apart, by its fixed code.
 					if (!(error instanceof CloudMemberMachineStartRefusal)) throw error;
 					replyJson(reply, 409, { code: error.code });
 				}
@@ -976,7 +912,6 @@ export class HttpCloudCodingCommandService {
 						await serveCloudMachineCommand(this.#options.machines, body, machineRoute[1], controller.signal),
 					);
 				} catch (error) {
-					// Only a refusal the agent can act on is told apart, by its fixed code (and its folder cause, 6e-2a).
 					if (!(error instanceof CloudMachineCommandRefusal)) throw error;
 					replyJson(reply, 409, {
 						code: error.code,
@@ -1008,9 +943,6 @@ export class HttpCloudCodingCommandService {
 				receipt.commandId !== admitted.input.commandId
 			)
 				throw new Error(ERROR);
-			// F3 5g-5: whether anything of the command is shown is decided here, once, after every authorization of the call
-			// (the executor's last one may have marked the machine for a new disk, and another turn may have rebuilt it
-			// meanwhile); only then is the answer built.
 			const hidden = await executed.hidden(controller.signal);
 			if (hidden !== undefined && hidden !== "machine_stopped" && hidden !== "unconfirmed") throw new Error(ERROR);
 			controller.signal.throwIfAborted();

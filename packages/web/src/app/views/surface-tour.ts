@@ -9,6 +9,7 @@ import {
 } from "@qorpera/contracts";
 import { h, icon } from "../../ui/dom.ts";
 import { presentationLocale, t } from "../../ui/preferences.ts";
+import { bytesToBlobPart } from "./surface-studio-shared.ts";
 import type { StudioBinaryReader } from "./surface-studio-stage.ts";
 import { captionHash, parseVoiceClips, type VoiceClipMeta, voiceClipMime } from "./surface-voice-clips.ts";
 
@@ -18,6 +19,7 @@ export interface StudioTourOptions {
 	readonly readBinary: StudioBinaryReader;
 	readonly switchTab: (tab: string) => void;
 	readonly currentTab: () => string;
+	readonly waitForRender?: () => Promise<void>;
 }
 
 const WORDS_PER_SEC = 2.6;
@@ -108,6 +110,7 @@ export class StudioTourController {
 	#muted = false;
 	#index = 0;
 	#beatSeq = 0;
+	#beatAbort: AbortController | null = null;
 	#timer: ReturnType<typeof setTimeout> | undefined;
 	#audio: HTMLAudioElement | null = null;
 	#audioUrl: string | null = null;
@@ -248,6 +251,10 @@ export class StudioTourController {
 	}
 
 	#stopMedia(): void {
+		if (this.#beatAbort) {
+			this.#beatAbort.abort();
+			this.#beatAbort = null;
+		}
 		if (this.#timer) {
 			clearTimeout(this.#timer);
 			this.#timer = undefined;
@@ -303,7 +310,11 @@ export class StudioTourController {
 		this.#stopMedia();
 		if (beat.tab && this.#options.currentTab() !== beat.tab) {
 			this.#options.switchTab(beat.tab);
-			await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+			if (this.#options.waitForRender) {
+				await this.#options.waitForRender();
+			} else {
+				await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+			}
 			if (seq !== this.#beatSeq || this.#options.signal.aborted) return;
 		}
 		runAction(this.#options.root, beat.action);
@@ -318,6 +329,10 @@ export class StudioTourController {
 	}
 
 	async #speakOrWait(text: string, seq: number): Promise<void> {
+		const beatAbort = new AbortController();
+		this.#beatAbort?.abort();
+		this.#beatAbort = beatAbort;
+		const readSignal = AbortSignal.any([this.#options.signal, beatAbort.signal]);
 		let advanced = false;
 		const advance = () => {
 			if (advanced || seq !== this.#beatSeq || !this.#playing || this.#options.signal.aborted) return;
@@ -343,10 +358,10 @@ export class StudioTourController {
 			const ref = binPath ? this.#binaries[binPath] : undefined;
 			if (clip && ref) {
 				try {
-					const bytes = await this.#options.readBinary(ref, this.#options.signal);
-					if (seq !== this.#beatSeq || !this.#playing || this.#options.signal.aborted) return;
+					const bytes = await this.#options.readBinary(ref, readSignal);
+					if (seq !== this.#beatSeq || !this.#playing || readSignal.aborted) return;
 					this.#clearAudio();
-					const blob = new Blob([bytes.slice()], { type: voiceClipMime(clip.file, ref.mediaType) });
+					const blob = new Blob([bytesToBlobPart(bytes)], { type: voiceClipMime(clip.file, ref.mediaType) });
 					const url = URL.createObjectURL(blob);
 					const audio = this.#audio ?? new Audio();
 					this.#audioUrl = url;

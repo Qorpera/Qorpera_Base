@@ -117,7 +117,7 @@ export function parseCodingPicturePath(value: unknown): string {
 	return value;
 }
 
-function codingPictureOutcomeNext(unit: CloudCompanyFolderUnitResult): string {
+function codingPictureOutcomeNext(unit: Pick<CloudCompanyFolderUnitResult, "outcome" | "reason">): string {
 	const reason = unit.reason ?? "";
 	if (unit.outcome === "saved") return SAVED_NEXT;
 	if (reason === "exists")
@@ -259,20 +259,26 @@ export function createCodingPictureTool(options: {
 					"CODING_WORKTREE_UNAVAILABLE: nothing was made; the session worktree folder is not ready in the company folder yet. Retry after the workspace finishes initializing.",
 				);
 			const segments = request.path.split("/");
+			const dirPaths = segments
+				.slice(0, -1)
+				.map((_, index) => `${worktreeArea}/${segments.slice(0, index + 1).join("/")}`);
+			const fullPath = `${worktreeArea}/${request.path}`;
+			const entries = await Promise.all([
+				...dirPaths.map((dirPath) => read(dirPath, context.signal)),
+				read(fullPath, context.signal),
+			]);
 			const missingDirs: string[] = [];
-			for (let index = 0; index < segments.length - 1; index += 1) {
-				const dirPath = `${worktreeArea}/${segments.slice(0, index + 1).join("/")}`;
-				const entry = await read(dirPath, context.signal);
+			for (let index = 0; index < dirPaths.length; index += 1) {
+				const entry = entries[index] ?? null;
 				if (entry === null) {
-					missingDirs.push(dirPath);
+					missingDirs.push(dirPaths[index]!);
 				} else if (entry.kind !== "folder") {
 					throw new CloudToolRefusal(
 						"CODING_PICTURE_PARENT_NOT_A_FOLDER: nothing was made; a parent segment of path is a file or link, not a folder. Choose a different path.",
 					);
 				}
 			}
-			const fullPath = `${worktreeArea}/${request.path}`;
-			const existing = await read(fullPath, context.signal);
+			const existing = entries[dirPaths.length] ?? null;
 			if (existing?.kind === "folder")
 				throw new CloudToolRefusal(
 					"CODING_PICTURE_NOT_A_FILE: nothing was made; that path is a folder. Give a file path ending in .png.",
@@ -281,6 +287,36 @@ export function createCodingPictureTool(options: {
 				throw new CloudToolRefusal(
 					"CODING_PICTURE_IS_A_LINK: nothing was made; that path is a link, and make_picture never follows or replaces links. Choose another path.",
 				);
+			const preflightConflictReason =
+				existing !== null && request.expectedVersion === null
+					? "exists"
+					: existing === null && request.expectedVersion !== null
+						? "missing"
+						: existing !== null &&
+								request.expectedVersion !== null &&
+								existing.version !== request.expectedVersion
+							? "version_mismatch"
+							: undefined;
+			if (preflightConflictReason !== undefined) {
+				const reply: CloudToolContent = {
+					kind: "json",
+					value: {
+						schema: CODING_MAKE_PICTURE_SCHEMA,
+						state: "not_applied",
+						operationKey: request.operationKey,
+						path: request.path,
+						version: null,
+						outcome: "conflict",
+						reason: preflightConflictReason,
+						next: codingPictureOutcomeNext({
+							outcome: "conflict",
+							reason: preflightConflictReason,
+						}),
+					},
+				};
+				remember(request.operationKey, call, reply);
+				return reply;
+			}
 			let made: CloudPictureMade;
 			try {
 				made = await pictures.make({ prompt: request.prompt }, context.signal);

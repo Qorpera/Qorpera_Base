@@ -1,25 +1,4 @@
 #!/usr/bin/env node
-// Node agent (phase B of the node auto-update plan): installs a signed release in place of the running one and keeps
-// exactly one earlier release to roll back to. Commands (root):
-//   stage <folder>      verify release.json + release.sig and every file, then write /opt/qorpera-node/releases/<revision>
-//   adopt <revision>    first release only (migration): point current and every role at it, restarting nothing
-//   apply <revision>    quiet gate, swap current/previous, then per changed role: re-check quiet, point the role at the
-//                       release, restart and verify it; a failed check rolls back by itself only when the release
-//                       keeps the runtime bundle
-//                       [--defer <role>]... leaves a role on its old release, even across a systemd restart, until
-//                       `restart <role>`; a release with order "pause" must defer the node's pauseDeferredRoles
-//                       [--wait <seconds>] waits for a quiet node instead of refusing at once
-//   rollback [--defer <role>]...  swap back to the previous release and restart what differs
-//   switch <role> <old unit>      migration: after the quiet gate, stop and disable the old unit, enable and start the
-//                       role's new unit and verify it; a failed check switches back at once
-//   unswitch <role> <old unit>    migration rollback: stop and disable the new unit, enable and start the old one
-//   restart <role>      point the role at the current release, restart and verify it (a deferred role after resume)
-//   status              JSON: current, previous, staged, each role's release, unit, process and health
-//   gc                  delete releases no role, current or previous uses (staged newer ones stay), leftovers of
-//                       interrupted operations, and journal records of deleted releases
-// Each role runs the release its own link names: /opt/qorpera-node/roles/<role> -> ../releases/<n>.
-// Mutating commands hold an flock on the root-owned /run/lock/qorpera-node-update.lock; a held lock refuses (exit 75).
-// Every node interaction goes through `ports`, so the logic is tested without a node.
 
 import { execFile, spawnSync } from "node:child_process";
 import { createHash, createPublicKey, randomUUID, verify } from "node:crypto";
@@ -50,12 +29,12 @@ const ROLE = /^[a-z][a-z0-9-]{0,31}$/;
 const ENV_KEY = /^[A-Z][A-Z0-9_]{0,127}$/;
 const RUN_MACHINE = /^qorpera-(login-|refresh-)?[0-9a-f]{32}$/;
 const REFUSAL = "QORPERA_NODE_ROLE_START_REFUSED";
-const MIGRATE_HELPER = "/usr/local/libexec/qorpera-node/qorpera-node-migrate.py"; // switch compares units with it
+const MIGRATE_HELPER = "/usr/local/libexec/qorpera-node/qorpera-node-migrate.py";
 const MAX_FILE_BYTES = 64 * 1024 * 1024;
 const MAX_MANIFEST_BYTES = 1024 * 1024;
 const MAX_SIGNATURE_BYTES = 4096;
 const MAX_REVISION = 999_999_999;
-const START_ATTEMPTS = 120; // 500 ms apart: a role has one minute to exec its program
+const START_ATTEMPTS = 120;
 const LOCK = "/run/lock/qorpera-node-update.lock";
 const RELEASE_KEY_NAME = /^[0-9a-f]{16}\.pem$/;
 const RELEASE_KEY_PEM = /^-----BEGIN PUBLIC KEY-----\n([A-Za-z0-9+/=\n]+)-----END PUBLIC KEY-----\n?$/;
@@ -68,7 +47,6 @@ const need = (ok, message) => {
 };
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
-/** Validates a release manifest's structure. */
 export function parseRelease(bytes) {
 	const value = JSON.parse(bytes.toString("utf8"));
 	const keys = ["schema", "revision", "previousRevision", "sourceCommit", "runtimeBundleSha256", "order", "files", "roles"];
@@ -114,8 +92,6 @@ const lstatOrNull = (path) =>
 	});
 const ownedSafely = (info, owner) => info.uid === owner && (info.mode & 0o022) === 0;
 
-/** One release key file, already checked by lstat: opened without following a link and without blocking, it must
- * still be that file, and hold exactly one PEM public key, Ed25519. */
 async function readReleaseKey(path, before, owner, label) {
 	const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
 	let bytes;
@@ -143,18 +119,11 @@ async function readReleaseKey(path, before, owner, label) {
 				format: "der",
 				type: "spki",
 			});
-	} catch {
-		/* not a public key */
-	}
+	} catch {}
 	need(key?.asymmetricKeyType === "ed25519", `RELEASE_KEYS_TYPE ${label}`);
 	return key;
 }
 
-/** The release keys a release may verify with (README.md "Release keys"): every `<key id>.pem` directly in `folder`,
- * plus the `legacy` key file while the two overlap. A key id is the first 16 hex characters of sha256 over the key's
- * SPKI DER. The folders and files must belong to `owner` and not be group- or world-writable, checked without
- * following links before anything is read. Any other entry, a bad file, more than 8 keys or no key at all refuses the
- * whole set. Returns `[{ id, key }]`, sorted by id. */
 export async function readReleaseKeys({ folder, legacy, owner = 0 }) {
 	const files = [];
 	const folderInfo = await lstatOrNull(folder);
@@ -221,21 +190,67 @@ async function readBoundedRegularFile(path, maxBytes, errorCode) {
 	}
 }
 
-async function copyBoundedRegularFile(sourcePath, destinationPath, maxBytes, owner, errorCode) {
-	// WHY: Stream-copy release payloads without following symlinks or blocking on FIFOs and bound bytes before writing to disk.
+async function hashBoundedRegularFile(path, expectedBytes, errorCode) {
+	// WHY: Stream-hash release payloads with O_NOFOLLOW | O_NONBLOCK and a strict byte bound to avoid buffering 64 MiB files in RAM.
+	const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+	try {
+		const info = await handle.stat();
+		need(info.isFile() && info.size <= expectedBytes, errorCode);
+		const hash = createHash("sha256");
+		const buffer = Buffer.allocUnsafe(64 * 1024);
+		let total = 0;
+		for (;;) {
+			const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
+			if (bytesRead === 0) break;
+			total += bytesRead;
+			need(total <= expectedBytes, errorCode);
+			hash.update(buffer.subarray(0, bytesRead));
+		}
+		need(total === expectedBytes, errorCode);
+		return hash.digest("hex");
+	} finally {
+		await handle.close();
+	}
+}
+
+async function writeVerifiedRegularFile(destinationPath, data, owner, errorCode) {
+	const dst = await open(
+		destinationPath,
+		constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+		0o600,
+	);
+	try {
+		let offset = 0;
+		while (offset < data.length) {
+			const { bytesWritten } = await dst.write(data, offset, data.length - offset);
+			need(bytesWritten > 0, errorCode);
+			offset += bytesWritten;
+		}
+		if (owner !== null) await dst.chown(owner, owner);
+		await dst.chmod(0o444);
+		await dst.sync();
+	} finally {
+		await dst.close();
+	}
+}
+
+async function copyAndHashBoundedRegularFile(sourcePath, destinationPath, expectedBytes, owner, errorCode) {
+	// WHY: Stream-copy and hash release payloads in one pass without following symlinks or blocking on FIFOs.
 	const src = await open(sourcePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
 	let dst = null;
 	try {
 		const info = await src.stat();
-		need(info.isFile() && info.size <= maxBytes, errorCode);
+		need(info.isFile() && info.size <= expectedBytes, errorCode);
 		dst = await open(destinationPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+		const hash = createHash("sha256");
 		const buffer = Buffer.allocUnsafe(64 * 1024);
 		let total = 0;
 		for (;;) {
 			const { bytesRead } = await src.read(buffer, 0, buffer.length, null);
 			if (bytesRead === 0) break;
 			total += bytesRead;
-			need(total <= maxBytes, errorCode);
+			need(total <= expectedBytes, errorCode);
+			hash.update(buffer.subarray(0, bytesRead));
 			let offset = 0;
 			while (offset < bytesRead) {
 				const { bytesWritten } = await dst.write(buffer, offset, bytesRead - offset);
@@ -243,9 +258,11 @@ async function copyBoundedRegularFile(sourcePath, destinationPath, maxBytes, own
 				offset += bytesWritten;
 			}
 		}
+		need(total === expectedBytes, errorCode);
 		if (owner !== null) await dst.chown(owner, owner);
 		await dst.chmod(0o444);
 		await dst.sync();
+		return hash.digest("hex");
 	} finally {
 		await src.close();
 		if (dst !== null) await dst.close();
@@ -273,9 +290,7 @@ async function runBoundedReleaseFiles(items, workerCount, work) {
 	}
 }
 
-/** Reads and verifies a release folder: the signature over release.json by one of the release keys, and every listed
- * file. `keyId` names the key that verified it. */
-export async function verifyReleaseFolder(folder, keys) {
+async function verifyReleaseManifest(folder, keys) {
 	const [manifestRes, sigRes] = await Promise.allSettled([
 		readBoundedRegularFile(join(folder, "release.json"), MAX_MANIFEST_BYTES, "RELEASE_MANIFEST_UNSAFE"),
 		readBoundedRegularFile(join(folder, "release.sig"), MAX_SIGNATURE_BYTES, "RELEASE_SIGNATURE_UNSAFE"),
@@ -283,22 +298,25 @@ export async function verifyReleaseFolder(folder, keys) {
 	if (manifestRes.status === "rejected") throw manifestRes.reason;
 	if (sigRes.status === "rejected") throw sigRes.reason;
 	const bytes = manifestRes.value;
-	const signature = Buffer.from(sigRes.value.toString("utf8").trim(), "base64");
+	const sigBytes = sigRes.value;
+	const signature = Buffer.from(sigBytes.toString("utf8").trim(), "base64");
 	const keyId = keys.find(({ key }) => verify(null, bytes, key, signature))?.id;
 	need(keyId, "RELEASE_SIGNATURE");
 	const release = parseRelease(bytes);
+	return { release, bytes, sigBytes, keyId };
+}
+
+export async function verifyReleaseFolder(folder, keys) {
+	const { release, bytes, keyId } = await verifyReleaseManifest(folder, keys);
 	await runBoundedReleaseFiles(release.files, 4, async (file) => {
-		const content = await readBoundedRegularFile(join(folder, file.name), file.bytes, `RELEASE_FILE_MISMATCH ${file.name}`);
-		need(content.length === file.bytes && sha256(content) === file.sha256, `RELEASE_FILE_MISMATCH ${file.name}`);
+		const digest = await hashBoundedRegularFile(join(folder, file.name), file.bytes, `RELEASE_FILE_MISMATCH ${file.name}`);
+		need(digest === file.sha256, `RELEASE_FILE_MISMATCH ${file.name}`);
 	});
 	return { release, bytes, keyId };
 }
 
-/** A role changes when its program or its release values change. */
 export function roleChanged(before, after, role) {
 	const digest = (release, name) => release.files.find((file) => file.name === name)?.sha256 ?? null;
-	// A value like `${release}/image-provenance.json` keeps its text across releases while the file changes: compare
-	// the digests of the files the role's values name, too.
 	const named = (release) =>
 		Object.entries(release.roles[role].env).flatMap(([key, value]) =>
 			[...String(value).matchAll(/\$\{release\}\/([^\s/]+)/g)].map((match) => [key, match[1], digest(release, match[1])]),
@@ -340,7 +358,7 @@ export class NodeAgent {
 		this.roles = join(this.nodeRoot, "roles");
 		this.nodeConfig = join(root, "etc/qorpera-node/node.json");
 		this.releaseKeys = join(root, "usr/share/qorpera/release-keys");
-		this.releaseKey = join(root, "etc/qorpera-node/keys/release.pem"); // the legacy key, read until a follow-up drops it
+		this.releaseKey = join(root, "etc/qorpera-node/keys/release.pem");
 		this.journal = join(root, "var/lib/qorpera-node-agent/journal");
 		this.ports = ports;
 		this.owner = owner;
@@ -379,7 +397,6 @@ export class NodeAgent {
 			: parseRelease(await readFile(join(this.releases, String(revision), "release.json")));
 	}
 
-	/** The tests run unprivileged (`owner: null`): there the files belong to the test's own user. */
 	releaseKeySet() {
 		return readReleaseKeys({
 			folder: this.releaseKeys,
@@ -388,7 +405,6 @@ export class NodeAgent {
 		});
 	}
 
-	/** An fsynced, never overwritten record; `revision` ties it to a release so gc can prune it with the release. */
 	async record(kind, revision, value) {
 		await mkdir(this.journal, { recursive: true, mode: 0o700 });
 		const at = this.now().toISOString();
@@ -405,7 +421,7 @@ export class NodeAgent {
 
 	async stage(source) {
 		const keys = await this.releaseKeySet();
-		const { release, bytes, keyId } = await verifyReleaseFolder(source, keys);
+		const { release, bytes, sigBytes, keyId } = await verifyReleaseManifest(source, keys);
 		const current = await this.revisionOf("current");
 		need(release.previousRevision === current, `STAGE_PREVIOUS expected ${current} got ${release.previousRevision}`);
 		const target = join(this.releases, String(release.revision));
@@ -413,7 +429,6 @@ export class NodeAgent {
 			await lstat(target);
 			const existing = await verifyReleaseFolder(target, keys);
 			need(sha256(existing.bytes) === sha256(bytes), "STAGE_CONFLICT");
-			// A crash between rename and chmod leaves the folder writable; the launcher refuses it until this repairs it.
 			await chmod(target, 0o555);
 			return { staged: release.revision, already: true };
 		} catch (error) {
@@ -423,27 +438,21 @@ export class NodeAgent {
 		const temporary = join(this.releases, `.stage-${release.revision}-${randomUUID()}`);
 		await mkdir(temporary, { mode: 0o700 });
 		try {
-			const stagedFiles = [
-				{ name: "release.json", maxBytes: MAX_MANIFEST_BYTES, code: "RELEASE_MANIFEST_UNSAFE" },
-				{ name: "release.sig", maxBytes: MAX_SIGNATURE_BYTES, code: "RELEASE_SIGNATURE_UNSAFE" },
-				...release.files.map((file) => ({
-					name: file.name,
-					maxBytes: file.bytes,
-					code: `RELEASE_FILE_MISMATCH ${file.name}`,
-				})),
-			];
-			await runBoundedReleaseFiles(stagedFiles, 4, async (entry) => {
-				await copyBoundedRegularFile(
-					join(source, entry.name),
-					join(temporary, entry.name),
-					entry.maxBytes,
+			await Promise.all([
+				writeVerifiedRegularFile(join(temporary, "release.json"), bytes, this.owner, "RELEASE_MANIFEST_UNSAFE"),
+				writeVerifiedRegularFile(join(temporary, "release.sig"), sigBytes, this.owner, "RELEASE_SIGNATURE_UNSAFE"),
+			]);
+			await runBoundedReleaseFiles(release.files, 4, async (file) => {
+				const code = `RELEASE_FILE_MISMATCH ${file.name}`;
+				const digest = await copyAndHashBoundedRegularFile(
+					join(source, file.name),
+					join(temporary, file.name),
+					file.bytes,
 					this.owner,
-					entry.code,
+					code,
 				);
+				need(digest === file.sha256, code);
 			});
-			// The copy must be the manifest verified above, not a second one swapped into the source meanwhile.
-			const copied = await verifyReleaseFolder(temporary, keys);
-			need(sha256(copied.bytes) === sha256(bytes), "STAGE_SOURCE_CHANGED");
 			if (this.owner !== null) await chown(temporary, this.owner, this.owner);
 			await syncPath(temporary);
 			await rename(temporary, target);
@@ -459,8 +468,6 @@ export class NodeAgent {
 		return { staged: release.revision, already: false };
 	}
 
-	/** Points `link` (relative to the node root) at releases/<revision> atomically. The agent runs as root, so the
-	 * link is root-owned (chown would follow it to the release folder). */
 	async point(link, revision) {
 		const inRoles = link.startsWith("roles/");
 		const folder = inRoles ? this.roles : this.nodeRoot;
@@ -477,7 +484,6 @@ export class NodeAgent {
 		return release;
 	}
 
-	/** True when no run or login machine runs; unlike `quiet`, it never waits or throws for a busy node. */
 	async isQuiet() {
 		return this.quiet(0).then(
 			() => true,
@@ -509,9 +515,6 @@ export class NodeAgent {
 		need(!unknown.length, `DEFER_UNKNOWN_ROLES ${unknown.join(",")}`);
 	}
 
-	/** Restarts one role on the release its link names, then verifies it: within a minute the unit's main process is
-	 * exactly exec + that release's program (the launcher execs it after its checks), health answers, and the journal
-	 * shows no launcher refusal. */
 	async restartRole(config, role) {
 		const settings = config.roles[role];
 		const revision = await this.roleRevision(role);
@@ -542,8 +545,6 @@ export class NodeAgent {
 		return { role, revision, pid };
 	}
 
-	/** A role runs under its new unit once `switch` enabled it. Until every role has switched, releases do not apply:
-	 * an old and a new unit enabled side by side would conflict at boot. */
 	async assertSwitched(config, roles) {
 		const checks = await Promise.all(
 			roles.map(async (role) => ((await this.ports.isEnabled(config.roles[role].unit)) ? null : role)),
@@ -552,7 +553,6 @@ export class NodeAgent {
 		need(!unswitched.length, `ROLES_NOT_SWITCHED ${unswitched.join(",")}`);
 	}
 
-	/** Polls a unit until its main process runs exactly `expected`, within a minute. */
 	async awaitCommand(unit, expected) {
 		let command = [];
 		for (let attempt = 0; attempt < START_ATTEMPTS; attempt++) {
@@ -564,15 +564,24 @@ export class NodeAgent {
 		throw new Error(`UNIT_COMMAND ${unit} ${command.join(" ")}`);
 	}
 
-	/** Moves roles to `revision` one at a time, re-checking quiet right before each restart. */
-	async moveRoles(config, roles, revision) {
+	async moveRoles(config, roles, revision, progress = null) {
 		const moved = [];
 		for (const role of roles) {
-			await this.quiet(0);
+			try {
+				await this.quiet(0);
+			} catch (error) {
+				if (progress) progress.quietCheckFailed = true;
+				throw error;
+			}
 			const from = await this.roleRevision(role);
 			await this.point(`roles/${role}`, revision);
 			moved.push({ role, from });
+			if (progress) progress.failedDuringRestart = role;
 			await this.restartRole(config, role);
+			if (progress) {
+				progress.failedDuringRestart = null;
+				progress.completed.push(role);
+			}
 		}
 		return moved;
 	}
@@ -600,9 +609,6 @@ export class NodeAgent {
 		const missing = roles.filter((role) => !after.roles[role]);
 		need(!missing.length, `APPLY_RELEASE_LACKS_ROLES ${missing.join(",")}`);
 		await this.assertSwitched(config, roles);
-		// A role's link may stay on an older release whose program and values for that role equal current's (it did
-		// not change); only a role that differs from current is still deferred. What changes is decided per role,
-		// against the release that role runs.
 		const before = await this.release(current);
 		const running = {};
 		for (const role of roles) running[role] = await this.release(await this.roleRevision(role));
@@ -620,20 +626,20 @@ export class NodeAgent {
 		if (current !== null) await this.point("previous", current);
 		await this.point("current", revision);
 		let moved = [];
+		const progress = { completed: [], failedDuringRestart: null, quietCheckFailed: false };
 		try {
 			moved = await this.moveRoles(
 				config,
 				changed.filter((role) => !defer.includes(role)),
 				revision,
+				progress,
 			);
 		} catch (error) {
 			const onNew = [];
 			for (const role of roles) if ((await this.roleRevision(role)) === revision) onNew.push(role);
-			// A machine that started meanwhile must not be cut off by a rollback either: stop and report. The roles on
-			// the new release stay there; `restart <role>` finishes the rest, or `rollback` undoes it, once quiet.
 			const notQuiet = error.message.startsWith("NODE_NOT_QUIET");
 			const bundleKept = before && before.runtimeBundleSha256 === after.runtimeBundleSha256;
-			if (notQuiet || !bundleKept) {
+			if (notQuiet || progress.quietCheckFailed || !bundleKept) {
 				await this.record("apply-receipt", revision, {
 					...intent,
 					state: notQuiet ? "stopped-not-quiet" : "failed",
@@ -644,20 +650,17 @@ export class NodeAgent {
 				const reason = notQuiet ? "APPLY_STOPPED_NOT_QUIET" : "APPLY_FAILED_NO_AUTOMATIC_ROLLBACK";
 				throw new Error(`${reason} ${error.message}`);
 			}
-			// The role whose check failed is the last one moved. It is down already, so it goes back at once. A role that
-			// passed its checks goes back only while the node is quiet: a machine that started meanwhile keeps it on the
-			// new release, and `restart <role>` puts it back later.
 			await this.point("current", current);
 			if (previous !== null) await this.point("previous", previous);
 			else await rm(join(this.nodeRoot, "previous"), { force: true });
-			const failed = onNew.at(-1);
+			const failed = progress.failedDuringRestart;
 			const stillOnNew = [];
 			try {
-				if (failed !== undefined) {
+				if (failed !== null) {
 					await this.point(`roles/${failed}`, running[failed].revision);
 					await this.restartRole(config, failed);
 				}
-				for (const role of onNew.slice(0, -1)) {
+				for (const role of progress.completed) {
 					if (stillOnNew.length || !(await this.isQuiet())) {
 						stillOnNew.push(role);
 						continue;
@@ -727,8 +730,6 @@ export class NodeAgent {
 		}
 	}
 
-	/** Migration: moves a role from its old unit (versioned launcher, stacked drop-ins) to its new unit. The old unit
-	 * must be one the new unit conflicts with, so a unit of another role can never be taken down by mistake. */
 	async switch(role, fromUnit) {
 		const config = await this.config();
 		const settings = config.roles[role];
@@ -742,7 +743,6 @@ export class NodeAgent {
 		const oldPid = await this.ports.mainPid(fromUnit);
 		const before = oldPid > 0 ? await this.ports.cmdline(oldPid).catch(() => []) : [];
 		need(before.length > 0, `SWITCH_OLD_UNIT_NOT_RUNNING ${fromUnit}`);
-		// Migration records carry no release, so gc never prunes them: unswitch needs the old unit's command.
 		let diff = null;
 		await this.record("switch-intent", null, { release: revision, role, from: fromUnit, to: settings.unit, before });
 		try {
@@ -750,7 +750,6 @@ export class NodeAgent {
 			await this.ports.enable(settings.unit, false);
 			const result = await this.restartRole(config, role);
 			need(await this.ports.isEnabled(settings.unit), `SWITCH_NEW_UNIT_NOT_ENABLED ${settings.unit}`);
-			// Now that the new unit runs and the old one is stopped, their settings must still read the same.
 			diff = await this.ports.unitDiff(fromUnit, settings.unit);
 			need(diff.equivalent === true, `SWITCH_UNITS_DIFFER ${JSON.stringify(diff.unexpectedDifferences ?? diff)}`);
 			const after = await this.ports.cmdline(result.pid);
@@ -766,9 +765,6 @@ export class NodeAgent {
 			});
 			return { switched: role, from: fromUnit, to: settings.unit, before, after };
 		} catch (error) {
-			// The old unit comes back even when the new one will not disable (it conflicts, so starting it stops the new
-			// one), but that is a failed switch-back: never report one with both units enabled, which would fight over the
-			// ports at boot.
 			const problems = [];
 			await this.ports.disable(settings.unit, true).catch((failure) => problems.push(failure.message));
 			try {
@@ -805,9 +801,6 @@ export class NodeAgent {
 		}
 	}
 
-	/** The command the old unit ran when `role` last switched away from it: from the last switch receipt, or, when that
-	 * switch could not switch back by itself (switch-back-failed), from its intent. A switched-back role has nothing to
-	 * undo. */
 	async switchedFrom(role, fromUnit) {
 		// WHY: Replay switch and unswitch records chronologically so interrupted switch() intents remain recoverable and completed unswitches clear active state.
 		const names = (await readdir(this.journal).catch(() => [])).filter((name) =>
@@ -833,13 +826,11 @@ export class NodeAgent {
 		return activeSwitch?.from === fromUnit ? activeSwitch.before : null;
 	}
 
-	/** Whether a role's unit runs and every health URL answers. */
 	async roleUp(settings) {
 		if ((await this.ports.mainPid(settings.unit)) <= 0) return false;
 		return (await Promise.all(settings.health.map((url) => this.ports.healthy(url, { attempts: 1 })))).every(Boolean);
 	}
 
-	/** `force` skips the quiet gate, for a new role that is down already; it refuses while the role still runs. */
 	async unswitch(role, toUnit, { force = false } = {}) {
 		const config = await this.config();
 		const settings = config.roles[role];
@@ -853,7 +844,6 @@ export class NodeAgent {
 		try {
 			await this.ports.disable(settings.unit, true);
 			await this.ports.enable(toUnit, true);
-			// The old unit's launcher is versioned and unchanged: it must run exactly what it ran before the switch.
 			const command = await this.awaitCommand(toUnit, before);
 			need(await this.ports.isEnabled(toUnit), `UNSWITCH_OLD_UNIT_NOT_ENABLED ${toUnit}`);
 			need(!(await this.ports.isEnabled(settings.unit)), `UNSWITCH_NEW_UNIT_STILL_ENABLED ${settings.unit}`);
@@ -877,7 +867,6 @@ export class NodeAgent {
 		}
 	}
 
-	/** Points a role at the current release and restarts it: a deferred role after resume. */
 	async restart(role) {
 		const config = await this.config();
 		need(config.roles[role], `NODE_ROLE_UNKNOWN ${role}`);
@@ -963,14 +952,11 @@ async function syncPath(path) {
 	}
 }
 
-/** Runs `action` holding the node update lock. /run/lock is world-writable, so the lock file must be root-owned and
- * writable only by root; a file another user created first is refused, never trusted. */
 export async function withNodeLock(action, lockPath = LOCK) {
 	const handle = await open(lockPath, constants.O_RDWR | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
 	try {
 		const info = await handle.stat();
 		need(info.isFile() && info.uid === 0 && (info.mode & 0o022) === 0 && info.nlink === 1, "NODE_LOCK_UNSAFE");
-		// flock(1) locks the inherited descriptor: the lock belongs to this open file until this process closes it.
 		const locked = spawnSync("/usr/bin/flock", ["--nonblock", "--conflict-exit-code", "75", "3"], {
 			stdio: ["ignore", "inherit", "inherit", handle.fd],
 		});
@@ -984,7 +970,6 @@ export async function withNodeLock(action, lockPath = LOCK) {
 
 const run = promisify(execFile);
 
-/** The real node: systemd, /proc, the LXD socket and the health ports. */
 export function nodePorts(lxdSocket = "/var/snap/lxd/common/lxd/unix.socket", { exec = run } = {}) {
 	const lxdGet = (path) =>
 		new Promise((resolve, reject) => {

@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
-import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { createReadStream } from "node:fs";
+import { mkdtemp, open, readFile, realpath, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import {
 	type CloudCodingRepository,
@@ -29,8 +29,11 @@ import {
 	bundlePrerequisites,
 	type CodingBrokerGitOutput,
 	type CodingBrokerGitRunner,
+	maskedSafeDisplayText,
 	runCodingBrokerGit,
+	streamGitPushObjects,
 } from "./coding-git.ts";
+import type { CodingSecretMask, CodingSecretMaskStream } from "./coding-secret-mask.ts";
 import { checkDirectory, code as errorCodeIs } from "./lxd-office-journal-files.ts";
 
 const SCHEMA = "qorpera.code-request-outcome/v1";
@@ -38,7 +41,10 @@ const GITHUB_API_ORIGIN = "https://api.github.com";
 const GITHUB_API_VERSION = "2022-11-28";
 const MAX_SYNC_BUNDLE_BYTES = 128 * 1024 ** 2;
 const MAX_PR_RESPONSE_BYTES = 64 * 1024;
-const MAX_SCAN_BYTES = 32 * 1024 ** 2;
+const SECRET_REGEX_TAIL_CHARS = 1024;
+const MAX_FLAGGED_SECRET_PATHS = 20;
+const ENV_FILE_NAME = /(^|\/)\.env(?:\.[^/]+)?$/i;
+const ENV_FILE_EXEMPT = /\.(?:example|sample|template)$/i;
 const MAX_LISTED_BYTES = 16 * 1024 ** 2;
 const MAX_KNOWN_COMMITS = 1000;
 const SHALLOW_FETCH_DEPTHS: readonly number[] = Array.from({ length: 13 }, (_, step) => 16 * 2 ** step);
@@ -147,6 +153,9 @@ export interface CodeGitHubSyncOptions {
 	readonly fetch?: typeof fetch;
 	readonly report?: (event: Record<string, unknown>) => void;
 	readonly fetchDepths?: readonly number[];
+	readonly secrets?:
+		| CodingSecretMask
+		| ((request: CodeGitHubSyncRequest, signal: AbortSignal) => Promise<CodingSecretMask | undefined>);
 }
 
 export class GitHubSyncRefusal extends Error {
@@ -175,6 +184,31 @@ function isBranchName(value: unknown): value is string {
 		!value.includes("..") &&
 		!value.split("/").some((part) => !part || part.startsWith(".") || part.endsWith(".") || part.endsWith(".lock"))
 	);
+}
+
+function isLocalRef(value: unknown): value is string {
+	if (
+		typeof value !== "string" ||
+		!value ||
+		Buffer.byteLength(value, "utf8") > 260 ||
+		value.startsWith("-") ||
+		/[\x00-\x20\x7f]/.test(value) ||
+		value.startsWith("refs/qorpera/")
+	) {
+		return false;
+	}
+	if (SHA.test(value)) return true;
+	if (value.startsWith("refs/heads/")) return isBranchName(value.slice("refs/heads/".length));
+	if (value.startsWith("refs/tags/")) return isBranchName(value.slice("refs/tags/".length));
+	return false;
+}
+
+function isWhole(value: unknown, least = 0): value is number {
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= least;
+}
+
+function isSha(value: unknown): value is string {
+	return typeof value === "string" && SHA.test(value);
 }
 
 function parseGitHubRepoString(value: unknown): {
@@ -232,12 +266,7 @@ export function codeGitHubSyncRequestOf(value: unknown): CodeGitHubSyncRequest {
 		return { ...base, remoteBranch: githubSync.remoteBranch };
 	}
 	if (syncOp === "push") {
-		if (
-			!isBranchName(githubSync.remoteBranch) ||
-			typeof githubSync.localRef !== "string" ||
-			!githubSync.localRef ||
-			githubSync.localRef.length > 260
-		)
+		if (!isBranchName(githubSync.remoteBranch) || !isLocalRef(githubSync.localRef))
 			throw new Error("CODE_REQUEST_INVALID");
 		if (githubSync.allowDefaultBranch !== undefined && typeof githubSync.allowDefaultBranch !== "boolean")
 			throw new Error("CODE_REQUEST_INVALID");
@@ -283,22 +312,136 @@ export function codeGitHubSyncOutcomeOf(value: unknown): CodeGitHubSyncOutcome {
 		return { schema: SCHEMA, state: "failed", code: value.code };
 	}
 	if (value.state === "refused" && typeof value.code === "string" && REFUSAL_CODE_PATTERN.test(value.code)) {
+		if (
+			value.paths !== undefined &&
+			(!Array.isArray(value.paths) || !value.paths.every((p) => typeof p === "string"))
+		)
+			throw new Error("CODE_GITHUB_SYNC_OUTCOME_INVALID");
+		if (
+			value.messages !== undefined &&
+			(!Array.isArray(value.messages) || !value.messages.every((m) => typeof m === "string"))
+		)
+			throw new Error("CODE_GITHUB_SYNC_OUTCOME_INVALID");
 		return {
 			schema: SCHEMA,
 			state: "refused",
 			code: value.code,
-			...(Array.isArray(value.paths) ? { paths: value.paths.slice(0, 100).map(String) } : {}),
-			...(Array.isArray(value.messages) ? { messages: value.messages.slice(0, 30).map(String) } : {}),
+			...(value.paths !== undefined ? { paths: value.paths.slice(0, 100) } : {}),
+			...(value.messages !== undefined ? { messages: value.messages.slice(0, 30) } : {}),
 		};
 	}
 	if (value.state === "done") {
-		if (
-			value.result === "synced" ||
-			value.result === "pulled" ||
-			value.result === "pushed" ||
-			value.result === "pr_created"
-		) {
-			return value as CodeGitHubSyncOutcome;
+		let githubRepo: string;
+		try {
+			githubRepo = parseGitHubRepoString(value.githubRepo).githubRepo;
+		} catch {
+			throw new Error("CODE_GITHUB_SYNC_OUTCOME_INVALID");
+		}
+		if (value.result === "synced") {
+			if (
+				!isBranchName(value.remoteBranch) ||
+				!(value.remoteSha === null || isSha(value.remoteSha)) ||
+				!isSha(value.mainSha) ||
+				!isWhole(value.ahead) ||
+				!isWhole(value.behind) ||
+				typeof value.diverged !== "boolean"
+			)
+				throw new Error("CODE_GITHUB_SYNC_OUTCOME_INVALID");
+			return {
+				schema: SCHEMA,
+				state: "done",
+				result: "synced",
+				githubRepo,
+				remoteBranch: value.remoteBranch,
+				remoteSha: value.remoteSha,
+				mainSha: value.mainSha,
+				ahead: value.ahead,
+				behind: value.behind,
+				diverged: value.diverged,
+			};
+		}
+		if (value.result === "pulled") {
+			if (
+				!isBranchName(value.remoteBranch) ||
+				!isSha(value.mainBefore) ||
+				!isSha(value.mainAfter) ||
+				!isSha(value.remoteSha) ||
+				(value.mode !== "unchanged" && value.mode !== "fast-forward" && value.mode !== "merged") ||
+				!isWhole(value.commitsPulled)
+			)
+				throw new Error("CODE_GITHUB_SYNC_OUTCOME_INVALID");
+			return {
+				schema: SCHEMA,
+				state: "done",
+				result: "pulled",
+				githubRepo,
+				remoteBranch: value.remoteBranch,
+				mainBefore: value.mainBefore,
+				mainAfter: value.mainAfter,
+				remoteSha: value.remoteSha,
+				mode: value.mode,
+				commitsPulled: value.commitsPulled,
+			};
+		}
+		if (value.result === "pushed") {
+			if (
+				!isLocalRef(value.localRef) ||
+				!isBranchName(value.remoteBranch) ||
+				!isSha(value.headSha) ||
+				!(value.previousRemoteSha === null || isSha(value.previousRemoteSha)) ||
+				typeof value.created !== "boolean"
+			)
+				throw new Error("CODE_GITHUB_SYNC_OUTCOME_INVALID");
+			return {
+				schema: SCHEMA,
+				state: "done",
+				result: "pushed",
+				githubRepo,
+				localRef: value.localRef,
+				remoteBranch: value.remoteBranch,
+				headSha: value.headSha,
+				previousRemoteSha: value.previousRemoteSha,
+				created: value.created,
+			};
+		}
+		if (value.result === "pr_created") {
+			if (
+				!isWhole(value.number, 1) ||
+				typeof value.url !== "string" ||
+				!value.url.startsWith("https://") ||
+				value.url.length > 512 ||
+				typeof value.prState !== "string" ||
+				!value.prState ||
+				value.prState.length > 64 ||
+				!isBranchName(value.headBranch) ||
+				!isBranchName(value.baseBranch) ||
+				typeof value.title !== "string" ||
+				!value.title ||
+				value.title.length > 256 ||
+				!(value.headSha === null || isSha(value.headSha)) ||
+				typeof value.draft !== "boolean" ||
+				typeof value.updatedAt !== "string" ||
+				!value.updatedAt ||
+				value.updatedAt.length > 64 ||
+				(value.sessionId !== undefined && !isUuid(value.sessionId))
+			)
+				throw new Error("CODE_GITHUB_SYNC_OUTCOME_INVALID");
+			return {
+				schema: SCHEMA,
+				state: "done",
+				result: "pr_created",
+				githubRepo,
+				number: value.number,
+				url: value.url,
+				prState: value.prState,
+				headBranch: value.headBranch,
+				baseBranch: value.baseBranch,
+				title: value.title,
+				headSha: value.headSha,
+				draft: value.draft,
+				updatedAt: value.updatedAt,
+				...(value.sessionId !== undefined ? { sessionId: value.sessionId } : {}),
+			};
 		}
 	}
 	throw new Error("CODE_GITHUB_SYNC_OUTCOME_INVALID");
@@ -307,6 +450,7 @@ export function codeGitHubSyncOutcomeOf(value: unknown): CodeGitHubSyncOutcome {
 function brokerGitConfigs(): string[] {
 	return [
 		"core.hooksPath=/dev/null",
+		"core.quotePath=false",
 		"credential.helper=",
 		"credential.interactive=false",
 		"http.followRedirects=false",
@@ -438,10 +582,12 @@ async function inspectKeptRepo(run: Run): Promise<{
 	return { area, mainSha };
 }
 
-async function importBundleIntoRepo(run: Run, bundle: Uint8Array, refName: string, expectedSha: string): Promise<void> {
+async function importBundleFromFile(run: Run, bundlePath: string, refName: string, expectedSha: string): Promise<void> {
 	const bundleFile = `${run.directory}/sync.bundle`;
 	const scratch = `${run.directory}/sync-scratch.git`;
-	const put = await run.sh('umask 077; set -C; exec cat >"$1"', [bundleFile], { stdin: bundle });
+	const put = await run.sh('umask 077; set -C; exec cat >"$1"', [bundleFile], {
+		stdin: createReadStream(bundlePath),
+	});
 	if (put.status !== 0) throw new CodeHostJobFailure("CODE_HOST_SYNC_BUNDLE_WRITE_FAILED", tail(put.stderr));
 	await run.gitOk(
 		scratch,
@@ -459,13 +605,18 @@ async function importBundleIntoRepo(run: Run, bundle: Uint8Array, refName: strin
 			"--no-tags",
 			"--no-recurse-submodules",
 			"--no-write-fetch-head",
+			"--",
 			bundleFile,
 			`${refName}:${refName}`,
 		],
 		"CODE_HOST_SYNC_FAILED",
 	);
 	const resolved = (
-		await run.gitOk(scratch, ["rev-parse", "--verify", `${refName}^{commit}`], "CODE_HOST_SYNC_FAILED")
+		await run.gitOk(
+			scratch,
+			["rev-parse", "--verify", "--end-of-options", `${refName}^{commit}`],
+			"CODE_HOST_SYNC_FAILED",
+		)
 	)
 		.toString("latin1")
 		.trim();
@@ -496,10 +647,36 @@ async function importBundleIntoRepo(run: Run, bundle: Uint8Array, refName: strin
 	if (moved.status !== 0) throw new CodeHostJobFailure("CODE_HOST_SYNC_FAILED", tail(moved.stderr));
 }
 
-async function keepRemoteCommit(run: Run, bundle: Buffer | null, refName: string, remoteSha: string): Promise<void> {
+async function readBundlePrerequisites(bundlePath: string): Promise<string[]> {
+	const handle = await open(bundlePath, "r");
+	try {
+		const chunks: Buffer[] = [];
+		let total = 0;
+		const maxHeaderBytes = 1024 * 1024;
+		while (total < maxHeaderBytes) {
+			const chunk = Buffer.allocUnsafe(Math.min(65536, maxHeaderBytes - total));
+			const { bytesRead } = await handle.read(chunk, 0, chunk.length, total);
+			if (bytesRead === 0) break;
+			chunks.push(chunk.subarray(0, bytesRead));
+			total += bytesRead;
+			if (Buffer.concat(chunks).includes("\n\n")) break;
+		}
+		return bundlePrerequisites(Buffer.concat(chunks));
+	} finally {
+		await handle.close();
+	}
+}
+
+async function keepRemoteCommit(
+	run: Run,
+	bundlePath: string | null,
+	refName: string,
+	remoteSha: string,
+): Promise<void> {
 	if ((await run.git(run.repo, ["cat-file", "-e", `${remoteSha}^{commit}`])).status === 0) return;
-	if (bundle === null) throw new CodeHostJobFailure("CODE_HOST_SYNC_FAILED", `the kept repository lacks ${remoteSha}`);
-	await importBundleIntoRepo(run, bundle, refName, remoteSha);
+	if (bundlePath === null)
+		throw new CodeHostJobFailure("CODE_HOST_SYNC_FAILED", `the kept repository lacks ${remoteSha}`);
+	await importBundleFromFile(run, bundlePath, refName, remoteSha);
 }
 
 async function readBoundedResponseText(response: Response, maxBytes: number): Promise<string> {
@@ -589,6 +766,7 @@ export class CodeGitHubSync {
 	readonly #fetchDepths: readonly number[];
 	readonly #fetch: typeof fetch;
 	readonly #report: (event: Record<string, unknown>) => void;
+	readonly #secrets: CodeGitHubSyncOptions["secrets"];
 
 	constructor(options: CodeGitHubSyncOptions) {
 		this.#hosts = options.hosts;
@@ -597,6 +775,7 @@ export class CodeGitHubSync {
 		this.#runGit = options.runGit ?? runCodingBrokerGit;
 		this.#fetchDepths = options.fetchDepths ?? SHALLOW_FETCH_DEPTHS;
 		this.#fetch = options.fetch ?? fetch;
+		this.#secrets = options.secrets;
 		const report = options.report;
 		this.#report = (event) => {
 			try {
@@ -772,22 +951,23 @@ export class CodeGitHubSync {
 		);
 	}
 
-	async #fetchRemoteBranchBundle(
+	async #withFetchedRemoteBranch<T>(
 		request: CodeGitHubSyncRequest,
 		remoteBranch: string,
 		known: readonly string[],
 		signal: AbortSignal,
-	): Promise<{ readonly remoteSha: string | null; readonly bundle: Buffer | null }> {
+		use: (fetched: { readonly remoteSha: string | null; readonly bundlePath: string | null }) => Promise<T>,
+	): Promise<T> {
 		const branchRef = `refs/heads/${remoteBranch}`;
 		return this.#withBrokerScratch(
 			request,
 			remoteBranch,
 			signal,
 			async ({ scratch, cwd, remote, runLocal, runNetwork }) => {
-				const lsOut = await runNetwork(["ls-remote", "--symref", remote, "HEAD", branchRef]);
+				const lsOut = await runNetwork(["ls-remote", "--symref", "--", remote, "HEAD", branchRef]);
 				const { branchSha } = parseLsRemoteOutput(lsOut, branchRef);
-				if (!branchSha) return { remoteSha: null, bundle: null };
-				if (known.includes(branchSha)) return { remoteSha: branchSha, bundle: null };
+				if (!branchSha) return use({ remoteSha: null, bundlePath: null });
+				if (known.includes(branchSha)) return use({ remoteSha: branchSha, bundlePath: null });
 				const fetchBranch = (options: readonly string[]) =>
 					runNetwork([...FETCH, ...options, remote, `+${branchSha}:${branchRef}`], true);
 				let reached: Awaited<ReturnType<typeof reachedKnown>> = null;
@@ -804,71 +984,95 @@ export class CodeGitHubSync {
 					else if (known.length === 0) await fetchBranch([]);
 					reached = await reachedKnown(runLocal, branchSha, known, new Set());
 				}
-				if (reached?.news === 0) return { remoteSha: branchSha, bundle: null };
+				if (reached?.news === 0) return use({ remoteSha: branchSha, bundlePath: null });
 				const bundlePath = join(scratch, "fetched.bundle");
 				await runLocal(
 					["bundle", "create", "--quiet", bundlePath, branchRef, ...(reached?.base ?? []).map((sha) => `^${sha}`)],
 					true,
 				);
-				const bundle = await readFile(bundlePath);
-				if (bundle.byteLength > MAX_SYNC_BUNDLE_BYTES) {
+				const info = await stat(bundlePath);
+				if (info.size > MAX_SYNC_BUNDLE_BYTES) {
 					throw new GitHubSyncRefusal(
 						"GITHUB_SYNC_BUNDLE_TOO_LARGE",
 						[],
 						["The fetched branch bundle exceeds the 128 MB sync limit."],
 					);
 				}
-				return { remoteSha: branchSha, bundle };
+				return use({ remoteSha: branchSha, bundlePath });
 			},
 		);
+	}
+
+	async #computeSyncStats(
+		run: Run,
+		mainSha: string,
+		remoteSha: string | null,
+		remoteTrackingRef: string,
+	): Promise<{
+		readonly mainSha: string;
+		readonly remoteSha: string | null;
+		readonly ahead: number;
+		readonly behind: number;
+		readonly diverged: boolean;
+	}> {
+		if (remoteSha === null) {
+			await run.git(run.repo, ["update-ref", "-d", remoteTrackingRef]);
+			const aheadRaw = (await run.gitOk(run.repo, ["rev-list", "--count", mainSha], "CODE_HOST_SYNC_FAILED"))
+				.toString("latin1")
+				.trim();
+			return {
+				mainSha,
+				remoteSha: null,
+				ahead: Number(aheadRaw) || 0,
+				behind: 0,
+				diverged: false,
+			};
+		}
+		await run.gitOk(run.repo, ["update-ref", remoteTrackingRef, remoteSha], "CODE_HOST_SYNC_FAILED");
+		const lr = (
+			await run.gitOk(
+				run.repo,
+				["rev-list", "--left-right", "--count", `${mainSha}...${remoteSha}`],
+				"CODE_HOST_SYNC_FAILED",
+			)
+		)
+			.toString("latin1")
+			.trim();
+		const [aheadText, behindText] = lr.split(/\s+/);
+		const ahead = Number(aheadText ?? "0");
+		const behind = Number(behindText ?? "0");
+		return {
+			mainSha,
+			remoteSha,
+			ahead,
+			behind,
+			diverged: ahead > 0 && behind > 0,
+		};
 	}
 
 	async #sync(request: CodeGitHubSyncRequest, signal: AbortSignal): Promise<CodeGitHubSyncOutcome> {
 		const remoteBranch = request.remoteBranch as string;
 		const known = await this.#knownCommits(request, remoteBranch, signal);
-		const { remoteSha, bundle } = await this.#fetchRemoteBranchBundle(request, remoteBranch, known, signal);
 		const qorperaRepo = this.#qorperaRepository(request);
 		const remoteTrackingRef = `refs/remotes/github/${remoteBranch}`;
 		const branchRef = `refs/heads/${remoteBranch}`;
 
-		const stats = await this.#hosts.run(request.companyId, request.environmentId, signal, (job) =>
-			withJob(job, qorperaRepo, async (run) => {
-				const { mainSha } = await inspectKeptRepo(run);
-				if (remoteSha === null) {
-					await run.git(run.repo, ["update-ref", "-d", remoteTrackingRef]);
-					const aheadRaw = (await run.gitOk(run.repo, ["rev-list", "--count", mainSha], "CODE_HOST_SYNC_FAILED"))
-						.toString("latin1")
-						.trim();
-					return {
-						mainSha,
-						remoteSha: null as string | null,
-						ahead: Number(aheadRaw) || 0,
-						behind: 0,
-						diverged: false,
-					};
-				}
-				await keepRemoteCommit(run, bundle, branchRef, remoteSha);
-				await run.gitOk(run.repo, ["update-ref", remoteTrackingRef, remoteSha], "CODE_HOST_SYNC_FAILED");
-				const lr = (
-					await run.gitOk(
-						run.repo,
-						["rev-list", "--left-right", "--count", `${mainSha}...${remoteSha}`],
-						"CODE_HOST_SYNC_FAILED",
-					)
-				)
-					.toString("latin1")
-					.trim();
-				const [aheadText, behindText] = lr.split(/\s+/);
-				const ahead = Number(aheadText ?? "0");
-				const behind = Number(behindText ?? "0");
-				return {
-					mainSha,
-					remoteSha,
-					ahead,
-					behind,
-					diverged: ahead > 0 && behind > 0,
-				};
-			}),
+		const stats = await this.#withFetchedRemoteBranch(
+			request,
+			remoteBranch,
+			known,
+			signal,
+			async ({ remoteSha, bundlePath }) =>
+				this.#hosts.run(request.companyId, request.environmentId, signal, (job) =>
+					withJob(job, qorperaRepo, async (run) => {
+						const { mainSha } = await inspectKeptRepo(run);
+						if (remoteSha === null) {
+							return this.#computeSyncStats(run, mainSha, null, remoteTrackingRef);
+						}
+						await keepRemoteCommit(run, bundlePath, branchRef, remoteSha);
+						return this.#computeSyncStats(run, mainSha, remoteSha, remoteTrackingRef);
+					}),
+				),
 		);
 
 		return {
@@ -885,107 +1089,134 @@ export class CodeGitHubSync {
 		};
 	}
 
+	async #applyPullInRepo(
+		run: Run,
+		request: CodeGitHubSyncRequest,
+		remoteBranch: string,
+		remoteTrackingRef: string,
+		remoteSha: string,
+	): Promise<{
+		readonly mainBefore: string;
+		readonly mainAfter: string;
+		readonly remoteSha: string;
+		readonly mode: "unchanged" | "fast-forward" | "merged";
+		readonly commitsPulled: number;
+	}> {
+		const { area, mainSha } = await inspectKeptRepo(run);
+		await run.gitOk(run.repo, ["update-ref", remoteTrackingRef, remoteSha], "CODE_HOST_SYNC_FAILED");
+
+		const remoteIsAncestor = await run.git(run.repo, ["merge-base", "--is-ancestor", remoteSha, mainSha]);
+		if (remoteSha === mainSha || remoteIsAncestor.status === 0) {
+			return {
+				mainBefore: mainSha,
+				mainAfter: mainSha,
+				remoteSha,
+				mode: "unchanged",
+				commitsPulled: 0,
+			};
+		}
+
+		const commitsPulledRaw = (
+			await run.gitOk(run.repo, ["rev-list", "--count", `${mainSha}..${remoteSha}`], "CODE_HOST_SYNC_FAILED")
+		)
+			.toString("latin1")
+			.trim();
+		const commitsPulled = Number(commitsPulledRaw) || 0;
+
+		const mainIsAncestor = await run.git(run.repo, ["merge-base", "--is-ancestor", mainSha, remoteSha]);
+		if (mainIsAncestor.status === 0) {
+			const records = await run.checkNames(run.repo, remoteSha);
+			const refused = codeFolderRefuses(run.area, records, CODE_FOLDER_ANY_SESSION);
+			if (refused.length) throw new CodeHostRefusal("CODE_HOST_NAMES_FOLDER_REFUSES", refused);
+			await moveBase(run, area.main, "refs/heads/main", remoteSha, mainSha);
+			return {
+				mainBefore: mainSha,
+				mainAfter: remoteSha,
+				remoteSha,
+				mode: "fast-forward",
+				commitsPulled,
+			};
+		}
+
+		const merged = await run.git(run.repo, [
+			"merge-tree",
+			"--write-tree",
+			"-z",
+			"--name-only",
+			"--messages",
+			mainSha,
+			remoteSha,
+		]);
+		if (merged.status === 1) {
+			const conflict = parseMergeTreeConflict(merged.stdout);
+			throw new GitHubSyncRefusal("GITHUB_SYNC_CONFLICT", conflict.paths, conflict.messages);
+		}
+		const fields = merged.stdout.toString("utf8").split("\0");
+		const tree = fields[0] ?? "";
+		if (merged.status !== 0 || !SHA.test(tree)) {
+			throw new CodeHostJobFailure("CODE_HOST_SYNC_FAILED", tail(merged.stderr));
+		}
+		const mergeCommit = (
+			await run.gitOk(
+				run.repo,
+				[
+					...PLATFORM_COMMITTER,
+					"commit-tree",
+					tree,
+					"-p",
+					mainSha,
+					"-p",
+					remoteSha,
+					"-m",
+					`Merge ${remoteBranch} from ${request.githubRepo}`,
+				],
+				"CODE_HOST_SYNC_FAILED",
+			)
+		)
+			.toString("latin1")
+			.trim();
+		if (!SHA.test(mergeCommit)) throw new CodeHostJobFailure("CODE_HOST_SYNC_FAILED", "no merge commit");
+		const records = await run.checkNames(run.repo, mergeCommit);
+		const refused = codeFolderRefuses(run.area, records, CODE_FOLDER_ANY_SESSION);
+		if (refused.length) throw new CodeHostRefusal("CODE_HOST_NAMES_FOLDER_REFUSES", refused);
+		await moveBase(run, area.main, "refs/heads/main", mergeCommit, mainSha);
+		return {
+			mainBefore: mainSha,
+			mainAfter: mergeCommit,
+			remoteSha,
+			mode: "merged",
+			commitsPulled,
+		};
+	}
+
 	async #pull(request: CodeGitHubSyncRequest, signal: AbortSignal): Promise<CodeGitHubSyncOutcome> {
 		const remoteBranch = request.remoteBranch as string;
 		const known = await this.#knownCommits(request, remoteBranch, signal);
-		const { remoteSha, bundle } = await this.#fetchRemoteBranchBundle(request, remoteBranch, known, signal);
-		if (remoteSha === null) {
-			throw new GitHubSyncRefusal(
-				"GITHUB_SYNC_REMOTE_BRANCH_MISSING",
-				[],
-				[`GitHub repository ${request.githubRepo} does not have branch ${remoteBranch}.`],
-			);
-		}
 		const qorperaRepo = this.#qorperaRepository(request);
 		const remoteTrackingRef = `refs/remotes/github/${remoteBranch}`;
 		const branchRef = `refs/heads/${remoteBranch}`;
 
-		const pulled = await this.#hosts.run(request.companyId, request.environmentId, signal, (job) =>
-			withJob(job, qorperaRepo, async (run) => {
-				const { area, mainSha } = await inspectKeptRepo(run);
-				await keepRemoteCommit(run, bundle, branchRef, remoteSha);
-				await run.gitOk(run.repo, ["update-ref", remoteTrackingRef, remoteSha], "CODE_HOST_SYNC_FAILED");
-
-				const remoteIsAncestor = await run.git(run.repo, ["merge-base", "--is-ancestor", remoteSha, mainSha]);
-				if (remoteSha === mainSha || remoteIsAncestor.status === 0) {
-					return {
-						mainBefore: mainSha,
-						mainAfter: mainSha,
-						mode: "unchanged" as const,
-						commitsPulled: 0,
-					};
+		const pulled = await this.#withFetchedRemoteBranch(
+			request,
+			remoteBranch,
+			known,
+			signal,
+			async ({ remoteSha, bundlePath }) => {
+				if (remoteSha === null) {
+					throw new GitHubSyncRefusal(
+						"GITHUB_SYNC_REMOTE_BRANCH_MISSING",
+						[],
+						[`GitHub repository ${request.githubRepo} does not have branch ${remoteBranch}.`],
+					);
 				}
-
-				const commitsPulledRaw = (
-					await run.gitOk(run.repo, ["rev-list", "--count", `${mainSha}..${remoteSha}`], "CODE_HOST_SYNC_FAILED")
-				)
-					.toString("latin1")
-					.trim();
-				const commitsPulled = Number(commitsPulledRaw) || 0;
-
-				const mainIsAncestor = await run.git(run.repo, ["merge-base", "--is-ancestor", mainSha, remoteSha]);
-				if (mainIsAncestor.status === 0) {
-					const records = await run.checkNames(run.repo, remoteSha);
-					const refused = codeFolderRefuses(run.area, records, CODE_FOLDER_ANY_SESSION);
-					if (refused.length) throw new CodeHostRefusal("CODE_HOST_NAMES_FOLDER_REFUSES", refused);
-					await moveBase(run, area.main, "refs/heads/main", remoteSha, mainSha);
-					return {
-						mainBefore: mainSha,
-						mainAfter: remoteSha,
-						mode: "fast-forward" as const,
-						commitsPulled,
-					};
-				}
-
-				const merged = await run.git(run.repo, [
-					"merge-tree",
-					"--write-tree",
-					"-z",
-					"--name-only",
-					"--messages",
-					mainSha,
-					remoteSha,
-				]);
-				if (merged.status === 1) {
-					const conflict = parseMergeTreeConflict(merged.stdout);
-					throw new GitHubSyncRefusal("GITHUB_SYNC_CONFLICT", conflict.paths, conflict.messages);
-				}
-				const fields = merged.stdout.toString("utf8").split("\0");
-				const tree = fields[0] ?? "";
-				if (merged.status !== 0 || !SHA.test(tree)) {
-					throw new CodeHostJobFailure("CODE_HOST_SYNC_FAILED", tail(merged.stderr));
-				}
-				const mergeCommit = (
-					await run.gitOk(
-						run.repo,
-						[
-							...PLATFORM_COMMITTER,
-							"commit-tree",
-							tree,
-							"-p",
-							mainSha,
-							"-p",
-							remoteSha,
-							"-m",
-							`Merge ${remoteBranch} from ${request.githubRepo}`,
-						],
-						"CODE_HOST_SYNC_FAILED",
-					)
-				)
-					.toString("latin1")
-					.trim();
-				if (!SHA.test(mergeCommit)) throw new CodeHostJobFailure("CODE_HOST_SYNC_FAILED", "no merge commit");
-				const records = await run.checkNames(run.repo, mergeCommit);
-				const refused = codeFolderRefuses(run.area, records, CODE_FOLDER_ANY_SESSION);
-				if (refused.length) throw new CodeHostRefusal("CODE_HOST_NAMES_FOLDER_REFUSES", refused);
-				await moveBase(run, area.main, "refs/heads/main", mergeCommit, mainSha);
-				return {
-					mainBefore: mainSha,
-					mainAfter: mergeCommit,
-					mode: "merged" as const,
-					commitsPulled,
-				};
-			}),
+				return this.#hosts.run(request.companyId, request.environmentId, signal, (job) =>
+					withJob(job, qorperaRepo, async (run) => {
+						await inspectKeptRepo(run);
+						await keepRemoteCommit(run, bundlePath, branchRef, remoteSha);
+						return this.#applyPullInRepo(run, request, remoteBranch, remoteTrackingRef, remoteSha);
+					}),
+				);
+			},
 		);
 
 		return {
@@ -996,19 +1227,20 @@ export class CodeGitHubSync {
 			remoteBranch,
 			mainBefore: pulled.mainBefore,
 			mainAfter: pulled.mainAfter,
-			remoteSha,
+			remoteSha: pulled.remoteSha,
 			mode: pulled.mode,
 			commitsPulled: pulled.commitsPulled,
 		};
 	}
 
-	async #exportLocalBundle(
+	async #exportLocalBundleToFile(
 		request: CodeGitHubSyncRequest,
 		localRef: string,
 		remoteBranch: string,
 		remote: { readonly previousSha: string | null; readonly tips: readonly string[] },
+		bundlePath: string,
 		signal: AbortSignal,
-	): Promise<{ readonly headSha: string; readonly bundle: Buffer | null }> {
+	): Promise<{ readonly headSha: string; readonly exported: boolean }> {
 		const qorperaRepo = this.#qorperaRepository(request);
 		const targetRef = `refs/heads/${remoteBranch}`;
 		return this.#hosts.run(
@@ -1018,10 +1250,18 @@ export class CodeGitHubSync {
 			(job) =>
 				withJob(job, qorperaRepo, async (run) => {
 					await inspectKeptRepo(run);
-					const resolved = await run.git(run.repo, ["rev-parse", "--verify", `${localRef}^{commit}`]);
+					const resolved = await run.git(run.repo, [
+						"rev-parse",
+						"--verify",
+						"--end-of-options",
+						`${localRef}^{commit}`,
+					]);
 					const headSha = resolved.stdout.toString("latin1").trim();
 					if (resolved.status !== 0 || !SHA.test(headSha)) {
 						throw new CodeHostRefusal("CODE_HOST_REF_NOT_FOUND", [localRef]);
+					}
+					if (remote.previousSha === headSha) {
+						return { headSha, exported: false };
 					}
 					const listed = await run.git(run.repo, ["cat-file", "--batch-check=%(objectname) %(objecttype)"], {
 						stdin: Buffer.from(remote.tips.map((sha) => `${sha}\n`).join("")),
@@ -1049,7 +1289,7 @@ export class CodeGitHubSync {
 						["rev-list", "--max-count=1", headSha, ...exclusions],
 						"CODE_HOST_SYNC_FAILED",
 					);
-					if (news.length === 0) return { headSha, bundle: null };
+					if (news.length === 0) return { headSha, exported: false };
 					const scratch = `${run.directory}/export.git`;
 					await run.gitOk(
 						scratch,
@@ -1082,143 +1322,171 @@ export class CodeGitHubSync {
 							["The exported push bundle exceeds the 128 MB sync limit."],
 						);
 					}
-					const chunks: Buffer[] = [];
-					await streamFileOut(
-						run,
-						bundleFile,
-						bytes,
-						sha256,
-						4 * 1024 ** 2,
-						async (piece) => {
-							chunks.push(piece);
-						},
-						"CODE_HOST_SYNC_FAILED",
-						"bundle stream checksum mismatch",
-					);
-					const bundle = Buffer.concat(chunks);
-					if (createHash("sha256").update(bundle).digest("hex") !== sha256) {
-						throw new CodeHostJobFailure("CODE_HOST_SYNC_FAILED", "bundle checksum mismatch");
+					const handle = await open(bundlePath, "wx", 0o600);
+					try {
+						await streamFileOut(
+							run,
+							bundleFile,
+							bytes,
+							sha256,
+							4 * 1024 ** 2,
+							async (piece) => {
+								let offset = 0;
+								while (offset < piece.length) {
+									const written = await handle.write(piece, offset, piece.length - offset);
+									if (written.bytesWritten <= 0)
+										throw new CodeHostJobFailure("CODE_HOST_SYNC_FAILED", "short write");
+									offset += written.bytesWritten;
+								}
+							},
+							"CODE_HOST_SYNC_FAILED",
+							"bundle stream checksum mismatch",
+						);
+					} finally {
+						await handle.close();
 					}
-					return { headSha, bundle };
+					return { headSha, exported: true };
 				}),
 			{ readOnly: true },
 		);
+	}
+
+	async #resolveSecretMask(
+		request: CodeGitHubSyncRequest,
+		signal: AbortSignal,
+	): Promise<CodingSecretMask | undefined> {
+		const source = this.#secrets;
+		if (source === undefined) return undefined;
+		return typeof source === "function" ? await source(request, signal) : source;
 	}
 
 	async #scanForSecrets(
 		runLocal: RunLocal,
 		headSha: string,
 		excluded: readonly string[],
+		mask: CodingSecretMask | undefined,
 		signal: AbortSignal,
 	): Promise<void> {
 		signal.throwIfAborted();
-		const rangeArgs = ["rev-list", "--objects", headSha, ...excluded.map((sha) => `^${sha}`)];
-		const listChunks: Buffer[] = [];
-		await runLocal(rangeArgs, true, {
-			output: {
-				limit: 16 * 1024 ** 2,
-				write(chunk) {
-					listChunks.push(chunk);
-				},
+		const activeMask = mask && mask.size > 0 ? mask : undefined;
+		const flaggedPaths = new Set<string>();
+		const displayPathFor = (path: Buffer | null, fallback: string): string => {
+			if (path === null) return fallback;
+			if (activeMask) return maskedSafeDisplayText(activeMask, path) ?? fallback;
+			return path.toString("utf8");
+		};
+		const addFlagged = (label: string): void => {
+			flaggedPaths.add(label);
+			if (flaggedPaths.size >= MAX_FLAGGED_SECRET_PATHS) throw new Error("GITHUB_SYNC_SECRET_LIMIT_REACHED");
+		};
+		let objectState: {
+			readonly label: string;
+			readonly decoder: InstanceType<typeof TextDecoder>;
+			readonly maskStream: CodingSecretMaskStream | null;
+			tailText: string;
+			flagged: boolean;
+		} | null = null;
+		const outcome = await streamGitPushObjects({
+			head: headSha,
+			excluded,
+			filterBlobsOnly: true,
+			step: async (args, output, input) => {
+				try {
+					await runLocal(args, true, { output, ...(input ? { input } : {}) });
+					return true;
+				} catch {
+					if (signal.aborted) throw signal.reason;
+					return false;
+				}
+			},
+			onObjectListed({ oid, path }) {
+				if (path !== null) {
+					const rawPath = path.toString("utf8");
+					if (ENV_FILE_NAME.test(rawPath) && !ENV_FILE_EXEMPT.test(rawPath)) {
+						flaggedPaths.add(displayPathFor(path, oid.slice(0, 12)));
+						return false;
+					}
+					if (activeMask) {
+						const pathStream = activeMask.stream();
+						pathStream.scan(path);
+						pathStream.end();
+						if (pathStream.matched) {
+							flaggedPaths.add(displayPathFor(path, oid.slice(0, 12)));
+							return false;
+						}
+					}
+					return true;
+				}
+				return activeMask !== undefined;
+			},
+			onObjectStart(entry) {
+				if (flaggedPaths.size >= MAX_FLAGGED_SECRET_PATHS) throw new Error("GITHUB_SYNC_SECRET_LIMIT_REACHED");
+				if (entry.type !== "blob" && (entry.type !== "commit" || activeMask === undefined)) return null;
+				const label = displayPathFor(entry.path, `commit:${entry.oid.slice(0, 12)}`);
+				const state = {
+					label,
+					decoder: new TextDecoder("utf-8"),
+					maskStream: activeMask ? activeMask.stream() : null,
+					tailText: "",
+					flagged: false,
+				};
+				objectState = state;
+				return (chunk) => {
+					if (state.flagged) return;
+					if (state.maskStream?.scan(chunk)) {
+						state.flagged = true;
+						addFlagged(state.label);
+						return;
+					}
+					if (entry.type === "blob") {
+						const decoded = state.decoder.decode(chunk, { stream: true });
+						const window = state.tailText + decoded;
+						if (SECRET_PATTERNS.some((pattern) => pattern.test(window))) {
+							state.flagged = true;
+							addFlagged(state.label);
+							return;
+						}
+						state.tailText =
+							window.length > SECRET_REGEX_TAIL_CHARS ? window.slice(-SECRET_REGEX_TAIL_CHARS) : window;
+					}
+				};
+			},
+			onObjectEnd(entry) {
+				const state = objectState;
+				objectState = null;
+				if (!state) return;
+				state.maskStream?.end();
+				if (!state.flagged && entry.type === "blob") {
+					const decoded = state.decoder.decode();
+					if (decoded) {
+						const window = state.tailText + decoded;
+						if (SECRET_PATTERNS.some((pattern) => pattern.test(window))) {
+							addFlagged(state.label);
+						}
+					}
+				}
 			},
 		});
-		const objectsOut = Buffer.concat(listChunks).toString("utf8");
-		const flaggedPaths: string[] = [];
-		const candidates: { readonly oid: string; readonly path: string }[] = [];
-		const seenOids = new Set<string>();
-		for (const line of objectsOut.split("\n")) {
-			const trimmed = line.trim();
-			if (!trimmed) continue;
-			const space = trimmed.indexOf(" ");
-			if (space < 40) continue;
-			const oid = trimmed.slice(0, 40);
-			const path = trimmed.slice(space + 1);
-			if (!SHA.test(oid) || !path) continue;
-			if (/(^|\/)\.env(?:\.[^/]+)?$/i.test(path) && !/\.(?:example|sample|template)$/i.test(path)) {
-				flaggedPaths.push(path);
-				continue;
-			}
-			if (seenOids.has(oid)) continue;
-			seenOids.add(oid);
-			candidates.push({ oid, path });
+		if (flaggedPaths.size > 0) {
+			throw new GitHubSyncRefusal(
+				"GITHUB_SYNC_SECRET_DETECTED",
+				[...flaggedPaths].slice(0, MAX_FLAGGED_SECRET_PATHS),
+				["Potential secret material or .env file detected in commits being pushed; remove it before pushing."],
+			);
 		}
-		if (candidates.length > 0) {
-			const batchInput = Buffer.from(candidates.map((entry) => `${entry.oid}\n`).join(""), "utf8");
-			let index = 0;
-			let header = Buffer.alloc(0);
-			let current: { readonly type: string; readonly size: number; left: number; chunks: Buffer[] } | null = null;
-			let closing = false;
-			let scannedBytes = 0;
-			const LF = 0x0a;
-			try {
-				await runLocal(["cat-file", "--batch"], true, {
-					input: batchInput,
-					output: {
-						limit: MAX_SCAN_BYTES * 2,
-						write(chunk) {
-							for (let at = 0; at < chunk.length; ) {
-								if (closing) {
-									if (chunk[at] === LF) at++;
-									closing = false;
-									index++;
-									continue;
-								}
-								if (current === null) {
-									const end = chunk.indexOf(LF, at);
-									header = Buffer.concat([header, chunk.subarray(at, end < 0 ? chunk.length : end)]);
-									if (header.length > 160) throw new Error("SCAN_HEADER_OVERFLOW");
-									if (end < 0) return;
-									at = end + 1;
-									const lineText = header.toString("latin1");
-									header = Buffer.alloc(0);
-									const match = /^([0-9a-f]{40}) (blob|tree|commit|tag) ([0-9]{1,12})$/.exec(lineText);
-									if (!match) {
-										index++;
-										continue;
-									}
-									const size = Number(match[3]);
-									current = { type: match[2], size, left: size, chunks: [] };
-								} else {
-									const take = Math.min(current.left, chunk.length - at);
-									if (
-										current.type === "blob" &&
-										current.size <= 64 * 1024 &&
-										scannedBytes + current.size <= MAX_SCAN_BYTES
-									) {
-										current.chunks.push(chunk.subarray(at, at + take));
-									}
-									current.left -= take;
-									at += take;
-								}
-								if (current.left > 0) continue;
-								if (current.type === "blob" && current.chunks.length > 0) {
-									scannedBytes += current.size;
-									const text = Buffer.concat(current.chunks).toString("utf8");
-									if (SECRET_PATTERNS.some((pattern) => pattern.test(text))) {
-										const candidate = candidates[index];
-										if (candidate) flaggedPaths.push(candidate.path);
-									}
-								}
-								current = null;
-								closing = true;
-							}
-						},
-					},
-				});
-			} catch (error) {
-				if (flaggedPaths.length === 0) throw error;
-			}
-		}
-		if (flaggedPaths.length > 0) {
-			throw new GitHubSyncRefusal("GITHUB_SYNC_SECRET_DETECTED", [...new Set(flaggedPaths)].slice(0, 20), [
-				"Potential secret material or .env file detected in commits being pushed; remove it before pushing.",
-			]);
+		if (outcome === "invalid") {
+			throw new GitHubSyncRefusal(
+				"GITHUB_SYNC_SECRET_SCAN_LIMIT",
+				[],
+				["Commits being pushed exceed the secret scan size or object limit."],
+			);
 		}
 	}
 
 	async #push(request: CodeGitHubSyncRequest, signal: AbortSignal): Promise<CodeGitHubSyncOutcome> {
 		const remoteBranch = request.remoteBranch as string;
 		const localRef = request.localRef as string;
+		if (!isLocalRef(localRef)) throw new Error("CODE_REQUEST_INVALID");
 		const branchRef = `refs/heads/${remoteBranch}`;
 
 		const pushed = await this.#withBrokerScratch(
@@ -1226,7 +1494,7 @@ export class CodeGitHubSync {
 			remoteBranch,
 			signal,
 			async ({ scratch, remote, runLocal, runNetwork }) => {
-				const lsOut = await runNetwork(["ls-remote", "--symref", remote, "HEAD", branchRef]);
+				const lsOut = await runNetwork(["ls-remote", "--symref", "--", remote, "HEAD", branchRef]);
 				const {
 					defaultBranch,
 					headSha: remoteHeadSha,
@@ -1242,21 +1510,21 @@ export class CodeGitHubSync {
 					);
 				}
 				const tips = [...new Set([previousRemoteSha, remoteHeadSha].filter((sha): sha is string => sha !== null))];
-				const { headSha, bundle } = await this.#exportLocalBundle(
+				const bundlePath = join(scratch, "push.bundle");
+				const { headSha, exported } = await this.#exportLocalBundleToFile(
 					request,
 					localRef,
 					remoteBranch,
 					{ previousSha: previousRemoteSha, tips },
+					bundlePath,
 					signal,
 				);
 				if (previousRemoteSha === headSha) return { headSha, previousRemoteSha, created: false };
 
-				if (bundle === null) {
+				if (!exported) {
 					await runNetwork([...FETCH, "--depth=1", remote, `${headSha}:refs/qorpera/head`], true);
 				} else {
-					const bundlePath = join(scratch, "push.bundle");
-					await writeFile(bundlePath, bundle, { flag: "wx", mode: 0o600 });
-					const prerequisites = bundlePrerequisites(bundle);
+					const prerequisites = await readBundlePrerequisites(bundlePath);
 					if (prerequisites.length > 0) {
 						await runNetwork(
 							[
@@ -1271,11 +1539,19 @@ export class CodeGitHubSync {
 					await runLocal(["bundle", "verify", "--quiet", bundlePath]);
 					await runLocal(["bundle", "unbundle", bundlePath]);
 					await runLocal(["fsck", "--strict", "--no-reflogs", "--no-dangling", headSha], true);
-					await this.#scanForSecrets(runLocal, headSha, prerequisites, signal);
+					const mask = await this.#resolveSecretMask(request, signal);
+					await this.#scanForSecrets(runLocal, headSha, prerequisites, mask, signal);
 				}
-
 				await runNetwork(
-					["push", "--porcelain", "--no-verify", "--recurse-submodules=no", remote, `${headSha}:${branchRef}`],
+					[
+						"push",
+						"--porcelain",
+						"--no-verify",
+						"--recurse-submodules=no",
+						"--",
+						remote,
+						`${headSha}:${branchRef}`,
+					],
 					true,
 				);
 

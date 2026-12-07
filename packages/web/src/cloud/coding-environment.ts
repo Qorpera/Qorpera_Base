@@ -12,22 +12,10 @@ import {
 	UUID_PATTERN,
 } from "./parse.ts";
 
-/**
- * Member surface for coding environment variables (F3 step 5j): values a coding session gets as environment
- * variables, such as a token that installs private packages. Each is a vault secret with the connector
- * `environment`, named for its variable in lower case, and captured like any typed secret: a one-time ticket from
- * the cloud, then the company's broker. The value never passes through this module's answers or Supabase.
- *
- * A member's own variables reach that member's coding sessions in every repository; a company variable reaches a
- * coding session only in a repository an owner or admin gave it to, and wins over a member's of the same name
- * there. RPCs in supabase/CLIENT-CONTRACT.md, "Coding environment variables" (migration 20260930438000).
- */
-
 export type CodingEnvironmentOwner = "company" | "member";
 
 export interface CodingEnvironmentGrant {
 	grantId: string;
-	/** owner/name, in lower case. */
 	repository: string;
 	issuedByUserId: string;
 	createdAt: string;
@@ -35,12 +23,10 @@ export interface CodingEnvironmentGrant {
 
 export interface CodingEnvironmentVariable {
 	secretId: string;
-	/** The variable's name as a coding session sees it, in capitals. */
 	name: string;
 	ownerKind: CodingEnvironmentOwner;
 	purpose: string;
 	version: number;
-	/** The repositories a company variable is given to; always empty for a member's. */
 	grants: CodingEnvironmentGrant[];
 	createdAt: string;
 	updatedAt: string;
@@ -51,27 +37,19 @@ export interface CodingEnvironmentCapture {
 	name: string;
 	purpose: string;
 	value: string;
-	/** The variable whose value this replaces; a new name has none. */
 	existingSecretId?: string;
 }
 
-/** A variable's name: the kernel's rule in capitals. Names the coding machine sets itself are refused by the
- * cloud (22023), which keeps that list. */
 export const CODING_VARIABLE_NAME = /^[A-Z][A-Z0-9_]{0,63}$/;
-/** The broker's minimum (5j-3): a value shorter than this could not be masked in a coding session's output. */
 export const CODING_VALUE_MINIMUM_BYTES = 8;
-/** The broker's limit on any captured field. */
 export const CODING_VALUE_MAXIMUM_BYTES = 32 * 1024;
-/** The SQL's repository rule (owner/name, any case). */
 export const CODING_REPOSITORY = /^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?\/[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$/;
 const STORED_REPOSITORY = /^[a-z0-9]([a-z0-9-]{0,37}[a-z0-9])?\/[a-z0-9_][a-z0-9_.-]{0,99}$/;
 
-/** Why the broker would refuse a value, checked first so the member sees why; undefined when it would not. */
 export function codingValueProblem(value: string): "short" | "long" | "nul" | undefined {
 	const bytes = new TextEncoder().encode(value).length;
 	if (bytes < CODING_VALUE_MINIMUM_BYTES) return "short";
 	if (bytes > CODING_VALUE_MAXIMUM_BYTES) return "long";
-	// An environment variable cannot hold a NUL.
 	if (value.includes("\0")) return "nul";
 	return undefined;
 }
@@ -110,7 +88,6 @@ export function parseCodingEnvironment(value: unknown): CodingEnvironmentVariabl
 	});
 }
 
-/** A grant as giving or withdrawing it answers, in the state the call must leave it in. */
 function parseGrantChange(value: unknown, status: "active" | "revoked"): CodingEnvironmentGrant {
 	const input = cloudRecord(value, "coding environment grant");
 	if (input.schema !== "qorpera.coding-environment-grant/v1" || input.status !== status)
@@ -120,22 +97,16 @@ function parseGrantChange(value: unknown, status: "active" | "revoked"): CodingE
 }
 
 export interface WebCodingEnvironment {
-	/** The company's variables and the caller's own, by name; never a value. */
 	list(signal?: AbortSignal): Promise<CodingEnvironmentVariable[]>;
-	/** Saves a value at the company's broker, as a new variable or over an existing one's. A try that failed after
-	 * its ticket was issued leaves that ticket to the next try for the same variable. */
 	capture(input: CodingEnvironmentCapture, signal?: AbortSignal): Promise<void>;
-	/** Gives a company variable to one repository's coding sessions; giving it again is the same grant. */
 	grant(secretId: string, repository: string, signal?: AbortSignal): Promise<CodingEnvironmentGrant>;
 	revokeGrant(grantId: string, signal?: AbortSignal): Promise<void>;
-	/** Removes a variable and every grant of it. */
 	remove(secretId: string, signal?: AbortSignal): Promise<void>;
 }
 
 export function createWebCodingEnvironment(
 	cloud: Cloud,
 	profile: { profileId: string; environmentId: string },
-	/** The signed-in member: a member variable is always the caller's own. */
 	memberId: string,
 	fetchImplementation: typeof fetch = fetch,
 ): WebCodingEnvironment {
@@ -146,22 +117,26 @@ export function createWebCodingEnvironment(
 	)
 		throw new Error("Invalid company for coding variables.");
 	const capture = createSecretCapture(cloud, profile, fetchImplementation);
-	// A replacement's ticket whose send failed is kept for the next try for the same variable (connectors.ts).
 	const replace = createKeptReplacements(capture);
+	const call = (name: string, args: Record<string, unknown>, signal?: AbortSignal) =>
+		signal ? cloud.rpc(name, args, signal) : cloud.rpc(name, args);
 	return {
 		async list(signal) {
 			signal?.throwIfAborted();
 			return parseCodingEnvironment(
-				await cloud.rpc("qorpera_list_coding_environment", {
-					p_profile_id: profile.profileId,
-					p_environment_id: profile.environmentId,
-				}),
+				await call(
+					"qorpera_list_coding_environment",
+					{
+						p_profile_id: profile.profileId,
+						p_environment_id: profile.environmentId,
+					},
+					signal,
+				),
 			);
 		},
 		async capture(input, signal) {
 			signal?.throwIfAborted();
 			if (!CODING_VARIABLE_NAME.test(input.name)) throw new Error("Invalid variable name.");
-			// The error never carries the value.
 			if (codingValueProblem(input.value)) throw new Error("The broker would refuse this value.");
 			if (input.existingSecretId !== undefined && !UUID_PATTERN.test(input.existingSecretId))
 				throw new Error("Invalid variable.");
@@ -174,14 +149,10 @@ export function createWebCodingEnvironment(
 				existingSecretId: input.existingSecretId,
 			};
 			const fields = { value: input.value };
-			// A new variable asks for a fresh ticket each try. SQL lets several adds of one name be open, so none is
-			// refused for an earlier one; the first to save wins, the others are refused, and a name the earlier try
-			// saved is refused at the start (23505), which the caller hears.
 			if (input.existingSecretId === undefined) {
-				await capture.send(await capture.ticket(target), fields, signal);
+				await capture.send(await capture.ticket(target, signal), fields, signal);
 				return;
 			}
-			// A ticket also fixes the purpose, so a replacement whose purpose changed asks for its own.
 			await replace(
 				`${input.ownerKind}\n${input.name}\n${input.existingSecretId}\n${input.purpose}`,
 				target,
@@ -193,11 +164,15 @@ export function createWebCodingEnvironment(
 			signal?.throwIfAborted();
 			if (!UUID_PATTERN.test(secretId)) throw new Error("Invalid variable.");
 			return parseGrantChange(
-				await cloud.rpc("qorpera_grant_coding_environment_secret", {
-					p_profile_id: profile.profileId,
-					p_secret_id: secretId,
-					p_repository: repository,
-				}),
+				await call(
+					"qorpera_grant_coding_environment_secret",
+					{
+						p_profile_id: profile.profileId,
+						p_secret_id: secretId,
+						p_repository: repository,
+					},
+					signal,
+				),
 				"active",
 			);
 		},
@@ -205,17 +180,21 @@ export function createWebCodingEnvironment(
 			signal?.throwIfAborted();
 			if (!UUID_PATTERN.test(grantId)) throw new Error("Invalid grant.");
 			parseGrantChange(
-				await cloud.rpc("qorpera_revoke_coding_environment_grant", {
-					p_profile_id: profile.profileId,
-					p_grant_id: grantId,
-				}),
+				await call(
+					"qorpera_revoke_coding_environment_grant",
+					{
+						p_profile_id: profile.profileId,
+						p_grant_id: grantId,
+					},
+					signal,
+				),
 				"revoked",
 			);
 		},
 		async remove(secretId, signal) {
 			signal?.throwIfAborted();
 			if (!UUID_PATTERN.test(secretId)) throw new Error("Invalid variable.");
-			await cloud.rpc("qorpera_revoke_cloud_secret", { p_profile_id: profile.profileId, p_secret_id: secretId });
+			await call("qorpera_revoke_cloud_secret", { p_profile_id: profile.profileId, p_secret_id: secretId }, signal);
 		},
 	};
 }

@@ -40,50 +40,23 @@ import type { CloudSecretKeyring } from "./cloud-secret-crypto.ts";
 import { cloudVaultDatabaseBusy, cloudVaultFailureClass } from "./cloud-vault-database-failure.ts";
 import type { DigitalPostPdfTextReader } from "./digital-post-pdf-text.ts";
 
-/**
- * The shared vault (Vault By Default, founder decisions 2026-09-28): one broker process serves every
- * company created after its start time. It registers each new company itself (its authority row, with the
- * capability derived for it, and its switch to vault sign-in), and gives every company it serves its own
- * broker, login vault, sign-ins and usage, each on that company's own authority. Every database call
- * still names the company's authority and capability, so a request routed to the wrong company is refused
- * there. The background work of the single-company broker runs here for every company: finished sign-ins
- * are collected (often for a company whose member is signing in, now and then for all), each company's
- * upkeep pass runs in turn, and so does each company's connector token revocation queue (company delete
- * D6), once a minute, and each company's deliveries to signed hooks (W1b), every five seconds. With an
- * Enable Banking application, the companies whose bank sync is due are asked for once a minute and synced
- * in turn; with Qorpera's Digital Post certificate, so are the companies whose Digital Post sync is due
- * (RUNTIME-DIGITAL-POST.md).
- *
- * It also keeps its members' account model logins (20260930548000): one login per member, used in every company of
- * the member that it serves. A company's run gets it through that company's vault, which saves or gives back its
- * renewal with the principal's own calls; one account pass per upkeep cycle renews idle account logins, records their
- * accounts and switches off the older logins they replaced, whatever the number of companies.
- */
-
 const KEY_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
-/** A company the list does not know yet is looked up again at most this often. */
 const MISSING_LOOKUP_MS = 2000;
-/** After a member's sign-in poll, the company's finished sign-ins are collected often for this long. */
 const SIGNING_IN_MS = 20 * 60_000;
 const DEADLINE_MS = 15_000;
 
-/** One company's services on its own authority. */
 export interface CloudSecretBrokerCompanyScope {
 	readonly companyId: string;
 	readonly broker: CloudSecretBroker;
 	readonly modelLogins: CloudModelLoginVault;
 	readonly modelLoginSignIns: CloudModelLoginSignIns | undefined;
 	readonly modelLoginUsage: CloudModelLoginUsage;
-	/** A Claude Code worker's run's Claude login (20260930771000): the shared vault keeps members' Claude logins. */
 	readonly claudeLogins?: CloudClaudeLoginVault;
 	readonly geminiKeys?: CloudGeminiKeyVault;
 }
 
-/** How a broker service finds the company a request is for. */
 export interface CloudSecretBrokerCompanies {
-	/** The company's services, or undefined when this vault does not serve it. */
 	resolve(companyId: string, signal: AbortSignal): Promise<CloudSecretBrokerCompanyScope | undefined>;
-	/** A member of the company is signing in: collect its finished sign-ins often for a while. */
 	signingIn(companyId: string): void;
 }
 
@@ -152,7 +125,6 @@ function claudeRenewalAuthority(principal: SharedVaultPrincipal): ClaudeLoginRen
 	};
 }
 
-/** The principal's account login calls, when it has them all. */
 function accountAuthority(principal: SharedVaultPrincipal): AccountModelLoginAuthority | undefined {
 	const {
 		commitAccountModelLoginRenewal,
@@ -186,9 +158,7 @@ function accountAuthority(principal: SharedVaultPrincipal): AccountModelLoginAut
 
 export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompanies {
 	readonly #principal: SharedVaultPrincipal;
-	/** The principal's account login calls; absent, no account login is served or kept here. */
 	readonly #account: AccountModelLoginAuthority | undefined;
-	/** The one account pass per upkeep cycle (its timer never runs: the shared upkeep loop runs it). */
 	readonly #accountUpkeep: CloudModelLoginUpkeep | undefined;
 	readonly #keyring: CloudSecretKeyring;
 	readonly #adapters: readonly CloudSecretConnectorAdapter[];
@@ -225,7 +195,6 @@ export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompan
 		  }
 		| undefined;
 	#refreshGeneration = 0;
-	/** The last refresh's failure, until one succeeds. */
 	#refreshFailure: unknown;
 	readonly #timers = new Set<ReturnType<typeof setTimeout>>();
 	#running = new Set<Promise<void>>();
@@ -241,18 +210,11 @@ export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompan
 		principal: SharedVaultPrincipal;
 		keyring: CloudSecretKeyring;
 		adapters: readonly CloudSecretConnectorAdapter[];
-		/** The login helper on this host: renewals and members' sign-ins. Absent, nothing renews or signs in. */
 		helper?: ModelLoginSignInHelper & ModelLoginRenewer & Partial<ClaudeLoginChecker> & Partial<ClaudeLoginReads>;
-		/** OpenAI's side of ChatGPT plan logins (built switched off). Absent, no plan sign-in starts and no
-		 * plan login is renewed or ended. */
 		chatGptPlan?: ChatGptPlanOAuth;
-		/** Cancels queued connector tokens at Google and GitHub; by default without a GitHub client. */
 		revoker?: Pick<CloudConnectorTokenRevoker, "revoke">;
-		/** Enable Banking: absent, no company's bank is synced. */
 		bank?: Pick<EnableBankingClient, "balances" | "transactions">;
-		/** Digital Post with Qorpera's certificate: absent, no company's Digital Post is fetched. */
 		digitalPost?: Pick<DigitalPostClient, "available" | "letter" | "receipt">;
-		/** Reads PDF-only letters' text; absent, they are kept without it. */
 		digitalPostPdfText?: DigitalPostPdfTextReader;
 		gmailMailbox?: Pick<GmailMailboxClient, "api">;
 		refreshEveryMs?: number;
@@ -310,7 +272,6 @@ export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompan
 					renewIdle: (signal) => vault.renewIdleAccount(signal),
 					recordAccounts: (signal) => vault.recordAccountLogins(signal),
 					switchOffReplacedNodeLogins: (signal) => vault.switchOffReplacedByAccountLogins(signal),
-					// Account logins are Codex logins: nothing is ended at OpenAI.
 					revokeUnused: async () => "none",
 				},
 			});
@@ -322,7 +283,6 @@ export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompan
 		const known = this.#served.get(id);
 		if (known) return known.scope;
 		signal.throwIfAborted();
-		// A refresh already running (the first one after a start included) may serve it: wait for that one.
 		if (this.#refreshing && !this.#refreshing.controller.signal.aborted) {
 			try {
 				await this.refresh(signal);
@@ -331,7 +291,6 @@ export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompan
 			}
 			return this.#unknown(id);
 		}
-		// A company created a moment ago may not be on the list yet: look again, but not on every request.
 		if (this.#now() - this.#lastLookup < MISSING_LOOKUP_MS) return this.#unknown(id);
 		const previousLookup = this.#lastLookup;
 		const lookupStartedAt = this.#now();
@@ -345,8 +304,6 @@ export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompan
 		return this.#served.get(id)?.scope;
 	}
 
-	/** A company not served after a refresh: not here, unless that refresh found the database unavailable, which is
-	 * thrown again so the request is answered busy, not as a company this vault does not serve (3 November 2026). */
 	#unknown(id: string): CloudSecretBrokerCompanyScope | undefined {
 		const scope = this.#served.get(id)?.scope;
 		if (!scope && cloudVaultDatabaseBusy(this.#refreshFailure)) throw this.#refreshFailure;
@@ -357,7 +314,6 @@ export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompan
 		this.#signingIn.set(company(companyId), this.#now() + SIGNING_IN_MS);
 	}
 
-	/** One refresh: registers the new companies, serves every registered one, drops the rest. */
 	refresh(signal: AbortSignal): Promise<void> {
 		if (signal.aborted) return Promise.reject(signal.reason);
 		if (this.#closing.signal.aborted) return Promise.reject(this.#closing.signal.reason);
@@ -429,13 +385,10 @@ export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompan
 		if (typeof answer.keyId !== "string" || !KEY_ID.test(answer.keyId))
 			throw new Error("Shared vault companies are invalid");
 		const registered = answer.registered.map(servedEntry);
-		// Registering switches the company to vault sign-in: only a vault that holds the principal's key
-		// (and so can serve it) registers anyone.
 		if (answer.unregistered.length > 0 && !this.#keyring.has(answer.keyId)) {
 			console.error("Shared vault: this vault does not hold the principal's key; it registers no company.");
 		} else {
 			for (const waiting of answer.unregistered) {
-				// Out of time: the next refresh registers the rest.
 				if (signal.aborted || generation !== this.#refreshGeneration) break;
 				try {
 					const done = parseRecord(
@@ -446,8 +399,6 @@ export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompan
 						throw new Error("Shared vault registration is invalid");
 					registered.push(servedEntry(done));
 				} catch {
-					// Another copy of the vault registered it first, or it gained a vault of its own: the next
-					// refresh lists it as it is. Only the fact is logged.
 					console.error("Shared vault: a company's registration was refused; the next refresh looks again.");
 				}
 			}
@@ -460,21 +411,20 @@ export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompan
 			const known = this.#served.get(entry.companyId);
 			if (known && known.authorityId === entry.authorityId && known.keyId === entry.keyId) continue;
 			if (known) this.#drop(entry.companyId, known);
-			// A key this vault cannot derive would strand every login the company seals: serve it only
-			// once the vault holds that master key.
 			if (!this.#keyring.has(entry.keyId)) continue;
 			this.#served.set(entry.companyId, this.#serve(entry));
 		}
 		for (const [companyId, served] of [...this.#served]) if (!listed.has(companyId)) this.#drop(companyId, served);
 	}
 
-	/** Stops serving a company; its upkeep pass, if one runs, ends after the renewal in hand. */
 	#drop(companyId: string, served: Served): void {
 		this.#served.delete(companyId);
 		this.#signingIn.delete(companyId);
-		const closing: Promise<void> = served.upkeep.close().finally(() => {
-			this.#running.delete(closing);
-		});
+		const closing: Promise<void> = Promise.all([served.upkeep.close(), served.scope.modelLoginUsage.close()])
+			.then(() => undefined)
+			.finally(() => {
+				this.#running.delete(closing);
+			});
 		this.#running.add(closing);
 	}
 
@@ -529,8 +479,6 @@ export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompan
 				}),
 				geminiKeys: new CloudGeminiKeyVault({ authority, keyring: this.#keyring }),
 			},
-			// Its timer never runs: the shared upkeep loop runs each company's pass in turn. It also reads the usage of the
-			// company's logins at their usage limit that are due a reading (20260930575000).
 			upkeep: new CloudModelLoginUpkeep({
 				vault: modelLogins,
 				usage: { recheck: (signal) => usage.recheck(signal, entry.companyId) },
@@ -569,7 +517,6 @@ export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompan
 		);
 	}
 
-	/** Finished sign-ins: every pass for a company whose member is signing in, every sweep for all. */
 	async collect(): Promise<void> {
 		const now = this.#now();
 		const sweep = now - this.#lastSweep >= this.#sweepEveryMs;
@@ -583,7 +530,6 @@ export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompan
 		});
 	}
 
-	/** The account pass, then each company's upkeep pass in turn (accounts, switch-off, idle renewals). */
 	async upkeep(): Promise<void> {
 		if (this.#accountUpkeep && !this.#closed) await this.#accountUpkeep.pass();
 		if (this.#claudeRenewer && !this.#closed)
@@ -593,26 +539,20 @@ export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompan
 				);
 			});
 		await this.#forEachBounded([...this.#served.values()], async (served) => {
-			// A company dropped since the pass began is not worked on.
 			if (this.#served.get(served.scope.companyId) === served) await served.upkeep.pass();
 		});
 	}
 
-	/** Each company's queued connector tokens in turn. */
 	revokeTokens(): Promise<void> {
-		// Under a scope of its own: the vault's closing signal lasts as long as the process (abort-scope.ts).
 		return withAbortScope(this.#closing.signal, async (signal) => {
-			for (const served of [...this.#served.values()]) {
-				if (this.#closed) return;
+			await this.#forEachBounded([...this.#served.values()], async (served) => {
 				if (this.#served.get(served.scope.companyId) === served)
 					await logConnectorTokenRevocationPass(served.revocations, signal);
-			}
+			});
 		});
 	}
 
-	/** The deliveries to signed hooks of each company that has some due, in turn: one call asks which. */
 	verifyEvents(): Promise<void> {
-		// Under a scope of its own: the vault's closing signal lasts as long as the process (abort-scope.ts).
 		return withAbortScope(this.#closing.signal, async (signal) => {
 			if (this.#closed) return;
 			const answer = parseRecord(
@@ -657,9 +597,7 @@ export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompan
 		});
 	}
 
-	/** The bank syncs of each company that has one due, in turn: one call asks which. */
 	syncBanks(): Promise<void> {
-		// Under a scope of its own: the vault's closing signal lasts as long as the process (abort-scope.ts).
 		return withAbortScope(this.#closing.signal, async (signal) => {
 			if (this.#closed || !this.#bank) return;
 			const answer = parseRecord(
@@ -679,9 +617,7 @@ export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompan
 		});
 	}
 
-	/** The Digital Post syncs of each served company that has one due, in turn: one call asks which. */
 	syncDigitalPost(): Promise<void> {
-		// Under a scope of its own: the vault's closing signal lasts as long as the process (abort-scope.ts).
 		return withAbortScope(this.#closing.signal, async (signal) => {
 			if (this.#closed || !this.#digitalPost) return;
 			const answer = parseRecord(
@@ -764,7 +700,6 @@ export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompan
 			0,
 		);
 		this.#loop(() => this.collect(), this.#collectEveryMs, this.#collectEveryMs);
-		// A random start, so both copies of the vault and a restart spread their renewals.
 		this.#loop(() => this.upkeep(), this.#upkeepEveryMs, 30_000 + Math.floor(Math.random() * this.#upkeepEveryMs));
 		this.#loop(
 			() => this.revokeTokens(),
@@ -805,7 +740,6 @@ export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompan
 				if (this.#closed) return;
 				const running = work()
 					.catch((error: unknown) => {
-						// Only the failure's class (a SQLSTATE, a system error code or a named timeout), never its text.
 						console.error(
 							`Shared vault: a background pass failed (class: ${cloudVaultFailureClass(error)}); the next one tries again.`,
 						);
@@ -821,8 +755,6 @@ export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompan
 		schedule(firstMs);
 	}
 
-	/** Stops every loop; a company's upkeep pass in hand ends after its current renewal (and its save),
-	 * which the unit's stop timeout waits for. */
 	async close(): Promise<void> {
 		this.#closed = true;
 		this.#unsubscribeWake?.();
@@ -832,6 +764,7 @@ export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompan
 		this.#timers.clear();
 		await Promise.all([
 			...[...this.#served.values()].map((served) => served.upkeep.close()),
+			...[...this.#served.values()].map((served) => served.scope.modelLoginUsage.close()),
 			...(this.#accountUpkeep ? [this.#accountUpkeep.close()] : []),
 			...this.#running,
 		]);

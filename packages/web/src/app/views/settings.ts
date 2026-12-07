@@ -1,3 +1,4 @@
+import { TraceRecorder } from "@qorpera/contracts";
 import type { CloudApi } from "../../cloud/api.ts";
 import { WebCompanyFiles } from "../../cloud/company-files.ts";
 import { createWebConnectors } from "../../cloud/connectors.ts";
@@ -25,6 +26,7 @@ import { AccountSubscriptionsView } from "./settings-ai-subscriptions.ts";
 import { CompanyBrandView } from "./settings-brand.ts";
 import { ConnectionsView, memberPlanSignIn, memberProviderSignIns } from "./settings-connections.ts";
 import { DefaultModelsView } from "./settings-default-models.ts";
+import { DiagnosticsView } from "./settings-diagnostics.ts";
 import { GeminiKeyView } from "./settings-gemini-key.ts";
 import { GoodWillView, MyGoodWillView } from "./settings-good-will.ts";
 import {
@@ -65,6 +67,7 @@ export class SettingsView {
 	readonly #openFriends: () => void;
 	/** Leaderboard, read once its tab shows. */
 	#leaderboard: LeaderboardView | undefined;
+	#diagnostics: DiagnosticsView | undefined;
 	readonly #companyRemoved: (profileId: string) => void;
 	readonly #lifetime = new AbortController();
 	readonly #content = h("div", { class: "settings-content", id: "settings-content", role: "tabpanel", tabindex: "0" });
@@ -331,6 +334,7 @@ export class SettingsView {
 		this.#rules?.dispose();
 		this.#goodWill?.dispose();
 		this.#myGoodWill?.dispose();
+		this.#diagnostics?.dispose();
 		this.#friends.dispose();
 		if (this.#ownsCompany) this.#company?.stop();
 		leave(this.el, "is-leaving", () => this.el.remove());
@@ -402,6 +406,7 @@ export class SettingsView {
 		}
 		if (tab === "general") this.#general();
 		else if (tab === "leaderboard") this.#drawLeaderboard();
+		else if (tab === "diagnostics") this.#drawDiagnostics();
 		else if (tab === "company") this.#drawCompany();
 		else if (tab === "ai-subscriptions" && !this.#company) this.#drawAccountSubscriptions();
 		else if (this.#company) {
@@ -476,6 +481,7 @@ export class SettingsView {
 					}),
 					this.#companyLifetime.signal,
 					{
+						profileId: company.profile.profileId,
 						access: {
 							canManage,
 							memberName: (userId) =>
@@ -581,6 +587,19 @@ export class SettingsView {
 			this.#leaderboard = new LeaderboardView(this.#api, this.#lifetime.signal, () => this.#openFriends());
 			this.#panels.set("leaderboard", this.#leaderboard.el);
 		} else if (!this.#leaderboard.el.isConnected) void this.#leaderboard.load();
+	}
+
+	#drawDiagnostics(): void {
+		if (this.#lifetime.signal.aborted) return;
+		if (!this.#diagnostics) {
+			this.#diagnostics = new DiagnosticsView(
+				this.#api.cloud.traces ?? new TraceRecorder(200),
+				this.#lifetime.signal,
+			);
+			this.#panels.set("diagnostics", this.#diagnostics.el);
+		} else {
+			this.#diagnostics.render();
+		}
 	}
 
 	#setCompany(company: CompanyController | undefined, owned: boolean): void {

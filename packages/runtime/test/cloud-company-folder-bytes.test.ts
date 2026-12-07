@@ -392,11 +392,14 @@ it("reads a window of a file from only the chunks it falls in", async () => {
 	const across = await bytes.range(file, 4 * 1024 * 1024 - 2, 4, signal);
 	expect(Buffer.from(across).equals(content.subarray(4 * 1024 * 1024 - 2, 4 * 1024 * 1024 + 2))).toBe(true);
 	expect(downloads() - before).toBe(3);
-	// Inside the last chunk, cut at the file's end: the manifest and that chunk.
 	before = downloads();
 	const tail = await bytes.range(file, content.byteLength - 3, 4096, signal);
 	expect(Buffer.from(tail).equals(content.subarray(content.byteLength - 3))).toBe(true);
-	expect(downloads() - before).toBe(2);
+	expect(downloads() - before).toBe(1);
+	before = downloads();
+	const tailAgain = await bytes.range(file, content.byteLength - 3, 4096, signal);
+	expect(Buffer.from(tailAgain).equals(content.subarray(content.byteLength - 3))).toBe(true);
+	expect(downloads() - before).toBe(0);
 	// Past the end, nothing is fetched.
 	before = downloads();
 	expect((await bytes.range(file, content.byteLength, 4, signal)).byteLength).toBe(0);
@@ -650,8 +653,10 @@ it("rides out a busy NAS lane on put and on read, twice at most", async () => {
 	await expect(bytes.put(new Uint8Array(0), "text/plain", false, signal)).rejects.toMatchObject({
 		category: "transport_unavailable",
 	});
+	const secondRef = await bytes.put(Buffer.from("busy lane two"), "text/plain", false, signal);
+	sql.readable.add(secondRef.manifestSha256);
 	store.busyGets = 3;
-	await expect(bytes.get({ ...reference, executable: false }, signal)).rejects.toMatchObject({
+	await expect(bytes.get({ ...secondRef, executable: false }, signal)).rejects.toMatchObject({
 		category: "transport_unavailable",
 	});
 });
@@ -848,7 +853,34 @@ it("fetches multi-chunk files and ranges concurrently up to the cap and deduplic
 	expect(peak).toBe(4);
 	peak = 0;
 	chunkGets = 0;
-	const slice = await tracked.range(file, 4 * 1024 * 1024 - 8, 12 * 1024 * 1024 + 16, sig);
+	const cachedSlice = await tracked.range(file, 4 * 1024 * 1024 - 8, 12 * 1024 * 1024 + 16, sig);
+	expect(Buffer.from(cachedSlice).equals(content.subarray(4 * 1024 * 1024 - 8, 16 * 1024 * 1024 + 8))).toBe(true);
+	expect(chunkGets).toBe(0);
+
+	const coldRangeClient = new HttpCloudCompanyFolderBytes({
+		baseUrl: origin,
+		token,
+		binding,
+		holder: () => holder,
+		identity,
+		control,
+		fetch: async (input, init) => {
+			const url = String(input);
+			const isChunk = !url.endsWith(`/${ref.manifestSha256}`);
+			if (isChunk) {
+				chunkGets++;
+				inFlight++;
+				peak = Math.max(peak, inFlight);
+				await new Promise((resolve) => setTimeout(resolve, 20));
+			}
+			try {
+				return await fetch(input, init);
+			} finally {
+				if (isChunk) inFlight--;
+			}
+		},
+	});
+	const slice = await coldRangeClient.range(file, 4 * 1024 * 1024 - 8, 12 * 1024 * 1024 + 16, sig);
 	expect(Buffer.from(slice).equals(content.subarray(4 * 1024 * 1024 - 8, 16 * 1024 * 1024 + 8))).toBe(true);
 	expect(chunkGets).toBe(4);
 	expect(peak).toBe(4);
@@ -960,4 +992,44 @@ it("uploads a 2-object single-chunk file and its manifest concurrently with one 
 	expect(peak).toBe(2);
 	expect(gatewayCalls.filter((method) => method === "qorpera_folder_authorize_object_upload")).toHaveLength(2);
 	expect(gatewayCalls.filter((method) => method === "qorpera_folder_confirm_object")).toHaveLength(2);
+});
+
+it("deduplicates concurrent in-flight chunk fetches and evicts oldest chunks past 16 MiB LRU cap", async () => {
+	const { bytes, sql, origin, token, binding, holder, control, identity } = await fixture();
+	const sig = new AbortController().signal;
+	const chunks = Array.from({ length: 5 }, (_, i) => Buffer.alloc(4 * 1024 * 1024, i + 1));
+	const refs = [];
+	for (const buf of chunks) {
+		const r = await bytes.put(buf, "application/octet-stream", false, sig);
+		sql.readable.add(r.manifestSha256);
+		refs.push({ ...r, executable: false });
+	}
+	let getCount = 0;
+	const client = new HttpCloudCompanyFolderBytes({
+		baseUrl: origin,
+		token,
+		binding,
+		holder: () => holder,
+		identity,
+		control,
+		fetch: async (input, init) => {
+			getCount += 1;
+			await new Promise((resolve) => setTimeout(resolve, 15));
+			return fetch(input, init);
+		},
+	});
+
+	const [r1, r2] = await Promise.all([client.range(refs[0]!, 0, 128, sig), client.range(refs[0]!, 128, 128, sig)]);
+	expect(r1.byteLength).toBe(128);
+	expect(r2.byteLength).toBe(128);
+	expect(getCount).toBe(1);
+
+	for (let i = 1; i < 5; i++) {
+		await client.range(refs[i]!, 0, 128, sig);
+	}
+	expect(getCount).toBe(5);
+	await client.range(refs[4]!, 128, 128, sig);
+	expect(getCount).toBe(5);
+	await client.range(refs[0]!, 0, 128, sig);
+	expect(getCount).toBe(6);
 });

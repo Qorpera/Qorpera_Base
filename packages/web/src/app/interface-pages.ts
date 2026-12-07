@@ -1,12 +1,6 @@
 import { CloudRpcError } from "../cloud/client.ts";
 import type { InterfacePageCalls, InterfacePageName, MemberInterfacePages } from "../cloud/interface-pages.ts";
 
-/* Which pages the company shows (Interfaces C6a; supabase/CLIENT-CONTRACT.md "Pages"). They are read when the company
- * opens, when the window comes back into focus, and each minute while it shows; a member hides or shows one on their own
- * rail (views/shell.ts), and the answer is published at once. A cloud
- * without the calls, or a member the calls don't answer, publishes nothing, so no page shows. A read that fails keeps
- * what was read before. */
-
 export type InterfacePagesState = MemberInterfacePages;
 
 const POLL_MS = 60_000;
@@ -16,15 +10,10 @@ export class CompanyInterfacePages {
 	readonly #publishTo: (state: InterfacePagesState | undefined) => void;
 	readonly #stop = new AbortController();
 	#poll?: ReturnType<typeof setInterval>;
-	/** The read on its way. */
 	#reading: Promise<void> | null = null;
-	/** The read asked for while one was on its way: it runs once that one is answered, for every call meanwhile. */
 	#again: Promise<void> | null = null;
-	/** What was last published, as JSON; nothing is published while it stays the same. */
 	#shown: string | undefined;
-	/** Counts changes: a read that a change overtook is dropped, so the change's answer stays the last word. */
 	#changes = 0;
-	/** The last change asked for, settled: the next one starts after it. */
 	#changing: Promise<void> = Promise.resolve();
 
 	constructor(
@@ -37,7 +26,6 @@ export class CompanyInterfacePages {
 		signal.addEventListener("abort", () => this.dispose(), { once: true, signal: this.#stop.signal });
 	}
 
-	/** Reads the pages, then follows focus and the minute poll. */
 	open(): void {
 		if (this.#stop.signal.aborted || this.#poll) return;
 		const listen = { signal: this.#stop.signal };
@@ -62,9 +50,6 @@ export class CompanyInterfacePages {
 		clearInterval(this.#poll);
 	}
 
-	/** Hides a page from the member's own rail, or shows it again. Changes run one at a time, each after the last has answered
-	 * (or failed and been read again), so an older answer never lands over a newer one. A change that fails reads the
-	 * pages again (it may still have landed) and throws. */
 	hide(page: InterfacePageName, hidden: boolean): Promise<void> {
 		const run = () => this.#change(page, hidden);
 		const next = this.#changing.then(run, run);
@@ -77,7 +62,7 @@ export class CompanyInterfacePages {
 		this.#changes++;
 		let state: InterfacePagesState;
 		try {
-			state = await this.#calls.hide(page, hidden);
+			state = await this.#calls.hide(page, hidden, this.#stop.signal);
 		} catch (error) {
 			this.#changes++;
 			await this.refresh();
@@ -115,9 +100,8 @@ export class CompanyInterfacePages {
 		const changes = this.#changes;
 		let state: InterfacePagesState | undefined;
 		try {
-			state = await this.#calls.list();
+			state = await this.#calls.list(this.#stop.signal);
 		} catch (error) {
-			// Not deployed, or not answered for this member: there are no pages to show. Anything else keeps the last.
 			if (!(error instanceof CloudRpcError && (error.missing || error.denied))) return;
 			state = undefined;
 		}

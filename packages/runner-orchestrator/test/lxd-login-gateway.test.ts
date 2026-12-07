@@ -1849,6 +1849,7 @@ describe("LXD native login gateway and the node's shared execution host", () => 
 				for (let pass = 0; pass < 3; pass++) await gateway.reconcile(new AbortController().signal);
 				expect(lxd.instance).toBeUndefined();
 				delete fake.devices[device];
+				vi.setSystemTime(Date.now() + 61_000);
 				await gateway.reconcile(new AbortController().signal);
 				expect(fake.devices[device]).toEqual(identityDevice(computeIdentityId));
 				// Its company is deleted; LXD refuses the volume delete for now.
@@ -2332,5 +2333,51 @@ describe("LXD native login gateway and the node's shared execution host", () => 
 		releaseWorker();
 		await expect(abortedPass).rejects.toThrow("shutdown");
 		expect(slowWorkerFinished).toBe(true);
+	});
+
+	it("batches bootstrap file pushes, caches guest-agent readiness and credential binds, and throttles idle execution-host sweeps", async () => {
+		const root = await stateRoot();
+		const lxd = new FakeLxd();
+		const boundary = awaitingMember();
+		const { fake, identities } = execHost(lxd);
+		vi.useFakeTimers({ toFake: ["Date"] });
+		let activePushes = 0;
+		let maxConcurrentPushes = 0;
+		const origPush = lxd.pushInstanceFile.bind(lxd);
+		lxd.pushInstanceFile = async (project, name, path, content, mode) => {
+			activePushes += 1;
+			maxConcurrentPushes = Math.max(maxConcurrentPushes, activePushes);
+			await new Promise((resolve) => setTimeout(resolve, 15));
+			try {
+				await origPush(project, name, path, content, mode);
+			} finally {
+				activePushes -= 1;
+			}
+		};
+		let listCalls = 0;
+		const origList = fake.listCustomStorageVolumes.bind(fake);
+		fake.listCustomStorageVolumes = async (project, pool) => {
+			listCalls += 1;
+			return origList(project, pool);
+		};
+		const gateway = new LxdNativeLoginGateway(config(root), lxd, boundary.fetchImplementation, identities);
+		const response = await gateway.handle(loginRequest());
+		expect(response.status).toBe(200);
+		expect(maxConcurrentPushes).toBe(4);
+		expect(boundary.control.binds).toHaveLength(1);
+		expect(
+			lxd.execCalls.filter(
+				(cmd) =>
+					cmd[0] === "/usr/bin/test" && cmd[1] === "-d" && cmd[2] === "/var/lib/qorpera-bootstrap/credentials",
+			),
+		).toHaveLength(1);
+		await gateway.reconcile(new AbortController().signal);
+		expect(listCalls).toBe(1);
+		await gateway.reconcile(new AbortController().signal);
+		await gateway.reconcile(new AbortController().signal);
+		expect(listCalls).toBe(1);
+		vi.setSystemTime(Date.now() + 61_000);
+		await gateway.reconcile(new AbortController().signal);
+		expect(listCalls).toBe(2);
 	});
 });

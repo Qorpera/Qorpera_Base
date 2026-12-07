@@ -6,8 +6,6 @@ import { UUID_PATTERN } from "./parse.ts";
 export type HostedConnectorId = "gmail" | "google_drive" | "github";
 export type SignInConnectorId = HostedConnectorId | "bank";
 
-/** The bank a member picked for the company's bank connection, as Enable Banking names it, and whether the account
- * is the company's (`business`) or in the member's own name (`personal`). */
 export interface WebBankChoice {
 	readonly name: string;
 	readonly country: string;
@@ -40,7 +38,6 @@ export interface HostedConnectorConnection {
 	ownerUserId: string | null;
 	status: "active" | "revoked";
 	accountLabel: string | null;
-	/** The member who connected a company connection: attribution only. */
 	connectedByUserId: string | null;
 	availableToAllAgents: boolean;
 	activeGrantCount: number;
@@ -55,9 +52,6 @@ export interface HostedConnectorCaptureTicket {
 	expiresAt: string;
 }
 
-/** A sign-in this browser tab started, kept in session storage until the
- * provider sends the member back. The proof never leaves this tab except to
- * the company's broker in the confirm request. */
 export interface HostedConnectorSignIn {
 	ticketId: string;
 	connectorId: SignInConnectorId;
@@ -110,9 +104,7 @@ function readSignIn(): HostedConnectorSignIn | undefined {
 function forgetSignIn(): void {
 	try {
 		sessionStorage.removeItem(SIGN_IN_KEY);
-	} catch {
-		// Storage unavailable: nothing was kept.
-	}
+	} catch {}
 }
 
 function base64Url(bytes: Uint8Array): string {
@@ -182,10 +174,6 @@ function parseTicket(value: unknown): HostedConnectorCaptureTicket {
 	};
 }
 
-/** Reads and strips a connector outcome the broker appended to the page hash
- * after a provider sign-in (`#/c/<id>?connector=gmail&connection=confirm&confirmation=…`).
- * It counts only for a sign-in this tab started: a crafted link with no
- * matching sign-in in session storage is stripped and does nothing. */
 export function takeConnectorReturn(): HostedConnectorReturn | undefined {
 	const hash = location.hash;
 	const at = hash.indexOf("?");
@@ -217,32 +205,24 @@ export function takeConnectorReturn(): HostedConnectorReturn | undefined {
 	};
 }
 
-/** Whose secret a capture makes or replaces, and what it is called. The cloud checks each against the member's
- * role before it issues a ticket. */
 export interface SecretCaptureTarget {
 	ownerKind: "company" | "member";
-	/** The member who owns a member secret (always the caller); null for the company's. */
 	ownerUserId: string | null;
 	connectorId: string;
 	secretName: string;
 	purpose: string;
-	/** The secret whose value this capture replaces; undefined for a new one. */
 	existingSecretId: string | undefined;
 }
 
-/** The two hops every typed secret takes: a one-time ticket from the cloud, then the company's broker. */
 export interface SecretCapture {
-	ticket(target: SecretCaptureTarget): Promise<HostedConnectorCaptureTicket>;
-	/** Posts JSON to the broker and resolves to its status and answer, whatever the status. */
+	ticket(target: SecretCaptureTarget, signal?: AbortSignal): Promise<HostedConnectorCaptureTicket>;
 	call(
 		url: string,
 		body: unknown,
 		signal: AbortSignal | undefined,
 		deadlineMs?: number,
 	): Promise<{ status: number; value: unknown }>;
-	/** Posts JSON to the broker; anything but a 200 is a failure. */
 	post(url: string, body: unknown, signal: AbortSignal | undefined): Promise<unknown>;
-	/** Hands typed fields to the broker under a ticket; they never pass through Supabase. */
 	send(
 		issued: HostedConnectorCaptureTicket,
 		fields: Readonly<Record<string, string>>,
@@ -250,14 +230,8 @@ export interface SecretCapture {
 	): Promise<void>;
 }
 
-/** A kept capture ticket is reused only while it has this long left; tickets live ten minutes. */
 const KEPT_TICKET_MARGIN_MS = 60_000;
 
-/**
- * Replacements of a secret's value that keep their ticket when the send fails, by a key the caller names (the secret,
- * and whatever else its ticket fixes); never the value. SQL allows one open replacement of a secret and a ticket stays
- * open ten minutes, so the next try for the same key reuses the kept ticket rather than ask for one SQL refuses.
- */
 export function createKeptReplacements(
 	capture: SecretCapture,
 ): (
@@ -291,22 +265,15 @@ export function createKeptReplacements(
 					kept.set(key, reused);
 					throw error;
 				}
-				// The broker refuses a used ticket as it refuses any other, so the earlier try may have saved the
-				// value. A fresh ticket tells: SQL refuses a second open replacement of one secret (23505).
-				const fresh = await capture.ticket(target).catch((begin: unknown) => {
-					// The kept ticket may still be open (a 23505 says it is, so nothing was saved and the broker's
-					// error is the one to show): the next try sends with it again.
+				const fresh = await capture.ticket(target, signal).catch((begin: unknown) => {
 					kept.set(key, reused);
 					throw begin instanceof CloudRpcError && begin.code === "23505" ? error : begin;
 				});
 				await sendKeeping(key, fresh, fields, signal);
 				return;
 			}
-			// The earlier try may still have been running at the broker and saved its own value with this ticket.
-			// SQL answers a send on a saved ticket as a replay that saves nothing, so this answer can't tell whose
-			// value was saved. The ticket is used either way: a fresh one saves this value, as one more version.
 		}
-		await sendKeeping(key, await capture.ticket(target), fields, signal);
+		await sendKeeping(key, await capture.ticket(target, signal), fields, signal);
 	};
 }
 
@@ -352,18 +319,21 @@ export function createSecretCapture(
 		return answer.value;
 	}
 	return {
-		async ticket(target) {
+		async ticket(target, signal) {
+			const args = {
+				p_profile_id: profile.profileId,
+				p_environment_id: profile.environmentId,
+				p_owner_kind: target.ownerKind,
+				p_owner_user_id: target.ownerUserId,
+				p_connector_id: target.connectorId,
+				p_secret_name: target.secretName,
+				p_purpose: target.purpose,
+				p_existing_secret_id: target.existingSecretId ?? null,
+			};
 			return parseTicket(
-				await cloud.rpc("qorpera_begin_cloud_secret_capture", {
-					p_profile_id: profile.profileId,
-					p_environment_id: profile.environmentId,
-					p_owner_kind: target.ownerKind,
-					p_owner_user_id: target.ownerUserId,
-					p_connector_id: target.connectorId,
-					p_secret_name: target.secretName,
-					p_purpose: target.purpose,
-					p_existing_secret_id: target.existingSecretId ?? null,
-				}),
+				await (signal
+					? cloud.rpc("qorpera_begin_cloud_secret_capture", args, signal)
+					: cloud.rpc("qorpera_begin_cloud_secret_capture", args)),
 			);
 		},
 		call,
@@ -384,20 +354,14 @@ export function createSecretCapture(
 
 export interface WebConnectors {
 	list(signal?: AbortSignal): Promise<HostedConnectorConnection[]>;
-	/** Starts a provider sign-in for a company connection; resolves to the
-	 * consent URL the browser must visit. The tab keeps a proof that only it
-	 * can present when the member comes back. */
 	beginSignIn(
 		connectorId: SignInConnectorId,
 		existingSecretId: string | undefined,
 		signal?: AbortSignal,
-		/** The bank the member picked: required for the bank, and only for it. */
 		bank?: WebBankChoice,
 	): Promise<string>;
 	beginMailboxSignIn(signal?: AbortSignal, mailboxId?: string): Promise<string>;
 	beginGitHubAutosyncSignIn(existingSecretId: string | undefined, signal?: AbortSignal): Promise<string>;
-	/** Finishes a sign-in this tab started: the broker seals the account only
-	 * for the browser that holds the proof. Resolves to the account label. */
 	finishSignIn(outcome: HostedConnectorReturn, signal?: AbortSignal): Promise<string | null>;
 	captureToken(
 		connectorId: HostedConnectorId,
@@ -405,8 +369,6 @@ export interface WebConnectors {
 		existingSecretId: string | undefined,
 		signal?: AbortSignal,
 	): Promise<void>;
-	/** Grants every operation of the connection to all active agents, including
-	 * future hires. A company connection is always shared; there is no unshare. */
 	grantAllAgents(secretId: string, signal?: AbortSignal): Promise<void>;
 	disconnect(secretId: string, signal?: AbortSignal): Promise<void>;
 }
@@ -422,16 +384,18 @@ export function createWebConnectors(
 	const capture = createSecretCapture(cloud, profile, fetchImplementation);
 	const label = (connectorId: SignInConnectorId) =>
 		HOSTED_CONNECTORS.find((connector) => connector.id === connectorId)?.label ?? connectorId;
-	async function ticket(connectorId: SignInConnectorId, existingSecretId: string | undefined) {
-		return capture.ticket({
-			// Company first: the connection is the company's, never the member's.
-			ownerKind: "company",
-			ownerUserId: null,
-			connectorId,
-			secretName: "primary",
-			purpose: connectorId === "bank" ? "Company bank" : `${label(connectorId)} account`,
-			existingSecretId,
-		});
+	async function ticket(connectorId: SignInConnectorId, existingSecretId: string | undefined, signal?: AbortSignal) {
+		return capture.ticket(
+			{
+				ownerKind: "company",
+				ownerUserId: null,
+				connectorId,
+				secretName: "primary",
+				purpose: connectorId === "bank" ? "Company bank" : `${label(connectorId)} account`,
+				existingSecretId,
+			},
+			signal,
+		);
 	}
 	async function start(
 		connectorId: SignInConnectorId,
@@ -483,17 +447,20 @@ export function createWebConnectors(
 	return {
 		async list(signal) {
 			signal?.throwIfAborted();
+			const args = {
+				p_profile_id: profile.profileId,
+				p_environment_id: profile.environmentId,
+			};
 			return parseConnectorConnections(
-				await cloud.rpc("qorpera_list_cloud_secret_connections", {
-					p_profile_id: profile.profileId,
-					p_environment_id: profile.environmentId,
-				}),
+				await (signal
+					? cloud.rpc("qorpera_list_cloud_secret_connections", args, signal)
+					: cloud.rpc("qorpera_list_cloud_secret_connections", args)),
 			);
 		},
 		async beginSignIn(connectorId, existingSecretId, signal, bank) {
 			if ((connectorId === "bank") !== (bank !== undefined)) throw new Error("Invalid bank sign-in.");
 			const returnTo = `${location.origin}/${location.hash}`;
-			return start(connectorId, await ticket(connectorId, existingSecretId), returnTo, signal, bank);
+			return start(connectorId, await ticket(connectorId, existingSecretId, signal), returnTo, signal, bank);
 		},
 		async beginGitHubAutosyncSignIn(existingSecretId, signal) {
 			const returnTo = `${location.origin}/${location.hash}`;
@@ -523,7 +490,6 @@ export function createWebConnectors(
 		},
 		async finishSignIn(outcome, signal) {
 			const signIn = outcome.signIn;
-			// One attempt: the proof is dropped whatever the broker answers.
 			forgetSignIn();
 			if (outcome.connection !== "confirm" || !outcome.confirmation || signIn.companyId !== company)
 				throw new Error("This sign-in cannot be finished here.");
@@ -535,8 +501,6 @@ export function createWebConnectors(
 					browserProof: signIn.browserProof,
 				},
 				signal,
-				// Longer than the broker's worst case for a confirm: 20 s for the
-				// provider exchange and account label, then 15 s to seal.
 				CONFIRM_DEADLINE_MS,
 			);
 			const value =
@@ -553,21 +517,27 @@ export function createWebConnectors(
 			const trimmed = token.trim();
 			const connector = HOSTED_CONNECTORS.find((item) => item.id === connectorId);
 			if (!connector?.token) throw new Error("This service only connects by signing in.");
-			const issued = await ticket(connectorId, existingSecretId);
+			const issued = await ticket(connectorId, existingSecretId, signal);
 			await capture.send(issued, { access_token: trimmed }, signal);
 		},
 		async grantAllAgents(secretId, signal) {
 			signal?.throwIfAborted();
-			await cloud.rpc("qorpera_grant_cloud_connector", {
+			const args = {
 				p_profile_id: profile.profileId,
 				p_environment_id: profile.environmentId,
 				p_secret_id: secretId,
 				p_staff_agent_ids: null,
-			});
+			};
+			await (signal
+				? cloud.rpc("qorpera_grant_cloud_connector", args, signal)
+				: cloud.rpc("qorpera_grant_cloud_connector", args));
 		},
 		async disconnect(secretId, signal) {
 			signal?.throwIfAborted();
-			await cloud.rpc("qorpera_revoke_cloud_secret", { p_profile_id: profile.profileId, p_secret_id: secretId });
+			const args = { p_profile_id: profile.profileId, p_secret_id: secretId };
+			await (signal
+				? cloud.rpc("qorpera_revoke_cloud_secret", args, signal)
+				: cloud.rpc("qorpera_revoke_cloud_secret", args));
 		},
 	};
 }

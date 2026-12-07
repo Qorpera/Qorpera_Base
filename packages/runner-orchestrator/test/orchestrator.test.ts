@@ -3623,4 +3623,384 @@ describe("cloud runner orchestrator", () => {
 			}
 		}
 	});
+
+	it("coalesces missed checkBeforeWake slots into a single live probe and wake check per reconcile pass", async () => {
+		const checkTrigger = {
+			id: "health-check",
+			kind: "schedule",
+			intervalMinutes: 5,
+			checkBeforeWake: {
+				kind: "http_probe",
+				url: "https://status.example.test/health",
+				expectStatus: 200,
+			},
+		};
+		const makeHead = (): CloudRoutineScheduleHead => ({
+			routineId: "51515151-5151-4515-8515-515151515151",
+			profileId: "88888888-8888-4888-8888-888888888888",
+			environmentId: "99999999-9999-4999-8999-999999999999",
+			version: 1,
+			staffAgentId: "cdcdcdcd-cdcd-4dcd-8dcd-cdcdcdcdcdcd",
+			triggers: [checkTrigger],
+			scheduleCursors: [
+				{
+					triggerId: "health-check",
+					lastScheduledFor: "2026-08-20T08:00:00.000Z",
+					nextDueAt: "2026-08-20T08:05:00.000Z",
+				},
+			],
+			contentSha256: "e".repeat(64),
+			effectiveAt: "2026-08-20T00:00:00.000Z",
+			updatedAt: "2026-08-20T08:00:00.000Z",
+		});
+
+		const lookup = vi.fn(async () => [{ address: "93.184.216.34", family: 4 }]);
+		const healthyFetch = vi.fn(async () => new Response("ok", { status: 200 })) as unknown as typeof fetch;
+		const healthyControl = controlPlane(undefined);
+		vi.mocked(healthyControl.listRoutineScheduleHeads).mockResolvedValue({ items: [makeHead()], hasMore: false });
+		const checkRoutineWakeHealthy = vi.fn(async () => ({
+			status: "skipped" as const,
+			shouldWake: false,
+			previousHealthy: true,
+			stateChanged: false,
+			consecutiveFailures: 0,
+		}));
+		healthyControl.checkRoutineWake = checkRoutineWakeHealthy;
+		const healthyReconciler = new CloudRoutineScheduleReconciler({
+			now: () => new Date("2026-08-20T10:00:00.000Z"),
+			checkGate: { fetch: healthyFetch, lookup },
+		});
+		await healthyReconciler.reconcile(healthyControl);
+		expect(healthyFetch).toHaveBeenCalledTimes(1);
+		expect(checkRoutineWakeHealthy).toHaveBeenCalledTimes(1);
+		expect(checkRoutineWakeHealthy).toHaveBeenCalledWith(
+			expect.objectContaining({
+				expectedLastScheduledFor: "2026-08-20T08:00:00.000Z",
+				scheduledFor: "2026-08-20T10:00:00.000Z",
+				nextDueAt: "2026-08-20T10:05:00.000Z",
+				healthy: true,
+			}),
+			expect.anything(),
+		);
+		expect(healthyControl.enqueueRoutineWake).not.toHaveBeenCalled();
+
+		const failingFetch = vi.fn(async () => new Response("down", { status: 503 })) as unknown as typeof fetch;
+		const failingControl = controlPlane(undefined);
+		vi.mocked(failingControl.listRoutineScheduleHeads).mockResolvedValue({ items: [makeHead()], hasMore: false });
+		const checkRoutineWakeFailing = vi.fn(async () => ({
+			status: "wake_required" as const,
+			shouldWake: true,
+			previousHealthy: true,
+			stateChanged: true,
+			consecutiveFailures: 1,
+		}));
+		failingControl.checkRoutineWake = checkRoutineWakeFailing;
+		const failingReconciler = new CloudRoutineScheduleReconciler({
+			now: () => new Date("2026-08-20T10:00:00.000Z"),
+			checkGate: { fetch: failingFetch, lookup },
+		});
+		await failingReconciler.reconcile(failingControl);
+		expect(failingFetch).toHaveBeenCalledTimes(1);
+		expect(checkRoutineWakeFailing).toHaveBeenCalledTimes(1);
+		expect(failingControl.enqueueRoutineWake).toHaveBeenCalledTimes(1);
+		expect(failingControl.enqueueRoutineWake).toHaveBeenCalledWith(
+			expect.objectContaining({
+				expectedLastScheduledFor: "2026-08-20T08:00:00.000Z",
+				scheduledFor: "2026-08-20T10:00:00.000Z",
+				nextDueAt: "2026-08-20T10:05:00.000Z",
+				payload: expect.objectContaining({
+					coalesced: 23,
+					checkBeforeWake: expect.objectContaining({ healthy: false, consecutiveFailures: 1 }),
+				}),
+			}),
+		);
+
+		const fallbackFetch = vi.fn(async () => new Response("ok", { status: 200 })) as unknown as typeof fetch;
+		const fallbackControl = controlPlane(undefined);
+		vi.mocked(fallbackControl.listRoutineScheduleHeads).mockResolvedValue({ items: [makeHead()], hasMore: false });
+		const fallbackReconciler = new CloudRoutineScheduleReconciler({
+			now: () => new Date("2026-08-20T10:00:00.000Z"),
+			checkGate: { fetch: fallbackFetch, lookup },
+		});
+		await fallbackReconciler.reconcile(fallbackControl);
+		expect(fallbackFetch).toHaveBeenCalledTimes(1);
+		expect(fallbackControl.advanceRoutineNextDue).toHaveBeenCalledTimes(1);
+		expect(fallbackControl.advanceRoutineNextDue).toHaveBeenCalledWith(
+			expect.objectContaining({
+				expectedLastScheduledFor: "2026-08-20T08:00:00.000Z",
+				nextDueAt: "2026-08-20T10:05:00.000Z",
+			}),
+		);
+	});
+
+	it("preserves renewControl persistence ordering on disk failures and serializes concurrent rotations", async () => {
+		const initial = "a".repeat(43);
+		let nowMs = 1_000_000;
+		const rotateCalls: string[] = [];
+		const persisted: Array<{ current: string; pending?: string }> = [];
+		let failFirstPersist = true;
+		let failFinalPersist = true;
+		const fakeFetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+			rotateCalls.push(new Headers(init?.headers).get("authorization") ?? "");
+			await new Promise((resolve) => setTimeout(resolve, 15));
+			return Response.json({ value: { status: "active" } });
+		});
+		const control = new SupabaseCloudRunnerOrchestratorControlPlane(
+			"https://project.supabase.co",
+			"publishable-key",
+			orchestratorId,
+			initial,
+			fakeFetch as typeof fetch,
+			{
+				now: () => nowMs,
+				controlTokenSeconds: 600,
+				persistControlTokens: async (state) => {
+					if (state.pending && failFirstPersist) {
+						failFirstPersist = false;
+						throw new Error("EIO on pending persist");
+					}
+					if (!state.pending && failFinalPersist) {
+						failFinalPersist = false;
+						throw new Error("EIO on final persist");
+					}
+					persisted.push({ ...state });
+				},
+			},
+		);
+
+		await expect(control.renewControl()).rejects.toThrow("EIO on pending persist");
+		expect(rotateCalls).toHaveLength(0);
+		expect(persisted).toHaveLength(0);
+
+		await expect(control.renewControl()).rejects.toThrow("EIO on final persist");
+		expect(rotateCalls).toHaveLength(1);
+		expect(persisted).toHaveLength(1);
+		const rotatedToken = persisted[0]!.pending!;
+		expect(rotatedToken).toMatch(/^[A-Za-z0-9_-]{43}$/);
+
+		nowMs += 1_000;
+		await expect(Promise.all([control.renewControl(), control.renewControl()])).resolves.toEqual([
+			undefined,
+			undefined,
+		]);
+		expect(rotateCalls).toHaveLength(1);
+		expect(persisted).toEqual([{ current: initial, pending: rotatedToken }, { current: rotatedToken }]);
+
+		nowMs += 400_000;
+		await expect(Promise.all([control.renewControl(), control.renewControl()])).resolves.toEqual([
+			undefined,
+			undefined,
+		]);
+		expect(rotateCalls).toHaveLength(2);
+		expect(rotateCalls[1]).toBe(`Bearer ${rotatedToken}`);
+	});
+
+	it("keeps renewing the claim lease across 423 assign retries and isolates stop/releaseClaim failures", async () => {
+		const control = controlPlane();
+		let renewedCount = 0;
+		vi.mocked(control.renewClaim).mockImplementation(async (currentClaim) => {
+			renewedCount += 1;
+			return { ...currentClaim, leaseExpiresAt: new Date(Date.now() + 120_000).toISOString() };
+		});
+		let assignAttempts = 0;
+		const baseAssign = control.assign;
+		control.assign = vi.fn(async (...args: Parameters<typeof baseAssign>) => {
+			assignAttempts += 1;
+			if (assignAttempts < 3) throw new CloudRunnerOrchestratorRequestError(423);
+			return baseAssign(...args);
+		});
+		const local = localAdapter();
+		const orchestrator = new CloudRunnerOrchestrator({
+			orchestratorId,
+			controlPlane: control,
+			providerAdapter: local.adapter,
+			claimLeaseSeconds: 30,
+			claimRenewalIntervalMs: 30,
+			clientClaimId: () => claimId,
+			clientAssignmentId: () => assignmentId,
+			createCapability: () => capability,
+		});
+
+		await expect(orchestrator.runOnce()).resolves.toMatchObject({ status: "assigned" });
+		expect(assignAttempts).toBe(3);
+		expect(renewedCount).toBeGreaterThanOrEqual(2);
+
+		const releaseFailControl = controlPlane();
+		vi.mocked(releaseFailControl.releaseClaim).mockRejectedValueOnce(new Error("releaseClaim boom"));
+		const deliveryFailLocal = localAdapter(
+			vi.fn(async () => {
+				throw Object.assign(new Error("runner refused"), { status: 422 });
+			}),
+		);
+		const deliverOrchestrator = new CloudRunnerOrchestrator({
+			orchestratorId,
+			controlPlane: releaseFailControl,
+			providerAdapter: deliveryFailLocal.adapter,
+			clientClaimId: () => claimId,
+			clientAssignmentId: () => assignmentId,
+			createCapability: () => capability,
+		});
+		await expect(deliverOrchestrator.runOnce()).rejects.toThrow("runner refused");
+		expect(releaseFailControl.releaseClaim).toHaveBeenCalledOnce();
+		expect(deliveryFailLocal.stop).toHaveBeenCalledWith(expect.objectContaining({ runnerId }), "delivery_failed");
+
+		const stopFailControl = controlPlane();
+		vi.mocked(stopFailControl.assign).mockRejectedValueOnce(new CloudRunnerOrchestratorRequestError(409));
+		const stopFailLocal = localAdapter();
+		stopFailLocal.stop.mockRejectedValueOnce(new Error("stop boom"));
+		const assignOrchestrator = new CloudRunnerOrchestrator({
+			orchestratorId,
+			controlPlane: stopFailControl,
+			providerAdapter: stopFailLocal.adapter,
+			clientClaimId: () => claimId,
+			clientAssignmentId: () => assignmentId,
+			createCapability: () => capability,
+		});
+		await expect(assignOrchestrator.runOnce()).rejects.toThrow("409");
+		expect(stopFailLocal.stop).toHaveBeenCalledOnce();
+		expect(stopFailControl.releaseClaim).toHaveBeenCalledOnce();
+	});
+
+	it("coalesces long-paused localTime triggers with exact DST-gap accounting in O(1) time", async () => {
+		const cases: ReadonlyArray<{
+			readonly name: string;
+			readonly timeZone: string;
+			readonly localTime: string;
+			readonly weekdays: readonly string[];
+			readonly lastScheduledFor: string;
+			readonly now: string;
+			readonly expectedScheduledFor: string;
+			readonly expectedCoalesced: number;
+		}> = [
+			{
+				name: "America/New_York Sunday 02:30 skipping spring-forward DST gap",
+				timeZone: "America/New_York",
+				localTime: "02:30",
+				weekdays: ["sunday"],
+				lastScheduledFor: "2026-01-04T07:30:00.000Z",
+				now: "2027-01-04T12:00:00.000Z",
+				expectedScheduledFor: "2027-01-03T07:30:00.000Z",
+				expectedCoalesced: 50,
+			},
+			{
+				name: "Europe/Berlin weekdays 09:00 over full year",
+				timeZone: "Europe/Berlin",
+				localTime: "09:00",
+				weekdays: ["monday", "tuesday", "wednesday", "thursday", "friday"],
+				lastScheduledFor: "2026-01-02T08:00:00.000Z",
+				now: "2027-01-02T12:00:00.000Z",
+				expectedScheduledFor: "2027-01-01T08:00:00.000Z",
+				expectedCoalesced: 259,
+			},
+			{
+				name: "Australia/Sydney Sunday 02:30 skipping southern spring-forward DST gap",
+				timeZone: "Australia/Sydney",
+				localTime: "02:30",
+				weekdays: ["sunday"],
+				lastScheduledFor: "2026-01-03T15:30:00.000Z",
+				now: "2027-01-03T20:00:00.000Z",
+				expectedScheduledFor: "2027-01-02T15:30:00.000Z",
+				expectedCoalesced: 50,
+			},
+		];
+
+		for (const testCase of cases) {
+			const control = controlPlane(undefined);
+			vi.mocked(control.listRoutineScheduleHeads).mockResolvedValue({
+				items: [
+					{
+						routineId: "61616161-6161-4616-8616-616161616161",
+						profileId: "88888888-8888-4888-8888-888888888888",
+						environmentId: "99999999-9999-4999-8999-999999999999",
+						version: 1,
+						staffAgentId: "cdcdcdcd-cdcd-4dcd-8dcd-cdcdcdcdcdcd",
+						triggers: [
+							{
+								id: "local-daily",
+								kind: "schedule",
+								intervalMinutes: 1440,
+								weekdays: [...testCase.weekdays],
+								localTime: testCase.localTime,
+								timeZone: testCase.timeZone,
+							},
+						],
+						scheduleCursors: [
+							{
+								triggerId: "local-daily",
+								lastScheduledFor: testCase.lastScheduledFor,
+								nextDueAt: "2026-01-11T00:00:00.000Z",
+							},
+						],
+						contentSha256: "f".repeat(64),
+						effectiveAt: "2026-01-01T00:00:00.000Z",
+						updatedAt: "2026-01-01T00:00:00.000Z",
+					},
+				],
+				hasMore: false,
+			});
+			const reconciler = new CloudRoutineScheduleReconciler({
+				now: () => new Date(testCase.now),
+			});
+			await reconciler.reconcile(control);
+			expect(control.enqueueRoutineWake, testCase.name).toHaveBeenCalledTimes(1);
+			expect(control.enqueueRoutineWake, testCase.name).toHaveBeenCalledWith(
+				expect.objectContaining({
+					expectedLastScheduledFor: testCase.lastScheduledFor,
+					scheduledFor: testCase.expectedScheduledFor,
+					payload: expect.objectContaining({ coalesced: testCase.expectedCoalesced }),
+				}),
+			);
+		}
+	});
+
+	it("applies per-company exponential backoff in CloudFolderRunMaterializer without slowing healthy companies", async () => {
+		const broken = "71717171-7171-4717-8717-717171717171";
+		const healthy = Array.from(
+			{ length: 5 },
+			(_, index) => `72727272-7272-4727-8727-${String(index + 1).padStart(12, "0")}`,
+		);
+		let brokenShouldFail = true;
+		let brokenCalls = 0;
+		const healthyCalls = new Map<string, number>();
+		const failure = new CloudRunnerOrchestratorRequestError(503);
+		const control = controlPlane(undefined);
+		control.listFolderMaterializationDue = vi.fn(async () => ({
+			items: [broken, ...healthy],
+			hasMore: false,
+		}));
+		control.materializeFolderCompany = vi.fn(async (profileId) => {
+			if (profileId === broken) {
+				brokenCalls += 1;
+				if (brokenShouldFail) throw failure;
+				return { state: "done" as const, runIds: [] };
+			}
+			healthyCalls.set(profileId, (healthyCalls.get(profileId) ?? 0) + 1);
+			return { state: "idle" as const, runIds: [] };
+		});
+
+		let nowMs = Date.parse("2026-10-04T09:00:00.000Z");
+		const materializer = new CloudFolderRunMaterializer({ now: () => new Date(nowMs) });
+		let errorPasses = 0;
+		for (let pass = 0; pass < 50; pass += 1) {
+			try {
+				await materializer.reconcile(control);
+			} catch {
+				errorPasses += 1;
+			}
+			nowMs += 2_000;
+		}
+		expect(brokenCalls).toBe(7);
+		expect(errorPasses).toBe(7);
+		for (const id of healthy) {
+			expect(healthyCalls.get(id)).toBe(50);
+		}
+
+		brokenShouldFail = false;
+		nowMs += 120_000;
+		await expect(materializer.reconcile(control)).resolves.toBeUndefined();
+		expect(brokenCalls).toBe(8);
+		nowMs += 2_000;
+		await expect(materializer.reconcile(control)).resolves.toBeUndefined();
+		expect(brokenCalls).toBe(9);
+	});
 });

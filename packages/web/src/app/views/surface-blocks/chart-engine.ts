@@ -104,12 +104,18 @@ function fillOf(colors: readonly string[], paint: SurfaceChartPaint | undefined)
 		(name !== undefined ? paint?.named?.[name] : undefined) ?? colors[index % colors.length]!;
 }
 
-function resolveColor(raw: string | undefined, container: HTMLElement, fallback: string): string {
-	if (!raw) return fallback;
-	const cssVar = /^var\((--[a-z0-9-]+)\)$/i.exec(raw.trim());
-	if (!cssVar) return raw;
-	const resolved = getComputedStyle(container).getPropertyValue(cssVar[1]!).trim();
-	return resolved || fallback;
+type ColorResolver = (raw: string | undefined, fallback: string) => string;
+
+function createColorResolver(container: HTMLElement): ColorResolver {
+	let computed: CSSStyleDeclaration | undefined;
+	return (raw, fallback) => {
+		if (!raw) return fallback;
+		const cssVar = /^var\((--[a-z0-9-]+)\)$/i.exec(raw.trim());
+		if (!cssVar) return raw;
+		if (!computed) computed = getComputedStyle(container);
+		const resolved = computed.getPropertyValue(cssVar[1]!).trim();
+		return resolved || fallback;
+	};
 }
 
 export function formatChartValue(value: number, unit?: string): string {
@@ -204,7 +210,7 @@ function pointNumber(item: number | null | SurfaceChartPoint): number | null {
 function buildCartesianOption(
 	doc: SurfaceChartDocument,
 	theme: ChartTheme,
-	container: HTMLElement,
+	resolveColor: ColorResolver,
 	paint: SurfaceChartPaint | undefined,
 ): Option {
 	const colors = palette(theme, paint);
@@ -289,7 +295,7 @@ function buildCartesianOption(
 	}
 
 	const echartsSeries = seriesList.map((series: SurfaceChartSeries, index: number) => {
-		const color = resolveColor(series.color, container, fill(series.name, index));
+		const color = resolveColor(series.color, fill(series.name, index));
 		const markLine = markLinesOf(series.markLine, horizontal, theme, doc.unit);
 		if (doc.kind === "bar") {
 			const barRadius = doc.stacked ? 0 : horizontal ? [0, 5, 5, 0] : [5, 5, 0, 0];
@@ -306,7 +312,7 @@ function buildCartesianOption(
 				emphasis: { focus: "series" },
 				data: series.data.map((entry) => {
 					if (entry === null || typeof entry === "number") return entry;
-					const itemColor = entry.color ? resolveColor(entry.color, container, color) : undefined;
+					const itemColor = entry.color ? resolveColor(entry.color, color) : undefined;
 					return {
 						value: pointNumber(entry),
 						...(entry.name ? { name: entry.name } : {}),
@@ -332,7 +338,7 @@ function buildCartesianOption(
 					if (entry === null) return [];
 					if (typeof entry === "number") return [{ value: [pointIndex, entry] }];
 					const tuple = Array.isArray(entry.value) ? [...entry.value] : [pointIndex, entry.value];
-					const itemColor = entry.color ? resolveColor(entry.color, container, color) : undefined;
+					const itemColor = entry.color ? resolveColor(entry.color, color) : undefined;
 					return [
 						{
 							value: tuple,
@@ -378,7 +384,7 @@ function buildCartesianOption(
 			emphasis: { focus: "series" },
 			data: series.data.map((entry) => {
 				if (entry === null || typeof entry === "number") return entry;
-				const itemColor = entry.color ? resolveColor(entry.color, container, color) : undefined;
+				const itemColor = entry.color ? resolveColor(entry.color, color) : undefined;
 				if (!entry.name && !itemColor) return pointNumber(entry);
 				return {
 					value: pointNumber(entry),
@@ -455,7 +461,7 @@ function buildCartesianOption(
 function buildPieOption(
 	doc: SurfaceChartDocument,
 	theme: ChartTheme,
-	container: HTMLElement,
+	resolveColor: ColorResolver,
 	paint: SurfaceChartPaint | undefined,
 ): Option {
 	const colors = palette(theme, paint);
@@ -467,7 +473,7 @@ function buildPieOption(
 		if (value === null || value < 0) return [];
 		const name = (entry && typeof entry === "object" && entry.name) || doc.categories?.[index] || `Item ${index + 1}`;
 		const rawColor = entry && typeof entry === "object" ? entry.color : undefined;
-		const color = resolveColor(rawColor, container, fill(name, index));
+		const color = resolveColor(rawColor, fill(name, index));
 		return [{ name, value, itemStyle: { color } }];
 	});
 	return {
@@ -518,7 +524,7 @@ function buildPieOption(
 function buildSankeyOption(
 	doc: SurfaceChartDocument,
 	theme: ChartTheme,
-	container: HTMLElement,
+	resolveColor: ColorResolver,
 	paint: SurfaceChartPaint | undefined,
 ): Option {
 	const colors = palette(theme, paint);
@@ -526,7 +532,7 @@ function buildSankeyOption(
 	const nodes = (doc.nodes ?? []).map((node, index) => ({
 		name: node.name,
 		itemStyle: {
-			color: resolveColor(node.color, container, fill(node.name, index)),
+			color: resolveColor(node.color, fill(node.name, index)),
 			borderRadius: 3,
 			borderWidth: 0,
 		},
@@ -575,7 +581,7 @@ function buildSankeyOption(
 function buildRadarOption(
 	doc: SurfaceChartDocument,
 	theme: ChartTheme,
-	container: HTMLElement,
+	resolveColor: ColorResolver,
 	paint: SurfaceChartPaint | undefined,
 ): Option {
 	const colors = palette(theme, paint);
@@ -613,7 +619,7 @@ function buildRadarOption(
 			{
 				type: "radar",
 				data: seriesList.map((series, index) => {
-					const color = resolveColor(series.color, container, fill(series.name, index));
+					const color = resolveColor(series.color, fill(series.name, index));
 					const values = (doc.indicators ?? []).map((_, idx) => pointNumber(series.data[idx] ?? 0) ?? 0);
 					return {
 						name: series.name,
@@ -631,7 +637,7 @@ function buildRadarOption(
 function buildFunnelOption(
 	doc: SurfaceChartDocument,
 	theme: ChartTheme,
-	container: HTMLElement,
+	resolveColor: ColorResolver,
 	paint: SurfaceChartPaint | undefined,
 ): Option {
 	const colors = palette(theme, paint);
@@ -643,7 +649,7 @@ function buildFunnelOption(
 		const name =
 			(entry && typeof entry === "object" && entry.name) || doc.categories?.[index] || `Stage ${index + 1}`;
 		const rawColor = entry && typeof entry === "object" ? entry.color : undefined;
-		const color = resolveColor(rawColor, container, fill(name, index));
+		const color = resolveColor(rawColor, fill(name, index));
 		return [{ name, value, itemStyle: { color } }];
 	});
 	return {
@@ -778,19 +784,20 @@ function buildSurfaceChartOption(
 	paints: SurfaceChartPaints | undefined,
 ): Option {
 	const paint = paints ? (theme.dark ? paints.dark : paints.light) : undefined;
+	const resolveColor = createColorResolver(container);
 	switch (doc.kind) {
 		case "pie":
-			return buildPieOption(doc, theme, container, paint);
+			return buildPieOption(doc, theme, resolveColor, paint);
 		case "sankey":
-			return buildSankeyOption(doc, theme, container, paint);
+			return buildSankeyOption(doc, theme, resolveColor, paint);
 		case "radar":
-			return buildRadarOption(doc, theme, container, paint);
+			return buildRadarOption(doc, theme, resolveColor, paint);
 		case "funnel":
-			return buildFunnelOption(doc, theme, container, paint);
+			return buildFunnelOption(doc, theme, resolveColor, paint);
 		case "heatmap":
 			return buildHeatmapOption(doc, theme, paint);
 		default:
-			return buildCartesianOption(doc, theme, container, paint);
+			return buildCartesianOption(doc, theme, resolveColor, paint);
 	}
 }
 

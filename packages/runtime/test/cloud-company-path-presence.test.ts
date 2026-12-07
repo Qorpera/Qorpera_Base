@@ -401,4 +401,231 @@ describe("native Company File presence", () => {
 		expect(clientFactory).not.toHaveBeenCalled();
 		expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
 	});
+	it("awaits async channel subscription on first lazy observe, sees peers, and disconnects after the active claim window", async () => {
+		const f = fixture();
+		try {
+			await f.publish(1, "projects/report.md", "object", "writing");
+			const lazyPeer = nativeToolAuthorityFixture();
+			const peerIdentity = {
+				...lazyPeer.authority.identity,
+				companyId: f.identities[0].authority.identity.companyId,
+				environmentId: f.identities[0].authority.identity.environmentId,
+			};
+			f.identities.push({ ...lazyPeer, authority: { ...lazyPeer.authority, identity: peerIdentity } });
+			const lazyChannels: Array<{ removed: boolean; trackCount: number; data?: Record<string, unknown> }> = [];
+			const delayedClient = {
+				channel: (_topic: string, options: { config: { private: boolean; presence: { key: string } } }) => {
+					const state = { removed: false, trackCount: 0, data: undefined as Record<string, unknown> | undefined };
+					lazyChannels.push(state);
+					const channel = {
+						id: options.config.presence.key,
+						on: () => channel,
+						subscribe: (cb: (status: "SUBSCRIBED" | "CLOSED" | "CHANNEL_ERROR" | "TIMED_OUT") => void) => {
+							setTimeout(() => cb("SUBSCRIBED"), 25);
+							return channel;
+						},
+						presenceState: () => f.channels[1].presenceState(),
+						track: async (data: Record<string, unknown>) => {
+							state.trackCount += 1;
+							state.data = data;
+							return "ok";
+						},
+					};
+					return channel as unknown as RealtimeChannel;
+				},
+				removeChannel: async () => {
+					const last = lazyChannels.at(-1);
+					if (last) last.removed = true;
+					return "ok" as const;
+				},
+			} as Pick<RealtimeClient, "channel" | "removeChannel">;
+			const controller = new AbortController();
+			const presence = new CloudNativeCompanyPresence({
+				binding: lazyPeer.binding,
+				identity: peerIdentity,
+				control: { call: f.call },
+				client: () => delayedClient,
+				signal: controller.signal,
+				lazy: true,
+			});
+			try {
+				const view = await presence.observe(
+					"projects/report.md",
+					"object",
+					"reading",
+					new AbortController().signal,
+				);
+				expect(view).toMatchObject({
+					state: "available",
+					paths: [
+						{
+							path: "projects/report.md",
+							participants: [
+								{
+									runId: f.identities[1].binding.runId,
+									staffAgentId: f.identities[1].authority.identity.staffAgentId,
+									activity: "writing",
+									overlap: "same_object",
+								},
+							],
+						},
+					],
+				});
+				expect(lazyChannels).toHaveLength(1);
+				expect(lazyChannels[0].trackCount).toBe(1);
+				expect(lazyChannels[0].removed).toBe(false);
+			} finally {
+				await presence.close();
+			}
+			expect(lazyChannels[0].removed).toBe(true);
+		} finally {
+			await f.close();
+		}
+	});
+	it("cleans up channel, registration, and timers when lazy subscription misses the observation deadline or errors", async () => {
+		vi.useFakeTimers();
+		const id = nativeToolAuthorityFixture();
+		const methods: CloudCompanyPathRpc[] = [];
+		const call = vi.fn(async (method: CloudCompanyPathRpc, args: Record<string, unknown>) => {
+			methods.push(method);
+			if (method === "qorpera_native_presence_register") {
+				return {
+					schema: "qorpera.native-presence-identity/v1",
+					companyId: id.authority.identity.companyId,
+					environmentId: id.authority.identity.environmentId,
+					runId: id.binding.runId,
+					staffAgentId: id.authority.identity.staffAgentId,
+					clientId: args.p_client_id as string,
+					publicKey: args.p_public_key as string,
+					expiresAt: Date.now() + 30_000,
+				};
+			}
+			return null;
+		});
+		let removedChannels = 0;
+		const subscribeCalled = deferred<void>();
+		const hangingClient = {
+			channel: () => {
+				const ch = {
+					on: () => ch,
+					subscribe: () => {
+						subscribeCalled.resolve();
+						return ch;
+					},
+					presenceState: () => ({}),
+					track: async () => "ok",
+				};
+				return ch as unknown as RealtimeChannel;
+			},
+			removeChannel: async () => {
+				removedChannels += 1;
+				return "ok" as const;
+			},
+		} as Pick<RealtimeClient, "channel" | "removeChannel">;
+		const runController = new AbortController();
+		const presence = new CloudNativeCompanyPresence({
+			binding: id.binding,
+			identity: id.authority.identity,
+			control: { call },
+			client: () => hangingClient,
+			signal: runController.signal,
+			lazy: true,
+		});
+		try {
+			const caller = new AbortController();
+			const pending = presence.observe("projects/report.md", "object", "reading", caller.signal);
+			await subscribeCalled.promise;
+			await vi.advanceTimersByTimeAsync(2_000);
+			const view = await pending;
+			expect(view).toMatchObject({
+				state: "unavailable",
+				paths: [{ path: "projects/report.md", participants: [] }],
+			});
+			expect(removedChannels).toBe(1);
+			const callsAfterTimeout = call.mock.calls.length;
+			await vi.advanceTimersByTimeAsync(60_000);
+			expect(call.mock.calls.length).toBe(callsAfterTimeout);
+			expect(methods).toContain("qorpera_native_presence_forget");
+		} finally {
+			await presence.close();
+		}
+	});
+	it("disconnects lazy channel after active claim window expires without firing renewal intervals", async () => {
+		vi.useFakeTimers();
+		const id = nativeToolAuthorityFixture();
+		const methods: CloudCompanyPathRpc[] = [];
+		const call = vi.fn(async (method: CloudCompanyPathRpc, args: Record<string, unknown>) => {
+			methods.push(method);
+			if (method === "qorpera_native_presence_register") {
+				return {
+					schema: "qorpera.native-presence-identity/v1",
+					companyId: id.authority.identity.companyId,
+					environmentId: id.authority.identity.environmentId,
+					runId: id.binding.runId,
+					staffAgentId: id.authority.identity.staffAgentId,
+					clientId: args.p_client_id as string,
+					publicKey: args.p_public_key as string,
+					expiresAt: Date.now() + 30_000,
+				};
+			}
+			if (method === "qorpera_company_presence_scope") {
+				const paths = args.p_paths as string[];
+				return {
+					schema: "qorpera.company-presence-scope/v1",
+					companyId: id.authority.identity.companyId,
+					environmentId: id.authority.identity.environmentId,
+					paths: paths.map((p) => ({
+						path: p,
+						routes: [{ path: p, token: createHash("sha256").update(p).digest("hex") }],
+					})),
+				};
+			}
+			return null;
+		});
+		let removedChannels = 0;
+		const subscribeCalled = deferred<void>();
+		const fastClient = {
+			channel: () => {
+				const ch = {
+					on: () => ch,
+					subscribe: (cb: (status: "SUBSCRIBED") => void) => {
+						subscribeCalled.resolve();
+						setTimeout(() => cb("SUBSCRIBED"), 20);
+						return ch;
+					},
+					presenceState: () => ({}),
+					track: async () => "ok",
+				};
+				return ch as unknown as RealtimeChannel;
+			},
+			removeChannel: async () => {
+				removedChannels += 1;
+				return "ok" as const;
+			},
+		} as Pick<RealtimeClient, "channel" | "removeChannel">;
+		const presence = new CloudNativeCompanyPresence({
+			binding: id.binding,
+			identity: id.authority.identity,
+			control: { call },
+			client: () => fastClient,
+			signal: new AbortController().signal,
+			lazy: true,
+		});
+		try {
+			const pending = presence.observe("note.md", "object", "reading", new AbortController().signal);
+			await subscribeCalled.promise;
+			await vi.advanceTimersByTimeAsync(25);
+			const view = await pending;
+			expect(view.state).toBe("available");
+			const callsAfterObserve = call.mock.calls.length;
+			await vi.advanceTimersByTimeAsync(20_000);
+			expect(call.mock.calls.length).toBe(callsAfterObserve);
+			expect(removedChannels).toBe(0);
+			await vi.advanceTimersByTimeAsync(11_000);
+			expect(removedChannels).toBe(1);
+			expect(methods).toContain("qorpera_native_presence_forget");
+		} finally {
+			await presence.close();
+		}
+	});
 });

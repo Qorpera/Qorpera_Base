@@ -1,4 +1,5 @@
 import { Agent as HttpsAgent, request as httpsRequest } from "node:https";
+import { outboundTraceHeaders } from "@qorpera/cloud-client/node/trace-context";
 import { type JsonValue, parseRecord } from "@qorpera/contracts";
 import { withAbortScopes } from "./abort-scope.ts";
 import type {
@@ -16,78 +17,49 @@ import {
 import { CloudRuntimeDiagnosticError, type CloudRuntimeToolOperation } from "./cloud-runtime-observability.ts";
 import { fitsOneResult } from "./cloud-worker-tools.ts";
 
-/*
- * Company databases, slice 5 (deploy/first-node/RUNTIME-COMPANY-DATABASES.md §3 and §6; SLICE5-AGENTS.md): agents make,
- * change and ask the company's databases. A database is a folder data/<name>/ of the company folder, which agents write
- * with the file tools; its rows live in the company data store, which only the data gateway reaches.
- *
- * - data_describe: the databases the run may read (or the one it names), as the folder and the store hold them.
- * - data_apply: applies a database's waiting steps and says how each went. A step that would destroy data is held, and
- *   its answer carries an `allow`. Called again with that `allow`, data_apply asks a member on a card (always: never
- *   the reviewer and never a rule, cloud-action-review.ts) and, on their yes, applies exactly that step (slice 7,
- *   migration 20260930764000): the platform keeps the `allow` in the run's data pass only for a member's Allow that
- *   this run used, and the gateway applies the step only while its text and what it destroys are what was shown.
- * - data_query: a question by name, or one read of the run's own.
- * - data_change (slice 7, §8; migration 20260930763000): a named change, data/<name>/actions/<change>.sql, which
- *   writes rows as the database folder's write login.
- *
- * Each call asks the platform, as the run, for a data pass (`qorpera_run_data_pass`, migration 20260930750000, through
- * the native host's entry point): the platform keeps each file the run may read under the database's folder, with its
- * hash, and answers 32 random bytes. The tool sends the pass to the gateway's run door with the node's private token;
- * the gateway redeems it once, and works only from what it kept. When the gateway asks for a file's text it does not
- * hold yet (`need`), the tool reads the file with the run's own folder client and asks again with a new pass. No tool
- * holds a database login, and no file's text is used unless its hash is the kept one.
- *
- * The tools are registered only where the execution service names the run door (QORPERA_COMPANY_DATA_URL), so a
- * company never sees a tool that cannot work. None is reviewed (`cloudActionEffect`): describe and query read, and
- * apply only makes the store match steps someone the folder let write them put there; a step that would destroy data is
- * held until a member says yes. A change writes the company's own rows through a file someone the folder let write put
- * there, as company_write writes a file; it may delete rows (the change's own defined act) and may never drop or empty a
- * table, which the gateway rolls back.
- */
-
 export type CloudCompanyDataVerb = "describe" | "apply" | "query" | "change";
 
-/** The gateway's run door: one call, its status and its JSON answer. */
 export interface CloudCompanyDataDoor {
 	call(
 		verb: CloudCompanyDataVerb,
 		body: Record<string, JsonValue>,
 		signal: AbortSignal,
 	): Promise<{ status: number; value: unknown }>;
+	close?(): void;
 }
 
 const DATABASE = /^[a-z][a-z0-9_]{0,39}$/;
 const QUESTION = /^[a-z0-9]+(-[a-z0-9]+)*$/;
-/** A held step's allow: the step, the hash of its text, the hash of what it would destroy. */
 const ALLOW = /^([0-9]{3}-[a-z0-9]+(?:-[a-z0-9]+)*)\.[0-9a-f]{64}\.[0-9a-f]{64}$/;
 const PARAMETER = /^[a-z_][a-z0-9_]{0,39}$/;
-/** A read of the agent's own, at most a question file's size. */
 const SQL_BYTES = 16 * 1024;
 const PARAMETERS = 64;
 const PARAMETER_BYTES = 64 * 1024;
-/** Rounds of `need` a call answers before it gives up, and the most one round's whole body may hold as JSON (escaping
- * counted): the gateway takes 1 MiB a body. */
 const ROUNDS = 8;
 const BODY_BYTES = 1024 * 1024;
-/** A step's file at most (the gateway's limit); a question's is 16 KiB. */
 const FILE_BYTES = 64 * 1024;
-/** How long one call to the run door may take: an agent's read takes 15 s at most. An apply call takes longer: the
- * gateway starts no step once 45 s have passed, and a step takes 60 s at most, so it answers within about 105 s. */
 const DOOR_MS = 30_000;
 const APPLY_MS = 120_000;
-/** What data_apply says when its call ended without an answer: the gateway may still be applying. */
 const APPLY_UNKNOWN =
 	"No answer came from the company's data store, so the steps may still be applying. Call data_describe to see which steps landed, then data_apply again for any still waiting.";
-/** What data_change says when its call ended without an answer: the change may have been committed. */
 const CHANGE_UNKNOWN =
 	"No answer came from the company's data store, so the change may or may not have run. Read the rows with data_query before you run it again, so it does not run twice.";
-/** A call whose outcome no one knows when it ends without an answer: never "failed". */
 const UNKNOWN: Partial<Record<CloudCompanyDataVerb, string>> = { apply: APPLY_UNKNOWN, change: CHANGE_UNKNOWN };
-/** The most an answer of the run door may hold. */
 const ANSWER_BYTES = 4 * 1024 * 1024;
-/** Printable ASCII and Latin-1 letters: what a refusal may carry to the model (the boundary drops anything else). */
 const PLAIN = /[^ -~À-ÿ]/g;
+const SQL_TARGET_TABLE =
+	'(?:(?:"[a-z_][a-z0-9_]{0,63}"|[a-z_][a-z0-9_]{0,63})\\s*\\.\\s*)?(?:"([a-z][a-z0-9_]{0,63})"|([a-z][a-z0-9_]{0,63}))';
+const INSERT_TARGET_RE = new RegExp(`\\binsert\\s+into\\s+${SQL_TARGET_TABLE}`, "gi");
+const UPDATE_TARGET_RE = new RegExp(
+	`\\bupdate\\s+(?!set\\b|of\\b|nowait\\b|skip\\b)(?:only\\s+(?!set\\b))?${SQL_TARGET_TABLE}`,
+	"gi",
+);
+const DELETE_TARGET_RE = new RegExp(
+	`\\bdelete\\s+from\\s+(?:only\\s+(?!where\\b|using\\b|returning\\b|as\\b))?${SQL_TARGET_TABLE}`,
+	"gi",
+);
+const MERGE_TARGET_RE = new RegExp(`\\bmerge\\s+into\\s+(?:only\\s+(?!using\\b|as\\b))?${SQL_TARGET_TABLE}`, "gi");
+const MERGE_ACTION_RE = /\bthen\s+(insert\b|update\s+set\b|delete\b)/gi;
 
 export const QORPERA_DATABASE = "qorpera";
 
@@ -243,9 +215,7 @@ interface Destroyed {
 }
 interface ApplyRequest {
 	database: string;
-	/** A held step's allow, as its answer gave it: the call asks a member and, on their yes, applies that step. */
 	allow?: string;
-	/** What the data gateway said that step is and would destroy now (`prepare`): what the member's card shows. */
 	step?: string;
 	destroys?: Destroyed[];
 }
@@ -352,13 +322,11 @@ function parseQuery(value: JsonValue): QueryRequest {
 	return request;
 }
 
-/** A refusal's words as the model may get them: plain characters, at most about 900 bytes. */
 function plain(text: string): string {
 	const words = text.replace(PLAIN, "?");
 	return words.length > 900 ? `${words.slice(0, 900)}...` : words;
 }
 
-/** The run door's answer as an object, else the door is unavailable. */
 function answerOf(value: unknown): Record<string, unknown> {
 	try {
 		return parseRecord(value, "Company data answer");
@@ -367,7 +335,6 @@ function answerOf(value: unknown): Record<string, unknown> {
 	}
 }
 
-/** A gateway's answer that is not one: a refusal for the model when it says why, else the door is unavailable. */
 function refusal(status: number, value: unknown): never {
 	const object = typeof value === "object" && !Array.isArray(value);
 	const answer = object ? (value as Record<string, unknown> | null) : null;
@@ -381,7 +348,6 @@ function refusal(status: number, value: unknown): never {
 	throw new CloudRuntimeDiagnosticError("transport_unavailable", "Company data door unavailable");
 }
 
-/** The answer as one tool result: the JSON as it is when it fits, else each shorter form in turn. */
 function shown(forms: readonly (() => unknown)[]): CloudToolContent {
 	for (const form of forms) {
 		const text = JSON.stringify(form());
@@ -417,17 +383,31 @@ function inferDataChangeMeta(
 		operation = answer.operation;
 	}
 	if (sqlText) {
-		const stripped = sqlText.replace(/--[^\n]*/g, " ").replace(/\/\*[\s\S]*?\*\//g, " ");
-		const insertMatch = /\binsert\s+into\s+(?:"?([a-z][a-z0-9_]{0,63})"?)/i.exec(stripped);
-		const updateMatch = /\bupdate\s+(?:"?([a-z][a-z0-9_]{0,63})"?)/i.exec(stripped);
-		const deleteMatch = /\bdelete\s+from\s+(?:"?([a-z][a-z0-9_]{0,63})"?)/i.exec(stripped);
+		const stripped = sqlText.replace(/--[^\n]*|\/\*[\s\S]*?\*\/|'(?:''|[^'])*'/g, (token) =>
+			token.startsWith("'") ? "''" : " ",
+		);
+		const insertMatches = [...stripped.matchAll(INSERT_TARGET_RE)];
+		const updateMatches = [...stripped.matchAll(UPDATE_TARGET_RE)];
+		const deleteMatches = [...stripped.matchAll(DELETE_TARGET_RE)];
+		const mergeMatches = [...stripped.matchAll(MERGE_TARGET_RE)];
 		if (!operation) {
-			if (insertMatch) operation = "insert";
-			else if (updateMatch) operation = "update";
-			else if (deleteMatch) operation = "delete";
+			if (insertMatches.length > 0) operation = "insert";
+			else if (updateMatches.length > 0) operation = "update";
+			else if (deleteMatches.length > 0) operation = "delete";
+			else if (mergeMatches.length > 0) {
+				const mergeActions = new Set<"insert" | "update" | "delete">();
+				for (const actionMatch of stripped.matchAll(MERGE_ACTION_RE)) {
+					const action = actionMatch[1]!.toLowerCase();
+					if (action.startsWith("insert")) mergeActions.add("insert");
+					else if (action.startsWith("update")) mergeActions.add("update");
+					else if (action.startsWith("delete")) mergeActions.add("delete");
+				}
+				// WHY: data-change wake SQL and wake-bus only accept insert, update, delete, or null.
+				if (mergeActions.size === 1) operation = [...mergeActions][0];
+			}
 		}
-		for (const match of [insertMatch, updateMatch, deleteMatch]) {
-			const tableName = match?.[1]?.toLowerCase();
+		for (const match of [...insertMatches, ...updateMatches, ...deleteMatches, ...mergeMatches]) {
+			const tableName = (match[1] ?? match[2])?.toLowerCase();
 			if (tableName && /^[a-z][a-z0-9_]{0,63}$/.test(tableName)) tables.add(tableName);
 		}
 	}
@@ -454,8 +434,6 @@ function inferDataChangeMeta(
 	};
 }
 
-/** The tools, for one run. `apply`: whether the run may write a database, that is apply its steps and run its
- * changes (a worker only reads). */
 export function cloudDataTools(options: {
 	folder: Pick<CloudCompanyFolderClient, "dataPass" | "readText"> &
 		Partial<Pick<CloudCompanyFolderClient, "companyNumbers">>;
@@ -465,18 +443,16 @@ export function cloudDataTools(options: {
 }): readonly CloudNativeTool[] {
 	const { folder, door } = options;
 
-	/** One call: a pass for the database (or for every database), the door, and the texts it asks for. `reviewId`: the
-	 * approval of this call, for a pass that carries a member's yes to a held step. */
 	const ask = async (
 		verb: CloudCompanyDataVerb,
 		name: string | null,
 		body: Record<string, JsonValue>,
 		signal: AbortSignal,
 		reviewId?: string,
+		fetchedTexts?: Map<string, string>,
 	): Promise<unknown> => {
 		if (!door) throw new CloudToolRefusal(NO_DOOR);
 		let texts: Record<string, string> | null = null;
-		// An apply that only checks a held step applies nothing: when it ends without an answer, nothing may have run.
 		const unknown = body.check === undefined ? UNKNOWN[verb] : undefined;
 		for (let round = 0; round < ROUNDS; round++) {
 			const passed: CloudCompanyDataPass = await folder.dataPass(name, signal, reviewId);
@@ -496,7 +472,6 @@ export function cloudDataTools(options: {
 			try {
 				answer = await door.call(verb, { ...body, pass: passed.pass, ...(texts ? { texts } : {}) }, signal);
 			} catch (error) {
-				// An apply or a change whose call ended without an answer has an outcome no one knows: never "failed".
 				if (unknown && error instanceof CloudRuntimeDiagnosticError && !signal.aborted)
 					throw new CloudToolRefusal(unknown);
 				throw error;
@@ -506,7 +481,6 @@ export function cloudDataTools(options: {
 			const need = answerOf(answer.value).need;
 			if (need === undefined) return answer.value;
 			if (!Array.isArray(need) || need.length === 0) refusal(502, answer.value);
-			// The files the gateway asks for, read as the run: a file changed since the pass is left for the next pass.
 			const entries: { path: string; hash: string }[] = [];
 			for (const wanted of need) {
 				const { path, sha256: hash } = answerOf(wanted);
@@ -514,7 +488,6 @@ export function cloudDataTools(options: {
 				entries.push({ path, hash });
 			}
 			texts = {};
-			// The next body as the door sends it, each text as JSON escapes it (a hash and its text add `"hash":"text",`).
 			let bytes = Buffer.byteLength(JSON.stringify({ ...body, pass: passed.pass, texts: {} }));
 			let sent = 0;
 			const batchSize = 6;
@@ -533,7 +506,7 @@ export function cloudDataTools(options: {
 				let full = false;
 				for (let i = 0; i < slice.length; i++) {
 					const read = reads[i];
-					const { hash } = slice[i]!;
+					const { path, hash } = slice[i]!;
 					if (!read || read.entry.file.fileSha256 !== hash) continue;
 					const size = Buffer.byteLength(JSON.stringify(hash)) + Buffer.byteLength(JSON.stringify(read.text)) + 2;
 					if (sent > 0 && bytes + size > BODY_BYTES) {
@@ -541,6 +514,7 @@ export function cloudDataTools(options: {
 						break;
 					}
 					texts[hash] = read.text;
+					fetchedTexts?.set(path, read.text);
 					bytes += size;
 					sent++;
 				}
@@ -634,7 +608,6 @@ export function cloudDataTools(options: {
 					...room,
 					note: "Cut short: name one database to see constraints, indexes, view definitions, enums and extensions",
 				}),
-				// Shorter: each table's columns without their types, each question by name.
 				() => ({
 					databases: withPlatform(
 						databases.map((one) => {
@@ -680,15 +653,10 @@ export function cloudDataTools(options: {
 			required: ["database"],
 			properties: {
 				database: { type: "string", pattern: DATABASE.source },
-				// No length is given: an allow is as long as its step's name and two hashes, and a step's name has no
-				// bound of its own here (parseApply checks its shape).
 				allow: { type: "string" },
 			},
 		},
 		parseArguments: (value) => parseApply(value) as unknown as JsonValue,
-		// A call with a held step's allow asks a member (cloudActionEffect: destructive; dataDestroyCheck: always a
-		// card). What the card shows is read here from the data gateway, which runs the step and keeps nothing: never
-		// from the agent's own words. A step that is no longer held as the allow says is refused before any card.
 		async prepare(value, context) {
 			const request = value as unknown as ApplyRequest;
 			if (request.allow === undefined) return value;
@@ -723,8 +691,6 @@ export function cloudDataTools(options: {
 		},
 		async execute(value, context) {
 			const request = value as unknown as ApplyRequest;
-			// A step is applied on a member's yes only: the review's approval of this very call, which the platform
-			// checks when it makes the pass.
 			if (request.allow !== undefined && context.actionReviewId === undefined)
 				throw new CloudToolRefusal(
 					"A step that destroys data is applied only after a member says yes on a card, and no card can be raised here. Nothing changed.",
@@ -740,7 +706,6 @@ export function cloudDataTools(options: {
 			);
 			const results = Array.isArray(answer.results) ? (answer.results as Record<string, unknown>[]) : null;
 			if (!results || typeof answer.applied !== "boolean") refusal(502, answer);
-			// A held step says what it would destroy and how a member is asked: with its allow.
 			const told = results
 				.filter((result) => result.state !== "already")
 				.map((result) =>
@@ -760,7 +725,6 @@ export function cloudDataTools(options: {
 				applied: answer.applied,
 				...(already > 0 ? { alreadyApplied: already } : {}),
 				steps: told,
-				// The gateway starts no step after 45 s: the rest wait for the next call.
 				...(answer.more === true
 					? { more: true, note: "Steps are still waiting: call data_apply again to apply them" }
 					: {}),
@@ -807,7 +771,6 @@ export function cloudDataTools(options: {
 			const answer = answerOf(await ask("query", request.database, body, context.signal));
 			const rows = Array.isArray(answer.rows) ? (answer.rows as unknown[]) : null;
 			if (!rows || !Array.isArray(answer.columns) || typeof answer.more !== "boolean") refusal(502, answer);
-			// The answer whole when it fits one result; else as many rows as fit, with more.
 			const page = (count: number) => ({
 				columns: answer.columns,
 				rows: rows.slice(0, count),
@@ -846,8 +809,8 @@ export function cloudDataTools(options: {
 				change: request.change,
 				...(request.params ? { params: request.params } : {}),
 			};
-			const answer = answerOf(await ask("change", request.database, body, context.signal));
-			// A statement that gives rows back has columns, rows and more; one that does not has none of them.
+			const fetchedTexts = options.onDataChanged ? new Map<string, string>() : undefined;
+			const answer = answerOf(await ask("change", request.database, body, context.signal, undefined, fetchedTexts));
 			const rows =
 				answer.rows === undefined ? null : Array.isArray(answer.rows) ? (answer.rows as unknown[]) : undefined;
 			if (
@@ -862,18 +825,20 @@ export function cloudDataTools(options: {
 				...(answer.changed === undefined ? {} : { changed: answer.changed }),
 			};
 			if (options.onDataChanged && (answer.changed === undefined || (answer.changed as number) > 0)) {
-				let actionSql: string | null = null;
-				try {
-					const read = await folder.readText(
-						`data/${request.database}/actions/${request.change}.sql`,
-						FILE_BYTES,
-						context.signal,
-					);
-					actionSql = read?.text ?? null;
-				} catch {
-					actionSql = null;
+				const actionPath = `data/${request.database}/actions/${request.change}.sql`;
+				let meta = inferDataChangeMeta(null, answer, rows);
+				if (!meta.tables || !meta.operation) {
+					let actionSql = fetchedTexts?.get(actionPath) ?? null;
+					if (actionSql === null) {
+						try {
+							const read = await folder.readText(actionPath, FILE_BYTES, context.signal);
+							actionSql = read?.text ?? null;
+						} catch {
+							actionSql = null;
+						}
+					}
+					if (actionSql !== null) meta = inferDataChangeMeta(actionSql, answer, rows);
 				}
-				const meta = inferDataChangeMeta(actionSql, answer, rows);
 				const eventKey = `${request.database}:${request.change}:${String(answer.asOf ?? Date.now())}:${String(meta.rowId ?? "")}`;
 				await options
 					.onDataChanged(
@@ -891,7 +856,6 @@ export function cloudDataTools(options: {
 					.catch(() => undefined);
 			}
 			if (rows === null) return shown([() => ({ ...done, asOf: answer.asOf })]);
-			// The change ran whole; what it gave back is shown whole when it fits one result, else as many rows as fit.
 			const page = (count: number) => ({
 				...done,
 				columns: answer.columns,
@@ -909,9 +873,11 @@ export function cloudDataTools(options: {
 	return options.apply && door ? [describe, apply, query, change] : [describe, query];
 }
 
-/** The run door over HTTPS: the CA pinned (the store's kit signs the gateway's certificate), the node's private token
- * as the bearer, never pooled or redirected, the answer bounded in bytes and time. */
-export function httpsCompanyDataDoor(options: { url: string; ca: string; token: string }): CloudCompanyDataDoor {
+export function httpsCompanyDataDoor(options: {
+	url: string;
+	ca: string;
+	token: string;
+}): CloudCompanyDataDoor & { close(): void } {
 	const url = new URL(options.url);
 	if (
 		url.protocol !== "https:" ||
@@ -956,6 +922,7 @@ export function httpsCompanyDataDoor(options: { url: string; ca: string; token: 
 									authorization: `Bearer ${options.token}`,
 									"content-type": "application/json",
 									"content-length": String(text.byteLength),
+									...outboundTraceHeaders(),
 								},
 								agent,
 							},
@@ -1011,5 +978,8 @@ export function httpsCompanyDataDoor(options: { url: string; ca: string; token: 
 					}),
 				verb === "apply" ? APPLY_MS : DOOR_MS,
 			),
+		close: () => {
+			agent.destroy();
+		},
 	};
 }

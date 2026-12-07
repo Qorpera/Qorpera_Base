@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import {
 	APP_DRAWER_PAGES,
 	APP_GROUP_KEY_PREFIX,
@@ -31,8 +30,9 @@ import {
 	cloudCompanyFolderRelease,
 } from "./cloud-company-folder-client.ts";
 import { CloudCompanyPathNotText } from "./cloud-company-path-gateway.ts";
-import { readRetiredApps } from "./cloud-folder-app-retired.ts";
-import { releaseId, unavailable } from "./cloud-folder-file-tools.ts";
+import { type RetiredAppsRead, readRetiredApps } from "./cloud-folder-app-retired.ts";
+import { unavailable } from "./cloud-folder-file-tools.ts";
+import { fitListCount, folderWriterRefusal, releaseToolText } from "./cloud-folder-writer-shared.ts";
 import type { CloudNativeToolIdentity } from "./cloud-native-tool-authority.ts";
 import {
 	type CloudNativeTool,
@@ -40,34 +40,14 @@ import {
 	type CloudToolContent,
 	CloudToolRefusal,
 	cloudToolJsonText,
+	redactCloudWebhookSecrets,
 } from "./cloud-native-tool-boundary.ts";
 import type { CloudNativeToolOperations } from "./cloud-native-tool-operations.ts";
 import type { CloudRuntimeToolOperation } from "./cloud-runtime-observability.ts";
 import { fitsOneResult } from "./cloud-worker-tools.ts";
 
-/*
- * `organize_apps` (APP-GROUPS-SPEC §3; Jonas, 11 November 2026: "the agents should be able to organize the interfaces
- * for you natively and help group interfaces to products and work"): the twin of `organize_sidebar` for the apps
- * drawer. It is a thin writer of the company's layout, `apps/groups.md` (the format is the cloud client's
- * `app-groups.ts`, which the web's drawer reads too), and of nothing else: what a member changed in their own drawer is
- * theirs (`qorpera_member_app_layouts`, §2) and no tool here touches it.
- *
- * As `organize_sidebar`, it is idempotent by content: a change already in the layout (its keys and groups in order,
- * whatever the words beside them) saves nothing and says so; a change saves the whole file under the tool call's
- * receipt with the version read, and a save that meets a newer file is refused, to be called again. The company's notes
- * in the file are kept. It refuses a third group level and a key the company does not have; the rules of a good
- * layout are guidance in its description, not refusals. An app whose folder is gone leaves the file with the next
- * change (the drawer skips it until then).
- *
- * `save_app`'s `group` places a new app in a group in the same commit (`placeAppInGroup`).
- *
- * A group may have the company's colour (Jonas, 12 November 2026: "have the co-founder pick colours for fjeldtur's
- * groups"), one of the agents' palette: `create_group`'s `colour` and `colour_group` set it, `list` shows it, and every
- * other change keeps it (a group ungrouped takes its colour with it). The drawer draws the group and what is in it in
- * that colour, unless a member chose their own.
- */
-
 const TOOL_VERSION = "folder-v2/1";
+const RELEASE_NAMESPACE = "qorpera.company-file-release/v1";
 const ACTIONS = ["list", "create_group", "rename_group", "colour_group", "ungroup", "move"] as const;
 type Action = (typeof ACTIONS)[number];
 const FIELDS: Record<Action, { required: readonly string[]; optional: readonly string[] }> = {
@@ -78,13 +58,9 @@ const FIELDS: Record<Action, { required: readonly string[]; optional: readonly s
 	ungroup: { required: ["group"], optional: [] },
 	move: { required: ["item", "group"], optional: ["before"] },
 };
-/** Items one create_group moves into the new group, at most. */
 const ITEMS_MAX = 64;
-/** The app folders a company may have that one call reads; more is refused rather than drawn wrong. */
 const APPS_MAX = 500;
-/** Manifests read at once. */
 const READS_AT_ONCE = 8;
-/** A new file's notes. */
 const HEAD = ["# Apps", "The company's apps in the drawer, kept by its agents with organize_apps."];
 const TITLES: Record<string, string> = {
 	"page:mailbox": "Mailbox",
@@ -97,16 +73,12 @@ const TITLES: Record<string, string> = {
 export interface OrganizeAppsRequest {
 	readonly action: Action;
 	readonly name?: string;
-	/** A group's id. */
 	readonly parent?: string | null;
 	readonly group?: string | null;
 	readonly items?: readonly string[];
-	/** A drawer key or `group:<id>`. */
 	readonly item?: string;
 	readonly before?: string | null;
-	/** Where a page of list starts: a line of the layout. */
 	readonly cursor?: number;
-	/** A group's colour; null takes it away (colour_group). */
 	readonly colour?: AgentColour | null;
 }
 
@@ -114,18 +86,21 @@ type Node =
 	| { kind: "item"; key: string; words: string }
 	| { kind: "group"; id: string; name: string; items: Node[]; colour?: AgentColour };
 
-/** The drawer entries the company has, as one call reads them. */
+interface AppsFolderSnapshot {
+	readonly names: readonly string[];
+	readonly folders: ReadonlySet<string>;
+	readonly appsUsable: boolean;
+	readonly appsExists: boolean;
+	readonly reads: readonly CloudCompanyFolderEntry[];
+}
+
 interface Company {
-	/** The keys in the drawer's own order for what the file does not list: pages, apps by name, Concepts. */
 	readonly have: readonly string[];
 	readonly titles: ReadonlyMap<string, string>;
 	readonly unposted: ReadonlySet<string>;
-	/** The keys of the apps a member retired (apps/retired.md): hidden from every member, still in the layout. */
 	readonly retired: ReadonlySet<string>;
-	/** The names of the app folders, concepts and apps with broken manifests included. */
 	readonly folders: ReadonlySet<string>;
 	readonly concepts: ReadonlySet<string>;
-	/** Whether `apps` is a folder (or absent): false when something else stands there. */
 	readonly appsUsable: boolean;
 	readonly appsExists: boolean;
 	readonly reads: readonly CloudCompanyFolderEntry[];
@@ -208,13 +183,11 @@ export function parseOrganizeAppsArguments(value: JsonValue): OrganizeAppsReques
 			throw new CloudToolArgumentRefusal(
 				`colour must be one of the palette's colours (${AGENT_COLOURS.join(", ")}), or null for none`,
 			);
-		// colour_group's null takes a group's colour away; create_group's gives it none, as leaving colour out does.
 		if (colour !== null || action === "colour_group") request.colour = colour;
 	}
 	return request as unknown as OrganizeAppsRequest;
 }
 
-/** `organize_apps`, over the run's own view of the company folder. `operations` takes the receipts of its saves. */
 export function cloudAppGroupsTool(options: {
 	folder: CloudCompanyFolderClient;
 	operations: CloudNativeToolOperations;
@@ -249,17 +222,19 @@ export function cloudAppGroupsTool(options: {
 			context.signal.throwIfAborted();
 			if (request.action !== "list" && !operations.completesFolderCommits)
 				throw new Error("This run cannot complete folder writes");
-			const [found, company] = await Promise.all([
+			const [found, folderSnapshot, retiredRead] = await Promise.all([
 				readGroups(folder, context.signal),
-				readCompany(folder, context.signal),
+				readAppsFolder(folder, context.signal),
+				request.action === "list"
+					? readRetiredApps(folder, context.signal, "saved")
+					: Promise.resolve<RetiredAppsRead | null>(null),
 			]);
-			const reads = [...company.reads, ...(found ? [found.entry] : [])];
 			const file = found ? parseAppGroups(found.text) : { head: HEAD, items: [], notes: [], retired: [] };
 			const read = structuredClone(file.items) as Node[];
 			const tree = structuredClone(read);
 			const retired = [...file.retired];
-			// A change answers what it did, never the whole layout, so its answer and its receipt stay small however many
-			// apps the company has: list shows the layout, a page at a time.
+			const company = await loadCompanyDetails(folder, folderSnapshot, retiredRead, request, tree, context.signal);
+			const reads = [...company.reads, ...(found ? [found.entry] : [])];
 			const show = (extra: Record<string, unknown>) =>
 				cloudToolJsonText({
 					schema: "qorpera.app-groups/v1",
@@ -268,25 +243,23 @@ export function cloudAppGroupsTool(options: {
 					...extra,
 					next: "organize_apps list shows the layout",
 				});
-			// The reads are released as organize_sidebar releases its own: a runtime tool's answer names no Company File read
-			// (the boundary takes a read's provenance only from a company_file tool).
-			const answer = async (text: string): Promise<CloudToolContent> => {
+			const answer = async (rawOutput: string, alreadyRedacted = false): Promise<CloudToolContent> => {
+				const text = alreadyRedacted ? rawOutput : redactCloudWebhookSecrets(rawOutput);
 				if (!fitsOneResult(text)) throw new Error("An organize_apps answer is larger than one tool result");
 				context.observation?.update({ outputBytes: Buffer.byteLength(text) });
-				const outputSha256 = createHash("sha256").update(text, "utf8").digest("hex");
-				try {
-					await folder.release(
-						releaseId(identity.runId, context.callId, outputSha256),
-						reads.map(cloudCompanyFolderRelease),
-						outputSha256,
-						context.signal,
-					);
-				} catch (error) {
-					unavailable(error, "shown");
-				}
-				return { kind: "text", value: text };
+				const released = await releaseToolText({
+					folder,
+					runId: identity.runId,
+					callId: context.callId,
+					namespace: RELEASE_NAMESPACE,
+					rawOutput: text,
+					alreadyRedacted: true,
+					reads: reads.map(cloudCompanyFolderRelease),
+					signal: context.signal,
+				});
+				return { kind: "text", value: released };
 			};
-			if (request.action === "list") return answer(listPage(read, company, request.cursor ?? 0));
+			if (request.action === "list") return answer(listPage(read, company, request.cursor ?? 0), true);
 			const made = apply(request, tree, retired, company);
 			if (shape(tree, retired) === shape(read, file.retired))
 				return answer(show({ changed: false, ...made, note: "Already so: nothing changed" }));
@@ -306,8 +279,8 @@ export function cloudAppGroupsTool(options: {
 					target: { path: APP_GROUPS_PATH },
 					requiresCompanyRevision: true,
 				},
-				// The folder core decides at the commit, under this call's receipt.
 				authorize: async () => {},
+				refused: folderWriterRefusal,
 				perform: async (_operation, { receiptId, signal }) => {
 					const committed = await folder.commit(`apps-layout:${receiptId}`, [unit], { receiptId }, signal);
 					const written = committed.units[0];
@@ -331,8 +304,6 @@ export function cloudAppGroupsTool(options: {
 				...(context.observation ? { observation: context.observation } : {}),
 			});
 			if (content.kind !== "text") throw new Error("organize_apps answered no text");
-			// After the receipt the change is made or settled: an answer that cannot be shown is unconfirmed, never a
-			// refusal (which says nothing happened), so the model repeats the call and its replay answers.
 			try {
 				return await answer(content.value);
 			} catch (error) {
@@ -344,11 +315,6 @@ export function cloudAppGroupsTool(options: {
 	};
 }
 
-/**
- * `save_app`'s `group`: the unit that puts `app:<name>` last in the group `groupId`, or none when the file already
- * lists the app (wherever it stands: moving it is organize_apps' work). Refused, before anything is written, when the
- * file has no such group.
- */
 export async function placeAppInGroup(
 	folder: CloudCompanyFolderClient,
 	name: string,
@@ -392,7 +358,6 @@ async function readGroups(
 	signal: AbortSignal,
 ): Promise<{ entry: CloudCompanyFolderFileEntry; text: string } | null> {
 	try {
-		// The reader takes the first 64 KiB; a larger file is still read, and the rest is left out of what is written.
 		return await folder.readText(APP_GROUPS_PATH, 16 * APP_GROUPS_MAX_BYTES, signal);
 	} catch (error) {
 		if (error instanceof CloudCompanyPathNotText)
@@ -403,30 +368,17 @@ async function readGroups(
 	}
 }
 
-async function readCompany(folder: CloudCompanyFolderClient, signal: AbortSignal): Promise<Company> {
+async function readAppsFolder(folder: CloudCompanyFolderClient, signal: AbortSignal): Promise<AppsFolderSnapshot> {
 	const reads: CloudCompanyFolderEntry[] = [];
-	const pages = APP_DRAWER_PAGES.map((page) => `page:${page}`);
-	const titles = new Map<string, string>(Object.entries(TITLES));
-	const none = (appsUsable: boolean, appsExists: boolean): Company => ({
-		have: pages,
-		titles,
-		unposted: new Set(),
-		retired: new Set(),
-		folders: new Set(),
-		concepts: new Set(),
-		appsUsable,
-		appsExists,
-		reads,
-	});
 	let apps: CloudCompanyFolderEntry | null;
 	try {
 		apps = (await folder.read(APPS_FOLDER, signal)).entry;
 	} catch (error) {
 		return unavailable(error, "saved");
 	}
-	if (apps === null) return none(true, false);
+	if (apps === null) return { names: [], folders: new Set(), appsUsable: true, appsExists: false, reads };
 	reads.push(apps);
-	if (apps.kind !== "folder") return none(false, true);
+	if (apps.kind !== "folder") return { names: [], folders: new Set(), appsUsable: false, appsExists: true, reads };
 	let listed: CloudCompanyFolderEntry[];
 	try {
 		listed = (await folder.listAll(APPS_FOLDER, { maxEntries: APPS_MAX }, signal)).entries;
@@ -443,10 +395,69 @@ async function readCompany(folder: CloudCompanyFolderClient, signal: AbortSignal
 		.map((entry) => entry.path.slice(APPS_FOLDER.length + 1))
 		.filter((name) => isInterfaceName(name))
 		.sort();
+	return { names, folders: new Set(names), appsUsable: true, appsExists: true, reads };
+}
+
+function manifestNamesNeeded(
+	snapshot: AppsFolderSnapshot,
+	request: OrganizeAppsRequest,
+	tree: Node[],
+): readonly string[] {
+	if (!snapshot.appsUsable || !snapshot.appsExists || snapshot.names.length === 0) return [];
+	if (request.action === "list") return snapshot.names;
+	if (request.action === "rename_group" || request.action === "colour_group" || request.action === "ungroup")
+		return [];
+	const refs = [...(request.items ?? []), ...(request.item !== undefined ? [request.item] : [])];
+	if (refs.includes("concepts")) return snapshot.names;
+	if (request.action === "move" && request.group === null) {
+		const before = request.before ?? null;
+		if (before === null || !findRef(tree, before)) return snapshot.names;
+	}
+	const targeted: string[] = [];
+	const seen = new Set<string>();
+	for (const ref of refs) {
+		if (!ref.startsWith("app:")) continue;
+		const name = ref.slice(4);
+		if (snapshot.folders.has(name) && !seen.has(name)) {
+			seen.add(name);
+			targeted.push(name);
+		}
+	}
+	return targeted;
+}
+
+async function loadCompanyDetails(
+	folder: CloudCompanyFolderClient,
+	snapshot: AppsFolderSnapshot,
+	retiredRead: RetiredAppsRead | null,
+	request: OrganizeAppsRequest,
+	tree: Node[],
+	signal: AbortSignal,
+): Promise<Company> {
+	const reads: CloudCompanyFolderEntry[] = [...snapshot.reads];
+	const pages = APP_DRAWER_PAGES.map((page) => `page:${page}`);
+	const titles = new Map<string, string>(Object.entries(TITLES));
+	const unposted = new Set<string>();
+	const retired = new Set<string>();
+	const concepts = new Set<string>();
+	if (!snapshot.appsUsable || !snapshot.appsExists) {
+		return {
+			have: pages,
+			titles,
+			unposted,
+			retired,
+			folders: snapshot.folders,
+			concepts,
+			appsUsable: snapshot.appsUsable,
+			appsExists: snapshot.appsExists,
+			reads,
+		};
+	}
+	const toRead = manifestNamesNeeded(snapshot, request, tree);
 	const manifests = new Map<string, ReturnType<typeof parseAppManifest> | null>();
-	for (let start = 0; start < names.length; start += READS_AT_ONCE)
+	for (let start = 0; start < toRead.length; start += READS_AT_ONCE)
 		await Promise.all(
-			names.slice(start, start + READS_AT_ONCE).map(async (name) => {
+			toRead.slice(start, start + READS_AT_ONCE).map(async (name) => {
 				let stored: { entry: CloudCompanyFolderFileEntry; text: string } | null = null;
 				try {
 					stored = await folder.readText(`${APPS_FOLDER}/${name}/${APP_MANIFEST}`, APP_MANIFEST_MAX_BYTES, signal);
@@ -457,17 +468,11 @@ async function readCompany(folder: CloudCompanyFolderClient, signal: AbortSignal
 				manifests.set(name, stored ? parseAppManifest(stored.text) : null);
 			}),
 		);
-	// The members' retired interfaces, read as the manifests are and released with them.
-	const retiredRead = await readRetiredApps(folder, signal, "saved");
-	if (retiredRead.entry) reads.push(retiredRead.entry);
-	const unposted = new Set<string>();
-	const retired = new Set<string>();
-	const concepts = new Set<string>();
+	if (retiredRead?.entry) reads.push(retiredRead.entry);
 	const have: string[] = [...pages];
-	for (const name of names) {
+	for (const name of snapshot.names) {
 		const parsed = manifests.get(name);
 		const manifest = parsed?.ok ? parsed.manifest : null;
-		// A concept is drawn inside Concepts, not on its own.
 		if (manifest?.concept) {
 			concepts.add(name);
 			continue;
@@ -475,8 +480,8 @@ async function readCompany(folder: CloudCompanyFolderClient, signal: AbortSignal
 		const key = `app:${name}`;
 		have.push(key);
 		titles.set(key, manifest?.name ?? name);
-		if (!manifest?.posted) unposted.add(key);
-		if (retiredRead.apps.has(name)) retired.add(key);
+		if (manifests.has(name) && !manifest?.posted) unposted.add(key);
+		if (retiredRead?.apps.has(name)) retired.add(key);
 	}
 	if (concepts.size > 0) have.push("concepts");
 	return {
@@ -484,7 +489,7 @@ async function readCompany(folder: CloudCompanyFolderClient, signal: AbortSignal
 		titles,
 		unposted,
 		retired,
-		folders: new Set(names),
+		folders: snapshot.folders,
 		concepts,
 		appsUsable: true,
 		appsExists: true,
@@ -505,7 +510,6 @@ function refuseKey(company: Company, key: string): never {
 	);
 }
 
-/** Applies a change in place. What a create answers (its id), or nothing; a refusal throws. */
 function apply(
 	request: OrganizeAppsRequest,
 	tree: Node[],
@@ -530,15 +534,14 @@ function apply(
 		);
 		let group = same;
 		if (!group) {
-			const taken = new Set([...allGroups(tree).map((found) => found.group.id), ...retired]);
+			const taken = new Set<string>(retired);
+			collectGroupIds(tree, taken);
 			group = { kind: "group", id: appGroupSlug(name, taken), name, items: [] };
-			// It stands where its first item stood, when that is beside it; else last.
 			const first = request.items?.[0];
 			const index = first === undefined ? -1 : container.findIndex((node) => refOf(node) === first);
 			if (index >= 0) container.splice(index, 0, group);
 			else container.push(group);
 		}
-		// Its entries stand one level below it.
 		for (const item of request.items ?? []) move(tree, company, item, group, level + 1, null);
 		if (request.colour) group.colour = request.colour;
 		return { group: group.id, ...(same ? { reused: true as const } : {}) };
@@ -567,7 +570,6 @@ function apply(
 	if (request.action === "ungroup") {
 		const id = request.group ?? "";
 		const found = findGroup(tree, id);
-		// A group already taken away is already so.
 		if (!found) {
 			if (retired.includes(id)) return {};
 			throw missingGroup(id);
@@ -592,8 +594,6 @@ function apply(
 	return {};
 }
 
-/** Moves an entry (a key or group:<id>) into `target` (null: loose), whose entries stand at `level`, before `before`
- * there or last. */
 function move(
 	tree: Node[],
 	company: Company,
@@ -608,9 +608,9 @@ function move(
 		const id = item.slice(APP_GROUP_KEY_PREFIX.length);
 		const found = findGroup(tree, id);
 		if (!found) throw new CloudToolRefusal(`No group ${id}; organize_apps list shows the groups`);
-		if (target && (target === found.group || allGroups(found.group.items).some((inner) => inner.group === target)))
+		if (target && (target === found.group || containsGroup(found.group.items, target)))
 			throw new CloudToolRefusal("A group cannot go inside itself");
-		const depth = allGroups(found.group.items).length > 0 ? 2 : 1;
+		const depth = hasNestedGroup(found.group.items) ? 2 : 1;
 		if (level + depth > APP_GROUP_LEVELS) throw tooDeep();
 		node = found.group;
 	} else {
@@ -619,14 +619,19 @@ function move(
 		node = found?.node ?? { kind: "item", key: item, words: oneLine(company.titles.get(item) ?? "") };
 	}
 	if (before === item) throw new CloudToolRefusal("before must name another entry");
-	// Already in that group (or loose) with no place asked: it stays where it stands, as organize_sidebar's move does.
 	if (before === null && container.includes(node)) return;
-	// An entry the file does not list stands loose at the end. To put something last among the loose ones, or before one
-	// the file does not list, the unlisted ones are listed first, in the drawer's order.
-	if (!target && (before === null || (!container.some((other) => refOf(other) === before) && !findRef(tree, before))))
+	if (
+		!target &&
+		(before === null || (!container.some((other) => refOf(other) === before) && !findRef(tree, before)))
+	) {
+		const listed = new Set<string>();
+		collectItemKeys(tree, listed);
 		for (const key of company.have)
-			if (!findItem(tree, key) && key !== item)
+			if (!listed.has(key) && key !== item) {
 				tree.push({ kind: "item", key, words: oneLine(company.titles.get(key) ?? "") });
+				listed.add(key);
+			}
+	}
 	detach(tree, node);
 	if (before === null) {
 		container.push(node);
@@ -645,18 +650,49 @@ const tooDeep = () =>
 
 const refOf = (node: Node) => (node.kind === "group" ? `${APP_GROUP_KEY_PREFIX}${node.id}` : node.key);
 
-function allGroups(
-	items: Node[],
-	parent: Extract<Node, { kind: "group" }> | null = null,
-	level = 0,
-): { group: Extract<Node, { kind: "group" }>; parent: Extract<Node, { kind: "group" }> | null; level: number }[] {
-	return items.flatMap((node) =>
-		node.kind === "group" ? [{ group: node, parent, level }, ...allGroups(node.items, node, level + 1)] : [],
-	);
+function collectGroupIds(items: readonly Node[], out: Set<string>): void {
+	for (const node of items) {
+		if (node.kind === "group") {
+			out.add(node.id);
+			collectGroupIds(node.items, out);
+		}
+	}
 }
 
-function findGroup(tree: Node[], id: string) {
-	return allGroups(tree).find((found) => found.group.id === id) ?? null;
+function collectItemKeys(items: readonly Node[], out: Set<string>): void {
+	for (const node of items) {
+		if (node.kind === "item") out.add(node.key);
+		else collectItemKeys(node.items, out);
+	}
+}
+
+function containsGroup(items: readonly Node[], target: Extract<Node, { kind: "group" }>): boolean {
+	for (const node of items) {
+		if (node.kind === "group" && (node === target || containsGroup(node.items, target))) return true;
+	}
+	return false;
+}
+
+function hasNestedGroup(items: readonly Node[]): boolean {
+	for (const node of items) {
+		if (node.kind === "group") return true;
+	}
+	return false;
+}
+
+function findGroup(
+	items: Node[],
+	id: string,
+	parent: Extract<Node, { kind: "group" }> | null = null,
+	level = 0,
+): { group: Extract<Node, { kind: "group" }>; parent: Extract<Node, { kind: "group" }> | null; level: number } | null {
+	for (const node of items) {
+		if (node.kind !== "group") continue;
+		if (node.id === id) return { group: node, parent, level };
+		const inner = findGroup(node.items, id, node, level + 1);
+		if (inner) return inner;
+	}
+	return null;
 }
 
 function findItem(items: Node[], key: string): { node: Node; container: Node[] } | null {
@@ -685,7 +721,6 @@ function detach(items: Node[], node: Node): void {
 	for (const other of items) if (other.kind === "group") detach(other.items, node);
 }
 
-/** Takes out the apps whose folder is gone, as a change saves: what it took out. */
 function tidy(items: Node[], company: Company): string[] {
 	const taken: string[] = [];
 	for (let index = items.length - 1; index >= 0; index--) {
@@ -704,7 +739,6 @@ function tidy(items: Node[], company: Company): string[] {
 	return taken;
 }
 
-/** The layout as the parser compares it: keys and groups (with their colours) in order, and the retired ids. */
 const shape = (items: readonly AppGroupNode[] | Node[], retired: readonly string[]): string =>
 	JSON.stringify([walkShape(items as readonly AppGroupNode[]), retired]);
 const walkShape = (items: readonly AppGroupNode[]): unknown[] =>
@@ -712,9 +746,6 @@ const walkShape = (items: readonly AppGroupNode[]): unknown[] =>
 		node.kind === "group" ? [node.id, node.name, node.colour ?? null, walkShape(node.items)] : node.key,
 	);
 
-/** What `list` shows, one line an entry in the file's own form, two spaces a level: the drawer as the company has it,
- * every group (empty ones too, to be tidied) with how many posted apps it holds and its colour, and the loose entries the
- * file does not list after the rest; the keys the file lists that the company does not have. */
 function layout(
 	items: readonly Node[],
 	company: Company,
@@ -726,7 +757,6 @@ function layout(
 	let groups = 0;
 	const entry = (key: string, level: number) =>
 		`${"  ".repeat(level)}${key} ${oneLine(company.titles.get(key) ?? key)}${company.unposted.has(key) ? " (not posted)" : ""}${company.retired.has(key) ? " (retired by a member)" : ""}`;
-	/** Writes the nodes' lines; answers how many posted apps they hold. */
 	const walk = (nodes: readonly Node[], level: number): number => {
 		let apps = 0;
 		for (const node of nodes) {
@@ -763,47 +793,32 @@ function layout(
 	return { lines, looseApps, groups, missing };
 }
 
-/** One page of `list`: the lines from `cursor` on, as many as one tool result holds, and the cursor of the next page. */
 function listPage(items: readonly Node[], company: Company, cursor: number): string {
 	const { lines, looseApps, groups, missing } = layout(items, company);
 	const page = (count: number) =>
-		cloudToolJsonText({
-			schema: "qorpera.app-groups/v1",
-			action: "list",
-			file: APP_GROUPS_PATH,
-			groups,
-			looseApps,
-			...(cursor === 0 ? named("notInCompany", missing) : {}),
-			layout: lines.slice(cursor, cursor + count),
-			...(cursor + count < lines.length
-				? { cursor: cursor + count, next: "More lines: call list again with this cursor" }
-				: {}),
-		});
-	// The most lines that fit one tool result: a page too large for a tool's JSON at all does not fit either.
-	const fits = (count: number) => {
-		try {
-			return fitsOneResult(page(count));
-		} catch {
-			return false;
-		}
-	};
-	let low = Math.min(1, Math.max(0, lines.length - cursor));
-	let high = Math.max(0, lines.length - cursor);
-	while (low < high) {
-		const middle = Math.ceil((low + high) / 2);
-		if (fits(middle)) low = middle;
-		else high = middle - 1;
-	}
-	return page(low);
+		redactCloudWebhookSecrets(
+			cloudToolJsonText({
+				schema: "qorpera.app-groups/v1",
+				action: "list",
+				file: APP_GROUPS_PATH,
+				groups,
+				looseApps,
+				...(cursor === 0 ? named("notInCompany", missing) : {}),
+				layout: lines.slice(cursor, cursor + count),
+				...(cursor + count < lines.length
+					? { cursor: cursor + count, next: "More lines: call list again with this cursor" }
+					: {}),
+			}),
+		);
+	const total = Math.max(0, lines.length - cursor);
+	return fitListCount(total, page, fitsOneResult).text;
 }
 
-/** A title as one line of a list. */
 const oneLine = (text: string) => text.replace(/\s+/g, " ").trim();
 
 const looseCounts = (key: string, company: Company) =>
 	key.startsWith("app:") && !company.unposted.has(key) && !company.retired.has(key);
 
-/** At most this many keys a result names of a kind (tidied, not in the company); it says how many more. */
 const NAMED_MAX = 20;
 const named = (label: string, keys: readonly string[]) =>
 	keys.length === 0
@@ -813,7 +828,6 @@ const named = (label: string, keys: readonly string[]) =>
 				...(keys.length > NAMED_MAX ? { [`${label}More`]: keys.length - NAMED_MAX } : {}),
 			};
 
-/** The unit that saves the file: over the version read, as a new file, or with the apps folder when there is none. */
 function groupsUnit(text: string, entry: CloudCompanyFolderFileEntry | null, company: Company): CloudCompanyFolderUnit {
 	if (entry)
 		return {

@@ -14,6 +14,7 @@ import {
 	type SessionProvider,
 	type WebSessionModel,
 } from "../../cloud/session-model.ts";
+import type { HostedSession } from "../../cloud/types.ts";
 import { h, icon } from "../../ui/dom.ts";
 import { phrase, presentationLocale, t } from "../../ui/preferences.ts";
 import type { CompanyController } from "../company.ts";
@@ -38,7 +39,6 @@ export function effortName(effort: string): string {
 	return Object.hasOwn(EFFORT_NAMES, effort) ? t(EFFORT_NAMES[effort as keyof typeof EFFORT_NAMES]) : effort;
 }
 
-/** How much faster Fast runs each model, from the provider's model catalog. */
 const FAST_SPEEDS: Record<string, number> = {
 	"gpt-6.2-sol": 2,
 	"gpt-6-astra": 2,
@@ -48,15 +48,34 @@ const FAST_SPEEDS: Record<string, number> = {
 };
 const FAST_USES_MORE_OF_PLAN: ReadonlySet<string> = new Set(["gpt-6.2-sol", "gpt-6-astra", "gpt-6.1-sol"]);
 
-/** The caption under the Fast switch for the conversation's model: "1.5x
- * speed", or "1,5x hastighed" in Danish. */
+let cachedSpeedLocale: string | undefined;
+let cachedSpeedFormat: Intl.NumberFormat | undefined;
+
 function fastCaption(modelId: string | undefined): string {
 	const factor = modelId && Object.hasOwn(FAST_SPEEDS, modelId) ? FAST_SPEEDS[modelId] : undefined;
 	if (!factor) return t("Faster replies");
-	const speed = `${new Intl.NumberFormat(presentationLocale() === "da" ? "da-DK" : "en-GB").format(factor)}x`;
+	const locale = presentationLocale() === "da" ? "da-DK" : "en-GB";
+	if (cachedSpeedLocale !== locale || !cachedSpeedFormat) {
+		cachedSpeedLocale = locale;
+		cachedSpeedFormat = new Intl.NumberFormat(locale);
+	}
+	const speed = `${cachedSpeedFormat.format(factor)}x`;
 	return modelId !== undefined && FAST_USES_MORE_OF_PLAN.has(modelId)
 		? t("{speed} speed, uses more of your plan", { speed })
 		: t("{speed} speed", { speed });
+}
+
+interface ModelRenderSnapshot {
+	readonly canRead: boolean;
+	readonly observed: SessionModel | undefined;
+	readonly locked: boolean;
+	readonly group: boolean;
+	readonly requesting: boolean;
+	readonly pending: SessionModelSelection | undefined;
+	readonly sliding: number | undefined;
+	readonly listOpen: boolean;
+	readonly error: string;
+	readonly locale: string;
 }
 
 export class ComposerModels {
@@ -92,6 +111,11 @@ export class ComposerModels {
 	#started = false;
 	#locked = true;
 	#group = false;
+	#lastRender: ModelRenderSnapshot | undefined;
+	#sessionsRef: readonly HostedSession[] | undefined;
+	#hasSession = false;
+	#acceptedFor: SessionModel | undefined;
+	#acceptedCache: ReadonlySet<string> | undefined;
 
 	constructor(
 		company: CompanyController,
@@ -228,7 +252,8 @@ export class ComposerModels {
 		if (this.#signal.aborted) return;
 		this.#locked = locked;
 		this.#group = group;
-		this.button.hidden = !available || !this.#client;
+		const hideButton = !available || !this.#client;
+		if (this.button.hidden !== hideButton) this.button.hidden = hideButton;
 		const state = this.#company.store.get();
 		if (
 			!available ||
@@ -246,7 +271,6 @@ export class ComposerModels {
 			this.#error = "";
 		}
 		this.#render();
-		// Avoid re-entering the parent's initial render.
 		if (available && !state.accessLost && state.team?.capabilities.read && this.#client && !this.#started) {
 			this.#started = true;
 			queueMicrotask(() => void this.refresh());
@@ -290,11 +314,12 @@ export class ComposerModels {
 
 	#canRead(): boolean {
 		const state = this.#company.store.get();
-		return (
-			!state.accessLost &&
-			state.team?.capabilities.read === true &&
-			state.sessions.some((item) => item.sessionId === this.#sessionId)
-		);
+		if (state.accessLost || state.team?.capabilities.read !== true) return false;
+		if (this.#sessionsRef !== state.sessions) {
+			this.#sessionsRef = state.sessions;
+			this.#hasSession = state.sessions.some((item) => item.sessionId === this.#sessionId);
+		}
+		return this.#hasSession;
 	}
 
 	#provided(): SessionProvider {
@@ -302,12 +327,17 @@ export class ComposerModels {
 	}
 
 	#accepted(): ReadonlySet<string> {
-		if (this.#observed && this.#observed.reasoningEffort === undefined) return new Set([SESSION_MODEL_BEFORE_EFFORT]);
-		return new Set(this.#observed?.models ?? MODELS_BEFORE_LIST);
+		if (this.#acceptedCache !== undefined && this.#acceptedFor === this.#observed) return this.#acceptedCache;
+		const set =
+			this.#observed && this.#observed.reasoningEffort === undefined
+				? new Set([SESSION_MODEL_BEFORE_EFFORT])
+				: new Set(this.#observed?.models ?? MODELS_BEFORE_LIST);
+		this.#acceptedFor = this.#observed;
+		this.#acceptedCache = set;
+		return set;
 	}
 
-	#firstOf(provider: SessionProvider): string | undefined {
-		const accepted = this.#accepted();
+	#firstOf(provider: SessionProvider, accepted: ReadonlySet<string> = this.#accepted()): string | undefined {
 		return SESSION_MODELS.find((model) => model.provider === provider && accepted.has(model.id))?.id;
 	}
 
@@ -319,16 +349,17 @@ export class ComposerModels {
 		(usable.find((choice) => choice.getAttribute("aria-checked") === "true") ?? usable[0] ?? this.#pick).focus();
 	}
 
-	#nextProvider(from: SessionProvider): SessionProvider | undefined {
-		const offered = SESSION_PROVIDERS.filter((provider) => this.#firstOf(provider) !== undefined);
+	#nextProvider(from: SessionProvider, accepted: ReadonlySet<string> = this.#accepted()): SessionProvider | undefined {
+		const offered = SESSION_PROVIDERS.filter((provider) => this.#firstOf(provider, accepted) !== undefined);
 		const index = offered.indexOf(from);
 		if (index >= 0) return offered.length > 1 ? offered[(index + 1) % offered.length] : undefined;
 		return offered[0];
 	}
 
 	#switchProvider(): void {
-		const to = this.#nextProvider(this.#provided());
-		const first = to ? this.#firstOf(to) : undefined;
+		const accepted = this.#accepted();
+		const to = this.#nextProvider(this.#provided(), accepted);
+		const first = to ? this.#firstOf(to, accepted) : undefined;
 		if (first) void this.#save(this.#selection(first), this.#provider);
 	}
 
@@ -473,9 +504,26 @@ export class ComposerModels {
 	}
 
 	#render(): void {
+		const canRead = this.#canRead();
+		const requesting = Boolean(this.#request);
+		const locale = presentationLocale();
+		const prev = this.#lastRender;
+		if (
+			prev &&
+			prev.canRead === canRead &&
+			prev.observed === this.#observed &&
+			prev.locked === this.#locked &&
+			prev.group === this.#group &&
+			prev.requesting === requesting &&
+			prev.pending === this.#pending &&
+			prev.sliding === this.#sliding &&
+			prev.listOpen === this.#listOpen &&
+			prev.error === this.#error &&
+			prev.locale === locale
+		)
+			return;
 		const focused = this.el.contains(document.activeElement) ? document.activeElement : null;
 		const id = this.#observed?.modelId;
-		// A group chat with no model chosen runs each agent on its own model; nothing is ticked.
 		const name = id ? modelName(id) : this.#observed ? t("Each agent's own") : undefined;
 		const effortId = this.#observed?.reasoningEffort;
 		const effort = effortId && effortName(effortId);
@@ -483,7 +531,7 @@ export class ComposerModels {
 		const fast = tier === "fast";
 		const provided = this.#provided();
 		const summary = name && [name, effort, provided === "openai" && fast && t("Fast")].filter(Boolean).join(" · ");
-		this.button.disabled = this.#locked || !this.#canRead();
+		this.button.disabled = this.#locked || !canRead;
 		this.#label.textContent = this.pending
 			? this.#error
 				? t("Change unconfirmed")
@@ -498,7 +546,7 @@ export class ComposerModels {
 			"aria-label",
 			name && fast && provided === "openai" ? t("{model}, Fast", { model: described }) : described,
 		);
-		const unavailable = this.button.disabled || !this.#observed || Boolean(this.#request) || Boolean(this.#error);
+		const unavailable = this.button.disabled || !this.#observed || requesting || Boolean(this.#error);
 
 		this.#fast.hidden = tier === undefined || provided !== "openai";
 		this.#fast.setAttribute("aria-checked", String(fast));
@@ -511,7 +559,8 @@ export class ComposerModels {
 		this.#pick.setAttribute("aria-expanded", String(this.#listOpen));
 		this.#pick.setAttribute("aria-label", name ? t("Choose model ({name})", { name }) : t("Choose model"));
 
-		const other = this.#nextProvider(provided);
+		const accepted = this.#accepted();
+		const other = this.#nextProvider(provided, accepted);
 		const switchable = other !== undefined;
 		this.#provider.hidden = !switchable && provided === "openai";
 		this.#provider.disabled = unavailable || this.#provider.hidden || !switchable;
@@ -532,7 +581,6 @@ export class ComposerModels {
 		this.#providerMark.style.setProperty("mask-image", `url("${PROVIDER_MARKS[provided]}")`);
 		this.#providerMark.style.setProperty("-webkit-mask-image", `url("${PROVIDER_MARKS[provided]}")`);
 
-		const accepted = this.#accepted();
 		this.#list.hidden = !this.#listOpen;
 		for (const [index, choice] of this.#choices.entries()) {
 			const model = SESSION_MODELS[index]!;
@@ -581,11 +629,21 @@ export class ComposerModels {
 			.join(" ");
 		if (this.#scope.textContent !== scope) this.#scope.textContent = scope;
 		this.#status.textContent =
-			this.#error || (this.#request ? (this.#pending ? t("Saving model…") : t("Loading model…")) : "");
+			this.#error || (requesting ? (this.#pending ? t("Saving model…") : t("Loading model…")) : "");
 		this.#refresh.hidden = !this.#error;
-		this.#refresh.disabled = this.button.disabled || Boolean(this.#request);
-		// Disabling a focused choice blurs it in browsers. Keep Escape and arrow
-		// navigation inside the menu while the request is being confirmed.
+		this.#refresh.disabled = this.button.disabled || requesting;
+		this.#lastRender = {
+			canRead,
+			observed: this.#observed,
+			locked: this.#locked,
+			group: this.#group,
+			requesting,
+			pending: this.#pending,
+			sliding: this.#sliding,
+			listOpen: this.#listOpen,
+			error: this.#error,
+			locale,
+		};
 		if (focused instanceof HTMLElement && focused !== this.el && this.#unusable(focused)) {
 			if (this.#request) this.el.focus();
 			else this.focus();

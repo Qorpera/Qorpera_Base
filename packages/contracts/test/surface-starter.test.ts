@@ -63,7 +63,7 @@ describe("which page an interface gets", () => {
 		expect(surfaceStudioPage({ ...studio, archetype: "ops" })).toEqual({ page: null });
 	});
 
-	it("finds a model the way the page does: a .glb, or the first JSON file with a model group", () => {
+	it("finds a model in a .glb or any non-layout JSON file with an object model group", () => {
 		expect(surfaceFilesHaveModel({}, ["surfaces/x/model.GLB"])).toBe(true);
 		expect(surfaceFilesHaveModel({}, ["surfaces/x/photo.png"])).toBe(false);
 		expect(surfaceFilesHaveModel({ "surfaces/x/specs.json": '{"Geometry":{"kind":"device"}}' }, [])).toBe(true);
@@ -72,7 +72,8 @@ describe("which page an interface gets", () => {
 				{ "surfaces/x/a.json": '{"model":"box.glb"}', "surfaces/x/b.json": '{"model":{"kind":"device"}}' },
 				[],
 			),
-		).toBe(false);
+		).toBe(true);
+		expect(surfaceFilesHaveModel({ "surfaces/x/a.json": '{"model":"box.glb"}' }, [])).toBe(false);
 		expect(
 			surfaceFilesHaveModel(
 				{

@@ -16,28 +16,8 @@ import {
 } from "../bank-summary.ts";
 import type { CompanyController } from "../company.ts";
 
-/* The Bank page (app/bank-page.ts): the company's bank account, drawn from its bank summary (app/bank-summary.ts) as the
- * folder reader last read it. Three tabs. Overview: the saldo with what is disponibel and reserveret, the saldo over
- * time with what is expected ahead, and money in and out per month. Money in and Money out: the last month by category
- * as a ring and a list, each category opening to what it holds, and every month. Put in money tells the member how to
- * move their own money into the company, as a loan or as share capital; nothing here moves money.
- *
- * Connect the bank (an owner or admin, from the empty page, or Connect again when the bank paused sharing): the member
- * picks the bank, logs in at the bank itself with MitID, and comes back here, where the sign-in is finished. The vault
- * keeps the bank's session and the summary arrives in the folder a few minutes later.
- *
- * Until a bank is connected, the page is about getting the company one from inside Qorpera (Jonas, 10 November 2026:
- * most companies register and open their account here). The company's finance agent does the paperwork; the
- * Co-Founder only hires that agent. Four steps: a finance agent on the team, the company registered (CVR), a business
- * account opened, and the account connected here. The first is read from the team, the middle two from what the
- * finance agent keeps in the folder (app/bank-setup.ts), and the last is Connect the bank. Each step's button opens the
- * agent's thread with a message waiting in its composer; nothing is sent until the member sends it. A member who
- * already has an account connects it from the small "Already have a bank account?" in the page's corner. */
-
-/** What the page needs for the company's bank connection (cloud/connectors.ts). */
 export type BankConnectionClient = Pick<WebConnectors, "list" | "beginSignIn" | "finishSignIn">;
 
-/** The banks offered, as Enable Banking names them in Denmark. */
 const BANKS = [
 	"Danske Bank",
 	"Nordea",
@@ -49,7 +29,6 @@ const BANKS = [
 	"Lunar",
 ] as const;
 
-/** Why a bank sign-in did not finish, in the interface language. */
 function returnReason(reason: unknown): string {
 	switch (reason) {
 		case "declined":
@@ -78,8 +57,8 @@ function startReason(reason: unknown): string {
 	}
 }
 
-/** The bank's sign-in outcome the app took from the page hash, kept until the Bank page is drawn once. */
 let pendingReturn: HostedConnectorReturn | undefined;
+
 export function noteBankReturn(outcome: HostedConnectorReturn | undefined): void {
 	pendingReturn = outcome?.connector === "bank" ? outcome : undefined;
 }
@@ -87,7 +66,6 @@ export function noteBankReturn(outcome: HostedConnectorReturn | undefined): void
 type Tab = "overview" | "in" | "out";
 type Range = "quarter" | "year";
 
-/** The ring's colours, in the list's order: money in greens and blues, money out reds first. */
 const IN_COLOURS = ["#00c878", "#2f80ed", "#00bfb3", "#f59e0b", "#7868d7", "#87674c", "#b3afaa"];
 const OUT_COLOURS = ["#f26b5e", "#f59e0b", "#3d86df", "#b45cf0", "#00bfb3", "#87674c", "#7868d7", "#b3afaa"];
 const CHART_WIDTH = 812;
@@ -96,18 +74,13 @@ const CHART_TOP = 18;
 const CHART_BOTTOM = 204;
 
 const kroner = new Intl.NumberFormat("da-DK", { maximumFractionDigits: 0 });
+const kronerExact = new Intl.NumberFormat("da-DK", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const money = (amount: number) => t("{amount} kr", { amount: kroner.format(Math.round(amount)) });
-/** An amount to the øre, as a transfer needs it: øre shown only when there are any. */
 const exactMoney = (amount: number) =>
 	t("{amount} kr", {
-		amount: new Intl.NumberFormat("da-DK", {
-			minimumFractionDigits: Number.isInteger(amount) ? 0 : 2,
-			maximumFractionDigits: 2,
-		}).format(amount),
+		amount: (Number.isInteger(amount) ? kroner : kronerExact).format(amount),
 	});
 
-/** An amount the member wrote, the Danish way: dots between thousands, a comma before at most two øre ("50.000",
- * "1.250,50", "100,5"). Anything else, "100.50" included, is null rather than read as something else. */
 export function parseKroner(value: string): number | null {
 	const match = /^(\d{1,3}(?:\.\d{3})+|\d+)(?:,(\d{1,2}))?$/.exec(value.replace(/\s/g, ""));
 	if (!match) return null;
@@ -117,7 +90,6 @@ export function parseKroner(value: string): number | null {
 	return Number.isFinite(amount) && amount > 0 && amount < 1e12 ? amount : null;
 }
 
-/** The step between the saldo axis's lines: a round number that gives at most six of them, whatever the range. */
 function axisStep(range: number): number {
 	const raw = range / 5;
 	if (!(raw > 0)) return 1;
@@ -131,12 +103,27 @@ function day(value: string): Date {
 
 // WHY: Cache Intl.DateTimeFormat instances per locale so chart pointermove and month labels avoid repeated formatter allocations.
 const dateFormatters = new Map<string, Intl.DateTimeFormat>();
+const compactFormatters = new Map<string, Intl.NumberFormat>();
 
 function cachedDateFormatter(key: string, create: () => Intl.DateTimeFormat): Intl.DateTimeFormat {
 	let formatter = dateFormatters.get(key);
 	if (!formatter) {
 		formatter = create();
 		dateFormatters.set(key, formatter);
+	}
+	return formatter;
+}
+
+function cachedCompactFormatter(locale: string, decimals: number): Intl.NumberFormat {
+	const key = `${locale}:${decimals}`;
+	let formatter = compactFormatters.get(key);
+	if (!formatter) {
+		formatter = new Intl.NumberFormat(locale, {
+			notation: "compact",
+			minimumFractionDigits: 0,
+			maximumFractionDigits: decimals,
+		});
+		compactFormatters.set(key, formatter);
 	}
 	return formatter;
 }
@@ -157,6 +144,14 @@ function monthName(value: string, style: "long" | "short"): string {
 	).format(day(`${value}-15`));
 }
 
+function updatedDate(iso: string): string {
+	const locale = presentationLocale();
+	return cachedDateFormatter(
+		`${locale}:updated`,
+		() => new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" }),
+	).format(new Date(iso));
+}
+
 function rhythmLabel(rhythm: BankRhythm): string {
 	const labels: Record<BankRhythm, () => string> = {
 		once: () => t("Once"),
@@ -172,8 +167,6 @@ function rhythmLabel(rhythm: BankRhythm): string {
 	return labels[rhythm]();
 }
 
-/** The saldo smoothed for drawing: each point the weighted mean of its neighbours (1, 2, 3, 2, 1). The hover still
- * shows the saldo the bank gave for that day. */
 function smoothed(points: readonly BankPoint[]): number[] {
 	const weights = [1, 2, 3, 2, 1];
 	return points.map((_, index) => {
@@ -189,7 +182,6 @@ function smoothed(points: readonly BankPoint[]): number[] {
 	});
 }
 
-/** A smooth line through `points` (Catmull-Rom as cubic Béziers). */
 function curve(points: readonly (readonly [number, number])[]): string {
 	const first = points[0];
 	if (!first) return "";
@@ -215,12 +207,13 @@ function svg<K extends keyof SVGElementTagNameMap>(tag: K, attrs: Record<string,
 
 class BankView {
 	readonly el = h("section", { class: "page bank" });
-	readonly #company: CompanyController;
+	readonly company: CompanyController;
+	readonly #container: HTMLElement;
+	#disposed = false;
 	#text: string | undefined;
 	#summary: BankSummary | null = null;
 	#setupText: string | undefined;
 	#setup: BankSetup | null = null;
-	/** A thread is being opened from a setup step: its buttons wait. */
 	#opening = false;
 	#tab: Tab = "overview";
 	#range: Range = "year";
@@ -230,44 +223,67 @@ class BankView {
 	#categoriesShown = true;
 	#monthsShown = true;
 	#dialog: SurfaceDialog | null = null;
-	/** The company closed: the dialog goes with it. */
 	readonly #closed = () => this.dispose();
-	/** The line under the saldo that names the day the pointer is on. */
 	#hoverLine: HTMLElement | null = null;
-	readonly #connection: BankConnectionClient | undefined;
+	#hoverRaf: number | null = null;
+	#drawScope: AbortController | null = null;
+	#connection: BankConnectionClient | undefined;
 	readonly #navigate: (url: string) => void;
 	readonly #lifetime = new AbortController();
-	/** The company's bank connection: undefined until read (or with no client), null when there is none. */
+	#readSeq = 0;
+	#connectionReadStarted = false;
 	#bank: HostedConnectorConnection | null | undefined;
-	/** The last read of the connection failed: the page says so and offers to read it again. */
 	#bankUnread = false;
-	/** A sign-in that came back is being finished. */
 	#finishing = false;
-	/** What the last connect did, said under the page's heading. */
 	#note: { tone: "ok" | "error"; text: string } | undefined;
 
-	constructor(company: CompanyController, options: BankPageOptions = {}) {
-		this.#company = company;
+	constructor(container: HTMLElement, company: CompanyController, options: BankPageOptions = {}) {
+		this.#container = container;
+		this.company = company;
 		this.#connection = options.connection?.();
 		this.#navigate = options.navigate ?? ((url) => location.assign(url));
 		company.signal.addEventListener("abort", this.#closed, { once: true });
-		const outcome = pendingReturn;
-		pendingReturn = undefined;
-		if (outcome && this.#connection) void this.#finish(outcome);
-		else void this.#readConnection();
+		if (company.signal.aborted) {
+			this.dispose();
+		}
 	}
 
-	/** Whether the member may connect the company's bank (owner or admin; the kernel enforces the same rule). */
+	get disposed(): boolean {
+		return this.#disposed;
+	}
+
+	#isActive(): boolean {
+		return !this.#disposed && !this.#lifetime.signal.aborted && !this.company.signal.aborted;
+	}
+
+	#cancelHoverRaf(): void {
+		if (this.#hoverRaf !== null) {
+			cancelAnimationFrame(this.#hoverRaf);
+			this.#hoverRaf = null;
+		}
+	}
+
+	tryConsumePendingReturn(): boolean {
+		if (!this.#isActive() || !pendingReturn || !this.#connection || this.#finishing) return false;
+		if (pendingReturn.signIn.companyId.toLowerCase() !== this.company.profile.profileId.toLowerCase()) return false;
+		const outcome = pendingReturn;
+		pendingReturn = undefined;
+		void this.#finish(outcome);
+		return true;
+	}
+
 	#canConnect(): boolean {
-		const role = this.#company.store.get().team?.role;
+		const role = this.company.store.get().team?.role;
 		return this.#connection !== undefined && (role === "owner" || role === "admin");
 	}
 
 	async #readConnection(): Promise<void> {
-		if (!this.#connection) return;
+		const client = this.#connection;
+		if (!client || !this.#isActive()) return;
+		const seq = ++this.#readSeq;
 		try {
-			const connections = await this.#connection.list(this.#lifetime.signal);
-			if (this.#lifetime.signal.aborted) return;
+			const connections = await client.list(this.#lifetime.signal);
+			if (!this.#isActive() || seq !== this.#readSeq) return;
 			this.#bank =
 				connections
 					.filter(
@@ -276,15 +292,13 @@ class BankView {
 					.sort((left, right) => right.version - left.version)[0] ?? null;
 			this.#bankUnread = false;
 		} catch {
-			if (this.#lifetime.signal.aborted) return;
+			if (!this.#isActive() || seq !== this.#readSeq) return;
 			this.#bank = undefined;
 			this.#bankUnread = true;
 		}
 		this.#redraw();
 	}
 
-	/** What the page says about the bank connection beside its numbers or its empty state: a sign-in being finished,
-	 * how the last one went, or a connection that could not be read, with Try again. */
 	#connectionLines(): HTMLElement[] {
 		const lines: HTMLElement[] = [];
 		if (this.#finishing)
@@ -316,10 +330,10 @@ class BankView {
 		return lines;
 	}
 
-	/** The bank sent the member back: the vault seals the session only for this tab's proof. */
 	async #finish(outcome: HostedConnectorReturn): Promise<void> {
 		const client = this.#connection;
-		if (!client) return;
+		if (!client || !this.#isActive()) return;
+		if (outcome.signIn.companyId.toLowerCase() !== this.company.profile.profileId.toLowerCase()) return;
 		if (outcome.connection === "failed") {
 			this.#note = { tone: "error", text: `${t("The bank was not connected.")} ${returnReason(outcome.reason)}` };
 			await this.#readConnection();
@@ -329,31 +343,38 @@ class BankView {
 		this.#redraw();
 		try {
 			await client.finishSignIn(outcome, this.#lifetime.signal);
-			if (this.#lifetime.signal.aborted) return;
+			if (!this.#isActive()) return;
 			this.#note = { tone: "ok", text: t("The bank is connected. Its numbers arrive here within a few minutes.") };
 		} catch (error) {
-			if (this.#lifetime.signal.aborted) return;
+			if (!this.#isActive()) return;
 			const reason = (error as { reason?: unknown } | undefined)?.reason;
 			this.#note = { tone: "error", text: `${t("The bank was not connected.")} ${returnReason(reason)}` };
 		} finally {
 			this.#finishing = false;
 		}
+		if (!this.#isActive()) return;
 		await this.#readConnection();
 	}
 
-	/** Draws the summary when its text, the language or the company's state it shows changed. */
-	update(text: string | undefined, setupText: string | undefined, loading: boolean): void {
-		// The connect controls depend on the member's role, so a role change draws the page again; the setup steps
-		// name the Co-Founder and the finance agent, and offer to write to them.
-		// The setup file names the finance agent, so it is read before the agent is looked up.
+	update(text: string | undefined, setupText: string | undefined, loading: boolean, options?: BankPageOptions): void {
+		if (!this.#isActive()) return;
+		if (!this.#connection && options?.connection) {
+			this.#connection = options.connection();
+		}
+		if (this.tryConsumePendingReturn()) {
+			this.#connectionReadStarted = true;
+		} else if (this.#connection && !this.#connectionReadStarted) {
+			this.#connectionReadStarted = true;
+			void this.#readConnection();
+		}
 		if (setupText !== this.#setupText) {
 			this.#setupText = setupText;
 			this.#setup = parseBankSetup(setupText);
 		}
-		const state = this.#company.store.get();
+		const state = this.company.store.get();
 		const role = state.team?.role ?? null;
 		const finance = this.#financeAgent();
-		const cofounder = this.#company.staffById(this.#company.cofounderId());
+		const cofounder = this.company.staffById(this.company.cofounderId());
 		const team = [
 			finance?.id,
 			finance?.displayName,
@@ -373,17 +394,28 @@ class BankView {
 	}
 
 	dispose(): void {
-		this.#company.signal.removeEventListener("abort", this.#closed);
+		if (this.#disposed) return;
+		this.#disposed = true;
+		this.#cancelHoverRaf();
+		this.#drawScope?.abort();
+		this.#drawScope = null;
+		this.company.signal.removeEventListener("abort", this.#closed);
 		this.#lifetime.abort();
 		this.#dialog?.close(false);
+		this.#dialog = null;
+		if (views.get(this.#container) === this) views.delete(this.#container);
 	}
 
 	#redraw(): void {
-		if (this.#lifetime.signal.aborted) return;
+		if (!this.#isActive()) return;
 		this.#draw(this.el.dataset.loading === "true");
 	}
 
 	#draw(loading: boolean): void {
+		if (!this.#isActive()) return;
+		this.#cancelHoverRaf();
+		this.#drawScope?.abort();
+		this.#drawScope = new AbortController();
 		this.el.dataset.loading = String(loading);
 		if (loading) {
 			replace(this.el, h("div", { class: "bank-waiting" }, spinner(t("Opening company"))));
@@ -422,7 +454,6 @@ class BankView {
 				),
 			),
 		);
-		// A redraw of the same tab keeps where the page was scrolled to and the control that had the focus.
 		const scrolled = this.el.querySelector<HTMLElement>(".bank-scroll");
 		const keep = scrolled !== null && scrolled.dataset.tab === this.#tab ? scrolled.scrollTop : 0;
 		const active = document.activeElement;
@@ -473,10 +504,8 @@ class BankView {
 		return this.#setupPage(note);
 	}
 
-	/** The company's finance agent: the active agent the setup file names (by its shown name, any case), else the first
-	 * active agent hired from the finance template. Agents hired through the company folder carry no template. */
 	#financeAgent(): HostedStaffAgent | undefined {
-		const active = this.#company.store.get().staff.filter((agent) => agent.employmentStatus === "active");
+		const active = this.company.store.get().staff.filter((agent) => agent.employmentStatus === "active");
 		const named = this.#setup?.agent?.toLocaleLowerCase();
 		return (
 			(named ? active.find((agent) => agent.displayName.trim().toLocaleLowerCase() === named) : undefined) ??
@@ -486,12 +515,10 @@ class BankView {
 		);
 	}
 
-	/** No bank yet: the way to one from inside Qorpera, done by the company's finance agent. */
 	#setupPage(note: HTMLElement[]): HTMLElement {
-		const state = this.#company.store.get();
+		const state = this.company.store.get();
 		const finance = this.#financeAgent();
-		const cofounder = this.#company.staffById(this.#company.cofounderId());
-		// A Co-Founder still called Co-Founder reads as "the Co-Founder"; one the company named goes by its name.
+		const cofounder = this.company.staffById(this.company.cofounderId());
 		const cofounderName =
 			cofounder && cofounder.displayName.trim().toLowerCase() !== "co-founder" ? cofounder.displayName : undefined;
 		const setup = this.#setup;
@@ -499,7 +526,6 @@ class BankView {
 		const agentName = finance?.displayName ?? setup?.agent ?? t("The finance agent");
 		const companyDone = setup?.company.status === "done";
 		const accountDone = setup?.account.status === "done";
-		// Only the finance owner keeps the setup file, so a file at all means one is on the team.
 		const hired = finance !== undefined || setup !== null;
 		const done = [hired, companyDone, accountDone, false];
 		const here = done.indexOf(false);
@@ -612,8 +638,6 @@ class BankView {
 				result: "",
 			},
 		];
-		// The finance agent's own figure; an acorn in colour for an owner the team list doesn't show by that name, and a
-		// grey one waiting to be hired.
 		const figure = finance
 			? agentFigure(finance, finance.displayName, { size: 76, className: "bank-setup-figure" })
 			: hired
@@ -696,11 +720,9 @@ class BankView {
 		);
 	}
 
-	/** Opens the agent's thread, with `text` waiting in its composer when it isn't there already. Nothing is sent. If
-	 * the member has moved on by the time the thread is ready, the text still waits, but the page stays where they are. */
 	async #talk(agent: HostedStaffAgent, text: string | undefined): Promise<void> {
-		if (this.#opening) return;
-		const company = this.#company;
+		if (this.#opening || !this.#isActive()) return;
+		const company = this.company;
 		const profileId = company.profile.profileId;
 		const from = location.hash;
 		const isCofounder = agent.id === company.cofounderId();
@@ -714,13 +736,13 @@ class BankView {
 				if (!opened.sessionId) throw new Error(opened.reason ?? t("The Co-Founder's thread can't be opened here."));
 				sessionId = opened.sessionId;
 			} else sessionId = await company.openStaffConversation(agent);
-			if (this.#lifetime.signal.aborted) return;
+			if (!this.#isActive()) return;
 			if (text && !(company.conversation(sessionId).get().draft ?? "").includes(text))
 				company.addToDraft(sessionId, { text, quotes: [] });
 			if (location.hash === from)
 				location.hash = isCofounder ? `#/c/${profileId}` : `#/c/${profileId}/staff/${agent.id}`;
 		} catch (error) {
-			if (this.#lifetime.signal.aborted) return;
+			if (!this.#isActive()) return;
 			this.#note = {
 				tone: "error",
 				text: error instanceof Error && error.message ? error.message : t("The thread could not be opened."),
@@ -728,7 +750,7 @@ class BankView {
 		} finally {
 			this.#opening = false;
 		}
-		this.#redraw();
+		if (this.#isActive()) this.#redraw();
 	}
 
 	#paused(summary: BankSummary): HTMLElement {
@@ -742,7 +764,6 @@ class BankView {
 			),
 			" ",
 			h("span", null, t("Banks ask again every 180 days. It takes half a minute with MitID.")),
-			// Connecting again replaces the connection the company has, so it waits until that one is read.
 			this.#canConnect() && this.#bank
 				? h(
 						"button",
@@ -757,33 +778,27 @@ class BankView {
 		);
 	}
 
-	/** Connect the bank: which bank, then where the member logs in, then the bank's own page. */
 	#openConnect(existingSecretId: string | undefined, bank: string | undefined): void {
 		const client = this.#connection;
-		if (!client) return;
+		if (!client || !this.#isActive()) return;
 		this.#dialog?.close(false);
 		let chosen: string = BANKS.find((name) => name === bank) ?? "Danske Bank";
 		let personal = false;
 		let step = 1;
 		let starting = false;
 		let failedMessage: string | null = null;
-		// The sign-in this dialog starts: closing the dialog (or leaving the page, which closes it) ends it, so a late
-		// answer never sends the member to the bank.
 		const attempt = new AbortController();
-		const gone = new MutationObserver(() => {
-			if (!this.el.isConnected) dialog.close(false);
-		});
 		const dialog = new SurfaceDialog(t("Connect the company's bank"), "bank-connect-dialog", () => {
 			attempt.abort();
-			gone.disconnect();
 			if (this.#dialog === dialog) this.#dialog = null;
 		});
 		this.#dialog = dialog;
 		const start = async () => {
+			if (!this.#isActive()) return;
 			starting = true;
 			failedMessage = null;
 			draw();
-			const scope = createAbortScope([this.#lifetime.signal, attempt.signal]);
+			const scope = createAbortScope([this.#lifetime.signal, this.company.signal, attempt.signal]);
 			const signal = scope.signal;
 			try {
 				const url = await client.beginSignIn("bank", existingSecretId, signal, {
@@ -791,10 +806,10 @@ class BankView {
 					country: "DK",
 					psuType: personal ? "personal" : "business",
 				});
-				if (signal.aborted) return;
+				if (signal.aborted || !this.#isActive()) return;
 				this.#navigate(url);
 			} catch (error) {
-				if (signal.aborted) return;
+				if (signal.aborted || !this.#isActive()) return;
 				starting = false;
 				failedMessage = startReason((error as { reason?: unknown } | undefined)?.reason);
 				draw();
@@ -904,15 +919,12 @@ class BankView {
 		};
 		draw();
 		dialog.open();
-		gone.observe(document.body, { childList: true, subtree: true });
 	}
 
 	#overview(summary: BankSummary): HTMLElement {
 		const hoverLine = h("span", { class: "bank-hover" }, this.#hoverText(summary));
 		this.#hoverLine = hoverLine;
-		const updated = new Intl.DateTimeFormat(presentationLocale(), { dateStyle: "medium", timeStyle: "short" }).format(
-			new Date(summary.updatedAt),
-		);
+		const updated = updatedDate(summary.updatedAt);
 		return h(
 			"div",
 			{ class: "bank-overview" },
@@ -973,7 +985,6 @@ class BankView {
 		);
 	}
 
-	/** The points the chart draws for the chosen range: the history, then what is expected. */
 	#points(summary: BankSummary): { points: BankPoint[]; today: number; expected: Set<number> } {
 		const last = summary.history[summary.history.length - 1];
 		const days = this.#range === "year" ? 365 : 91;
@@ -1009,7 +1020,6 @@ class BankView {
 		const drawn = smoothed(points);
 		const least = Math.min(...drawn);
 		const most = Math.max(...drawn);
-		// Never less than a krone apart, so the lines' names, whole kroner at the finest, always differ.
 		const step = Math.max(1, axisStep(most - least || Math.abs(most) || 1));
 		const low = Math.floor(least / step) * step;
 		const high = Math.max(low + step, Math.ceil(most / step) * step);
@@ -1036,14 +1046,9 @@ class BankView {
 		const plot = h("div", { class: "bank-chart-plot" });
 		const labels: HTMLElement[] = [];
 		const values = Array.from({ length: Math.round((high - low) / step) + 1 }, (_, line) => low + line * step);
-		// Short labels (300K, 1,5M), with as many decimals as the step needs; if two still read the same, whole kroner.
 		const unit = [1e12, 1e9, 1e6, 1e3].find((each) => Math.max(Math.abs(low), Math.abs(high)) >= each) ?? 1;
 		const decimals = Math.min(3, Math.max(0, Math.ceil(Math.log10(unit / step))));
-		const compact = new Intl.NumberFormat(presentationLocale(), {
-			notation: "compact",
-			minimumFractionDigits: 0,
-			maximumFractionDigits: decimals,
-		});
+		const compact = cachedCompactFormatter(presentationLocale(), decimals);
 		let names = values.map((value) => compact.format(value));
 		if (new Set(names).size !== names.length) names = values.map((value) => kroner.format(value));
 		values.forEach((value, index) => {
@@ -1067,7 +1072,6 @@ class BankView {
 			cursor,
 			dot,
 		);
-		// The pointer moves only the cursor, the dot and the line that names the day; nothing else is drawn again.
 		const place = () => {
 			const shown = this.#hover >= 0 && this.#hover < xy.length ? this.#hover : today;
 			const at = xy[shown];
@@ -1097,16 +1101,37 @@ class BankView {
 		});
 		plot.prepend(chart);
 		wrap.append(plot, ...labels);
+		let cachedBox: DOMRect | null = null;
+		let pendingClientX = 0;
+		const signal = this.#drawScope?.signal;
+		window.addEventListener(
+			"resize",
+			() => {
+				cachedBox = null;
+			},
+			signal ? { signal } : undefined,
+		);
+		wrap.addEventListener("pointerenter", () => {
+			cachedBox = chart.getBoundingClientRect();
+		});
 		wrap.addEventListener("pointermove", (event) => {
-			const box = chart.getBoundingClientRect();
-			if (box.width <= 0) return;
-			const index = Math.round(((event.clientX - box.left) / box.width) * (points.length - 1));
-			const next = Math.max(0, Math.min(points.length - 1, index));
-			if (next === this.#hover) return;
-			this.#hover = next;
-			place();
+			pendingClientX = event.clientX;
+			if (this.#hoverRaf !== null) return;
+			this.#hoverRaf = requestAnimationFrame(() => {
+				this.#hoverRaf = null;
+				if (!this.#isActive() || !chart.isConnected) return;
+				cachedBox ??= chart.getBoundingClientRect();
+				if (cachedBox.width <= 0) return;
+				const index = Math.round(((pendingClientX - cachedBox.left) / cachedBox.width) * (points.length - 1));
+				const next = Math.max(0, Math.min(points.length - 1, index));
+				if (next === this.#hover) return;
+				this.#hover = next;
+				place();
+			});
 		});
 		wrap.addEventListener("pointerleave", () => {
+			this.#cancelHoverRaf();
+			cachedBox = null;
 			if (this.#hover === -1) return;
 			this.#hover = -1;
 			place();
@@ -1276,7 +1301,6 @@ class BankView {
 		});
 		const holeName = h("span");
 		const holeAmount = h("strong");
-		// Pointing at a category tints the others and names it in the ring; nothing else is drawn again.
 		const paint = () => {
 			let at = 0;
 			const stops: string[] = [];
@@ -1402,22 +1426,17 @@ class BankView {
 	}
 
 	#openPut(summary: BankSummary): void {
+		if (!this.#isActive()) return;
 		this.#dialog?.close(false);
-		const state = this.#company.store.get();
+		const state = this.company.store.get();
 		const cofounder =
-			state.staff.find((agent) => agent.id === this.#company.cofounderId())?.displayName ?? t("the Co-Founder");
-		const member = state.team?.members.find((each) => each.userId === this.#company.userId)?.displayName ?? "";
+			state.staff.find((agent) => agent.id === this.company.cofounderId())?.displayName ?? t("the Co-Founder");
+		const member = state.team?.members.find((each) => each.userId === this.company.userId)?.displayName ?? "";
 		let kind: "loan" | "shares" = "loan";
 		let amount = "";
 		let step = 1;
 		let wrong = false;
-		// The dialog shows the company's account: it goes when the page does (another page, the company closed, access
-		// lost), not only when it is closed.
-		const gone = new MutationObserver(() => {
-			if (!this.el.isConnected) dialog.close(false);
-		});
 		const dialog = new SurfaceDialog(t("Put in money"), "bank-put-dialog", () => {
-			gone.disconnect();
 			if (this.#dialog === dialog) this.#dialog = null;
 		});
 		this.#dialog = dialog;
@@ -1435,9 +1454,13 @@ class BankView {
 						class: "btn btn-small",
 						onclick: (event: MouseEvent) => {
 							const target = event.currentTarget;
-							void navigator.clipboard?.writeText(value).then(() => {
-								if (target instanceof HTMLButtonElement) target.textContent = t("Copied");
-							});
+							void navigator.clipboard?.writeText(value).then(
+								() => {
+									if (target instanceof HTMLButtonElement && target.isConnected)
+										target.textContent = t("Copied");
+								},
+								() => {},
+							);
 						},
 					},
 					t("Copy"),
@@ -1596,27 +1619,29 @@ class BankView {
 		};
 		draw();
 		dialog.open();
-		gone.observe(document.body, { childList: true, subtree: true });
 	}
 }
 
 const views = new WeakMap<HTMLElement, BankView>();
 
-/** Draws the Bank page into `container`, keeping what the member chose (the tab, the range, an open category) across
- * redraws of the same page. */
 export interface BankPageOptions {
-	/** The company's connections, for Connect the bank; without it the page only draws the summary. */
 	readonly connection?: () => BankConnectionClient;
-	/** Where the bank's sign-in page is opened; the browser's location by default. */
 	readonly navigate?: (url: string) => void;
+}
+
+export function disposeBank(container: HTMLElement): void {
+	const view = views.get(container);
+	if (!view) return;
+	views.delete(container);
+	view.dispose();
 }
 
 export function renderBank(container: HTMLElement, company: CompanyController, options: BankPageOptions = {}): void {
 	const state = company.store.get();
 	let view = views.get(container);
-	if (!view || view.el.parentElement !== container) {
+	if (!view || view.el.parentElement !== container || view.company !== company || view.disposed) {
 		view?.dispose();
-		view = new BankView(company, options);
+		view = new BankView(container, company, options);
 		views.set(container, view);
 		replace(container, view.el);
 	}
@@ -1624,5 +1649,6 @@ export function renderBank(container: HTMLElement, company: CompanyController, o
 		state.interfaceFolder?.files.get(BANK_SUMMARY_PATH),
 		state.interfaceFolder?.files.get(BANK_SETUP_PATH),
 		state.interfaceFolder === undefined,
+		options,
 	);
 }

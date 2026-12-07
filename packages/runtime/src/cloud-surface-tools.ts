@@ -7,6 +7,7 @@ import {
 	isSurfaceSupersedeKey,
 	isUuid,
 	type JsonValue,
+	normalizeStudioFolderRoot,
 	normalizeSurfaceRepositorySubpath,
 	parseBoundedText,
 	parseClosedRecord,
@@ -92,6 +93,9 @@ import {
 	relayControlRefusal,
 } from "./cloud-native-tool-boundary.ts";
 import { mergeFolderPatchOps, type SurfaceSessionOpenChange } from "./cloud-surface-preview-overlay.ts";
+import { applyStudioJsonMerge } from "./cloud-surface-shared.ts";
+
+const RESERVED_SURFACE_FOLDER_ROOTS = new Set(["qorperaos", "hooks", "digital-post", "bank", "members", "code"]);
 
 const GIT_SHA = /^[0-9a-f]{40}$/;
 const OPS_ACTION_KIND_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,79}$/;
@@ -1281,11 +1285,40 @@ export function createCodingRecordChangeTool(
 	const openChanges = (options.openChanges ?? [])
 		.filter((item) => item.kind === "git_range")
 		.sort((a, b) => a.seq - b.seq || a.changeId.localeCompare(b.changeId));
-	const openById = new Map(openChanges.map((item) => [item.changeId, item]));
-	const tipChange = openChanges.length > 0 ? openChanges[openChanges.length - 1]! : null;
+	const trackedById = new Map<
+		string,
+		{
+			readonly changeId: string;
+			seq: number;
+			parentSha: string | null;
+			headSha: string | null;
+			optionGroupKey: string | null;
+		}
+	>(
+		openChanges.map((item) => [
+			item.changeId,
+			{
+				changeId: item.changeId,
+				seq: item.seq,
+				parentSha: item.parentSha,
+				headSha: item.headSha,
+				optionGroupKey: item.optionGroupKey ?? null,
+			},
+		]),
+	);
+	const getTipChange = () => {
+		let tip: { readonly changeId: string; readonly seq: number } | null = null;
+		for (const item of trackedById.values()) {
+			if (!tip || item.seq > tip.seq || (item.seq === tip.seq && item.changeId.localeCompare(tip.changeId) > 0)) {
+				tip = item;
+			}
+		}
+		return tip;
+	};
 	const replyChangeId = options.replyChangeId?.trim() || null;
 	const isInternalReconciliation = options.isInternalReconciliation === true;
 	const updatedInTurn = new Set<string>();
+	const stagedInTurnIds = new Set<string>();
 	return {
 		name: "coding_record_change",
 		source: "worker",
@@ -1398,22 +1431,39 @@ export function createCodingRecordChangeTool(
 			}
 			const createNew = parseBooleanArg(raw.createNew, "createNew", false);
 			const rebase = parseBooleanArg(raw.rebase, "rebase", false);
-			const targetChangeId = resolveFollowUpTargetChangeId({
-				explicitChangeId,
-				createNew,
-				optionGroup: groupArgs.optionGroup ?? null,
-				openChanges,
-				replyChangeId,
-				updatedInTurn,
-				isInternalReconciliation,
-				explicitParentSha: parentSha ?? null,
-				tipOnly: true,
-			});
+			let targetChangeId: string | null;
+			if (explicitChangeId && stagedInTurnIds.has(explicitChangeId)) {
+				if (createNew) {
+					throw new CloudToolArgumentRefusal(
+						"Pass either changeId to update an existing change in place or createNew: true to add a separate new change, not both.",
+					);
+				}
+				const existing = trackedById.get(explicitChangeId);
+				if (groupArgs.optionGroup && existing && existing.optionGroupKey !== groupArgs.optionGroup) {
+					throw new CloudToolArgumentRefusal(
+						"Cannot change optionGroup when updating an existing change; omit changeId or pass createNew: true to stage an option in a different group.",
+					);
+				}
+				targetChangeId = explicitChangeId;
+			} else {
+				targetChangeId = resolveFollowUpTargetChangeId({
+					explicitChangeId,
+					createNew,
+					optionGroup: groupArgs.optionGroup ?? null,
+					openChanges,
+					replyChangeId,
+					updatedInTurn,
+					isInternalReconciliation,
+					explicitParentSha: parentSha ?? null,
+					tipOnly: true,
+				});
+			}
 			if (rebase && !targetChangeId) {
 				throw new CloudToolArgumentRefusal("rebase can only be used when updating an existing open change");
 			}
 			if (targetChangeId) {
-				const target = openById.get(targetChangeId);
+				const target = trackedById.get(targetChangeId);
+				const tipChange = getTipChange();
 				const isNonTip = Boolean(tipChange && targetChangeId !== tipChange.changeId);
 				if (isNonTip) {
 					if (parentSha === undefined) {
@@ -1458,8 +1508,24 @@ export function createCodingRecordChangeTool(
 			} catch (error) {
 				relayControlRefusal(error);
 			}
+			stagedInTurnIds.add(result.changeId);
 			if (parsed.changeId) {
 				updatedInTurn.add(parsed.changeId);
+			}
+			const existing = trackedById.get(result.changeId);
+			if (existing) {
+				existing.seq = result.seq;
+				if (parsed.parentSha !== undefined) existing.parentSha = parsed.parentSha;
+				existing.headSha = parsed.commitSha;
+				if (parsed.optionGroup !== undefined) existing.optionGroupKey = parsed.optionGroup;
+			} else {
+				trackedById.set(result.changeId, {
+					changeId: result.changeId,
+					seq: result.seq,
+					parentSha: parsed.parentSha ?? null,
+					headSha: parsed.commitSha,
+					optionGroupKey: parsed.optionGroup ?? null,
+				});
 			}
 			return {
 				kind: "text",
@@ -1594,8 +1660,24 @@ export function createCreateSurfaceTool(port: Pick<CloudSurfaceToolsPort, "creat
 				throw new CloudToolArgumentRefusal("defaultBranch must be a valid Git branch name");
 			}
 			const rawFolderRoot = parseOptionalBounded(raw.folderRoot, "folderRoot", 256);
+			let validatedFolderRoot: string | null = null;
+			if (rawFolderRoot !== null) {
+				try {
+					validatedFolderRoot = normalizeStudioFolderRoot(rawFolderRoot);
+				} catch {
+					throw new CloudToolArgumentRefusal(
+						"folderRoot must be a clean company-relative folder path without leading/trailing slashes, dot segments, or invalid characters",
+					);
+				}
+				const topSegment = validatedFolderRoot.split("/")[0]?.toLowerCase() ?? "";
+				if (RESERVED_SURFACE_FOLDER_ROOTS.has(topSegment)) {
+					throw new CloudToolArgumentRefusal(
+						"folderRoot cannot target platform or code folders (QorperaOS, hooks, digital-post, bank, members, code)",
+					);
+				}
+			}
 			const folderRoot =
-				rawFolderRoot ??
+				validatedFolderRoot ??
 				(sourceKind === "folder" || archetype === "studio"
 					? kind === "identity" || raw.slug === "identity"
 						? "identity"
@@ -1832,7 +1914,12 @@ export function createStartSurfaceSessionTool(
 		},
 		async execute(argumentsValue: JsonValue, context: CloudToolContext) {
 			const parsed = argumentsValue as unknown as StartSurfaceSessionToolRequest;
-			const result = await port.startSurfaceSession(parsed, context);
+			let result: { readonly sessionId: string; readonly explorationId: string | null };
+			try {
+				result = await port.startSurfaceSession(parsed, context);
+			} catch (error) {
+				relayControlRefusal(error);
+			}
 			return {
 				kind: "text",
 				value: cloudToolJsonText({
@@ -1887,7 +1974,12 @@ export function createSteerSurfaceSessionTool(port: {
 		},
 		async execute(argumentsValue: JsonValue, context: CloudToolContext) {
 			const parsed = argumentsValue as unknown as SteerSurfaceSessionRequest;
-			const result = await port.steerSurfaceSession(parsed, context);
+			let result: { readonly sessionId: string; readonly state: string };
+			try {
+				result = await port.steerSurfaceSession(parsed, context);
+			} catch (error) {
+				relayControlRefusal(error);
+			}
 			return {
 				kind: "text",
 				value: cloudToolJsonText({
@@ -1944,26 +2036,6 @@ export type StagedLayoutCheck = "checked" | "unchecked";
 
 export const LAYOUT_UNCHECKED_NOTE =
 	"The layout was not checked: an earlier change of this session to it may still be waiting, and this turn cannot see it.";
-
-function mergeLayoutJson(base: unknown, patch: Readonly<Record<string, unknown>>): Record<string, unknown> {
-	const target: Record<string, unknown> =
-		base && typeof base === "object" && !Array.isArray(base) ? { ...(base as Record<string, unknown>) } : {};
-	for (const [key, value] of Object.entries(patch)) {
-		if (DISALLOWED_MERGE_JSON_KEYS.has(key)) continue;
-		const prior = target[key];
-		if (value === null) delete target[key];
-		else if (
-			typeof value === "object" &&
-			!Array.isArray(value) &&
-			prior &&
-			typeof prior === "object" &&
-			!Array.isArray(prior)
-		)
-			target[key] = mergeLayoutJson(prior, value as Record<string, unknown>);
-		else target[key] = structuredClone(value);
-	}
-	return target;
-}
 
 const LAYOUT_REFUSAL_PREFIX = `${SURFACE_LAYOUT_PATH} would not draw:`;
 const LAYOUT_REFUSAL_FIX = "Fix it and stage the patch again; nothing was staged.";
@@ -2394,7 +2466,10 @@ export async function checkStagedSurfaceLooks(
 			post = { ...current, looks: { [day]: patch?.[day] } };
 			staged.set(
 				key,
-				JSON.stringify({ ...current, looks: mergeLayoutJson(current.looks, patch as Record<string, unknown>) }),
+				JSON.stringify({
+					...current,
+					looks: applyStudioJsonMerge(current.looks, patch as Record<string, unknown>),
+				}),
 			);
 		}
 		let looks: NonNullable<ReturnType<typeof parseSurfaceReportEvidence>["looks"]>;
@@ -2588,7 +2663,7 @@ export async function checkStagedSurfaceLayout(
 					return;
 				}
 			}
-			state.text = `${JSON.stringify(mergeLayoutJson(parsed, op.patch), null, 2)}\n`;
+			state.text = `${JSON.stringify(applyStudioJsonMerge(parsed, op.patch), null, 2)}\n`;
 		}
 	};
 	for (const op of (layout.waitingOps ?? []).filter(onLayout)) await apply(op, true);
@@ -2950,9 +3025,18 @@ export function createStageSurfacePatchTool(
 							? []
 							: [...(currentOpsByChangeId.get(item.changeId) ?? item.patchManifest ?? [])],
 					);
-					const otherTurnOps = stagedEntries.flatMap((entry) =>
-						entry.changeId === targetId ? [] : [...entry.ops],
-					);
+					const seenNewTurnIds = new Set<string>();
+					const otherTurnOps: StudioPatchOp[] = [];
+					for (const entry of stagedEntries) {
+						if (entry.changeId === targetId) continue;
+						if (entry.changeId !== null) {
+							if (openById.has(entry.changeId) || seenNewTurnIds.has(entry.changeId)) continue;
+							seenNewTurnIds.add(entry.changeId);
+							otherTurnOps.push(...(currentOpsByChangeId.get(entry.changeId) ?? entry.ops));
+						} else {
+							otherTurnOps.push(...entry.ops);
+						}
+					}
 					waitingOps = [...otherOpenOps, ...otherTurnOps];
 				} else {
 					waitingOps = null;
@@ -3028,6 +3112,7 @@ export function createStageSurfaceOpsActionTool(
 	const replyChangeId = options.replyChangeId?.trim() || null;
 	const isInternalReconciliation = options.isInternalReconciliation === true;
 	const updatedInTurn = new Set<string>();
+	const stagedInTurnIds = new Set<string>();
 	return {
 		name: "stage_surface_ops_action",
 		source: "worker",
@@ -3129,14 +3214,24 @@ export function createStageSurfaceOpsActionTool(
 				explicitChangeId = raw.changeId;
 			}
 			const createNew = parseBooleanArg(raw.createNew, "createNew", false);
-			const targetChangeId = resolveFollowUpTargetChangeId({
-				explicitChangeId,
-				createNew,
-				openChanges,
-				replyChangeId,
-				updatedInTurn,
-				isInternalReconciliation,
-			});
+			let targetChangeId: string | null;
+			if (explicitChangeId && stagedInTurnIds.has(explicitChangeId)) {
+				if (createNew) {
+					throw new CloudToolArgumentRefusal(
+						"Pass either changeId to update an existing change in place or createNew: true to add a separate new change, not both.",
+					);
+				}
+				targetChangeId = explicitChangeId;
+			} else {
+				targetChangeId = resolveFollowUpTargetChangeId({
+					explicitChangeId,
+					createNew,
+					openChanges,
+					replyChangeId,
+					updatedInTurn,
+					isInternalReconciliation,
+				});
+			}
 			return {
 				title,
 				summary,
@@ -3155,6 +3250,7 @@ export function createStageSurfaceOpsActionTool(
 			} catch (error) {
 				relayControlRefusal(error);
 			}
+			stagedInTurnIds.add(result.changeId);
 			if (parsed.changeId) {
 				updatedInTurn.add(parsed.changeId);
 			}
@@ -3665,7 +3761,12 @@ export function createManageSurfaceAutomationTool(companyId: string, port: Surfa
 		},
 		async execute(argumentsValue: JsonValue, context: CloudToolContext) {
 			const parsed = argumentsValue as unknown as ManageSurfaceAutomationRequest;
-			const result = await port.manageAutomation(companyId, parsed, context);
+			let result: ManageSurfaceAutomationResult;
+			try {
+				result = await port.manageAutomation(companyId, parsed, context);
+			} catch (error) {
+				relayControlRefusal(error);
+			}
 			return {
 				kind: "text",
 				value: cloudToolJsonText({

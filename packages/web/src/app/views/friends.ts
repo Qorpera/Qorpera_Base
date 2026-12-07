@@ -12,35 +12,16 @@ import { roleLabel } from "./team.ts";
 
 export { lastOnline, personFace };
 
-/* Friends: the account's address book, and the company invitations waiting
- * for it. It opens as a window of its own (friends-window.ts), from the
- * friends button beside the account and from the account menu. Each friend
- * shows when they were last online (migration 20260930690000). A company invitation can only reach someone this account is already
- * friends with (the desktop enforces the same rule), so this tab is where that
- * list is grown. Five RPCs, nothing else: qorpera_list_friends,
- * _find_account_by_email, _send_friend_request, _respond_friend_request,
- * _remove_friend. A typed address shows a person to add only when an account
- * has confirmed that address; any other address finds nobody. Invitations
- * are the hub's state (qorpera_list_profile_invitations); accepting one opens
- * the company. */
-
 export interface FriendsState {
 	loading: boolean;
-	/** The list has been read once, so an empty list means no friends. */
 	loaded?: boolean;
 	friends: HostedFriend[];
 	error?: string;
 	message?: string;
 	busy?: string;
 	sending?: boolean;
-	/** What is typed in the one field: a filter, or an address to invite. */
 	query?: string;
-	/** What the typed address found, while the field holds a whole address that is
-	 * no friend's: `account` is undefined while it is being checked, null when no
-	 * account holds the address. */
 	lookup?: AddressLookup;
-	/** This cloud cannot look addresses up yet: any address may be sent a request,
-	 * and the cloud refuses one no account holds. */
 	lookupMissing?: boolean;
 }
 
@@ -50,21 +31,16 @@ export interface AddressLookup {
 	failed?: string;
 }
 
-/** How long typing pauses before a whole address is looked up. */
 const LOOKUP_DELAY_MS = 250;
-/** How long "no account holds it" is trusted: its owner may confirm the address meanwhile. */
 const NO_ACCOUNT_KEPT_MS = 60_000;
 
 export class FriendsController {
 	readonly store = new Store<FriendsState>({ loading: true, friends: [] });
 	readonly #api: CloudApi;
 	#disposed = false;
-	/** Addresses already looked up, what each found, and when. */
 	readonly #found = new Map<string, { account: HostedAccountMatch | null; at: number }>();
-	/** Lookups on their way, so an address typed again waits for the same answer. */
 	readonly #asking = new Map<string, Promise<HostedAccountMatch | null>>();
 	#lookupTimer: ReturnType<typeof setTimeout> | undefined;
-	/** Friends-list reads asked, so an older answer never replaces a newer one. */
 	#reads = 0;
 	#lookupTurn = 0;
 
@@ -78,15 +54,10 @@ export class FriendsController {
 		this.store.dispose();
 	}
 
-	/** Takes what is typed in the field. A whole address that is no friend's is
-	 * looked up once typing pauses; only the answer for what the field holds now
-	 * is shown. */
 	type(query: string): void {
 		void this.#take(query, false);
 	}
 
-	/** Looks the typed address up at once (Enter before the answer came, or Try
-	 * again after a failure); resolves when its answer is shown. */
 	lookUpNow(): Promise<void> {
 		return this.#take(this.store.get().query ?? "", true);
 	}
@@ -117,7 +88,6 @@ export class FriendsController {
 		if (!asking) {
 			asking = this.#api.findAccountByEmail(address);
 			this.#asking.set(address, asking);
-			// Answers are kept; failures are not, so the address is asked again.
 			void asking
 				.then(
 					(account) => void this.#found.set(address, { account, at: Date.now() }),
@@ -138,7 +108,6 @@ export class FriendsController {
 
 	async refresh(): Promise<void> {
 		if (this.#disposed) return;
-		// Reads can cross (the window's first read, then one after a removal): only the newest one asked is shown.
 		const read = ++this.#reads;
 		this.store.set({ loading: true, error: undefined });
 		try {
@@ -150,7 +119,6 @@ export class FriendsController {
 			this.store.set({ loading: false, error: describeError(error) });
 			return;
 		}
-		// The typed address may have become a friend's, or stopped being one; a failed lookup is asked again.
 		const { query = "", lookup } = this.store.get();
 		const address = query.trim().toLowerCase();
 		if (lookup?.address !== address || lookup.failed || isFriend(this.store.get(), address)) this.type(query);
@@ -205,7 +173,6 @@ function isFriend(state: FriendsState, address: string): boolean {
 	return state.friends.some((friend) => friend.email.toLowerCase() === address);
 }
 
-/** What a row says on its right: a plain line, or when an accepted friend was last online. */
 type RowMeta = string | { text: string; title: string; online: boolean };
 
 function personRow(
@@ -238,7 +205,6 @@ function personRow(
 	);
 }
 
-/** An accepted friend's meta: when they were last online, with the friendship's start on hover. */
 function friendMeta(friend: HostedFriend, now: number): RowMeta {
 	const since = t("since {date}", { date: fmtDate(friend.since) });
 	const seen = lastOnline(friend.lastSeenAt, now);
@@ -292,9 +258,6 @@ function group(title: string, rows: HTMLElement[]): HTMLElement | null {
 		: null;
 }
 
-/** What the field holds, what it found when it holds an address, and whether a
- * friend request can go to it: only to an account the lookup found, unless this
- * cloud cannot look addresses up yet. */
 function typed(state: FriendsState): { query: string; lookup?: AddressLookup; invitable: boolean } {
 	const query = (state.query ?? "").trim().toLowerCase();
 	if (!EMAIL.test(query) || isFriend(state, query)) return { query, invitable: false };
@@ -303,23 +266,105 @@ function typed(state: FriendsState): { query: string; lookup?: AddressLookup; in
 	return { query, lookup, invitable: Boolean(lookup.account && !lookup.account.self) };
 }
 
-/* One field does both jobs, as the desktop's invite popup does: it filters the
- * list, and when it holds an address it sends a friend request. The tab's parts
- * are built once per friends list: the heading, the notices, the field with its
- * button, and the results. A store update changes what they show in place, so
- * the field is never moved (a dead-key or IME composition and the caret
- * survive), and the results are rebuilt only when what they show has changed. */
+interface FriendsShownSnapshot {
+	readonly locale: string;
+	readonly timeZone: string | undefined;
+	readonly minute: number;
+	readonly loading: boolean;
+	readonly empty: string | null;
+	readonly foundId: string | undefined;
+	readonly foundName: string | undefined;
+	readonly foundEmail: string | undefined;
+	readonly checkingQuery: string | false;
+	readonly outcome: string | null;
+	readonly lookupFailed: string | undefined;
+	readonly busyInvitation: string | undefined;
+	readonly busyFriend: string | undefined;
+	readonly allFriends: readonly HostedFriend[];
+	readonly invitations: readonly HostedIncomingProfileInvitation[];
+	readonly incoming: readonly HostedFriend[];
+	readonly outgoing: readonly HostedFriend[];
+	readonly accepted: readonly HostedFriend[];
+}
+
+function sameFriends(left: readonly HostedFriend[], right: readonly HostedFriend[]): boolean {
+	if (left.length !== right.length) return false;
+	for (let index = 0; index < left.length; index += 1) {
+		const a = left[index]!;
+		const b = right[index]!;
+		if (
+			a !== b &&
+			(a.userId !== b.userId ||
+				a.displayName !== b.displayName ||
+				a.email !== b.email ||
+				a.status !== b.status ||
+				a.direction !== b.direction ||
+				a.since !== b.since ||
+				a.lastSeenAt !== b.lastSeenAt)
+		)
+			return false;
+	}
+	return true;
+}
+
+function sameInvitations(
+	left: readonly HostedIncomingProfileInvitation[],
+	right: readonly HostedIncomingProfileInvitation[],
+): boolean {
+	if (left.length !== right.length) return false;
+	for (let index = 0; index < left.length; index += 1) {
+		const a = left[index]!;
+		const b = right[index]!;
+		if (
+			a !== b &&
+			(a.id !== b.id ||
+				a.profileId !== b.profileId ||
+				a.profileName !== b.profileName ||
+				a.role !== b.role ||
+				a.expiresAt !== b.expiresAt ||
+				a.invitedByUserId !== b.invitedByUserId)
+		)
+			return false;
+	}
+	return true;
+}
+
+function sameFriendsSnapshot(left: FriendsShownSnapshot | undefined, right: FriendsShownSnapshot): boolean {
+	return (
+		left !== undefined &&
+		left.locale === right.locale &&
+		left.timeZone === right.timeZone &&
+		left.minute === right.minute &&
+		left.loading === right.loading &&
+		left.empty === right.empty &&
+		left.foundId === right.foundId &&
+		left.foundName === right.foundName &&
+		left.foundEmail === right.foundEmail &&
+		left.checkingQuery === right.checkingQuery &&
+		left.outcome === right.outcome &&
+		left.lookupFailed === right.lookupFailed &&
+		left.busyInvitation === right.busyInvitation &&
+		left.busyFriend === right.busyFriend &&
+		sameFriends(left.allFriends, right.allFriends) &&
+		sameInvitations(left.invitations, right.invitations) &&
+		sameFriends(left.incoming, right.incoming) &&
+		sameFriends(left.outgoing, right.outgoing) &&
+		sameFriends(left.accepted, right.accepted)
+	);
+}
+
 interface FriendsParts {
 	readonly page: HTMLElement;
 	readonly title: HTMLElement;
 	readonly notices: HTMLElement;
 	readonly submit: HTMLButtonElement;
 	readonly results: HTMLElement;
-	/** The language the heading and the dates were drawn in. */
 	locale: string;
-	/** What the notices and the results last showed; a draw that changes neither leaves them alone. */
-	said: string;
-	shown: string;
+	saidCompanyError: string | undefined;
+	saidError: string | undefined;
+	saidMessage: string | undefined;
+	saidDrawn: boolean;
+	shown: FriendsShownSnapshot | undefined;
 }
 const tabParts = new WeakMap<FriendsController, FriendsParts>();
 
@@ -333,11 +378,9 @@ function partsFor(friends: FriendsController): FriendsParts {
 			spellcheck: "false",
 			"aria-label": t("Search friends, or type an email to add someone"),
 		});
-		// Every keystroke filters, composed text included; drawing never moves the field.
 		input.addEventListener("input", () => friends.type(input.value));
 		const sendTyped = () => {
 			const { query, invitable } = typed(friends.store.get());
-			// A second Enter while the request is out must not clear the field before it lands.
 			if (!invitable || friends.store.get().sending) return;
 			void friends.request(query).then(() => {
 				if (friends.store.get().error) return;
@@ -350,10 +393,8 @@ function partsFor(friends: FriendsController): FriendsParts {
 			sendTyped();
 		};
 		const submit = h("button", { type: "submit", class: "btn btn-primary" }, t("Send request"));
-		// Enter before the address has its answer, while Send request is still off: look
-		// it up at once, and send if it finds someone and the field still holds it.
 		input.addEventListener("keydown", (event) => {
-			// Safari reports the Enter that ends a composition as keyCode 229, not isComposing.
+			// WHY: Safari reports the Enter that ends an IME composition as keyCode 229, not isComposing.
 			if (event.key !== "Enter" || event.isComposing || event.keyCode === 229 || !submit.disabled) return;
 			const { query, lookup } = typed(friends.store.get());
 			if (!lookup || lookup.account !== undefined) return;
@@ -383,8 +424,11 @@ function partsFor(friends: FriendsController): FriendsParts {
 			submit,
 			results,
 			locale: "",
-			said: "",
-			shown: "",
+			saidCompanyError: undefined,
+			saidError: undefined,
+			saidMessage: undefined,
+			saidDrawn: false,
+			shown: undefined,
 		};
 		tabParts.set(friends, parts);
 	}
@@ -393,9 +437,7 @@ function partsFor(friends: FriendsController): FriendsParts {
 
 export function renderFriends(friends: FriendsController, hub: HubController, container: HTMLElement): void {
 	const parts = partsFor(friends);
-	// A tab shown again draws its results again: figures such as the company logos
-	// stop while off the page, and the theme or size may have changed meanwhile.
-	if (!parts.page.isConnected) parts.shown = "";
+	if (!parts.page.isConnected) parts.shown = undefined;
 	if (parts.page.parentElement !== container) replace(container, parts.page);
 	const state = friends.store.get();
 	const companies = hub.store.get();
@@ -412,16 +454,22 @@ export function renderFriends(friends: FriendsController, hub: HubController, co
 	parts.submit.disabled = !invitable || state.sending === true;
 	const label = state.sending ? t("Sending…") : t("Send request");
 	if (parts.submit.textContent !== label) parts.submit.textContent = label;
-	// The heading and dates are redrawn for a language chosen while this tab was hidden.
 	const locale = presentationLocale();
 	if (locale !== parts.locale) {
 		parts.locale = locale;
 		replace(parts.title, uiText("Friends"));
 	}
 	const companyError = companies.invitations.length ? companies.error : undefined;
-	const said = JSON.stringify([companyError, state.error, state.message]);
-	if (said !== parts.said) {
-		parts.said = said;
+	if (
+		!parts.saidDrawn ||
+		companyError !== parts.saidCompanyError ||
+		state.error !== parts.saidError ||
+		state.message !== parts.saidMessage
+	) {
+		parts.saidDrawn = true;
+		parts.saidCompanyError = companyError;
+		parts.saidError = state.error;
+		parts.saidMessage = state.message;
 		replace(
 			parts.notices,
 			companyError ? notice("danger", companyError) : null,
@@ -429,7 +477,6 @@ export function renderFriends(friends: FriendsController, hub: HubController, co
 			state.message ? notice("ok", state.message) : null,
 		);
 	}
-	// A typed address shows the account that holds it, and nothing when none does.
 	const found = lookup?.account && !lookup.account.self ? lookup.account : undefined;
 	const checking = Boolean(lookup && lookup.account === undefined && !lookup.failed);
 	const outcome =
@@ -448,21 +495,29 @@ export function renderFriends(friends: FriendsController, hub: HubController, co
 					? t("Nobody here by that address. Send {email} a friend request.", { email: query })
 					: t("Nobody here by that name.")
 				: t("No friends yet. Add someone by their Qorpera email address.");
-	// The dates follow a time zone chosen while this tab was hidden, too.
-	const shown = JSON.stringify([
+	const now = Date.now();
+	const shown: FriendsShownSnapshot = {
 		locale,
-		presentationTimeZone(),
-		invitations.map((invitation) => [invitation, companies.busyInvitation === invitation.id]),
-		[incoming, outgoing, accepted].map((list) => list.map((friend) => [friend, busy(friend)])),
+		timeZone: presentationTimeZone(),
+		minute: Math.floor(now / 60_000),
 		loading,
 		empty,
-		[found, checking && query, outcome, lookup?.failed],
-		// "Last online" counts in minutes: a draw in a new minute writes the times again.
-		Math.floor(Date.now() / 60_000),
-	]);
-	if (shown === parts.shown) return;
+		foundId: found?.userId,
+		foundName: found?.displayName,
+		foundEmail: found?.email,
+		checkingQuery: checking && query,
+		outcome,
+		lookupFailed: lookup?.failed,
+		busyInvitation: companies.busyInvitation,
+		busyFriend: state.busy,
+		allFriends: state.friends,
+		invitations,
+		incoming,
+		outgoing,
+		accepted,
+	};
+	if (sameFriendsSnapshot(parts.shown, shown)) return;
 	parts.shown = shown;
-	const now = Date.now();
 	replace(
 		parts.results,
 		found ? group(t("Add a friend"), [personRow(found, "")]) : null,

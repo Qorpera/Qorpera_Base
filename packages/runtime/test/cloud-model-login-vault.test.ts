@@ -836,3 +836,35 @@ it("answers 503 busy when the database could not serve the call, which the host 
 	log.mockRestore();
 	f.keyring.close();
 });
+
+it("retries transient marked database busy errors with backoff before marking a renewed login unsaved", async () => {
+	const stored = codexLogin({ ageSeconds: 500_000, lifeSeconds: 864_000, refresh: "rt-old" });
+	const renewed = codexLogin({ ageSeconds: 0, lifeSeconds: 864_000, refresh: "rt-new" });
+	const f = fixture({ stored, renewal: true });
+	const busyError = (): unknown => {
+		const error = new DatabaseError("terminating connection due to administrator command", 0, "error");
+		error.code = "57P01";
+		return markCloudVaultDatabaseFailure(error);
+	};
+	f.authority.commitModelLoginRenewal
+		.mockRejectedValueOnce(busyError())
+		.mockRejectedValueOnce(busyError())
+		.mockRejectedValueOnce(busyError())
+		.mockRejectedValueOnce(busyError())
+		.mockResolvedValueOnce({ schema: "qorpera.model-login-renewal/v1", version: 4 });
+	const vault = new CloudModelLoginVault({
+		authority: f.authority,
+		keyring: f.keyring,
+		renewer: { renew: async () => ({ outcome: "renewed", authJson: renewed }) },
+		commitRetryDelaysMs: [1, 2, 4, 8],
+	});
+	const login = (await vault.issue(
+		{ binding: f.run, knownVersion: null },
+		new AbortController().signal,
+	)) as ModelLoginCodexIssue;
+	expect(f.authority.commitModelLoginRenewal).toHaveBeenCalledTimes(5);
+	expect(login.version).toBe(4);
+	expect(tokens(login.authJson as string).access_token).toBe(tokens(renewed).access_token);
+	expect(f.authority.releaseModelLoginRenewal).not.toHaveBeenCalled();
+	f.keyring.close();
+});

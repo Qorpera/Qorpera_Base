@@ -1,8 +1,7 @@
-import { Agent as HttpsAgent, request as httpsRequest } from "node:https";
-import { Readable } from "node:stream";
 import { isRecord, SHA256_HEX_PATTERN as SHA256_PATTERN, UUID_PATTERN } from "@qorpera/contracts";
 import {
 	companyStateFailure,
+	folderStateFailure,
 	ObjectDependency,
 	ObjectDependencyError,
 	ObjectLockConflict,
@@ -15,6 +14,7 @@ import type { FolderGcAuthority } from "./folder-gc.ts";
 import type { FolderActor, FolderDownloadFence, FolderObjectAuthority } from "./folder-objects.ts";
 import type { MemberFolderObjectAuthority } from "./member-folder-objects.ts";
 import { supabaseRequestHeaders } from "./supabase-headers.ts";
+import { assertValidCaCertificate, createHttpsCaFetch, type HttpsCaTransport } from "./supabase-transport.ts";
 
 export interface LegacyObjectMigrationItem {
 	profileId: string;
@@ -23,7 +23,6 @@ export interface LegacyObjectMigrationItem {
 }
 
 const OBJECT_BUCKET = "qorpera-profile-objects";
-/** `qorpera_folder_object_collecting()`'s message (migration 20260928349860). */
 const FOLDER_OBJECT_COLLECTING = "Company folder object is being collected; retry";
 
 export type ObjectBackend = "nas-object-gateway" | "supabase-storage";
@@ -63,113 +62,6 @@ export interface SupabaseObjectAuthorityOptions {
 	requestTimeoutMs?: number;
 	circuitCooldownMs?: number;
 	now?: () => number;
-}
-
-function createHttpsCaFetch(ca: string): { readonly fetch: typeof fetch; readonly close: () => void } {
-	if (!ca.includes("-----BEGIN CERTIFICATE-----")) throw new Error("Object authority CA certificate is invalid");
-	const agent = new HttpsAgent({
-		keepAlive: true,
-		keepAliveMsecs: 30_000,
-		maxSockets: 32,
-		maxFreeSockets: 16,
-		ca,
-		minVersion: "TLSv1.2",
-	});
-	const caFetch: typeof fetch = (input, init) =>
-		new Promise<Response>((resolve, reject) => {
-			const signal = init?.signal ?? undefined;
-			if (signal?.aborted) {
-				reject(signal.reason ?? new Error("Aborted"));
-				return;
-			}
-			const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
-			if (url.protocol !== "https:") {
-				reject(new Error("Object authority requires an exact HTTPS origin"));
-				return;
-			}
-			const headers: Record<string, string> = {};
-			if (init?.headers) {
-				for (const [name, value] of new Headers(init.headers).entries()) headers[name] = value;
-			}
-			let body: Buffer | undefined;
-			if (typeof init?.body === "string") body = Buffer.from(init.body, "utf8");
-			else if (init?.body instanceof Uint8Array)
-				body = Buffer.from(init.body.buffer, init.body.byteOffset, init.body.byteLength);
-			else if (init?.body instanceof ArrayBuffer) body = Buffer.from(init.body);
-			if (body !== undefined && !("content-length" in headers)) headers["content-length"] = String(body.byteLength);
-			let settled = false;
-			const req = httpsRequest(
-				url,
-				{ method: init?.method ?? "GET", headers, agent, ca, minVersion: "TLSv1.2" },
-				(response) => {
-					const status = response.statusCode ?? 0;
-					const isRedirect =
-						status === 301 ||
-						status === 302 ||
-						status === 303 ||
-						status === 307 ||
-						status === 308 ||
-						(status >= 300 && status < 400 && response.headers.location !== undefined);
-					if (init?.redirect === "error" && isRedirect) {
-						settled = true;
-						response.destroy();
-						reject(new TypeError("Redirect is not allowed"));
-						return;
-					}
-					const responseHeaders = new Headers();
-					for (const [name, value] of Object.entries(response.headers)) {
-						if (Array.isArray(value)) for (const item of value) responseHeaders.append(name, item);
-						else if (value !== undefined) responseHeaders.set(name, value);
-					}
-					const onAbortAfterHeaders = (): void => {
-						response.destroy(signal?.reason instanceof Error ? signal.reason : new Error("Aborted"));
-					};
-					if (signal) {
-						signal.addEventListener("abort", onAbortAfterHeaders, { once: true });
-						response.once("close", () => signal.removeEventListener("abort", onAbortAfterHeaders));
-					}
-					settled = true;
-					if (status === 204 || status === 205 || status === 304) {
-						response.resume();
-						resolve(new Response(null, { status, headers: responseHeaders }));
-						return;
-					}
-					const stream = Readable.toWeb(response) as unknown as ReadableStream<Uint8Array>;
-					resolve(new Response(stream, { status, headers: responseHeaders }));
-				},
-			);
-			const onAbort = (): void => {
-				const reason = signal?.reason instanceof Error ? signal.reason : new Error("Aborted");
-				req.destroy(reason);
-				if (!settled) {
-					settled = true;
-					reject(reason);
-				}
-			};
-			if (signal) signal.addEventListener("abort", onAbort, { once: true });
-			req.once("close", () => {
-				if (signal) signal.removeEventListener("abort", onAbort);
-			});
-			req.once("error", (error) => {
-				if (!settled) {
-					settled = true;
-					reject(error);
-				}
-			});
-			req.end(body);
-		});
-	return { fetch: caFetch, close: () => agent.destroy() };
-}
-
-/** PostgREST answers classes 40 and 55 with 500, and a check violation with 400. From the folder core those are one
- * company's state, not the database's health: a stopped company (55000) becomes 423, a lock conflict (40001, 40P01,
- * 55P03) 409, so neither opens the dependency circuit for every company, and the company's storage allowance
- * (23514, checked before the NAS write) 413, so the writer can say the storage is full. A statement timeout (57014)
- * follows `companyStateFailure`'s rule. Any other answer keeps its status: another 500 stays a dependency failure. */
-function folderStateFailure(code: unknown, status: number): ObjectDependencyError {
-	if (code === "23514") return new ObjectDependencyError(413);
-	const failure = companyStateFailure(code);
-	return failure.status === 500 ? new ObjectDependencyError(status) : failure;
 }
 
 function authorityRecord(value: unknown, label: string): Record<string, unknown> {
@@ -232,9 +124,12 @@ export class SupabaseObjectAuthority
 		this.#projectUrl = url.origin;
 		this.#publishableKey = options.publishableKey;
 		this.#secretKey = options.secretKey;
-		const caTransport = options.ca !== undefined ? createHttpsCaFetch(options.ca) : undefined;
-		this.#closeTransport = options.fetch ? undefined : caTransport?.close;
-		if (options.fetch && caTransport) caTransport.close();
+		let caTransport: HttpsCaTransport | undefined;
+		if (options.ca !== undefined) {
+			assertValidCaCertificate(options.ca);
+			if (!options.fetch) caTransport = createHttpsCaFetch(options.ca);
+		}
+		this.#closeTransport = caTransport?.close;
 		const transport = options.fetch ?? caTransport?.fetch ?? fetch;
 		this.#fetch = (input, init) => transport(input, { ...init, redirect: "error" });
 		this.#now = options.now ?? Date.now;
@@ -249,8 +144,6 @@ export class SupabaseObjectAuthority
 
 	health() {
 		const health = { api: this.#api.health(), storage: this.#storage.health(), auth: this.#auth.health() };
-		// A reachable endpoint that rejects our service credential is not ready.
-		// Ordinary user denials do not make the whole dependency unhealthy.
 		for (const dependency of this.#failedProbes) health[dependency].status = "unavailable";
 		return health;
 	}
@@ -296,8 +189,6 @@ export class SupabaseObjectAuthority
 		);
 	}
 
-	/** G2-6a: the caller holds the binding's run lease (migration 20260930152000), before any other check of it. A
-	 * refusal is the function's 42501, which PostgREST answers 403. The holder is sent in the body only. */
 	async proveNativeBinding(binding: Record<string, unknown>, holder: string): Promise<void> {
 		if (
 			(await this.#rpc(
@@ -426,8 +317,6 @@ export class SupabaseObjectAuthority
 		return { profileId: value.profileId, bytes: value.bytes as number };
 	}
 
-	/** A member's byte check for one object of a folder-v2 company (folder core C4, P27a/P27b), with the member's own
-	 * token. The database derives the member and the company; a refusal is the member's, never the circuit's. */
 	async authorizeMemberFolderObject(
 		userToken: string,
 		environmentId: string,
@@ -561,8 +450,6 @@ export class SupabaseObjectAuthority
 		return { profileId: value.profileId, bytes: value.bytes as number };
 	}
 
-	/** The folder GC RPCs act on one company's object under a GC lease, so their 500s are read as that company's state
-	 * (`companyStateFailure`): a lock wait past their 2 s budget is 409, never the circuit. */
 	async beginFolderUnlink(
 		profileId: string,
 		sha256: string,
@@ -578,7 +465,6 @@ export class SupabaseObjectAuthority
 				true,
 			);
 		} catch (error) {
-			// 55000: the mark is gone, expired, or another lease's.
 			if (error instanceof ObjectDependencyError && error.status === 423) return "stale";
 			throw error;
 		}
@@ -846,12 +732,6 @@ export class SupabaseObjectAuthority
 		});
 	}
 
-	/** `companyState`: the RPC acts for one company, so its 500s are read with `companyStateFailure` (409, 423);
-	 * `"folder"`, a folder core byte RPC, also reads its 400s, with `folderStateFailure` (and 413). Profile,
-	 * replication, deletion and migration RPCs must stay "unavailable" to their callers (the replication reconciler
-	 * blocks an object on any other refusal), so theirs are read with `unavailableStateFailure`: a lock conflict is
-	 * still 503 but leaves the circuit alone. `"replication"` is read the same way, and also reads folder GC's
-	 * conflict as a lock conflict. */
 	async #rpc(
 		name: string,
 		body: Record<string, unknown>,
@@ -893,9 +773,7 @@ export class SupabaseObjectAuthority
 						throw (companyState === true ? companyStateFailure : unavailableStateFailure)(
 							await postgrestErrorCode(response, signal),
 						);
-					// Replication meeting an object folder GC holds (C1D §9.7): the folder core's conflict envelope with its
-					// own message. To the reconciler it is a lock conflict, so the folder entry stays pending, not blocked.
-					// snapshot-v1's cleanup fence answers QRC01 too, with another message, and keeps its 409 (core §8 G3).
+					// WHY: Folder GC holds an object with QRC01 + FOLDER_OBJECT_COLLECTING; map only that message to ObjectLockConflict so reconciler retries instead of blocking.
 					if (response.status === 409 && companyState === "replication") {
 						const error = await postgrestError(response, signal);
 						throw error.code === "QRC01" && error.message === FOLDER_OBJECT_COLLECTING

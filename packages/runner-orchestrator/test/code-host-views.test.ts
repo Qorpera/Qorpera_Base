@@ -1483,4 +1483,88 @@ describe("CodeHostJobs warm view pool", () => {
 		}
 		expect(lxd.labels(COMPANY).length).toBeGreaterThan(0);
 	});
+
+	it("drops warm views and closes only the DB view on host LRU stop without cold-booting stopped VMs or preempting yielding jobs", async () => {
+		const running = new Set<string>();
+		const listeners = new Set<(companyId: string) => void>();
+		const useCalls: string[] = [];
+		const hosts: CodeHostJobsOptions["hosts"] = {
+			async use(companyId, sig, job) {
+				sig.throwIfAborted();
+				useCalls.push(companyId);
+				running.add(companyId);
+				return job({ companyId, project: codeHostProject(companyId), name: CODE_HOST_INSTANCE });
+			},
+			isRunning: (companyId) => running.has(companyId),
+			onBeforeStop(listener) {
+				listeners.add(listener);
+				return () => {
+					listeners.delete(listener);
+				};
+			},
+		};
+		const evictHost = (companyId: string) => {
+			for (const listener of listeners) listener(companyId);
+			running.delete(companyId);
+		};
+
+		const { control, jobs } = setup({ hosts, warmViewIdleMs: 40 });
+		try {
+			await jobs.run(COMPANY, ENVIRONMENT, signal(), oneCommand);
+			expect(useCalls).toEqual([COMPANY]);
+			expect(control.calls.filter((c) => c.method === "qorpera_folder_view_close")).toHaveLength(0);
+
+			evictHost(COMPANY);
+			await until(() => control.calls.filter((c) => c.method === "qorpera_folder_view_close").length === 1);
+			await delay(80);
+			expect(useCalls).toEqual([COMPANY]);
+			expect(running.has(COMPANY)).toBe(false);
+
+			const fallbackUseCalls: string[] = [];
+			const fallbackHosts: CodeHostJobsOptions["hosts"] = {
+				async use(companyId, sig, job) {
+					sig.throwIfAborted();
+					fallbackUseCalls.push(companyId);
+					return job({ companyId, project: codeHostProject(companyId), name: CODE_HOST_INSTANCE });
+				},
+				isRunning: () => false,
+			};
+			const noHook = setup({ hosts: fallbackHosts, warmViewIdleMs: 25 });
+			try {
+				await noHook.jobs.run(COMPANY, ENVIRONMENT, signal(), oneCommand);
+				expect(fallbackUseCalls).toEqual([COMPANY]);
+				await until(
+					() => noHook.control.calls.filter((c) => c.method === "qorpera_folder_view_close").length === 1,
+				);
+				expect(fallbackUseCalls).toEqual([COMPANY]);
+			} finally {
+				await noHook.jobs.close();
+			}
+		} finally {
+			await jobs.close();
+		}
+	});
+
+	it("serializes close() behind in-flight jobs without racing active mounts", async () => {
+		const { jobs, host, control } = setup({ warmViewIdleMs: 5_000 });
+		const gate = deferred();
+		let finished = false;
+		const active = jobs.run(COMPANY, ENVIRONMENT, signal(), async (job) => {
+			await gate.promise;
+			expect(host.mounted).toBe(true);
+			const res = await oneCommand(job);
+			finished = true;
+			return res;
+		});
+		await until(() => host.mounted);
+		const closing = jobs.close();
+		await delay(25);
+		expect(finished).toBe(false);
+		expect(host.mounted).toBe(true);
+		gate.resolve();
+		await expect(active).resolves.toBe("ok");
+		await closing;
+		expect(host.mounted).toBe(false);
+		expect(control.calls.filter((c) => c.method === "qorpera_folder_view_close")).toHaveLength(1);
+	});
 });

@@ -1,12 +1,7 @@
 #!/usr/bin/env bash
-# Installs the node agent and the fixed launcher from a checkout of this folder, verifying both against the pins
-# below, and enrolls the release public key after checking it against the sha256 recorded in the bundle registry.
-# The key joins the release-key set as /usr/share/qorpera/release-keys/<key id>.pem (README.md "Release keys"); the
-# legacy key file is written only when there is none, so enrolling a second key never replaces the first.
-# It changes no unit and restarts nothing: moving roles onto the new units is the separate migration step.
 set -euo pipefail
 
-EXPECTED_AGENT_SHA256="454e12e954ea99898d19635cd177a68e84ef151a12d2edb3dcff1b32eccebbfd"
+EXPECTED_AGENT_SHA256="7f06e092440a9a21276c3c1ec47de7f05537a1133a77060b2a2b9b324d06d6aa"
 EXPECTED_MIGRATE_SHA256="585545922bb3a1ee9125e6d906c777f26f9d33edd1734fbd41ded0f20e5b4830"
 EXPECTED_LAUNCHER_SHA256="9a6c273e7f7a8e8a7261fcad3fcb58c3a3015445b652c733ba556299f42c04c1"
 SOURCE_ROOT=$(cd "$(dirname "$0")" && pwd)
@@ -52,9 +47,6 @@ verify_sha256() {
 	fi
 }
 
-# How many distinct keys the release-key set holds once the key with id $3 joins it: the folder's keys (by file name),
-# the legacy key (by its id) and the joining key, each counted once. A legacy file that is not a key counts as one
-# more. The agent and the observer refuse the whole set past 8 keys.
 release_key_set_size() {
 	local folder=$1 legacy=$2 joining=$3 scratch=$4
 	{
@@ -71,7 +63,6 @@ release_key_set_size() {
 	} | sort -u | wc -l
 }
 
-# Verify root-only copies and install exactly those: the source paths are not re-read after the check.
 staging=$(mktemp -d)
 trap 'rm -rf "${staging}"' EXIT
 install -m 0400 "${SOURCE_ROOT}/qorpera-node-agent.mjs" "${staging}/qorpera-node-agent.mjs"
@@ -83,8 +74,6 @@ verify_sha256 "${staging}/qorpera-node-launch.py" "${EXPECTED_LAUNCHER_SHA256}"
 verify_sha256 "${staging}/qorpera-node-migrate.py" "${EXPECTED_MIGRATE_SHA256}"
 verify_sha256 "${staging}/release.pem" "${release_key_sha256}"
 
-# The agent reads only an Ed25519 public key in the one PEM form openssl writes, and names it by the first 16 hex
-# characters of sha256 over its SPKI DER.
 if ! openssl pkey -pubin -in "${staging}/release.pem" 2>/dev/null | cmp -s - "${staging}/release.pem"; then
 	echo "The release key is not a public key PEM in its plain form." >&2
 	exit 1

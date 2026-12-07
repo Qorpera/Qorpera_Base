@@ -19,7 +19,9 @@ import {
 	createTriggerWakeDispatcher,
 	DataChangeNotifier,
 	Gateway,
+	listMembers,
 	parsePublicConfig,
+	Platform,
 	relayClusterBroadcast,
 	serve,
 	serveRuns,
@@ -615,6 +617,194 @@ describe("parsePublicConfig and DataChangeNotifier", () => {
 			sentToPeers.map((entry) => entry.id),
 			[2, 4, 2, 4, 2, 4, 2, 4, 2, 4],
 		);
+	});
+
+	it("enforces JWT exp, authenticates test-schema routes before Postgres, tombstones dropped test schemas, scales cluster rate limits, caches directory reads, and keeps TOML/SQL parity", async () => {
+		const envId = randomUUID();
+		const userId = randomUUID();
+		const jwtWith = (payload) =>
+			`Bearer ${Buffer.from(JSON.stringify({ alg: "HS256" })).toString("base64url")}.${Buffer.from(JSON.stringify(payload)).toString("base64url")}.sig`;
+
+		let platformCalls = 0;
+		const rejectingPlatform = new Platform({
+			url: "http://platform.local",
+			publishableKey: "pub-key",
+			fetch: async () => {
+				platformCalls++;
+				return new Response(JSON.stringify({ message: "JWT invalid" }), {
+					status: 401,
+					headers: { "content-type": "application/json" },
+				});
+			},
+		});
+		const authGw = new Gateway({
+			store: { host: "127.0.0.1", port: 1, logins: { admin: "a", keeper: "k", watch: "w", folderKey: "ab".repeat(32) } },
+			platform: rejectingPlatform,
+			testSchemas: { reaper: false },
+		});
+		const authSrv = await serve(authGw, { host: "127.0.0.1", port: 0 });
+		try {
+			const baseUrl = `http://127.0.0.1:${authSrv.address().port}`;
+			const expiredJwt = jwtWith({ sub: userId, exp: Math.floor(Date.now() / 1000) - 5 });
+			const expiredRes = await fetch(`${baseUrl}/v1/company-data/${envId}/test-schemas`, {
+				headers: { authorization: expiredJwt },
+			});
+			assert.equal(expiredRes.status, 401);
+			assert.equal(platformCalls, 0);
+
+			const forgedJwt = jwtWith({ sub: userId, exp: Math.floor(Date.now() / 1000) + 300 });
+			const listAllRes = await fetch(`${baseUrl}/v1/company-data/${envId}/test-schemas`, {
+				headers: { authorization: forgedJwt },
+			});
+			assert.equal(listAllRes.status, 401);
+			assert.equal(platformCalls, 1);
+
+			const listFilteredRes = await fetch(`${baseUrl}/v1/company-data/${envId}/test-schemas?database=shop`, {
+				headers: { authorization: forgedJwt },
+			});
+			assert.equal(listFilteredRes.status, 401);
+			assert.equal(platformCalls, 2);
+
+			const dropRes = await fetch(`${baseUrl}/v1/company-data/${envId}/test-schemas/qorpera_test_0123456789abcdef`, {
+				method: "DELETE",
+				headers: { authorization: forgedJwt },
+			});
+			assert.equal(dropRes.status, 401);
+			assert.equal(platformCalls, 3);
+		} finally {
+			authSrv.close();
+			await authGw.close();
+		}
+
+		let shortReads = 0;
+		const shortPlatform = {
+			async memberReads(_tok, _env, paths) {
+				shortReads++;
+				return paths.map(() => null);
+			},
+			async memberFolders() {
+				return [];
+			},
+		};
+		const expGw = new Gateway({
+			store: { host: "127.0.0.1", port: 1, logins: { admin: "a", keeper: "k", watch: "w", folderKey: "ab".repeat(32) } },
+			platform: shortPlatform,
+			testSchemas: { reaper: false },
+		});
+		const expSrv = await serve(expGw, { host: "127.0.0.1", port: 0 });
+		try {
+			const baseUrl = `http://127.0.0.1:${expSrv.address().port}`;
+			const shortJwt = jwtWith({ sub: userId, exp: (Date.now() + 180) / 1000 });
+			const first = await fetch(`${baseUrl}/v1/company-data/${envId}/test-schemas?database=shop`, {
+				headers: { authorization: shortJwt },
+			});
+			assert.equal(first.status, 200);
+			assert.equal(shortReads, 1);
+			await new Promise((r) => setTimeout(r, 250));
+			const afterExpiry = await fetch(`${baseUrl}/v1/company-data/${envId}/test-schemas?database=shop`, {
+				headers: { authorization: shortJwt },
+			});
+			assert.equal(afterExpiry.status, 401);
+			assert.equal(shortReads, 1);
+		} finally {
+			expSrv.close();
+			await expGw.close();
+		}
+
+		const tombGw = new Gateway({
+			store: { host: "127.0.0.1", port: 1, logins: { admin: "a", keeper: "k", watch: "w", folderKey: "ab".repeat(32) } },
+			platform: shortPlatform,
+			testSchemas: { reaper: false },
+		});
+		try {
+			const db = companyDatabase(envId);
+			const schema = "qorpera_test_0123456789abcdef";
+			const future = Date.now() + 60_000;
+			assert.equal(tombGw.touchTestSchema({ database: db, schema, expiresAt: future, activate: true }).ok, true);
+			await tombGw.evictTestSchema(db, schema);
+			assert.deepEqual(tombGw.touchTestSchema({ database: db, schema, expiresAt: future + 10_000, activate: false }), {
+				ok: false,
+				expiresAt: null,
+			});
+			assert.equal(tombGw.checkTestSchema(db, schema).expiresAt, null);
+		} finally {
+			await tombGw.close();
+		}
+
+		const rateGw = new Gateway({
+			store: { host: "127.0.0.1", port: 1, logins: { admin: "a", keeper: "k", watch: "w", folderKey: "ab".repeat(32) } },
+			platform: shortPlatform,
+			workers: 2,
+			publicReader: async (_env, paths) =>
+				new Map(
+					paths.map((p) => [
+						p,
+						p.endsWith("database.toml")
+							? 'format = "qorpera.database/v1"\n[public]\nquestions = ["ping"]\nrate_limit = 4\n'
+							: "select :viewer;\n",
+					]),
+				),
+		});
+		try {
+			const readBody = () => Promise.resolve(JSON.stringify({ database: "shop", question: "ping" }));
+			for (let i = 0; i < 2; i++) {
+				await assert.rejects(
+					() => rateGw.handle("POST", `/v1/company-data-public/${envId}/query`, {}, readBody, new AbortController().signal, "", "10.0.0.1"),
+					(err) => err.status === 400,
+				);
+			}
+			await assert.rejects(
+				() => rateGw.handle("POST", `/v1/company-data-public/${envId}/query`, {}, readBody, new AbortController().signal, "", "10.0.0.1"),
+				(err) => err.status === 429,
+			);
+			await assert.rejects(
+				() => rateGw.handle("POST", `/v1/company-data-public/${envId}/query`, {}, readBody, new AbortController().signal, "", "10.0.0.2"),
+				(err) => err.status === 400,
+			);
+		} finally {
+			await rateGw.close();
+		}
+
+		const cacheRoot = mkdtempSync(join(tmpdir(), "qorpera-pub-cache-"));
+		try {
+			mkdirSync(join(cacheRoot, envId, "data", "shop", "queries"), { recursive: true });
+			const qPath = join(cacheRoot, envId, "data", "shop", "queries", "q.sql");
+			writeFileSync(qPath, "select 1;\n");
+			const cachedReader = createDirectoryPublicReader({ rootDir: cacheRoot, cacheMs: 5_000 });
+			assert.equal((await cachedReader(envId, ["data/shop/queries/q.sql"])).get("data/shop/queries/q.sql"), "select 1;\n");
+			writeFileSync(qPath, "select 2;\n");
+			assert.equal((await cachedReader(envId, ["data/shop/queries/q.sql"])).get("data/shop/queries/q.sql"), "select 1;\n");
+			const freshReader = createDirectoryPublicReader({ rootDir: cacheRoot, cacheMs: 0 });
+			assert.equal((await freshReader(envId, ["data/shop/queries/q.sql"])).get("data/shop/queries/q.sql"), "select 2;\n");
+		} finally {
+			rmSync(cacheRoot, { recursive: true, force: true });
+		}
+
+		const multilineToml = [
+			'format = "qorpera.database/v1"',
+			'tags = [\n  "alpha",\n  "beta",\n]',
+			"[public]",
+			'questions = [\n  "list-items",\n  "get-item",\n]',
+			"rate_limit = 45",
+			"[list]",
+			'members = "readers"',
+		].join("\n");
+		assert.deepEqual(parsePublicConfig(multilineToml), { questions: ["list-items", "get-item"], changes: [], rateLimit: 45 });
+		assert.equal(listMembers(multilineToml, ["select :viewer;\n"], false), "readers");
+
+		const parseFns = (sql) => {
+			const out = new Map();
+			for (const m of sql.matchAll(/create(?:\s+or\s+replace)?\s+function\s+(qorpera_data\.[a-z_]+\([^)]*\))[\s\S]*?as\s+\$\$([\s\S]*?)\$\$;/g)) {
+				out.set(m[1], m[2]);
+			}
+			return out;
+		};
+		const templateFns = parseFns(storeFile("template.sql"));
+		const updateFns = parseFns(storeFile("update.sql"));
+		assert.ok(updateFns.size >= 11);
+		for (const [sig, body] of updateFns) {
+			assert.equal(templateFns.get(sig), body, `SQL body mismatch for ${sig}`);
+		}
 	});
 });
 
@@ -2441,6 +2631,13 @@ describe("external doors, direct logins, hooks, and live triggers against Postgr
 			for (const r of afterReap) {
 				assert.equal(r.status, 404, `workers must return 404 after primary drop broadcast, got ${r.status}: ${JSON.stringify(r.value)}`);
 			}
+			// WHY: Stop the cluster child before testing reaper-disabled gateways so its periodic reaper cannot drop ipcSchema mid-test.
+			if (child && child.exitCode === null) {
+				const exited = new Promise((resolve) => child.once("exit", resolve));
+				child.kill("SIGTERM");
+				await Promise.race([exited, new Promise((r) => setTimeout(r, 5_000))]);
+				if (child.exitCode === null) child.kill("SIGKILL");
+			}
 
 			const ipcPlatform = {
 				async memberReads(_tok, _env, paths) {
@@ -2465,13 +2662,13 @@ describe("external doors, direct logins, hooks, and live triggers against Postgr
 			const primaryReapGw = new Gateway({
 				store: { host: "127.0.0.1", port, logins },
 				platform: ipcPlatform,
-				limits: { testSchemaTtlMs: 220 },
+				limits: { testSchemaTtlMs: 600 },
 				testSchemas: { reaper: false },
 			});
 			const failingRpcWorkerGw = new Gateway({
 				store: { host: "127.0.0.1", port, logins },
 				platform: ipcPlatform,
-				limits: { testSchemaTtlMs: 220 },
+				limits: { testSchemaTtlMs: 600 },
 				testSchemas: {
 					reaper: false,
 					rpc: {
@@ -2492,7 +2689,7 @@ describe("external doors, direct logins, hooks, and live triggers against Postgr
 			try {
 				const res = await primaryReapGw.createTestSchema(callerObj, clusterEnv, { database: "clusterdb", texts: allTexts() });
 				ipcSchema = res.schema;
-				await new Promise((r) => setTimeout(r, 140));
+				await new Promise((r) => setTimeout(r, 250));
 				const extended = await failingRpcWorkerGw.query(
 					callerObj,
 					clusterEnv,
@@ -2500,7 +2697,7 @@ describe("external doors, direct logins, hooks, and live triggers against Postgr
 					{ testSchema: res.schema },
 				);
 				assert.deepEqual(extended.rows, [[1, "live-row"]]);
-				await new Promise((r) => setTimeout(r, 110));
+				await new Promise((r) => setTimeout(r, 400));
 				const reapedEarly = await primaryReapGw.reapExpiredTestSchemas();
 				assert.equal(
 					reapedEarly.some((one) => one.schema === res.schema),
@@ -2514,7 +2711,7 @@ describe("external doors, direct logins, hooks, and live triggers against Postgr
 				);
 				assert.equal(stillInPg.length, 1);
 
-				await new Promise((r) => setTimeout(r, 260));
+				await new Promise((r) => setTimeout(r, 650));
 				await assert.rejects(
 					() =>
 						failingRpcWorkerGw.query(

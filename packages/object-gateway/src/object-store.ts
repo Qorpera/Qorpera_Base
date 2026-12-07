@@ -1,12 +1,13 @@
 import { createHash, randomUUID } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
-import { mkdir, open, readdir, readFile, rename, rm, rmdir, stat } from "node:fs/promises";
+import { mkdir, open, readdir, rename, rm, rmdir, stat } from "node:fs/promises";
 import { dirname, resolve, sep } from "node:path";
 import { SHA256_HEX_PATTERN as SHA256_PATTERN, UUID_PATTERN } from "@qorpera/contracts";
 import { ObjectDependencyError, type ObjectDependencyHealth } from "./dependency.ts";
 
 const QUARANTINE = ".quarantine";
 const MAX_QUARANTINED_BYTES = 8 * 1024 * 1024;
+const QUARANTINE_STAT_CONCURRENCY = 8;
 // WHY: a timed-out hard-NFS syscall keeps its libuv worker until the OS lets go; reserving MIN_RESERVED_WORKERS keeps journal I/O alive.
 const DEFAULT_LANES = 8;
 const MAX_LANES = 16;
@@ -61,11 +62,7 @@ interface Waiting {
 
 export type ObjectWriteResult = "exists" | "stored";
 
-/** One entry of folder GC's quarantine (C1D §9.8), under a GC lease: an object's NAS file moved aside (`file`), or,
- * when the object had no NAS file, a marker that its Storage replica is the only copy (`replica`). `bytes` is the
- * object's size: the file's, or the one the marker's name holds. */
 export interface QuarantinedObject {
-	/** `<profileId>/<file name>`, where a later listing goes on from. */
 	name: string;
 	profileId: string;
 	sha256: string;
@@ -264,27 +261,19 @@ export class FileSystemObjectStore {
 	}
 
 	async #get(profileId: string, sha256: string, expectedBytes: number, signal?: AbortSignal): Promise<Uint8Array> {
-		signal?.throwIfAborted();
-		const path = this.#objectPath(profileId, sha256);
-		try {
-			const info = await stat(path);
-			signal?.throwIfAborted();
-			if (!info.isFile() || info.size !== expectedBytes) {
-				throw new Error("Stored object failed integrity verification");
-			}
-			const bytes = await readFile(path, signal ? { signal } : undefined);
-			if (bytes.byteLength !== expectedBytes || digest(bytes) !== sha256)
-				throw new Error("Stored object failed integrity verification");
-			return bytes;
-		} catch (error) {
-			if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") {
-				throw new Error("Object not found");
-			}
-			throw error;
-		}
+		return this.#readVerified(profileId, sha256, { exactBytes: expectedBytes }, signal);
 	}
 
 	async #getVerified(profileId: string, sha256: string, maxBytes: number, signal?: AbortSignal): Promise<Uint8Array> {
+		return this.#readVerified(profileId, sha256, { maxBytes }, signal);
+	}
+
+	async #readVerified(
+		profileId: string,
+		sha256: string,
+		sizeRule: { readonly exactBytes: number } | { readonly maxBytes: number },
+		signal?: AbortSignal,
+	): Promise<Uint8Array> {
 		signal?.throwIfAborted();
 		const path = this.#objectPath(profileId, sha256);
 		let handle: Awaited<ReturnType<typeof open>> | undefined;
@@ -292,7 +281,9 @@ export class FileSystemObjectStore {
 			handle = await open(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
 			signal?.throwIfAborted();
 			const info = await handle.stat();
-			if (!info.isFile() || info.size > maxBytes) {
+			const sizeInvalid =
+				"exactBytes" in sizeRule ? info.size !== sizeRule.exactBytes : info.size > sizeRule.maxBytes;
+			if (!info.isFile() || sizeInvalid) {
 				throw new Error("Stored object failed integrity verification");
 			}
 			const buffer = Buffer.allocUnsafe(info.size);
@@ -332,15 +323,11 @@ export class FileSystemObjectStore {
 		});
 	}
 
-	/** Folder GC's quarantine (C1D §9.8): the object's NAS file moves to `<root>/.quarantine/<profileId>/
-	 * <sha256>.<leaseId>`, one rename on the same file system, and both directories are synced. `moved` also when this
-	 * lease moved it before (a lane sent again); `absent` when there is no NAS file. */
 	async quarantine(profileId: string, sha256: string, leaseId: string): Promise<"moved" | "absent"> {
 		const source = this.#objectPath(profileId, sha256);
 		const target = this.#quarantinePath(profileId, sha256, leaseId);
 		return this.#io(source, async (signal) => {
-			// The scan may remove an empty company folder between its mkdir (or the mkdir's sync) and the rename: then
-			// both are asked once more, so a NAS file that is still there is never taken for an absent one.
+			// WHY: Retry once if listQuarantine removed an empty company folder between mkdir and rename.
 			for (let attempt = 1; ; attempt++) {
 				signal.throwIfAborted();
 				try {
@@ -353,7 +340,6 @@ export class FileSystemObjectStore {
 					signal.throwIfAborted();
 					if (!(await this.#exists(source))) {
 						if (!(await this.#exists(target))) return "absent";
-						// This lease moved it before; that lane may have stopped before its syncs.
 						break;
 					}
 					if (attempt === 2) throw error;
@@ -365,9 +351,6 @@ export class FileSystemObjectStore {
 		});
 	}
 
-	/** Before the finish of an object with no NAS file: an empty marker `<sha256>.<leaseId>.<bytes>.replica` in the
-	 * quarantine directory says its Storage replica is the only copy, so a lane that stops after the finish leaves
-	 * the scan something to find. The name is the whole record, so creating it is one atomic step. */
 	async markReplicaOnly(profileId: string, sha256: string, leaseId: string, bytes: number): Promise<void> {
 		if (!Number.isSafeInteger(bytes) || bytes < 0 || bytes > MAX_QUARANTINED_BYTES)
 			throw new Error("Object size is invalid");
@@ -393,8 +376,6 @@ export class FileSystemObjectStore {
 		});
 	}
 
-	/** Puts a quarantined object back: its file is renamed to the object's NAS path (replacing a copy put there since,
-	 * which has the same bytes) and both directories are synced; its marker, if any, is removed. */
 	async restoreQuarantined(profileId: string, sha256: string, leaseId: string, bytes: number): Promise<void> {
 		const source = this.#quarantinePath(profileId, sha256, leaseId);
 		const target = this.#objectPath(profileId, sha256);
@@ -417,14 +398,12 @@ export class FileSystemObjectStore {
 		});
 	}
 
-	/** Whether a quarantine entry is still there. */
 	async isQuarantined(entry: QuarantinedObject): Promise<boolean> {
 		const path = this.#quarantinePath(entry.profileId, entry.sha256, entry.leaseId);
 		const name = entry.kind === "file" ? path : `${path}.${entry.bytes}.replica`;
 		return this.#io(name, () => this.#exists(name));
 	}
 
-	/** Removes a quarantined object's file and marker for good. */
 	async removeQuarantined(profileId: string, sha256: string, leaseId: string, bytes: number): Promise<void> {
 		const path = this.#quarantinePath(profileId, sha256, leaseId);
 		await this.#io(path, async () => {
@@ -436,9 +415,6 @@ export class FileSystemObjectStore {
 		});
 	}
 
-	/** Up to `limit` quarantine entries, by company and name, after `after` (an entry's `<profileId>/<name>`). A
-	 * company folder found empty is removed (a lane that meets the removal asks its rename again); a name that is not
-	 * an entry is left alone. */
 	async listQuarantine(limit: number, after?: string): Promise<QuarantinedObject[]> {
 		if (!Number.isSafeInteger(limit) || limit < 1 || limit > 500)
 			throw new Error("Quarantine batch limit is invalid");
@@ -471,10 +447,14 @@ export class FileSystemObjectStore {
 					await rmdir(folder).catch(() => undefined);
 					continue;
 				}
+				const candidates: Array<{
+					name: string;
+					sha256: string;
+					leaseId: string;
+					markerBytes: number | undefined;
+				}> = [];
 				for (const name of names.sort()) {
-					signal.throwIfAborted();
 					if (profileId === afterCompany && afterName !== undefined && name <= afterName) continue;
-					// `<sha256>.<leaseId>`, or a marker `<sha256>.<leaseId>.<bytes>.replica`.
 					const [sha256, leaseId, markerBytes, suffix, ...rest] = name.split(".");
 					if (
 						!SHA256_PATTERN.test(sha256 ?? "") ||
@@ -485,26 +465,49 @@ export class FileSystemObjectStore {
 							: suffix !== "replica" || !/^(0|[1-9][0-9]{0,6})$/.test(markerBytes))
 					)
 						continue;
-					let bytes: number;
-					if (markerBytes !== undefined) bytes = Number(markerBytes);
-					else {
-						const info = await stat(resolve(folder, name)).catch((error: NodeJS.ErrnoException) => {
-							if (error.code === "ENOENT") return undefined;
-							throw error;
-						});
-						if (!info?.isFile()) continue;
-						bytes = info.size;
-					}
-					if (bytes > MAX_QUARANTINED_BYTES) continue;
-					found.push({
-						name: `${profileId}/${name}`,
-						profileId,
+					candidates.push({
+						name,
 						sha256: sha256!,
 						leaseId: leaseId!,
-						bytes,
-						kind: markerBytes === undefined ? "file" : "replica",
+						markerBytes: markerBytes === undefined ? undefined : Number(markerBytes),
 					});
-					if (found.length >= limit) return found;
+				}
+				let index = 0;
+				while (index < candidates.length && found.length < limit) {
+					signal.throwIfAborted();
+					const batchSize = Math.min(QUARANTINE_STAT_CONCURRENCY, limit - found.length, candidates.length - index);
+					const batch = candidates.slice(index, index + batchSize);
+					index += batchSize;
+					const resolved = await Promise.all(
+						batch.map(async (item): Promise<QuarantinedObject | undefined> => {
+							let bytes: number;
+							if (item.markerBytes !== undefined) {
+								bytes = item.markerBytes;
+							} else {
+								const info = await stat(resolve(folder, item.name)).catch((error: NodeJS.ErrnoException) => {
+									if (error.code === "ENOENT") return undefined;
+									throw error;
+								});
+								if (!info?.isFile()) return undefined;
+								bytes = info.size;
+							}
+							if (bytes > MAX_QUARANTINED_BYTES) return undefined;
+							return {
+								name: `${profileId}/${item.name}`,
+								profileId,
+								sha256: item.sha256,
+								leaseId: item.leaseId,
+								bytes,
+								kind: item.markerBytes === undefined ? "file" : "replica",
+							};
+						}),
+					);
+					signal.throwIfAborted();
+					for (const entry of resolved) {
+						if (!entry) continue;
+						found.push(entry);
+						if (found.length >= limit) return found;
+					}
 				}
 			}
 			return found;
@@ -611,7 +614,6 @@ export class FileSystemObjectStore {
 		this.#knownDirs.add(directory);
 	}
 
-	/** Creates a directory and its missing parents, syncing each new name into its parent. */
 	async #directories(path: string): Promise<void> {
 		const existing = this.#creatingDirs.get(path);
 		if (existing) return existing;

@@ -1,15 +1,11 @@
 import { createHash } from "node:crypto";
 import { gzipSync } from "node:zlib";
 import {
-	CLOUD_CODING_COMMAND_PAGE_BYTES,
-	type CloudCodingCommandReceipt,
 	compareSurfaceLibraryPosts,
 	IDENTITY_TOKENS_CSS_PATH,
 	isSurfaceAskSource,
 	isUuid,
 	type JsonValue,
-	parseCloudCodingCommandRead,
-	parseCloudCodingCommandReceipt,
 	parseEconomicsDocument,
 	parseStrategyHypothesesDocument,
 	parseStrategyLandscapeDocument,
@@ -45,9 +41,7 @@ import {
 	surfaceWhyPointers,
 } from "@qorpera/contracts";
 import { decodeInspectImageOutput } from "./cloud-coding-image-inspect.ts";
-import { cloudControlPause } from "./cloud-control-errors.ts";
 import { FolderImageRefusal, type FolderImageView, folderImageView, oneImageAtATime } from "./cloud-folder-images.ts";
-import { cloudToolRequest } from "./cloud-native-tool-authority.ts";
 import {
 	type CloudNativeTool,
 	CloudToolArgumentRefusal,
@@ -56,6 +50,12 @@ import {
 } from "./cloud-native-tool-boundary.ts";
 import type { CloudRuntimeToolOperation } from "./cloud-runtime-observability.ts";
 import type { StudioChatGptVoiceMachine } from "./cloud-studio-voice-recorder.ts";
+import {
+	runBoundedConcurrency,
+	runStudioCodingCommand,
+	sanitizeRefusalDetail,
+	shellQuote,
+} from "./cloud-surface-shared.ts";
 
 export const STUDIO_INSPECT_SURFACE_SCHEMA = "qorpera.studio-surface-inspect/v1";
 
@@ -64,10 +64,11 @@ export type InspectSurfaceViewport = "desktop" | "mobile";
 
 const WORK_ROOT = "/tmp/qorpera-studio-inspect";
 const UPLOAD_CHUNK_BYTES = 14_000;
+const UPLOAD_CHUNK_CONCURRENCY = 5;
+const MAX_INLINE_INIT_PAYLOAD_BYTES = 13_500;
 const MAX_UPLOAD_CHUNKS = 36;
 const CAPTURE_TIMEOUT_MS = 45_000;
 const SETUP_TIMEOUT_MS = 20_000;
-const CANCEL_ON_ABORT_MS = 5_000;
 const MAX_INLINE_IMAGE_BYTES = 24_000;
 const MAX_TOTAL_INLINE_IMAGES_BYTES = 64_000;
 const MAX_INLINE_SVG_BYTES = 24_000;
@@ -122,25 +123,39 @@ const CAPTURE_SCRIPT_CJS = [
 	"};",
 	'const ASSET_MIME = new Set(["image/png", "image/jpeg", "image/webp", "image/svg+xml", "model/gltf-binary"]);',
 	'const inside = (root, p) => { const r = path.relative(root, p); return Boolean(r && r !== ".." && !r.startsWith(".." + path.sep) && !path.isAbsolute(r)); };',
+	'const decodeRelPath = (raw) => raw.split("/").map(decodeURIComponent).join("/");',
+	"const readJoinedB64 = (basePath) => {",
+	"  if (fs.existsSync(basePath)) {",
+	'    const raw = fs.readFileSync(basePath, "utf8");',
+	"    try { fs.unlinkSync(basePath); } catch {}",
+	"    return raw;",
+	"  }",
+	"  const parts = [];",
+	"  for (let i = 0; ; i++) {",
+	'    const partPath = basePath + ".p" + i;',
+	"    if (!fs.existsSync(partPath)) break;",
+	'    parts.push(fs.readFileSync(partPath, "utf8"));',
+	"    try { fs.unlinkSync(partPath); } catch {}",
+	"  }",
+	'  return parts.length > 0 ? parts.join("") : null;',
+	"};",
 	"(async () => {",
 	'  if (!work || !path.isAbsolute(work)) throw new Error("work must be absolute");',
 	'  const siteDir = path.join(work, "site");',
 	'  const stagedDir = path.join(siteDir, "staged");',
-	'  const gzPath = path.join(siteDir, "index.html.gz.b64");',
+	'  const htmlB64 = readJoinedB64(path.join(siteDir, "index.html.gz.b64"));',
 	'  const htmlPath = path.join(siteDir, "index.html");',
-	"  if (fs.existsSync(gzPath)) {",
-	'    const gz = Buffer.from(fs.readFileSync(gzPath, "utf8"), "base64");',
+	"  if (htmlB64 !== null) {",
+	'    const gz = Buffer.from(htmlB64, "base64");',
 	"    fs.writeFileSync(htmlPath, zlib.gunzipSync(gz));",
-	"    try { fs.unlinkSync(gzPath); } catch {}",
 	"  }",
 	'  const cwdReal = fs.realpathSync(".");',
 	'  let tmpReal = "/tmp"; try { tmpReal = fs.realpathSync("/tmp"); } catch {}',
 	"  const localAssets = new Map();",
 	"  const staleLocalAssets = new Set();",
-	'  const stagedGz = path.join(siteDir, "staged.json.gz.b64");',
-	"  if (fs.existsSync(stagedGz)) {",
-	'    const bundle = JSON.parse(zlib.gunzipSync(Buffer.from(fs.readFileSync(stagedGz, "utf8"), "base64")).toString("utf8"));',
-	"    try { fs.unlinkSync(stagedGz); } catch {}",
+	'  const stagedB64 = readJoinedB64(path.join(siteDir, "staged.json.gz.b64"));',
+	"  if (stagedB64 !== null) {",
+	'    const bundle = JSON.parse(zlib.gunzipSync(Buffer.from(stagedB64, "base64")).toString("utf8"));',
 	"    if (bundle && typeof bundle.files === 'object' && bundle.files) {",
 	"      for (const [rel, entry] of Object.entries(bundle.files)) {",
 	'        if (!rel || rel.startsWith("/") || rel.includes("\\\\") || rel.includes("\\0")) continue;',
@@ -171,13 +186,14 @@ const CAPTURE_SCRIPT_CJS = [
 	'    const candidate = path.resolve("/company", folderRootRaw);',
 	'    try { const real = fs.realpathSync(candidate); const comp = fs.realpathSync("/company"); if (inside(comp, real)) companyDir = real; } catch {}',
 	"  }",
-	"  const sendFile = (res, filePath, allowedSet) => {",
+	"  const sendFile = (res, filePath, allowedSet, cors) => {",
 	"    const mime = MIME[path.extname(filePath).toLowerCase()];",
 	"    if (!mime || (allowedSet && !allowedSet.has(mime))) { res.writeHead(404); res.end(); return; }",
-	'    res.writeHead(200, { "Content-Type": mime });',
+	'    const headers = cors ? { "Content-Type": mime, "Access-Control-Allow-Origin": "*" } : { "Content-Type": mime };',
+	"    res.writeHead(200, headers);",
 	"    fs.createReadStream(filePath).pipe(res);",
 	"  };",
-	"  const sendLocal = (res, rel, hit) => {",
+	"  const sendLocal = (res, rel, hit, cors) => {",
 	"    try {",
 	"      const st = fs.statSync(hit.real);",
 	"      if (!st.isFile() || st.size > 8 * 1024 * 1024) return { ok: false, stale: false };",
@@ -187,7 +203,8 @@ const CAPTURE_SCRIPT_CJS = [
 	'      if (hit.sha256 && crypto.createHash("sha256").update(data).digest("hex") !== hit.sha256) {',
 	"        return { ok: false, stale: true };",
 	"      }",
-	'      res.writeHead(200, { "Content-Type": mime });',
+	'      const headers = cors ? { "Content-Type": mime, "Access-Control-Allow-Origin": "*" } : { "Content-Type": mime };',
+	"      res.writeHead(200, headers);",
 	"      res.end(data);",
 	"      return { ok: true, stale: false };",
 	"    } catch { return { ok: false, stale: false }; }",
@@ -195,20 +212,20 @@ const CAPTURE_SCRIPT_CJS = [
 	"  const server = http.createServer((req, res) => {",
 	'    const reqPath = (req.url || "/").split("?")[0];',
 	'    if (companyDir && reqPath.startsWith("/company-asset/")) {',
-	'      let rel = ""; try { rel = decodeURIComponent(reqPath.slice("/company-asset/".length)); } catch { res.writeHead(400); res.end(); return; }',
-	"      try { const resolved = fs.realpathSync(path.resolve(companyDir, rel)); if (!inside(companyDir, resolved) || !fs.statSync(resolved).isFile()) { res.writeHead(404); res.end(); return; } sendFile(res, resolved, ASSET_MIME); return; } catch { res.writeHead(404); res.end(); return; }",
+	'      let rel = ""; try { rel = decodeRelPath(reqPath.slice("/company-asset/".length)); } catch { res.writeHead(400); res.end(); return; }',
+	"      try { const resolved = fs.realpathSync(path.resolve(companyDir, rel)); if (!inside(companyDir, resolved) || !fs.statSync(resolved).isFile()) { res.writeHead(404); res.end(); return; } sendFile(res, resolved, ASSET_MIME, false); return; } catch { res.writeHead(404); res.end(); return; }",
 	"    }",
 	'    if (reqPath.startsWith("/staged/") || reqPath.startsWith("/staged-asset/")) {',
 	'      const prefix = reqPath.startsWith("/staged-asset/") ? "/staged-asset/" : "/staged/";',
-	'      let rel = ""; try { rel = decodeURIComponent(reqPath.slice(prefix.length)).replace(/^\\/+/, ""); } catch { res.writeHead(400); res.end(); return; }',
+	'      let rel = ""; try { rel = decodeRelPath(reqPath.slice(prefix.length)).replace(/^\\/+/, ""); } catch { res.writeHead(400); res.end(); return; }',
 	'      if (!rel || rel.includes("\\\\") || rel.includes("\\0")) { res.writeHead(404); res.end(); return; }',
 	"      const localHit = localAssets.get(rel);",
-	"      const localResult = localHit ? sendLocal(res, rel, localHit) : { ok: false, stale: false };",
+	"      const localResult = localHit ? sendLocal(res, rel, localHit, true) : { ok: false, stale: false };",
 	"      if (localResult.ok) return;",
 	"      const stagedTarget = path.resolve(stagedDir, rel);",
-	"      if (inside(stagedDir, stagedTarget) && fs.existsSync(stagedTarget) && fs.statSync(stagedTarget).isFile()) { sendFile(res, stagedTarget, null); return; }",
+	"      if (inside(stagedDir, stagedTarget) && fs.existsSync(stagedTarget) && fs.statSync(stagedTarget).isFile()) { sendFile(res, stagedTarget, null, true); return; }",
 	"      if (localResult.stale) staleLocalAssets.add(rel);",
-	'      if (companyDir && prefix === "/staged/") { try { const compHit = fs.realpathSync(path.resolve(companyDir, rel)); if (inside(companyDir, compHit) && fs.statSync(compHit).isFile()) { sendFile(res, compHit, null); return; } } catch {} }',
+	'      if (companyDir && prefix === "/staged/") { try { const compHit = fs.realpathSync(path.resolve(companyDir, rel)); if (inside(companyDir, compHit) && fs.statSync(compHit).isFile()) { sendFile(res, compHit, null, true); return; } } catch {} }',
 	'      res.writeHead(404); res.end("not found"); return;',
 	"    }",
 	'    const rel = reqPath === "/" ? "index.html" : reqPath.replace(/^\\/+/, "");',
@@ -216,12 +233,12 @@ const CAPTURE_SCRIPT_CJS = [
 	"    if (!inside(siteDir, resolved) || !fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {",
 	'      res.writeHead(404); res.end("not found"); return;',
 	"    }",
-	"    sendFile(res, resolved, null);",
+	"    sendFile(res, resolved, null, false);",
 	"  });",
 	'  await new Promise((res) => server.listen(0, "127.0.0.1", res));',
 	"  const port = server.address().port;",
 	'  const userData = path.join(work, "chrome");',
-	'  const proc = spawn(findChrome(), ["--headless=new", "--disable-gpu", "--no-sandbox", "--disable-dev-shm-usage", "--hide-scrollbars", "--remote-debugging-port=0", "--user-data-dir=" + userData, "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });',
+	'  const proc = spawn(findChrome(), ["--headless=new", "--disable-gpu", "--no-sandbox", "--disable-dev-shm-usage", "--hide-scrollbars", "--remote-debugging-port=0", "--user-data-dir=" + userData, "about:blank"], { stdio: ["ignore", "ignore", "pipe"], detached: true });',
 	"  let ws = null;",
 	"  try {",
 	'    let wsUrl = null, errBuf = "", spawnErr = null;',
@@ -276,12 +293,21 @@ const CAPTURE_SCRIPT_CJS = [
 	'    for (let i = 0; i < data.length; i += 49152) await writeAll(data.subarray(i, Math.min(data.length, i + 49152)).toString("base64"));',
 	"  } finally {",
 	"    try { if (ws) ws.close(); } catch {}",
+	'    try { if (proc.pid) process.kill(-proc.pid, "SIGKILL"); } catch {}',
 	'    try { proc.kill("SIGKILL"); } catch {}',
 	"    try { server.close(); } catch {}",
 	"    try { fs.rmSync(work, { recursive: true, force: true }); } catch {}",
 	"  }",
 	"})().catch((e) => { process.stderr.write(String(e && e.message ? e.message : e) + '\\n'); try { fs.rmSync(work, { recursive: true, force: true }); } catch {} process.exit(1); });",
 ].join("\n");
+
+const CAPTURE_SCRIPT_HASH = createHash("sha256").update(CAPTURE_SCRIPT_CJS).digest("hex").slice(0, 16);
+const CACHED_CAPTURE_SCRIPT = `/tmp/qorpera-studio-inspect-capture-${CAPTURE_SCRIPT_HASH}.cjs`;
+const cachedCaptureWorkers = new Set<string>();
+
+function encodeAssetPath(rel: string): string {
+	return rel.split("/").map(encodeURIComponent).join("/");
+}
 
 const GLB_PREVIEW_SCRIPT = `<script>(()=>{
 const hexRgb=(h)=>{const c=String(h||"").replace("#","").trim();const f=c.length===3?c[0]+c[0]+c[1]+c[1]+c[2]+c[2]:c.slice(0,6);const n=parseInt(f,16);return Number.isFinite(n)?[(n>>16)&255,(n>>8)&255,n&255]:null;};
@@ -458,37 +484,75 @@ export function studioAskChart(
 	const x = ask.x ?? "";
 	const ys = Array.isArray(ask.y) ? ask.y : ask.y === undefined ? [] : [ask.y as string];
 	const kind = ask.kind ?? "line";
-	const categories = [...new Set(rows.map((row) => String(row[x] ?? "")))];
 	const number = (value: unknown) => (typeof value === "number" && Number.isFinite(value) ? value : null);
-	const series =
-		kind === "pie" || kind === "funnel"
-			? [
-					{
-						name: ys[0] ?? "",
-						data: rows.map((row) => ({ name: String(row[x] ?? ""), value: number(row[ys[0] ?? ""]) })),
-					},
-				]
-			: ask.series !== undefined
-				? [...new Set(rows.map((row) => String(row[ask.series as string] ?? "")))].map((name) => ({
-						name,
-						data: categories.map((category) =>
-							number(
-								rows.find(
-									(row) =>
-										String(row[x] ?? "") === category && String(row[ask.series as string] ?? "") === name,
-								)?.[ys[0] ?? ""],
-							),
-						),
-					}))
-				: ys.map((column) => ({
-						name: column,
-						data: categories.map((category) =>
-							number(rows.find((row) => String(row[x] ?? "") === category)?.[column]),
-						),
-					}));
+
+	if (kind === "pie" || kind === "funnel") {
+		const y0 = ys[0] ?? "";
+		return parseSurfaceChartDocument({
+			kind,
+			...(ask.stacked ? { stacked: true } : {}),
+			...(ask.unit ? { unit: ask.unit } : {}),
+			series: [
+				{
+					name: y0,
+					data: rows.map((row) => ({ name: String(row[x] ?? ""), value: number(row[y0]) })),
+				},
+			],
+		});
+	}
+
+	const categories: string[] = [];
+	const seenCategories = new Set<string>();
+	let series: { name: string; data: (number | null)[] }[];
+
+	if (ask.series !== undefined) {
+		const seriesCol = ask.series as string;
+		const y0 = ys[0] ?? "";
+		const seriesNames: string[] = [];
+		const bySeries = new Map<string, Map<string, number | null>>();
+		for (const row of rows) {
+			const category = String(row[x] ?? "");
+			if (!seenCategories.has(category)) {
+				seenCategories.add(category);
+				categories.push(category);
+			}
+			const seriesName = String(row[seriesCol] ?? "");
+			let catMap = bySeries.get(seriesName);
+			if (!catMap) {
+				catMap = new Map<string, number | null>();
+				bySeries.set(seriesName, catMap);
+				seriesNames.push(seriesName);
+			}
+			if (!catMap.has(category)) {
+				catMap.set(category, number(row[y0]));
+			}
+		}
+		series = seriesNames.map((name) => {
+			const catMap = bySeries.get(name)!;
+			return {
+				name,
+				data: categories.map((category) => catMap.get(category) ?? null),
+			};
+		});
+	} else {
+		const firstRowByCategory = new Map<string, Record<string, unknown>>();
+		for (const row of rows) {
+			const category = String(row[x] ?? "");
+			if (!seenCategories.has(category)) {
+				seenCategories.add(category);
+				categories.push(category);
+				firstRowByCategory.set(category, row);
+			}
+		}
+		series = ys.map((column) => ({
+			name: column,
+			data: categories.map((category) => number(firstRowByCategory.get(category)?.[column])),
+		}));
+	}
+
 	return parseSurfaceChartDocument({
 		kind,
-		...(kind === "pie" || kind === "funnel" ? {} : { categories }),
+		categories,
 		...(ask.stacked ? { stacked: true } : {}),
 		...(ask.unit ? { unit: ask.unit } : {}),
 		series,
@@ -895,9 +959,32 @@ function renderChartSvg(doc: SurfaceChartDocument, dark: boolean): string {
 					.join("")
 			: "";
 
+	const barValue = (item: unknown): number =>
+		typeof item === "number"
+			? item
+			: item && typeof item === "object" && typeof (item as { value?: unknown }).value === "number"
+				? (item as { value: number }).value
+				: 0;
+	const stackedBarTotals = (): number[] => {
+		const totals: number[] = [];
+		for (let idx = 0; idx < count; idx += 1) {
+			let pos = 0;
+			let neg = 0;
+			for (const s of seriesList) {
+				const val = barValue(s.data[idx]);
+				if (val >= 0) pos += val;
+				else neg += val;
+			}
+			totals.push(pos);
+			if (neg < 0) totals.push(neg);
+		}
+		return totals;
+	};
+	const isStackedBar = doc.kind === "bar" && doc.stacked === true;
+
 	if (doc.kind === "bar" && doc.horizontal === true) {
 		const { min: minV, max: maxV } = resolveAxisSpan(
-			allNums,
+			isStackedBar ? stackedBarTotals() : allNums,
 			doc.xAxisMin ?? doc.yAxisMin,
 			doc.xAxisMax ?? doc.yAxisMax,
 			true,
@@ -918,21 +1005,32 @@ function renderChartSvg(doc: SurfaceChartDocument, dark: boolean): string {
 			})
 			.join("");
 		const groupH = plotH / count;
-		const barH = Math.max(8, Math.min(28, (groupH * 0.72) / Math.max(seriesList.length, 1)));
+		const barH = isStackedBar
+			? Math.max(10, Math.min(32, groupH * 0.68))
+			: Math.max(8, Math.min(28, (groupH * 0.72) / Math.max(seriesList.length, 1)));
+		const posAcc = isStackedBar ? new Array<number>(count).fill(0) : null;
+		const negAcc = isStackedBar ? new Array<number>(count).fill(0) : null;
 		let shapes = "";
 		seriesList.forEach((s, sIdx) => {
 			const seriesColor = seriesColors[sIdx]!;
 			s.data.forEach((item, idx) => {
-				const val =
-					typeof item === "number"
-						? item
-						: item && typeof item === "object" && typeof item.value === "number"
-							? item.value
-							: 0;
+				const val = barValue(item);
 				const barColor =
 					item && typeof item === "object" && item.color
 						? resolveSvgColor(item.color, seriesColor, palette, dark)
 						: seriesColor;
+				if (isStackedBar && posAcc && negAcc) {
+					if (val === 0) return;
+					const y = padT + idx * groupH + (groupH - barH) / 2;
+					const baseVal = val >= 0 ? posAcc[idx]! : negAcc[idx]!;
+					const nextVal = baseVal + val;
+					if (val >= 0) posAcc[idx] = nextVal;
+					else negAcc[idx] = nextVal;
+					const xa = xFor(baseVal);
+					const xb = xFor(nextVal);
+					shapes += `<rect x="${Math.min(xa, xb)}" y="${y}" width="${Math.max(2, Math.abs(xb - xa))}" height="${Math.max(2, barH - 2)}" rx="3" fill="${barColor}"/>`;
+					return;
+				}
 				const y = padT + idx * groupH + (groupH - barH * seriesList.length) / 2 + sIdx * barH;
 				const x1 = xFor(val);
 				shapes += `<rect x="${Math.min(x0, x1)}" y="${y}" width="${Math.max(2, Math.abs(x1 - x0))}" height="${Math.max(2, barH - 2)}" rx="4" fill="${barColor}"/>`;
@@ -955,7 +1053,12 @@ function renderChartSvg(doc: SurfaceChartDocument, dark: boolean): string {
 		return `<svg viewBox="0 0 ${W} ${H}" class="pv-svg">${legend}${gridLines}${shapes}${yLabels}</svg>`;
 	}
 
-	const { min: minY, max: maxY } = resolveAxisSpan(allNums, doc.yAxisMin, doc.yAxisMax, true);
+	const { min: minY, max: maxY } = resolveAxisSpan(
+		isStackedBar ? stackedBarTotals() : allNums,
+		doc.yAxisMin,
+		doc.yAxisMax,
+		true,
+	);
 	const padL = 62;
 	const padR = 20;
 	const padT = 26;
@@ -975,21 +1078,32 @@ function renderChartSvg(doc: SurfaceChartDocument, dark: boolean): string {
 	let shapes = "";
 	if (doc.kind === "bar") {
 		const groupW = plotW / count;
-		const barW = Math.max(8, Math.min(36, (groupW * 0.72) / Math.max(seriesList.length, 1)));
+		const barW = isStackedBar
+			? Math.max(12, Math.min(44, groupW * 0.68))
+			: Math.max(8, Math.min(36, (groupW * 0.72) / Math.max(seriesList.length, 1)));
 		const y0 = yFor(Math.max(minY, Math.min(maxY, 0)));
+		const posAcc = isStackedBar ? new Array<number>(count).fill(0) : null;
+		const negAcc = isStackedBar ? new Array<number>(count).fill(0) : null;
 		seriesList.forEach((s, sIdx) => {
 			const seriesColor = seriesColors[sIdx]!;
 			s.data.forEach((item, idx) => {
-				const val =
-					typeof item === "number"
-						? item
-						: item && typeof item === "object" && typeof item.value === "number"
-							? item.value
-							: 0;
+				const val = barValue(item);
 				const barColor =
 					item && typeof item === "object" && item.color
 						? resolveSvgColor(item.color, seriesColor, palette, dark)
 						: seriesColor;
+				if (isStackedBar && posAcc && negAcc) {
+					if (val === 0) return;
+					const x = padL + idx * groupW + (groupW - barW) / 2;
+					const baseVal = val >= 0 ? posAcc[idx]! : negAcc[idx]!;
+					const nextVal = baseVal + val;
+					if (val >= 0) posAcc[idx] = nextVal;
+					else negAcc[idx] = nextVal;
+					const ya = yFor(baseVal);
+					const yb = yFor(nextVal);
+					shapes += `<rect x="${x}" y="${Math.min(ya, yb)}" width="${Math.max(2, barW - 2)}" height="${Math.max(2, Math.abs(yb - ya))}" rx="3" fill="${barColor}"/>`;
+					return;
+				}
 				const x = padL + idx * groupW + (groupW - barW * seriesList.length) / 2 + sIdx * barW;
 				const y1 = yFor(val);
 				shapes += `<rect x="${x}" y="${Math.min(y0, y1)}" width="${barW - 2}" height="${Math.max(2, Math.abs(y1 - y0))}" rx="4" fill="${barColor}"/>`;
@@ -1367,7 +1481,7 @@ function renderBlockHtml(
 			} else if (known) {
 				const rel = known.path.startsWith(rootPrefix) ? known.path.slice(rootPrefix.length) : undefined;
 				if (known.meta.inCompanyMount && rel && known.meta.mediaType.startsWith("image/")) {
-					visual = `<img class="pv-mark-img" src="/company-asset/${encodeURI(rel)}" alt="${escapeHtml(title)}"/>`;
+					visual = `<img class="pv-mark-img" src="/company-asset/${encodeAssetPath(rel)}" alt="${escapeHtml(title)}"/>`;
 				} else {
 					visual = `<div class="pv-art-badge">${escapeHtml(known.meta.mediaType)} · ${Math.round(known.meta.bytes / 1024)} KB</div>`;
 				}
@@ -1499,7 +1613,7 @@ function renderBlockHtml(
 						return `<figure class="pv-art-card is-doc"><div class="pv-art-badge">${escapeHtml(rel.split(".").pop()?.toUpperCase() ?? "FILE")} · ${kb} KB</div><figcaption>${escapeHtml(rel)}</figcaption></figure>`;
 					}
 					if (known?.inCompanyMount && known.mediaType.startsWith("image/")) {
-						return `<figure class="pv-art-card"><img src="/company-asset/${encodeURI(rel)}" alt="${escapeHtml(rel)}"/><figcaption>${escapeHtml(rel)}</figcaption></figure>`;
+						return `<figure class="pv-art-card"><img src="/company-asset/${encodeAssetPath(rel)}" alt="${escapeHtml(rel)}"/><figcaption>${escapeHtml(rel)}</figcaption></figure>`;
 					}
 					if (known) {
 						const kb = Math.max(1, Math.round(known.bytes / 1024));
@@ -1698,7 +1812,7 @@ function renderBlockHtml(
 			if (stagedUrl) {
 				return wrap(
 					title,
-					`<iframe class="pv-module" style="height:${h}px" sandbox="allow-scripts allow-same-origin" src="${escapeHtml(stagedUrl)}"></iframe>`,
+					`<iframe class="pv-module" style="height:${h}px" sandbox="allow-scripts" src="${escapeHtml(stagedUrl)}"></iframe>`,
 					true,
 				);
 			}
@@ -1769,7 +1883,7 @@ function renderBlockHtml(
 				const rel = glbPath?.startsWith(rootPrefix) ? glbPath.slice(rootPrefix.length) : undefined;
 				const glbUrl =
 					(glbPath ? previewCtx.assetUrls?.[glbPath] : undefined) ??
-					(known?.inCompanyMount && rel ? `/company-asset/${encodeURI(rel)}` : undefined);
+					(known?.inCompanyMount && rel ? `/company-asset/${encodeAssetPath(rel)}` : undefined);
 				const hasGlb = Boolean(glbUrl || (glbPath && (snapshot.binaries[glbPath] || known)));
 				if (!hasGlb) {
 					warnings.push(`Stage 3D references "${glbName}" which has not been staged yet.`);
@@ -1829,7 +1943,14 @@ function renderBlockHtml(
 	}
 }
 
-function previewTab(snapshot: StudioInspectSnapshot, tabId: string | undefined) {
+interface ResolvedPreviewTab {
+	readonly read: ReturnType<typeof readSurfaceLayout> | undefined;
+	readonly tabs: readonly { readonly id: string; readonly title: string }[];
+	readonly activeTab: SurfaceTab<SurfaceReadNode>;
+	readonly layout: SurfaceLayoutRead;
+}
+
+function previewTab(snapshot: StudioInspectSnapshot, tabId: string | undefined): ResolvedPreviewTab {
 	const layoutPath = snapshot.folderRoot ? `${snapshot.folderRoot}/${SURFACE_LAYOUT_PATH}` : SURFACE_LAYOUT_PATH;
 	const layoutText = snapshot.files[layoutPath];
 	const read = layoutText === undefined ? undefined : readSurfaceLayout(layoutText);
@@ -1839,8 +1960,8 @@ function previewTab(snapshot: StudioInspectSnapshot, tabId: string | undefined) 
 	if (tabId) {
 		activeTab = layout.tabs.find((tab) => tab.id === tabId);
 		if (!activeTab) {
-			throw new CloudToolArgumentRefusal(
-				`Tab "${tabId}" was not found. Available tabs: ${tabs.map((t) => t.id).join(", ")}`,
+			throw new CloudToolRefusal(
+				`TAB_NOT_FOUND: ${sanitizeRefusalDetail(`Tab "${tabId}" was not found. Available tabs: ${tabs.map((t) => t.id).join(", ")}`)}`,
 			);
 		}
 	} else {
@@ -1986,9 +2107,9 @@ export function studioLookWarnings(snapshot: StudioInspectSnapshot, today: strin
 	return warnings;
 }
 
-export function studioPreviewAsks(snapshot: StudioInspectSnapshot, tabId?: string): SurfaceAskSource[] {
+function asksInTab(activeTab: SurfaceTab<SurfaceReadNode>): SurfaceAskSource[] {
 	const found = new Map<string, SurfaceAskSource>();
-	for (const node of previewTab(snapshot, tabId).activeTab.blocks) {
+	for (const node of activeTab.blocks) {
 		for (const block of node.type === "row" ? node.blocks : [node]) {
 			const sources = [
 				"from" in block ? block.from : undefined,
@@ -2003,13 +2124,17 @@ export function studioPreviewAsks(snapshot: StudioInspectSnapshot, tabId?: strin
 	return [...found.values()];
 }
 
-export async function askStudioPreview(
+export function studioPreviewAsks(snapshot: StudioInspectSnapshot, tabId?: string): SurfaceAskSource[] {
+	return asksInTab(previewTab(snapshot, tabId).activeTab);
+}
+
+async function resolvePreviewAsks(
 	snapshot: StudioInspectSnapshot,
-	tabId: string | undefined,
+	activeTab: SurfaceTab<SurfaceReadNode>,
 	ask: StudioInspectAsker | undefined,
 	context: CloudToolContext,
 ): Promise<StudioInspectSnapshot> {
-	const asks = studioPreviewAsks(snapshot, tabId);
+	const asks = asksInTab(activeTab);
 	if (asks.length === 0) return snapshot;
 	const answers = await Promise.all(
 		asks.map(
@@ -2022,15 +2147,25 @@ export async function askStudioPreview(
 	return { ...snapshot, answers: new Map(answers) };
 }
 
+export async function askStudioPreview(
+	snapshot: StudioInspectSnapshot,
+	tabId: string | undefined,
+	ask: StudioInspectAsker | undefined,
+	context: CloudToolContext,
+): Promise<StudioInspectSnapshot> {
+	return resolvePreviewAsks(snapshot, previewTab(snapshot, tabId).activeTab, ask, context);
+}
+
 export function renderStudioPreviewHtml(options: {
 	readonly snapshot: StudioInspectSnapshot;
 	readonly tabId?: string;
 	readonly theme: InspectSurfaceTheme;
 	readonly assetUrls?: Readonly<Record<string, string>>;
+	readonly resolvedTab?: ResolvedPreviewTab;
 	readonly today?: string;
 }): RenderedStudioPreview {
 	const { snapshot, theme } = options;
-	const { read, tabs, activeTab, layout } = previewTab(snapshot, options.tabId);
+	const { read, tabs, activeTab, layout } = options.resolvedTab ?? previewTab(snapshot, options.tabId);
 
 	const dark = theme === "dark";
 	const asks: StudioInspectAskReport[] = [];
@@ -2181,154 +2316,13 @@ ${previewCtx.needsGlbScript ? GLB_PREVIEW_SCRIPT : ""}
 	};
 }
 
-async function runMachineStep(options: {
-	readonly machine: StudioChatGptVoiceMachine;
-	readonly key: string;
-	readonly command: string;
-	readonly timeoutMs: number;
-	readonly context: CloudToolContext;
-	readonly pollMs: number;
-}): Promise<{ readonly exitCode: number | null; readonly state: string; readonly output: string }> {
-	const { machine, key, command, timeoutMs, context, pollMs } = options;
-	const { scope, operations, gateway } = machine;
-	const target = { schema: "qorpera.coding-command-target/v1", ...scope };
-
-	const checkedReceipt = (value: unknown, commandId: string, inputSha256?: string): CloudCodingCommandReceipt => {
-		const receipt = parseCloudCodingCommandReceipt(value);
-		if (
-			receipt.workerId !== scope.workerId ||
-			receipt.commandId !== commandId ||
-			(inputSha256 !== undefined && receipt.inputSha256 !== inputSha256)
-		) {
-			throw new Error("Coding command result differs");
-		}
-		return receipt;
-	};
-
-	const cancelOnAbort = async (commandId: string): Promise<void> => {
-		const controller = new AbortController();
-		const timer = setTimeout(() => controller.abort(), CANCEL_ON_ABORT_MS);
-		timer.unref?.();
-		try {
-			await gateway.cancel(scope, commandId, controller.signal);
-		} catch {
-			return;
-		} finally {
-			clearTimeout(timer);
-		}
-	};
-
-	const childObservation = context.observation?.child("coding_run_command");
-	let startedRunningId: string | null = null;
-	let startContent: { kind: string; value?: unknown };
-	try {
-		startContent = await operations.execute({
-			operation: {
-				tool: "coding_run_command",
-				toolVersion: "v1",
-				logicalOperationKey: key,
-				arguments: { operationKey: key, command, timeoutMs },
-				target,
-				requiresCompanyRevision: false,
-			},
-			authorize: (_operation, admitted, authSignal) => gateway.authorize(scope, admitted, authSignal),
-			perform: async (_operation, effect) => {
-				const started = checkedReceipt(
-					await gateway.start(
-						scope,
-						{
-							commandId: effect.receiptId,
-							inputSha256: effect.inputSha256,
-							command,
-							timeoutMs,
-						},
-						effect.signal,
-					),
-					effect.receiptId,
-					effect.inputSha256,
-				);
-				if (started.state === "running") startedRunningId = started.commandId;
-				return { content: { kind: "json", value: started as unknown as JsonValue } };
-			},
-			signal: context.signal,
-			...(childObservation ? { observation: childObservation } : {}),
-		});
-	} catch (error) {
-		if (context.signal.aborted && startedRunningId !== null) await cancelOnAbort(startedRunningId);
-		throw error;
-	}
-	if (startContent.kind !== "json") throw new Error("Coding command result differs");
-	let current = parseCloudCodingCommandReceipt(startContent.value);
-
-	const readReceipt = async (commandId: string, offset: number, limit: number): Promise<CloudCodingCommandReceipt> => {
-		const parsed = parseCloudCodingCommandRead({ commandId, offset, limit });
-		return checkedReceipt(
-			await cloudToolRequest((requestSignal) => gateway.read(scope, parsed, requestSignal), context.signal),
-			commandId,
-		);
-	};
-
-	const deadline = Date.now() + timeoutMs + 5_000;
-	let delay = pollMs;
-	while (current.state === "running") {
-		if (context.signal.aborted) {
-			await cancelOnAbort(current.commandId);
-			context.signal.throwIfAborted();
-		}
-		const remaining = deadline - Date.now();
-		if (remaining <= 0) {
-			await cancelOnAbort(current.commandId);
-			throw new CloudToolRefusal("INSPECT_SURFACE_TIMEOUT: rendering the Studio screenshot timed out.");
-		}
-		try {
-			await cloudControlPause(Math.min(delay, remaining), context.signal);
-		} catch (error) {
-			if (context.signal.aborted) await cancelOnAbort(current.commandId);
-			throw error;
-		}
-		delay = Math.min(1000, Math.max(pollMs, Math.round(delay * 1.5)));
-		current = await readReceipt(current.commandId, current.log.totalBytes, 4);
-	}
-
-	if (
-		current.log.limitReached ||
-		current.log.gapBytes !== undefined ||
-		current.log.totalBytes > MAX_BASE64_OUTPUT_BYTES
-	) {
-		throw new CloudToolRefusal("INSPECT_SURFACE_TOO_LARGE: screenshot exceeded the transfer bound.");
-	}
-	const chunks: string[] = [];
-	let cursor = 0;
-	if (current.log.offset === 0 && current.output.length > 0) {
-		chunks.push(current.output);
-		cursor = current.log.nextOffset;
-	}
-	const total = current.log.totalBytes;
-	while (cursor < total) {
-		context.signal.throwIfAborted();
-		const page = await readReceipt(
-			current.commandId,
-			cursor,
-			Math.max(4, Math.min(CLOUD_CODING_COMMAND_PAGE_BYTES, total - cursor)),
-		);
-		if (page.log.offset !== cursor || page.log.nextOffset <= cursor) break;
-		chunks.push(page.output);
-		cursor = page.log.nextOffset;
-	}
-	return { exitCode: current.exitCode, state: current.state, output: chunks.join("") };
-}
-
-function shellQuote(value: string): string {
-	return `'${value.replaceAll("'", "'\\''")}'`;
-}
-
 function encodedBinaryBundleBytes(rawBytes: number): number {
 	return Math.ceil(rawBytes * 1.45) + 128;
 }
 
 async function prepareInspectAssets(
 	snapshot: StudioInspectSnapshot,
-	tabId: string | undefined,
+	activeTab: SurfaceTab<SurfaceReadNode>,
 	signal: AbortSignal,
 ): Promise<{
 	readonly assetUrls: Record<string, string>;
@@ -2350,13 +2344,13 @@ async function prepareInspectAssets(
 		const rel = relOf(fullPath);
 		if (!rel) continue;
 		bundleLocal[rel] = { src: local.sourcePath, sha256: local.sha256 };
-		assetUrls[fullPath] = `/staged-asset/${encodeURI(rel)}`;
+		assetUrls[fullPath] = `/staged-asset/${encodeAssetPath(rel)}`;
 	}
 	for (const [fullPath, meta] of Object.entries(snapshot.knownBinaries ?? {})) {
 		if (assetUrls[fullPath] || !meta.inCompanyMount) continue;
 		const rel = relOf(fullPath);
 		if (!rel) continue;
-		assetUrls[fullPath] = `/company-asset/${encodeURI(rel)}`;
+		assetUrls[fullPath] = `/company-asset/${encodeAssetPath(rel)}`;
 	}
 
 	let bundleBytes = 0;
@@ -2392,14 +2386,14 @@ async function prepareInspectAssets(
 				bundleFiles[rel] = { b64: Buffer.from(pngBytes).toString("base64") };
 				bundleBytes += cost;
 				previewImages += 1;
-				if (setUrl) assetUrls[fullPath] = `/staged/${encodeURI(rel)}`;
+				if (setUrl) assetUrls[fullPath] = `/staged/${encodeAssetPath(rel)}`;
 			}
 		} else if (entry.mediaType === "model/gltf-binary" && entry.bytes.byteLength <= MAX_STAGED_GLB_UPLOAD_BYTES) {
 			const cost = encodedBinaryBundleBytes(entry.bytes.byteLength);
 			if (bundleBytes + cost <= MAX_STAGED_BUNDLE_BYTES) {
 				bundleFiles[rel] = { b64: Buffer.from(entry.bytes).toString("base64") };
 				bundleBytes += cost;
-				if (setUrl) assetUrls[fullPath] = `/staged/${encodeURI(rel)}`;
+				if (setUrl) assetUrls[fullPath] = `/staged/${encodeAssetPath(rel)}`;
 			}
 		}
 	};
@@ -2408,35 +2402,28 @@ async function prepareInspectAssets(
 		await tryBundleBinary(fullPath, entry, true);
 	}
 
-	const layoutPath = snapshot.folderRoot ? `${snapshot.folderRoot}/${SURFACE_LAYOUT_PATH}` : SURFACE_LAYOUT_PATH;
-	const layoutText = snapshot.files[layoutPath];
-	const read = layoutText === undefined ? undefined : readSurfaceLayout(layoutText);
-	const layout: SurfaceLayoutRead = read && "layout" in read ? read.layout : starterSurfaceLayout(snapshot.starter);
-	const activeTab = (tabId ? layout.tabs.find((tab) => tab.id === tabId) : layout.tabs[0]) ?? layout.tabs[0];
-	if (activeTab) {
-		const blocks = activeTab.blocks.flatMap((node) => (node.type === "row" ? node.blocks : [node]));
-		for (const block of blocks) {
-			if (block.type !== "module") continue;
-			const folder = resolveCompanyPath(snapshot.folderRoot, block.from.replace(/\/+$/, ""));
-			if (!folder) continue;
-			const prefix = `${folder}/`;
-			const indexPath = `${prefix}index.html`;
-			const indexRel = relOf(indexPath);
-			if (!indexRel || snapshot.files[indexPath] === undefined) continue;
-			let addedIndex = false;
-			for (const [fullPath, text] of Object.entries(snapshot.files)) {
-				if (!fullPath.startsWith(prefix)) continue;
-				const rel = relOf(fullPath);
-				if (!rel) continue;
-				const size = Buffer.byteLength(text, "utf8") + 128;
-				if (bundleBytes + size > MAX_STAGED_BUNDLE_BYTES) continue;
-				bundleFiles[rel] = { text };
-				bundleBytes += size;
-				if (fullPath === indexPath) addedIndex = true;
-			}
-			if (addedIndex) {
-				assetUrls[indexPath] = `/staged/${encodeURI(indexRel)}`;
-			}
+	const blocks = activeTab.blocks.flatMap((node) => (node.type === "row" ? node.blocks : [node]));
+	for (const block of blocks) {
+		if (block.type !== "module") continue;
+		const folder = resolveCompanyPath(snapshot.folderRoot, block.from.replace(/\/+$/, ""));
+		if (!folder) continue;
+		const prefix = `${folder}/`;
+		const indexPath = `${prefix}index.html`;
+		const indexRel = relOf(indexPath);
+		if (!indexRel || snapshot.files[indexPath] === undefined) continue;
+		let addedIndex = false;
+		for (const [fullPath, text] of Object.entries(snapshot.files)) {
+			if (!fullPath.startsWith(prefix)) continue;
+			const rel = relOf(fullPath);
+			if (!rel) continue;
+			const size = Buffer.byteLength(text, "utf8") + 128;
+			if (bundleBytes + size > MAX_STAGED_BUNDLE_BYTES) continue;
+			bundleFiles[rel] = { text };
+			bundleBytes += size;
+			if (fullPath === indexPath) addedIndex = true;
+		}
+		if (addedIndex) {
+			assetUrls[indexPath] = `/staged/${encodeAssetPath(indexRel)}`;
 		}
 	}
 
@@ -2448,18 +2435,19 @@ async function prepareInspectAssets(
 	return { assetUrls, bundle: { files: bundleFiles, local: bundleLocal } };
 }
 
+interface ParsedInspectSurfaceArgs {
+	readonly tab?: string;
+	readonly theme: InspectSurfaceTheme;
+	readonly viewport: InspectSurfaceViewport;
+	readonly fullPage: boolean;
+	readonly scrollY: number;
+	readonly changeId?: string;
+}
+
 export function createInspectSurfaceTool(options: InspectSurfaceToolOptions): CloudNativeTool {
 	const pollMs = options.pollMs ?? 150;
-	const parseArgs = (
-		value: unknown,
-	): {
-		readonly tab?: string;
-		readonly theme: InspectSurfaceTheme;
-		readonly viewport: InspectSurfaceViewport;
-		readonly fullPage: boolean;
-		readonly scrollY: number;
-		readonly changeId?: string;
-	} => {
+	const parsedCalls = new WeakMap<object, ParsedInspectSurfaceArgs>();
+	const parseArgs = (value: unknown): ParsedInspectSurfaceArgs => {
 		const allowed = ["tab", "theme", "viewport", "fullPage", "scrollY", "changeId"];
 		if (
 			value !== undefined &&
@@ -2574,7 +2562,7 @@ export function createInspectSurfaceTool(options: InspectSurfaceToolOptions): Cl
 		},
 		parseArguments(value) {
 			const args = parseArgs(value);
-			return {
+			const out = {
 				...(args.tab ? { tab: args.tab } : {}),
 				theme: args.theme,
 				viewport: args.viewport,
@@ -2582,21 +2570,25 @@ export function createInspectSurfaceTool(options: InspectSurfaceToolOptions): Cl
 				scrollY: args.scrollY,
 				...(args.changeId ? { changeId: args.changeId } : {}),
 			};
+			parsedCalls.set(out, args);
+			return out;
 		},
 		async execute(rawArgs, context: CloudToolContext) {
-			const args = parseArgs(rawArgs);
-			const snapshot = await askStudioPreview(
-				await options.loadSnapshot(context.signal, args.changeId ? { changeId: args.changeId } : undefined),
-				args.tab,
-				options.ask,
-				context,
+			const args =
+				(rawArgs && typeof rawArgs === "object" ? parsedCalls.get(rawArgs) : undefined) ?? parseArgs(rawArgs);
+			const loadedSnapshot = await options.loadSnapshot(
+				context.signal,
+				args.changeId ? { changeId: args.changeId } : undefined,
 			);
-			const prepared = await prepareInspectAssets(snapshot, args.tab, context.signal);
+			const resolvedTab = previewTab(loadedSnapshot, args.tab);
+			const snapshot = await resolvePreviewAsks(loadedSnapshot, resolvedTab.activeTab, options.ask, context);
+			const prepared = await prepareInspectAssets(snapshot, resolvedTab.activeTab, context.signal);
 			const rendered = renderStudioPreviewHtml({
 				snapshot,
 				...(args.tab ? { tabId: args.tab } : {}),
 				theme: args.theme,
 				assetUrls: prepared.assetUrls,
+				resolvedTab,
 			});
 			const htmlBytes = Buffer.from(rendered.html, "utf8");
 			if (htmlBytes.byteLength > MAX_PREVIEW_HTML_BYTES) {
@@ -2625,13 +2617,18 @@ export function createInspectSurfaceTool(options: InspectSurfaceToolOptions): Cl
 
 			const runInspectStep = async (stepKey: string, command: string, timeoutMs: number) => {
 				try {
-					return await runMachineStep({
+					return await runStudioCodingCommand({
 						machine: options.machine,
 						key: stepKey,
 						command,
 						timeoutMs,
+						maxOutputBytes: MAX_BASE64_OUTPUT_BYTES,
 						context,
 						pollMs,
+						timeoutRefusal: "INSPECT_SURFACE_TIMEOUT: rendering the Studio screenshot timed out.",
+						tooLargeRefusal: "INSPECT_SURFACE_TOO_LARGE: screenshot exceeded the transfer bound.",
+						incompleteOutputRefusal:
+							"INSPECT_SURFACE_UNAVAILABLE: screenshot output could not be read completely.",
 					});
 				} catch (error) {
 					if (context.signal.aborted || error instanceof CloudToolRefusal) throw error;
@@ -2640,44 +2637,108 @@ export function createInspectSurfaceTool(options: InspectSurfaceToolOptions): Cl
 					);
 				}
 			};
-			const init = await runInspectStep(
-				`studio-inspect:${tag}:init`,
-				`rm -rf ${work} && mkdir -p ${work}/site && cat > ${work}/capture.cjs <<'${SCRIPT_END}'\n${CAPTURE_SCRIPT_CJS}\n${SCRIPT_END}\n: > ${work}/site/index.html.gz.b64${stagedGzB64 ? ` && : > ${work}/site/staged.json.gz.b64` : ""}`,
-				SETUP_TIMEOUT_MS,
-			);
-			if (init.state !== "succeeded") {
-				throw new CloudToolRefusal(
-					`INSPECT_SURFACE_UNAVAILABLE: could not prepare Studio preview on the coding machine (exit ${init.exitCode ?? init.state}).`,
-				);
-			}
 
-			for (let offset = 0, part = 0; offset < gzB64.length; offset += UPLOAD_CHUNK_BYTES, part += 1) {
-				const slice = gzB64.slice(offset, offset + UPLOAD_CHUNK_BYTES);
-				const step = await runInspectStep(
-					`studio-inspect:${tag}:chunk:${part}`,
-					`printf '%s' '${slice}' >> ${work}/site/index.html.gz.b64`,
+			const workerCacheKey = `${options.machine.scope.workerId}:${CAPTURE_SCRIPT_HASH}`;
+			const inlineHtml = gzB64.length <= MAX_INLINE_INIT_PAYLOAD_BYTES;
+			const inlineStaged =
+				stagedGzB64.length > 0 &&
+				(inlineHtml ? gzB64.length : 0) + stagedGzB64.length <= MAX_INLINE_INIT_PAYLOAD_BYTES;
+
+			const uploadCaptureScript = async (keySuffix: string): Promise<void> => {
+				const scriptStep = await runInspectStep(
+					`studio-inspect:${tag}:${keySuffix}`,
+					`if [ ! -s ${CACHED_CAPTURE_SCRIPT} ]; then cat > ${CACHED_CAPTURE_SCRIPT}.tmp.$$ <<'${SCRIPT_END}'\n${CAPTURE_SCRIPT_CJS}\n${SCRIPT_END}\nmv -f ${CACHED_CAPTURE_SCRIPT}.tmp.$$ ${CACHED_CAPTURE_SCRIPT}; fi`,
 					SETUP_TIMEOUT_MS,
 				);
-				if (step.state !== "succeeded") {
+				if (scriptStep.state !== "succeeded") {
 					throw new CloudToolRefusal(
-						`INSPECT_SURFACE_UNAVAILABLE: could not upload Studio preview chunk (exit ${step.exitCode ?? step.state}).`,
+						`INSPECT_SURFACE_UNAVAILABLE: could not install Studio capture script on the coding machine (exit ${scriptStep.exitCode ?? scriptStep.state}).`,
+					);
+				}
+				cachedCaptureWorkers.add(workerCacheKey);
+			};
+
+			const initParts = [`rm -rf ${work}`, `mkdir -p ${work}/site`];
+			if (inlineHtml) initParts.push(`printf '%s' '${gzB64}' > ${work}/site/index.html.gz.b64`);
+			if (inlineStaged) initParts.push(`printf '%s' '${stagedGzB64}' > ${work}/site/staged.json.gz.b64`);
+			const initCommandBody = initParts.join(" && ");
+
+			const scriptWarm = cachedCaptureWorkers.has(workerCacheKey);
+			if (scriptWarm) {
+				const init = await runInspectStep(
+					`studio-inspect:${tag}:init`,
+					`if [ ! -s ${CACHED_CAPTURE_SCRIPT} ]; then exit 42; fi; ${initCommandBody}`,
+					SETUP_TIMEOUT_MS,
+				);
+				if (init.state === "failed" && init.exitCode === 42) {
+					cachedCaptureWorkers.delete(workerCacheKey);
+					await uploadCaptureScript("script");
+					const retryInit = await runInspectStep(
+						`studio-inspect:${tag}:init-retry`,
+						initCommandBody,
+						SETUP_TIMEOUT_MS,
+					);
+					if (retryInit.state !== "succeeded") {
+						throw new CloudToolRefusal(
+							`INSPECT_SURFACE_UNAVAILABLE: could not prepare Studio preview on the coding machine (exit ${retryInit.exitCode ?? retryInit.state}).`,
+						);
+					}
+				} else if (init.state !== "succeeded") {
+					throw new CloudToolRefusal(
+						`INSPECT_SURFACE_UNAVAILABLE: could not prepare Studio preview on the coding machine (exit ${init.exitCode ?? init.state}).`,
+					);
+				}
+			} else {
+				const init = await runInspectStep(`studio-inspect:${tag}:init`, initCommandBody, SETUP_TIMEOUT_MS);
+				if (init.state !== "succeeded") {
+					throw new CloudToolRefusal(
+						`INSPECT_SURFACE_UNAVAILABLE: could not prepare Studio preview on the coding machine (exit ${init.exitCode ?? init.state}).`,
 					);
 				}
 			}
 
-			for (let offset = 0, part = 0; offset < stagedGzB64.length; offset += UPLOAD_CHUNK_BYTES, part += 1) {
-				const slice = stagedGzB64.slice(offset, offset + UPLOAD_CHUNK_BYTES);
-				const step = await runInspectStep(
-					`studio-inspect:${tag}:staged:${part}`,
-					`printf '%s' '${slice}' >> ${work}/site/staged.json.gz.b64`,
-					SETUP_TIMEOUT_MS,
-				);
-				if (step.state !== "succeeded") {
-					throw new CloudToolRefusal(
-						`INSPECT_SURFACE_UNAVAILABLE: could not upload Studio asset chunk (exit ${step.exitCode ?? step.state}).`,
-					);
+			interface UploadTask {
+				readonly kind: "script" | "html" | "staged";
+				readonly key: string;
+				readonly command?: string;
+			}
+			const uploadTasks: UploadTask[] = [];
+			if (!cachedCaptureWorkers.has(workerCacheKey)) {
+				uploadTasks.push({ kind: "script", key: "script" });
+			}
+			if (!inlineHtml) {
+				for (let offset = 0, part = 0; offset < gzB64.length; offset += UPLOAD_CHUNK_BYTES, part += 1) {
+					const slice = gzB64.slice(offset, offset + UPLOAD_CHUNK_BYTES);
+					uploadTasks.push({
+						kind: "html",
+						key: `studio-inspect:${tag}:chunk:${part}`,
+						command: `printf '%s' '${slice}' > ${work}/site/index.html.gz.b64.p${part}`,
+					});
 				}
 			}
+			if (stagedGzB64 && !inlineStaged) {
+				for (let offset = 0, part = 0; offset < stagedGzB64.length; offset += UPLOAD_CHUNK_BYTES, part += 1) {
+					const slice = stagedGzB64.slice(offset, offset + UPLOAD_CHUNK_BYTES);
+					uploadTasks.push({
+						kind: "staged",
+						key: `studio-inspect:${tag}:staged:${part}`,
+						command: `printf '%s' '${slice}' > ${work}/site/staged.json.gz.b64.p${part}`,
+					});
+				}
+			}
+			await runBoundedConcurrency(uploadTasks, UPLOAD_CHUNK_CONCURRENCY, context.signal, async (task) => {
+				if (task.kind === "script") {
+					await uploadCaptureScript("script");
+					return;
+				}
+				const step = await runInspectStep(task.key, task.command!, SETUP_TIMEOUT_MS);
+				if (step.state !== "succeeded") {
+					const label = task.kind === "staged" ? "Studio asset chunk" : "Studio preview chunk";
+					throw new CloudToolRefusal(
+						`INSPECT_SURFACE_UNAVAILABLE: could not upload ${label} (exit ${step.exitCode ?? step.state}).`,
+					);
+				}
+			});
 
 			const dims =
 				args.viewport === "mobile"
@@ -2686,13 +2747,14 @@ export function createInspectSurfaceTool(options: InspectSurfaceToolOptions): Cl
 			const folderArg = snapshot.folderRoot ? shellQuote(snapshot.folderRoot) : "''";
 			const capture = await runInspectStep(
 				`studio-inspect:${tag}:capture`,
-				`if [ -x /usr/bin/node ]; then NODE_BIN=/usr/bin/node; else NODE_BIN=node; fi; NODE_OPTIONS= "$NODE_BIN" ${work}/capture.cjs ${work} ${dims.width} ${dims.height} ${dims.mobile} ${args.fullPage ? "1" : "0"} ${args.scrollY} ${folderArg} 2>/dev/null`,
+				`if [ -x /usr/bin/node ]; then NODE_BIN=/usr/bin/node; else NODE_BIN=node; fi; NODE_OPTIONS= "$NODE_BIN" ${CACHED_CAPTURE_SCRIPT} ${work} ${dims.width} ${dims.height} ${dims.mobile} ${args.fullPage ? "1" : "0"} ${args.scrollY} ${folderArg} 2>${work}.err; rc=$?; if [ "$rc" -ne 0 ]; then tail -c 512 ${work}.err 2>/dev/null; fi; rm -f ${work}.err; exit $rc`,
 				CAPTURE_TIMEOUT_MS,
 			);
 
 			if (capture.state !== "succeeded") {
+				const detail = sanitizeRefusalDetail(capture.output, 240);
 				throw new CloudToolRefusal(
-					`INSPECT_SURFACE_UNAVAILABLE: could not render Studio screenshot on the coding machine (exit ${capture.exitCode ?? capture.state}).`,
+					`INSPECT_SURFACE_UNAVAILABLE: could not render Studio screenshot on the coding machine (exit ${capture.exitCode ?? capture.state})${detail ? `: ${detail}` : ""}.`,
 				);
 			}
 			let outputText = capture.output.trim();
@@ -2740,7 +2802,9 @@ export function createInspectSurfaceTool(options: InspectSurfaceToolOptions): Cl
 
 			let view: FolderImageView;
 			try {
-				view = await oneImageAtATime(context.signal, async () => folderImageView(rawPng));
+				view = await oneImageAtATime(context.signal, async () =>
+					folderImageView(rawPng, { fastPathValidPng: true }),
+				);
 			} catch (error) {
 				if (!(error instanceof FolderImageRefusal)) throw error;
 				throw new CloudToolRefusal(`INSPECT_SURFACE_UNREADABLE: ${error.message}.`);

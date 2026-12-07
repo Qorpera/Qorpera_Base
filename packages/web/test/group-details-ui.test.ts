@@ -111,7 +111,11 @@ describe("group details from the conversation header", () => {
 		expect(placeholderLabel(panel)).toBe("Loading group details");
 		expect(visibleText(panel)).not.toContain("Loading");
 		await settle();
-		expect(f.rpc).toHaveBeenCalledWith("qorpera_list_company_rooms", { p_profile_id: profileA.profileId });
+		expect(f.rpc).toHaveBeenCalledWith(
+			"qorpera_list_company_rooms",
+			{ p_profile_id: profileA.profileId },
+			expect.any(AbortSignal),
+		);
 		expect(field("name").value).toBe("Planning");
 		expect(field("purpose").value).toBe("Plan launch");
 		expect(panel.textContent).toContain("Participants (2)");

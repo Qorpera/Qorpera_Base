@@ -1,15 +1,3 @@
-// The kit's drill, on a test machine, never on a node or production:
-//   node scripts/run-on-node.mjs --no-status --sudo -- node deploy/company-data/kit/drill.mjs
-// Root, because the kit's scripts are (their folders hold passwords and keys). Three compose projects stand in for the
-// machines: A the primary's node, B the standby's node, R a restore. A local folder stands in for the NAS folder, one
-// docker network for the office LAN (drill/drill.yml), and a small server for the platform's API (drill/platform-standin.mjs).
-// Proves: (a) init, then the gateway makes a company database and answers a question; (b) the database's port is not
-// published, the gateway's is, on loopback; (e) a slow or failing statement's values never reach the log; (c) a
-// point-in-time restore holds exactly the rows up to the time; (d) a standby streams over TLS, takes over, and its
-// gateway answers with every committed row; (g) the run door: over TLS with the kit's CA pinned and the right token a
-// call reaches it, a wrong token and a pass that redeems to nothing get the same 401, without DATA_RUN_LISTEN no run
-// door listens, the token is in no log, and the promoted standby's door answers too; (f) everything is removed. Every container is capped (docker-compose.yml,
-// drill.yml, DATA_DB_MEMORY), every published port is on 127.0.0.1, and nothing is pulled: the images must be there.
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes, X509Certificate } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
@@ -29,27 +17,21 @@ const POSTGRES_IMAGE = "docker.io/library/postgres:17.6-bookworm@sha256:f3bd19c6
 const NODE_IMAGE = "node:24.21.0-bookworm@sha256:3d27e5c11e5786e309ec3e03f93ae536eb36e6e5eb3714d5eb3300a36157add0";
 const RUN = `cdkit-${process.pid}-${Date.now().toString(36)}`;
 const WORK = mkdtempSync(join(tmpdir(), `${RUN}-`));
-// The NAS stand-in's path has a space; a sibling "nas" folder is what a path split at that space would name.
 const NAS = join(WORK, "nas folder");
 const DECOY = join(WORK, "nas");
 const FOLDER = join(WORK, "folder");
 const LINK = `${RUN}-link`;
 const PACKAGE = join(WORK, "package");
 const DOTENV = join(KIT, ".env");
-// What a script sees besides the kit's .env: on a machine, a root shell or a systemd unit.
 const BARE = { PATH: process.env.PATH, HOME: process.env.HOME ?? "/root" };
 const ENV = "64000000-0000-4000-8000-000000000001";
 const MEMBER = "64000000-0000-4000-8000-000000000002";
 const RUN_ID = "64000000-0000-4000-8000-000000000003";
 const AGENT_ID = "64000000-0000-4000-8000-000000000004";
-// The one name every provider host dials (lib.sh RUN_DOOR_NAMES): the drill checks the cert against it.
 const RUN_DOOR_NAME = "10.41.0.1";
 const newPass = () => randomBytes(32).toString("base64url");
-// Passes the stand-in redeems once each for "shop": A's first, B's after the take-over (each machine has its own stand-in).
 const PASSES = { a: Array.from({ length: 20 }, newPass), b: Array.from({ length: 6 }, newPass) };
 const STORE = companyDatabase(ENV);
-// Company values that must never reach the server's log: a parameter, a parameter a cast fails on, a row's value a
-// constraint names, and a word in a slow statement's own text.
 const marker = (kind) => `drill-${kind}-${randomBytes(8).toString("hex")}`;
 const SECRET = marker("parameter");
 const MARKER_CAST = marker("cast");
@@ -58,7 +40,6 @@ const MARKER_TEXT = marker("text");
 const MARKER_LOOP = marker("loop");
 const MARKER_LOCK_A = marker("lock-a");
 const MARKER_LOCK_B = marker("lock-b");
-// The settings every company database must carry, as the gateway's own code names them (LOG_SETTINGS), read from it.
 const LOG_SETTINGS = (() => {
 	const source = readFileSync(join(KIT, "../gateway/gateway.mjs"), "utf8");
 	const block = /const LOG_SETTINGS = \[([\s\S]*?)\n\];/.exec(source)?.[1] ?? "";
@@ -85,7 +66,6 @@ const FILES = {
 	"data/shop/queries/fails.sql": "-- Divides by zero.\nselect 1 / (length(:value::text) - length(:value::text)) as boom;\n",
 	"data/shop/queries/cast.sql": "-- Reads a number.\nselect :value::integer as n;\n",
 	"data/shop/queries/slow-word.sql": `-- Waits, with a word in its own text.\nselect pg_sleep(1.3) as waited, '${MARKER_TEXT}' as word;\n`,
-	// A function of the company's own that catches every cancel and goes on, an inner statement with a marker in it.
 	"data/shop/tables/002-stubborn.sql": `create function drill_stubborn() returns integer language plpgsql as $f$
 begin
 	loop
@@ -113,7 +93,6 @@ const freePort = () =>
 		});
 	});
 
-// ---- the three stand-in machines
 const machine = (name, linkName, port, files = ["docker-compose.yml", "drill/drill.yml"], runPort = null) => ({
 	name,
 	project: `${RUN}-${name}`,
@@ -142,7 +121,6 @@ const run = (command, args, options = {}) => {
 	const done = spawnSync(command, args, { encoding: "utf8", timeout: 600_000, maxBuffer: 64 * 1024 * 1024, ...options });
 	return { ok: done.status === 0, status: done.status, out: done.stdout ?? "", err: `${done.stderr ?? ""}${done.error ? ` ${done.error.message}` : ""}` };
 };
-// Every script runs from /, never from the kit's folder, with the settings the machine gives it (scriptEnv).
 const script = (m, name, args = [], options = {}) => run("bash", [join(KIT, name), ...args], { cwd: "/", env: { ...m.scriptEnv, ...options.env }, input: options.input, encoding: options.encoding });
 const compose = (m, args, input) => run("docker", ["compose", ...args], { env: m.env, input });
 const sql = (m, text, database = "postgres") => {
@@ -156,10 +134,8 @@ const show = (label, done) => {
 	if (!done.ok) note(`${label} failed (${done.status}): ${tail(done.err)}`);
 };
 const container = (m, service) => compose(m, ["ps", "-aq", service]).out.trim();
-// Count and a hash of every row, in key order: the same text on two copies means the same rows.
 const ROWS = "select count(*) || ' ' || md5(coalesce(string_agg(id || ':' || note || ':' || at, ',' order by id), '')) from shop.orders";
 
-// ---- a member's call to a gateway, as the web makes it: when the gateway asks for a file's text, the caller sends it
 const token = (() => {
 	const part = (value) => Buffer.from(JSON.stringify(value)).toString("base64url");
 	return `${part({ alg: "none" })}.${part({ sub: MEMBER, role: "authenticated" })}.stand-in`;
@@ -182,8 +158,6 @@ const ask = async (m, verb, body, waitMs = 30_000) => {
 	return answer;
 };
 
-// ---- an agent's tool on the run door, as cloud-data-tools.ts calls it: HTTPS with the kit's CA pinned and the name
-// the nodes dial checked, the token as the bearer, a pass in the body. A `need` is asked again with the next pass.
 const door = (m, verb, body, { token, ca = null, pin = true }) =>
 	new Promise((done) => {
 		const text = JSON.stringify(body);
@@ -205,7 +179,9 @@ const door = (m, verb, body, { token, ca = null, pin = true }) =>
 					let value = null;
 					try {
 						value = JSON.parse(Buffer.concat(parts).toString("utf8"));
-					} catch {}
+					} catch {
+						value = null;
+					}
 					done({ status: response.statusCode, value });
 				});
 			},
@@ -224,14 +200,10 @@ const doorAsk = async (m, verb, body, options) => {
 	return answer;
 };
 
-// A and B run the run door (run-door.yml, on its own loopback port); R, the restore, never does.
 const WITH_DOOR = ["docker-compose.yml", "drill/drill.yml", "run-door.yml"];
 const A = machine("a", "data-primary", await freePort(), WITH_DOOR, await freePort());
 const B = machine("b", "data-standby", await freePort(), WITH_DOOR, await freePort());
 const R = machine("r", "data-restore", await freePort(), ["docker-compose.yml"]);
-// A, the primary, has its settings in the kit's .env alone, with a relative COMPOSE_FILE, as a machine's setup writes
-// it. B's come from the environment, which wins over that .env. R is the README's restore line: a project and a folder
-// in the environment, the rest from A's .env.
 const DOTENV_KEYS = ["COMPOSE_PROJECT_NAME", "DATA_LOCAL", "DATA_BACKUP", "DATA_GATEWAY_LISTEN", "DATA_RUN_LISTEN", "DATA_PLATFORM_URL", "DATA_PLATFORM_KEY",
 	"DATA_GATEWAY_PACKAGE", "DATA_DB_CPUS", "DATA_DB_MEMORY", "DRILL_LINK_NETWORK", "DRILL_LINK_NAME", "DRILL_FOLDER"];
 A.scriptEnv = BARE;
@@ -251,7 +223,6 @@ try {
 	mkdirSync(NAS, { mode: 0o755 });
 	mkdirSync(DECOY, { mode: 0o755 });
 	writeFileSync(join(DECOY, "keep-me"), "a sibling folder retention must never touch\n");
-	// Created exclusively: a .env this run did not write is never written over, and never removed (drill/own-file.mjs).
 	releaseDotenv = claimFile(DOTENV, ["# Written by drill.mjs for machine A, removed at its end.", `# run ${RUN}`,
 		"COMPOSE_FILE=docker-compose.yml:drill/drill.yml  # relative, as a machine's setup writes it",
 		...DOTENV_KEYS.map((key) => `${key}=${/\s/.test(A.env[key]) ? `"${A.env[key]}"` : A.env[key]}`), ""].join("\n"));
@@ -276,7 +247,6 @@ try {
 	});
 	check("replication.yml is a valid overlay (it is not started here)", replicationConfig.ok, tail(replicationConfig.err, 3));
 
-	// ---- (a) init, then the gateway answers
 	const init = await timed("init", async () => script(A, "init.sh", ["data-primary", "data-standby"]));
 	show("init", init);
 	check("(a) init.sh starts the store and the gateway on an empty volume, run from / with only the kit's .env (a relative COMPOSE_FILE)", init.ok);
@@ -302,7 +272,6 @@ try {
 	check("(a) the gateway makes the company database and applies its step through an apply call", applied.value.applied === true, JSON.stringify(applied.value).slice(0, 200));
 	const first = await ask(A, "query", { database: "shop", question: "count" });
 	check("(a) the gateway answers a question", first.status === 200 && first.value.rows?.[0]?.[0] === 10, JSON.stringify(first.value).slice(0, 200));
-	// A store made from an earlier template is brought to this one: here it is this one already, so nothing differs.
 	const rowsGone = "select md5(prosrc) from pg_proc where oid = 'qorpera_data.rows_gone()'::regprocedure";
 	const sourceBefore = sql(A, rowsGone, STORE);
 	const updated = script(A, "update-store.sh");
@@ -317,7 +286,6 @@ try {
 	check("(a) the gateway that answers is the packaged file: /app is the package folder, and it started from it",
 		mounts.includes(`/app=${PACKAGE} `) && !/node_modules/.test(mounts) && /data gateway: listening on .*secrets admin, folderKey, keeper, watch/.test(`${gatewayLog.out}${gatewayLog.err}`), mounts.trim());
 
-	// ---- (b) ports
 	const dbPorts = run("docker", ["port", container(A, "data-db")]).out.trim();
 	const gatewayPorts = run("docker", ["port", container(A, "data-gateway")]).out.trim();
 	check("(b) the database's port is published on no host address", dbPorts === "", dbPorts || "none");
@@ -327,7 +295,6 @@ try {
 	const superuser = compose(A, ["run", "--rm", "--no-deps", "-T", "-e", "PGPASSWORD=x", "--entrypoint", "psql", "data-db", "host=data-db dbname=postgres user=postgres sslmode=require connect_timeout=5", "-c", "select 1"]);
 	check("(b) the superuser cannot log in over the network, even from the compose network", !superuser.ok && /pg_hba\.conf rejects connection/.test(superuser.err), tail(superuser.err, 1));
 
-	// ---- (g) the run door
 	const RUN_SECRETS = join(A.local, "secrets/run-door");
 	const runToken = readFileSync(join(RUN_SECRETS, "token"), "utf8").trim();
 	const caPem = readFileSync(join(A.local, "ca/ca.crt"), "utf8");
@@ -365,7 +332,6 @@ try {
 	);
 	check("(g) the run door takes no plain HTTP", plainHttp === "refused" || plainHttp === "400", plainHttp);
 
-	// The documented upgrade: compose.sh, from /, with only the kit's .env: the gateway comes back with its run door.
 	const gatewayBefore = container(A, "data-gateway");
 	const recreate = () => script(A, "compose.sh", ["up", "-d", "--force-recreate", "--wait", "--wait-timeout", "120", "data-gateway"]);
 	const upgraded = recreate();
@@ -374,7 +340,6 @@ try {
 	check("(g) the documented upgrade (compose.sh up -d data-gateway, from /, only the kit's .env) brings the gateway back with its run door",
 		upgraded.ok && container(A, "data-gateway") !== gatewayBefore && afterUpgrade.status === 200 && statusOn.ok && /^run door: on$/m.test(statusOn.out),
 		`${upgraded.ok ? "" : tail(upgraded.err, 2)} ${afterUpgrade.status} ${afterUpgrade.error ?? ""} | ${`${statusOn.out}`.trim().split("\n").join(" / ")}`);
-	// A door whose token cannot be read stays shut and says why; the members' door is up as always.
 	renameSync(join(RUN_SECRETS, "token"), join(RUN_SECRETS, "token.away"));
 	const shutUp = recreate();
 	const shutLog = run("docker", ["logs", container(A, "data-gateway")]);
@@ -391,15 +356,12 @@ try {
 	const afterBack = await doorAsk(A, "describe", { database: "shop" }, { token: runToken, ca: caPem });
 	check("(g) with the token back and the gateway made again by compose.sh, the door answers", backUp.ok && afterBack.status === 200 && script(A, "run-door.sh", ["status"]).ok,
 		`${afterBack.status} ${afterBack.error ?? ""}`);
-	// A machine with no run-door folder at all (its kit came before the door): status still answers. Asked while the
-	// folder is really gone and before the gateway is made again: docker would make an empty folder for the mount.
 	renameSync(RUN_SECRETS, `${RUN_SECRETS}.away`);
 	const statusNone = script(A, "run-door.sh", ["status"]);
 	check("(g) with no run-door folder at all, run-door.sh status still answers: 0 of 3 secrets, and the gateway's last word on its door",
 		!existsSync(RUN_SECRETS) && /secrets: 0 of 3/.test(statusNone.out) && /^run door: (on|off)/m.test(statusNone.out),
 		`${`${statusNone.out}`.trim().split("\n").join(" / ")} ${tail(statusNone.err, 1)}`);
 	renameSync(`${RUN_SECRETS}.away`, RUN_SECRETS);
-	// A lost key beside a cert that is still there: make gives the door a new key and cert, the token stays.
 	rmSync(join(RUN_SECRETS, "door.key"));
 	const remade = script(A, "run-door.sh", ["make"]);
 	const remadeUp = recreate();
@@ -410,7 +372,6 @@ try {
 		`${`${remade.out}`.trim().split("\n").join(" / ")} | ${afterRemade.status} ${afterRemade.error ?? ""}`);
 	const doorStatusText = `${statusOn.out}${statusOn.err}${statusOff.out}${statusOff.err}${shutLog.out}${shutLog.err}${statusNone.out}${statusNone.err}${remade.out}${remade.err}`;
 
-	// Without DATA_RUN_LISTEN: the same machine's gateway again, as a machine without the setting starts it.
 	const plainEnv = { ...A.env, COMPOSE_FILE: ["docker-compose.yml", "drill/drill.yml"].map((file) => join(KIT, file)).join(":"), DATA_RUN_LISTEN: "" };
 	const noDoor = run("docker", ["compose", "up", "-d", "--wait", "--wait-timeout", "120", "data-gateway"], { env: plainEnv });
 	const noDoorId = container(A, "data-gateway");
@@ -436,7 +397,6 @@ try {
 			/data gateway: no run door/.test(`${noDoorLog.out}${noDoorLog.err}`) && stillMembers.status === 200,
 		`${noDoor.ok ? "" : tail(noDoor.err, 2)} ports ${noDoorPorts}; inside ${inside.status}; outside ${outside}; members ${stillMembers.status}`);
 
-	// ---- (e) no company value in the log; the server's own lines still are
 	const slow = await ask(A, "query", { database: "shop", question: "slow", params: { value: SECRET } });
 	const fails = await ask(A, "query", { database: "shop", question: "fails", params: { value: SECRET } });
 	const cast = await ask(A, "query", { database: "shop", question: "cast", params: { value: MARKER_CAST } });
@@ -451,7 +411,6 @@ try {
 	check(`(e) the company's database carries every setting the gateway's LOG_SETTINGS names (${LOG_SETTINGS.length}, read from its code)`,
 		LOG_SETTINGS.length >= 9 && missing.length === 0, missing.length ? `missing ${missing.join(" ")}` : LOG_SETTINGS.join(" "));
 
-	// A company function that catches every cancel: the gateway's watcher cancels it, then ends its backend at its next look.
 	const loopStarted = Date.now();
 	const stubborn = await ask(A, "query", { database: "shop", question: "stubborn" }, 90_000).catch((error) => ({ status: 0, value: { error: String(error) } }));
 	const loopSeconds = (Date.now() - loopStarted) / 1000;
@@ -459,7 +418,6 @@ try {
 	check("(e) a company function that catches every cancel is ended by the gateway's watcher, its backend gone",
 		stubborn.status >= 400 && loopSeconds > 4 && loopLeft === "0", `${stubborn.status} ${stubborn.value?.error ?? ""} after ${loopSeconds.toFixed(1)} s, ${loopLeft} left`);
 
-	// Two sessions of the company's own write login that wait on each other's row lock: one is ended as a deadlock.
 	const n = sql(A, "select n from qorpera_data.databases where name = 'shop'", STORE);
 	const writer = `${STORE}_w${n}`;
 	const folderKey = readFileSync(join(A.local, "secrets/gateway/folder-key"), "utf8").trim();
@@ -496,7 +454,6 @@ try {
 	check("(e) the server's own lines are: start-up, checkpoints, the refused superuser login",
 		/database system is ready to accept connections/.test(log) && /checkpoint complete/.test(log) && /pg_hba\.conf rejects connection for host .* user "postgres"/.test(log));
 
-	// ---- (c) base backup, then a point-in-time restore into a new project
 	const insert = (m, label, n) => sql(m, `insert into shop.orders (note) select '${label} ' || g from generate_series(1, ${n}) g`, STORE);
 	insert(A, "before base", 1000);
 	const backup = await timed("base backup", async () => script(A, "base-backup.sh", [], { env: { CHECKPOINT: "fast" } }));
@@ -526,7 +483,6 @@ try {
 	check("(c) no row written after the time is there", restored.ok && sql(R, "select count(*) from shop.orders where note like 'after target%'", STORE) === "0");
 	compose(R, ["down", "-v", "--timeout", "20"]);
 
-	// ---- retention, with a backup folder whose path has a space: only backups' own names directly inside base/ go
 	const BASE = join(NAS, "base");
 	mkdirSync(join(BASE, "keep-me"));
 	writeFileSync(join(BASE, "keep-me", "note"), "not a backup\n");
@@ -545,7 +501,6 @@ try {
 	check("retention removes an unfinished backup older than a day, and nothing that is not a backup's own name",
 		!existsSync(join(BASE, "20200101T000000Z.partial")) && existsSync(join(BASE, "not-a-backup.partial")) && existsSync(join(BASE, "keep-me", "note")) && existsSync(join(DECOY, "keep-me")));
 
-	// ---- a WAL archive whose gzip trailer is damaged is not taken for a whole copy
 	const walDrill = compose(A, ["exec", "-T", "-u", "postgres", "data-db", "sh", "-c", `
 src=$(mktemp); head -c 1048576 /dev/urandom >"$src"
 name=DRILLDAMAGEDTRAILER; f=/backup/wal/$name.gz
@@ -561,7 +516,6 @@ rm -f "$f" "$src" "$src.back"`]);
 	check("archive-wal.sh never acknowledges a copy with a damaged trailer (its bytes alone compare equal), and the next try replaces it",
 		walOut === "first=ok trap=bytes-equal damaged=broken cannot-replace=refused retry=acknowledged after=whole-and-equal", walOut || tail(walDrill.err, 3));
 
-	// ---- (d) a standby on the other machine, then the take-over
 	const allow = script(A, "standby.sh", ["allow", linkSubnet]);
 	show("allow", allow);
 	const pack = script(A, "standby.sh", ["pack"], { encoding: "buffer" });
@@ -622,7 +576,6 @@ rm -f "$f" "$src" "$src.back"`]);
 		}
 	}
 } finally {
-	// ---- (f) everything removed, also after a failure
 	for (const m of MACHINES) compose(m, ["down", "-v", "--remove-orphans", "--timeout", "20"]);
 	run("docker", ["network", "rm", LINK]);
 	rmSync(WORK, { recursive: true, force: true });

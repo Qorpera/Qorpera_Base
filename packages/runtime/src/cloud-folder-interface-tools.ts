@@ -33,26 +33,13 @@ import {
 import type { CloudRuntimeToolOperation } from "./cloud-runtime-observability.ts";
 import { fitsOneResult } from "./cloud-worker-tools.ts";
 
-/*
- * The Interfaces read tool of a folder-v2 run (RUNTIME-INTERFACES.md §7, step I8a): `table_read` shows a table's rows
- * with the run's own authority, through the folder core. It parses the files as they are now; nothing reads a stored
- * parse. Since the scope reset (step C6b) a run has no `interface_read`: the pages are the platform's own.
- *
- * - An answer is fitted to one tool result, so the model sees all of it, and every entry it draws on is released with
- *   the run actor under the hash of exactly that text before the model sees it, as `company_read`'s are.
- * - A refusal says nothing a file holds; whatever depends on a file's content is an answer, released with it.
- */
-
 const CUT = " ... [cut]";
-/** A cell shows at most this many characters, and a list at most this many items. */
 const CELL_CHARS = 200;
 const LIST_ITEMS = 20;
-/** Rows a table_read page shows at most. */
 const PAGE_ROWS = 50;
 const PROBLEMS_SHOWN = 5;
 const TYPE_CHARS = 120;
 const LIST_CHARS = 600;
-/** The bound of a candidate answer's JSON, well past one tool result: the fit decides what is shown. */
 const RENDER_BYTES = 8 * 1024 * 1024;
 const COLUMN = /^[a-z][a-z0-9_]*$/;
 const NOT_ONE_LINE = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
@@ -62,30 +49,31 @@ type Answer = { [key: string]: JsonValue };
 
 const render = (value: Answer): string => cloudToolJsonText(value, RENDER_BYTES);
 
-/** A text cut to `chars` code points, marked when cut. */
 function clip(text: string, chars: number): string {
+	if (text.length <= chars) return text;
 	const points = Array.from(text);
 	return points.length <= chars ? text : `${points.slice(0, chars).join("")}${CUT}`;
 }
 
 const listed = (names: readonly string[]): string => clip(names.join(", "), LIST_CHARS);
 
-/** The largest n from `low` to `high` for which `ok` holds, where it holds up to some n and not after; null when it
- * doesn't hold for `low`. */
 function largest(low: number, high: number, ok: (n: number) => boolean): number | null {
-	if (high < low || !ok(low)) return null;
-	while (low < high) {
-		const middle = Math.ceil((low + high) / 2);
-		if (ok(middle)) low = middle;
-		else high = middle - 1;
+	if (high < low) return null;
+	if (ok(high)) return high;
+	if (low === high || !ok(low)) return null;
+	let lo = low;
+	let hi = high - 1;
+	while (lo < hi) {
+		const middle = Math.ceil((lo + hi) / 2);
+		if (ok(middle)) lo = middle;
+		else hi = middle - 1;
 	}
-	return low;
+	return lo;
 }
 
 const problemText = (file: string, problem: InterfaceProblem): string =>
 	clip(`${file}${problem.line === null ? "" : ` line ${problem.line}`}: ${problem.message}`, CELL_CHARS);
 
-/** A column's type as a few words: `text, at most 80, optional`. */
 function typeText(column: TableColumn, chars: number): string {
 	const words: string[] = [column.type === "money" && column.currency ? `money in ${column.currency}` : column.type];
 	if (column.choices.length > 0) words.push(`one of ${column.choices.join(", ")}`);
@@ -96,7 +84,6 @@ function typeText(column: TableColumn, chars: number): string {
 	return clip(words.join(", "), chars);
 }
 
-/** A table cell for the model: yes or no for a yes-no cell, a cut text, a list's first items and how many more. */
 function tableCell(value: TableValue | undefined, chars: number): JsonValue {
 	if (value === null || value === undefined) return null;
 	if (typeof value === "boolean") return value ? "yes" : "no";
@@ -105,7 +92,7 @@ function tableCell(value: TableValue | undefined, chars: number): JsonValue {
 	const items: string[] = [];
 	let used = 0;
 	for (const item of value) {
-		const length = Array.from(item).length;
+		const length = item.length <= chars - used ? item.length : Array.from(item).length;
 		if (items.length === LIST_ITEMS || used + length > chars) break;
 		items.push(item);
 		used += length;
@@ -119,7 +106,6 @@ type FileRead =
 	| { readonly kind: "text"; readonly entry: CloudCompanyFolderEntry; readonly text: string }
 	| { readonly kind: "not_text"; readonly entry: CloudCompanyFolderEntry; readonly why: string };
 
-/** A file's whole text, or why it has none: a folder, a link, too large, or not UTF-8. */
 async function readFile(
 	folder: CloudCompanyFolderClient,
 	path: string,
@@ -158,14 +144,11 @@ export type TableRead =
 			readonly entry: CloudCompanyFolderEntry;
 			readonly definition: TableFile;
 			readonly rowsEntry: CloudCompanyFolderEntry | null;
-			/** The rows file's text; null when there is none, or it is not text. */
 			readonly rowsText: string | null;
 			readonly rows: readonly TableRow[];
 			readonly problems: readonly string[];
 	  };
 
-/** A table as its files say now: its definition, and the rows of its rows file that fit it, with the problems of
- * those that don't. A table without a rows file has no rows yet. */
 export async function readTable(
 	folder: CloudCompanyFolderClient,
 	name: string,
@@ -207,7 +190,6 @@ export async function readTable(
 	};
 }
 
-/** The member's day in a time zone, and their clock: now and the start of today there. */
 function zoneClock(timeZone: string, now: number): { clock: InterfaceClock; day: (at: number) => string } {
 	const options: Intl.DateTimeFormatOptions = {
 		hourCycle: "h23",
@@ -250,7 +232,6 @@ function zoneClock(timeZone: string, now: number): { clock: InterfaceClock; day:
 const TABLE_TOO_LONG =
 	"TABLE_READ_TOO_LONG: this table's definition and one row do not fit in one tool result, even cut; read its table.toml and rows.csv with company_read";
 
-/** Interfaces' read tool for a folder-v2 run, in the run's time zone. */
 export function cloudInterfaceTools(options: {
 	folder: CloudCompanyFolderClient;
 	identity: CloudNativeToolIdentity;
@@ -345,7 +326,8 @@ export function cloudInterfaceTools(options: {
 						`TABLE_NOT_FOUND: no table has that name; company_list ${osPath("tables")} lists them`,
 					);
 				if (table.kind === "broken") {
-					const answer = (n: number) =>
+					let bestBroken: string | null = null;
+					const renderBroken = (n: number) =>
 						render({
 							table: input.table,
 							definitionVersion: table.entry.version,
@@ -353,11 +335,14 @@ export function cloudInterfaceTools(options: {
 							problems: table.problems.slice(0, n),
 							moreProblems: table.problems.length - n,
 						});
-					const n = largest(0, Math.min(PROBLEMS_SHOWN, table.problems.length), (count) =>
-						fitsOneResult(answer(count)),
-					);
-					if (n === null) throw new CloudToolRefusal(TABLE_TOO_LONG);
-					return show(context, answer(n), [table.entry]);
+					const n = largest(0, Math.min(PROBLEMS_SHOWN, table.problems.length), (count) => {
+						const text = renderBroken(count);
+						if (!fitsOneResult(text)) return false;
+						bestBroken = text;
+						return true;
+					});
+					if (n === null || bestBroken === null) throw new CloudToolRefusal(TABLE_TOO_LONG);
+					return show(context, bestBroken, [table.entry]);
 				}
 				const { definition } = table;
 				const columns = definition.columns.map((column) => column.name);
@@ -380,65 +365,93 @@ export function cloudInterfaceTools(options: {
 				}
 				const first = input.after === null;
 				const agents = definition.write.agents;
-				const answer = (count: number, cells: number, types: number, problems: number) => {
-					const rows = matching.slice(start, start + count);
-					const last = rows.at(-1);
+				const n = Math.max(0, Math.min(input.limit, matching.length - start));
+				const candidateRows = matching.slice(start, start + n);
+				const maxProblems = first ? Math.min(PROBLEMS_SHOWN, table.problems.length) : 0;
+				const baseFirstMeta = first
+					? {
+							name: clip(definition.name, CELL_CHARS),
+							about: definition.about === null ? null : clip(definition.about, LIST_CHARS),
+							holder: definition.holder,
+							time: definition.time,
+							write: {
+								agents: agents === "all" || agents === "none" ? agents : "listed",
+								members: definition.write.members,
+								youMayWrite:
+									agents === "all" ||
+									(Array.isArray(agents) && agents.some((id: string) => id.toLowerCase() === agent)),
+							},
+						}
+					: null;
+				const formattedRowsCache = new Map<number, JsonValue[][]>();
+				const rowsForWidth = (cells: number, count: number): JsonValue[][] => {
+					let all = formattedRowsCache.get(cells);
+					if (!all) {
+						all = candidateRows.map((row) =>
+							columns.map((column) => tableCell(interfaceCell(row, column), cells)),
+						);
+						formattedRowsCache.set(cells, all);
+					}
+					return count === all.length ? all : all.slice(0, count);
+				};
+				const typesCache = new Map<number, string[]>();
+				const typesForWidth = (types: number): string[] => {
+					let cached = typesCache.get(types);
+					if (!cached) {
+						cached = definition.columns.map((column) => typeText(column, types));
+						typesCache.set(types, cached);
+					}
+					return cached;
+				};
+				const renderPage = (count: number, cells: number, types: number, problems: number): string => {
+					const last = count > 0 ? candidateRows[count - 1] : undefined;
 					return render({
 						table: input.table,
 						definitionVersion: table.entry.version,
 						rowsVersion: table.rowsEntry?.version ?? null,
 						key: [...definition.key],
 						columns,
-						...(first
+						...(baseFirstMeta
 							? {
-									name: clip(definition.name, CELL_CHARS),
-									about: definition.about === null ? null : clip(definition.about, LIST_CHARS),
-									holder: definition.holder,
-									time: definition.time,
-									types: definition.columns.map((column) => typeText(column, types)),
-									write: {
-										agents: agents === "all" || agents === "none" ? agents : "listed",
-										members: definition.write.members,
-										youMayWrite:
-											agents === "all" ||
-											(Array.isArray(agents) && agents.some((id: string) => id.toLowerCase() === agent)),
-									},
+									...baseFirstMeta,
+									types: typesForWidth(types),
 									problems: table.problems.slice(0, problems),
 									moreProblems: table.problems.length - problems,
 								}
 							: {}),
 						matching: matching.length,
-						rows: rows.map((row) => columns.map((column) => tableCell(interfaceCell(row, column), cells))),
+						rows: rowsForWidth(cells, count),
 						next: last !== undefined && start + count < matching.length ? tableRowKey(definition, last) : null,
 						...(problem !== null ? { problem } : {}),
 					});
 				};
+				const reads = [table.entry, ...(table.rowsEntry ? [table.rowsEntry] : [])];
+				const fullText = renderPage(n, CELL_CHARS, TYPE_CHARS, maxProblems);
+				if (fitsOneResult(fullText)) {
+					return show(context, fullText, reads);
+				}
+
 				const ok = (count: number, cells: number, types: number, problems: number) =>
-					fitsOneResult(answer(count, cells, types, problems));
-				const n = Math.max(0, Math.min(input.limit, matching.length - start));
+					fitsOneResult(renderPage(count, cells, types, problems));
 				const least = Math.min(1, n);
 				let cells = CELL_CHARS;
 				let types = TYPE_CHARS;
 				if (!ok(least, cells, types, 0)) {
-					// One row with its cells cut, then the types cut too, before nothing at all.
 					const cut = least === 0 ? null : largest(0, CELL_CHARS, (chars) => ok(least, chars, types, 0));
 					const typeCut = cut === null && first ? largest(0, TYPE_CHARS, (chars) => ok(least, 0, chars, 0)) : null;
 					if (cut === null && typeCut === null) throw new CloudToolRefusal(TABLE_TOO_LONG);
 					cells = cut ?? 0;
 					types = typeCut ?? TYPE_CHARS;
 				}
-				const problems = first
-					? (largest(0, Math.min(PROBLEMS_SHOWN, table.problems.length), (count) =>
-							ok(least, cells, types, count),
-						) ?? 0)
-					: 0;
-				// Row by row: a page that fits is far below the renderer's bound, and so is one row more.
-				let count = least;
-				while (count < n && ok(count + 1, cells, types, problems)) count++;
-				return show(context, answer(count, cells, types, problems), [
-					table.entry,
-					...(table.rowsEntry ? [table.rowsEntry] : []),
-				]);
+				const problems = first ? (largest(0, maxProblems, (count) => ok(least, cells, types, count)) ?? 0) : 0;
+				let bestText: string | null = null;
+				const count = largest(least, n, (rowsCount) => {
+					const text = renderPage(rowsCount, cells, types, problems);
+					if (!fitsOneResult(text)) return false;
+					bestText = text;
+					return true;
+				});
+				return show(context, bestText ?? renderPage(count ?? least, cells, types, problems), reads);
 			},
 		},
 	];

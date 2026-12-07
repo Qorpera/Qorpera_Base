@@ -639,10 +639,7 @@ export class HooksView {
 			field.dataset.focusKey = `hook-handle:${kind}`;
 			handleField = field;
 			this.#handleLine = h("p", { class: "service-outcome hook-handle-check", role: "status" });
-			if (draft.handle) {
-				this.#handleCheck.set(draft.handle);
-				this.#drawHandleCheck();
-			}
+			if (draft.handle) this.#drawHandleCheck();
 		}
 		const tail =
 			kind !== "mailbox"
@@ -660,6 +657,7 @@ export class HooksView {
 		add.dataset.focusKey = `hook-submit:${kind}`;
 		const cancel = button(t("Cancel"), () => {
 			this.#adding = undefined;
+			if (kind === "mailbox") this.#handleCheck.stop();
 			if (this.#outcome?.key === kind) this.#outcome = undefined;
 			this.#draw(`hook-add:${kind}`);
 		});
@@ -748,6 +746,11 @@ export class HooksView {
 				t(text.add),
 				() => {
 					this.#adding = open ? undefined : kind;
+					if (kind === "mailbox") {
+						if (this.#adding === "mailbox" && this.#drafts.mailbox.handle && this.#handle() === undefined)
+							this.#handleCheck.set(this.#drafts.mailbox.handle);
+						else if (!this.#adding) this.#handleCheck.stop();
+					}
 					if (this.#outcome?.key === "webhook" || this.#outcome?.key === "mailbox") this.#outcome = undefined;
 					this.#draw(open ? `hook-add:${kind}` : `hook-name:${kind}`);
 				},

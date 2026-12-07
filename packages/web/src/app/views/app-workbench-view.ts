@@ -14,10 +14,8 @@ import { AppFrame } from "../../ui/app-frame.ts";
 import { SurfaceDialog } from "../../ui/dialog.ts";
 import { confirmDialog, fmtTime, growToText, h, icon, personAvatar, replace } from "../../ui/dom.ts";
 import { gitHubAutosyncPieceLine } from "../../ui/github-autosync-card.ts";
-import { markdown } from "../../ui/markdown.ts";
 import { framePage } from "../../ui/page-frame.ts";
 import { t } from "../../ui/preferences.ts";
-import { ReceivedAttachments } from "../../ui/received-attachments.ts";
 import { uiScale } from "../../ui/scale.ts";
 import { surfaceMessageLength } from "../surface-message-length.ts";
 import {
@@ -29,11 +27,17 @@ import {
 	type SurfaceNote,
 	type SurfaceTeammate,
 } from "../surfaces-store.ts";
-import { SurfaceAddress } from "./surface-address-sheet.ts";
+import { SurfaceAddress, surfaceAddressBindings } from "./surface-address-sheet.ts";
 import { SurfaceComposerImages } from "./surface-composer-images.ts";
 import { buildFailureCode, publishFailureDetail, publishFailureText, SurfaceDoorStage } from "./surface-door.ts";
 import { openPublishSheet } from "./surface-publish-sheet.ts";
 import { APPROVE_ARM_MS, approveLabel } from "./surface-session-drawer.ts";
+import {
+	cachedSurfaceMarkdown,
+	KeyedNodeReconciler,
+	type KeyedNodeSpec,
+	PendingImageStore,
+} from "./surface-thread-shared.ts";
 import type { SurfaceMount, SurfaceViewHost } from "./surface-view.ts";
 
 export type WorkbenchPanelTab = "browser" | "files" | "design";
@@ -44,8 +48,6 @@ const THREAD_MIN_WIDTH = 360;
 const PANEL_DEFAULT_WIDTH = 560;
 const PANEL_MIN_WIDTH = 320;
 const PANEL_MAX_WIDTH = 1100;
-const MARKDOWN_CACHE_MAX = 96;
-const parsedMarkdownCache = new Map<string, HTMLElement>();
 
 function refuseMockupCall(): Promise<{ ok: false; error: string }> {
 	return Promise.resolve({ ok: false, error: "Not available in mockup preview" });
@@ -74,23 +76,6 @@ function sameIdSet(a: readonly string[], b: readonly string[]): boolean {
 		if (!setA.has(id)) return false;
 	}
 	return true;
-}
-
-function cachedMarkdown(text: string): HTMLElement {
-	const cached = parsedMarkdownCache.get(text);
-	if (cached) {
-		parsedMarkdownCache.delete(text);
-		parsedMarkdownCache.set(text, cached);
-		return cached.cloneNode(true) as HTMLElement;
-	}
-	const rendered = markdown(text, { surfaceRow: true });
-	parsedMarkdownCache.set(text, rendered);
-	while (parsedMarkdownCache.size > MARKDOWN_CACHE_MAX) {
-		const oldest = parsedMarkdownCache.keys().next().value;
-		if (oldest === undefined) break;
-		parsedMarkdownCache.delete(oldest);
-	}
-	return rendered.cloneNode(true) as HTMLElement;
 }
 
 function isDesignArtifact(artifact: SurfaceSessionArtifact): boolean {
@@ -276,17 +261,21 @@ export class AppWorkbenchView {
 	readonly #toast = h("div", { class: "surface-toast-host", role: "status" });
 	readonly #door: SurfaceDoorStage;
 	readonly #address: SurfaceAddress;
-	readonly #sentImages = new Map<string, ReceivedAttachments>();
-	readonly #localImageUrls = new Map<File, string>();
+	readonly #media = new PendingImageStore();
+	readonly #threadNodes = new KeyedNodeReconciler();
 	#surface: SurfaceSummary | undefined;
 	#liveMount: SurfaceMount | undefined;
 	#liveMountedFor = "";
 	#liveMountParked = false;
-	#mockupFrame: AppFrame | undefined;
+	readonly #artifactFrames = new Map<"design" | "files", AppFrame>();
 	#artifactDialog: SurfaceDialog | undefined;
 	#dialogMockupFrame: AppFrame | undefined;
 	#historyOpen = false;
 	#bodyResizeObserver: ResizeObserver | undefined;
+	#cachedSheetBodyWidth = 0;
+	#cachedUiScale = 1;
+	#bodyMeasured = false;
+	#lastPanelWidthKey = "";
 	#panelOpen = false;
 	#panelTab: WorkbenchPanelTab = "browser";
 	#panelWidth = PANEL_DEFAULT_WIDTH;
@@ -315,7 +304,7 @@ export class AppWorkbenchView {
 	#lastRenderedSessionId: string | null = null;
 	#lastRenderedMessageCount = 0;
 	#lastOpenSessionId: string | null = null;
-	#composerContext = "new";
+	#composerContext = "";
 	readonly #drafts = new Map<string, { readonly text: string; readonly files: readonly File[] }>();
 	#lastSyncedRoute = "/";
 	#lastTrackAutoSyncKey = "";
@@ -349,7 +338,7 @@ export class AppWorkbenchView {
 			isPassUsable: (previewId, pass) => this.#host.store.isPreviewPassUsable(previewId, pass),
 			onPassSent: (previewId, pass) => this.#host.store.markPreviewPassConsumed(previewId, pass),
 			onNeedFreshPass: (previewId, stalePass) => {
-				if (this.#parked || this.#deactivated || !this.#surface) return Promise.resolve(false);
+				if (this.#parked || this.#deactivated || this.#disposed || !this.#surface) return Promise.resolve(false);
 				return this.#host.store.remintPreviewPass(this.#surface.id, previewId, stalePass);
 			},
 		});
@@ -388,55 +377,33 @@ export class AppWorkbenchView {
 			slugChanged: ({ slug, url }) => {
 				if (this.#surface) host.store.noteSiteSlug(this.#surface.id, slug, url);
 			},
-			codeSource: () => {
-				const surface = this.#surface;
-				if (!surface || surface.sourceKind !== "code_repo") return undefined;
-				return {
-					repositoryKey: surface.repositoryKey,
-					repositorySubpath: surface.repositorySubpath ?? null,
-					defaultBranch: surface.defaultBranch ?? "main",
-					listRepositories: (abort) => host.store.listCodeRepositories(abort),
-					save: async (input) => Boolean(await host.store.bindSurfaceRepository(surface.id, input)),
-					lastError: () => host.store.state.error,
-				};
-			},
-			runtimeConfig: () => {
-				const surface = this.#surface;
-				if (!surface || surface.sourceKind !== "code_repo" || !host.siteHosting?.(surface)) return undefined;
-				return {
-					load: (abort) => host.store.getSurfaceAppRuntimeConfig(surface.id, abort),
-					saveConfig: (input) => host.store.setSurfaceAppRuntimeConfig(surface.id, input),
-					grantSecret: (input) => host.store.grantSurfaceAppSecret(input),
-					revokeGrant: (grantId) => host.store.revokeSurfaceAppSecretGrant(grantId),
-					...(host.createCompanySecret ? { createSecret: host.createCompanySecret } : {}),
-					...(host.availableDatabases ? { availableDatabases: host.availableDatabases } : {}),
-					...(host.refreshDatabases ? { refreshDatabases: host.refreshDatabases } : {}),
-				};
-			},
-			autoPublish: () => {
-				const surface = this.#surface;
-				if (!surface) return undefined;
-				return {
-					enabled: surface.autoPublish,
-					busy: Boolean(host.store.state.busy[`auto:${surface.id}`]),
-					toggle: () => void host.store.setAutoPublish(surface.id, !surface.autoPublish),
-				};
-			},
+			...surfaceAddressBindings(host, () => this.#surface),
 			signal: life,
 		});
 
 		this.#wireEvents(life);
 		if (typeof ResizeObserver !== "undefined") {
-			this.#bodyResizeObserver = new ResizeObserver(() => this.#syncLayoutToWidth());
+			this.#bodyResizeObserver = new ResizeObserver(() => this.#syncLayoutToWidth(true));
 			this.#bodyResizeObserver.observe(this.#body);
+			this.#bodyResizeObserver.observe(this.#sheetBody);
 		}
-		this.#syncLayoutToWidth();
+		this.#syncLayoutToWidth(true);
 	}
 
-	#disposeMockupFrame(): void {
-		if (!this.#mockupFrame) return;
-		this.#mockupFrame.dispose();
-		this.#mockupFrame = undefined;
+	#isActiveSurface(surfaceId: string): boolean {
+		return !this.#parked && !this.#deactivated && !this.#disposed && this.#surface?.id === surfaceId;
+	}
+
+	#disposeArtifactFrame(group?: "design" | "files"): void {
+		if (group) {
+			const frame = this.#artifactFrames.get(group);
+			if (!frame) return;
+			frame.dispose();
+			this.#artifactFrames.delete(group);
+			return;
+		}
+		for (const frame of this.#artifactFrames.values()) frame.dispose();
+		this.#artifactFrames.clear();
 	}
 
 	#closeArtifactDialog(): void {
@@ -508,11 +475,12 @@ export class AppWorkbenchView {
 		this.#disarm();
 		this.#address.close();
 		this.#closeArtifactDialog();
-		this.#disposeMockupFrame();
+		this.#disposeArtifactFrame();
 		this.#door.clear();
 		this.#parkLiveMount();
 		this.#previewKey = "";
 		this.#designPaneKey = "";
+		this.#filePaneKey = "";
 	}
 
 	activate(): void {
@@ -521,7 +489,8 @@ export class AppWorkbenchView {
 		this.#door.resetRetryState();
 		this.#previewKey = "";
 		this.#designPaneKey = "";
-		this.#syncLayoutToWidth();
+		this.#filePaneKey = "";
+		this.#syncLayoutToWidth(true);
 		if (this.#surface) this.update(this.#surface);
 	}
 
@@ -532,11 +501,12 @@ export class AppWorkbenchView {
 		this.#disarm();
 		this.#address.close();
 		this.#closeArtifactDialog();
-		this.#disposeMockupFrame();
+		this.#disposeArtifactFrame();
 		this.#door.clear();
 		this.#liveMount?.deactivate?.();
 		this.#liveMountParked = false;
 		this.#designPaneKey = "";
+		this.#filePaneKey = "";
 	}
 
 	dispose(): void {
@@ -547,12 +517,10 @@ export class AppWorkbenchView {
 		this.#bodyResizeObserver = undefined;
 		this.#door.dispose();
 		this.#disposeLiveMount();
-		this.#disposeMockupFrame();
+		this.#disposeArtifactFrame();
 		this.#closeArtifactDialog();
-		for (const view of this.#sentImages.values()) view.dispose();
-		this.#sentImages.clear();
-		for (const url of this.#localImageUrls.values()) URL.revokeObjectURL(url);
-		this.#localImageUrls.clear();
+		this.#threadNodes.clear();
+		this.#media.clear();
 		this.#stopSyncLine?.();
 		this.#lifetime.abort();
 		this.el.remove();
@@ -584,8 +552,10 @@ export class AppWorkbenchView {
 			this.#designPaneKey = "";
 			this.#filePaneKey = "";
 			this.#closeArtifactDialog();
-			this.#disposeMockupFrame();
+			this.#disposeArtifactFrame();
 			this.#disposeLiveMount();
+			this.#threadNodes.clear();
+			this.#media.clear();
 			this.#previewDevicePinned = false;
 			this.#previewDevice = look.kind === "mobile_app" ? "mobile" : "desktop";
 		} else if (!this.#previewDevicePinned) {
@@ -604,12 +574,12 @@ export class AppWorkbenchView {
 			this.#disarm();
 		}
 
-		this.#placeComposer(selected);
+		this.#placeComposer(surface, selected);
 		this.#drawBar(surface);
 		this.#drawBanner(surface);
 		this.#drawSessions(surface, workspace, selected?.id ?? null);
 		this.#drawSheet(surface, selected);
-		this.#syncLayoutToWidth();
+		this.#syncLayoutToWidth(false);
 		this.#drawPanel(surface, workspace, selected);
 		if (this.#showsSessionBrowser() && workspace && selected) {
 			const preview = workspace.previewState;
@@ -657,15 +627,17 @@ export class AppWorkbenchView {
 		return selectedId ? this.#findSession(store.workspace(surface.id), selectedId) : undefined;
 	}
 
-	#placeComposer(selected: SurfaceSession | undefined): void {
+	#placeComposer(surface: SurfaceSummary, selected: SurfaceSession | undefined): void {
 		const home = selected ? this.#thread : this.#pageComposerSlot;
 		if (this.#composerForm.parentElement !== home) home.append(this.#composerForm);
-		const context = selected?.id ?? "new";
+		const context = `${surface.id}:${selected?.id ?? "new"}`;
 		if (context === this.#composerContext) return;
-		const text = this.#composerInput.value;
-		const files = this.#images.files;
-		if (text || files.length > 0) this.#drafts.set(this.#composerContext, { text, files });
-		else this.#drafts.delete(this.#composerContext);
+		if (this.#composerContext) {
+			const text = this.#composerInput.value;
+			const files = this.#images.files;
+			if (text || files.length > 0) this.#drafts.set(this.#composerContext, { text, files });
+			else this.#drafts.delete(this.#composerContext);
+		}
 		this.#composerContext = context;
 		const draft = this.#drafts.get(context);
 		this.#drafts.delete(context);
@@ -720,14 +692,17 @@ export class AppWorkbenchView {
 				if (event.button !== 0) return;
 				event.preventDefault();
 				const startX = event.clientX;
-				const startWidth = Math.max(PANEL_MIN_WIDTH, Math.min(this.#panelCap(), this.#panelWidth));
-				const scale = uiScale();
+				const startWidth = Math.max(PANEL_MIN_WIDTH, Math.min(this.#panelCap(true), this.#panelWidth));
+				const scale = this.#cachedUiScale;
 				this.#panelResizer.setPointerCapture?.(event.pointerId);
 				this.#sheetBody.classList.add("is-resizing");
 				const move = (moveEvent: PointerEvent) => {
 					const delta = (startX - moveEvent.clientX) / scale;
-					this.#panelWidth = Math.max(PANEL_MIN_WIDTH, Math.min(this.#panelCap(), Math.round(startWidth + delta)));
-					this.#applyPanelWidth();
+					this.#panelWidth = Math.max(
+						PANEL_MIN_WIDTH,
+						Math.min(this.#panelCap(false), Math.round(startWidth + delta)),
+					);
+					this.#applyPanelWidth(false);
 				};
 				const finish = () => {
 					this.#sheetBody.classList.remove("is-resizing");
@@ -755,13 +730,13 @@ export class AppWorkbenchView {
 				if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
 				event.preventDefault();
 				const step = event.key === "ArrowLeft" ? 24 : -24;
-				this.#panelWidth = Math.max(PANEL_MIN_WIDTH, Math.min(this.#panelCap(), this.#panelWidth + step));
-				this.#applyPanelWidth();
+				this.#panelWidth = Math.max(PANEL_MIN_WIDTH, Math.min(this.#panelCap(true), this.#panelWidth + step));
+				this.#applyPanelWidth(false);
 			},
 			{ signal },
 		);
 
-		window.addEventListener("resize", () => this.#syncLayoutToWidth(), { signal });
+		window.addEventListener("resize", () => this.#syncLayoutToWidth(true), { signal });
 
 		window.addEventListener(
 			"keydown",
@@ -813,34 +788,53 @@ export class AppWorkbenchView {
 		}
 	}
 
-	#sheetBodyWidth(): number {
+	#measureSheetBodyGeometry(): void {
+		const scale = uiScale();
+		this.#cachedUiScale = scale;
 		const raw = this.#sheetBody.clientWidth;
-		return raw > 0 ? raw / uiScale() : 0;
+		this.#cachedSheetBodyWidth = raw > 0 ? raw / scale : 0;
+		this.#bodyMeasured = true;
 	}
 
-	#panelCap(): number {
-		const width = this.#sheetBodyWidth();
+	#ensureSheetBodyGeometry(measure: boolean): void {
+		if (measure || !this.#bodyResizeObserver || !this.#bodyMeasured) {
+			this.#measureSheetBodyGeometry();
+		}
+	}
+
+	#sheetBodyWidth(measure = false): number {
+		this.#ensureSheetBodyGeometry(measure);
+		return this.#cachedSheetBodyWidth;
+	}
+
+	#panelCap(measure = false): number {
+		const width = this.#sheetBodyWidth(measure);
 		if (width > 0) {
 			return Math.max(PANEL_MIN_WIDTH, Math.min(PANEL_MAX_WIDTH, Math.floor(width - THREAD_MIN_WIDTH)));
 		}
-		return Math.max(PANEL_MIN_WIDTH, Math.min(PANEL_MAX_WIDTH, Math.floor((window.innerWidth * 0.6) / uiScale())));
+		const scale = this.#cachedUiScale;
+		return Math.max(PANEL_MIN_WIDTH, Math.min(PANEL_MAX_WIDTH, Math.floor((window.innerWidth * 0.6) / scale)));
 	}
 
-	#syncLayoutToWidth(): void {
-		const width = this.#sheetBodyWidth();
+	#syncLayoutToWidth(measure = true): void {
+		const width = this.#sheetBodyWidth(measure);
 		const panelOnly = this.#panelOpen && width > 0 && width < THREAD_MIN_WIDTH + PANEL_MIN_WIDTH;
 		this.#sheetBody.classList.toggle("is-panel-only", panelOnly);
-		this.#thread.hidden = panelOnly;
-		this.#panel.hidden = !this.#panelOpen;
-		this.#applyPanelWidth();
+		if (this.#thread.hidden !== panelOnly) this.#thread.hidden = panelOnly;
+		const panelHidden = !this.#panelOpen;
+		if (this.#panel.hidden !== panelHidden) this.#panel.hidden = panelHidden;
+		this.#applyPanelWidth(false);
 	}
 
-	#applyPanelWidth(): void {
-		const max = this.#panelCap();
+	#applyPanelWidth(measure = false): void {
+		const max = this.#panelCap(measure);
 		const width = Math.max(PANEL_MIN_WIDTH, Math.min(max, this.#panelWidth));
-		this.#panel.style.width = this.#sheetBody.classList.contains("is-panel-only")
-			? ""
-			: `${Math.round(width * uiScale())}px`;
+		const panelOnly = this.#sheetBody.classList.contains("is-panel-only");
+		const scale = this.#cachedUiScale;
+		const widthKey = `${width}:${max}:${scale}:${panelOnly}`;
+		if (widthKey === this.#lastPanelWidthKey) return;
+		this.#lastPanelWidthKey = widthKey;
+		this.#panel.style.width = panelOnly ? "" : `${Math.round(width * scale)}px`;
 		this.#panelResizer.setAttribute("aria-valuemax", String(max));
 		this.#panelResizer.setAttribute("aria-valuenow", String(width));
 	}
@@ -855,7 +849,7 @@ export class AppWorkbenchView {
 		this.#armTimer = setTimeout(() => {
 			this.#armedKey = null;
 			this.#armTimer = undefined;
-			if (this.#surface) this.update(this.#surface);
+			if (!this.#parked && !this.#deactivated && !this.#disposed && this.#surface) this.update(this.#surface);
 		}, APPROVE_ARM_MS);
 		if (this.#surface) this.update(this.#surface);
 		return false;
@@ -1189,6 +1183,8 @@ export class AppWorkbenchView {
 			this.#progressKey = "";
 			this.#lastRenderedSessionId = null;
 			this.#lastRenderedMessageCount = 0;
+			this.#threadNodes.clear();
+			this.#media.clear();
 			this.#sheetHead.replaceChildren();
 			this.#messagesSlot.replaceChildren();
 			this.#progressSlot.replaceChildren();
@@ -1385,6 +1381,12 @@ export class AppWorkbenchView {
 					? this.#selectedDesignId
 					: null
 			: null;
+		const optionGroups = groupSessionChanges(selected.changes).flatMap((entry) =>
+			entry.kind === "option_group" ? [entry.group] : [],
+		);
+		const optionBusy = optionGroups.map((group) =>
+			Boolean(store.state.busy[`option-group:${optionGroupId(selected.id, group.key)}`]),
+		);
 		const threadKey = JSON.stringify([
 			selected.id,
 			selected.state,
@@ -1398,6 +1400,7 @@ export class AppWorkbenchView {
 			sessionImages?.messages.length ?? 0,
 			openArtifactId,
 			Boolean(store.state.busy[`reply:${selected.id}`]),
+			optionBusy,
 		]);
 		if (threadKey === this.#threadKey) {
 			if (progressChanged && wasNearBottom) {
@@ -1414,22 +1417,72 @@ export class AppWorkbenchView {
 		const imagesByMessageId = new Map(
 			(sessionImages?.messages ?? []).map((entry) => [entry.messageId, entry] as const),
 		);
-		const rows: HTMLElement[] = [];
+		const keepSentKeys = new Set<string>();
+		const keepLocalFiles = new Set<File>();
+		const specs: KeyedNodeSpec[] = [];
 		for (const message of selected.messages) {
-			rows.push(this.#renderMessage(selected, message, imagesByMessageId.get(message.id)));
+			const attached = imagesByMessageId.get(message.id);
+			let imgKey = "";
+			if (attached?.images.length) {
+				const sentKey = `${selected.id}:${message.id}:${attached.clientInputId}`;
+				keepSentKeys.add(sentKey);
+				imgKey = `${sentKey}:${attached.images.length}`;
+			}
+			const author = this.#person(message.authorUserId);
+			specs.push({
+				id: `msg:${selected.id}:${message.id}`,
+				key: JSON.stringify([
+					message.authorKind,
+					message.authorLabel ?? "",
+					message.text,
+					message.createdAt,
+					author?.userId ?? "",
+					author?.name ?? "",
+					imgKey,
+				]),
+				build: () => this.#renderMessage(selected, message, attached),
+			});
 		}
 		for (const note of pendingNotes) {
-			rows.push(this.#renderPendingNote(note));
+			for (const file of note.files ?? []) keepLocalFiles.add(file);
+			const fileKey = (note.files ?? []).map((file) => `${file.name}:${file.size}:${file.lastModified}`);
+			specs.push({
+				id: `note:${note.id}`,
+				key: JSON.stringify([note.text, note.at, fileKey]),
+				build: () => this.#renderPendingNote(note),
+			});
 		}
 		if (selected.artifacts && selected.artifacts.length > 0) {
-			rows.push(this.#renderArtifactChips(selected.artifacts, openArtifactId));
+			specs.push({
+				id: `artifacts:${selected.id}`,
+				key: JSON.stringify([
+					openArtifactId,
+					selected.artifacts.map((a) => [a.id, a.kind, a.revision, a.title, a.summary]),
+				]),
+				build: () => this.#renderArtifactChips(selected.artifacts!, openArtifactId),
+			});
 		}
-		const options = this.#renderOptionGroups(selected);
-		if (options) rows.push(options);
+		if (optionGroups.length > 0) {
+			specs.push({
+				id: `options:${selected.id}`,
+				key: JSON.stringify([
+					isRunningSession(selected),
+					optionGroups.map((g) => [g.key, g.title, g.options.map((o) => [o.id, o.title, o.summary])]),
+					optionBusy,
+				]),
+				build: () => this.#renderOptionGroups(selected)!,
+			});
+		}
 		if (selected.state === "needs_input" && selected.question) {
-			rows.push(this.#renderQuestionCard(selected));
+			const replyBusy = Boolean(store.state.busy[`reply:${selected.id}`]);
+			specs.push({
+				id: `question:${selected.id}`,
+				key: JSON.stringify([selected.question, replyBusy]),
+				build: () => this.#renderQuestionCard(selected),
+			});
 		}
-		replace(this.#messagesSlot, ...rows);
+		this.#media.prune(keepSentKeys, keepLocalFiles);
+		this.#threadNodes.reconcile(this.#messagesSlot, specs);
 		if (switchingTrack || ((newMessage || progressChanged) && wasNearBottom)) {
 			this.#threadScroll.scrollTop = this.#threadScroll.scrollHeight;
 		}
@@ -1512,54 +1565,6 @@ export class AppWorkbenchView {
 		return userId && name ? { userId, name } : undefined;
 	}
 
-	#sentImageView(
-		key: string,
-		sessionId: string,
-		attached: { readonly clientInputId: string; readonly images: readonly SurfaceImageRef[] },
-	): ReceivedAttachments {
-		const known = this.#sentImages.get(key);
-		if (known) return known;
-		const images = attached.images;
-		const view = new ReceivedAttachments(
-			{
-				id: attached.clientInputId,
-				attachmentCount: images.length,
-				attachments: images.map((image, index) => ({
-					kind: "image" as const,
-					name: images.length > 1 ? t("Image {n}", { n: index + 1 }) : t("Image"),
-					mediaType: image.mediaType,
-					bytes: image.bytes,
-					reference: { sha256: image.sha256, bytes: image.bytes, mediaType: image.mediaType },
-				})),
-			},
-			(_id, index, abort) => {
-				const image = images[index];
-				return image
-					? this.#host.store.readSessionImage(sessionId, attached.clientInputId, image, abort)
-					: Promise.reject(new Error(t("This image is not available.")));
-			},
-		);
-		view.el.classList.add("surface-message-images");
-		this.#sentImages.set(key, view);
-		return view;
-	}
-
-	#localImages(files: readonly File[] | undefined): HTMLElement | null {
-		if (!files?.length) return null;
-		return h(
-			"div",
-			{ class: "surface-message-images is-sending" },
-			...files.map((file) => {
-				let url = this.#localImageUrls.get(file);
-				if (!url) {
-					url = URL.createObjectURL(file);
-					this.#localImageUrls.set(file, url);
-				}
-				return h("img", { src: url, alt: file.name, class: "surface-message-image" });
-			}),
-		);
-	}
-
 	#renderMessage(
 		session: SurfaceSession,
 		message: SurfaceSessionMessage,
@@ -1578,7 +1583,7 @@ export class AppWorkbenchView {
 			return h(
 				"article",
 				{ class: "workbench-msg is-assistant" },
-				h("div", { class: "workbench-msg-body" }, cachedMarkdown(message.text)),
+				h("div", { class: "workbench-msg-body" }, cachedSurfaceMarkdown(message.text)),
 			);
 		}
 		if (message.authorKind === "agent") {
@@ -1587,12 +1592,17 @@ export class AppWorkbenchView {
 				"article",
 				{ class: "workbench-msg is-agent" },
 				h("div", { class: "workbench-msg-meta" }, h("span", { class: "workbench-msg-author" }, label)),
-				h("div", { class: "workbench-msg-body" }, cachedMarkdown(message.text)),
+				h("div", { class: "workbench-msg-body" }, cachedSurfaceMarkdown(message.text)),
 			);
 		}
 		const author = this.#person(message.authorUserId);
-		const images = attached
-			? this.#sentImageView(`${session.id}:${message.id}:${attached.clientInputId}`, session.id, attached).el
+		const images = attached?.images.length
+			? this.#media.sentView(
+					`${session.id}:${message.id}:${attached.clientInputId}`,
+					session.id,
+					attached,
+					(sid, cid, img, sig) => this.#host.store.readSessionImage(sid, cid, img, sig),
+				).el
 			: null;
 		return h(
 			"article",
@@ -1614,7 +1624,7 @@ export class AppWorkbenchView {
 		return h(
 			"article",
 			{ class: "workbench-msg is-member is-pending" },
-			this.#localImages(note.files),
+			this.#media.localImages(note.files, "surface-message-image"),
 			h("p", { class: "workbench-msg-text" }, note.text),
 		);
 	}
@@ -1722,13 +1732,13 @@ export class AppWorkbenchView {
 		if (!open || !selected) {
 			this.#door.clear();
 			this.#parkLiveMount();
-			this.#disposeMockupFrame();
+			this.#disposeArtifactFrame();
 			this.#previewKey = "";
 			this.#designPaneKey = "";
 			this.#filePaneKey = "";
 			return;
 		}
-		this.#applyPanelWidth();
+		this.#applyPanelWidth(false);
 		const artifacts = selected.artifacts ?? [];
 		const designs = artifacts.filter(isDesignArtifact);
 		const files = artifacts.filter(isFileArtifact);
@@ -1755,13 +1765,17 @@ export class AppWorkbenchView {
 		}
 		if (this.#panelTab === "design") {
 			this.#drawArtifactPane(this.#designPane, designs, this.#selectedDesignId, "design");
-		} else if (this.#mockupFrame) {
-			this.#disposeMockupFrame();
+		} else if (this.#artifactFrames.has("design")) {
+			this.#disposeArtifactFrame("design");
 			this.#designPane.replaceChildren();
 			this.#designPaneKey = "";
 		}
 		if (this.#panelTab === "files") {
 			this.#drawArtifactPane(this.#filesPane, files, this.#selectedFileId, "files");
+		} else if (this.#artifactFrames.has("files")) {
+			this.#disposeArtifactFrame("files");
+			this.#filesPane.replaceChildren();
+			this.#filePaneKey = "";
 		}
 	}
 
@@ -1984,12 +1998,9 @@ export class AppWorkbenchView {
 		if (items.length === 0) {
 			const emptyKey = `empty:${group}`;
 			if ((group === "design" ? this.#designPaneKey : this.#filePaneKey) === emptyKey) return;
-			if (group === "design") {
-				this.#disposeMockupFrame();
-				this.#designPaneKey = emptyKey;
-			} else {
-				this.#filePaneKey = emptyKey;
-			}
+			this.#disposeArtifactFrame(group);
+			if (group === "design") this.#designPaneKey = emptyKey;
+			else this.#filePaneKey = emptyKey;
 			replace(
 				container,
 				h("div", { class: "workbench-artifact-head" }, h("span", { class: "workbench-sheet-gap" }), close),
@@ -2035,12 +2046,9 @@ export class AppWorkbenchView {
 			items.map((item) => [item.id, item.title, item.revision]),
 		]);
 		if ((group === "design" ? this.#designPaneKey : this.#filePaneKey) === paneKey) return;
-		if (group === "design") {
-			this.#disposeMockupFrame();
-			this.#designPaneKey = paneKey;
-		} else {
-			this.#filePaneKey = paneKey;
-		}
+		this.#disposeArtifactFrame(group);
+		if (group === "design") this.#designPaneKey = paneKey;
+		else this.#filePaneKey = paneKey;
 
 		let canExpand = false;
 		let viewer: HTMLElement;
@@ -2050,14 +2058,15 @@ export class AppWorkbenchView {
 			const framed = framePage(resolved.contentText);
 			if (framed !== null) {
 				canExpand = true;
-				this.#mockupFrame = new AppFrame(
+				const frame = new AppFrame(
 					{ html: framed },
 					resolved.title,
 					"workbench-artifact-iframe",
 					refuseMockupCall,
 					() => {},
 				);
-				viewer = this.#mockupFrame.frame;
+				this.#artifactFrames.set(group, frame);
+				viewer = frame.frame;
 			} else {
 				viewer = h(
 					"div",
@@ -2072,7 +2081,7 @@ export class AppWorkbenchView {
 			}
 		} else if (resolved.contentFormat === "markdown" && resolved.contentText !== null) {
 			canExpand = true;
-			viewer = h("div", { class: "workbench-artifact-markdown" }, cachedMarkdown(resolved.contentText));
+			viewer = h("div", { class: "workbench-artifact-markdown" }, cachedSurfaceMarkdown(resolved.contentText));
 		} else if (resolved.contentFormat === "json" && resolved.contentText !== null) {
 			canExpand = true;
 			viewer = h("pre", { class: "workbench-artifact-pre" }, resolved.contentText);
@@ -2177,7 +2186,7 @@ export class AppWorkbenchView {
 			body = h(
 				"div",
 				{ class: "workbench-artifact-dialog-body workbench-artifact-markdown" },
-				cachedMarkdown(artifact.contentText),
+				cachedSurfaceMarkdown(artifact.contentText),
 			);
 		} else if (artifact.contentFormat === "json") {
 			body = h("pre", { class: "workbench-artifact-dialog-body workbench-artifact-pre" }, artifact.contentText);
@@ -2309,7 +2318,8 @@ export class AppWorkbenchView {
 		if (!surface || !text || this.#composerInput.disabled || this.#images.problem) return;
 		if (surfaceMessageLength(text).tooLong) return;
 		const store = this.#host.store;
-		const selectedId = store.selectedTrackOf(surface.id);
+		const surfaceId = surface.id;
+		const selectedId = store.selectedTrackOf(surfaceId);
 		const files = this.#images.files;
 		const context = this.#composerContext;
 		this.#composerInput.value = "";
@@ -2319,10 +2329,12 @@ export class AppWorkbenchView {
 
 		const sent = selectedId
 			? await store.reply(selectedId, text, files)
-			: Boolean(await store.startSession(surface.id, text, { previewBaseChangeIds: [] }, files));
+			: Boolean(await store.startSession(surfaceId, text, { previewBaseChangeIds: [] }, files));
 		if (!sent) {
-			if (context !== this.#composerContext) {
-				if (!this.#drafts.has(context)) this.#drafts.set(context, { text, files });
+			if (!this.#isActiveSurface(surfaceId) || context !== this.#composerContext) {
+				if (!this.#disposed && this.#surface?.id === surfaceId && !this.#drafts.has(context)) {
+					this.#drafts.set(context, { text, files });
+				}
 				return;
 			}
 			if (!this.#composerInput.value) {
@@ -2393,7 +2405,7 @@ export class AppWorkbenchView {
 					}
 				} finally {
 					this.#fixingPublishSurfaces.delete(surfaceId);
-					if (this.#surface) this.#drawBanner(this.#surface);
+					if (this.#isActiveSurface(surfaceId)) this.#drawBanner(this.#surface!);
 				}
 				return;
 			}
@@ -2461,7 +2473,8 @@ export class AppWorkbenchView {
 				const sessionId = target.dataset.session;
 				if (!sessionId) return;
 				await store.stopSessionTurn(sessionId);
-				this.update(surface);
+				if (!this.#isActiveSurface(surface.id)) return;
+				this.update(this.#surface!);
 				return;
 			}
 			case "retry-track": {
@@ -2474,7 +2487,8 @@ export class AppWorkbenchView {
 				const sessionId = target.dataset.session;
 				if (!sessionId || event.detail > 1 || !this.#arm(`approve:${sessionId}`)) return;
 				await store.shipTrack(sessionId, surface.autoPublish);
-				this.update(surface);
+				if (!this.#isActiveSurface(surface.id)) return;
+				this.update(this.#surface!);
 				return;
 			}
 			case "discard-track": {
@@ -2486,11 +2500,13 @@ export class AppWorkbenchView {
 							title: formatTrackTitle(session),
 						})
 					: t("This will discard the track and remove its unmerged changes.");
-				const confirmed = await confirmDialog(message, t("Discard"), true);
-				if (!confirmed) return;
+				const confirmed = await confirmDialog(message, t("Discard"), true, undefined, this.#lifetime.signal);
+				if (!confirmed || !this.#isActiveSurface(surface.id)) return;
 				if (await store.discardSession(sessionId)) {
-					this.#closeSession(surface);
-					this.update(surface);
+					if (!this.#isActiveSurface(surface.id)) return;
+					const current = this.#surface!;
+					this.#closeSession(current);
+					this.update(current);
 				}
 				return;
 			}

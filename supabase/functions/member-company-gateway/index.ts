@@ -1,5 +1,6 @@
-import { createHash } from "node:crypto";
+import { Buffer } from "node:buffer";
 import { withTimeoutScope } from "../_shared/abort-timeout.ts";
+import { parseAllowedWebOrigins, sha256HexSync } from "../_shared/http-guards.ts";
 import { forwardMemberCompanyGateway } from "./member-company-gateway.ts";
 
 let cachedOriginsRaw: string | undefined;
@@ -9,11 +10,8 @@ function allowedOrigins(): readonly string[] | undefined {
 	const raw = Deno.env.get("QORPERA_WEB_ORIGINS");
 	if (!raw) return undefined;
 	if (raw === cachedOriginsRaw) return cachedOrigins;
-	const value: unknown = JSON.parse(raw);
-	if (!Array.isArray(value) || value.length < 1 || value.length > 8 || value.some((item) => typeof item !== "string"))
-		throw new Error("QORPERA_WEB_ORIGINS must contain one to eight origins");
+	cachedOrigins = [...parseAllowedWebOrigins(raw, { strict: true, minLength: 1 })];
 	cachedOriginsRaw = raw;
-	cachedOrigins = value as string[];
 	return cachedOrigins;
 }
 
@@ -30,8 +28,7 @@ function tokenExpiryMs(authorization: string): number | undefined {
 	const parts = raw.split(".");
 	if (parts.length !== 3) return undefined;
 	try {
-		const padded = parts[1].replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (parts[1].length % 4)) % 4);
-		const payload = JSON.parse(atob(padded)) as { exp?: unknown };
+		const payload = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8")) as { exp?: unknown };
 		return typeof payload.exp === "number" && Number.isFinite(payload.exp) ? payload.exp * 1000 : undefined;
 	} catch {
 		return undefined;
@@ -46,8 +43,8 @@ function rememberVerifiedMember(key: string, until: number): void {
 	verifiedMemberTokens.set(key, until);
 }
 
-/** The auth service's own check of the member's token (GoTrue `/auth/v1/user`): yes, no (401/403), or a throw. */
 async function memberSignedIn(authorization: string, signal: AbortSignal): Promise<boolean> {
+	if (signal.aborted) throw signal.reason;
 	const base = Deno.env.get("SUPABASE_URL");
 	const key = Deno.env.get("SUPABASE_ANON_KEY");
 	if (!base || !key) throw new Error("Auth is not configured");
@@ -55,7 +52,7 @@ async function memberSignedIn(authorization: string, signal: AbortSignal): Promi
 		cachedAuthUserUrl = new URL("/auth/v1/user", base);
 		cachedAuthBase = base;
 	}
-	const tokenHash = createHash("sha256").update(`${base}\0${authorization}`, "utf8").digest("hex");
+	const tokenHash = sha256HexSync(`${base}\0${authorization}`);
 	const now = Date.now();
 	const cachedUntil = verifiedMemberTokens.get(tokenHash);
 	if (cachedUntil !== undefined) {
@@ -84,6 +81,7 @@ async function memberSignedIn(authorization: string, signal: AbortSignal): Promi
 			if (inFlightMemberChecks.get(tokenHash) === pending) inFlightMemberChecks.delete(tokenHash);
 		});
 		inFlightMemberChecks.set(tokenHash, pending);
+		void pending.catch(() => undefined);
 	}
 	return new Promise<boolean>((resolve, reject) => {
 		if (signal.aborted) {
@@ -105,15 +103,6 @@ async function memberSignedIn(authorization: string, signal: AbortSignal): Promi
 	});
 }
 
-/**
- * The auth service's own issuer, when this deployment names it: `QORPERA_MEMBER_TOKEN_ISSUER`, set to exactly the
- * string the auth service puts in a token's `iss`, copied unchanged from the stack's own environment — on the pinned
- * self-hosted configuration that is `API_EXTERNAL_URL` **as it stands, with nothing appended** (review r2 F2 of #1746).
- * Nothing here derives it, and this repo states no value: the operator copies what the auth service has. It is never
- * `SUPABASE_URL`, the address the functions reach the stack at on the compose network, which no token carries: taking
- * that for the issuer would refuse every real member token (review r1 F2). Unset, the pointer route still serves and
- * only the issuer goes unchecked.
- */
 let cachedIssuerRaw: string | undefined;
 let cachedIssuer: string | undefined;
 
@@ -121,8 +110,6 @@ function memberTokenIssuer(): string | undefined {
 	const issuer = Deno.env.get("QORPERA_MEMBER_TOKEN_ISSUER");
 	if (!issuer) return undefined;
 	if (issuer === cachedIssuerRaw) return cachedIssuer;
-	// Whatever the auth service states, with or without a path (`https://host` and `https://host/auth/v1` are both
-	// real issuers on different configurations): an exact https URL, nothing guessed and no path demanded.
 	const url = new URL(issuer);
 	if (
 		url.protocol !== "https:" ||

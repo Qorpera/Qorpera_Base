@@ -1,30 +1,3 @@
-// The agent's home (lanes/agent-box-20261113/HOME-PLAN.md, slices 1, 2 and 4; proven in P1-CODEX-OWN-TOOLS.md).
-//
-// A run's Codex stays in its sealed slot, with the member's sign-in, no network and the result fence. Its OWN shell,
-// stdin and apply_patch run on the run's home machine: Codex's `exec-server`, which it reaches as an "environment"
-// through one Unix socket in the run's scratch root. This module is the host side of that socket:
-//
-//   Codex (in the slot) --(`codex stdio-to-uds`)--> <scratch root>/exec.sock --> this host
-//     --> the coding executor's channel --> `codex exec-server --listen stdio` on the machine, as the agent's account
-//     (qorpera-agent, not root by default, root through sudo when it asks: everything `machine_run` can do)
-//
-// Everything the model asks of its home passes here as one JSON-RPC line, before any byte reaches the machine, so this
-// is where the review lives (slice 4) and where the run's work log learns what the model did (slice 2).
-//
-// The rules this host keeps:
-// - **Nothing of the slot travels.** The host writes the environment file itself; the line it forwards is Codex's own.
-//   P1 scanned 1,198 messages of a run (9.2 MB) for two canaries and found none.
-// - **Every command and every change to files is reviewed before it reaches the machine** (slice 4), by the same gate,
-//   rule and "ask first" cards as `machine_run`, **once per call of the model's**: a command once, what it types into a
-//   running shell once per write, and a patch once with the whole patch, however many files it touches. What the
-//   review approves is exactly what the model chose (the command, its folder, the patch), so the same call made again
-//   after a card is approved runs without another review.
-// - **Each call that changes something has its step in the run's work log before it happens** (slice 2, §4.5), in the
-//   folder's own paths, finished with the envelope the model was shown.
-// - **A home that is not there is said in words** the model can act on, for each thing it asks, never a dead turn.
-// - **Nothing happens without the company's switch** (`qorpera_company_home_available`). With it off this file is never
-//   built, the thread has no environment, and the provider's request is exactly today's.
-
 import { createHash, randomUUID } from "node:crypto";
 import { chmod, rm } from "node:fs/promises";
 import { createServer, type Server, type Socket } from "node:net";
@@ -35,54 +8,35 @@ import { type CloudHomeChannelKind, CloudHomeChannelRefused, cloudHomeChannelLin
 import type { CloudRunLog } from "./cloud-run-log.ts";
 import { CloudRuntimeDiagnosticError } from "./cloud-runtime-observability.ts";
 
-/** The environment id the host registers for the home. Codex names it on every tool call it makes there. */
 export const CLOUD_HOME_ENVIRONMENT_ID = "home";
-/** Where the home's folder is mounted inside the machine, and the environment's working directory. */
 export const CLOUD_HOME_CWD = CLOUD_MACHINE_HOME.cwd;
-/** The socket the namespace reaches, beside the result fence's, in the run's own scratch root. */
 export const CLOUD_HOME_SOCKET_NAME = "exec.sock";
-/** Connections the namespace may hold at once: Codex opens one environment, and one more while it reconnects. */
 const MAX_CONNECTIONS = 4;
-/** Calls, processes and patches this host remembers at once; past it the oldest are forgotten. */
 const MAX_REMEMBERED = 8_192;
-/** How long the run waits for its session to be closed in SQL as it ends; a run that comes back supersedes it. */
 export const CLOUD_HOME_CLOSE_MS = 5_000;
 // WHY: Two local pipes from the same Codex process deliver patch item notices within milliseconds; 500 ms avoids stalling lone fs/writeFile calls for 3 s while preserving patch grouping.
 const PATCH_NOTICE_MS = 500;
-/** The most of one text the review's identity carries as itself; past it, its head with its size and digest. */
 export const IDENTITY_TEXT_BYTES = 32 * 1024;
-/** What all of a patch's diffs may take of the identity together, so the whole stays within the gate's 64 KiB. */
 const IDENTITY_PATCH_BYTES = 48 * 1024;
-/** How long a connection whose channel would not open answers in words before it tries again. */
 const RETRY_MS = 5_000;
-/** How long a machine that came back has to answer the handshake it is told again. */
 const REPLAY_MS = 10_000;
-/** How much of a command the card shows; the identity and the reviewer still have all of it. */
 const CARD_CHARS = 2000;
 
-/** The words the model is shown when its home is not there, by the reason the channel gave (or none). */
 export const CLOUD_HOME_UNAVAILABLE =
 	"HOME_UNAVAILABLE: this agent's machine could not be reached, so nothing ran there. Use the company's own tools, or try again.";
 export const CLOUD_HOME_NOT_RUNNING =
 	"HOME_NOT_RUNNING: this agent's machine is not running, so nothing ran there. Start it with machine_start and try again, or use the company's own tools.";
 export const CLOUD_HOME_BUSY =
 	"HOME_BUSY: this agent's machine is busy with another run's work, so nothing ran there. Use the company's own tools, or try again when that work is done.";
-/** What the model is told when its machine's Codex is not the build its run speaks to: a machine that slept through an
- * image switch keeps its disk, and with it the tools of the image it was made from (20260930760000), so a wake does not
- * bring the home; a new machine has it, in the words the machine tools use for an earlier image (FOLDER_VIEWLESS). */
 export const CLOUD_HOME_OUTDATED =
 	"HOME_OUTDATED: this agent's machine was made from an earlier image, with an older build of the tools this run uses on it, so the home is unavailable on this machine and nothing ran there. Start a new machine for this agent (a new machine has it), or use the company's own tools.";
-/** What the model is told when its home went away while it was working on it. */
 export const CLOUD_HOME_LOST =
 	"HOME_LOST: the connection to this agent's machine broke while that was running there, so there is no answer to it. Part of it may have happened on the machine. Look at the machine's own state before doing it again, or use the company's own tools.";
-/** What the model is told for a request this host cannot read, which it therefore never lets reach the machine. */
 export const CLOUD_HOME_REQUEST_INVALID =
 	"HOME_REQUEST_INVALID: this agent's machine was asked something this host could not read, so nothing ran there. Try the call again as the tool describes it.";
-/** What the model is told when the run's work log could not keep the record an action must leave behind. */
 export const CLOUD_HOME_NO_RECORD =
 	"WORK_LOG_UNAVAILABLE: this agent's work log could not keep a record of that action, so it did not happen on the machine. Try again.";
 
-/** The words for a channel the ingress refused, by its reason; anything unknown is only "could not be reached". */
 export function cloudHomeRefusalWords(reason: string | undefined): string {
 	if (reason === "MACHINE_NOT_RUNNING") return CLOUD_HOME_NOT_RUNNING;
 	if (reason === "MACHINE_BUSY_WITH_OTHER_WORK") return CLOUD_HOME_BUSY;
@@ -90,15 +44,7 @@ export function cloudHomeRefusalWords(reason: string | undefined): string {
 	return CLOUD_HOME_UNAVAILABLE;
 }
 
-/**
- * The exec-server's file requests that only read: forwarded as they are. Every other `fs/` request is a change and is
- * reviewed, so a file method this list does not know is never let through unreviewed; `process/start` and a nonempty
- * `process/write` are commands.
- */
 const FS_READS = new Set(["fs/readFile", "fs/getMetadata", "fs/readDirectory", "fs/exists", "fs/canonicalize"]);
-/** The other requests that need no review: the handshake, the environment's own questions, and a process's reads,
- * size and end. Everything not named here or above is either reviewed (`process/start`, `process/write`, any other
- * `fs/` method) or refused. */
 const UNREVIEWED = new Set([
 	"initialize",
 	"environment/info",
@@ -107,26 +53,17 @@ const UNREVIEWED = new Set([
 	"process/resize",
 	"process/terminate",
 ]);
-/** An answer from the machine, read from the head of its line: which request of the model's it belongs to. */
 const ANSWER_ID = /^\{(?:"jsonrpc":"[^"]{1,16}",)?"id":(\d{1,20}|"[^"]{1,128}")/;
-/** The machine's word that one of the model's processes is closed, read from the head of its line: the process id,
- * as JSON text, as the requests about it carry it. */
 const PROCESS_CLOSED =
 	/^\{(?:"jsonrpc":"[^"]{1,16}",)?"method":"process\/closed","params":\{"processId":("[^"]{1,64}"|\d{1,20})/;
-/** Past this a line the head did not answer is left alone: an answer is small, a command's output is not. */
 const ANSWER_READ_CHARS = 262_144;
-/** A call id as Codex names it, kept only when it is one. */
 const CALL_ID = /^[A-Za-z0-9_:.-]{1,160}$/;
 
-/** The run's home as SQL answers it (`qorpera_company_home_available`): the machine, or none at all. */
 export interface CloudCompanyHome {
 	readonly machineId: string;
 	readonly machine: string;
 }
 
-/** SQL's answer: the home, or undefined for SQL's own "no home for this run". Nothing of it is trusted beyond its
- * shape, and an answer of any other shape is no answer at all: it throws, so a run never takes a call that went wrong
- * for a company without a home. */
 export function parseCloudCompanyHome(value: unknown): CloudCompanyHome | undefined {
 	const invalid = (): never => {
 		throw new CloudRuntimeDiagnosticError("invalid_response", "Home availability answer invalid");
@@ -146,57 +83,36 @@ export function parseCloudCompanyHome(value: unknown): CloudCompanyHome | undefi
 	return { machineId: record.machineId, machine: record.machine };
 }
 
-/** One open channel to the machine: lines in, lines out, as `codex exec-server --listen stdio` speaks them. */
 export interface CloudCodexHomeStream {
-	/** One complete JSON-RPC line (without its newline) towards the machine. */
 	write(line: string): void;
-	/** Each complete line the machine sent, in order. Ends when the channel closes. */
 	lines: AsyncIterable<string>;
 	close(): Promise<void>;
 }
 
-/** How the runtime reaches the run's home: the coding executor authorizes the session and starts the exec-server. */
 export interface CloudCodexHomeChannel {
 	open(
-		/** `kind` absent: the exec-server's lines (Codex's own tools). `sftp`: the file channel's (Claude Code, slice C1). */
 		input: { readonly sessionId: string; readonly machineId: string; readonly kind?: CloudHomeChannelKind },
 		signal: AbortSignal,
 	): Promise<CloudCodexHomeStream>;
 }
 
-/** The machine, as an action names it: its id for the identity, its name for the card. */
 export interface CloudCodexHomeMachine {
 	readonly id: string;
 	readonly name: string;
 }
 
-/**
- * One action of the model's on its home, as the review judges it and the work log keeps it: a command, a write into a
- * running shell, a patch, or a file change no patch accounts for.
- */
 export interface CloudCodexHomeAction {
-	/** How the review classifies it: a command on the machine, or a change to its files (cloud-action-review.ts). */
 	readonly tool: "home_command" | "home_change" | "make_picture";
-	/** What the card shows: the command, the words typed, or which files change. */
 	readonly summary: string;
-	/** What the review approves, whole, and shows the reviewer: the machine and everything the model chose for this
-	 * action (a text past 32 KiB as its head with its size and digest). `argumentSha256` is this text's digest, so an
-	 * approval of one action is never an approval of another, and the same action made again is the same one. */
 	readonly argumentsText: string;
 	readonly argumentSha256: string;
-	/** What the reviewer reads beyond the arguments: the text a lone file write puts there. */
 	readonly contents?: JsonValue;
-	/** The model's own call, or this host's id for an action no call of the model's names. */
 	readonly callId: string;
-	/** The step the run's work log keeps for it, in the folder's own paths (what erasure and zoom match). */
 	readonly step: { readonly tool: string; readonly argumentsText: string; readonly paths: readonly string[] };
-	/** What a parked card tells the model to do when it is approved later: there is no tool of its own to call again,
-	 * so "call the same tool with the card's `call`" would be words it cannot act on (review round 1, F8). */
 	readonly repeat: string;
 	readonly repeatElsewhere?: string;
 }
 
-/** The review of one native action, as the run's own review gate answers it (cloud-action-review.ts). */
 export interface CloudCodexHomeReview {
 	check(action: CloudCodexHomeAction, signal: AbortSignal): Promise<CloudActionGateResult>;
 }
@@ -234,20 +150,29 @@ const REPEAT_COMMAND =
 const REPEAT_CHANGE =
 	"When you are woken because it was approved, make that exact change again yourself with your own patch tool, unchanged. There is no tool of yours to call for it: the card names the patch you made. Made unchanged, it is applied without another review.";
 
-/** A text's SHA-256, as lower-case hex. */
 const digestOf = (text: string): string => createHash("sha256").update(text).digest("hex");
 
-/** A text as the identity carries it: whole when it fits, else its head with its size and digest, so every byte of it
- * is still covered and the identity stays within the gate's bound. */
+function utf8Prefix(buffer: Buffer, limit: number): string {
+	if (limit <= 0) return "";
+	if (buffer.byteLength <= limit) return buffer.toString("utf8");
+	let end = limit;
+	while (end > 0 && ((buffer[end] ?? 0) & 0xc0) === 0x80) end--;
+	if (end > 0) {
+		const lead = buffer[end - 1] ?? 0;
+		const width =
+			lead < 0x80 ? 1 : (lead & 0xe0) === 0xc0 ? 2 : (lead & 0xf0) === 0xe0 ? 3 : (lead & 0xf8) === 0xf0 ? 4 : 1;
+		if (end - 1 + width > limit) end--;
+	}
+	return buffer.subarray(0, end).toString("utf8");
+}
+
 export function bounded(value: string, limit: number): JsonValue {
 	const bytes = Buffer.byteLength(value);
 	if (bytes <= limit) return value;
-	const head = new TextDecoder().decode(Buffer.from(value, "utf8").subarray(0, limit)).replace(/�$/, "");
-	return { head, bytes, sha256: digestOf(value) };
+	const raw = Buffer.from(value, "utf8");
+	return { head: utf8Prefix(raw, limit), bytes, sha256: createHash("sha256").update(raw).digest("hex") };
 }
 
-/** A path on the machine as Codex names it (`file:///company/a.md`, `/company/a.md` or relative to the folder),
- * made absolute; undefined for anything that is not a path. */
 function machinePath(value: unknown): string | undefined {
 	if (typeof value !== "string" || value.length === 0 || value.length > 4096 || value.includes("\0")) return undefined;
 	let path = value;
@@ -261,15 +186,11 @@ function machinePath(value: unknown): string | undefined {
 	return posix.resolve(CLOUD_HOME_CWD, path);
 }
 
-/** The company folder's own path for a machine path (`/company/notes/a.md` is `notes/a.md`), as the work log's paths
- * are everywhere else; undefined outside the folder. */
 export function folderPath(path: string): string | undefined {
 	const prefix = `${CLOUD_HOME_CWD}/`;
 	return path.startsWith(prefix) && path.length > prefix.length ? path.slice(prefix.length) : undefined;
 }
 
-/** One path as a step names it: `path` inside the company folder (so erasure and zoom find it), `machinePath`
- * outside it, where the folder's rules do not reach. */
 export function stepPath(path: string): Record<string, JsonValue> {
 	const inFolder = folderPath(path);
 	return inFolder === undefined ? { machinePath: path } : { path: inFolder };
@@ -286,7 +207,6 @@ export function finishAction(input: {
 	repeat: string;
 }): CloudCodexHomeAction {
 	const summary = input.summary.slice(0, CARD_CHARS);
-	// The card reads `machine` and `command`; the rest is what the model chose, whole.
 	const argumentsText = JSON.stringify({
 		machine: input.machine.name,
 		machineId: input.machine.id,
@@ -310,14 +230,10 @@ export function finishAction(input: {
 	};
 }
 
-/** The text a command runs: the shell's own words for `bash -lc <text>`, otherwise its arguments. */
 function commandText(argv: readonly string[]): string {
 	return argv.length === 3 && (argv[1] === "-lc" || argv[1] === "-c") ? argv[2] : argv.join(" ");
 }
 
-/** A command the model runs (`process/start`): what it runs, where, and whether on a terminal. The process's own id,
- * its environment (Codex's, the same for every command) and the call's metadata are not part of what is approved:
- * they change with every process and every thread, and an approval that covered them could never be used again. */
 export function cloudHomeCommandAction(
 	machine: CloudCodexHomeMachine,
 	params: Record<string, unknown>,
@@ -341,9 +257,6 @@ export function cloudHomeCommandAction(
 	});
 }
 
-/** What the model types into a shell that is already running (`process/write`): another command, and an approval of
- * the shell is not an approval of it (review round 1, F2). It is approved with the shell it goes into. An empty write
- * only asks for output and is not an action. */
 export function cloudHomeStdinAction(
 	machine: CloudCodexHomeMachine,
 	params: Record<string, unknown>,
@@ -367,8 +280,6 @@ export function cloudHomeStdinAction(
 	});
 }
 
-/** One patch of the model's, as Codex said it starts (its `fileChange` item): every file, what is done to it, and the
- * diff the model wrote. */
 export interface CloudCodexHomePatch {
 	readonly callId: string;
 	readonly changes: readonly {
@@ -377,11 +288,9 @@ export interface CloudCodexHomePatch {
 		readonly movePath?: string;
 		readonly diff: string;
 	}[];
-	/** Every machine path the patch touches, its moves' destinations included. */
 	readonly paths: ReadonlySet<string>;
 }
 
-/** Codex's `fileChange` item, or undefined for any other item. */
 export function parseCloudCodexHomePatch(item: unknown): CloudCodexHomePatch | undefined {
 	if (!item || typeof item !== "object" || Array.isArray(item)) return undefined;
 	const record = item as Record<string, unknown>;
@@ -411,7 +320,6 @@ export function parseCloudCodexHomePatch(item: unknown): CloudCodexHomePatch | u
 	return { callId: record.id, changes, paths };
 }
 
-/** A patch as the review approves it: one action for the whole call, with every file and its diff. */
 export function cloudHomePatchAction(machine: CloudCodexHomeMachine, patch: CloudCodexHomePatch): CloudCodexHomeAction {
 	const each = Math.max(1024, Math.floor(IDENTITY_PATCH_BYTES / patch.changes.length));
 	const shown: Record<string, JsonValue>[] = patch.changes.map((change) => ({
@@ -426,7 +334,6 @@ export function cloudHomePatchAction(machine: CloudCodexHomeMachine, patch: Clou
 		summary: `Change ${patch.changes.length === 1 ? "1 file" : `${patch.changes.length} files`}: ${names.join(", ")}`,
 		identity: {
 			changes: patch.changes.map((change, at) => ({ ...shown[at], diff: bounded(change.diff, each) })),
-			// The whole patch, whatever of it the bounded diffs above leave out.
 			patchSha256: digestOf(JSON.stringify(patch.changes)),
 		},
 		callId: patch.callId,
@@ -439,8 +346,6 @@ export function cloudHomePatchAction(machine: CloudCodexHomeMachine, patch: Clou
 	});
 }
 
-/** A file change no patch of the model's accounts for: reviewed on its own, with the text it writes shown to the
- * reviewer (as a folder tool's write is), and kept under this host's own id. */
 export function cloudHomeFileAction(
 	machine: CloudCodexHomeMachine,
 	method: string,
@@ -451,7 +356,13 @@ export function cloudHomeFileAction(
 		.map(machinePath)
 		.filter((path): path is string => path !== undefined);
 	const data = typeof params.dataBase64 === "string" ? Buffer.from(params.dataBase64, "base64") : undefined;
-	const text = data && !data.includes(0) ? new TextDecoder("utf-8", { fatal: false }).decode(data) : undefined;
+	const dataSha256 = data ? createHash("sha256").update(data).digest("hex") : undefined;
+	const contents: JsonValue | undefined =
+		data && !data.includes(0)
+			? data.byteLength <= IDENTITY_TEXT_BYTES
+				? new TextDecoder("utf-8", { fatal: false }).decode(data)
+				: { head: utf8Prefix(data, IDENTITY_TEXT_BYTES), bytes: data.byteLength, sha256: dataSha256! }
+			: undefined;
 	const what = method.replace(/^fs\//, "");
 	return finishAction({
 		tool: "home_change",
@@ -461,35 +372,23 @@ export function cloudHomeFileAction(
 			method,
 			paths,
 			recursive: params.recursive === true,
-			...(data ? { data: { bytes: data.byteLength, sha256: createHash("sha256").update(data).digest("hex") } } : {}),
+			...(data ? { data: { bytes: data.byteLength, sha256: dataSha256! } } : {}),
 		},
-		...(text === undefined ? {} : { contents: bounded(text, IDENTITY_TEXT_BYTES) }),
+		...(contents === undefined ? {} : { contents }),
 		callId,
 		step: { tool: "home_change", arguments: { method, changes: paths.map(stepPath) }, paths },
 		repeat: REPEAT_CHANGE,
 	});
 }
 
-/** One step of the run's work log that an action opened, until the fence releases its call's output. */
 interface OpenStep {
 	readonly j: number;
 	readonly paths: readonly string[];
 }
 
-/**
- * The run's native steps: what the model did on its home, as the run's work log holds it.
- *
- * A step is opened and **committed before the action runs** (`precommit`, as the tool boundary does for an acting
- * tool call; RUNTIME-AGENT-MEMORY-TREE.md §4.5), so a run that stops between the change and its answer still has the
- * record of what it was about to do; an action whose step cannot be committed does not happen. It is finished with the
- * exact envelope the model is shown, whenever the result fence releases that call's output, so a command that yields
- * before it ends keeps the step it was given; a turn that ends first leaves the step pending, which is what a pending
- * step means everywhere else. One call is one step: a patch's several files are one.
- */
 export class CloudCodexHomeSteps {
 	readonly #log: CloudRunLog;
 	readonly #open = new Map<string, OpenStep>();
-	/** Counted for the proof and the report. */
 	opened = 0;
 	finished = 0;
 
@@ -497,12 +396,10 @@ export class CloudCodexHomeSteps {
 		this.#log = log;
 	}
 
-	/** Whether a call has a step still waiting for its output. */
 	has(callId: string): boolean {
 		return this.#open.has(callId);
 	}
 
-	/** The step for this action, committed before it runs. Throws when the log cannot take it. */
 	async open(action: CloudCodexHomeAction, signal: AbortSignal): Promise<void> {
 		if (this.#open.has(action.callId)) return;
 		const j = this.#log.step({
@@ -517,9 +414,6 @@ export class CloudCodexHomeSteps {
 		await this.#log.precommit(j, signal);
 	}
 
-	/** The result fence releasing this call's output: its step keeps the exact envelope the model got. A call that
-	 * never acted on the machine (refused, or failed before it got there) is kept as a step too, written and finished
-	 * at once, when this host knows what it was: the run's record is never thinner than what the model did and saw. */
 	finish(callId: string, envelope: string, otherwise?: CloudCodexHomeAction["step"]): void {
 		const step = this.#open.get(callId);
 		if (!step) {
@@ -540,7 +434,6 @@ export class CloudCodexHomeSteps {
 	}
 }
 
-/** Keeps the newest entries only: a turn of thousands cannot grow these without bound. */
 function remember(
 	store: { size: number; delete(key: string): boolean; keys(): IterableIterator<string> },
 	limit: number,
@@ -548,31 +441,20 @@ function remember(
 	while (store.size > limit) store.delete(store.keys().next().value as string);
 }
 
-/** One connection of Codex's to its home, as the host keeps it. */
 interface Connection {
 	readonly client: Socket;
-	/** The requests forwarded that the machine has not answered yet, by the id Codex gave them, with the call each
-	 * belongs to: if the machine goes while they are out there, each is answered in words. */
 	readonly waiting: Map<string, string | undefined>;
 	stream?: CloudCodexHomeStream;
 	pump?: Promise<void>;
-	/** Codex's handshake on this connection, told again to a machine that comes back. */
 	initialize?: Record<string, unknown>;
 	initialized?: string;
-	/** A handshake told again, until its answer comes. */
 	again?: { readonly id: string; readonly answered: () => void; readonly failed: (error: Error) => void };
-	/** Codex is done with this connection (or the run is): its channel ending then is no loss. */
 	closing?: boolean;
-	/** The model's processes on the current channel, and those of channels that went away: a request about one of
-	 * those is that process's loss, never a question for a machine that does not know it. */
 	readonly live: Set<string>;
 	readonly gone: Set<string>;
-	/** Admitted actions whose requests name no call of the model's (a typed line, a lone file change), by request id:
-	 * their steps, kept under this host's own ids and finished with the machine's own answer to each. */
 	readonly unnamed: Map<string, string>;
 }
 
-/** The model's call a request names (`metadata.toolCallId`), when it names one. */
 function parseCallId(params: Record<string, unknown>): string | undefined {
 	const metadata =
 		params.metadata && typeof params.metadata === "object" && !Array.isArray(params.metadata)
@@ -583,7 +465,6 @@ function parseCallId(params: Record<string, unknown>): string | undefined {
 		: undefined;
 }
 
-/** A JSON-RPC line as an object, or undefined for anything else (which the machine's own parser answers). */
 function parseLine(line: string): Record<string, unknown> | undefined {
 	try {
 		const value: unknown = JSON.parse(line);
@@ -595,30 +476,15 @@ function parseLine(line: string): Record<string, unknown> | undefined {
 	}
 }
 
-/**
- * The machine answered this line: that request is no longer waiting. The id is read from the head of the line where
- * it sits there (every answer of the exec-server's), and otherwise by reading the line itself, so a request is never
- * told its machine was lost when the machine had in fact answered it. The machine's own notifications (output,
- * exited) carry a method and no id, and the big ones are never parsed twice.
- */
-function answered(line: string, waiting: Map<string, string | undefined>): void {
-	if (waiting.size === 0) return;
+function responseId(line: string): string | undefined {
 	const head = ANSWER_ID.exec(line.slice(0, 200));
-	if (head?.[1]) {
-		waiting.delete(head[1]);
-		return;
-	}
-	if (line.length > ANSWER_READ_CHARS || !line.includes('"id"')) return;
+	if (head?.[1]) return head[1];
+	if (line.length > ANSWER_READ_CHARS || !line.includes('"id"')) return undefined;
 	const message = parseLine(line);
-	if (!message || typeof message.method === "string") return;
-	if (typeof message.id === "string" || typeof message.id === "number") waiting.delete(JSON.stringify(message.id));
+	if (!message || typeof message.method === "string") return undefined;
+	return typeof message.id === "string" || typeof message.id === "number" ? JSON.stringify(message.id) : undefined;
 }
 
-/**
- * One line from the model's Codex that this host answers itself, because there is no machine to forward it to: the
- * same JSON-RPC error a refused action gets, so Codex hands the model words instead of a tool that never answers.
- * A notification (no id) is answered with nothing, as the machine would answer it with nothing.
- */
 function refusalLine(line: string, words: string): string | undefined {
 	let id: unknown;
 	try {
@@ -631,10 +497,6 @@ function refusalLine(line: string, words: string): string | undefined {
 	return JSON.stringify({ id, error: { code: -32010, message: words } });
 }
 
-/**
- * The host side of one run's home: the socket its Codex reaches, the channel to the machine, the review of every
- * action and the run's native steps. One home belongs to one run.
- */
 export class CloudCodexHome {
 	readonly #channel: CloudCodexHomeChannel;
 	#sessionId: string;
@@ -645,8 +507,6 @@ export class CloudCodexHome {
 	readonly #sockets = new Set<Socket>();
 	#server?: Server;
 	#path?: string;
-	/** Counted from the run, for the report: lines each way, actions reviewed, actions the review stopped, requests
-	 * that lost their machine mid-command. */
 	readonly counts = {
 		toMachine: 0,
 		fromMachine: 0,
@@ -657,37 +517,21 @@ export class CloudCodexHome {
 		lost: 0,
 		dropped: 0,
 	};
-	/** The words this host has for a call of the model's that it refused or that lost its machine, shown first in that
-	 * call's output (Codex's own output for a failed patch drops them). */
 	readonly #notes = new Map<string, string>();
-	/** While the home is not there (it would not open, or went away), the words a call is shown that never reached
-	 * the machine at all. */
 	#down?: string;
-	/** The calls of the model's that reached the machine: they ran there, so "nothing ran there" is never theirs. */
 	readonly #reached = new Set<string>();
-	/** What this host knows of a call of the model's that may never act on the machine (Codex announced it, or the
-	 * review refused it): the step it is kept as, should it end without one. */
 	readonly #known = new Map<string, CloudCodexHomeAction["step"]>();
-	/** The model's processes, by the id Codex gave each: what a write into one is typed into. */
 	readonly #processes = new Map<string, { readonly command: string; readonly cwd: string; readonly callId: string }>();
-	/** The model's patches in progress, by call, as Codex announced them; a file change belongs to the one that names
-	 * its path. */
 	readonly #patches = new Map<string, CloudCodexHomePatch>();
-	/** Each patch's one admission (its review and its step), which every file change of that call waits on. */
 	readonly #admitted = new Map<string, Promise<string | undefined>>();
 	readonly #patchNotices = new Set<() => void>();
-	/** This host's own ids, for actions no call of the model's names, and for a handshake told again. */
 	#unnamed = 0;
 	#again = 0;
-	/** Whether a channel was ever opened, so the run closes only a session the executor really made. */
 	#opened = false;
 	readonly #endSession?: (sessionId: string, reason: "ended" | "stopped") => Promise<void>;
-	/** Why a channel would not open or ended, for this host's journal alone. */
 	cause?: string;
 	#failure?: string;
 
-	/** The Codex the namespace runs `stdio-to-uds` with; the session's own artifact unless a proof's harness, whose
-	 * command is its wrapper, names the binary the namespace actually has. */
 	readonly program?: string;
 
 	constructor(options: {
@@ -697,7 +541,6 @@ export class CloudCodexHome {
 		program?: string;
 		review?: CloudCodexHomeReview;
 		steps?: CloudCodexHomeSteps;
-		/** Closes the run's session in SQL (`qorpera_close_home_session`) when the run ends. */
 		endSession?: (sessionId: string, reason: "ended" | "stopped") => Promise<void>;
 		signal: AbortSignal;
 	}) {
@@ -715,8 +558,6 @@ export class CloudCodexHome {
 		return this.#steps;
 	}
 
-	/** The result fence asks, for each call of Codex's own it releases, what to say first: this host's words for it,
-	 * or, while the home is not there, why. */
 	noteFor(callId: string): string | undefined {
 		const note = this.#notes.get(callId);
 		this.#notes.delete(callId);
@@ -724,30 +565,21 @@ export class CloudCodexHome {
 		return this.#reached.has(callId) ? undefined : this.#down;
 	}
 
-	/** The result fence released this call's output (`native`: one of Codex's own, not a tool of ours): its step keeps
-	 * the exact envelope the model got. */
 	released(callId: string, envelope: string, native = true): void {
 		const known = this.#known.get(callId);
 		this.#known.delete(callId);
 		if (native) this.#steps?.finish(callId, envelope, known);
 	}
 
-	/** This host's words for one call of the model's, when it knows the call. */
 	#note(callId: string | undefined, words: string): void {
 		if (!callId || callId.startsWith("home:")) return;
 		this.#notes.set(callId, words);
 		remember(this.#notes, MAX_REMEMBERED);
 	}
 
-	/**
-	 * One of Codex's own item notifications. A patch's file changes name no call of the model's, so the patches it
-	 * announces are what they are matched to, by their paths: a patch starts before its first change and completes
-	 * after its last.
-	 */
 	noteItem(method: string, params: Record<string, unknown>): void {
 		if (method !== "item/started" && method !== "item/completed") return;
 		const item = params.item && typeof params.item === "object" ? (params.item as Record<string, unknown>) : {};
-		// A command Codex announced: should it end before it reached the machine, it is still the run's step.
 		if (
 			method === "item/started" &&
 			item.type === "commandExecution" &&
@@ -772,18 +604,15 @@ export class CloudCodexHome {
 		for (const wake of this.#patchNotices) wake();
 	}
 
-	/** The socket the namespace is given, inside the run's own scratch root (bound read-only, as the fence's is). */
 	get socketPath(): string {
 		if (!this.#path) throw new Error("The home's socket is not open");
 		return this.#path;
 	}
 
-	/** Why the home could not serve the model, in the words the model is shown. */
 	get failure(): string | undefined {
 		return this.#failure;
 	}
 
-	/** Opens the socket in `root`. One per run; the namespace connects when the model first uses a native tool. */
 	async listen(root: string): Promise<void> {
 		if (!isAbsolute(root)) throw new Error("Invalid home root");
 		const path = join(root, CLOUD_HOME_SOCKET_NAME);
@@ -796,17 +625,11 @@ export class CloudCodexHome {
 				resolve();
 			});
 		});
-		// This user alone, as the result fence's socket is (cloud-native-isolation.ts checks the same of it).
 		await chmod(path, 0o600);
 		this.#server = server;
 		this.#path = path;
 	}
 
-	/**
-	 * The run is over, however it ended: the socket goes, every connection with it (and so every exec-server the run
-	 * had on its machine), and the session the executor opened is closed in SQL. A close that cannot be made is not
-	 * worth failing the run for: the run's next attempt supersedes it (review round 1, F10).
-	 */
 	async close(reason: "ended" | "stopped" = "ended"): Promise<void> {
 		for (const socket of this.#sockets) socket.destroy();
 		this.#sockets.clear();
@@ -826,7 +649,6 @@ export class CloudCodexHome {
 		this.#serve(client);
 	}
 
-	/** One connection of the namespace: its own channel to the machine for as long as it lasts. */
 	#serve(client: Socket): void {
 		if (this.#sockets.size >= MAX_CONNECTIONS || this.#signal.aborted) {
 			client.destroy();
@@ -837,14 +659,11 @@ export class CloudCodexHome {
 		client.on("error", () => undefined);
 		client.once("close", () => this.#sockets.delete(client));
 		void this.#relay(client).catch((error: unknown) => {
-			// The host's own journal, never the model's: why one connection of the namespace ended.
 			this.cause ??= `relay: ${String((error as Error)?.message ?? error)}`.slice(0, 200);
 			client.destroy();
 		});
 	}
 
-	/** The channel for one connection. A session of a boot that ended (the machine restarted under this run) is
-	 * replaced by a new one on the new boot, once; every other refusal is said to the model in its own words. */
 	async #open(): Promise<CloudCodexHomeStream> {
 		for (let attempt = 0; ; attempt++) {
 			try {
@@ -865,13 +684,6 @@ export class CloudCodexHome {
 		}
 	}
 
-	/**
-	 * One connection of Codex's, for as long as it lasts. Its channel is opened when it starts and again whenever the
-	 * machine's side went away under it (the machine stopped or restarted, its node's executor was rolled): the new
-	 * exec-server is told what Codex told the one before (its `initialize` and `initialized`), so Codex's connection
-	 * never dies with it and the model's next call simply works again. While there is no channel, every request is
-	 * answered in words, and the model's turn goes on with the company's own tools.
-	 */
 	async #relay(client: Socket): Promise<void> {
 		const connection: Connection = {
 			client,
@@ -891,18 +703,14 @@ export class CloudCodexHome {
 			return;
 		}
 		this.#signal.addEventListener("abort", stop, { once: true });
-		/** A channel for this connection, or the words to answer with while there is none. */
 		const connect = async (current: Record<string, unknown> | undefined): Promise<string | undefined> => {
 			if (Date.now() < retryAt) return this.#down ?? CLOUD_HOME_UNAVAILABLE;
 			try {
 				const stream = await this.#open();
 				connection.stream = stream;
 				connection.pump = this.#pump(stream, connection);
-				// Codex told its handshake once, on this connection; a channel that did not hear it is told it again by
-				// this host before anything else, unless what comes now is that handshake itself.
 				if (connection.initialize && current?.method !== "initialize") await this.#replay(stream, connection);
 			} catch (error) {
-				// The cause is the host's own; it is kept for this host's journal, never shown to the model.
 				const stream = connection.stream;
 				connection.stream = undefined;
 				await stream?.close();
@@ -920,7 +728,6 @@ export class CloudCodexHome {
 		try {
 			for await (const line of cloudHomeChannelLines(client)) {
 				const message = parseLine(line);
-				// Codex's own handshake, kept for a machine that comes back.
 				if (message?.method === "initialize" && connection.initialize === undefined)
 					connection.initialize = message;
 				if (message?.method === "initialized" && connection.initialized === undefined)
@@ -945,8 +752,6 @@ export class CloudCodexHome {
 		}
 	}
 
-	/** A new exec-server is told Codex's handshake as Codex told the one before; its answer is this host's, not Codex's
-	 * (the pump keeps it back). */
 	async #replay(stream: CloudCodexHomeStream, connection: Connection): Promise<void> {
 		const id = JSON.stringify(`qorpera-home-again-${++this.#again}`);
 		let timer: NodeJS.Timeout | undefined;
@@ -968,7 +773,6 @@ export class CloudCodexHome {
 			if (onAbort) this.#signal.removeEventListener("abort", onAbort);
 			connection.again = undefined;
 		}
-		// Codex's own `initialized` when it said it; otherwise the same word, as Codex says it after an answer.
 		stream.write(
 			connection.initialized ??
 				JSON.stringify({
@@ -980,24 +784,21 @@ export class CloudCodexHome {
 		);
 	}
 
-	/**
-	 * The machine's lines to Codex. When they end while Codex is still connected, the machine went away under it: every
-	 * request still out there is answered that it was lost mid-command (part of it may have happened), and the next
-	 * one opens a channel again (review round 1, F3; the lead's question of 13 Nov 2026).
-	 */
 	async #pump(stream: CloudCodexHomeStream, connection: Connection): Promise<void> {
 		try {
 			for await (const line of stream.lines) {
 				this.counts.fromMachine++;
-				// The answer to a handshake this host told again is its own.
 				const again = connection.again;
-				if (again && ANSWER_ID.exec(line.slice(0, 200))?.[1] === again.id) {
+				const id =
+					again || connection.waiting.size > 0 || connection.unnamed.size > 0 ? responseId(line) : undefined;
+				if (again && id === again.id) {
 					again.answered();
 					continue;
 				}
-				answered(line, connection.waiting);
-				if (connection.unnamed.size > 0) this.#unnamedAnswered(line, connection);
-				// A process the machine closed is no longer one a loss could cut short.
+				if (id !== undefined) {
+					connection.waiting.delete(id);
+					if (connection.unnamed.size > 0) this.#unnamedAnswered(id, line, connection);
+				}
 				const closed = PROCESS_CLOSED.exec(line.slice(0, 200))?.[1];
 				if (closed !== undefined) connection.live.delete(closed);
 				if (!connection.client.writable) break;
@@ -1010,9 +811,6 @@ export class CloudCodexHome {
 			connection.again?.failed(new Error("The machine closed during handshake"));
 			if (!connection.closing && !connection.client.destroyed) {
 				this.#failure ??= CLOUD_HOME_LOST;
-				// Until a channel opens again, a call the machine never saw is told why: its home was lost under the
-				// processes it had running (a poll of one is answered by Codex itself, never reaching this host), or,
-				// with none running, that its home cannot be reached.
 				this.#down = connection.live.size > 0 ? CLOUD_HOME_LOST : CLOUD_HOME_UNAVAILABLE;
 				for (const started of connection.live) connection.gone.add(started);
 				connection.live.clear();
@@ -1033,30 +831,13 @@ export class CloudCodexHome {
 		}
 	}
 
-	/** The machine answered an action that names no call: that answer is what its step keeps. */
-	#unnamedAnswered(line: string, connection: Connection): void {
-		let id = ANSWER_ID.exec(line.slice(0, 200))?.[1];
-		if (id === undefined && line.length <= ANSWER_READ_CHARS) {
-			const message = parseLine(line);
-			if (
-				message &&
-				typeof message.method !== "string" &&
-				(typeof message.id === "string" || typeof message.id === "number")
-			)
-				id = JSON.stringify(message.id);
-		}
-		const hostId = id === undefined ? undefined : connection.unnamed.get(id);
-		if (id === undefined || hostId === undefined) return;
+	#unnamedAnswered(id: string, line: string, connection: Connection): void {
+		const hostId = connection.unnamed.get(id);
+		if (hostId === undefined) return;
 		connection.unnamed.delete(id);
 		this.#steps?.finish(hostId, line.length <= ANSWER_READ_CHARS ? line : JSON.stringify({ answered: true }));
 	}
 
-	/**
-	 * One line from the model's Codex towards its home. Returns a line to answer it with instead of forwarding it: a
-	 * JSON-RPC error carrying the review's own words, or the host's own when the run's record could not be kept.
-	 * Codex gives either to the model as its tool's failure, which the model can act on. Lines are taken one at a
-	 * time, so nothing a later line asks overtakes an earlier one still under review.
-	 */
 	async #forward(
 		line: string,
 		message: Record<string, unknown> | undefined,
@@ -1067,8 +848,6 @@ export class CloudCodexHome {
 		const method = typeof message?.method === "string" ? message.method : undefined;
 		const id = message?.id;
 		const request = typeof id === "string" || typeof id === "number";
-		// Toward the machine goes only what this host has read: a request (gated below) or the handshake's one
-		// notification. Anything else is dropped, and a request this host cannot read is answered in words.
 		if (!method || (!request && method !== "initialized")) {
 			this.counts.dropped++;
 			return request
@@ -1086,7 +865,6 @@ export class CloudCodexHome {
 		let callId: string | undefined;
 		let unnamed = false;
 		if (request) {
-			// A process that went with an earlier channel: the machine that answers now never knew it.
 			if (processId && method !== "process/start" && connection.gone.has(processId)) {
 				const named = parseCallId(params) ?? this.#processes.get(processId)?.callId;
 				this.#note(named, CLOUD_HOME_LOST);
@@ -1112,7 +890,6 @@ export class CloudCodexHome {
 			this.#note(callId, words);
 			return request ? JSON.stringify({ id, error: { code: -32010, message: words } }) : undefined;
 		}
-		// Out there until the machine answers it: if the machine goes first, this is what gets the words instead.
 		if (request) {
 			connection.waiting.set(JSON.stringify(id), callId);
 			remember(connection.waiting, MAX_REMEMBERED);
@@ -1128,8 +905,6 @@ export class CloudCodexHome {
 		return undefined;
 	}
 
-	/** Whether one request may reach the machine: the words to refuse it with (undefined to let it through), and the
-	 * call of the model's it belongs to, when it belongs to one. */
 	async #gate(
 		method: string,
 		params: Record<string, unknown>,
@@ -1140,8 +915,6 @@ export class CloudCodexHome {
 			typeof params.processId === "string" || typeof params.processId === "number"
 				? JSON.stringify(params.processId)
 				: undefined;
-		/** Reviewed and recorded; an action no call of the model's names keeps its step under this host's own id, finished
-		 * with the machine's answer (or, refused, with the refusal at once): which call made it is never guessed. */
 		const settle = async (
 			action: CloudCodexHomeAction,
 		): Promise<{ refusal?: string; callId: string; unnamed?: boolean }> => {
@@ -1157,7 +930,6 @@ export class CloudCodexHome {
 		};
 		if (method === "process/start") {
 			const action = cloudHomeCommandAction(this.#machine, params, callId);
-			// A command this host cannot read is not one it can review: it never reaches the machine.
 			if (!action) return { refusal: CLOUD_HOME_REQUEST_INVALID };
 			if (processId) {
 				const argv = (params.argv as unknown[]).filter((part): part is string => typeof part === "string");
@@ -1170,23 +942,16 @@ export class CloudCodexHome {
 			}
 			return await settle(action);
 		}
-		// A request about a running process (a read of its output, a write, its end) belongs to the call that names it,
-		// or else to the command that started it: a machine lost while it waits is that command's loss.
 		const running = processId ? this.#processes.get(processId) : undefined;
 		if (method === "process/write") {
 			if (params.chunk !== undefined && typeof params.chunk !== "string")
 				return { refusal: CLOUD_HOME_REQUEST_INVALID };
 			const action = cloudHomeStdinAction(this.#machine, params, running, callId);
-			// The pinned Codex's write names no call of the model's (the proof showed it): settle keeps it unguessed.
 			return action ? await settle(action) : { callId: named ?? running?.callId };
 		}
-		// What needs no review is named: the handshake, the environment's own questions, a process's reads and end, and
-		// the file reads. Any other method is refused, so a Codex pinned later with a new acting method can never reach
-		// the machine unreviewed; any other `fs/` method is a change and is reviewed below.
 		if (UNREVIEWED.has(method) || FS_READS.has(method))
 			return { callId: named ?? (method.startsWith("process/") ? running?.callId : undefined) };
 		if (!method.startsWith("fs/")) return { refusal: CLOUD_HOME_REQUEST_INVALID };
-		// A change to files: the patch of the model's it belongs to, by its path, admitted once for the whole call.
 		const touched = [params.path, params.sourcePath, params.source, params.destinationPath, params.destination]
 			.map(machinePath)
 			.filter((path): path is string => path !== undefined);
@@ -1201,8 +966,6 @@ export class CloudCodexHome {
 		return { refusal: await admitted, callId: patch.callId };
 	}
 
-	/** The patch in progress that this change belongs to: one whose files include the path, or (for a folder it
-	 * creates) one with a file inside it. Its announcement may come a moment after the change, so it is waited for. */
 	async #patchFor(method: string, touched: readonly string[]): Promise<CloudCodexHomePatch | undefined> {
 		const find = (): CloudCodexHomePatch | undefined => {
 			for (const patch of this.#patches.values())
@@ -1234,17 +997,12 @@ export class CloudCodexHome {
 		}
 	}
 
-	/**
-	 * The two things that stand between the model and its machine: the run's review, and the record the run keeps of
-	 * what it is about to do. Returns the words to refuse with, or undefined to let the action through.
-	 */
 	async #admit(action: CloudCodexHomeAction): Promise<string | undefined> {
 		if (this.#review) {
 			this.counts.reviewed++;
 			const gate = await this.#review.check(action, this.#signal);
 			if (!gate.run) {
 				this.counts.declined++;
-				// Refused, it never acts; it is still the step the run keeps of what the model did and was told.
 				if (!action.callId.startsWith("home:")) {
 					this.#known.set(action.callId, action.step);
 					remember(this.#known, MAX_REMEMBERED);
@@ -1254,7 +1012,6 @@ export class CloudCodexHome {
 		}
 		if (!this.#steps) return undefined;
 		try {
-			// Committed before the action runs (§4.5): an effect this run cannot account for must not happen.
 			await this.#steps.open(action, this.#signal);
 		} catch {
 			this.counts.unrecorded++;
@@ -1264,7 +1021,6 @@ export class CloudCodexHome {
 	}
 }
 
-/** The environment file the host writes into the run's Codex home, so Codex reaches its home and nothing else. */
 export function cloudHomeEnvironmentsToml(codexBinary: string, socketPath: string): string {
 	if (!/^\/[A-Za-z0-9._/-]{1,400}$/.test(codexBinary) || !/^\/[A-Za-z0-9._/-]{1,400}$/.test(socketPath))
 		throw new Error("Invalid home environment paths");

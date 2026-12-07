@@ -2,16 +2,6 @@ import type { Cloud } from "./client.ts";
 import { array, boundedInteger, CloudShapeError, cloudRecord, cloudUuid, timestamp } from "./parse.ts";
 import type { JsonValue } from "./types.ts";
 
-/**
- * Auto-review rules and approval cards (kernel bundle v130; CLIENT-CONTRACT.md
- * §2 "Auto-review rules and approvals"). A rule is one sentence, "When an agent
- * wants to …, it should: Ask first | Allow automatically", written by a member
- * for themself or, by an owner or admin, for the whole company. Before an
- * agent's acting call runs, the runtime reviews it against the rules; an ask
- * raises an approval card (an authorization_request whose data carries
- * `schema: qorpera.action-review/v1`) that the member it waits for answers.
- */
-
 export type ReviewRuleScope = "company" | "member";
 export type ReviewRuleOutcome = "ask_first" | "allow_automatically";
 
@@ -27,9 +17,7 @@ export interface HostedReviewRule {
 }
 
 export interface HostedReviewRules {
-	/** Owners and admins write the company's rules; everyone reads them. */
 	canManageCompanyRules: boolean;
-	/** The company's rules, then the member's own. */
 	rules: HostedReviewRule[];
 }
 
@@ -44,7 +32,6 @@ export interface WebReviewRules {
 	archive(id: string): Promise<void>;
 }
 
-/** A rule sentence as the kernel keeps it: 1-280 characters after trimming. */
 export const REVIEW_RULE_MAX_LENGTH = 280;
 
 function object(value: unknown, label: string): Record<string, unknown> {
@@ -111,11 +98,9 @@ export type ActionReviewAnswer = "allow_once" | "always_allow" | "deny";
 export interface ActionReviewCard {
 	reviewId: string;
 	title: string;
-	/** The reviewer's reason, one plain sentence. */
 	summary: string;
 	target?: string;
 	details: Array<[string, string]>;
-	/** The exact call, so a member sees precisely what would run. */
 	tool?: string;
 	arguments?: string;
 	builtIn: string;
@@ -129,7 +114,6 @@ export interface ActionReviewCard {
 
 const optional = (value: JsonValue | undefined) => (typeof value === "string" && value ? value : undefined);
 
-/** The facts of an approval card, from its request event's `entry.data`; undefined for any other approval. */
 export function actionReviewCard(data: Record<string, JsonValue>): ActionReviewCard | undefined {
 	if (data.schema !== ACTION_REVIEW_SCHEMA || typeof data.reviewId !== "string") return undefined;
 	if (data.approverScope !== "member" && data.approverScope !== "owners_admins") return undefined;
@@ -169,13 +153,10 @@ export function actionReviewCard(data: Record<string, JsonValue>): ActionReviewC
 	};
 }
 
-/** Whether this member answers the card, as qorpera_answer_action_review checks it. */
 export function answersActionReview(card: ActionReviewCard, userId: string, role: string): boolean {
 	return card.approverScope === "member" ? card.approverUserId === userId : role === "owner" || role === "admin";
 }
 
-/** Approval cards that wait for the signed-in member's answer, by agent and conversation
- * (migration 20260930568000): their own, and the company's for an owner or admin. */
 export interface WaitingApproval {
 	staffAgentId: string;
 	sessionId: string;
@@ -183,11 +164,15 @@ export interface WaitingApproval {
 	latestAt: string;
 }
 
-export async function listWaitingApprovals(cloud: Cloud, profileId: string): Promise<WaitingApproval[]> {
-	const input = cloudRecord(
-		await cloud.rpc("qorpera_list_member_waiting_approvals", { p_profile_id: profileId }),
-		"waiting approvals",
-	);
+export async function listWaitingApprovals(
+	cloud: Cloud,
+	profileId: string,
+	signal?: AbortSignal,
+): Promise<WaitingApproval[]> {
+	const response = signal
+		? await cloud.rpc("qorpera_list_member_waiting_approvals", { p_profile_id: profileId }, signal)
+		: await cloud.rpc("qorpera_list_member_waiting_approvals", { p_profile_id: profileId });
+	const input = cloudRecord(response, "waiting approvals");
 	if (input.schema !== "qorpera.member-waiting-approvals/v1") throw new CloudShapeError("waiting approvals");
 	return array(input.approvals, "waiting approvals").map((value) => {
 		const item = cloudRecord(value, "waiting approval");

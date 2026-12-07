@@ -38,7 +38,11 @@ export function createOpsActionExecutor(
 ): NonNullable<SurfaceExecutionBridgePorts["runOpsActionJob"]> {
 	return async (job, signal) => {
 		const changes = job.approvedChanges ?? [];
+		if (changes.length === 0) {
+			return { status: "failed", errorDetail: "No approved ops changes were provided" };
+		}
 		for (const change of changes) {
+			signal.throwIfAborted();
 			const manifest = isPlainObject(change.patchManifest) ? change.patchManifest : null;
 			const actionKind = typeof manifest?.actionKind === "string" ? manifest.actionKind.trim() : "";
 			if (!actionKind) {
@@ -105,7 +109,12 @@ export function createOpsActionExecutor(
 					};
 				}
 			} catch (error) {
-				const detail = error instanceof Error ? error.message : String(error);
+				if (signal.aborted) throw error;
+				const detail = (error instanceof Error ? error.message : String(error))
+					.replace(/\0/g, "")
+					.trim()
+					.slice(0, 1000)
+					.trim();
 				return {
 					status: "failed",
 					errorDetail: detail || `Ops action "${actionKind}" failed`,

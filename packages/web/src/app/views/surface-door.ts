@@ -88,6 +88,7 @@ export function applyIdentityTokensToFrame(
 // WHY: Matches SiteView's sandbox so previews run scripts and forms on their own origin without touching this app's page.
 const SANDBOX = "allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox";
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 15_000;
+const MAX_RELOAD_RECOVERIES = 2;
 
 interface DoorSlot {
 	readonly key: string;
@@ -240,6 +241,7 @@ export class SurfaceDoorStage {
 	#retriedPreviewId: string | undefined;
 	#failedPreviewKey: string | undefined;
 	#requestedPassKey: string | undefined;
+	readonly #reloadRecoveries = new Map<string, number>();
 	#inspectorActive = false;
 	#identityTokens: CompiledIdentityTokens | null = null;
 	#identityTokensCss = "";
@@ -487,6 +489,7 @@ export class SurfaceDoorStage {
 		this.#retriedPreviewId = undefined;
 		this.#failedPreviewKey = undefined;
 		this.#requestedPassKey = undefined;
+		this.#reloadRecoveries.clear();
 	}
 
 	clear(): void {
@@ -599,10 +602,26 @@ export class SurfaceDoorStage {
 
 	#recoverReloadedSlot(slot: DoorSlot): void {
 		const lastSync = this.#lastSync;
+		const recoveryKey = `${slot.previewId}\0${slot.path}`;
+		const attempts = (this.#reloadRecoveries.get(recoveryKey) ?? 0) + 1;
+		this.#reloadRecoveries.set(recoveryKey, attempts);
 		if (this.#staging === slot) this.#dropStaging();
 		if (this.#active === slot) this.#dropActive();
-		this.resetRetryState();
 		if (slot.previewId) this.#options.onPassSent?.(slot.previewId, slot.pass);
+		if (attempts > MAX_RELOAD_RECOVERIES) {
+			this.#requestSeq += 1;
+			this.#retriedPreviewId = undefined;
+			this.#requestedPassKey = undefined;
+			this.#failedPreviewKey = recoveryKey;
+			this.#restPill();
+			this.#dropActive();
+			this.#showWaiting("failed", t("The preview could not be opened."));
+			return;
+		}
+		this.#requestSeq += 1;
+		this.#retriedPreviewId = undefined;
+		this.#failedPreviewKey = undefined;
+		this.#requestedPassKey = undefined;
 		if (lastSync) {
 			this.sync(lastSync.frame, lastSync.title);
 		} else {

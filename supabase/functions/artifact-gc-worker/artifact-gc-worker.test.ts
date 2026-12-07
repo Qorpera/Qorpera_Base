@@ -235,7 +235,7 @@ describe("artifact cleanup worker", () => {
 		);
 	});
 
-	it("reclaims an unreferenced company object only after renewing its profile lease", async () => {
+	it("reclaims an unreferenced company object without a redundant immediate lease renewal", async () => {
 		const parsed = parseCompanyObjectGcWorkerJob({
 			profile_id: profileId,
 			lease_id: leaseId,
@@ -273,7 +273,7 @@ describe("artifact cleanup worker", () => {
 			),
 			{ claimed: 1, completed: 1, failed: 0 },
 		);
-		assert.deepEqual(events, ["renew", `remove:${profileId}/${firstSha256}`, "complete"]);
+		assert.deepEqual(events, [`remove:${profileId}/${firstSha256}`, "complete"]);
 	});
 
 	it("releases a company object lease after storage failure", async () => {
@@ -583,6 +583,37 @@ describe("folder object cleanup (C1D §9.10)", () => {
 		const fake = fakeFolder({ objects: [claimed(firstSha256, { leaseId })] });
 		await assert.rejects(runFolderObjectGc(fake.store, folderLease), /lease/);
 		assert.equal(fake.calls.filter((call) => call.startsWith("collect")).length, 0);
+	});
+
+	it("collects folder objects with bounded concurrency and halts remaining work on busy", async () => {
+		const objects = Array.from({ length: 8 }, (_, idx) => claimed((idx + 1).toString(16).padStart(64, "0")));
+		let active = 0;
+		let peak = 0;
+		let started = 0;
+		const store: FolderObjectGcStore = {
+			enabled: async () => true,
+			sweep: async () => 0,
+			claim: async () => claim(...objects),
+			collect: async (object, signal) => {
+				started += 1;
+				active += 1;
+				peak = Math.max(peak, active);
+				await new Promise((resolve) => setTimeout(resolve, 10));
+				active -= 1;
+				if (signal?.aborted) return "busy";
+				if (object.sha256.endsWith("4")) return "busy";
+				return "removed";
+			},
+		};
+		const result = await runFolderObjectGc(store, folderLease, {
+			sweep: 25,
+			claim: 25,
+			budgetMs: 60_000,
+			concurrency: 3,
+		});
+		assert.equal(peak, 3);
+		assert.equal(result.stopped, true);
+		assert.ok(started < objects.length, `expected halt on busy, started ${started}`);
 	});
 });
 

@@ -23,12 +23,6 @@ import {
 import type { CloudSecretConnectorAdapter } from "./cloud-secret-broker.ts";
 import { normalizeBlockedSender, parseListUnsubscribeHeaders } from "./mail-unsubscribe.ts";
 
-/**
- * Compiled Google adapters for Gmail and Google Drive. The sealed credential is
- * an OAuth refresh token; every operation exchanges it for a short-lived access
- * token at Google's token endpoint and never keeps either beyond the call.
- */
-
 export const GOOGLE_TOKEN_ORIGIN = "https://oauth2.googleapis.com";
 export const GOOGLE_TOKEN_PATH = "/token";
 
@@ -40,9 +34,6 @@ export interface GoogleOAuthClient {
 const BODY_CHARS = 4000;
 const THREAD_MESSAGE_CHARS = 1200;
 const THREAD_BUDGET_CHARS = 5000;
-// Byte budgets keep every result under the broker's 32 KiB limit whatever the
-// text is made of (multi-byte characters, JSON escapes); see
-// CONNECTOR_RESULT_MAX_BYTES.
 const BODY_BYTES = 16 * 1024;
 const THREAD_MESSAGE_BYTES = 5 * 1024;
 const THREAD_BUDGET_BYTES = 18 * 1024;
@@ -269,8 +260,6 @@ interface MailBody {
 	attachments: { filename: string | null; mime_type: string | null; size: number | null }[];
 }
 
-/** Walks a MIME tree preferring text/plain, reducing HTML when it is the only
- * text, and listing attachments without downloading them. */
 function mailBody(payload: Record<string, unknown>): MailBody {
 	const plain: string[] = [];
 	const html: string[] = [];
@@ -439,8 +428,6 @@ export function headerValue(value: string): string {
 	if (/[\x00-\x1f\x7f]/.test(value))
 		throw new ConnectorRequestError("invalid_request", "Header lines cannot contain control characters.");
 	if (/^[\x20-\x7e]*$/.test(value)) return value;
-	// RFC 2047 encoded words may contain at most 75 characters. Split at a
-	// Unicode code point boundary and fold with whitespace between words.
 	const words: string[] = [];
 	let chunk = "";
 	let chunkBytes = 0;
@@ -466,9 +453,15 @@ async function gmailProfile(context: ConnectorOperationContext): Promise<string>
 	return address;
 }
 
-/** Draft MIME always derives From from the authenticated mailbox. Never accept
- * model-authored From headers or raw MIME. Gmail send supports this exact same
- * replacement message in a single request, so edits cannot race a second call. */
+function foldBase64(text: string): string {
+	return (
+		Buffer.from(text, "utf8")
+			.toString("base64")
+			.match(/.{1,76}/g)
+			?.join("\r\n") ?? ""
+	);
+}
+
 async function gmailDraftMessage(
 	args: Record<string, JsonValue>,
 	context: ConnectorOperationContext,
@@ -507,11 +500,7 @@ async function gmailDraftMessage(
 			lines.push(`References: ${headerValue(references ? `${references} ${messageId}` : messageId)}`);
 		}
 	}
-	const encodedBody =
-		Buffer.from(String(args.body), "utf8")
-			.toString("base64")
-			.match(/.{1,76}/g)
-			?.join("\r\n") ?? "";
+	const encodedBody = foldBase64(String(args.body));
 	return { raw: encodeBase64Url(`${lines.join("\r\n")}\r\n\r\n${encodedBody}`), ...(threadId ? { threadId } : {}) };
 }
 
@@ -651,8 +640,6 @@ export function createGmailConnectorAdapters(options: {
 					(await google(context, `/gmail/v1/users/me/threads/${id}`, { query: { format: "full" } })).json,
 				);
 				const all = jsonArray(thread.messages);
-				// Newest messages first within one shared text budget; older ones are
-				// counted but omitted so the result stays within the tool-result size.
 				let budget = THREAD_BUDGET_CHARS;
 				let byteBudget = THREAD_BUDGET_BYTES;
 				const included: JsonValue[] = [];
@@ -716,7 +703,7 @@ export function createGmailConnectorAdapters(options: {
 						lines.push(`References: ${headerValue(references ? `${references} ${messageId}` : messageId)}`);
 					}
 				}
-				const raw = `${lines.join("\r\n")}\r\n\r\n${Buffer.from(body, "utf8").toString("base64")}`;
+				const raw = `${lines.join("\r\n")}\r\n\r\n${foldBase64(body)}`;
 				const sent = jsonRecord(
 					(
 						await google(context, `${messages}/send`, {
@@ -914,10 +901,6 @@ const CREATE_MIME_TYPES = new Set([
 	"application/vnd.google-apps.document",
 ]);
 
-/** A multipart boundary of at most 70 characters (RFC 2046), derived from the
- * operation's idempotency key (up to 128 characters), so one operation always
- * builds the same request. If a part happens to contain it, the next derivation
- * is used; each occurrence costs a part 56 characters, so the loop ends. */
 function multipartBoundary(idempotencyKey: string, parts: readonly string[]): string {
 	for (let attempt = 0; ; attempt += 1) {
 		const digest = createHash("sha256").update(`${idempotencyKey}\n${attempt}`).digest("hex");

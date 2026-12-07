@@ -1,12 +1,15 @@
 import { h, icon } from "../../ui/dom.ts";
-import { t } from "../../ui/preferences.ts";
-import type { SessionExecutionView } from "./session-execution.ts";
+import { presentationLocale, t } from "../../ui/preferences.ts";
+import type { SessionExecutionView, SessionLogin } from "./session-execution.ts";
 
-/** Which of the member's own logins pays for their messages in this conversation: a page of the
- * composer's menu, drawn and driven as the Model page is (composer-models.ts). The logins, their names
- * and the move are SessionExecutionView's, so the page lists what "Choose a login to continue" lists and
- * a pick moves the conversation as a press there does. The row shows only when there is a choice (two or
- * more logins that can pay), and nothing moves without the member's pick. */
+interface LoginRenderSnapshot {
+	readonly logins: readonly SessionLogin[];
+	readonly disabled: boolean;
+	readonly group: boolean;
+	readonly status: string;
+	readonly locale: string;
+}
+
 export class ComposerLogins {
 	readonly button: HTMLButtonElement;
 	readonly el: HTMLElement;
@@ -16,10 +19,9 @@ export class ComposerLogins {
 	readonly #scope = h("p", { class: "composer-model-scope" });
 	readonly #status = h("p", { class: "composer-model-status", role: "status" });
 	readonly #execution: SessionExecutionView;
-	/** Each listed login's choice, by connection id, kept across updates. */
 	readonly #choices = new Map<string, HTMLButtonElement>();
-	/** The login whose choice had focus when it was disabled; focus goes back to it once it is usable. */
 	#returnTo: string | undefined;
+	#lastRender: LoginRenderSnapshot | undefined;
 
 	constructor(execution: SessionExecutionView, open: () => void, back: () => void) {
 		this.#execution = execution;
@@ -48,12 +50,24 @@ export class ComposerLogins {
 		);
 	}
 
-	/** Draws the logins as the conversation's account view has them now. `locked` adds the composer's
-	 * own reasons (a submission being checked) to the view's. */
 	update(group: boolean, locked: boolean): void {
-		const focused = this.el.contains(document.activeElement) ? document.activeElement : null;
 		const logins = this.#execution.logins;
 		const disabled = locked || this.#execution.locked;
+		const status = this.#execution.error ?? "";
+		const locale = presentationLocale();
+		const prev = this.#lastRender;
+		if (
+			this.#returnTo === undefined &&
+			prev &&
+			prev.logins === logins &&
+			prev.disabled === disabled &&
+			prev.group === group &&
+			prev.status === status &&
+			prev.locale === locale
+		)
+			return;
+		this.#lastRender = { logins, disabled, group, status, locale };
+		const focused = this.el.contains(document.activeElement) ? document.activeElement : null;
 		const current = logins.find((login) => login.current);
 		this.button.hidden = logins.length < 2;
 		this.button.disabled = disabled;
@@ -66,7 +80,6 @@ export class ComposerLogins {
 			? t("Pays for your messages in this group chat. Applies from your next message.")
 			: t("Pays for your messages in this conversation. Applies from your next message.");
 		if (this.#scope.textContent !== scope) this.#scope.textContent = scope;
-		const status = this.#execution.error ?? "";
 		if (this.#status.textContent !== status) this.#status.textContent = status;
 		for (const [connectionId, choice] of this.#choices)
 			if (!logins.some((login) => login.connectionId === connectionId)) {
@@ -100,8 +113,6 @@ export class ComposerLogins {
 			choices.some((choice, i) => this.#list.children[i] !== choice)
 		)
 			this.#list.replaceChildren(...choices);
-		// Disabling a focused choice blurs it in browsers: keep Escape and the arrows inside the page
-		// meanwhile, and return to that choice once it is usable again.
 		if (focused instanceof HTMLButtonElement && focused !== this.#back) {
 			if (focused.disabled || !this.el.contains(focused)) {
 				const login = [...this.#choices].find(([, choice]) => choice === focused)?.[0];
@@ -122,7 +133,6 @@ export class ComposerLogins {
 		if (!this.el.contains(document.activeElement)) this.#back.focus();
 	}
 
-	/** Only the member's pick moves the conversation; the login that pays already stays as it is. */
 	#pick(connectionId: string): void {
 		const login = this.#execution.logins.find((item) => item.connectionId === connectionId);
 		if (!login || login.current || this.button.disabled) return;

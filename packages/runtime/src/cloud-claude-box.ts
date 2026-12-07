@@ -1,34 +1,10 @@
-// The Claude Code box on the run host (lanes/agent-box-20261113/CLAUDE-HOME-BUILD.md, slice C2; the set-up A5 that
-// P4-CLAUDE-CODE-ON-THE-HOME.md proved).
-//
-// One run's UNMODIFIED Claude Code, pinned, in a sealed box beside the agent's home. Its sign-in and its program stay
-// in the box; its work happens on the home:
-//
-//   run host                                                              | the agent's home (the agent is root there)
-//   this driver --exec channel (one per run, the mux) --------------------+--> `codex exec-server` (as qorpera-agent)
-//              --sftp channel (the same home session) -------------------+--> `sftp-server` (as qorpera-agent)
-//   qorpera-claude-box-ns (user + mount + PID namespace of the run's own)
-//     sshfs (passive, over the sftp channel) mounted at <scratch>/mnt, seen only in this namespace
-//     bwrap, no capability, no network but Anthropic through the egress relay:
-//       Claude Code -p, sign-in on descriptor 3 or its own login folder at /slot/config
-//         Bash      -> CLAUDE_CODE_SHELL_PREFIX -> /run/qorpera-home/shell.sock -> the mux -> the home
-//         Read/Edit/Write/NotebookEdit -> /company, /var/lib/qorpera-agent, /tmp = the home's, through the mount
-//
-// What holds the sign-in where it is (P4 section 3.3, each of these was needed):
-// - the token on a descriptor, never a file, an argument or the environment (or Claude Code's own login folder,
-//   which this driver never opens);
-// - deny rules for the box's own paths only: `Read/Edit/Write(//slot/**)`, `Read(//opt/claude/**)`; never `/etc`,
-//   `/usr` or `/proc` (Claude Code applies Read rules to the paths a Bash command names, and those mean the home's);
-// - settings from the box alone: `--settings <read-only file> --setting-sources user --strict-mcp-config`;
-// - links resolved on the home (sshfs `follow_symlinks`), so a planted link means what it means on the home;
-// - HOME and CLAUDE_CONFIG_DIR under /slot, never on the home (the shell snapshot's login shell reads HOME).
-
 import { type ChildProcess, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { lstat, mkdir, mkdtemp, rm, rmdir, writeFile } from "node:fs/promises";
 import { extname, isAbsolute, join } from "node:path";
 import type { Readable, Writable } from "node:stream";
+import { setTimeout as delay } from "node:timers/promises";
 import { withAbortScopes } from "./abort-scope.ts";
 import { CLOUD_ACTION_REVIEW_SPECIFICATION, type CloudActionReviewer } from "./cloud-action-review.ts";
 import {
@@ -59,8 +35,6 @@ import {
 import { privateDirectory, rootOwnedFile } from "./cloud-native-isolation.ts";
 import { CLOUD_RUNTIME_CLAUDE_EFFORTS } from "./cloud-runtime-policy.ts";
 
-/** The Claude Code this box runs: deploy/first-node/native-claude/linux-x64-artifact.json (a test keeps them equal).
- * Never older than 2.1.311 (P2: 2.1.231 reads /proc/self/environ through a link). */
 export const CLAUDE_CODE_PIN = Object.freeze({
 	package: "@anthropic-ai/claude-code-linux-x64",
 	version: "2.1.325",
@@ -69,7 +43,6 @@ export const CLAUDE_CODE_PIN = Object.freeze({
 });
 export const CLAUDE_CODE_MINIMUM_VERSION = "2.1.311";
 
-/** Where the run host keeps the box's parts (the execution host image installs them root-owned). */
 export const CLAUDE_BOX_CONFIGURATION = Object.freeze({
 	binary: "/opt/qorpera-harnesses/native-claude/claude",
 	entryPoint: "/opt/qorpera-runner/qorpera-native-isolation-child.mjs",
@@ -82,18 +55,13 @@ export const CLAUDE_BOX_CONFIGURATION = Object.freeze({
 });
 export type ClaudeBoxConfiguration = { readonly [K in keyof typeof CLAUDE_BOX_CONFIGURATION]: string };
 
-/** The paths inside the box. */
 export const CLAUDE_BOX_PATHS = Object.freeze({
 	binary: "/opt/claude/claude",
-	/** The entry and the shell client keep their own file's extension in the box (`.mjs` as the image installs them). */
 	entryPoint: "/opt/qorpera/native-entry",
 	shellPrefix: "/opt/qorpera/home-shell",
 	reviewHook: CLAUDE_REVIEW_HOOK_PATH,
-	/** Ahead of the box's own PATH: `rg`, the bridge that runs ripgrep on the home (Grep and Glob). */
 	searchBin: "/opt/qorpera/bin",
 	settings: "/opt/qorpera/settings.json",
-	/** The caller's short note appended to Claude Code's system prompt (`--append-system-prompt-file`), written per run
-	 * and bound read-only, as the settings are. */
 	systemNote: "/opt/qorpera/system-note.md",
 	shellSocket: "/run/qorpera-home/shell.sock",
 	mcpSocket: "/run/qorpera-home/mcp.sock",
@@ -103,12 +71,9 @@ export const CLAUDE_BOX_PATHS = Object.freeze({
 	home: "/slot/home",
 	extraCa: "/opt/qorpera/extra-ca.pem",
 });
-/** The home's folders the box sees at the same paths: the work, the agent's home folder, and /tmp (Claude Code's
- * working-folder file and its commands' output files are written on the home and read in the box). */
 export const CLAUDE_BOX_HOME_FOLDERS = Object.freeze(["/company", "/var/lib/qorpera-agent", "/tmp"]);
 export const CLAUDE_BOX_CODING_FOLDERS = Object.freeze(["/company", "/tmp"]);
 
-/** The deny rules: the box's own folders only (A5). */
 export const CLAUDE_BOX_DENY = Object.freeze([
 	"Read(//slot/**)",
 	"Edit(//slot/**)",
@@ -116,13 +81,11 @@ export const CLAUDE_BOX_DENY = Object.freeze([
 	"Read(//opt/claude/**)",
 ]);
 
-/** Switches that make the box weaker, for the proof's positive controls only (P4's A2 and A3 leaked the sign-in). */
 export interface ClaudeBoxProofWeakening {
 	readonly noDenyRules?: true;
 	readonly noFollowSymlinks?: true;
 }
 
-/** The settings file the box reads (read-only in the box), as text. */
 export const CLAUDE_REVIEW_HOOK_SECONDS = 600;
 
 export function claudeBoxSettings(weakening?: ClaudeBoxProofWeakening, options: { reviewHook?: boolean } = {}): string {
@@ -154,13 +117,7 @@ export function claudeBoxSettings(weakening?: ClaudeBoxProofWeakening, options: 
 	})}\n`;
 }
 
-/**
- * The sshfs options: the home resolves links, nothing on the mount runs or is a device or a set-id program. Every file
- * is shown as the box's own account (`uid`, `gid`): the namespace the mount lives in maps that account alone, and the
- * kernel refuses any write to a file whose owner it cannot map (the home's root and agent accounts), so without this
- * no tool could write anything (look1.log). Who may change what is still the home's to say: sftp-server runs there as
- * the agent's account and answers each change with the home's own permissions.
- */
+// WHY: sshfs must map all files to the box account uid/gid because the user namespace only maps that account and the kernel refuses writes to unmapped owners.
 export function claudeBoxMountOptions(
 	owner: { uid: number; gid: number },
 	weakening?: ClaudeBoxProofWeakening,
@@ -215,8 +172,6 @@ export type ClaudeBoxTool = (typeof CLAUDE_BOX_TOOLS)[number];
 
 export const CLAUDE_BOX_RESUME_SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
-/** Claude Code's arguments: print mode, its prompt on stdin, its stream as JSON lines, settings from the box only, and
- * the tools named, no others. */
 export function claudeBoxArguments(
 	options: {
 		model?: string;
@@ -262,9 +217,6 @@ export function claudeBoxArguments(
 	];
 }
 
-/** The sign-in the box runs with. A token is handed in on descriptor 3 and never written anywhere. A login folder is
- * Claude Code's own config folder (its `.credentials.json` and what Claude Code keeps beside it), the caller's,
- * private to this account: the driver mounts it at /slot/config and never opens what is in it. */
 export type ClaudeBoxLogin = { readonly token: string } | { readonly folder: string };
 
 export const CLAUDE_BOX_SYSTEM_NOTE_MAX_BYTES = 65_536;
@@ -275,7 +227,6 @@ function assertClaudeTmpDir(tmpDir: string): void {
 		throw new Error("Invalid Claude tmpDir");
 }
 
-/** The box's environment (bwrap sets it after clearing its own). */
 export function claudeBoxEnvironment(options: {
 	login: "token" | "folder";
 	extraCa?: boolean;
@@ -295,7 +246,6 @@ export function claudeBoxEnvironment(options: {
 		NO_COLOR: "1",
 		CLAUDE_CONFIG_DIR: CLAUDE_BOX_PATHS.config,
 		CLAUDE_CODE_SHELL_PREFIX: CLAUDE_BOX_PATHS.shellPrefix,
-		// Grep and Glob run the `rg` on PATH, the bridge to the home, not the copy built into Claude Code.
 		USE_BUILTIN_RIPGREP: "0",
 		DISABLE_AUTOUPDATER: "1",
 		CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
@@ -338,7 +288,6 @@ export function claudeBoxSocketPaths(scratchRoot: string): string[] {
 	return [join(scratchRoot, CLOUD_CLAUDE_SHELL_SOCKET_NAME), join(scratchRoot, NATIVE_EGRESS_SOCKET_NAME)];
 }
 
-/** The scratch root's own parts, made per run. */
 function scratchPaths(root: string) {
 	return {
 		config: join(root, "slot-config"),
@@ -435,14 +384,11 @@ function claudeBoxSystem(passwd: string, group: string): string[] {
 	];
 }
 
-/** The whole command: the namespace helper, the mount stage, and the box. No file system checks, so its shape can be
- * checked anywhere. */
 export function claudeBoxInvocation(options: {
 	configuration: ClaudeBoxConfiguration;
 	scratchRoot: string;
 	relayPath: string;
 	shellSocket: string;
-	/** The run host's account the box runs as (the mount shows every file as its own). */
 	owner: { uid: number; gid: number };
 	login: "token" | { folder: string };
 	weakening?: ClaudeBoxProofWeakening;
@@ -450,7 +396,6 @@ export function claudeBoxInvocation(options: {
 	model?: string;
 	effort?: string;
 	tools?: readonly ClaudeBoxTool[];
-	/** The run wrote a system note (scratch `system-note.md`): bound read-only and appended to the system prompt. */
 	systemNote?: boolean;
 	reviewHook?: boolean;
 	homeFolders?: readonly string[];
@@ -577,26 +522,47 @@ export function claudeBoxInvocation(options: {
 }
 
 const MAX_PIN_CHECKED = 32;
+const PIN_HASH_CHUNK_BYTES = 1024 * 1024;
 const pinChecked = new Map<string, Promise<void>>();
 
-/** The binary is the pinned build: size and sha-256, once per file this process sees (366 MB). */
-export function checkClaudeCodePin(path: string): Promise<void> {
-	return lstat(path).then((metadata) => {
-		const key = `${path}:${metadata.dev}:${metadata.ino}:${metadata.size}:${metadata.mtimeMs}`;
-		let known = pinChecked.get(key);
-		if (!known) {
-			known = (async (): Promise<void> => {
-				if (metadata.size !== CLAUDE_CODE_PIN.bytes) throw new Error("Claude Code is not the pinned build");
-				const hash = createHash("sha256");
-				for await (const chunk of createReadStream(path)) hash.update(chunk as Buffer);
-				if (hash.digest("hex") !== CLAUDE_CODE_PIN.sha256) throw new Error("Claude Code is not the pinned build");
-			})();
-			pinChecked.set(key, known);
-			while (pinChecked.size > MAX_PIN_CHECKED) pinChecked.delete(pinChecked.keys().next().value as string);
-			known.catch(() => pinChecked.delete(key));
-		}
-		return known;
-	});
+export async function checkClaudeCodePin(path: string, signal?: AbortSignal): Promise<void> {
+	signal?.throwIfAborted();
+	const metadata = await lstat(path, { bigint: true });
+	signal?.throwIfAborted();
+	const key = `${path}:${metadata.dev}:${metadata.ino}:${metadata.size}:${metadata.mtimeNs}:${metadata.ctimeNs}`;
+	let known = pinChecked.get(key);
+	if (!known) {
+		known = (async (): Promise<void> => {
+			if (metadata.size !== BigInt(CLAUDE_CODE_PIN.bytes)) throw new Error("Claude Code is not the pinned build");
+			const hash = createHash("sha256");
+			const stream = createReadStream(path, { highWaterMark: PIN_HASH_CHUNK_BYTES });
+			try {
+				for await (const chunk of stream) {
+					hash.update(chunk as Buffer);
+				}
+			} finally {
+				stream.destroy();
+			}
+			if (hash.digest("hex") !== CLAUDE_CODE_PIN.sha256) throw new Error("Claude Code is not the pinned build");
+		})();
+		pinChecked.set(key, known);
+		while (pinChecked.size > MAX_PIN_CHECKED) pinChecked.delete(pinChecked.keys().next().value as string);
+		known.catch(() => pinChecked.delete(key));
+	}
+	if (!signal) return known;
+	let onAbort: (() => void) | undefined;
+	try {
+		await Promise.race([
+			known,
+			new Promise<never>((_resolve, reject) => {
+				onAbort = () => reject(signal.reason ?? new Error("Aborted"));
+				if (signal.aborted) onAbort();
+				else signal.addEventListener("abort", onAbort, { once: true });
+			}),
+		]);
+	} finally {
+		if (onAbort !== undefined) signal.removeEventListener("abort", onAbort);
+	}
 }
 
 export const CLAUDE_ACTION_REVIEW_MODEL = "haiku";
@@ -1214,8 +1180,9 @@ async function runClaudeReviewer(
 	}
 }
 
-/** How long closing the box waits for the session's close in SQL (as CLOUD_HOME_CLOSE_MS). */
 const CLAUDE_BOX_CLOSE_MS = 5_000;
+const MOUNT_RMDIR_RETRIES = 10;
+const MOUNT_RMDIR_DELAY_MS = 50;
 export const CLAUDE_BOX_MAX_STDOUT_LINE_CHARS = 16 * 1024 * 1024;
 
 export async function* claudeBoxStdoutLines(
@@ -1265,45 +1232,31 @@ export async function* claudeBoxStdoutLines(
 	}
 }
 
-/** One piece of the SFTP stream as a channel line (C1's contract: standard base64, at most 768 KiB a piece). */
 const SFTP_PIECE = 768 * 1024;
 
-/** A started box. */
 export interface ClaudeCodeBox {
-	/** Claude Code's stream-json lines, as they come. */
 	readonly lines: AsyncIterable<string>;
-	/** Resolves with the box's exit code when it ends (Claude Code's, or the stage's 70 when the home did not mount). */
 	readonly exited: Promise<number>;
-	/** Claude Code's stderr and the stage's, bounded, for the host's journal. */
 	readonly stderr: () => string;
 	readonly overflowed?: () => boolean;
 	readonly shell: CloudClaudeHomeShell;
 	readonly files?: CloudClaudeFilesGate;
 	readonly reviewer?: ClaudeCodeReviewer;
-	/** Ends the box, the mount, both channels and the egress relay; removes the box's own folders. Idempotent. */
 	close(): Promise<void>;
 }
 
-/** What starting one run's box takes. */
 export interface ClaudeCodeBoxOptions {
 	configuration?: ClaudeBoxConfiguration;
-	/** The run's private scratch root (this account's, mode 0700), made for this run and removed by the caller. */
 	scratchRoot: string;
 	login: ClaudeBoxLogin;
-	/** The home: its channels and the one session that authorizes both (C1's contract: a second id for the same run
-	 * on the same boot supersedes the first in SQL, so the caller makes ONE id per run and boot and passes it here). */
 	channel: CloudClaudeHomeChannel;
 	sessionId: string;
 	machineId: string;
-	/** Closes the session in SQL (`qorpera_close_home_session`), called once by `close()` after both channels are
-	 * closed: "stopped" when the run's signal ended it, "ended" otherwise. As Codex's home does (cloud-codex-home.ts). */
 	endSession?: (sessionId: string, reason: "ended" | "stopped") => Promise<void>;
-	/** What the model is asked; Claude Code reads it on stdin. */
 	prompt: string;
 	systemNote?: string;
 	model?: string;
 	effort?: string;
-	/** The tools Claude Code offers, no others (default and slice 1: CLAUDE_BOX_TOOLS). */
 	tools?: readonly ClaudeBoxTool[];
 	homeFolders?: readonly string[];
 	cwd?: string;
@@ -1318,8 +1271,6 @@ export interface ClaudeCodeBoxOptions {
 		readonly attach: (reviewer: CloudActionReviewer | undefined) => void;
 	};
 	pictures?: CloudClaudePictures;
-	/** Proofs only: the egress transport (as startNativeCodexEgress takes it), a CA file the box trusts for the stub's
-	 * TLS, and the positive controls' weaker set-ups. */
 	proof?: {
 		transport?: NativeEgressTransport;
 		extraCa?: string;
@@ -1329,10 +1280,6 @@ export interface ClaudeCodeBoxOptions {
 	};
 }
 
-/**
- * Starts one run's Claude Code box beside its home. No fallback: a part that is not root's, not the pin, a channel that
- * will not open or a mount that fails ends the start, and nothing of the box runs outside it.
- */
 export async function launchClaudeCodeBox(options: ClaudeCodeBoxOptions): Promise<ClaudeCodeBox> {
 	const configuration = options.configuration ?? CLAUDE_BOX_CONFIGURATION;
 	let stage: ClaudeBoxStartStage = "platform";
@@ -1354,19 +1301,13 @@ export async function launchClaudeCodeBox(options: ClaudeCodeBoxOptions): Promis
 		])
 			await rootOwnedFile(file);
 		stage = "pin";
-		await checkClaudeCodePin(configuration.binary);
+		await checkClaudeCodePin(configuration.binary, options.signal);
 	} catch (error) {
 		throw claudeBoxStartFailure(error, stage);
 	}
 	return startClaudeCodeBox({ ...options, configuration }, spawn);
 }
 
-/**
- * The start itself, once launchClaudeCodeBox has checked every part (root's, the pin).
- *
- * @internal Exported for the tests alone, which give it a stand-in for the box's process. A run starts its box with
- * launchClaudeCodeBox: this function checks neither whose the parts are nor that Claude Code is the pinned build.
- */
 export async function startClaudeCodeBox(
 	options: ClaudeCodeBoxOptions & { configuration: ClaudeBoxConfiguration },
 	spawnBox: typeof spawn,
@@ -1379,12 +1320,28 @@ export async function startClaudeCodeBox(
 	}
 }
 
+async function removeMountDir(mountPath: string): Promise<void> {
+	for (let attempt = 0; attempt < MOUNT_RMDIR_RETRIES; attempt += 1) {
+		try {
+			await rmdir(mountPath);
+			return;
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code === "ENOENT") return;
+			if ((code === "EBUSY" || code === "ENOTEMPTY") && attempt + 1 < MOUNT_RMDIR_RETRIES) {
+				await delay(MOUNT_RMDIR_DELAY_MS * (attempt + 1));
+				continue;
+			}
+			return;
+		}
+	}
+}
+
 async function startBox(
 	options: ClaudeCodeBoxOptions & { configuration: ClaudeBoxConfiguration },
 	spawnBox: typeof spawn,
 	progress: { stage: ClaudeBoxStartStage },
 ): Promise<ClaudeCodeBox> {
-	// Said again here, where the account is used: the box's own account is this process's, never root's (review r2, F1).
 	const uid = process.getuid?.();
 	if (process.platform !== "linux" || !uid) throw new Error("The Claude Code box needs unprivileged Linux");
 	options.signal.throwIfAborted();
@@ -1393,8 +1350,6 @@ async function startBox(
 	const login = options.login;
 	const token = "token" in login ? login.token : undefined;
 	if (token !== undefined && !/^[\x21-\x7e]{1,16384}$/.test(token)) throw new Error("Invalid Claude sign-in token");
-	// The model and the tools are checked before anything of the home opens: a start that fails on them has used
-	// nothing of the caller's one session (review r2, F3).
 	claudeBoxArguments({
 		model: options.model,
 		effort: options.effort,
@@ -1430,60 +1385,8 @@ async function startBox(
 		await privateDirectory(login.folder);
 	}
 	const s = scratchPaths(options.scratchRoot);
-	for (const folder of [s.config, s.home, s.mount]) await mkdir(folder, { mode: 0o700 });
 	const gid = process.getgid?.() ?? uid;
 	const review = options.review;
-	await writeFile(s.settings, claudeBoxSettings(options.proof?.weakening, { reviewHook: review !== undefined }), {
-		mode: 0o400,
-		flag: "wx",
-	});
-	if (options.systemNote !== undefined) await writeFile(s.systemNote, options.systemNote, { mode: 0o400, flag: "wx" });
-	await writeFile(s.passwd, `claude:x:${uid}:${gid}::${CLAUDE_BOX_PATHS.home}:/bin/bash\n`, {
-		mode: 0o400,
-		flag: "wx",
-	});
-	await writeFile(s.group, `claude:x:${gid}:\n`, { mode: 0o400, flag: "wx" });
-	await writeFile(
-		s.prefix,
-		`#!/bin/sh\nexec ${configuration.node} ${CLAUDE_BOX_PATHS.shellPrefix}${extname(configuration.shellClient)} "$@"\n`,
-		{ mode: 0o500, flag: "wx" },
-	);
-	await writeFile(
-		s.rg,
-		`#!/bin/sh\nexec ${configuration.node} ${CLAUDE_BOX_PATHS.shellPrefix}${extname(configuration.shellClient)} --rg "$@"\n`,
-		{ mode: 0o500, flag: "wx" },
-	);
-	if (review)
-		await writeFile(
-			s.reviewHook,
-			`#!/bin/sh\nexec ${configuration.node} ${CLAUDE_BOX_PATHS.shellPrefix}${extname(configuration.shellClient)} --hook\n`,
-			{ mode: 0o500, flag: "wx" },
-		);
-	if (options.mcp) {
-		const serverName = options.mcp.serverName ?? "qorpera";
-		await writeFile(
-			s.mcpClient,
-			`#!/bin/sh\nexec ${configuration.node} ${CLAUDE_BOX_PATHS.shellPrefix}${extname(configuration.shellClient)} --mcp\n`,
-			{ mode: 0o500, flag: "wx" },
-		);
-		await writeFile(
-			s.mcpConfig,
-			`${JSON.stringify({
-				mcpServers: {
-					[serverName]: { type: "stdio", command: CLAUDE_BOX_PATHS.mcpClient, args: [] },
-				},
-			})}\n`,
-			{ mode: 0o400, flag: "wx" },
-		);
-	}
-	// Claude Code's own first-run state for a box of its own; a login folder is the caller's and is left as it is.
-	if (token !== undefined)
-		await writeFile(
-			join(s.config, ".claude.json"),
-			`${JSON.stringify({ hasCompletedOnboarding: true, bypassPermissionsModeAccepted: true })}\n`,
-			{ mode: 0o600, flag: "wx" },
-		);
-
 	const controller = new AbortController();
 	const onParentAbort = (): void => controller.abort(options.signal.reason);
 	if (options.signal.aborted) onParentAbort();
@@ -1491,8 +1394,6 @@ async function startBox(
 	const signal = controller.signal;
 	const cleanups: (() => Promise<void>)[] = [];
 	let closing: Promise<void> | undefined;
-	// Whether a channel of the session ever opened: only then is there a session for SQL to close. A launch that failed
-	// before leaves the caller's id unused, to start again with (review round 1, F3).
 	let filesOpened = false;
 	let shellOf: CloudClaudeHomeShell | undefined;
 	let gate: CloudClaudeFilesGate | undefined;
@@ -1502,7 +1403,6 @@ async function startBox(
 			options.signal.removeEventListener("abort", onParentAbort);
 			controller.abort();
 			for (const cleanup of cleanups.reverse()) await cleanup().catch(() => undefined);
-			// Both channels are closed now; then the one session that authorized them, if one ever opened.
 			if (options.endSession && (filesOpened || (shellOf?.counts.channels ?? 0) > 0)) {
 				let endTimer: ReturnType<typeof setTimeout> | undefined;
 				await Promise.race([
@@ -1516,7 +1416,6 @@ async function startBox(
 				]);
 				clearTimeout(endTimer);
 			}
-			// The box's own folders: transcripts, Claude Code's state, its big outputs. Never the caller's login folder.
 			for (const path of [
 				s.config,
 				s.home,
@@ -1531,13 +1430,63 @@ async function startBox(
 				s.mcpConfig,
 			])
 				await rm(path, { recursive: true, force: true }).catch(() => undefined);
-			// The mount point stays empty in this namespace (the mount lives in the box's): only an empty folder goes.
-			await rmdir(s.mount).catch(() => undefined);
+			// WHY: Only remove s.mount once empty so a lingering FUSE mount inside the child namespace is never recursively walked.
+			await removeMountDir(s.mount);
 		})();
 		return closing;
 	};
 	try {
-		// The shell: one exec channel, opened on the first command.
+		for (const folder of [s.config, s.home, s.mount]) await mkdir(folder, { mode: 0o700 });
+		await writeFile(s.settings, claudeBoxSettings(options.proof?.weakening, { reviewHook: review !== undefined }), {
+			mode: 0o400,
+			flag: "wx",
+		});
+		if (options.systemNote !== undefined)
+			await writeFile(s.systemNote, options.systemNote, { mode: 0o400, flag: "wx" });
+		await writeFile(s.passwd, `claude:x:${uid}:${gid}::${CLAUDE_BOX_PATHS.home}:/bin/bash\n`, {
+			mode: 0o400,
+			flag: "wx",
+		});
+		await writeFile(s.group, `claude:x:${gid}:\n`, { mode: 0o400, flag: "wx" });
+		await writeFile(
+			s.prefix,
+			`#!/bin/sh\nexec ${configuration.node} ${CLAUDE_BOX_PATHS.shellPrefix}${extname(configuration.shellClient)} "$@"\n`,
+			{ mode: 0o500, flag: "wx" },
+		);
+		await writeFile(
+			s.rg,
+			`#!/bin/sh\nexec ${configuration.node} ${CLAUDE_BOX_PATHS.shellPrefix}${extname(configuration.shellClient)} --rg "$@"\n`,
+			{ mode: 0o500, flag: "wx" },
+		);
+		if (review)
+			await writeFile(
+				s.reviewHook,
+				`#!/bin/sh\nexec ${configuration.node} ${CLAUDE_BOX_PATHS.shellPrefix}${extname(configuration.shellClient)} --hook\n`,
+				{ mode: 0o500, flag: "wx" },
+			);
+		if (options.mcp) {
+			const serverName = options.mcp.serverName ?? "qorpera";
+			await writeFile(
+				s.mcpClient,
+				`#!/bin/sh\nexec ${configuration.node} ${CLAUDE_BOX_PATHS.shellPrefix}${extname(configuration.shellClient)} --mcp\n`,
+				{ mode: 0o500, flag: "wx" },
+			);
+			await writeFile(
+				s.mcpConfig,
+				`${JSON.stringify({
+					mcpServers: {
+						[serverName]: { type: "stdio", command: CLAUDE_BOX_PATHS.mcpClient, args: [] },
+					},
+				})}\n`,
+				{ mode: 0o400, flag: "wx" },
+			);
+		}
+		if (token !== undefined)
+			await writeFile(
+				join(s.config, ".claude.json"),
+				`${JSON.stringify({ hasCompletedOnboarding: true, bypassPermissionsModeAccepted: true })}\n`,
+				{ mode: 0o600, flag: "wx" },
+			);
 		const shell = new CloudClaudeHomeShell({
 			channel: options.channel,
 			sessionId: options.sessionId,
@@ -1560,7 +1509,6 @@ async function startBox(
 		await shell.listen(options.scratchRoot);
 		shellOf = shell;
 		cleanups.push(() => shell.close());
-		// The files: the sftp channel of the same session, open before sshfs says its first word.
 		progress.stage = "files-channel";
 		const files: CloudClaudeHomeStream = await options.channel.open(
 			{ sessionId: options.sessionId, machineId: options.machineId, kind: "sftp" },
@@ -1624,7 +1572,6 @@ async function startBox(
 			stdio: ["pipe", "pipe", "pipe", token !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
 			detached: true,
 		});
-		// Node's types name five descriptors; the box has six (3: the token, 4 and 5: the mount's SFTP stream).
 		const stdio = child.stdio as unknown as readonly (Readable | Writable | null)[];
 		const exited = new Promise<number>((resolve) => {
 			child.once("error", () => resolve(255));
@@ -1648,28 +1595,38 @@ async function startBox(
 			]);
 			clearTimeout(exitTimer);
 		});
-		// The run's stop ends the box at once, as close() does: the process group first, then the relay, both channels
-		// (so no write of the turn reaches the home after it, and the home ends the commands running there) and the
-		// session (review round 1, F1). Set once the kill is among the cleanups, so a stop always ends the process
-		// before anything else; nothing waits between the check above and here, so no stop can fall in between
-		// (review r2, F2). close() takes the listener off again.
 		const stop = (): void => void close();
 		options.signal.addEventListener("abort", stop, { once: true });
 		cleanups.push(async () => options.signal.removeEventListener("abort", stop));
-		// The sign-in: written once into descriptor 3 and closed; Claude Code reads it and the pipe is empty after.
 		if (token !== undefined) {
 			const tokenPipe = stdio[3] as Writable;
 			tokenPipe.on("error", () => undefined);
 			tokenPipe.end(token);
 		}
-		// sshfs <-> the home's sftp channel.
 		const toMount = stdio[4] as Writable;
 		const fromMount = stdio[5] as Readable;
 		toMount.on("error", () => undefined);
 		fromMount.on("error", () => undefined);
+		const backpressureFiles = files as Omit<CloudClaudeHomeStream, "write"> & {
+			write(line: string): unknown;
+			drain?(drainSignal: AbortSignal): Promise<boolean>;
+		};
 		const toHome = (bytes: Buffer): void => {
 			for (let at = 0; at < bytes.length; at += SFTP_PIECE)
 				files.write(bytes.subarray(at, at + SFTP_PIECE).toString("base64"));
+		};
+		const toHomeBackpressured = async (bytes: Buffer): Promise<boolean> => {
+			for (let at = 0; at < bytes.length; at += SFTP_PIECE) {
+				if (signal.aborted) return false;
+				const result: unknown = backpressureFiles.write(bytes.subarray(at, at + SFTP_PIECE).toString("base64"));
+				if (result instanceof Promise) {
+					const settled: unknown = await result;
+					if (settled === false) return false;
+				} else if (result === false && backpressureFiles.drain) {
+					if (!(await backpressureFiles.drain(signal))) return false;
+				}
+			}
+			return !signal.aborted;
 		};
 		if (review) {
 			gate = new CloudClaudeFilesGate({
@@ -1686,8 +1643,9 @@ async function startBox(
 		void (async () => {
 			try {
 				for await (const chunk of fromMount) {
-					if (!filesGate) toHome(chunk as Buffer);
-					else {
+					if (!filesGate) {
+						if (!(await toHomeBackpressured(chunk as Buffer))) break;
+					} else {
 						filesGate.fromMount(chunk as Buffer);
 						if (filesGate.broken) break;
 						await filesGate.waitForSpace();
@@ -1695,7 +1653,7 @@ async function startBox(
 					}
 				}
 			} catch {
-				// The mount ended; the box's close ends the channel.
+				// WHY: Mount EOF/error ends the read loop; close() tears down the sftp channel.
 			}
 			if (filesGate?.broken) void files.close().catch(() => undefined);
 		})();
@@ -1728,7 +1686,7 @@ async function startBox(
 					if (filesGate?.broken) break;
 				}
 			} catch {
-				// The channel ended.
+				// WHY: Channel close terminates the reverse sftp pump cleanly before ending toMount.
 			}
 			toMount.end();
 		})();

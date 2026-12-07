@@ -1,5 +1,5 @@
 import type { HostedStaffAgent } from "../cloud/types.ts";
-import { agentColor, type FigureId, figureArtwork, figureFor, nativeColorOf } from "./avatar.ts";
+import { agentColor, type FigureId, figureArtwork, figureFor, nativeColorOf, watchDetachedNode } from "./avatar.ts";
 import { bucketOf, level } from "./figure-levels.ts";
 import type { FigureArtwork } from "./figure-motion.ts";
 import { designPx } from "./scale.ts";
@@ -32,12 +32,10 @@ const loaded = new WeakMap<FigureArtwork["prepare"], Map<FigureId, Promise<void>
 const masks = new WeakMap<FigureArtwork["prepare"], Map<string, Mask>>();
 const groups = new Map<HTMLCanvasElement, Group>();
 const parked = new WeakMap<HTMLCanvasElement, Group>();
-let mutations: MutationObserver | undefined;
 let themeMutations: MutationObserver | undefined;
 let resize: ResizeObserver | undefined;
 let lifetime: AbortController | undefined;
 
-/** Coordinates from the approved Assets Room and desktop group compositor. */
 function layout(count: number): readonly (readonly [number, number, number])[] {
 	if (count <= 1) return [[2, 0, 44]];
 	if (count === 2)
@@ -81,8 +79,42 @@ function prepare(artwork: FigureArtwork, figure: FigureId): Promise<void> {
 	return pending;
 }
 
-/** Dilate the actual foreground alpha, then erase it from the figures behind.
- * The separator is transparent on every surface, including selected rows. */
+function horizontalMax(
+	alpha: Uint8Array,
+	rowHasAlpha: Uint8Array,
+	width: number,
+	height: number,
+	halfWidth: number,
+	dequeIdx: Int32Array,
+	dequeVal: Uint8Array,
+): Uint8Array {
+	if (halfWidth === 0) return alpha;
+	const out = new Uint8Array(width * height);
+	for (let y = 0; y < height; y++) {
+		if (!rowHasAlpha[y]) continue;
+		const rowOffset = y * width;
+		let head = 0;
+		let tail = 0;
+		const pushRight = (x: number) => {
+			if (x >= width) return;
+			const v = alpha[rowOffset + x]!;
+			while (tail > head && dequeVal[tail - 1]! <= v) tail--;
+			dequeIdx[tail] = x;
+			dequeVal[tail] = v;
+			tail++;
+		};
+		for (let x = 0; x <= Math.min(halfWidth, width - 1); x++) pushRight(x);
+		for (let x = 0; x < width; x++) {
+			const minIdx = x - halfWidth;
+			while (head < tail && dequeIdx[head]! < minIdx) head++;
+			out[rowOffset + x] = dequeVal[head]!;
+			pushRight(x + halfWidth + 1);
+		}
+	}
+	return out;
+}
+
+// WHY: Separable chord-wise horizontal max + vertical tap computes the exact Euclidean disk dilation in O(W*H*R) instead of O(W*H*R^2).
 function knockout(artwork: FigureArtwork, figure: FigureId, side: number, radius: number): Mask | undefined {
 	let cache = masks.get(artwork.prepare);
 	if (!cache) {
@@ -92,9 +124,11 @@ function knockout(artwork: FigureArtwork, figure: FigureId, side: number, radius
 	const key = `${figure}:${side}:${radius}`;
 	const cached = cache.get(key);
 	if (cached) return cached;
-	const margin = Math.ceil(radius) + 1;
+	const ceilR = Math.ceil(radius);
+	const margin = ceilR + 1;
 	const canvas = document.createElement("canvas");
-	canvas.width = canvas.height = side + margin * 2;
+	const dim = side + margin * 2;
+	canvas.width = canvas.height = dim;
 	const context = canvas.getContext("2d", { willReadFrequently: true });
 	if (!context) return undefined;
 	const color = nativeColorOf(figure);
@@ -105,31 +139,76 @@ function knockout(artwork: FigureArtwork, figure: FigureId, side: number, radius
 		side,
 		side,
 	);
-	const source = context.getImageData(0, 0, canvas.width, canvas.height);
-	const target = context.createImageData(canvas.width, canvas.height);
-	const offsets: [number, number][] = [];
-	for (let y = -Math.ceil(radius); y <= Math.ceil(radius); y++)
-		for (let x = -Math.ceil(radius); x <= Math.ceil(radius); x++)
-			if (x * x + y * y <= radius * radius) offsets.push([x, y]);
-	for (let y = 0; y < canvas.height; y++) {
-		for (let x = 0; x < canvas.width; x++) {
-			const index = (y * canvas.width + x) * 4 + 3;
-			let alpha = source.data[index]!;
-			if (alpha < 255) {
-				for (const [dx, dy] of offsets) {
-					const sx = x + dx,
-						sy = y + dy;
-					if (sx < 0 || sy < 0 || sx >= canvas.width || sy >= canvas.height) continue;
-					alpha = Math.max(alpha, source.data[(sy * canvas.width + sx) * 4 + 3]!);
-					if (alpha === 255) break;
+	const source = context.getImageData(0, 0, dim, dim);
+	const target = context.createImageData(dim, dim);
+	const srcData = source.data;
+	const dstData = target.data;
+	const alpha = new Uint8Array(dim * dim);
+	const rowHasAlpha = new Uint8Array(dim);
+	for (let y = 0; y < dim; y++) {
+		const rowOffset = y * dim;
+		let any = 0;
+		for (let x = 0; x < dim; x++) {
+			const a = srcData[(rowOffset + x) * 4 + 3]!;
+			alpha[rowOffset + x] = a;
+			if (a) any = 1;
+		}
+		rowHasAlpha[y] = any;
+	}
+	const r2 = radius * radius;
+	const halfWidths = new Int32Array(ceilR + 1);
+	const hMaxByHalf = new Map<number, Uint8Array>();
+	const dequeIdx = new Int32Array(dim);
+	const dequeVal = new Uint8Array(dim);
+	for (let dy = 0; dy <= ceilR; dy++) {
+		const hw = Math.floor(Math.sqrt(Math.max(0, r2 - dy * dy)));
+		halfWidths[dy] = hw;
+		if (!hMaxByHalf.has(hw)) {
+			hMaxByHalf.set(hw, horizontalMax(alpha, rowHasAlpha, dim, dim, hw, dequeIdx, dequeVal));
+		}
+	}
+	const rowPlanes: Uint8Array[] = [];
+	for (let dy = -ceilR; dy <= ceilR; dy++) {
+		rowPlanes.push(hMaxByHalf.get(halfWidths[Math.abs(dy)]!)!);
+	}
+	for (let y = 0; y < dim; y++) {
+		const rowOffset = y * dim;
+		let nearAlpha = false;
+		const syMin = Math.max(0, y - ceilR);
+		const syMax = Math.min(dim - 1, y + ceilR);
+		for (let sy = syMin; sy <= syMax; sy++) {
+			if (rowHasAlpha[sy]) {
+				nearAlpha = true;
+				break;
+			}
+		}
+		if (!nearAlpha) continue;
+		for (let x = 0; x < dim; x++) {
+			let best = alpha[rowOffset + x]!;
+			if (best < 255) {
+				for (let sy = syMin; sy <= syMax; sy++) {
+					if (!rowHasAlpha[sy]) continue;
+					const plane = rowPlanes[sy - y + ceilR]!;
+					const v = plane[sy * dim + x]!;
+					if (v > best) {
+						best = v;
+						if (best === 255) break;
+					}
 				}
 			}
-			target.data[index] = alpha;
+			dstData[(rowOffset + x) * 4 + 3] = best;
 		}
 	}
 	context.putImageData(target, 0, 0);
 	const mask = { canvas, margin };
-	if (cache.size >= 96) cache.delete(cache.keys().next().value!);
+	if (cache.size >= 96) {
+		const oldest = cache.keys().next().value;
+		if (oldest !== undefined) {
+			const evicted = cache.get(oldest);
+			cache.delete(oldest);
+			if (evicted) evicted.canvas.width = evicted.canvas.height = 0;
+		}
+	}
 	cache.set(key, mask);
 	return mask;
 }
@@ -162,7 +241,6 @@ function draw(group: Group, measured?: DOMRect): void {
 		}
 		context.globalCompositeOperation = "source-over";
 		const color = dark ? artwork.colorOnDark(member.figure, member.color) : member.color;
-		// Halved to its size first, so the silhouette and eyes stay smooth (figure-levels.ts).
 		context.drawImage(
 			level(`${member.figure}${color}:source`, artwork.drawable(member.figure, color), bucketOf(side)),
 			left,
@@ -180,8 +258,6 @@ function draw(group: Group, measured?: DOMRect): void {
 	}
 }
 
-let sweepScheduled = false;
-
 function redrawGroups(targets: Iterable<Group>): void {
 	const measured: [Group, DOMRect][] = [];
 	for (const group of targets) {
@@ -191,30 +267,18 @@ function redrawGroups(targets: Iterable<Group>): void {
 	for (const [group, bounds] of measured) draw(group, bounds);
 }
 
-function scheduleSweep(): void {
-	if (sweepScheduled) return;
-	sweepScheduled = true;
-	queueMicrotask(() => {
-		sweepScheduled = false;
-		sweep();
-	});
-}
-
-function sweep(): void {
-	for (const [canvas, group] of groups) {
-		if (canvas.isConnected) continue;
-		resize?.unobserve(canvas);
-		groups.delete(canvas);
-		parked.set(canvas, group);
-		canvas.dataset.avatarDisposed = "true";
-	}
+function parkGroup(canvas: HTMLCanvasElement, group: Group): void {
+	if (groups.get(canvas) !== group) return;
+	resize?.unobserve(canvas);
+	groups.delete(canvas);
+	canvas.width = canvas.height = 0;
+	parked.set(canvas, group);
+	canvas.dataset.avatarDisposed = "true";
 	if (groups.size) return;
 	resize?.disconnect();
-	mutations?.disconnect();
 	themeMutations?.disconnect();
 	lifetime?.abort();
 	resize = undefined;
-	mutations = undefined;
 	themeMutations = undefined;
 	lifetime = undefined;
 }
@@ -229,7 +293,7 @@ export function reviveGroupAvatars(root: ParentNode): void {
 		groups.set(canvas, group);
 		observe();
 		resize?.observe(canvas);
-		scheduleSweep();
+		watchDetachedNode(canvas, () => parkGroup(canvas, group));
 		if (group.ready) {
 			try {
 				draw(group);
@@ -250,7 +314,7 @@ export function reviveGroupAvatars(root: ParentNode): void {
 }
 
 function observe(): void {
-	if (mutations) return;
+	if (lifetime) return;
 	lifetime = new AbortController();
 	if (typeof ResizeObserver !== "undefined") {
 		resize = new ResizeObserver((entries) => {
@@ -262,13 +326,6 @@ function observe(): void {
 			if (targets.length) redrawGroups(targets);
 		});
 	}
-	mutations = new MutationObserver((records) => {
-		if (records.some((record) => record.removedNodes.length > 0)) scheduleSweep();
-	});
-	mutations.observe(document.documentElement, {
-		childList: true,
-		subtree: true,
-	});
 	themeMutations = new MutationObserver(() => redrawGroups(groups.values()));
 	themeMutations.observe(document.documentElement, {
 		attributes: true,
@@ -277,8 +334,6 @@ function observe(): void {
 	window.addEventListener("resize", () => redrawGroups(groups.values()), { signal: lifetime.signal });
 }
 
-/** The approved group cluster, composed from the room's actual agent roster.
- * An empty roster leaves transparent space while canonical membership loads. */
 export function groupAvatar(agents: readonly HostedStaffAgent[], options: GroupAvatarOptions = {}): HTMLElement {
 	const canvas = document.createElement("canvas");
 	canvas.className = "group-chat-avatar";
@@ -311,14 +366,12 @@ export function groupAvatar(agents: readonly HostedStaffAgent[], options: GroupA
 	groups.set(canvas, group);
 	observe();
 	resize?.observe(canvas);
-	queueMicrotask(sweep);
+	watchDetachedNode(canvas, () => parkGroup(canvas, group));
 	void Promise.all(members.map(({ figure }) => prepare(artwork, figure)))
 		.then(() => {
 			group.ready = true;
 			draw(group);
 		})
-		.catch(() => {
-			// Keep missing artwork transparent; never substitute an unrelated icon.
-		});
+		.catch(() => {});
 	return canvas;
 }

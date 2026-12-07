@@ -2,20 +2,26 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { withTimeoutScope } from "./abort-timeout.ts";
 import {
+	allowedOriginSet,
 	BodyTooLargeError,
+	clientAddress,
 	configuredSecretKeys,
 	constantTimeEqual,
 	constantTimeIncludes,
 	createTimedFetch,
 	jsonResponse,
+	parseAllowedWebOrigins,
+	parseResendError,
 	preferredServiceKey,
 	readBoundedBytes,
 	readBoundedJson,
+	readBoundedRequestBody,
 	readBoundedText,
 	sha256Hex,
+	sha256HexSync,
 	withAbortSignal,
 } from "./http-guards.ts";
-import { createPostgrestClient } from "./postgrest-rpc.ts";
+import { createPostgrestClient, getCachedPostgrestClient } from "./postgrest-rpc.ts";
 
 function stalledStream() {
 	let cancelled = false;
@@ -145,6 +151,56 @@ describe("readBoundedBytes / readBoundedText / readBoundedJson", () => {
 		await assert.rejects(readBoundedJson(req, 1024, { signal: ac.signal }), /client disconnected/);
 		assert.equal(stalled.cancelled(), true);
 	});
+
+	it("rejects malformed content-length headers and returns single full-buffer chunks zero-copy", async () => {
+		for (const bad of ["12abc", "1e2", "-1", ""]) {
+			const stalled = stalledStream();
+			const req = new Request("https://example.test/bad-cl", {
+				method: "POST",
+				headers: { "content-length": bad },
+				body: stalled.stream,
+				duplex: "half",
+			} as RequestInit);
+			await assert.rejects(readBoundedBytes(req, 64), /Invalid Content-Length/);
+			assert.equal(stalled.cancelled(), true);
+		}
+
+		const exact = new Uint8Array(new ArrayBuffer(5));
+		exact.set([1, 2, 3, 4, 5]);
+		const singleStream = new ReadableStream<Uint8Array>({
+			start(controller) {
+				controller.enqueue(exact);
+				controller.close();
+			},
+		});
+		const res = new Response(singleStream);
+		const out = await readBoundedBytes(res, 16);
+		assert.equal(out, exact);
+	});
+
+	it("maps readBoundedRequestBody errors to 413, 408, and 400", async () => {
+		const big = new Request("https://example.test/big", {
+			method: "POST",
+			headers: { "content-length": "100" },
+			body: "x".repeat(100),
+		});
+		assert.deepEqual(await readBoundedRequestBody(big, 10), { ok: false, status: 413 });
+
+		const slow = new Request("https://example.test/slow", {
+			method: "POST",
+			body: stalledStream().stream,
+			duplex: "half",
+		} as RequestInit);
+		assert.deepEqual(await readBoundedRequestBody(slow, 1024, 15), { ok: false, status: 408 });
+
+		const bad = new Request("https://example.test/bad", {
+			method: "POST",
+			headers: { "content-length": "12px" },
+			body: stalledStream().stream,
+			duplex: "half",
+		} as RequestInit);
+		assert.deepEqual(await readBoundedRequestBody(bad, 1024), { ok: false, status: 400 });
+	});
 });
 
 describe("createTimedFetch", () => {
@@ -180,6 +236,27 @@ describe("createTimedFetch", () => {
 			assert.equal(error instanceof Error ? error.name : "", "TimeoutError");
 			return true;
 		});
+	});
+
+	it("strips content-encoding and updates content-length on buffered responses", async () => {
+		const bodyText = '{"hello":"world"}';
+		const timed = createTimedFetch({
+			timeoutMs: 1_000,
+			maxResponseBytes: 1024,
+			fetchImplementation: async () =>
+				new Response(bodyText, {
+					status: 200,
+					headers: {
+						"content-type": "application/json",
+						"content-encoding": "gzip",
+						"content-length": "5",
+					},
+				}),
+		});
+		const res = await timed("https://example.test/encoded");
+		assert.equal(res.headers.get("content-encoding"), null);
+		assert.equal(res.headers.get("content-length"), String(Buffer.byteLength(bodyText, "utf8")));
+		assert.equal(await res.text(), bodyText);
 	});
 });
 
@@ -259,5 +336,60 @@ describe("constantTimeEqual, constantTimeIncludes, and configuredSecretKeys", ()
 				body: { prefixes: ["a/b"] },
 			},
 		]);
+	});
+
+	it("supports sha256HexSync, clientAddress, origin parsing, parseResendError, and postgrest status/cancel/cache", async () => {
+		assert.equal(
+			sha256HexSync("hello"),
+			"2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+		);
+		assert.equal(clientAddress(" 203.0.113.9 "), "203.0.113.9");
+		assert.equal(clientAddress("::ffff:203.0.113.9"), "203.0.113.9");
+		assert.equal(clientAddress("2001:0db8::0001"), "2001:db8::1");
+		assert.equal(clientAddress("203.0.113.9, 10.0.0.1"), "");
+
+		const origins = ["https://app.qorpera.com", "https://web.qorpera.com"];
+		assert.equal(allowedOriginSet(origins), allowedOriginSet(origins));
+		assert.deepEqual(
+			[...parseAllowedWebOrigins('["https://a.example","http://bad.example"]')],
+			["https://a.example"],
+		);
+		assert.throws(() => parseAllowedWebOrigins('["http://bad.example"]', { strict: true }), /exact https origins/);
+
+		const resendErr = await parseResendError(
+			new Response(JSON.stringify({ name: "concurrent_idempotent_requests", message: "retry later" }), {
+				status: 409,
+				headers: { "content-encoding": "gzip", "content-length": "9999999" },
+			}),
+		);
+		assert.equal(resendErr.retryable, true);
+		assert.equal(resendErr.code, "concurrent_idempotent_requests");
+
+		const listStalled = stalledStream();
+		const removeStalled = stalledStream();
+		const client = createPostgrestClient("https://example.test", "sb_secret_123456789012345678901234", {
+			fetchImplementation: async (input) => {
+				const url = String(input);
+				if (url.endsWith("/auth/v1/user")) return new Response("unavailable", { status: 503 });
+				if (url.includes("/object/list/")) return new Response(listStalled.stream, { status: 500 });
+				return new Response(removeStalled.stream, { status: 502 });
+			},
+		});
+		const auth = await client.auth.getUser("token");
+		assert.equal(auth.error?.status, 503);
+		const listRes = await client.storage.from("b").list("p");
+		assert.equal(listRes.error?.message, "HTTP 500");
+		assert.equal(listStalled.cancelled(), true);
+		const removeRes = await client.storage.from("b").remove(["a"]);
+		assert.equal(removeRes.error?.message, "HTTP 502");
+		assert.equal(removeStalled.cancelled(), true);
+
+		const a = getCachedPostgrestClient("https://cache.test", "key-1");
+		const b = getCachedPostgrestClient("https://cache.test", "key-1");
+		assert.equal(a, b);
+		const custom = getCachedPostgrestClient("https://cache.test", "key-1", {
+			fetchImplementation: async () => new Response("null"),
+		});
+		assert.notEqual(custom, a);
 	});
 });

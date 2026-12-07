@@ -40,7 +40,11 @@ import type {
 	CloudRuntimeObservationSpan,
 	CloudRuntimeOutcome,
 } from "./cloud-runtime-observability.ts";
-import type { CloudRuntimeGeminiEffort, CloudRuntimeGeminiModel } from "./cloud-runtime-policy.ts";
+import {
+	CLOUD_RUNTIME_GEMINI_EFFORTS,
+	type CloudRuntimeGeminiEffort,
+	type CloudRuntimeGeminiModel,
+} from "./cloud-runtime-policy.ts";
 
 export const GEMINI_DEFAULT_API_BASE = "https://generativelanguage.googleapis.com";
 export const GEMINI_ACTION_REVIEW_MODEL = "gemini-4-neon";
@@ -51,39 +55,107 @@ const GEMINI_COMPOSITION_RENEW_MS = 5_000;
 const RETRY_DELAYS_MS = [1_000, 3_000, 7_000] as const;
 const MAX_GEMINI_RETRY_WAIT_MS = 15_000;
 const CALL_ID = /^[A-Za-z0-9_:.-]{1,160}$/;
+const GEMINI_REVIEW_MODEL = /^gemini-[a-z0-9][a-z0-9.-]{0,63}$/;
 const PNG_DATA_URL_PREFIX = "data:image/png;base64,";
 const CLOUD_GEMINI_SEARCH_CITATION_INSTRUCTIONS =
 	"When using Google Search results in your reply, integrate facts naturally in plain prose and never include inline bracketed citation markers or numeric footnote tags such as [1.1.3] or [1.2, 1.4].";
 const CITATION_TEXT_TOOLS = new Set(["send_message", "ask_member"]);
+const CITATION_PUNCT_OR_LINE_END = /^[.,;:!?)}\]\r\n]$/;
 
-function stripCitationBracketsInProse(prose: string, includeTwoPart: boolean): string {
+function buildCitationRegex(includeTwoPart: boolean): RegExp {
 	const itemPattern = includeTwoPart ? "\\d+(?:\\.\\d+)+" : "\\d+(?:\\.\\d+){2,}";
 	const group = `\\[(?:${itemPattern}(?:\\s*,\\s*${itemPattern})*)\\]`;
-	const regex = new RegExp(`([ \\t]*)(${group}(?:[ \\t]*${group})*)([ \\t]*)`, "g");
+	return new RegExp(`([ \\t]*)(${group}(?:[ \\t]*${group})*)([ \\t]*)`, "g");
+}
+
+const CITATION_TWO_PART_RE = buildCitationRegex(true);
+const CITATION_THREE_PART_RE = buildCitationRegex(false);
+
+interface LinePrefixMeta {
+	readonly firstNonSpace: number;
+	readonly kind: "none" | "heading" | "list";
+	readonly tokenEnd: number;
+	readonly spaceEnd: number;
+}
+
+function inspectLinePrefix(text: string, lineStart: number): LinePrefixMeta {
+	let p = lineStart;
+	while (p < text.length && (text[p] === " " || text[p] === "\t")) p += 1;
+	const firstNonSpace = p;
+	const ch = text[p];
+	let kind: "none" | "heading" | "list" = "none";
+	let tokenEnd = p;
+	if (ch === "#") {
+		while (tokenEnd < text.length && text[tokenEnd] === "#") tokenEnd += 1;
+		kind = "heading";
+	} else if (ch === "-" || ch === "*" || ch === "+") {
+		tokenEnd = p + 1;
+		kind = "list";
+	} else if (ch !== undefined && ch >= "0" && ch <= "9") {
+		let d = p;
+		while (d < text.length && text[d]! >= "0" && text[d]! <= "9") d += 1;
+		if (text[d] === ".") {
+			tokenEnd = d + 1;
+			kind = "list";
+		}
+	}
+	let spaceEnd = tokenEnd;
+	if (kind !== "none") {
+		while (spaceEnd < text.length && (text[spaceEnd] === " " || text[spaceEnd] === "\t")) spaceEnd += 1;
+	}
+	return { firstNonSpace, kind, tokenEnd, spaceEnd };
+}
+
+function stripCitationBracketsInProse(prose: string, includeTwoPart: boolean): string {
+	if (!prose.includes("[")) return prose;
+	const regex = includeTwoPart ? CITATION_TWO_PART_RE : CITATION_THREE_PART_RE;
+	regex.lastIndex = 0;
+	let currentLineStart = 0;
+	let newlineScanPos = 0;
+	let cachedLineStart = -1;
+	let cachedLineMeta: LinePrefixMeta = { firstNonSpace: 0, kind: "none", tokenEnd: 0, spaceEnd: 0 };
+
 	return prose.replace(
 		regex,
 		(full, beforeSpace: string, matchedGroup: string, afterSpace: string, offset: number) => {
-			const before = prose.slice(0, offset);
-			const tail = prose.slice(offset + full.length);
-			const tailStart = prose.slice(offset + beforeSpace.length + matchedGroup.length);
-			if (/^[ \t]*(?:\(|\[)/.test(tailStart)) return full;
-			const lineStart = before.lastIndexOf("\n") + 1;
-			const linePrefix = before.slice(lineStart) + beforeSpace;
-			if (/^[ \t]*(?:#+[ \t]+|[-*+][ \t]+|\d+\.[ \t]+)?$/.test(linePrefix)) {
-				if (/^:/.test(tailStart) || (afterSpace.length > 0 && !/^[.,;:!?)}\]\r\n]/.test(tail))) {
+			const afterGroupIdx = offset + beforeSpace.length + matchedGroup.length;
+			const nextChar = prose[offset + full.length] ?? "";
+			if (nextChar === "(" || nextChar === "[") return full;
+
+			while (newlineScanPos < offset) {
+				const nl = prose.indexOf("\n", newlineScanPos);
+				if (nl === -1 || nl >= offset) {
+					newlineScanPos = offset;
+					break;
+				}
+				currentLineStart = nl + 1;
+				newlineScanPos = nl + 1;
+			}
+			if (cachedLineStart !== currentLineStart) {
+				cachedLineStart = currentLineStart;
+				cachedLineMeta = inspectLinePrefix(prose, currentLineStart);
+			}
+			const isWhitespaceOnlyPrefix = cachedLineMeta.firstNonSpace >= offset;
+			const isTokenPrefix =
+				!isWhitespaceOnlyPrefix &&
+				cachedLineMeta.kind !== "none" &&
+				offset >= cachedLineMeta.tokenEnd &&
+				offset <= cachedLineMeta.spaceEnd &&
+				offset - cachedLineMeta.tokenEnd + beforeSpace.length > 0;
+			if (isWhitespaceOnlyPrefix || isTokenPrefix) {
+				if (prose[afterGroupIdx] === ":" || (afterSpace.length > 0 && !CITATION_PUNCT_OR_LINE_END.test(nextChar))) {
 					return full;
 				}
-				if (linePrefix.trim().startsWith("#")) return full;
+				if (isTokenPrefix && cachedLineMeta.kind === "heading") return full;
 			}
 			const prevChar = offset > 0 ? prose[offset - 1] : "";
-			const nextChar = tail[0] ?? "";
-			if (beforeSpace.length > 0 && (nextChar === "" || /^[.,;:!?)}\]\r\n]/.test(nextChar))) {
+			if (beforeSpace.length > 0 && (nextChar === "" || CITATION_PUNCT_OR_LINE_END.test(nextChar))) {
 				return "";
 			}
 			if (prevChar === "" || prevChar === "\n" || prevChar === "(" || prevChar === "[") {
 				return "";
 			}
-			if (beforeSpace.length === 0 && (nextChar === "" || /^[.,;:!?)}\]\r\n]/.test(nextChar))) {
+			if (beforeSpace.length === 0 && (nextChar === "" || CITATION_PUNCT_OR_LINE_END.test(nextChar))) {
 				return "";
 			}
 			return " ";
@@ -91,8 +163,22 @@ function stripCitationBracketsInProse(prose: string, includeTwoPart: boolean): s
 	);
 }
 
+function indexLastBacktickRuns(text: string): Map<number, number> {
+	const lastByLength = new Map<number, number>();
+	let pos = text.indexOf("`");
+	while (pos !== -1) {
+		let run = 1;
+		while (pos + run < text.length && text[pos + run] === "`") run += 1;
+		lastByLength.set(run, pos);
+		pos = text.indexOf("`", pos + run);
+	}
+	return lastByLength;
+}
+
 export function stripGeminiGroundingCitations(text: string, includeTwoPart = false): string {
-	let output = "";
+	if (!text.includes("[")) return text;
+	const lastBacktickByLength = text.includes("`") ? indexLastBacktickRuns(text) : undefined;
+	const output: string[] = [];
 	let proseStart = 0;
 	let index = 0;
 	let fenceChar = "";
@@ -101,26 +187,27 @@ export function stripGeminiGroundingCitations(text: string, includeTwoPart = fal
 
 	const flushProse = (end: number): void => {
 		if (end > proseStart) {
-			output += stripCitationBracketsInProse(text.slice(proseStart, end), includeTwoPart);
+			output.push(stripCitationBracketsInProse(text.slice(proseStart, end), includeTwoPart));
 		}
 	};
 
 	while (index < text.length) {
 		if (inInlineTicks > 0) {
-			if (text[index] === "`") {
-				let run = 0;
-				while (index + run < text.length && text[index + run] === "`") run += 1;
-				if (run === inInlineTicks) {
-					output += text.slice(proseStart, index + run);
-					index += run;
-					proseStart = index;
-					inInlineTicks = 0;
-					continue;
-				}
-				index += run;
+			const nextTick = text.indexOf("`", index);
+			if (nextTick === -1) {
+				index = text.length;
+				break;
+			}
+			let run = 1;
+			while (nextTick + run < text.length && text[nextTick + run] === "`") run += 1;
+			if (run === inInlineTicks) {
+				output.push(text.slice(proseStart, nextTick + run));
+				index = nextTick + run;
+				proseStart = index;
+				inInlineTicks = 0;
 				continue;
 			}
-			index += 1;
+			index = nextTick + run;
 			continue;
 		}
 
@@ -132,31 +219,21 @@ export function stripGeminiGroundingCitations(text: string, includeTwoPart = fal
 			if (ch === "`" || ch === "~") {
 				let run = 0;
 				while (scan + run < text.length && text[scan + run] === ch) run += 1;
-				if (
-					fenceLen === 0 &&
-					run >= 3 &&
-					(ch === "~" ||
-						!text
-							.slice(
-								scan + run,
-								text.indexOf("\n", scan + run) === -1 ? text.length : text.indexOf("\n", scan + run),
-							)
-							.includes("`"))
-				) {
+				const lineEnd = text.indexOf("\n", scan + run);
+				const lineStop = lineEnd === -1 ? text.length : lineEnd;
+				if (fenceLen === 0 && run >= 3 && (ch === "~" || !text.slice(scan + run, lineStop).includes("`"))) {
 					flushProse(index);
 					proseStart = index;
 					fenceChar = ch;
 					fenceLen = run;
-					const lineEnd = text.indexOf("\n", scan + run);
 					index = lineEnd === -1 ? text.length : lineEnd + 1;
 					continue;
 				}
 				if (fenceLen > 0 && ch === fenceChar && run >= fenceLen) {
-					const lineEnd = text.indexOf("\n", scan + run);
-					const restOfLine = text.slice(scan + run, lineEnd === -1 ? text.length : lineEnd);
+					const restOfLine = text.slice(scan + run, lineStop);
 					if (/^[ \t]*\r?$/.test(restOfLine)) {
 						index = lineEnd === -1 ? text.length : lineEnd + 1;
-						output += text.slice(proseStart, index);
+						output.push(text.slice(proseStart, index));
 						proseStart = index;
 						fenceChar = "";
 						fenceLen = 0;
@@ -172,29 +249,15 @@ export function stripGeminiGroundingCitations(text: string, includeTwoPart = fal
 		}
 
 		if (fenceLen > 0) {
-			index += 1;
+			const lineEnd = text.indexOf("\n", index);
+			index = lineEnd === -1 ? text.length : lineEnd + 1;
 			continue;
 		}
 
 		if (text[index] === "`") {
 			let run = 0;
 			while (index + run < text.length && text[index + run] === "`") run += 1;
-			let probe = index + run;
-			let matched = false;
-			while (probe < text.length) {
-				if (text[probe] === "`") {
-					let closeRun = 0;
-					while (probe + closeRun < text.length && text[probe + closeRun] === "`") closeRun += 1;
-					if (closeRun === run) {
-						matched = true;
-						break;
-					}
-					probe += closeRun;
-				} else {
-					probe += 1;
-				}
-			}
-			if (matched) {
+			if ((lastBacktickByLength?.get(run) ?? -1) > index) {
 				flushProse(index);
 				proseStart = index;
 				inInlineTicks = run;
@@ -206,11 +269,11 @@ export function stripGeminiGroundingCitations(text: string, includeTwoPart = fal
 	}
 
 	if (fenceLen > 0 || inInlineTicks > 0) {
-		output += text.slice(proseStart);
+		output.push(text.slice(proseStart));
 	} else {
 		flushProse(text.length);
 	}
-	return output;
+	return output.join("");
 }
 
 function sanitizeGeminiToolCallArgs(callName: string, args: JsonValue, sawGrounding: boolean): JsonValue {
@@ -357,6 +420,7 @@ interface GeminiSchema {
 	properties?: Record<string, GeminiSchema>;
 	required?: string[];
 	items?: GeminiSchema;
+	anyOf?: GeminiSchema[];
 	minItems?: number;
 	maxItems?: number;
 	minimum?: number;
@@ -643,10 +707,69 @@ function geminiTypeName(value: string): GeminiSchema["type"] | undefined {
 	}
 }
 
+function summarizeGeminiSchema(schema: GeminiSchema): string {
+	if (schema.anyOf && schema.anyOf.length > 0) {
+		const parts = schema.anyOf.map((branch) => summarizeGeminiSchema(branch));
+		if (schema.anyOf.some((branch) => branch.nullable === true) && !parts.includes("null")) parts.push("null");
+		return parts.join(" | ");
+	}
+	if (schema.type === "ARRAY") {
+		const itemSummary = schema.items ? summarizeGeminiSchema(schema.items) : "STRING";
+		const bounds: string[] = [];
+		if (schema.minItems !== undefined) bounds.push(`minItems: ${schema.minItems}`);
+		if (schema.maxItems !== undefined) bounds.push(`maxItems: ${schema.maxItems}`);
+		const suffix = bounds.length > 0 ? ` (${bounds.join(", ")})` : "";
+		return `ARRAY<${itemSummary}>${suffix}`;
+	}
+	if (schema.enum && schema.enum.length > 0) {
+		return schema.enum.map((item) => JSON.stringify(item)).join(" | ");
+	}
+	return schema.type ?? "STRING";
+}
+
+function flattenAnyOfBranches(
+	branches: readonly GeminiSchema[],
+	nullable: boolean,
+	parentDescription?: string,
+): GeminiSchema {
+	const flattened: GeminiSchema[] = [];
+	for (const branch of branches) {
+		if (branch.anyOf && branch.anyOf.length > 0) flattened.push(...branch.anyOf);
+		else flattened.push(branch);
+	}
+	if (flattened.length === 0) {
+		return {
+			type: "STRING",
+			...(parentDescription ? { description: parentDescription } : {}),
+			...(nullable ? { nullable: true } : {}),
+		};
+	}
+	if (flattened.length === 1) {
+		const only = { ...flattened[0]! };
+		if (nullable) only.nullable = true;
+		if (parentDescription) {
+			only.description = only.description ? `${parentDescription} ${only.description}` : parentDescription;
+		}
+		return only;
+	}
+	const adjusted = flattened.map((branch, index) => {
+		const next: GeminiSchema = { ...branch };
+		if (nullable) next.nullable = true;
+		if (index === 0 && parentDescription) {
+			next.description = next.description ? `${parentDescription} ${next.description}` : parentDescription;
+		}
+		return next;
+	});
+	// WHY: Gemini v1beta rejects any sibling fields alongside anyOf on the same Schema node.
+	return { anyOf: adjusted };
+}
+
 function toGeminiSchema(value: unknown): GeminiSchema {
 	if (!isPlainObject(value)) return { type: "STRING" };
 	let schema: Record<string, unknown> = value;
 	let nullable = value.nullable === true;
+	const parentDescription =
+		typeof value.description === "string" && value.description.trim() ? value.description.trim() : undefined;
 	const union = Array.isArray(value.anyOf) ? value.anyOf : Array.isArray(value.oneOf) ? value.oneOf : undefined;
 	if (union && union.length > 0) {
 		const nonNull = union.filter((item) => !(isPlainObject(item) && item.type === "null"));
@@ -657,16 +780,19 @@ function toGeminiSchema(value: unknown): GeminiSchema {
 				...nonNull[0],
 			};
 		} else {
-			const types = new Set(
-				nonNull.map((item) => (isPlainObject(item) && typeof item.type === "string" ? item.type : "")),
+			const branches = nonNull.map((item) => toGeminiSchema(item));
+			return flattenAnyOfBranches(branches, nullable, parentDescription);
+		}
+	}
+	if (Array.isArray(schema.type)) {
+		const types = schema.type.filter((item): item is string => typeof item === "string");
+		if (types.includes("null")) nullable = true;
+		const nonNullTypes = types.filter((item) => item !== "null");
+		if (nonNullTypes.length > 1) {
+			const branches = nonNullTypes.map((itemType) =>
+				toGeminiSchema({ ...schema, type: itemType, nullable: false }),
 			);
-			const chosenType =
-				types.size === 1 ? geminiTypeName([...types][0] ?? "") : types.has("object") ? "OBJECT" : "STRING";
-			return {
-				type: chosenType ?? "STRING",
-				...(typeof value.description === "string" && value.description ? { description: value.description } : {}),
-				...(nullable ? { nullable: true } : {}),
-			};
+			return flattenAnyOfBranches(branches, nullable);
 		}
 	}
 	const out: GeminiSchema = {};
@@ -699,8 +825,6 @@ function toGeminiSchema(value: unknown): GeminiSchema {
 	if (typeof schema.description === "string" && schema.description.trim())
 		descriptions.push(schema.description.trim());
 	if (typeof schema.pattern === "string" && schema.pattern) descriptions.push(`Pattern: ${schema.pattern}`);
-	if (descriptions.length > 0) out.description = descriptions.join(" ");
-	if (nullable) out.nullable = true;
 	if (out.type === "OBJECT") {
 		const rawProps = isPlainObject(schema.properties) ? schema.properties : {};
 		const properties: Record<string, GeminiSchema> = {};
@@ -713,6 +837,15 @@ function toGeminiSchema(value: unknown): GeminiSchema {
 				);
 				if (required.length > 0) out.required = required;
 			}
+		} else if (isPlainObject(schema.additionalProperties)) {
+			const valueSummary = summarizeGeminiSchema(toGeminiSchema(schema.additionalProperties));
+			const maxProps =
+				typeof schema.maxProperties === "number" &&
+				Number.isSafeInteger(schema.maxProperties) &&
+				schema.maxProperties > 0
+					? ` (max ${schema.maxProperties} keys)`
+					: "";
+			descriptions.push(`Map${maxProps} with values matching: ${valueSummary}`);
 		}
 	} else if (out.type === "ARRAY") {
 		out.items = schema.items !== undefined ? toGeminiSchema(schema.items) : { type: "STRING" };
@@ -729,6 +862,8 @@ function toGeminiSchema(value: unknown): GeminiSchema {
 		if (typeof schema.minimum === "number" && Number.isFinite(schema.minimum)) out.minimum = schema.minimum;
 		if (typeof schema.maximum === "number" && Number.isFinite(schema.maximum)) out.maximum = schema.maximum;
 	}
+	if (descriptions.length > 0) out.description = descriptions.join(" ");
+	if (nullable) out.nullable = true;
 	return out;
 }
 
@@ -1263,25 +1398,29 @@ export async function runCloudGeminiToolSession(options: {
 		const threadId = `gemini-${randomUUID()}`;
 		let monthSpendMicrodollars = options.initialSpendMicrodollars;
 		let monthlyCapCents = options.monthlyCapCents;
+		let capReached = false;
+		let lastCapCents = options.monthlyCapCents ?? 0;
 		let totalInputTokens = 0;
 		let totalCachedTokens = 0;
 		let totalOutputTokens = 0;
 		let localRunSpendMicrodollars = 0;
 		let usageDirty = false;
+		let usageFlushQueue: Promise<boolean> = Promise.resolve(true);
+		const seenCallIds = new Set<string>();
 		let toolCalls = 0;
 		let fencedRequests = 0;
 
 		const assertWithinCap = (): void => {
-			if (monthlyCapCents !== null && monthSpendMicrodollars >= monthlyCapCents * 10_000) {
+			if (capReached || (monthlyCapCents !== null && monthSpendMicrodollars >= monthlyCapCents * 10_000)) {
 				throw tagNativeRuntimeFailure(
-					new GeminiCapReachedError(monthlyCapCents, monthSpendMicrodollars),
+					new GeminiCapReachedError(monthlyCapCents ?? lastCapCents, monthSpendMicrodollars),
 					"native-tools",
 					"budget_exhausted",
 				);
 			}
 		};
 
-		const flushUsage = async (flushSignal?: AbortSignal): Promise<boolean> => {
+		const flushUsageNow = async (flushSignal?: AbortSignal): Promise<boolean> => {
 			if (!options.onUsage || !usageDirty) return true;
 			const onUsage = options.onUsage;
 			const snapshot: GeminiToolSessionUsage = {
@@ -1296,8 +1435,10 @@ export async function runCloudGeminiToolSession(options: {
 					10_000,
 				);
 				if (!receipt) return false;
-				monthSpendMicrodollars = receipt.monthSpendMicrodollars;
+				monthSpendMicrodollars = Math.max(monthSpendMicrodollars, receipt.monthSpendMicrodollars);
 				monthlyCapCents = receipt.monthlyCapCents;
+				if (receipt.monthlyCapCents !== null) lastCapCents = receipt.monthlyCapCents;
+				if (receipt.capReached) capReached = true;
 				if (
 					totalInputTokens === snapshot.inputTokens &&
 					totalCachedTokens === snapshot.cachedTokens &&
@@ -1308,6 +1449,32 @@ export async function runCloudGeminiToolSession(options: {
 				return true;
 			} catch {
 				return false;
+			}
+		};
+
+		const flushUsage = (flushSignal?: AbortSignal): Promise<boolean> => {
+			const next = usageFlushQueue.then(
+				() => flushUsageNow(flushSignal),
+				() => flushUsageNow(flushSignal),
+			);
+			usageFlushQueue = next;
+			return next;
+		};
+
+		const allocateCallId = (rawId: string | undefined, index: number): string => {
+			if (rawId !== undefined && CALL_ID.test(rawId) && !seenCallIds.has(rawId)) {
+				seenCallIds.add(rawId);
+				return rawId;
+			}
+			for (let suffix = 0; ; suffix += 1) {
+				const candidate =
+					suffix === 0
+						? `gemini-${fencedRequests}-${index + 1}`
+						: `gemini-${fencedRequests}-${index + 1}-${suffix}`;
+				if (!seenCallIds.has(candidate)) {
+					seenCallIds.add(candidate);
+					return candidate;
+				}
 			}
 		};
 
@@ -1356,10 +1523,14 @@ export async function runCloudGeminiToolSession(options: {
 			options.reviewer.attach({
 				review: async (input, reviewSignal) => {
 					assertWithinCap();
+					const reviewModel = GEMINI_REVIEW_MODEL.test(input.model) ? input.model : options.model;
+					const reviewEffort = (CLOUD_RUNTIME_GEMINI_EFFORTS as readonly string[]).includes(input.effort)
+						? input.effort
+						: "low";
 					const response = await withAbortScopes([sessionSignal, reviewSignal], (combinedSignal) =>
 						generateGeminiContent({
 							baseUrl,
-							model: options.model,
+							model: reviewModel,
 							apiKey: options.apiKey,
 							fetcher,
 							signal: combinedSignal,
@@ -1376,7 +1547,7 @@ export async function runCloudGeminiToolSession(options: {
 									},
 								},
 								generationConfig: {
-									thinkingConfig: { thinkingLevel: "low" },
+									thinkingConfig: { thinkingLevel: reviewEffort },
 								},
 							},
 						}),
@@ -1482,9 +1653,7 @@ export async function runCloudGeminiToolSession(options: {
 				// WHY: overlap cumulative usage flush with tool batch execution; total spend updates synchronously first.
 				const usageFlush = functionCalls.length > 0 ? recordUsage(response.usage) : null;
 				if (!usageFlush) await recordUsage(response.usage);
-				const assignedCallIds = functionCalls.map((call, index) =>
-					call.id !== undefined && CALL_ID.test(call.id) ? call.id : `gemini-${fencedRequests}-${index + 1}`,
-				);
+				const assignedCallIds = functionCalls.map((call, index) => allocateCallId(call.id, index));
 				let callCursor = 0;
 				for (const part of response.parts) {
 					if (isPlainObject(part.functionCall) && typeof part.functionCall.name === "string") {

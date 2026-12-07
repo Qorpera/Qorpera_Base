@@ -9,7 +9,7 @@ import { after, before, describe, it } from "node:test";
 import pg from "pg";
 import { POSTGRES_IMAGE, POSTGRES_LOCALE } from "../../../scripts/test-hosted-db.mjs";
 import { companyDatabase, Gateway, serve } from "./gateway.mjs";
-import { diffSnapshotFiles, exportDatabaseSnapshot, restoreDatabaseSnapshot, splitSqlStatements } from "./snapshot.mjs";
+import { classifySchemaSql, diffSnapshotFiles, exportDatabaseSnapshot, restoreDatabaseSnapshot, splitSqlStatements } from "./snapshot.mjs";
 
 const dockerUsable = process.platform === "linux" && spawnSync("docker", ["info"], { stdio: "ignore" }).status === 0;
 const sha256 = (text) => createHash("sha256").update(text).digest("hex");
@@ -588,5 +588,34 @@ describe("splitSqlStatements", () => {
 		assert.equal(stmts[1], "create function f() returns text language sql as $tag$ select 'x;y'; $tag$;");
 		assert.equal(stmts[2], "insert into a$b$c values (1, e'another\\\\');");
 		assert.equal(stmts[3], "-- trailing\nselect 2;");
+	});
+
+	it("classifies secondary indexes and nested block comments into postData safely", () => {
+		const rawSchema = [
+			"CREATE SCHEMA shop;",
+			"/* outer /* nested */ still comment */ CREATE TABLE shop.items (id int PRIMARY KEY, title text);",
+			"/* outer /* inner /* deep */ still */ done */ CREATE INDEX items_title_idx ON shop.items (title);",
+			"CREATE UNIQUE INDEX items_lower_idx ON shop.items (lower(title));",
+			"ALTER INDEX shop.items_title_idx ATTACH PARTITION shop.items_p1_title_idx;",
+			"COMMENT ON INDEX shop.items_title_idx IS 'title lookup';",
+			"ALTER TABLE shop.items CLUSTER ON items_title_idx;",
+			"ALTER TABLE shop.items REPLICA IDENTITY USING INDEX items_lower_idx;",
+			"CREATE TRIGGER qorpera_record_add AFTER INSERT ON shop.items FOR EACH STATEMENT EXECUTE FUNCTION qorpera_data.recorded();",
+			"CREATE TRIGGER user_audit AFTER INSERT ON shop.items FOR EACH ROW EXECUTE FUNCTION shop.audit();",
+		].join("\n");
+		const { preData, postData } = classifySchemaSql(rawSchema);
+		assert.deepEqual(preData, [
+			"CREATE SCHEMA IF NOT EXISTS shop;",
+			"CREATE TABLE shop.items (id int PRIMARY KEY, title text);",
+		]);
+		assert.deepEqual(postData, [
+			"CREATE INDEX items_title_idx ON shop.items (title);",
+			"CREATE UNIQUE INDEX items_lower_idx ON shop.items (lower(title));",
+			"ALTER INDEX shop.items_title_idx ATTACH PARTITION shop.items_p1_title_idx;",
+			"COMMENT ON INDEX shop.items_title_idx IS 'title lookup';",
+			"ALTER TABLE shop.items CLUSTER ON items_title_idx;",
+			"ALTER TABLE shop.items REPLICA IDENTITY USING INDEX items_lower_idx;",
+			"CREATE TRIGGER user_audit AFTER INSERT ON shop.items FOR EACH ROW EXECUTE FUNCTION shop.audit();",
+		]);
 	});
 });

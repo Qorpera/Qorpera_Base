@@ -36,10 +36,23 @@ if [ -n "$CADDY_UID" ] && [ "$CADDY_UID" != "20050" ]; then
 fi
 usermod -aG qorpera-web caddy
 
+ensure_private_dir() {
+	local dir="$1"
+	local owner="$2"
+	local group="$3"
+	if ! install -d -m 0750 -o "$owner" -g "$group" "$dir" 2>/dev/null; then
+		if [ -d "$dir" ] && command -v mountpoint >/dev/null 2>&1 && mountpoint -q "$dir"; then
+			echo "Warning: ${dir} is a mounted filesystem; skipping chown to ${owner}:${group}." >&2
+		else
+			install -d -m 0750 -o "$owner" -g "$group" "$dir"
+		fi
+	fi
+}
+
 install -d -m 0755 /etc/qorpera-web
-install -d -m 0750 -o qorpera-web -g qorpera-web /var/lib/qorpera-web-blobs 2>/dev/null || install -d -m 0755 /var/lib/qorpera-web-blobs
-install -d -m 0750 -o caddy -g caddy /var/lib/qorpera-web-certs 2>/dev/null || install -d -m 0755 /var/lib/qorpera-web-certs
-install -d -m 0750 -o qorpera-web -g qorpera-web /var/lib/qorpera-web-registry 2>/dev/null || install -d -m 0755 /var/lib/qorpera-web-registry
+ensure_private_dir /var/lib/qorpera-web-blobs qorpera-web qorpera-web
+ensure_private_dir /var/lib/qorpera-web-certs caddy caddy
+ensure_private_dir /var/lib/qorpera-web-registry qorpera-web qorpera-web
 install -d -m 0755 /usr/local/libexec/qorpera-web-hosting
 
 install -m 0755 "$BIN_DIR/qorpera-web-router" /usr/local/bin/qorpera-web-router
@@ -95,9 +108,13 @@ if [ -f /etc/qorpera-web/registry-pull.auth ]; then
 	chown qorpera-apphost:qorpera-apphost /etc/qorpera-web/registry-pull.auth
 	chmod 0400 /etc/qorpera-web/registry-pull.auth
 fi
-if [ -f /etc/qorpera-web/registry-push.auth ] && id -u qorpera-coding-executor >/dev/null 2>&1; then
-	chown qorpera-coding-executor:qorpera-coding-executor /etc/qorpera-web/registry-push.auth
-	chmod 0400 /etc/qorpera-web/registry-push.auth
+if [ -f /etc/qorpera-web/registry-push.auth ]; then
+	if id -u qorpera-coding-executor >/dev/null 2>&1; then
+		chown qorpera-coding-executor:qorpera-coding-executor /etc/qorpera-web/registry-push.auth
+		chmod 0400 /etc/qorpera-web/registry-push.auth
+	else
+		echo "Warning: user qorpera-coding-executor does not exist; /etc/qorpera-web/registry-push.auth remains root-owned." >&2
+	fi
 fi
 if ! command -v docker-registry >/dev/null 2>&1; then
 	echo "Warning: /usr/bin/docker-registry not found; install package docker-registry before starting qorpera-web-registry." >&2
@@ -109,13 +126,16 @@ if [ -f /etc/qorpera-web/company-data-egress.conf ]; then
 		line="${raw_line%%#*}"
 		line="$(printf '%s' "$line" | tr -d '[:space:]')"
 		[ -z "$line" ] && continue
-		if [[ "$line" =~ ^([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}):([0-9]{1,5})$ ]]; then
-			ip_part="${BASH_REMATCH[1]}"
-			port_part="${BASH_REMATCH[2]}"
-			if [ "$port_part" -ge 1 ] && [ "$port_part" -le 65535 ]; then
-				DATA_ENDPOINTS="${DATA_ENDPOINTS:+${DATA_ENDPOINTS}, }${ip_part} . ${port_part}"
+		if [[ "$line" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3}):([0-9]{1,5})$ ]]; then
+			o1="$((10#${BASH_REMATCH[1]}))"
+			o2="$((10#${BASH_REMATCH[2]}))"
+			o3="$((10#${BASH_REMATCH[3]}))"
+			o4="$((10#${BASH_REMATCH[4]}))"
+			port_part="$((10#${BASH_REMATCH[5]}))"
+			if [ "$o1" -le 255 ] && [ "$o2" -le 255 ] && [ "$o3" -le 255 ] && [ "$o4" -le 255 ] && [ "$port_part" -ge 1 ] && [ "$port_part" -le 65535 ]; then
+				DATA_ENDPOINTS="${DATA_ENDPOINTS:+${DATA_ENDPOINTS}, }${o1}.${o2}.${o3}.${o4} . ${port_part}"
 			else
-				echo "Invalid port in /etc/qorpera-web/company-data-egress.conf: $line" >&2
+				echo "Invalid IPv4:port entry in /etc/qorpera-web/company-data-egress.conf: $line" >&2
 				exit 1
 			fi
 		else
@@ -125,10 +145,17 @@ if [ -f /etc/qorpera-web/company-data-egress.conf ]; then
 	done </etc/qorpera-web/company-data-egress.conf
 	if [ -n "$DATA_ENDPOINTS" ]; then
 		awk -v elems="$DATA_ENDPOINTS" '
-			/type ipv4_addr \. inet_service/ {
+			/^[[:space:]]*set[[:space:]]+company_data_endpoints[[:space:]]*\{/ {
+				in_set = 1
+			}
+			in_set && /type ipv4_addr \. inet_service/ {
 				print
 				print "\t\telements = { " elems " }"
+				in_set = 0
 				next
+			}
+			in_set && /^[[:space:]]*\}/ {
+				in_set = 0
 			}
 			{ print }
 		' /etc/qorpera-web/nftables-edge.nft >/etc/qorpera-web/nftables-edge.nft.tmp

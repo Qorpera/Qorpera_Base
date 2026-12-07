@@ -195,11 +195,19 @@ it("refuses a move of attention without the team decision it owes, and saves one
 		"saved",
 	);
 	expect(file(moved)).toMatchObject({ attention: "product", changes: team });
-	// None with the reason is an answer too: the saved changes go.
-	const none = await fixture({ [READING_PATH]: saved("customers") });
+	const none = await fixture({ [READING_PATH]: saved("customers") }, () => START + DAY);
 	const answer = request({ team: { none: "The team already covers the shop." } });
 	expect(parse(await none.writer().save(answer, none.context)).outcome).toBe("saved");
 	expect(file(none).changes).toEqual([]);
+	const sameFocusNone = await fixture({ [READING_PATH]: saved("product") }, () => START + DAY);
+	expect(
+		parse(
+			await sameFocusNone
+				.writer()
+				.save(request({ team: { none: "No team change needed." } }), sameFocusNone.context),
+		).outcome,
+	).toBe("saved");
+	expect(file(sameFocusNone).changes).toEqual([]);
 });
 
 it("refuses before its receipt an agent that does not work here and a member the company does not have", async () => {

@@ -708,4 +708,56 @@ describe("a member's program file put into the company's place for programs", ()
 		expect(r3.status).toBe(200);
 		expect(peakCommits).toBe(1);
 	});
+
+	it("rejects duplicate in-flight piece indices, skips put() on retried pieces, and keeps active finishes from sweep()", async () => {
+		let releasePiece!: () => void;
+		const pieceGate = new Promise<void>((resolve) => {
+			releasePiece = resolve;
+		});
+		let enteredAuthorize!: () => void;
+		const sawPieceAuthorize = new Promise<void>((resolve) => {
+			enteredAuthorize = resolve;
+		});
+		let pieceAuthorizeCount = 0;
+		let releaseCommit!: () => void;
+		const commitGate = new Promise<void>((resolve) => {
+			releaseCommit = resolve;
+		});
+		const g = await gateway({
+			commitHold: commitGate,
+			onPublisher: async (method) => {
+				if (method === "qorpera_folder_authorize_object_upload") {
+					pieceAuthorizeCount++;
+					if (pieceAuthorizeCount === 2) {
+						enteredAuthorize();
+						await pieceGate;
+					}
+				}
+			},
+		});
+		const file = program(9 * MiB);
+		const upload = await uploadOf(await g.open(file));
+		const firstPiece0 = g.piece(upload, 0, file.pieces[0]!);
+		await sawPieceAuthorize;
+		const dupPiece0 = await g.piece(upload, 0, file.pieces[0]!);
+		expect(dupPiece0.status).toBe(409);
+		releasePiece();
+		expect((await firstPiece0).status).toBe(200);
+		const authorizesAfterFirst = g.methods().filter((m) => m === "qorpera_folder_authorize_object_upload").length;
+		expect((await g.piece(upload, 0, file.pieces[0]!)).status).toBe(200);
+		expect(g.methods().filter((m) => m === "qorpera_folder_authorize_object_upload")).toHaveLength(
+			authorizesAfterFirst,
+		);
+		expect((await g.piece(upload, 1, file.pieces[1]!)).status).toBe(200);
+		expect((await g.piece(upload, 2, file.pieces[2]!)).status).toBe(200);
+
+		const finishing = g.finish(upload);
+		for (let n = 0; n < 200 && !g.methods().includes("qorpera_folder_commit"); n++) {
+			await new Promise((resolve) => setTimeout(resolve, 5));
+		}
+		g.later(120_000);
+		expect((await g.open(program(10), path, otherToken)).status).toBe(200);
+		releaseCommit();
+		expect((await finishing).status).toBe(200);
+	});
 });

@@ -2752,4 +2752,26 @@ describe("companyStateSeedTree", () => {
 		expect(tokensCss).toContain("--q-color-accent: #2563eb;");
 		expect(tokensCss).toContain("--brand-accent: #2563eb;");
 	});
+
+	it("reports disallowed check_* routine keys once without a duplicate unknown_key error", () => {
+		const source = [
+			"---",
+			`id: ${ID}`,
+			"title: Health check",
+			"status: active",
+			"when: every",
+			"minutes: 30",
+			"check_url: https://example.com/health",
+			"check_timeout_ms: 5000",
+			"---",
+			"Check service health.",
+		].join("\n");
+		const parsed = parseCompanyStateFile("QorperaOS/agents/nora/routines/health.md", source);
+		expect(parsed?.ok).toBe(false);
+		if (!parsed || parsed.ok) throw new Error("expected invalid routine");
+		expect(parsed.problems).toEqual([
+			{ line: 7, key: "check_url", code: "value", message: "check_url requires check_kind" },
+			{ line: 8, key: "check_timeout_ms", code: "value", message: "check_timeout_ms requires check_kind" },
+		]);
+	});
 });

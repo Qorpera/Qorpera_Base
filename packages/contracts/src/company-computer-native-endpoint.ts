@@ -1,7 +1,5 @@
 import { isUuid } from "./wire-values.ts";
 
-/** Deployment transport identity only. Tool authority still comes from the
- * native run, office descriptor and effect-time resource grants. */
 export function parseCompanyComputerNativeUrl(value: string): { url: string; companyComputerId: string } {
 	const url = new URL(value);
 	const match = /^\/office\/([^/]+)\/native$/.exec(url.pathname);
@@ -19,21 +17,12 @@ export function parseCompanyComputerNativeUrl(value: string): { url: string; com
 	return { url: url.href, companyComputerId: match[1] };
 }
 
-/** The placeholder a company route carries instead of one computer's id. */
 export const COMPANY_COMPUTER_NATIVE_ROUTE_PLACEHOLDER = "{companyComputerId}";
 const PLACEHOLDER_PROBE = "00000000-0000-4000-8000-000000000000";
 
-/** A native route names one Company Computer (`/office/<id>/native`), or every
- * computer of the company (`/office/{companyComputerId}/native`): a company can
- * run several, and a run reaches the one its screen is on (migration
- * 20260928237200). A company route's transport token is accepted by every
- * computer of that company; tool authority still comes from the run, the office
- * descriptor and effect-time grants. */
 export function parseCompanyComputerNativeRoute(value: string): {
 	url: string;
-	/** Null for a company route. */
 	companyComputerId: string | null;
-	/** The endpoint for one computer; a one-computer route refuses any other. */
 	urlFor(companyComputerId: string): string;
 } {
 	if (typeof value === "string" && value.includes(COMPANY_COMPUTER_NATIVE_ROUTE_PLACEHOLDER)) {

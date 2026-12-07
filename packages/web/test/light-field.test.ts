@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 // public/assets/avatars/light-field.js, run as the page runs it (a classic script defining a global) and as the
 // worker it starts (the same file in a worker scope), each in its own sandbox.
@@ -229,5 +229,50 @@ describe("the figures' light field (light-field.js)", () => {
 		expect(Array.from(await light.compute(...input))).toEqual(direct);
 		expect(Array.from(await light.compute(...input))).toEqual(direct);
 		expect(workers).toHaveLength(1);
+	});
+
+	it("terminates idle workers after 5s and respawns lazily when needed again", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		try {
+			let created = 0;
+			let terminated = 0;
+			class TrackedWorker {
+				onmessage: ((event: { data: unknown }) => void) | null = null;
+				onerror: ((event: unknown) => void) | null = null;
+				readonly scope = new WorkerScope();
+				constructor() {
+					created += 1;
+					run({
+						self: this.scope,
+						WorkerGlobalScope: WorkerScope,
+						window: undefined,
+						document: undefined,
+						navigator: undefined,
+						Worker: undefined,
+					});
+				}
+				postMessage(data: unknown): void {
+					this.scope.onmessage!({ data });
+					const answer = this.scope.posted.pop();
+					queueMicrotask(() => this.onmessage!({ data: answer }));
+				}
+				terminate(): void {
+					terminated += 1;
+				}
+			}
+			const light = page(TrackedWorker);
+			const input = plate();
+			await Promise.all([light.compute(...input), light.compute(...input)]);
+			expect(created).toBe(2);
+			expect(terminated).toBe(0);
+			vi.advanceTimersByTime(5000);
+			expect(terminated).toBe(2);
+			await light.compute(...input);
+			expect(created).toBe(3);
+			vi.advanceTimersByTime(5000);
+			expect(terminated).toBe(3);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 });

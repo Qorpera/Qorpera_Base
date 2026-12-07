@@ -121,8 +121,8 @@ function navTabs(root: Element): string[] {
 function selectedTab(root: Element): string | undefined {
 	return root.querySelector('.settings-nav [role="tab"][aria-selected="true"]')?.id.replace("settings-tab-", "");
 }
-const ACCOUNT_TABS = ["general", "leaderboard", "ai-subscriptions"];
-const ALL_TABS = ["general", "company", "leaderboard", "ai-subscriptions", "company-connections"];
+const ACCOUNT_TABS = ["general", "leaderboard", "ai-subscriptions", "diagnostics"];
+const ALL_TABS = ["general", "company", "leaderboard", "ai-subscriptions", "company-connections", "diagnostics"];
 
 /** Read-only folder data for the real browser embedded in Settings. */
 function storageFixture() {
@@ -617,6 +617,7 @@ describe("settings session lifecycle", () => {
 			"Leaderboard",
 			"AI subscriptions",
 			"Company connections",
+			"Diagnostics",
 		]);
 		for (const tab of f.root.querySelectorAll('.settings-nav [role="tab"]'))
 			expect(tab.querySelector("svg.icon")).not.toBeNull();

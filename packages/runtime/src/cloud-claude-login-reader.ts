@@ -70,6 +70,14 @@ interface ClaudeProcess {
 	close(): Promise<void>;
 }
 
+function tryParseJson(text: string): unknown {
+	try {
+		return JSON.parse(text) as unknown;
+	} catch {
+		return undefined;
+	}
+}
+
 function absolute(value: string, label: string): string {
 	if (!isAbsolute(value) || resolve(value) !== value) throw new Error(`${label} must be absolute`);
 	return value;
@@ -325,11 +333,12 @@ export class ClaudeLoginReader implements ClaudeLoginReads {
 								parts = [];
 								start = end + 1;
 								end = chunk.indexOf("\n", start);
-								try {
-									const event = JSON.parse(line) as { type?: unknown; response?: Record<string, unknown> };
+								const parsed = tryParseJson(line);
+								if (parsed && typeof parsed === "object") {
+									const event = parsed as { type?: unknown; response?: Record<string, unknown> };
 									if (event.type === "control_response" && event.response?.request_id === id)
 										resolveAnswer(event.response);
-								} catch {}
+								}
 							}
 							if (start < chunk.length) parts.push(start === 0 ? chunk : chunk.slice(start));
 						});

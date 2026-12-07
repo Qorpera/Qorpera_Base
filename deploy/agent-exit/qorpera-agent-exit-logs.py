@@ -1,77 +1,4 @@
 #!/usr/bin/env python3
-"""Qorpera agent exit: the logs (E3: on the node, on the NAS, and who used an address) and the line guard's counts
-(E7; the brake itself is in the logger).
-
-The exit writes its logs on the node's own disk, in <log-dir> (/var/log/qorpera-agent-exit): the connection log
-flows-YYYY-MM-DD.jsonl (the logger), the client history clients-YYYY-MM-DD.jsonl (the agent plug) and dns.log (dnsmasq).
-`tend` runs every 5 minutes (qorpera-agent-exit-logs.timer, root) and keeps them small and safe for the node:
-- it seals each open file into a compressed part (<kind>-YYYY-MM-DD.pNNN.jsonl.gz) once its day is closed, or sooner
-  once it holds 64 MiB. A day is closed two hours after it ends (UTC): the plug's "plugged" lines carry the entry's
-  time, normally less than an hour back. The plug opens the file for each line and the logger checks the path's inode
-  before each write (reopening on rename or unlink and closing while paused), so a renamed file takes no new lines. The
-  open file is first renamed to <kind>-YYYY-MM-DD.pNNN.sealing, so a pass cut short finishes the same part
-  and never seals a line twice;
-- it copies dns.log into dns-YYYY-MM-DDTHHMMSSZ.log (then compressed) and truncates it once a day, or sooner once it
-  holds 64 MiB. The copy stops at what was there plus one part, however fast dnsmasq writes; dnsmasq appends, so it
-  writes on from the start, and what it wrote between the copy's end and the truncate is lost;
-- it counts each closed day once, per company, from that day's parts (counts-YYYY-MM-DD.json): the line guard's
-  numbers (RUNTIME-AGENT-EXIT.md §8: new connections, refusals, bursts and failed connections to many addresses),
-  which the founder reads (`report`) to set the brake's levels, and how often the brake held each company and how many
-  new connections it dropped (its "braked" and "unbraked" lines). Counting never slows or refuses anything. A day is
-  counted once all its files are sealed, and its counts never change after. A part that turns up for a day already
-  counted (the plug's reconciler was down for a while, say) is counted with the next day the tender counts, under its
-  own day ("late"); it never changes the day it belongs to;
-- it keeps 90 days, and deletes the oldest parts while the logs hold more than 80% of their cap (2 GiB unless set) or
-  the disk has less than its floor (10% unless set) plus 5 points free (a floor of 0 turns this off): the DNS record's
-  and the connection log's
-  first, the client history's last. One rule for the connection log and the client history, at 90 days and under
-  pressure alike: a part goes only once a counts file names it. The open files and the counts never go under
-  pressure; at 90 days a counts file goes after every part it names, and the newest one (the checkpoint) never. Each
-  deleted file has its own record, lost/<name>.json, written whole (temporary file, synced, renamed) before the file
-  goes, and lost/ and the log folder are synced before every deletion: a record exists complete or not at all, and the
-  next pass first finishes every recorded deletion whose file is still there, whatever the pressure is then (a lookup
-  knows that day is unknown). The records count toward the cap, though they never go.
-<run-dir>/logs.json says when it last ran and what it could not do; `qorpera-agent-exit.sh verify` fails while it is
-older than 15 minutes or names a problem (the logs still over their cap, or the disk under its floor, with every
-part it may delete gone; a part it cannot seal; a closed day it cannot count). The logger pauses by itself at the
-same two lines (qorpera-agent-exit-log.py) and keeps dns.log empty meanwhile, and the exit is unhealthy while it does,
-so the node takes no new agent road machines and its disk never fills.
-
-`ship` runs every 5 minutes too (qorpera-agent-exit-ship.timer, root) and copies every sealed part, DNS part, counts
-file and deletion record to the NAS: <nas-dir>/<host>/<day>/<name> (a deletion record in <day>/lost/), written beside
-it, synced, renamed, then read back from the NAS and compared (sha256). Only then does shipped/<name>.json on the node
-say it went; the tender removes a shipped part from the node once it is a week old, or sooner under pressure (shipped
-parts first), with no deletion record: the NAS holds it. A file of that name already on the NAS with other content is
-never overwritten. <nas-dir> must hold the marker file .qorpera-agent-exit-logs (so an empty mount point is never
-written to). A pass opens <nas-dir> once, after it finds the marker there, and does every step on the NAS through that
-open folder and the folders it opens in it: an unmount meanwhile fails (the share is busy), and a lazy one leaves the
-pass writing to the NAS, never into the empty mount point. Each pass writes <nas-dir>/<host>/status.json: the time it
-covers ("through") and the days whose lines are not all on the NAS yet (the open files, dns.log, what waits). The NAS
-keeps 90 days too: each node removes its own day folders past them. <run-dir>/ship.json says when it last ran and what
-waits; `verify` fails while it is older than 30 minutes, while no NAS folder is set, or while a file has waited more
-than 24 hours.
-
-`lookup` answers "who used this address at this time": every connection from the agents to an address (or from an
-agent address) open around a time, on this node and on every node with a folder on the NAS, with the company, the
-machine and the name the machine looked up. Whatever the logs cannot say (a gap, a deleted file, a file not on the NAS
-yet, a node that has not shipped, a logger paused, failing or not running now, a silence in the connection log) is
-listed as not known: never as "no one". The logger writes an "alive" line every minute while it logs (none while it
-pauses or cannot write), so a stretch of the connection log with none says the log may miss connections there,
-whatever the cause, also one that began before the days read or ends after them.
-
-An address belongs to a company from its "plugged" line to its "unplugged" one. Each counts file keeps who was
-plugged in when its day ended, so the newest one is the checkpoint the next day starts from (attribution.json is a
-copy). Traffic from an address with no company at that moment counts as "unattributed", also when a late plug for it
-turns up afterwards.
-
-  qorpera-agent-exit-logs.py tend --log-dir DIR --status FILE [--cap-bytes N] [--floor-percent P] [--now T]
-  qorpera-agent-exit-logs.py count --log-dir DIR --day YYYY-MM-DD   (a day's counts from what is there; writes nothing)
-  qorpera-agent-exit-logs.py report --log-dir DIR [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--json]
-  qorpera-agent-exit-logs.py ship --log-dir DIR --nas-dir DIR --status FILE [--host NAME] [--now T]
-  qorpera-agent-exit-logs.py lookup --log-dir DIR [--nas-dir DIR] --at TIME (--remote ADDR [--remote-port N] |
-      --agent ADDR) [--window SECONDS] [--days N] [--heartbeat FILE] [--pause-file FILE] [--failing-file FILE]
-      [--host NAME] [--json]
-"""
 
 import argparse
 import bisect
@@ -91,8 +18,6 @@ import sys
 import time
 
 DAY = 86400
-# A day is closed two hours after it ends: the plug's "plugged" line carries its entry's time, normally less than an
-# hour back.
 GRACE = 2 * 3600
 PART_BYTES = 64 * 1024 * 1024
 KEEP_DAYS = 90
@@ -103,7 +28,6 @@ CAP_SHARE = 0.8
 LOW_WATER_MARGIN = 5.0
 # WHY: Renamed files wait for in-flight writes (the plug opens per line; the logger stats before each write).
 SETTLE_SECONDS = 2.0
-# Distinct destinations are kept up to this many per company and day; past it the count says "at least".
 DESTINATIONS_KEPT = 100_000
 MAX_ASKED = 65536
 COUNT_HEARTBEAT_SECONDS = 60.0
@@ -118,21 +42,12 @@ TEMPORARY = re.compile(r"^\..+\.tmp$")
 DAY_NAME = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 HOST_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
 
-# The NAS (E3): the NAS folder is a mount point, and an empty file of this name in it says the NAS is mounted there.
-# The bare folder under the mount has none, and with one left in it by mistake it is still no mount point, so nothing
-# is ever written into the node's own disk by mistake.
 NAS_MARKER = ".qorpera-agent-exit-logs"
-# shipped/<name>.json (shipped/lost/<name>.json for a deletion record): what went to the NAS, with its sha256.
 SHIPPED = "shipped"
-# A part on the NAS stays this long on the node too, then goes without a deletion record: the NAS holds it.
 LOCAL_DAYS = 7
-# A file still not on the NAS this long after it was written makes `verify` fail.
 WAIT_LIMIT = DAY
-# A long pass writes its status again this often, so `verify` sees it alive.
 STATUS_EVERY = 60
 NO_NAS = "no NAS folder is set (QORPERA_AGENT_EXIT_NAS_DIR in /etc/default/qorpera-agent-exit)"
-# The logger's "alive" lines come every minute while it logs: a longer stretch without one is a time the connection log
-# may miss connections.
 SILENCE = 180
 
 
@@ -165,7 +80,9 @@ def write_atomic(path, data, mode=0o640, dir_fd=None):
 
 
 def write_json(path, value, mode=0o640, dir_fd=None):
-    write_atomic(path, (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode(), mode, dir_fd)
+    encoded = (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode()
+    write_atomic(path, encoded, mode, dir_fd)
+    return len(encoded)
 
 
 def regular_files(log_dir):
@@ -238,9 +155,25 @@ def records_in(folder):
     return records
 
 
+def record_names(folder):
+    names = set()
+    try:
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                m = LOST_RECORD.match(entry.name)
+                if m and entry.is_file(follow_symlinks=False):
+                    names.add(m.group(1))
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+    return names
+
+
 def lost_names(log_dir):
-    """Every file a deletion record names."""
-    return set(lost_records(log_dir))
+    return record_names(os.path.join(log_dir, LOST))
+
+
+def shipped_names(log_dir, sub=""):
+    return record_names(os.path.join(log_dir, SHIPPED, sub))
 
 
 def record_bytes(log_dir):
@@ -272,9 +205,7 @@ def records_on_disk(log_dir):
     sync_folder(log_dir)
 
 
-def seal_files(log_dir, now, part_bytes, settle=SETTLE_SECONDS):
-    """Seals each open file whose day is closed or which holds `part_bytes`. It is renamed to its part's .sealing name
-    first; a .sealing file whose part is already there (a pass cut short after publishing it) is only removed."""
+def seal_files(log_dir, now, part_bytes, settle=SETTLE_SECONDS, counted=None):
     files = regular_files(log_dir)
     used = None
     renamed = False
@@ -282,8 +213,9 @@ def seal_files(log_dir, now, part_bytes, settle=SETTLE_SECONDS):
         m = OPEN.match(name)
         if not m or not (now >= day_start(m.group(2)) + DAY + GRACE or size >= part_bytes):
             continue
-        used = counted_parts(log_dir, files) | lost_names(log_dir) | set(shipped_records(log_dir)) \
-            if used is None else used
+        if used is None:
+            known_counted = counted_parts(log_dir, files) if counted is None else counted
+            used = known_counted | lost_names(log_dir) | shipped_names(log_dir)
         target = f"{m.group(1)}-{m.group(2)}.p{next_part(files, m.group(1), m.group(2), used):03d}.sealing"
         os.rename(os.path.join(log_dir, name), os.path.join(log_dir, target))
         files[target] = files.pop(name)
@@ -325,14 +257,12 @@ def rotate_dns(log_dir, now, part_bytes):
         with open(marker, encoding="utf-8") as f:
             rotated = f.read().strip()
     except FileNotFoundError:
-        # The first pass only notes the day; the file is rotated when the day changes (or it grows past a part).
         write_atomic(marker, f"{day_of(now)}\n".encode())
         rotated = day_of(now)
     if size == 0 or (rotated == day_of(now) and size < part_bytes):
         return False
     copy = os.path.join(log_dir, f"dns-{time.strftime('%Y-%m-%dT%H%M%SZ', time.gmtime(now))}.log")
     if os.path.lexists(f"{copy}.gz"):
-        # A copy from this very second is there already; the next pass cuts it.
         return False
     left = size + part_bytes
     fd = os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o640)
@@ -393,40 +323,44 @@ WHO = ("company", "machine", "kind", "member")
 
 
 def attribution_intervals(start, events):
-    """Address to [(from, to, who)] for one day: `start` (address to who, still plugged in when the day began) and
-    the day's plugged and unplugged lines. Returns the intervals and who is still plugged in at the end."""
     open_now = {address: dict(who) for address, who in start.items()}
-    intervals = {}
+    raw_intervals = {}
     for event in sorted((e for e in events if e.get("event") in ("plugged", "unplugged")), key=lambda e: e["ts"]):
         address = event.get("address")
         if not isinstance(address, str):
             continue
         if address in open_now:
-            # A late line older than what is known of the address now (a later plug) changes nothing.
             since = open_now[address].get("since")
             if isinstance(since, (int, float)) and event["ts"] < since:
                 continue
             began = open_now.pop(address)
-            intervals.setdefault(address, []).append((began.pop("since", None), event["ts"], began))
+            raw_intervals.setdefault(address, []).append((began.pop("since", None), event["ts"], began))
         if event["event"] == "plugged":
             open_now[address] = {key: event.get(key) for key in WHO} | {"since": event["ts"]}
     for address, who in open_now.items():
         who = dict(who)
-        intervals.setdefault(address, []).append((who.pop("since", None), None, who))
-    for spans in intervals.values():
+        raw_intervals.setdefault(address, []).append((who.pop("since", None), None, who))
+    intervals = {}
+    for address, spans in raw_intervals.items():
         spans.sort(key=lambda span: -1e18 if span[0] is None else span[0])
+        starts = [-1e18 if span[0] is None else span[0] for span in spans]
+        intervals[address] = (starts, spans)
     return intervals, open_now
 
 
 def who_at(intervals, address, ts):
-    spans = intervals.get(address)
-    if not spans:
+    entry = intervals.get(address)
+    if not entry:
         return None
-    starts = [-1e18 if span[0] is None else span[0] for span in spans]
+    if isinstance(entry, tuple):
+        starts, spans = entry
+    else:
+        spans = entry
+        starts = [-1e18 if span[0] is None else span[0] for span in spans]
     i = bisect.bisect_right(starts, ts) - 1
     if i < 0:
         return None
-    began, ended, who = spans[i]
+    _, ended, who = spans[i]
     return who if ended is None or ts < ended else None
 
 
@@ -435,7 +369,10 @@ def normalised(reason):
 
 
 def tally(flow_paths, intervals, client_records=(), heartbeat=None):
-    """The line guard's numbers, per company, for these connection log files: each line's company from `intervals`."""
+    indexed = {
+        addr: entry if isinstance(entry, tuple) else ([-1e18 if span[0] is None else span[0] for span in entry], entry)
+        for addr, entry in intervals.items()
+    }
     companies = {}
     node = {"records": 0, "gaps": 0, "gapReasons": {}, "unreadableLines": 0}
     machine_buckets = {}
@@ -487,8 +424,6 @@ def tally(flow_paths, intervals, client_records=(), heartbeat=None):
             node["gapReasons"][reason] = node["gapReasons"].get(reason, 0) + 1
             continue
         if event in ("braked", "unbraked"):
-            # The brake's own lines (qorpera-agent-exit-log.py) name the company; an unbraked line says how many new
-            # connections the brake dropped, so they count on the day the brake ended.
             key, entry = company(record)
             if event == "braked":
                 entry["brakes"] += 1
@@ -496,7 +431,7 @@ def tally(flow_paths, intervals, client_records=(), heartbeat=None):
                 entry["droppedByBrake"] += record["dropped"]
             continue
         src = record.get("src")
-        who = who_at(intervals, src, record["ts"]) if isinstance(src, str) else None
+        who = who_at(indexed, src, record["ts"]) if isinstance(src, str) else None
         key, entry = company(who)
         if who and isinstance(who.get("machine"), str):
             entry["machines"].add(who["machine"])
@@ -539,7 +474,6 @@ def tally(flow_paths, intervals, client_records=(), heartbeat=None):
             "refused": entry["refused"],
             "refusedByRule": dict(sorted(entry["refusedByRule"].items())),
             "unanswered": entry["unanswered"],
-            # Past the destinations kept the number is a lower bound.
             "failedDestinations": len(entry["failed"]),
             "failedDestinationsAtLeast": entry["failedPast"],
             "peakFailedDestinations60s": entry["peakFailed60s"],
@@ -651,19 +585,14 @@ def write_attribution(log_dir, through, plugged):
         print(f"qorpera-agent-exit-logs: cannot write attribution.json: {error}", file=sys.stderr, flush=True)
 
 
-def count_closed_days(log_dir, now, host, heartbeat=None):
-    """Counts each closed day once, in order, once all its files are sealed (each counted part keeps its name). A part
-    that turns up for a day already counted (a late one) is counted with the next day counted, under its own day: it
-    never changes a day already counted. The counts file is the one commit point (written whole, then renamed): it
-    lists the parts it counted and who was plugged in when its day ended. Returns how many days it counted and the
-    closed days it could not count yet."""
+def count_closed_days(log_dir, now, host, heartbeat=None, counted=None):
     files = regular_files(log_dir)
     through, plugged = checkpoint(log_dir, files)
     if through and not copy_matches(log_dir, through, plugged):
-        # The copy is behind the checkpoint (an earlier write failed): written again before anything else.
         write_attribution(log_dir, through, plugged)
     day = next_day(through) if through else first_day(log_dir, files)
-    counted = counted_parts(log_dir, files)
+    if counted is None:
+        counted = counted_parts(log_dir, files)
     done = 0
     while day is not None and now >= day_start(day) + DAY + GRACE:
         waiting = unsealed(files, day)
@@ -683,7 +612,8 @@ def count_closed_days(log_dir, now, host, heartbeat=None):
                    {"schema": "qorpera.agent-exit-counts/v1", "day": day, "host": host, "countedAt": iso(now),
                     "parts": own, "late": late_counts, "pluggedInAtEnd": end, **counts})
         write_attribution(log_dir, day, end)
-        counted |= set(own) | set(late)
+        counted.update(own)
+        counted.update(late)
         plugged = end
         done += 1
         day = next_day(day)
@@ -709,25 +639,21 @@ def kind_of(name):
 
 
 def delete_recorded(log_dir, now, name, size, reason):
-    """Deletes a file, its record written first: lost/<name>.json, whole (a temporary file, synced, renamed), then
-    lost/ and the log folder synced, so a record exists complete or not at all, and a deletion is never unrecorded. A
-    record a pass cut short left is not written again, but synced all the same."""
     folder = os.path.join(log_dir, LOST)
     if not os.path.isdir(folder):
         os.makedirs(folder, mode=0o750, exist_ok=True)
         sync_folder(log_dir)
     record = os.path.join(folder, f"{name}.json")
+    added_bytes = 0
     if not os.path.lexists(record):
-        write_json(record, {"ts": now, "recordedAt": time.time_ns(), "file": name, "bytes": size, "day": file_day(name),
-                            "reason": reason})
+        added_bytes = write_json(record, {"ts": now, "recordedAt": time.time_ns(), "file": name, "bytes": size,
+                                          "day": file_day(name), "reason": reason})
     records_on_disk(log_dir)
     os.unlink(os.path.join(log_dir, name))
+    return added_bytes
 
 
 def replay_deletions(log_dir):
-    """Recorded deletions whose file is still there (a pass cut short between the record and the unlink) are finished
-    first, every pass, whatever the pressure is now: their names are never used again. Their records are synced first
-    (the pass may have been cut short before it synced them)."""
     files = regular_files(log_dir)
     pending = [name for name in sorted(lost_names(log_dir))
                if name in files and (PART.match(name) or DNS_PART.match(name))]
@@ -738,18 +664,12 @@ def replay_deletions(log_dir):
     return pending
 
 
-def tidy(log_dir, now, cap, floor, free=free_percent):
-    """Removes the parts the NAS holds once they are a week old, deletes what is older than 90 days, then the oldest
-    parts while the logs are over 80% of their cap or the disk has less than the floor plus 5 points free: those the
-    NAS holds first, then the DNS record's and the connection log's, the client history's last. A connection log or
-    client history part goes only once a counts file names it (the one rule, at 90 days and under pressure alike); the
-    open files and the counts never go under pressure. A part the NAS holds goes without a deletion record (its shipped
-    record says where it is). Returns what it deleted (recorded), what it removed (on the NAS), and whether, after
-    that, the logs are still over their cap or the disk under the floor: the lines where the logger pauses."""
+def tidy(log_dir, now, cap, floor, free=free_percent, counted=None):
     deleted = replay_deletions(log_dir)
     files = regular_files(log_dir)
-    counted = counted_parts(log_dir, files)
-    shipped = set(shipped_records(log_dir))
+    if counted is None:
+        counted = counted_parts(log_dir, files)
+    shipped = shipped_names(log_dir)
     oldest_kept = day_of(now - KEEP_DAYS * DAY)
     removed = []
 
@@ -762,18 +682,16 @@ def tidy(log_dir, now, cap, floor, free=free_percent):
 
     def remove(name):
         if not removed:
-            # The shipped records' names are on disk before any file they stand for goes.
             sync_folder(os.path.join(log_dir, SHIPPED))
         os.unlink(os.path.join(log_dir, name))
-        files.pop(name)
+        size = files.pop(name)
         removed.append(name)
+        return size
 
     local_kept = day_of(now - LOCAL_DAYS * DAY)
     for name in sorted(files):
         if name in shipped and may_go(name) and file_day(name) < local_kept:
             remove(name)
-    # The parts first, the counts after: a counts file goes only once no part it names is left (so a part never
-    # outlives the counts that name it, also when a pass is cut short), and the newest one, the checkpoint, never.
     for name in sorted(files):
         day = file_day(name)
         if day is not None and day < oldest_kept and may_go(name):
@@ -796,18 +714,21 @@ def tidy(log_dir, now, cap, floor, free=free_percent):
     )
     # WHY: floor == 0 disables the disk-free floor so low_water must stay 0 rather than triggering deletion at 5% free.
     low_water = floor + LOW_WATER_MARGIN if floor > 0 else 0.0
+    files_bytes = sum(files.values())
+    lost_bytes = record_bytes(log_dir)
     for name in candidates:
-        # The records count toward the cap too, though they never go.
-        total = sum(files.values()) + record_bytes(log_dir)
+        total = files_bytes + lost_bytes
         if total <= cap * CAP_SHARE and free(log_dir) >= low_water:
             break
         if name in shipped:
-            remove(name)
+            files_bytes -= remove(name)
             continue
         reason = "over the cap" if total > cap * CAP_SHARE else "the disk is low"
-        delete_recorded(log_dir, now, name, files.pop(name), reason)
+        size = files.pop(name)
+        lost_bytes += delete_recorded(log_dir, now, name, size, reason)
+        files_bytes -= size
         deleted.append(name)
-    still = kept_bytes(log_dir) > cap or free(log_dir) < floor
+    still = files_bytes + lost_bytes > cap or free(log_dir) < floor
     return deleted, removed, still
 
 
@@ -830,42 +751,45 @@ def tend_locked(log_dir, status, cap, floor, now, part_bytes, settle, free):
     problems = []
     result = {"schema": "qorpera.agent-exit-logs/v1", "ranAt": iso(time.time()), "capBytes": cap,
               "floorPercent": floor}
-    for name in regular_files(log_dir):
+    initial_files = regular_files(log_dir)
+    for name in list(initial_files):
         if TEMPORARY.match(name):
             os.unlink(os.path.join(log_dir, name))
+            initial_files.pop(name, None)
     if os.path.isdir(os.path.join(log_dir, LOST)):
         for name in regular_files(os.path.join(log_dir, LOST)):
             if TEMPORARY.match(name):
                 os.unlink(os.path.join(log_dir, LOST, name))
+    counted = counted_parts(log_dir, initial_files)
+
     def counting_heartbeat():
         write_json(status, result | {"ranAt": iso(time.time()), "problems": problems, "counting": True}, 0o644)
 
     steps = (
-        ("sealed", lambda: seal_files(log_dir, now, part_bytes, settle)),
+        ("sealed", lambda: seal_files(log_dir, now, part_bytes, settle, counted=counted)),
         ("dnsRotated", lambda: rotate_dns(log_dir, now, part_bytes)),
-        ("daysCounted", lambda: count_closed_days(log_dir, now, socket.gethostname(), heartbeat=counting_heartbeat)),
+        ("daysCounted", lambda: count_closed_days(log_dir, now, socket.gethostname(), heartbeat=counting_heartbeat,
+                                                  counted=counted)),
     )
     for key, step in steps:
         if key == "daysCounted":
-            # Counting a busy day takes minutes: the status says the pass is alive (and the disk's steps done) meanwhile.
             counting_heartbeat()
         try:
             result[key] = step()
             if key == "daysCounted":
-                # A closed day not counted keeps its parts (they go only once counted): a problem, not a silence.
                 result[key], waiting = result[key]
                 problems.extend(waiting)
-        except Exception as error:  # noqa: BLE001 - every step is tried; a failure is a problem, never the end
+        except Exception as error:
             result[key] = None
             problems.append(f"{key}: {error}"[:300])
             print(f"qorpera-agent-exit-logs: {key}: {error}", file=sys.stderr, flush=True)
     try:
-        deleted, removed, still = tidy(log_dir, now, cap, floor, free)
+        deleted, removed, still = tidy(log_dir, now, cap, floor, free, counted=counted)
         result["deleted"] = len(deleted)
         result["removedShipped"] = len(removed)
         if still:
             problems.append("the logs are over their cap, or the disk under its floor, with every part it may delete gone")
-    except Exception as error:  # noqa: BLE001
+    except Exception as error:
         problems.append(f"tidy: {error}"[:300])
         print(f"qorpera-agent-exit-logs: tidy: {error}", file=sys.stderr, flush=True)
     try:
@@ -896,18 +820,15 @@ def file_sha256(path, uncached=False, dir_fd=None):
 
 
 def is_mount(path, fd=None):
-    """Whether the folder `path` (open as `fd`, if given) is a mount point: the share mounted there, not the bare
-    folder under it on the node's own disk (where a marker left by mistake would otherwise pass)."""
     try:
         here = os.fstat(fd) if fd is not None else os.stat(path)
-        parent = os.stat(os.path.join(path, ".."))
+        parent = os.stat("..", dir_fd=fd) if fd is not None else os.stat(os.path.join(path, ".."))
     except OSError:
         return False
     return here.st_dev != parent.st_dev or here.st_ino == parent.st_ino
 
 
 def nas_open(parent_fd, name):
-    """Opens the folder `name` in the open NAS folder `parent_fd`, made first if it is not there (never a link)."""
     try:
         os.mkdir(name, 0o750, dir_fd=parent_fd)
         os.fsync(parent_fd)
@@ -917,10 +838,6 @@ def nas_open(parent_fd, name):
 
 
 def nas_copy(source, folder_fd, name, where):
-    """Copies `source` to `name` in the open NAS folder `folder_fd` and returns its sha256: written beside it, synced,
-    renamed into place, then read back from the NAS. A file already there with the same content is kept; one with
-    other content is never overwritten (a ShipError). Only this node's pass writes in its folder (the lock). `where` is
-    the copy's path, for the messages."""
     tmp = f".{name}.tmp"
     with contextlib.suppress(FileNotFoundError):
         os.unlink(tmp, dir_fd=folder_fd)
@@ -944,19 +861,29 @@ def nas_copy(source, folder_fd, name, where):
                 dst.write(chunk)
             dst.flush()
             os.fsync(dst.fileno())
-    os.rename(tmp, name, src_dir_fd=folder_fd, dst_dir_fd=folder_fd)
-    os.fsync(folder_fd)
-    if file_sha256(name, uncached=True, dir_fd=folder_fd) != digest.hexdigest():
-        os.unlink(name, dir_fd=folder_fd)
+    expected = digest.hexdigest()
+    if file_sha256(tmp, uncached=True, dir_fd=folder_fd) != expected:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp, dir_fd=folder_fd)
         raise ShipError(f"{where} read back from the NAS is not what was written: removed, tried again next pass")
-    return digest.hexdigest()
+    try:
+        os.link(tmp, name, src_dir_fd=folder_fd, dst_dir_fd=folder_fd)
+    except FileExistsError:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp, dir_fd=folder_fd)
+        theirs = file_sha256(name, uncached=True, dir_fd=folder_fd)
+        if expected != theirs:
+            raise ShipError(f"{where} is on the NAS with other content (sha256 {theirs[:12]}, ours {expected[:12]}): "
+                            "left as it is, and this file stays on the node")
+        return expected
+    os.unlink(tmp, dir_fd=folder_fd)
+    os.fsync(folder_fd)
+    return expected
 
 
 def waiting_files(log_dir, now):
-    """What is still to go to the NAS, oldest day first: (day, sub, name, path, written), sub "lost" for a deletion
-    record. The sealed parts, the DNS parts, the counts and the deletion records go; nothing past its 90 days."""
     oldest_kept = day_of(now - KEEP_DAYS * DAY)
-    shipped, shipped_lost = set(shipped_records(log_dir)), set(shipped_records(log_dir, LOST))
+    shipped, shipped_lost = shipped_names(log_dir), shipped_names(log_dir, LOST)
     candidates = [(file_day(name), "", name, os.path.join(log_dir, name)) for name in regular_files(log_dir)
                   if (PART.match(name) or DNS_PART.match(name) or COUNTS.match(name)) and name not in shipped]
     candidates += [(file_day(name), LOST, name, os.path.join(log_dir, LOST, f"{name}.json"))
@@ -973,8 +900,6 @@ def waiting_files(log_dir, now):
 
 
 def not_shipped(log_dir, now, waiting=True):
-    """Kind (flows, clients, dns, counts) to the days whose lines are not all on the NAS: what waits (unless not
-    `waiting`), the open files, and dns.log since the last cut."""
     days = {}
     for day, _, name, _, _ in waiting_files(log_dir, now) if waiting else ():
         days.setdefault(kind_of(name), set()).add(day)
@@ -983,7 +908,7 @@ def not_shipped(log_dir, now, waiting=True):
         if OPEN.match(name) or SEALING.match(name) or DNS_COPY.match(name):
             days.setdefault(kind_of(name), set()).add(file_day(name))
     if files.get("dns.log"):
-        cuts = [file_day(name) for name in [*files, *shipped_records(log_dir), *lost_names(log_dir)]
+        cuts = [file_day(name) for name in [*files, *shipped_names(log_dir), *lost_names(log_dir)]
                 if DNS_PART.match(name)]
         day = max(cuts, default=None) or first_day(log_dir, files) or day_of(now)
         while day <= day_of(now):
@@ -1032,11 +957,7 @@ def ship_locked(log_dir, nas_dir, status, host, now, mount_check=True):
         for name in regular_files(folder):
             if TEMPORARY.match(name):
                 os.unlink(os.path.join(folder, name))
-    # What waits, and since when, is known from the node alone, before the NAS is touched: a NAS that hangs cannot
-    # hide it.
     waiting = waiting_files(log_dir, now)
-    # Every line written before the pass began is on the NAS by its end, or in a file still waiting then, or in a file
-    # not yet sealed or cut now (one sealed or cut meanwhile may have left the lists taken at the end).
     pending = not_shipped(log_dir, now, waiting=False)
     problems = overdue(waiting, now, errors) if nas_dir else [NO_NAS]
     last_status = time.monotonic()
@@ -1049,9 +970,6 @@ def ship_locked(log_dir, nas_dir, status, host, now, mount_check=True):
 
     if nas_dir:
         interim()
-        # Every step on the NAS goes through folders opened in the one checked as a mount point holding the marker (a
-        # marker left on the bare folder under it does not pass): an unmount meanwhile fails (busy), and a lazy one
-        # leaves these on the NAS, so nothing is ever written into the bare mount point.
         fds = {}
 
         def nas(*names):
@@ -1088,7 +1006,6 @@ def ship_locked(log_dir, nas_dir, status, host, now, mount_check=True):
                 except FileNotFoundError:
                     if os.path.lexists(path):
                         raise
-                    # The tender deleted it meanwhile; its deletion record goes next pass.
                     continue
                 write_json(os.path.join(log_dir, SHIPPED, sub, f"{name}.json"),
                            {"file": name, "bytes": size, "sha256": digest, "day": day,
@@ -1096,7 +1013,6 @@ def ship_locked(log_dir, nas_dir, status, host, now, mount_check=True):
                 result["shipped"] += 1
                 if time.monotonic() - last_status >= STATUS_EVERY:
                     interim()
-            # The other nodes' lookups read here what this node has not shipped yet.
             for kind, days in not_shipped(log_dir, now).items():
                 pending[kind] = sorted(set(pending.get(kind, [])) | set(days))
             write_json("status.json", {"schema": "qorpera.agent-exit-ship-host/v1", "host": host, "through": iso(now),
@@ -1117,8 +1033,6 @@ def ship_locked(log_dir, nas_dir, status, host, now, mount_check=True):
 
 
 def expire_nas(log_dir, host_fd, now):
-    """This node's day folders on the NAS (the open folder `host_fd`) past their 90 days go, and the node's shipped
-    records of them."""
     oldest_kept = day_of(now - KEEP_DAYS * DAY)
     gone = 0
     with os.scandir(host_fd) as entries:
@@ -1128,8 +1042,11 @@ def expire_nas(log_dir, host_fd, now):
         shutil.rmtree(day, dir_fd=host_fd)
         gone += 1
     for sub in ("", LOST):
-        for name, record in shipped_records(log_dir, sub).items():
-            day = record.get("day") if isinstance(record.get("day"), str) else file_day(name)
+        for name in shipped_names(log_dir, sub):
+            day = file_day(name)
+            if day is None:
+                record = read_json(os.path.join(log_dir, SHIPPED, sub, f"{name}.json")) or {}
+                day = record.get("day") if isinstance(record.get("day"), str) else None
             if day is None or day < oldest_kept:
                 os.unlink(os.path.join(log_dir, SHIPPED, sub, f"{name}.json"))
     return gone
@@ -1147,7 +1064,6 @@ def report(log_dir, start, end, as_json):
         for key in ("gaps", "unreadableLines"):
             node[key] += counts["node"].get(key, 0)
             node[key] += sum((late.get("node") or {}).get(key, 0) for late in counts.get("late") or [])
-        # A day's own numbers, then the late ones counted with it (added up, but no day of their own).
         booked = [(True, counts["companies"])] + [(False, late.get("companies") or {}) for late in counts.get("late") or []]
         for own, company, c in ((own, company, c) for own, each in booked for company, c in each.items()):
             total = companies.setdefault(company, {"days": 0, "connections": 0, "maxConnectionsDay": 0, "maxMachines": 0,
@@ -1163,7 +1079,6 @@ def report(log_dir, start, end, as_json):
                 total[key] = max(total[key], c[key])
             total["refused"] += c["refused"]
             total["unanswered"] += c["unanswered"]
-            # Days counted before the brake have neither.
             total["brakes"] += c.get("brakes", 0)
             total["droppedByBrake"] += c.get("droppedByBrake", 0)
     result = {"from": days[0] if days else start, "to": days[-1] if days else end, "node": node,
@@ -1188,10 +1103,6 @@ def report(log_dir, start, end, as_json):
 
 MONTHS = {name: number for number, name in enumerate(
     ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"), 1)}
-# dnsmasq's lines (--log-queries=extra, to a file): "Oct  6 12:03:04 dnsmasq[pid]: <serial> <client>/<port> query[A]
-# <name> from <client>", then "... reply <name> is <address>" or "... cached <name> is <address>" with the same serial
-# (a CNAME chain answers under each name in turn). The main dnsmasq and each company's resolver (E8b) write to the
-# same file, each whole lines; a serial is its own process's, so a query is known by the pid with it.
 DNS_LINE = re.compile(r"^(\w{3}) +(\d{1,2}) (\d{2}):(\d{2}):(\d{2}) dnsmasq\[(\d+)\]: (\d+) ([0-9A-Fa-f.:]+)/\d+ "
                       r"(query\[\w+\]|reply|cached) (\S+) (?:from|is) (\S+)")
 
@@ -1236,19 +1147,24 @@ def dns_time(m, reference):
 
 
 def resolutions(sources, clients, addresses, max_asked=MAX_ASKED):
-    """(client, address) to [(time, name)], oldest first: each answer the exit's DNS gave a client, under the name the
-    client asked for (the first of a CNAME chain). `sources` are (path, the time its lines end) in order."""
     found, unreadable, asked = {}, [], collections.OrderedDict()
-    needles = [f" {client}/" for client in clients]
+    client_set = set(clients)
     for path, reference in sources:
         opener = gzip.open if path.endswith(".gz") else open
         try:
             with opener(path, "rt", encoding="utf-8", errors="replace") as f:
                 for line in f:
-                    if not any(needle in line for needle in needles):
+                    marker_at = line.find("]: ")
+                    if marker_at < 0:
+                        continue
+                    sp1 = line.find(" ", marker_at + 3)
+                    if sp1 < 0:
+                        continue
+                    slash = line.find("/", sp1 + 1)
+                    if slash < 0 or line[sp1 + 1:slash] not in client_set:
                         continue
                     m = DNS_LINE.match(line)
-                    if not m or m.group(8) not in clients:
+                    if not m or m.group(8) not in client_set:
                         continue
                     query = (m.group(6), m.group(8), m.group(7))
                     if m.group(9).startswith("query"):
@@ -1332,7 +1248,6 @@ def silences(beats, start, end, covered=(), outer=None):
     if start >= end or low >= high:
         return []
     points = sorted({low, high, *(beat for beat in beats if low < beat < high)})
-    # The spans already not known, joined, so each stretch is cut by the few it meets.
     spans = []
     for a, b in sorted(covered):
         if spans and a <= spans[-1][1]:
@@ -1451,14 +1366,10 @@ def lookup(log_dir, nas_dir, host, at, window, margin, remote, port, agent, now,
     first, last = day_of(low - margin * DAY), day_of(high + margin * DAY)
     scanned = days_between(first, last)
     oldest_kept = day_of(now - KEEP_DAYS * DAY)
-    unknown, connections, refused = [], [], []
-    # Node ("*" for all) to the spans already not known for connections, wherever they are: no silence is listed again
-    # within one.
+    unknown, seen_unknown, connections, refused = [], set(), [], []
     covered = {}
 
     def not_known(node, start, end, what, why):
-        # Connections: where it touches the window. Companies: anywhere before the window ends (a plugged line missed
-        # earlier changes who an address belonged to). Names: where it touches the window, or the day before it.
         if what == "companies":
             touches = start is None or start <= high
         else:
@@ -1466,10 +1377,13 @@ def lookup(log_dir, nas_dir, host, at, window, margin, remote, port, agent, now,
         if what == "connections":
             covered.setdefault(node, []).append((-float("inf") if start is None else start,
                                                  float("inf") if end is None else end))
-        entry = {"node": node, "from": iso(start) if start is not None else None,
-                 "to": iso(end) if end is not None else None, "what": what, "why": str(why)[:300]}
-        if touches and entry not in unknown:
-            unknown.append(entry)
+        start_iso = iso(start) if start is not None else None
+        end_iso = iso(end) if end is not None else None
+        why_text = str(why)[:300]
+        entry_key = (node, start_iso, end_iso, what, why_text)
+        if touches and entry_key not in seen_unknown:
+            seen_unknown.add(entry_key)
+            unknown.append({"node": node, "from": start_iso, "to": end_iso, "what": what, "why": why_text})
 
     hosts = [(host, True)]
     mounted = bool(nas_dir) and (not mount_check or is_mount(nas_dir))
@@ -1492,7 +1406,6 @@ def lookup(log_dir, nas_dir, host, at, window, margin, remote, port, agent, now,
     if first < oldest_kept:
         not_known("*", day_start(first), day_start(oldest_kept), "connections", f"logs are kept {KEEP_DAYS} days")
     if heartbeat:
-        # The logger's own sign of life (every 5 seconds): a logger not running now writes its gap only once it starts.
         try:
             beat = os.stat(heartbeat).st_mtime
         except OSError:
@@ -1500,8 +1413,6 @@ def lookup(log_dir, nas_dir, host, at, window, margin, remote, port, agent, now,
         if beat is None or beat < now - 60:
             not_known(host, beat, None, "connections", "the connection logger is not running now" +
                       (f" (its last sign of life: {iso(beat)})" if beat is not None else ""))
-    # The logger's markers: each there exactly while it pauses, or while it cannot write, and written when that began.
-    # Its gap line comes only when that ends, and a pause writes no alive lines from its start.
     for marker, state in ((pause_file, "the connection log is paused now"),
                           (failing_file, "the connection logger is failing now")):
         if not marker:
@@ -1532,20 +1443,17 @@ def lookup(log_dir, nas_dir, host, at, window, margin, remote, port, agent, now,
         for day, why in unreadable:
             for what in ("connections", "companies", "names"):
                 not_known(name, day_start(day), day_start(day) + DAY, what, why)
-        # Every day the node has logs of, here or on the NAS.
         kept = nas_days(host_dir) if host_dir else set()
         kept |= {day for each in (regular_files(own_dir) if own_dir else ()) if (day := file_day(each))}
         earlier = {day for day in kept if day < first}
         if counted_day is None and earlier:
             not_known(name, None, day_start(first), "companies", f"no counts before {first} say who was plugged in")
-        # What should be there and is not: a deleted file (its record), a file the node shipped (the node's own
-        # records) or counted (any node's counts) that cannot be found.
         for each, record in lost.items():
             if each not in names and kind_of(each) in KIND_WHAT:
                 day = day_start(file_day(each))
                 span = (day - DAY, day + DAY) if kind_of(each) == "dns" else (day, day + DAY + GRACE)
                 not_known(name, *span, KIND_WHAT[kind_of(each)], f"{each} was deleted ({record.get('reason')})")
-        expected = set(shipped_records(log_dir)) if local else set()
+        expected = shipped_names(log_dir) if local else set()
         for each in [n for n in names if COUNTS.match(n) and file_day(n) in scanned]:
             counts = read_json(names[each]) or {}
             expected |= {p for p in counts.get("parts") or [] if isinstance(p, str)}
@@ -1574,7 +1482,6 @@ def lookup(log_dir, nas_dir, host, at, window, margin, remote, port, agent, now,
                         not_known(name, day_start(day), day_start(day) + DAY, KIND_WHAT[kind],
                                   f"its {kind} of {day} are not on the NAS yet")
 
-        # Who had which address: from the counts' checkpoint on, the client history.
         client_records = list(read_lines([names[each] for day in days_between(start_day, last)
                                           for each in day_names(names, "clients", day)]))
         if any(record.get("event") == "unreadable" for record in client_records):
@@ -1598,20 +1505,15 @@ def lookup(log_dir, nas_dir, host, at, window, margin, remote, port, agent, now,
                 begun = since if since is not None else record.get("after")
                 begun = day_start(first) if begun is None else begun
                 if reason.startswith("paused: ") and "DNS record" in reason:
-                    # What dnsmasq wrote since the last cut (or since the logger last emptied it): from that cut on.
                     dns_gaps.append((max((cut for cut in cuts if cut <= ts), default=None), ts, reason))
                     if not pause:
-                        # Written only while the logger pauses: its pause began before what was read.
                         pause = (None, f"the logger paused before what was read, its line says: {reason}")
                 elif reason.startswith("paused: "):
                     if pause:
-                        # Two pauses with no "resumed" line between (not written so): the first ran until the second.
                         not_known(name, pause[0], ts, "connections", pause[1])
                     pause = (ts, reason)
                 else:
                     if pause and reason == "logger started":
-                        # The logger stopped while it paused: its pause ended with it. (A starting logger writes
-                        # "logger started" before its own pause line.)
                         not_known(name, pause[0], ts, "connections", pause[1])
                     if reason == "logger started" or reason.startswith("resumed: "):
                         pause = None
@@ -1632,17 +1534,9 @@ def lookup(log_dir, nas_dir, host, at, window, margin, remote, port, agent, now,
                                 **{key: record.get(key) for key in ("src", "dst", "dport", "proto", "rule")}})
         if pause:
             not_known(name, pause[0], None, "connections", f"{pause[1]} (and not resumed in what was read)")
-        # A paused logger empties dns.log every 5 seconds, each time with a gap line: the lines of one pause are one.
         for start, end, reason, lines in merged_spans(dns_gaps):
             not_known(name, start, end, "names", reason if lines == 1 else
                       f"{lines} gap lines say the DNS record was not kept, the last: {reason}")
-        # The logger writes an alive line every minute while it logs. A stretch of more than 3 minutes with no line that
-        # says it was logging (is_sign), from the node's first log day on, to now or to what it has shipped, is a time it was down, paused
-        # or could not write: also when no line read says so (it stopped and has not started again, or its pause or
-        # outage began before the days read and ends after them). A node whose first log day is after the days read
-        # did not log then: nothing is missed. Each stretch is judged at its full length, so one across the edge of
-        # the days read is not cut short: from the logger's last line of the day before (none there: a long one) to
-        # its first of the day after (none there: now, or what the node has shipped).
         born = min({day for each in [*names, *lost] if (day := file_day(each))} | kept, default=None)
         known_from = day_start(max(first, born) if born else first)
         known_to = min(now, day_start(last) + DAY, *(() if through is None else (through,)))
@@ -1664,7 +1558,6 @@ def lookup(log_dir, nas_dir, host, at, window, margin, remote, port, agent, now,
             start, end = (began or {}).get("ts"), (ended or {}).get("ts")
             if (start is not None and start > high) or (end is not None and end < low):
                 continue
-            # The company that had the address at the time asked, within the connection's own span.
             moment = min(max(at, start if start is not None else at), end if end is not None else at)
             record = began or ended
             who = who_at(intervals, record.get("src"), moment) or {}
@@ -1675,8 +1568,6 @@ def lookup(log_dir, nas_dir, host, at, window, margin, remote, port, agent, now,
                           "bytesOut": (ended or {}).get("bytes_out"), "bytesIn": (ended or {}).get("bytes_in"),
                           "name": None})
         if found:
-            # The name the machine looked up: the last answer for that address before the connection opened (a DNS
-            # part holds the lines before its cut, so the day after the window too).
             dns = sorted(each for each in names if (DNS_PART.match(each) or DNS_COPY.match(each))
                          and first <= file_day(each) <= next_day(last))
             sources = [(names[each], cut_time(each)) for each in dns]
@@ -1685,9 +1576,13 @@ def lookup(log_dir, nas_dir, host, at, window, margin, remote, port, agent, now,
             answers, bad = resolutions(sources, {c["src"] for c in found}, {c["dst"] for c in found})
             for why in bad:
                 not_known(name, low, high, "names", why)
+            answer_times = {key: [ts for ts, _ in entries] for key, entries in answers.items()}
             for c in found:
-                before = [n for ts, n in answers.get((c["src"], c["dst"]), []) if ts <= c["opened"] + 1]
-                c["name"] = before[-1] if before else None
+                key = (c["src"], c["dst"])
+                entries = answers.get(key)
+                if entries:
+                    idx = bisect.bisect_right(answer_times[key], c["opened"] + 1) - 1
+                    c["name"] = entries[idx][1] if idx >= 0 else None
         connections += found
     for c in connections:
         c.pop("opened")
@@ -1750,8 +1645,6 @@ def main():
     parser.add_argument("--from", dest="start")
     parser.add_argument("--to", dest="end")
     parser.add_argument("--json", action="store_true")
-    # Tests: a fixed clock, smaller parts, no wait for lines in flight, the disk's free share, and a NAS folder that is
-    # not a mount point.
     parser.add_argument("--now", type=float)
     parser.add_argument("--part-bytes", type=int, default=PART_BYTES)
     parser.add_argument("--settle", type=float, default=SETTLE_SECONDS)
@@ -1810,13 +1703,11 @@ def main():
             parser.error("count needs --day")
         saved = read_counts(args.log_dir, args.day)
         if saved is not None:
-            # A counted day never changes.
             print(json.dumps(saved | {"deletedEarly": deleted_early(args.log_dir).get(args.day, 0)}, indent=2))
             return
         files = regular_files(args.log_dir)
         through, plugged = checkpoint(args.log_dir, files)
         partial = through is None or through >= args.day
-        # Who was plugged in when the day began: from the checkpoint on, or replayed from the oldest client history.
         day = first_day(args.log_dir, files, ("clients",)) if partial else next_day(through)
         if partial:
             plugged = {}

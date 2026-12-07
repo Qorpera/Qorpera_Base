@@ -1,8 +1,7 @@
-import { readBoundedCloudResponse } from "@qorpera/cloud-client/cloud-request";
 import type { TableValue } from "@qorpera/cloud-client/interfaces";
 import { isRecord, POSTGRES_UUID_ANY_CASE_PATTERN } from "@qorpera/contracts";
-import { withScopedCloudDeadline } from "./abort-scope.ts";
 import { type Cloud, CloudRpcError } from "./client.ts";
+import { parseScopedCloudOrigin, postScopedCloudRpc } from "./scoped-rpc.ts";
 
 export type MemberNotificationSubject =
 	| {
@@ -11,11 +10,7 @@ export type MemberNotificationSubject =
 			resetsAt: string | null;
 			runId: string;
 			connectionId: string;
-			/** The login's email, on a notice to the member whose own login it is (20260930575000); absent on older
-			 * notices and on a company account's. */
 			accountEmail?: string | null;
-			/** The run it names stopped there instead of waiting (it could not wait, or was stopped), so its work does
-			 * not go on by itself (20260930703000); absent while it waits or goes on, and from an older cloud. */
 			runStopped?: true;
 	  }
 	| {
@@ -26,63 +21,46 @@ export type MemberNotificationSubject =
 			allocationId: string;
 	  }
 	| {
-			/** A run with no progress for 15 minutes (session-buildup audit gap 4, migration 20260930002600). */
 			schema: "qorpera.member-notification.run-no-progress/v1";
 			runId: string;
 			staffAgentId: string;
 			sessionId: string | null;
 			since: string;
 			minutes: number;
-			/** A worker's own run, which a member may stop from the notice (gap 4b, 20260930002800). */
 			worker: boolean;
 	  }
 	| {
-			/** The kernel writes this subject without a schema (20260920000000); the web names it. */
 			schema: "routine-needs-model-account";
 			staffAgentId: string;
 			routineId: string;
 			title: string;
 	  }
 	| {
-			/** A routine that ran on this member's login moved to another by someone else's save or pick
-			 * (20260930095000: a routine's payer never changes without permission). */
 			schema: "qorpera.member-notification.routine-payer-changed/v1";
 			routineId: string;
 			routineVersion: number;
 			staffAgentId: string;
-			/** Who pays now: a member's own login (`payerUserId`), or a company account (no member). */
 			payer: "member" | "company";
 			payerUserId: string | null;
-			/** The member whose save or pick moved it; null when the cloud names no one. */
 			changedByUserId: string | null;
 			reason: "save" | "pick";
 			at: string;
 	  }
 	| {
-			/** A member no longer supervises the agents of an area (Interfaces I9b, 20260930371000): they withdrew their
-			 * consent, the area's `supervisor` names someone else or no one, the area is gone, or they left the company. */
 			schema: "qorpera.member-notification.interface-supervision-ended/v1";
 			supervisionId: string;
-			/** The areas table's id. */
 			tableId: string;
-			/** The area's row key, as the client's table parse gives it; null when too long to carry. */
 			key: readonly TableValue[] | null;
 			supervisorUserId: string;
 			reason: "withdrawn" | "released" | "gone" | "left";
-			/** The member whose save or call ended it; null when no member did (a leaving, the platform's or an agent's save). */
 			byUserId: string | null;
 			at: string;
 	  }
 	| {
-			/** The good will invoice of a month could not charge the company's card (20260930571000). Stripe tries again;
-			 * the line goes once it is paid. */
 			schema: "qorpera.member-notification.good-will-card-failed/v1";
-			/** YYYY-MM. */
 			month: string;
 			dueOre: number;
-			/** Stripe's invoice page, only on invoice.stripe.com. */
 			invoiceUrl: string | null;
-			/** The card is this member's. */
 			mine: boolean;
 	  }
 	| {
@@ -114,18 +92,10 @@ export interface WebMemberNotifications {
 	acknowledgeNotification(notificationId: string, signal?: AbortSignal): Promise<MemberNotification>;
 }
 
-/* Company spend, token and wake limits and the member pause are gone. Rows
- * written before that (a tripped limit, a pause or resume) can still be in a
- * member's list; they are skipped, never shown and never a failed read. Runtime
- * bundle v89 deletes those rows and stops writing them; remove this once it is
- * live. Each retired schema maps to the kinds it was written with. */
 const RETIRED = new Map([
 	["qorpera.member-notification.company-ceiling-tripped/v1", ["company_ceiling_tripped"]],
 	["qorpera.member-notification.company-execution-stop/v1", ["company_execution_paused", "company_execution_resumed"]],
 ]);
-/** A suspended routine's notice (20260920000000) carries no subject schema, and this band does
- * not show it: it is skipped, so it never empties the band. (A routine that waits for its member's
- * account is read: a ChatGPT plan's member is asked to turn on work while away.) */
 const UNSHOWN = new Set(["routine_suspended"]);
 
 const invalid = () => new Error("Company notices returned an invalid response.");
@@ -144,7 +114,6 @@ function integer(value: unknown, min = 0, max = Number.MAX_SAFE_INTEGER): number
 	if (typeof value !== "number" || !Number.isSafeInteger(value) || value < min || value > max) throw invalid();
 	return value;
 }
-/** A login's email as the cloud recorded it, or null: it is only shown, so one that can't be shown is left out. */
 function email(value: unknown): string | null {
 	if (
 		typeof value !== "string" ||
@@ -165,7 +134,6 @@ function date(value: unknown): string {
 		throw invalid();
 	return value;
 }
-/** A table row's typed key: at least one value, each text, a number, a yes/no, empty, or a list of text. */
 function keyValues(value: unknown): TableValue[] {
 	if (!Array.isArray(value) || value.length === 0 || value.length > 64) throw invalid();
 	return value.map((item: unknown) => {
@@ -175,8 +143,6 @@ function keyValues(value: unknown): TableValue[] {
 		throw invalid();
 	});
 }
-/** A retired record is skipped only when its envelope is otherwise sound; anything
- * else falls through to full validation and fails the read like any bad record. */
 function retired(value: unknown, profileId: string): boolean {
 	const v = noticeRecord(value);
 	if (
@@ -251,7 +217,6 @@ function notification(value: unknown, profileId: string): MemberNotification {
 			routineVersion: integer(s.routineVersion, 1),
 			staffAgentId: noticeUuid(s.staffAgentId),
 			payer,
-			// A member's login names its member; a company account none.
 			payerUserId: payer === "member" ? noticeUuid(s.payerUserId) : s.payerUserId === null ? null : invalidFlag(),
 			changedByUserId: s.changedByUserId === null ? null : noticeUuid(s.changedByUserId),
 			reason,
@@ -312,12 +277,6 @@ function notification(value: unknown, profileId: string): MemberNotification {
 	};
 }
 
-/** Public member RPC wire contracts: migrations 20260828019980 (list, acknowledge)
- * and 20260908000300 (machine capacity). A run that reaches its login's usage
- * limit stops on that login (20260928349910), so no sponsor hand-off notice
- * (20260828024000) is written any more. The cloud
- * alone enforces notification authority. The SDK supplies bounded transport; this
- * browser host validates display records only. */
 export function createWebMemberNotifications(
 	cloud: Cloud,
 	profileId: string,
@@ -327,76 +286,35 @@ export function createWebMemberNotifications(
 ): WebMemberNotifications {
 	noticeUuid(profileId);
 	noticeUuid(memberId);
-	const origin = new URL(cloud.config.projectUrl);
-	if (
-		origin.protocol !== "https:" ||
-		origin.username ||
-		origin.password ||
-		origin.pathname !== "/" ||
-		origin.search ||
-		origin.hash
-	)
-		throw new Error("Invalid cloud notices configuration.");
+	const origin = parseScopedCloudOrigin(
+		cloud.config.projectUrl,
+		() => new Error("Invalid cloud notices configuration."),
+	);
 	let observedNotifications = new Set<string>();
-	const rpc = (method: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> => {
-		const body = JSON.stringify(args);
-		return withScopedCloudDeadline(
-			[companySignal, signal],
-			async (deadline) => {
-				const check = () => {
-					deadline.throwIfAborted();
-					current();
-				};
-				check();
-				const { data, error } = await cloud.supabase.auth.getSession();
-				check();
-				if (
-					error ||
-					!data.session ||
-					data.session.user.id !== memberId ||
-					!/^[A-Za-z0-9._~-]{1,8192}$/.test(data.session.access_token)
-				)
-					throw new Error("Sign in again to read company notices.");
-				// No `cache` option: see cloud/native-subscription.ts (the CORS preflight).
-				const response = await fetch(`${origin.origin}/rest/v1/rpc/${method}`, {
-					method: "POST",
-					headers: {
-						authorization: `Bearer ${data.session.access_token}`,
-						apikey: cloud.config.publishableKey,
-						"content-type": "application/json",
-					},
-					body,
-					signal: deadline,
-					redirect: "error",
-					credentials: "omit",
-				});
-				cloud.noticeResponse?.(`${origin.origin}/rest/v1/rpc/${method}`, data.session.access_token, response);
-				try {
-					check();
-					if (response.status === 401 || response.status === 403)
-						throw new CloudRpcError(
-							method,
-							{ message: "You do not have permission to read this company's notices.", code: "42501" },
-							response.status,
-						);
-					if (response.status !== 200) throw new Error("Company notices response was unavailable.");
-					const value: unknown = JSON.parse(
-						new TextDecoder("utf-8", { fatal: true }).decode(
-							await readBoundedCloudResponse(response, 1024 * 1024, deadline),
-						),
+	const rpc = (method: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> =>
+		postScopedCloudRpc({
+			cloud,
+			origin,
+			memberId,
+			method,
+			args,
+			signals: [companySignal, signal],
+			timeoutMs: 10000,
+			checkCurrent: current,
+			authErrorMessage: "Sign in again to read company notices.",
+			onStatus: (response) => {
+				if (response.status === 401 || response.status === 403)
+					throw new CloudRpcError(
+						method,
+						{ message: "You do not have permission to read this company's notices.", code: "42501" },
+						response.status,
 					);
-					check();
-					return value;
-				} finally {
-					if (!response.body?.locked) void response.body?.cancel().catch(() => undefined);
-				}
+				throw new Error("Company notices response was unavailable.");
 			},
-			10000,
-		).catch((error: unknown) => {
+		}).catch((error: unknown) => {
 			if (error instanceof CloudRpcError && error.denied) throw error;
 			throw new Error("Company notices could not be confirmed.");
 		});
-	};
 	const confirm = <T>(value: T, signal?: AbortSignal): T => {
 		try {
 			companySignal.throwIfAborted();

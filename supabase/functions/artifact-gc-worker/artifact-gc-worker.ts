@@ -22,7 +22,7 @@ export interface CompanyObjectGcWorkerJob {
 }
 
 export interface CompanyObjectGcWorkerStore {
-	renewLease(job: CompanyObjectGcWorkerJob): Promise<void>;
+	renewLease?(job: CompanyObjectGcWorkerJob): Promise<void>;
 	complete(job: CompanyObjectGcWorkerJob): Promise<void>;
 	release(job: CompanyObjectGcWorkerJob): Promise<void>;
 }
@@ -222,32 +222,32 @@ export async function runCompanyObjectGcWorkerJob(
 ): Promise<CompanyObjectGcWorkerResult> {
 	if (!job) return { claimed: 0, completed: 0, failed: 0 };
 	try {
-		await store.renewLease(job);
 		await storage.remove(job.objects, job.leaseId);
 		await store.complete(job);
 		return { claimed: job.objects.length, completed: job.objects.length, failed: 0 };
 	} catch {
 		try {
 			await store.release(job);
-		} catch {
-			// The lease expires server-side; a later invocation can safely reclaim it.
+		} catch (releaseError) {
+			console.error(
+				`artifact-gc-worker: lease release failed (${releaseError instanceof Error ? releaseError.name : typeof releaseError})`,
+			);
 		}
 		return { claimed: job.objects.length, completed: 0, failed: job.objects.length };
 	}
 }
 
-/** A deleted company's Storage object that no catalog row names (company delete D5a): a credential
- * capsule, or the company's identity recovery prefix. */
 export interface CompanyStorageDeletion {
 	bucket: "qorpera-native-compute-capsules" | "qorpera-identity-recovery";
 	path: string;
 }
+
 export interface CompanyStorageDeletionStore {
-	/** Up to 100 object names directly under the prefix. */
 	list(bucket: CompanyStorageDeletion["bucket"], prefix: string): Promise<string[]>;
 	remove(bucket: CompanyStorageDeletion["bucket"], paths: string[]): Promise<void>;
 	complete(entry: CompanyStorageDeletion, error?: string): Promise<void>;
 }
+
 const CAPSULE_PATH = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.capsule$/;
 const RECOVERY_PREFIX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\/$/;
 const RECOVERY_OBJECT = /^[0-9a-f]{64}$/;
@@ -270,10 +270,6 @@ export function parseCompanyStorageDeletions(value: unknown): CompanyStorageDele
 	});
 }
 
-/** Removes each entry and completes it; a failure is recorded on its entry and it is offered again.
- * A recovery prefix is emptied in rounds of 100 and completed only once it lists nothing. A listed name
- * that is not a recovery object (a folder is listed with a trailing slash) stops that prefix before
- * anything more is removed, and the entry keeps failing until an operator looks. */
 export async function runCompanyStorageDeletions(
 	entries: readonly CompanyStorageDeletion[],
 	store: CompanyStorageDeletionStore,
@@ -319,12 +315,13 @@ export async function runCompanyStorageDeletions(
 			} catch (error) {
 				result.failed += 1;
 				try {
-					// At most 500 characters (code points, as SQL counts them), never a NUL.
 					const raw = error instanceof Error ? error.message : String(error);
 					const message = Array.from(raw.replaceAll("\u0000", "")).slice(0, 500).join("").trim();
 					await store.complete(entry, message || "Storage cleanup failed");
-				} catch {
-					// The lease expires server-side; a later invocation offers the entry again.
+				} catch (completeError) {
+					console.error(
+						`artifact-gc-worker: storage deletion completion failed (${completeError instanceof Error ? completeError.name : typeof completeError})`,
+					);
 				}
 			}
 		}
@@ -335,7 +332,6 @@ export async function runCompanyStorageDeletions(
 	return result;
 }
 
-/** One folder-v2 object the folder GC claim marked (C1D §9.6): NAS-backed, under this run's lease. */
 export interface FolderObjectGcClaim {
 	profileId: string;
 	sha256: string;
@@ -345,13 +341,11 @@ export interface FolderObjectGcClaim {
 
 export type FolderObjectGcOutcome = "removed" | "restored" | "stale";
 
-/** The folder phase's calls: its switch, the sweep and the claim (service-role RPCs), and the gateway's unlink lane
- * (DELETE /v1/folder-gc/<profileId>/<sha256> with the control token and the lease), which answers `busy` for its 503. */
 export interface FolderObjectGcStore {
 	enabled(): Promise<boolean>;
 	sweep(limit: number): Promise<number>;
 	claim(limit: number, leaseId: string): Promise<unknown>;
-	collect(object: FolderObjectGcClaim): Promise<FolderObjectGcOutcome | "busy">;
+	collect(object: FolderObjectGcClaim, signal?: AbortSignal): Promise<FolderObjectGcOutcome | "busy">;
 }
 
 export interface FolderObjectGcResult {
@@ -362,8 +356,6 @@ export interface FolderObjectGcResult {
 	restored: number;
 	stale: number;
 	failed: number;
-	/** The gateway's NAS lanes were busy, or the phase's time ran out: the rest of the claim waits for its marks to
-	 * expire. */
 	stopped: boolean;
 }
 
@@ -385,7 +377,6 @@ export function parseFolderObjectGcClaim(value: unknown, leaseId: string): Folde
 			throw new Error("Invalid folder object cleanup hash");
 		if (!Number.isSafeInteger(input.bytes) || (input.bytes as number) < 0 || (input.bytes as number) > 8 * 1024 * 1024)
 			throw new Error("Invalid folder object cleanup size");
-		// The claim marks NAS-backed rows only, each under the lease this run sent.
 		if (input.backend !== "nas-object-gateway" || input.leaseId !== leaseId)
 			throw new Error("Invalid folder object cleanup lease");
 		seen.add(`${profileId}/${sha256}`);
@@ -393,15 +384,14 @@ export function parseFolderObjectGcClaim(value: unknown, leaseId: string): Folde
 	});
 }
 
-/** The worker's folder phase (C1D §9.10), off until its switch is on: a small sweep of expired upload intents, a
- * small claim under a new lease, then the gateway's lane for each marked object, in order. A busy gateway (503) stops
- * the phase for this run, so GC never crowds out live traffic, and so does the phase's time budget, so a slow gateway
- * never leaves the worker's other phases without time; the marks not reached expire. Any other failure leaves that
- * object's mark to expire. A failed sweep or claim fails the phase; the caller keeps it apart from the other phases. */
 export async function runFolderObjectGc(
 	store: FolderObjectGcStore,
 	leaseId: string,
-	limits: { sweep: number; claim: number; budgetMs: number } = { sweep: 25, claim: 25, budgetMs: 60_000 },
+	limits: { sweep: number; claim: number; budgetMs: number; concurrency?: number } = {
+		sweep: 25,
+		claim: 25,
+		budgetMs: 60_000,
+	},
 	now: () => number = Date.now,
 ): Promise<FolderObjectGcResult> {
 	const deadline = now() + limits.budgetMs;
@@ -420,24 +410,56 @@ export async function runFolderObjectGc(
 	result.swept = await store.sweep(limits.sweep);
 	const objects = parseFolderObjectGcClaim(await store.claim(limits.claim, leaseId), leaseId);
 	result.claimed = objects.length;
-	for (const object of objects) {
-		if (now() >= deadline) {
-			result.stopped = true;
-			break;
+	const concurrency = Math.max(1, Math.min(Math.floor(limits.concurrency ?? 1), objects.length || 1));
+	if (concurrency === 1) {
+		for (const object of objects) {
+			if (now() >= deadline) {
+				result.stopped = true;
+				break;
+			}
+			let outcome: FolderObjectGcOutcome | "busy";
+			try {
+				outcome = await store.collect(object);
+			} catch {
+				result.failed += 1;
+				continue;
+			}
+			if (outcome === "busy") {
+				result.stopped = true;
+				break;
+			}
+			result[outcome] += 1;
 		}
-		let outcome: FolderObjectGcOutcome | "busy";
-		try {
-			outcome = await store.collect(object);
-		} catch {
-			result.failed += 1;
-			continue;
-		}
-		if (outcome === "busy") {
-			result.stopped = true;
-			break;
-		}
-		result[outcome] += 1;
+		return result;
 	}
+	const stopController = new AbortController();
+	let cursor = 0;
+	const worker = async (): Promise<void> => {
+		while (!result.stopped) {
+			if (now() >= deadline) {
+				result.stopped = true;
+				stopController.abort();
+				break;
+			}
+			const index = cursor;
+			if (index >= objects.length) break;
+			cursor += 1;
+			let outcome: FolderObjectGcOutcome | "busy";
+			try {
+				outcome = await store.collect(objects[index]!, stopController.signal);
+			} catch {
+				if (!stopController.signal.aborted) result.failed += 1;
+				continue;
+			}
+			if (outcome === "busy") {
+				result.stopped = true;
+				stopController.abort();
+				break;
+			}
+			result[outcome] += 1;
+		}
+	};
+	await Promise.all(Array.from({ length: concurrency }, () => worker()));
 	return result;
 }
 

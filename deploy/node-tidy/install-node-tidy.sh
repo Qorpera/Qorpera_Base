@@ -1,10 +1,7 @@
 #!/usr/bin/env bash
-# Installs the node tidy-up from a checkout of this folder: verifies every file against the pins below,
-# installs the node's config when given, runs a dry run (a refusal or an error stops the install), installs
-# the unit and timer, and enables the timer only with --enable-timer, after the dry run has been reviewed.
 set -euo pipefail
 
-EXPECTED_TOOL_SHA256="2265d88f0092dd4083e14a97b1b5f0448246d5168ca3a454f4991ab87377ad70"
+EXPECTED_TOOL_SHA256="85cfaffa3720cfceaa72d1deeab1b209c0fdee11498178003f3f3c6587465921"
 EXPECTED_UNIT_SHA256="288c8a10f2868b922864ed032283d0ef8c20eb1a5910fa0c9306f836c5676294"
 EXPECTED_TIMER_SHA256="7827685e6e78a16eeec690c23429b1ba778ca825de5521c570efea245dbe2aa4"
 SOURCE_ROOT=$(cd "$(dirname "$0")" && pwd)
