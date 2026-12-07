@@ -28,6 +28,8 @@
 		"check:pinned-deps": "node scripts/check-pinned-deps.mjs",
 		"check:ts-imports": "node scripts/check-ts-relative-imports.mjs",
 		"check:comments": "node scripts/check-comments.mjs",
+		"bench": "node scripts/bench-regressions.mjs",
+		"bench:check": "node scripts/bench-regressions.mjs --check",
 		"test": "npm run test:scripts && npm run test --workspaces --if-present",
 		"test:hosted-db": "node scripts/test-hosted-db.mjs",
 		"schema:dump": "node scripts/dump-live-schema.mjs",
