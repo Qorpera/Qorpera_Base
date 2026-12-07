@@ -55,13 +55,36 @@ describe("Settings Diagnostics view", () => {
 			view.el.querySelector<HTMLButtonElement>('.diagnostics-filter[data-filter="slow"]')!.click();
 			expect(view.el.querySelectorAll(".diagnostics-row")).toHaveLength(1);
 
-			view.el.querySelector<HTMLButtonElement>(".diagnostics-copy-id")!.click();
+			const copyBtn = view.el.querySelector<HTMLButtonElement>(".diagnostics-copy-id")!;
+			expect(copyBtn.getAttribute("aria-label")).toBe("Copy request ID 11223344556677889900aabbccddeeff");
+			copyBtn.click();
 			expect(writeText).toHaveBeenCalledWith("11223344556677889900aabbccddeeff");
+
+			recorder.record({
+				id: "edge-1",
+				traceId: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+				spanId: "1111111111111111",
+				service: "web",
+				name: "edge:member-company-gateway",
+				stage: "http",
+				startedAtMs: Date.now() - 500,
+				durationMs: 650,
+				status: "ok",
+				statusCode: 200,
+				attributes: { serverTraceId: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" },
+			});
+			view.render();
+			const serverCopyBtn = view.el.querySelector<HTMLButtonElement>(
+				'.diagnostics-row[data-trace-id="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"] .diagnostics-copy-id',
+			)!;
+			expect(serverCopyBtn.getAttribute("aria-label")).toBe("Copy server trace ID bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+			serverCopyBtn.click();
+			expect(writeText).toHaveBeenCalledWith("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
 
 			active.end({ status: "ok", statusCode: 200 });
 			await Promise.resolve();
 			view.el.querySelector<HTMLButtonElement>('.diagnostics-filter[data-filter="all"]')!.click();
-			expect(view.el.querySelectorAll(".diagnostics-row")).toHaveLength(3);
+			expect(view.el.querySelectorAll(".diagnostics-row")).toHaveLength(4);
 
 			const clearBtn = [...view.el.querySelectorAll<HTMLButtonElement>(".diagnostics-actions button")].at(-1)!;
 			clearBtn.click();

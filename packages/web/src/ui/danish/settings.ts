@@ -865,8 +865,8 @@ export const SETTINGS: Record<string, string> = {
 	"Try again in a moment.": "Prøv igen om et øjeblik.",
 	"The domain could not be added. Try again.": "Domænet kunne ikke tilføjes. Prøv igen.",
 	Diagnostics: "Diagnostik",
-	"Live request timings, slow operations, and W3C trace IDs for this session.":
-		"Live svartider, langsomme operationer og W3C-sporings-id'er for denne session.",
+	"Live browser request timings, slow operations, and request IDs for this session.":
+		"Live svartider, langsomme operationer og forespørgsels-id'er i browseren for denne session.",
 	Requests: "Forespørgsler",
 	Errors: "Fejl",
 	Slow: "Langsomme",
@@ -883,7 +883,8 @@ export const SETTINGS: Record<string, string> = {
 	"{ms} ms": "{ms} ms",
 	"Retries: {count}": "Genforsøg: {count}",
 	"Filter requests": "Filtrér forespørgsler",
-	"Copy trace ID {id}": "Kopiér sporings-id {id}",
+	"Copy server trace ID {id}": "Kopiér serversporings-id {id}",
+	"Copy request ID {id}": "Kopiér forespørgsels-id {id}",
 	"Sign in to update your phone number.": "Log ind for at opdatere dit telefonnummer.",
 	"Emergency phone numbers are not allowed.": "Nødnumre er ikke tilladt.",
 	"Enter a valid phone number with country code, such as +1 415 555 0199 or +45 12 34 56 78.":

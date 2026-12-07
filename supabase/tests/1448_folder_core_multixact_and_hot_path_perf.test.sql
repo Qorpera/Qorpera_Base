@@ -111,8 +111,8 @@ begin
 				'qorpera_wake_ancestry',
 				'qorpera_runtime_wake_policy_internal','qorpera_run_autonomous_authority',
 				'qorpera_folder_native_lease_current'
-			) and p.provolatile = 's') = 5,
-		'all 5 stable-marked hot functions must have provolatile = s'
+			) and p.provolatile = 'v') = 5,
+		'all 5 snapshot-sensitive hot functions must preserve provolatile = v'
 	);
 
 	for v_codepoint in 1 .. 127 loop

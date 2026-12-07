@@ -114,7 +114,7 @@ export class DiagnosticsView {
 			h(
 				"p",
 				{ class: "settings-lead" },
-				t("Live request timings, slow operations, and W3C trace IDs for this session."),
+				t("Live browser request timings, slow operations, and request IDs for this session."),
 			),
 			this.#summary,
 			this.#opsSection,
@@ -300,15 +300,22 @@ export class DiagnosticsView {
 					}
 				}
 				const copied = this.#copiedSpanId === span.id;
+				const serverTraceId =
+					typeof span.attributes?.serverTraceId === "string" && span.attributes.serverTraceId.length > 0
+						? span.attributes.serverTraceId
+						: undefined;
+				const displayId = serverTraceId ?? span.traceId;
 				const copyBtn = h(
 					"button",
 					{
 						type: "button",
 						class: "diagnostics-copy-id",
-						"aria-label": t("Copy trace ID {id}", { id: span.traceId }),
-						title: span.traceId,
+						"aria-label": serverTraceId
+							? t("Copy server trace ID {id}", { id: displayId })
+							: t("Copy request ID {id}", { id: displayId }),
+						title: displayId,
 						onclick: () => {
-							copyText(span.traceId);
+							copyText(displayId);
 							this.#copiedSpanId = span.id;
 							this.render();
 							clearTimeout(this.#copyResetTimer);
@@ -318,11 +325,11 @@ export class DiagnosticsView {
 							}, 1500);
 						},
 					},
-					copied ? t("Copied") : shortTraceId(span.traceId),
+					copied ? t("Copied") : shortTraceId(displayId),
 				);
 				return h(
 					"div",
-					{ class: `diagnostics-row is-${statusTone}`, "data-trace-id": span.traceId },
+					{ class: `diagnostics-row is-${statusTone}`, "data-trace-id": displayId },
 					h(
 						"div",
 						{ class: "diagnostics-row-head" },

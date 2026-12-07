@@ -13,7 +13,7 @@ do $$ begin
 end $$;
 
 create temporary table fc_perf_before as
-select p.oid, to_jsonb(p) - array['prosrc','prolang','provolatile','probin'] as fields
+select p.oid, to_jsonb(p) - array['prosrc','prolang','probin'] as fields
 from pg_proc as p
 where p.pronamespace = 'public'::regnamespace
 	and p.oid in (
@@ -996,10 +996,6 @@ begin
 	);
 end $$;
 
-alter function public.qorpera_company_path_principal_allowed(
-	uuid, public.qorpera_company_path_resources, text, uuid, text
-) stable;
-
 create or replace function public.qorpera_run_allows_reasoning_effort(
 	p_manifest jsonb, p_run public.qorpera_execution_runs
 )
@@ -1022,7 +1018,7 @@ end $$;
 create or replace function public.qorpera_run_autonomous_authority(p_run public.qorpera_execution_runs)
 returns boolean
 language plpgsql
-stable security definer
+security definer
 set search_path = ''
 as $$
 declare v_sponsor public.qorpera_execution_sponsor_versions%rowtype;
@@ -1109,7 +1105,7 @@ create or replace function public.qorpera_folder_native_lease_current(
 )
 returns jsonb
 language plpgsql
-stable security definer
+security definer
 set search_path = ''
 as $$
 declare
@@ -1936,7 +1932,7 @@ end $$;
 create or replace function public.qorpera_wake_ancestry(p_parent_run uuid, p_actor_staff uuid, p_recipient uuid, p_root uuid)
 returns jsonb
 language plpgsql
-stable security definer
+security definer
 set search_path = ''
 as $$
 declare v_parent public.qorpera_wake_occurrences%rowtype; v_agents uuid[] := '{}'; v_root uuid := p_root;
@@ -1964,7 +1960,7 @@ end $$;
 create or replace function public.qorpera_runtime_wake_policy_internal(p_run_id uuid)
 returns jsonb
 language plpgsql
-stable security definer
+security definer
 set search_path = ''
 as $$
 declare v_wake public.qorpera_wake_occurrences%rowtype; v_run public.qorpera_execution_runs%rowtype;
@@ -3642,7 +3638,7 @@ begin
 	select string_agg(p.oid::regprocedure::text, ', ') into v_bad
 	from fc_perf_before b
 	join pg_proc p on p.oid = b.oid
-	where (to_jsonb(p) - array['prosrc','prolang','provolatile','probin']) is distinct from b.fields;
+	where (to_jsonb(p) - array['prosrc','prolang','probin']) is distinct from b.fields;
 	if v_bad is not null then
 		raise exception '20260930963000 changed function metadata for: %', v_bad;
 	end if;

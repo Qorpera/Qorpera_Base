@@ -616,9 +616,9 @@ create function pg_temp.waits_at(p_waiter text, p_table regclass) returns boolea
 	select exists (select 1 from pg_locks where pid = current_setting('qorpera_test.pid_' || p_waiter)::integer
 		and locktype = 'tuple' and relation = p_table)
 $$;
--- A command view's save past its anchor step: it holds the command table's ROW SHARE, which only the anchor's FOR SHARE
--- takes, and waits at no row it did not lock before. The next row it locks is the clock's, which it holds KEY SHARE
--- already through its foreign keys: it waits there for the holder's transaction, with no tuple lock.
+-- WHY: A command view's save past its anchor step holds ROW SHARE on the command table and waits at
+-- no row except qorpera_folder_clocks (since folder FKs now reference qorpera_folder_roots, the
+-- waiter takes a tuple lock directly on qorpera_folder_clocks while waiting for the holder).
 create function pg_temp.past_anchor(p_waiter text) returns boolean language sql as $$
 	select exists (select 1 from pg_locks where pid = current_setting('qorpera_test.pid_' || p_waiter)::integer and granted
 			and locktype = 'relation' and relation = 'public.qorpera_runtime_office_shell_commands'::regclass and mode = 'RowShareLock')

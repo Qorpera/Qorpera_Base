@@ -190,8 +190,8 @@ it("wipes the displaced warm root and spares when concurrent runs complete", asy
 	await writeFile(join(identity, "codex", "auth.json"), '{"access_token":"synthetic-original"}', { mode: 0o600 });
 	const sealed = await sealNativeCredentialCapsule(identity, key, capsuleId);
 	const computeIdentityId = randomUUID();
-	const seenRoots: string[] = [];
-	const releaseRun: Array<() => void> = [];
+	const rootByRun = new Map<string, string>();
+	const releaseByRun = new Map<string, () => void>();
 	const disposeSpares = vi.fn(async (_identityRoot: string) => undefined);
 	const prepareSpare = vi.fn<(identityRoot: string, idleMs: number) => void>();
 	const host = new NativeProviderHost({
@@ -217,10 +217,10 @@ it("wipes the displaced warm root and spares when concurrent runs complete", asy
 			},
 		},
 		cloudRuntime: {
-			execute: async (_request, identityRoot) => {
-				seenRoots.push(identityRoot);
+			execute: async (request, identityRoot) => {
+				rootByRun.set(request.authority.runId, identityRoot);
 				await new Promise<void>((resolve) => {
-					releaseRun.push(resolve);
+					releaseByRun.set(request.authority.runId, resolve);
 				});
 				return { providerSessionId: "concurrent", delivery: { messageCount: 1, finalMessageId: randomUUID() } };
 			},
@@ -256,21 +256,24 @@ it("wipes the displaced warm root and spares when concurrent runs complete", asy
 			payload: null,
 		},
 	});
-	const firstRun = host.execute(makeRequest());
-	const secondRun = host.execute(makeRequest());
-	await vi.waitFor(() => expect(releaseRun).toHaveLength(2));
-	const [firstRoot, secondRoot] = seenRoots;
+	const firstReq = makeRequest();
+	const secondReq = makeRequest();
+	const firstRun = host.execute(firstReq);
+	const secondRun = host.execute(secondReq);
+	await vi.waitFor(() => expect(releaseByRun.size).toBe(2));
+	const firstRoot = rootByRun.get(firstReq.authority.runId)!;
+	const secondRoot = rootByRun.get(secondReq.authority.runId)!;
 	expect(firstRoot).not.toBe(secondRoot);
-	releaseRun[0]!();
+	releaseByRun.get(firstReq.authority.runId)!();
 	await firstRun;
-	expect(await exists(firstRoot!)).toBe(true);
-	releaseRun[1]!();
+	expect(await exists(firstRoot)).toBe(true);
+	releaseByRun.get(secondReq.authority.runId)!();
 	await secondRun;
-	expect(await exists(firstRoot!)).toBe(false);
+	expect(await exists(firstRoot)).toBe(false);
 	expect(disposeSpares).toHaveBeenCalledWith(firstRoot);
-	expect(await exists(secondRoot!)).toBe(true);
+	expect(await exists(secondRoot)).toBe(true);
 	await host.releaseWarm();
-	expect(await exists(secondRoot!)).toBe(false);
+	expect(await exists(secondRoot)).toBe(false);
 	expect(disposeSpares).toHaveBeenCalledWith(secondRoot);
 });
 
