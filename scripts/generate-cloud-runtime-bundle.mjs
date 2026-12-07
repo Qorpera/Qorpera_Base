@@ -129,6 +129,11 @@ const activationRequires = Object.freeze([
 		"to_regprocedure('public.qorpera_native_surface_configure_runtime(uuid,uuid,text,uuid,uuid,text,text[],text[],jsonb,text,boolean,boolean)') is not null",
 	],
 	[
+		"20260930960000_surface_direct_apply_and_history",
+		"#2581 (direct-apply simple interfaces and version history): bundle 304 pairs with qorpera_surface_revisions",
+		"to_regclass('public.qorpera_surface_revisions') is not null",
+	],
+	[
 		"20260930963000_folder_core_multixact_and_hot_path_perf",
 		"#2596 (folder-core MultiXact elimination and hot-path SQL perf): bundle 304 pairs with qorpera_folder_roots",
 		"to_regclass('public.qorpera_folder_roots') is not null",
