@@ -150,7 +150,7 @@ describe("geminiFunctionDeclarations schema conversion", () => {
 						additionalProperties: false,
 						required: ["surface", "title", "payload"],
 						properties: {
-							surface: { type: "string", enum: ["question", "secret", "takeover", "draft"] },
+							surface: { type: "string", enum: ["question", "secret", "takeover", "draft", "github_autosync"] },
 							title: { type: "string" },
 							payload: CLOUD_ASK_MEMBER_PAYLOAD_SCHEMA,
 						},
@@ -316,12 +316,13 @@ describe("geminiFunctionDeclarations schema conversion", () => {
 		}
 
 		const askPayload = byName.get("ask_member")?.parameters?.properties?.payload;
-		expect(askPayload?.anyOf).toHaveLength(4);
+		expect(askPayload?.anyOf).toHaveLength(5);
 		expect(askPayload?.anyOf?.[0]?.properties).toHaveProperty("options");
 		expect(askPayload?.anyOf?.[0]?.required).toEqual(["options"]);
 		expect(askPayload?.anyOf?.[1]?.properties).toHaveProperty("purpose");
 		expect(askPayload?.anyOf?.[2]?.properties).toHaveProperty("instruction");
 		expect(askPayload?.anyOf?.[3]?.properties).toHaveProperty("from");
+		expect(askPayload?.anyOf?.[4]?.properties).toHaveProperty("note");
 
 		const trigger = byName.get("manage_routine")?.parameters?.properties?.trigger;
 		expect(trigger?.anyOf).toHaveLength(3);

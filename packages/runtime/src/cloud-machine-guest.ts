@@ -796,7 +796,8 @@ async function machineWork(ports: MachineGuestPorts, bootId: string): Promise<{ 
 				if (u !== undefined) relays.set(cmd, u);
 				return;
 			}
-			ioBytes += idleRuleProcessIoBytes(await systemFile(ports, `/proc/${pid}/io`).catch(() => ""));
+			const b = idleRuleProcessIoBytes(await systemFile(ports, `/proc/${pid}/io`).catch(() => ""));
+			ioBytes += b;
 		});
 	}
 	const relayed = await relayUsec(ports, bootId, relays).catch(() => 0);

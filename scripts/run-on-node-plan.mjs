@@ -620,7 +620,7 @@ export function planScript(steps, { cores = null, stepWorkers = true, failFast =
 		`seconds=(${steps.map(() => 0).join(" ")})`,
 		`began=(${steps.map(() => 0).join(" ")})`,
 		...indexed.flatMap(({ step, i }) => [
-			...(step.alone?.length ? [`alone_${i}() ( ${step.parallelAlone ? parallelCommands(step.alone) : step.alone.join(" && ")} )`] : []),
+			...(step.alone?.length ? [`alone_${i}() { ${step.parallelAlone ? parallelCommands(step.alone) : step.alone.join(" && ")}; }`] : []),
 			...(step.commands.length ? [`rest_${i}() ( ${narrow(step, stepWorkers)}; ${step.commands.join(" && ")} )`] : []),
 		]),
 		'report() { echo "== changed: ${names[$1]}"; [ -e "$out/$1.log" ] && cat "$out/$1.log"; if [ "${code[$1]}" = 0 ]; then echo "== changed: ${names[$1]} passed in ${seconds[$1]} s"; else echo "== changed: ${names[$1]} FAILED after ${seconds[$1]} s"; failed="$failed ${names[$1]}"; fi; }',

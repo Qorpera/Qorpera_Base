@@ -340,8 +340,9 @@ export class SurfaceLayoutView {
 		const read = text === undefined ? undefined : readSurfaceLayout(text);
 		const own = read && "layout" in read ? read.layout : undefined;
 		const layout: SurfaceLayoutRead = own ?? starterSurfaceLayout(input.starter);
+		const currentTab = layout.tabs.find((tab) => tab.id === input.tab) ?? layout.tabs[0]!;
 		const asked = new Set<string>();
-		this.#whys.begin(input.tab);
+		this.#whys.begin(currentTab.id);
 		const ctx = createBlockContext({
 			surface: input.surface,
 			files: input.files,
@@ -399,7 +400,6 @@ export class SurfaceLayoutView {
 				}
 			});
 		}
-		const currentTab = layout.tabs.find((tab) => tab.id === input.tab) ?? layout.tabs[0]!;
 		const currentNodes = this.#prepareTab(currentTab, ctx, input, claimed, stageKeys);
 		this.#stages.keep(layoutStageKeys);
 		this.#stages.pauseExcept(stageKeys);

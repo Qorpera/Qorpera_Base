@@ -489,6 +489,7 @@ export class SurfaceLibraries {
 			});
 			known.set(key, model);
 		}
+		this.#kickers.set(model, block.heading ? ctx.words(block.heading) : t("Research"));
 		return model;
 	}
 

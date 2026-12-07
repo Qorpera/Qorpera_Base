@@ -81,6 +81,7 @@ describe("Slice 21 Batch 5 fixes", () => {
 		);
 		await store.load();
 		await store.openSurface(surface.slug);
+		store.openDrawer(surface.id, activeSession.id);
 		store.setMode("preview");
 
 		const life = new AbortController();
