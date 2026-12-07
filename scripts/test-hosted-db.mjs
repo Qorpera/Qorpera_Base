@@ -346,6 +346,7 @@ export const HOSTED_DB_SCRIPTS = [
 	"scripts/test-company-machine-v2-retire.mjs",
 	"scripts/test-folder-core-acceptance.mjs",
 	"scripts/test-folder-key.mjs",
+	"scripts/test-rpc-contracts-live.mjs",
 ];
 
 const OWN_SERVER_SCRIPTS = new Set([

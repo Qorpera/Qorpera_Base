@@ -123,6 +123,7 @@ export const STEPS = [
 			"npm run check:wire-helpers",
 			"npm run check:migration-settings",
 			"npm run check:connector-catalog",
+			"npm run check:contracts",
 			"npm run check:runtime-bundle:release-train",
 		],
 		readOnlyAlone: true,

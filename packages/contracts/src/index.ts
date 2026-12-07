@@ -11,6 +11,16 @@ export * from "./company-computer-native-endpoint.ts";
 export * from "./env-allowlist.ts";
 export * from "./folder-key.ts";
 export * from "./idle-rule.ts";
+export type {
+	KnownRpcName,
+	RpcArgName,
+	RpcArgsFor,
+	RpcCatalogEntry,
+	RpcOptionalArgs,
+	RpcOverloadSpec,
+	RpcRequiredArgs,
+} from "./rpc-catalog.generated.ts";
+export * from "./schema.ts";
 export * from "./surface-chart.ts";
 export * from "./surface-colors.ts";
 export * from "./surface-economics.ts";

@@ -1,3 +1,5 @@
+import type { KnownRpcName } from "@qorpera/contracts";
+
 export interface CloudCompanyPathRpcSpec {
 	readonly hostBudget: "standard" | "long" | null;
 	readonly folder?: true;
@@ -139,6 +141,6 @@ export const CLOUD_COMPANY_PATH_RPC_MANIFEST = {
 	qorpera_native_list_company_interfaces: STANDARD,
 	qorpera_native_surface_complete_turn: STANDARD,
 	qorpera_native_surface_renew_lease: STANDARD,
-} as const satisfies Record<string, CloudCompanyPathRpcSpec>;
+} as const satisfies Partial<Record<KnownRpcName, CloudCompanyPathRpcSpec>>;
 
 export type CloudCompanyPathRpc = keyof typeof CLOUD_COMPANY_PATH_RPC_MANIFEST;
