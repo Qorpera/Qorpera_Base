@@ -16,6 +16,7 @@ import { CLAUDE_PICTURE_NOTE } from "./cloud-claude-picture-command.ts";
 import { cloudHomeRefusalWords } from "./cloud-codex-home.ts";
 import { CloudHomeChannelRefused } from "./cloud-home-channel.ts";
 import type { ModelLoginRunBinding } from "./cloud-model-login-vault.ts";
+import type { CloudRuntimeObservability, CloudRuntimeObservationSpan } from "./cloud-runtime-observability.ts";
 import { type CloudRuntimeClaudeChoice, isCloudRuntimeClaudeChoice } from "./cloud-runtime-policy.ts";
 import { type ClaudeLoginRunClient, openClaudeLoginForRun } from "./cloud-secret-broker-http.ts";
 import { CloudSecretBrokerBusyError } from "./cloud-vault-database-failure.ts";
@@ -110,15 +111,41 @@ export function claudeWorkerPrompt(brief: ClaudeWorkerBrief): string {
 // ---------------------------------------------------------------------------------------------------------------------
 // What comes back: the stream
 
-/** One tool call of Claude Code's, as the run's work log keeps it. */
 export interface ClaudeWorkerStep {
 	readonly id: string;
-	/** Claude Code's tool name (Bash, Read, ...). */
 	readonly tool: string;
-	/** A path, or the command's first line; bounded. */
 	readonly what: string;
 	readonly ok: boolean;
 	readonly ms: number;
+	readonly parentToolUseId?: string;
+	readonly depth?: number;
+}
+
+export interface ClaudeWorkerTokenUsage {
+	readonly inputTokens: number;
+	readonly outputTokens: number;
+	readonly cachedInputTokens: number;
+	readonly cacheWriteInputTokens: number;
+	readonly totalTokens: number;
+}
+
+export interface ClaudeWorkerTelemetry {
+	readonly model: string | null;
+	readonly tokens: ClaudeWorkerTokenUsage;
+	readonly totalCostUsd: number | null;
+	readonly durationMs: number | null;
+	readonly durationApiMs: number | null;
+	readonly turns: number;
+	readonly toolCalls: number;
+	readonly subagentCalls: number;
+	readonly maxSubagentDepth: number;
+	readonly permissionDenials: number;
+	readonly stepHighlights: readonly {
+		readonly tool: string;
+		readonly ok: boolean;
+		readonly ms: number;
+		readonly depth?: number;
+	}[];
 }
 
 /** At most this many tool calls are kept as steps (a run past it keeps working; its later calls are counted only). */
@@ -173,30 +200,52 @@ const LIMIT = /usage limit|hit your limit|limit reached|limit will reset|resets?
 const SIGNED_OUT =
 	/oauth (token|session) (has )?expired|failed to authenticate|invalid api key|authentication[_ ](error|failed)|please run \/login|not logged in|credentials? (are|is) invalid|token (was )?revoked/i;
 
-/** The final `result` line. */
 export interface ClaudeWorkerResult {
 	readonly subtype: string;
 	readonly isError: boolean;
 	readonly text: string;
 	readonly turns: number | null;
+	readonly totalCostUsd?: number | null;
+	readonly durationMs?: number | null;
+	readonly durationApiMs?: number | null;
+	readonly permissionDenials?: number;
+	readonly usage?: ClaudeWorkerTokenUsage;
 }
 
-/**
- * Reads Claude Code's `--output-format stream-json --verbose` lines: its init line (session, model, tools), each tool
- * use and its result as one step, a message that says the plan's limit is reached or the sign-in failed, and the final
- * result. Anything else is passed over; a line that is not JSON is ignored.
- */
+function parseClaudeUsageObject(value: unknown): ClaudeWorkerTokenUsage | null {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+	const rec = value as Record<string, unknown>;
+	const num = (v: unknown): number => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.round(v) : 0);
+	const inputTokens = num(rec.input_tokens);
+	const outputTokens = num(rec.output_tokens);
+	const cachedInputTokens = num(rec.cache_read_input_tokens);
+	const cacheWriteInputTokens = num(rec.cache_creation_input_tokens);
+	if (inputTokens === 0 && outputTokens === 0 && cachedInputTokens === 0 && cacheWriteInputTokens === 0) return null;
+	return {
+		inputTokens,
+		outputTokens,
+		cachedInputTokens,
+		cacheWriteInputTokens,
+		totalTokens: inputTokens + outputTokens + cachedInputTokens + cacheWriteInputTokens,
+	};
+}
+
 export class ClaudeWorkerStream {
 	readonly #now: () => number;
-	readonly #open = new Map<string, { tool: string; what: string; at: number }>();
+	readonly #open = new Map<
+		string,
+		{ tool: string; what: string; at: number; parentToolUseId: string | null; depth: number }
+	>();
+	readonly #toolDepth = new Map<string, number>();
+	readonly #messageUsage = new Map<string, ClaudeWorkerTokenUsage>();
+	#anonymousMessageSeq = 0;
 	readonly steps: ClaudeWorkerStep[] = [];
-	/** Tool calls past CLAUDE_WORKER_MAX_STEPS. */
 	uncounted = 0;
+	subagentCalls = 0;
+	maxSubagentDepth = 0;
 	init: { readonly sessionId: string; readonly model: string; readonly tools: readonly string[] } | null = null;
 	result: ClaudeWorkerResult | null = null;
-	/** Claude Code said its plan's limit is reached, in these words; and whether it used a tool after that. */
 	limit: { readonly words: string; toolsAfter: number } | null = null;
-	/** Claude Code said its sign-in failed. */
 	signedOut = false;
 	beforeInit = false;
 	usage: ClaudeLoginUsage | null = null;
@@ -205,7 +254,49 @@ export class ClaudeWorkerStream {
 		this.#now = now;
 	}
 
-	/** One line; returns the steps it finished. */
+	get tokenUsage(): ClaudeWorkerTokenUsage {
+		if (this.result?.usage) return this.result.usage;
+		let inputTokens = 0;
+		let outputTokens = 0;
+		let cachedInputTokens = 0;
+		let cacheWriteInputTokens = 0;
+		for (const item of this.#messageUsage.values()) {
+			inputTokens += item.inputTokens;
+			outputTokens += item.outputTokens;
+			cachedInputTokens += item.cachedInputTokens;
+			cacheWriteInputTokens += item.cacheWriteInputTokens;
+		}
+		return {
+			inputTokens,
+			outputTokens,
+			cachedInputTokens,
+			cacheWriteInputTokens,
+			totalTokens: inputTokens + outputTokens + cachedInputTokens + cacheWriteInputTokens,
+		};
+	}
+
+	telemetry(): ClaudeWorkerTelemetry {
+		const tokens = this.tokenUsage;
+		return {
+			model: this.init?.model || null,
+			tokens,
+			totalCostUsd: this.result?.totalCostUsd ?? null,
+			durationMs: this.result?.durationMs ?? null,
+			durationApiMs: this.result?.durationApiMs ?? null,
+			turns: this.result?.turns ?? this.#messageUsage.size,
+			toolCalls: this.steps.length + this.uncounted,
+			subagentCalls: this.subagentCalls,
+			maxSubagentDepth: this.maxSubagentDepth,
+			permissionDenials: this.result?.permissionDenials ?? 0,
+			stepHighlights: this.steps.slice(-64).map((step) => ({
+				tool: step.tool,
+				ok: step.ok,
+				ms: step.ms,
+				...(step.depth && step.depth > 0 ? { depth: step.depth } : {}),
+			})),
+		};
+	}
+
 	push(line: string): ClaudeWorkerStep[] {
 		let event: Record<string, unknown>;
 		try {
@@ -232,14 +323,23 @@ export class ClaudeWorkerStream {
 		const message = (event.message ?? {}) as Record<string, unknown>;
 		const content = Array.isArray(message.content) ? (message.content as Record<string, unknown>[]) : [];
 		if (event.type === "assistant") {
+			const parsedUsage = parseClaudeUsageObject(message.usage);
+			if (parsedUsage) {
+				const messageKey =
+					typeof message.id === "string" && message.id ? message.id : `anon:${++this.#anonymousMessageSeq}`;
+				this.#messageUsage.set(messageKey, parsedUsage);
+				while (this.#messageUsage.size > MAX_OPEN_TOOL_CALLS) {
+					this.#messageUsage.delete(this.#messageUsage.keys().next().value as string);
+				}
+			}
+			const parentToolUseId =
+				typeof event.parent_tool_use_id === "string" && event.parent_tool_use_id ? event.parent_tool_use_id : null;
+			const depth = parentToolUseId ? Math.min(16, (this.#toolDepth.get(parentToolUseId) ?? 0) + 1) : 0;
+			if (depth > this.maxSubagentDepth) this.maxSubagentDepth = depth;
 			const said = content
 				.filter((block) => block?.type === "text" && typeof block.text === "string")
 				.map((block) => block.text as string)
 				.join(" ");
-			// Only Claude Code's own error mark says so (2.1.325, against a stub answering 429 and 401: its synthetic message
-			// has `error: "rate_limit"` with "You've hit your 5-hour limit · resets …", or `error: "authentication_failed"`
-			// with "Failed to authenticate: …"). What it writes in its work, "rate limit" or "not logged in" among it, is
-			// never read as either.
 			if (event.error === "rate_limit")
 				this.limit ??= { words: limitWords(said || "Claude Code's plan limit is reached"), toolsAfter: 0 };
 			if (event.error === "authentication_failed") this.signedOut = true;
@@ -247,8 +347,22 @@ export class ClaudeWorkerStream {
 				if (block?.type !== "tool_use" || typeof block.id !== "string") continue;
 				if (this.init === null) this.beforeInit = true;
 				const tool = typeof block.name === "string" ? block.name : "unknown";
-				this.#open.set(block.id, { tool, what: stepWhat(tool, block.input), at: this.#now() });
+				if (tool === "Task" || tool === "Agent") {
+					this.subagentCalls++;
+					if (depth + 1 > this.maxSubagentDepth) this.maxSubagentDepth = Math.min(16, depth + 1);
+				}
+				this.#open.set(block.id, {
+					tool,
+					what: stepWhat(tool, block.input),
+					at: this.#now(),
+					parentToolUseId,
+					depth,
+				});
+				this.#toolDepth.set(block.id, depth);
 				while (this.#open.size > MAX_OPEN_TOOL_CALLS) this.#open.delete(this.#open.keys().next().value as string);
+				while (this.#toolDepth.size > MAX_OPEN_TOOL_CALLS * 2) {
+					this.#toolDepth.delete(this.#toolDepth.keys().next().value as string);
+				}
 				if (this.limit) this.limit.toolsAfter++;
 			}
 			return [];
@@ -261,12 +375,15 @@ export class ClaudeWorkerStream {
 				const open = this.#open.get(block.tool_use_id);
 				if (!open) continue;
 				this.#open.delete(block.tool_use_id);
-				const step = {
+				const step: ClaudeWorkerStep = {
 					id: block.tool_use_id,
 					tool: open.tool,
 					what: open.what,
 					ok: block.is_error !== true,
 					ms: Math.max(0, Math.round(this.#now() - open.at)),
+					...(open.depth > 0 && open.parentToolUseId
+						? { parentToolUseId: open.parentToolUseId, depth: open.depth }
+						: {}),
 				};
 				if (this.steps.length < CLAUDE_WORKER_MAX_STEPS) {
 					this.steps.push(step);
@@ -277,13 +394,41 @@ export class ClaudeWorkerStream {
 		}
 		if (event.type === "result" && this.result === null) {
 			const text = typeof event.result === "string" ? event.result : "";
+			const usage = parseClaudeUsageObject(event.usage);
+			const totalCostUsd =
+				typeof event.total_cost_usd === "number" &&
+				Number.isFinite(event.total_cost_usd) &&
+				event.total_cost_usd >= 0
+					? event.total_cost_usd
+					: undefined;
+			const durationMs =
+				typeof event.duration_ms === "number" && Number.isFinite(event.duration_ms) && event.duration_ms >= 0
+					? Math.round(event.duration_ms)
+					: undefined;
+			const durationApiMs =
+				typeof event.duration_api_ms === "number" &&
+				Number.isFinite(event.duration_api_ms) &&
+				event.duration_api_ms >= 0
+					? Math.round(event.duration_api_ms)
+					: undefined;
+			const permissionDenials = Array.isArray(event.permission_denials)
+				? event.permission_denials.length
+				: typeof event.permission_denials === "number" &&
+						Number.isSafeInteger(event.permission_denials) &&
+						event.permission_denials >= 0
+					? event.permission_denials
+					: undefined;
 			this.result = {
 				subtype: typeof event.subtype === "string" ? event.subtype : "",
 				isError: event.is_error === true || event.subtype !== "success",
 				text,
 				turns: typeof event.num_turns === "number" ? event.num_turns : null,
+				...(totalCostUsd !== undefined ? { totalCostUsd } : {}),
+				...(durationMs !== undefined ? { durationMs } : {}),
+				...(durationApiMs !== undefined ? { durationApiMs } : {}),
+				...(permissionDenials !== undefined ? { permissionDenials } : {}),
+				...(usage ? { usage } : {}),
 			};
-			// An error result's own status (Claude Code's `api_error_status`), and only then its words.
 			if (this.result.isError && (event.api_error_status === 429 || (text && LIMIT.test(text))))
 				this.limit ??= { words: limitWords(text || "Claude Code's plan limit is reached"), toolsAfter: 0 };
 			if (this.result.isError && (event.api_error_status === 401 || (text && SIGNED_OUT.test(text))))
@@ -466,6 +611,8 @@ export interface ClaudeWorkerRunOptions {
 	/** Each step as it finishes, for the run's work log. Never throws back into the run. */
 	readonly step?: (step: ClaudeWorkerStep | { readonly start: { model: string; sessionId: string } }) => void;
 	readonly usage?: (usage: ClaudeLoginUsage) => void;
+	readonly observability?: CloudRuntimeObservability;
+	readonly onTelemetry?: (telemetry: ClaudeWorkerTelemetry) => void;
 	readonly signal: AbortSignal;
 	readonly refreshMs?: number;
 	readonly busyRetryMs?: number;
@@ -590,11 +737,16 @@ export async function runClaudeWorker(options: ClaudeWorkerRunOptions): Promise<
 			let toolsWrong = false;
 			let overflowed = false;
 			let completed = false;
+			const turnSpan: CloudRuntimeObservationSpan | undefined = options.observability?.start("model_turn");
 			try {
 				for await (const line of box.lines) {
 					const hadInit = stream.init !== null;
 					const usage = stream.usage;
-					for (const step of stream.push(line)) options.step?.(step);
+					for (const step of stream.push(line)) {
+						options.step?.(step);
+						const toolOp = step.tool === "Task" || step.tool === "Agent" ? "subagent_run" : "claude_code_tool";
+						turnSpan?.child(toolOp).finish(step.ok ? "succeeded" : "failed");
+					}
 					if (stream.usage && stream.usage !== usage) options.usage?.(stream.usage);
 					if (stream.beforeInit) {
 						toolsWrong = true;
@@ -611,6 +763,16 @@ export async function runClaudeWorker(options: ClaudeWorkerRunOptions): Promise<
 				overflowed = box.overflowed?.() === true;
 				if (!toolsWrong && !overflowed) completed = true;
 			} finally {
+				const telemetry = stream.telemetry();
+				const succeeded = !toolsWrong && !overflowed && Boolean(stream.result && !stream.result.isError);
+				turnSpan?.finish(signal.aborted ? "cancelled" : succeeded ? "succeeded" : "failed", {
+					inputTokens: telemetry.tokens.inputTokens,
+					outputTokens: telemetry.tokens.outputTokens,
+					cachedInputTokens: telemetry.tokens.cachedInputTokens,
+					cacheWriteInputTokens: telemetry.tokens.cacheWriteInputTokens,
+					totalTokens: telemetry.tokens.totalTokens,
+				});
+				options.onTelemetry?.(telemetry);
 				watching.abort();
 				if (toolsWrong || !completed) {
 					await box.close().catch(() => undefined);

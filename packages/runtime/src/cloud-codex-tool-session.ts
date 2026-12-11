@@ -18,6 +18,7 @@ import {
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
+import { performance } from "node:perf_hooks";
 import { StringDecoder } from "node:string_decoder";
 import type { JsonValue } from "@qorpera/contracts";
 import { withAbortScopes } from "./abort-scope.ts";
@@ -709,6 +710,8 @@ class CodexBoundaryRpc {
 		{ span?: CloudRuntimeObservationSpan; contextRecorded: boolean; finished: boolean }
 	>();
 	#turnObservation?: CloudRuntimeObservationSpan;
+	#modelRequestStartedAt?: number;
+	readonly #webSearchSpans = new Map<string, CloudRuntimeObservationSpan>();
 	#usageTotal?: Record<string, unknown>;
 	#earlierTurns = 0;
 	#turnUsageBase?: Record<string, unknown>;
@@ -887,6 +890,15 @@ class CodexBoundaryRpc {
 		if (this.#closed || !this.#threadId || !this.#finished || this.#startingTurn || this.#activeCalls > 0)
 			throw new Error("Native boundary turn binding failed");
 		for (const callId of this.#compositions.keys()) this.#finishComposition(callId, "unconfirmed");
+		this.#modelRequestStartedAt = undefined;
+		for (const span of this.#webSearchSpans.values()) {
+			try {
+				span.finish("unconfirmed");
+			} catch {
+				void 0;
+			}
+		}
+		this.#webSearchSpans.clear();
 		try {
 			this.#turnObservation?.finish("succeeded");
 		} catch {
@@ -937,6 +949,15 @@ class CodexBoundaryRpc {
 		const failureStatus = category === "cancelled" ? "cancelled" : "failed";
 		for (const callId of this.#compositions.keys())
 			this.#finishComposition(callId, succeeded ? "unconfirmed" : failureStatus);
+		this.#modelRequestStartedAt = undefined;
+		for (const span of this.#webSearchSpans.values()) {
+			try {
+				span.finish(succeeded ? "unconfirmed" : failureStatus, { errorCategory: succeeded ? null : category });
+			} catch {
+				void 0;
+			}
+		}
+		this.#webSearchSpans.clear();
 		for (const observation of this.#fenceObservations.values()) {
 			if (observation.finished) continue;
 			observation.finished = true;
@@ -1336,6 +1357,21 @@ class CodexBoundaryRpc {
 				void this.request("turn/interrupt", { threadId, turnId: params!.turnId }).catch(() => undefined);
 			return true;
 		}
+		if (message.method === "thread/tokenUsage/updated") {
+			try {
+				const usage = nativeTokenUsage(params?.tokenUsage);
+				if (usage && (usage.last.inputTokens as number) > 0) {
+					this.#observability
+						?.start("model_request", {
+							...(this.#turnObservation ? { parentAttemptId: this.#turnObservation.attemptId } : {}),
+						})
+						.finish("succeeded", tokenCounters(usage.last));
+				}
+			} catch {
+				void 0;
+			}
+			return true;
+		}
 		if (message.method === "turn/started" && review && turn) {
 			const turnId = identifier(object(params!.turn).id);
 			if (turn.id !== undefined && turn.id !== turnId) turn.reject(new Error("Native review binding failed"));
@@ -1588,7 +1624,20 @@ class CodexBoundaryRpc {
 	#compactNotification(thread: CompactThread, method: unknown, params: Record<string, unknown>): void {
 		if (method === "thread/tokenUsage/updated") {
 			const usage = nativeTokenUsage(params.tokenUsage);
-			if (usage) thread.total = usage.total;
+			if (usage) {
+				thread.total = usage.total;
+				try {
+					if ((usage.last.inputTokens as number) > 0) {
+						this.#observability
+							?.start("model_request", {
+								...(this.#turnObservation ? { parentAttemptId: this.#turnObservation.attemptId } : {}),
+							})
+							.finish("succeeded", tokenCounters(usage.last));
+					}
+				} catch {
+					void 0;
+				}
+			}
 			return;
 		}
 		const turn = thread.turn;
@@ -2048,9 +2097,19 @@ class CodexBoundaryRpc {
 		if (!value || typeof value !== "object" || Array.isArray(value)) return;
 		const item = value as Record<string, unknown>;
 		if (item.type !== "webSearch" || typeof item.id !== "string") return;
-		if (method === "item/completed")
+		if (method === "item/completed") {
+			const span = this.#webSearchSpans.get(item.id);
+			if (span) {
+				this.#webSearchSpans.delete(item.id);
+				span.finish("succeeded");
+			}
 			this.#boundary?.webSearched(item.id, typeof item.query === "string" ? item.query : "");
-		else if (method === "item/started") this.#boundary?.webSearched(item.id, "", false);
+		} else if (method === "item/started") {
+			if (this.#turnObservation && !this.#webSearchSpans.has(item.id)) {
+				this.#webSearchSpans.set(item.id, this.#turnObservation.child("web_search"));
+			}
+			this.#boundary?.webSearched(item.id, "", false);
+		}
 	}
 
 	#notePlan(message: Record<string, unknown>): void {
@@ -2608,8 +2667,17 @@ class CodexBoundaryRpc {
 				TOKEN_COUNTERS.every(
 					(key) => (total[key] as number) === ((previous?.[key] as number) ?? 0) + (last[key] as number),
 				)
-			)
-				this.#turnObservation.child("model_request").finish("succeeded", tokenCounters(last));
+			) {
+				const durationMs =
+					this.#modelRequestStartedAt !== undefined
+						? Math.max(0, Math.round(performance.now() - this.#modelRequestStartedAt))
+						: undefined;
+				this.#modelRequestStartedAt = undefined;
+				this.#turnObservation.child("model_request").finish("succeeded", {
+					...tokenCounters(last),
+					...(durationMs !== undefined ? { durationMs } : {}),
+				});
+			}
 		} catch {
 			// Malformed optional diagnostics remain unavailable; protocol enforcement is unchanged.
 		}
@@ -2685,6 +2753,9 @@ class CodexBoundaryRpc {
 					else if (completesTurn) addBounded(this.#turnEndCallIds, callId);
 					if (answered) this.#answered = true;
 					this.#write({ id: message.id, result });
+					if (this.#activeCalls === 0 && !this.#finished) {
+						this.#modelRequestStartedAt = performance.now();
+					}
 				},
 				() => {
 					this.#activeCalls--;
@@ -2705,6 +2776,7 @@ class CodexBoundaryRpc {
 				throw new Error("Native turn binding failed");
 			this.#turnId = turnId;
 			this.#startingTurn = false;
+			this.#modelRequestStartedAt = performance.now();
 		} else if (message.method === "turn/completed") {
 			const params = object(message.params);
 			const turn = object(params.turn);
@@ -3301,6 +3373,7 @@ export interface CloudCodexToolSessionResult {
 	toolCalls: number;
 	codexVersion: string;
 	fencedRequests: number;
+	ttftMs?: number;
 	usageSignal?: NativeRuntimeUsageSignal;
 }
 

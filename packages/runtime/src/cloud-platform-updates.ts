@@ -720,6 +720,13 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		title: "Higher parallel Claude cap, subagents, and track compare",
 		text: "Claude Code coding and worker runs now scale up to 16 parallel sessions by default (configurable from 1 to 64 in Settings under AI subscriptions) and use built-in Task subagents for parallel exploration and isolated subtasks while guarding final submission tools on the parent run. Founders can also select and combine multiple ready app tracks directly in the workbench and compare side-by-side exploration variants from the session drawer. Split large builds into independent tracks or parallel coding runs instead of serializing them one at a time.",
 	},
+	{
+		id: "closed-loop-surface-orchestration",
+		kind: "capability",
+		date: "2026-12-11",
+		title: "Closed-loop Surface wakes, live steering, and verification",
+		text: "You can now run closed-loop Surface work end to end. Pass notifyOnReady and an optional reviewPolicy (checks or critic) when starting a Surface session to wake automatically when a track or all exploration variants finish, with up to three bounded verification retries before escalating failures. You can also inspect staged changes, checks, artifacts, and siblings directly, steer running or ready tracks in queue or interrupt mode, and cancel an active turn without discarding staged changes.",
+	},
 ]);
 
 export const REFLECTION_DECISIONS = ["use", "later", "not", "reviewed"] as const;

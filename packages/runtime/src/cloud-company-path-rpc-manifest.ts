@@ -15,6 +15,7 @@ const UNSENT = { hostBudget: null } as const satisfies CloudCompanyPathRpcSpec;
 export const CLOUD_COMPANY_PATH_RPC_MANIFEST = {
 	qorpera_describe_agent_open_work: STANDARD,
 	qorpera_record_runtime_observation_batch: STANDARD,
+	qorpera_record_run_telemetry_summary: STANDARD,
 	qorpera_record_provider_usage_signal: STANDARD,
 	qorpera_native_light_ask_answer: STANDARD,
 	qorpera_begin_native_company_execution_v3: STANDARD,
@@ -132,6 +133,9 @@ export const CLOUD_COMPANY_PATH_RPC_MANIFEST = {
 	qorpera_native_surface_propose: STANDARD,
 	qorpera_native_surface_start_session: STANDARD,
 	qorpera_native_surface_steer_session: STANDARD,
+	qorpera_native_surface_inspect_session: STANDARD,
+	qorpera_native_surface_cancel_session_turn: STANDARD,
+	qorpera_native_surface_request_verification_handback: STANDARD,
 	qorpera_native_surface_manage_automation: STANDARD,
 	qorpera_native_surface_record_change: STANDARD,
 	qorpera_native_surface_upsert_artifact: STANDARD,

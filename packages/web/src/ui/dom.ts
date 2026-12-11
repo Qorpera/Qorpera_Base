@@ -669,3 +669,113 @@ export function confirmDialog(
 		(input ?? confirm).focus();
 	});
 }
+
+export interface DiscardReasonChoice {
+	readonly confirmed: boolean;
+	readonly category?: "wrong_direction" | "visual_quality" | "broken_build" | "conflict" | "superseded" | "other";
+	readonly reason?: string;
+}
+
+export function confirmDiscardDialog(
+	message: string,
+	confirmLabel: string,
+	signal?: AbortSignal,
+): Promise<DiscardReasonChoice> {
+	if (signal?.aborted) return Promise.resolve({ confirmed: false });
+	const categories: readonly {
+		readonly key: NonNullable<DiscardReasonChoice["category"]>;
+		readonly label: string;
+	}[] = [
+		{ key: "wrong_direction", label: t("Wrong direction") },
+		{ key: "visual_quality", label: t("Visual quality") },
+		{ key: "broken_build", label: t("Broken build") },
+		{ key: "conflict", label: t("Conflict") },
+		{ key: "superseded", label: t("Superseded") },
+	];
+	return new Promise((resolve) => {
+		let closed = false;
+		let selectedCategory: DiscardReasonChoice["category"];
+		const previousFocus = document.activeElement;
+		const noteInput = h("input", {
+			type: "text",
+			class: "discard-reason-input",
+			maxlength: "1000",
+			placeholder: t("Optional note on why…"),
+			"aria-label": t("Optional note on why…"),
+		}) as HTMLInputElement;
+		const close = (confirmed: boolean) => {
+			if (closed) return;
+			closed = true;
+			leave(dialog, "is-leaving", () => dialog.remove());
+			signal?.removeEventListener("abort", cancel);
+			window.removeEventListener("hashchange", cancel);
+			document.removeEventListener("keydown", onKey);
+			if (previousFocus instanceof HTMLElement && previousFocus.isConnected) previousFocus.focus();
+			if (!confirmed) {
+				resolve({ confirmed: false });
+				return;
+			}
+			const reason = noteInput.value.trim();
+			resolve({
+				confirmed: true,
+				...(selectedCategory ? { category: selectedCategory } : {}),
+				...(reason ? { reason } : {}),
+			});
+		};
+		const cancel = () => close(false);
+		const onKey = (event: KeyboardEvent) => {
+			if (event.key === "Escape") {
+				event.preventDefault();
+				cancel();
+			}
+		};
+		const chipButtons = categories.map((item) => {
+			const chip = h(
+				"button",
+				{
+					type: "button",
+					class: "btn btn-small discard-reason-chip",
+					"aria-pressed": "false",
+					"data-discard-category": item.key,
+					onclick: () => {
+						selectedCategory = selectedCategory === item.key ? undefined : item.key;
+						for (const other of chipButtons) {
+							const active = other.dataset.discardCategory === selectedCategory;
+							other.classList.toggle("is-selected", active);
+							other.setAttribute("aria-pressed", active ? "true" : "false");
+						}
+					},
+				},
+				item.label,
+			) as HTMLButtonElement;
+			return chip;
+		});
+		const confirm = button(confirmLabel, () => close(true), { danger: true });
+		const dialog = h(
+			"div",
+			{ class: "modal-backdrop", onclick: (event: MouseEvent) => event.target === dialog && close(false) },
+			h(
+				"div",
+				{ class: "modal confirm-dialog", role: "alertdialog", "aria-modal": "true" },
+				h("p", null, message),
+				h(
+					"div",
+					{ class: "discard-reason-chips", role: "group", "aria-label": t("Reason (optional)") },
+					...chipButtons,
+				),
+				noteInput,
+				h(
+					"div",
+					{ class: "modal-actions" },
+					button(t("Cancel"), () => close(false)),
+					confirm,
+				),
+			),
+		);
+		document.body.appendChild(dialog);
+		signal?.addEventListener("abort", cancel, { once: true });
+		window.addEventListener("hashchange", cancel);
+		document.addEventListener("keydown", onKey);
+		confirm.focus();
+	});
+}

@@ -603,8 +603,9 @@ describe("AppWorkbenchView", () => {
 		expect(view.el.querySelectorAll('[data-act="stop-turn"]').length).toBe(1);
 		const input = q<HTMLTextAreaElement>(view, ".workbench-composer-input");
 		expect(input.rows).toBe(1);
-		expect(input.placeholder).toBe("Working…");
-		expect(input.disabled).toBe(true);
+		expect(input.placeholder).toBe("Send guidance while working…");
+		expect(input.disabled).toBe(false);
+		expect(view.el.querySelector(".workbench-send")?.getAttribute("aria-label")).toBe("Queue guidance");
 
 		press(view, '[data-act="stop-turn"]');
 		await flush();
@@ -1519,7 +1520,7 @@ describe("AppWorkbenchView", () => {
 		await openSession(view, SESSION);
 		input.style.height = "56px";
 		view.update();
-		expect(input.disabled).toBe(true);
+		expect(input.disabled).toBe(false);
 		expect(input.style.height).toBe("");
 		expect(attachBtn.hidden).toBe(false);
 		expect(attachBtn.disabled).toBe(true);
@@ -2036,6 +2037,68 @@ describe("AppWorkbenchView", () => {
 		view.update();
 		expect(combineSurfaceTracks).toHaveBeenCalledTimes(2);
 		expect(combineSurfaceTracks).toHaveBeenLastCalledWith(webApp.id, [SESSION, SESSION_2], true);
+
+		view.dispose();
+		store.dispose();
+	});
+
+	it("queues mid-turn steering while a track is running and forwards structured discard reasons", async () => {
+		const webApp = appSummary();
+		const runningTrack = session(["staged"], {
+			id: SESSION,
+			surfaceId: webApp.id,
+			state: "running",
+			title: "Checkout Flow",
+		});
+		const replySurfaceSession = vi.fn(async () => ({ ...runningTrack, pendingSteer: true }));
+		const discardSurfaceSession = vi.fn(async () => ({
+			...runningTrack,
+			state: "discarded" as const,
+			openChangeCount: 0,
+		}));
+		const client = fakeClient({
+			listSurfaces: vi.fn(async () => [webApp]),
+			getSurfaceWorkspace: vi.fn(async () => workspace([runningTrack], { surface: webApp })),
+			replySurfaceSession,
+			discardSurfaceSession,
+		});
+		const store = storeWith(client);
+		await store.load();
+		const view = await mountApp(store);
+		await openSession(view, SESSION);
+
+		const input = q<HTMLTextAreaElement>(view, ".workbench-composer-input");
+		expect(input.disabled).toBe(false);
+		input.value = "Use annual billing as the default";
+		input.dispatchEvent(new Event("input", { bubbles: true }));
+		q<HTMLFormElement>(view, ".workbench-composer").dispatchEvent(new Event("submit", { cancelable: true }));
+		await flush();
+		view.update();
+
+		expect(replySurfaceSession).toHaveBeenCalledWith(
+			SESSION,
+			"Use annual billing as the default",
+			true,
+			undefined,
+			null,
+			undefined,
+			"queue",
+		);
+		expect(input.placeholder).toBe("Guidance queued for next turn…");
+
+		press(view, '[data-act="discard-track"]');
+		await flush();
+		const chip = document.querySelector<HTMLButtonElement>('[data-discard-category="wrong_direction"]')!;
+		chip.click();
+		const note = document.querySelector<HTMLInputElement>(".discard-reason-input")!;
+		note.value = "Shifted priority to onboarding";
+		document.querySelector<HTMLButtonElement>(".confirm-dialog .btn-danger")!.click();
+		await flush();
+
+		expect(discardSurfaceSession).toHaveBeenCalledWith(SESSION, undefined, {
+			category: "wrong_direction",
+			reason: "Shifted priority to onboarding",
+		});
 
 		view.dispose();
 		store.dispose();

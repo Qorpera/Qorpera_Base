@@ -12,7 +12,7 @@ import type {
 } from "@qorpera/contracts";
 import { AppFrame } from "../../ui/app-frame.ts";
 import { SurfaceDialog } from "../../ui/dialog.ts";
-import { confirmDialog, fmtTime, growToText, h, icon, personAvatar, replace } from "../../ui/dom.ts";
+import { confirmDiscardDialog, fmtTime, growToText, h, icon, personAvatar, replace } from "../../ui/dom.ts";
 import { gitHubAutosyncPieceLine } from "../../ui/github-autosync-card.ts";
 import { framePage, htmlScriptSignature } from "../../ui/page-frame.ts";
 import { t } from "../../ui/preferences.ts";
@@ -2471,12 +2471,14 @@ export class AppWorkbenchView {
 			this.#composerLength.removeAttribute("role");
 			this.#composerInput.removeAttribute("aria-invalid");
 		}
-		this.#composerInput.disabled = !canWrite || running || Boolean(discarded);
-		this.#images.setDisabled(this.#composerInput.disabled);
+		this.#composerInput.disabled = !canWrite || Boolean(discarded);
+		this.#images.setDisabled(this.#composerInput.disabled || running);
 		this.#composerInput.placeholder = !resolved
 			? t("Describe a change…")
 			: running
-				? t("Working…")
+				? resolved.pendingSteer
+					? t("Guidance queued for next turn…")
+					: t("Send guidance while working…")
 				: discarded
 					? t("This session was discarded. Start a new one from the sessions page.")
 					: needsInput
@@ -2489,6 +2491,17 @@ export class AppWorkbenchView {
 		if (running && resolved) {
 			replace(
 				this.#composerAction,
+				h(
+					"button",
+					{
+						type: "submit",
+						class: `surface-send workbench-send${textReady && !busy && canWrite ? " is-ready" : ""}`,
+						disabled: !textReady || busy || !canWrite,
+						"aria-label": t("Queue guidance"),
+						title: t("Queue guidance for the next turn"),
+					},
+					icon("send"),
+				),
 				h(
 					"button",
 					{
@@ -2527,6 +2540,8 @@ export class AppWorkbenchView {
 		const store = this.#host.store;
 		const surfaceId = surface.id;
 		const selectedId = store.selectedTrackOf(surfaceId);
+		const selectedSession = selectedId ? store.session(selectedId) : undefined;
+		const runningSteer = Boolean(selectedSession && isWorkingSession(selectedSession));
 		const files = this.#images.files;
 		const context = this.#composerContext;
 		this.#composerInput.value = "";
@@ -2535,7 +2550,9 @@ export class AppWorkbenchView {
 		this.#syncComposerState();
 
 		const sent = selectedId
-			? await store.reply(selectedId, text, files)
+			? runningSteer
+				? await store.reply(selectedId, text, files, undefined, "queue")
+				: await store.reply(selectedId, text, files)
 			: Boolean(await store.startSession(surfaceId, text, { previewBaseChangeIds: [] }, files));
 		if (!sent) {
 			if (!this.#isActiveSurface(surfaceId) || context !== this.#composerContext) {
@@ -2740,9 +2757,16 @@ export class AppWorkbenchView {
 							title: formatTrackTitle(session),
 						})
 					: t("This will discard the track and remove its unmerged changes.");
-				const confirmed = await confirmDialog(message, t("Discard"), true, undefined, this.#lifetime.signal);
-				if (!confirmed || !this.#isActiveSurface(surface.id)) return;
-				if (await store.discardSession(sessionId)) {
+				const choice = await confirmDiscardDialog(message, t("Discard"), this.#lifetime.signal);
+				if (!choice.confirmed || !this.#isActiveSurface(surface.id)) return;
+				const discardOpts =
+					choice.category || choice.reason
+						? {
+								...(choice.category ? { category: choice.category } : {}),
+								...(choice.reason ? { reason: choice.reason } : {}),
+							}
+						: undefined;
+				if (await store.discardSession(sessionId, discardOpts)) {
 					if (!this.#isActiveSurface(surface.id)) return;
 					const current = this.#surface!;
 					this.#closeSession(current);

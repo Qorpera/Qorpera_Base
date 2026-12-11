@@ -9,6 +9,7 @@ import { presentationLocale, t } from "../../ui/preferences.ts";
 import type { ConversationState } from "../company.ts";
 import { ANSWERED_HOLD_MS, type OpenQuestions, questionApps } from "../open-questions.ts";
 import type { Store } from "../state.ts";
+import type { SurfacesStore } from "../surfaces-store.ts";
 
 export interface QuestionDockHost {
 	readonly questions: OpenQuestions;
@@ -17,6 +18,8 @@ export interface QuestionDockHost {
 	readonly image?: InteractionCardContext["image"];
 	readonly app?: InteractionCardContext["app"];
 	readonly conversation: (sessionId: string) => Store<ConversationState>;
+	readonly surfaces?: SurfacesStore;
+	readonly openSurface?: (surfaceSlug: string, sessionId?: string) => void;
 }
 
 export type QuestionMatch = (apps: ReadonlySet<string>) => boolean;

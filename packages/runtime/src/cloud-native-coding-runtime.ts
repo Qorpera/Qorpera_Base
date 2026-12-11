@@ -1717,6 +1717,11 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 								if (turnSignal.aborted) closeOnAbort();
 								else turnSignal.addEventListener("abort", closeOnAbort, { once: true });
 								const stream = new ClaudeWorkerStream();
+								const attemptSpan = context.observability?.start("model_turn");
+								if (isRecoveryAttempt) {
+									attemptSpan?.child("turn_correction").finish("succeeded");
+									attemptSpan?.child("recovery_attempt").finish("succeeded");
+								}
 								let toolsWrong = false;
 								let overflowed = false;
 								let completed = false;
@@ -1725,7 +1730,11 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 									for await (const line of activeBox.lines) {
 										const hadInit = stream.init !== null;
 										const previousUsage = stream.usage;
-										stream.push(line);
+										for (const step of stream.push(line)) {
+											const toolOp =
+												step.tool === "Task" || step.tool === "Agent" ? "subagent_run" : "claude_code_tool";
+											attemptSpan?.child(toolOp).finish(step.ok ? "succeeded" : "failed");
+										}
 										if (stream.usage && stream.usage !== previousUsage) {
 											usageMark.owed = stream.usage;
 											if (Date.now() - usageMark.at >= CLOUD_CLAUDE_USAGE_EVERY_MS) {
@@ -1751,6 +1760,22 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 									overflowed = activeBox.overflowed?.() === true;
 									if (!toolsWrong && !overflowed && !submittedClosed) completed = true;
 								} finally {
+									const attemptTokens = stream.tokenUsage;
+									attemptSpan?.finish(
+										turnSignal.aborted
+											? "cancelled"
+											: submitted ||
+													(!toolsWrong && !overflowed && Boolean(stream.result && !stream.result.isError))
+												? "succeeded"
+												: "failed",
+										{
+											inputTokens: attemptTokens.inputTokens,
+											outputTokens: attemptTokens.outputTokens,
+											cachedInputTokens: attemptTokens.cachedInputTokens,
+											cacheWriteInputTokens: attemptTokens.cacheWriteInputTokens,
+											totalTokens: attemptTokens.totalTokens,
+										},
+									);
 									turnSignal.removeEventListener("abort", closeOnAbort);
 									if (toolsWrong || submittedClosed || !completed) {
 										await activeBox.close().catch(() => undefined);

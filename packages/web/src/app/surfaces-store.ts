@@ -32,6 +32,7 @@ import {
 	type SurfaceAutomationSummary,
 	type SurfaceChangeUnit,
 	type SurfaceCombineTracksResult,
+	type SurfaceDiscardCategory,
 	type SurfaceExplorationSet,
 	type SurfaceHistoryDirection,
 	type SurfaceImageRef,
@@ -41,6 +42,7 @@ import {
 	type SurfaceSession,
 	type SurfaceSessionArtifact,
 	type SurfaceSessionImages,
+	type SurfaceSteerMode,
 	type SurfaceSummary,
 	type SurfaceUnseenNote,
 	type SurfaceWorkspace,
@@ -5243,7 +5245,11 @@ export class SurfacesStore {
 		return true;
 	}
 
-	async discardChange(sessionId: string, changeId: string): Promise<boolean> {
+	async discardChange(
+		sessionId: string,
+		changeId: string,
+		options?: { readonly reason?: string | null; readonly category?: SurfaceDiscardCategory | null },
+	): Promise<boolean> {
 		const found = this.#sessionAt(sessionId);
 		if (!found) return false;
 		if (this.isLocalInteractive && isLocalSurfaceId(found.workspace.surface.id)) {
@@ -5298,7 +5304,11 @@ export class SurfacesStore {
 			this.#applySession(updated, outcome);
 			return true;
 		}
-		const updated = await this.#run(`change:${changeId}`, (client) => client.discardSurfaceChange(changeId));
+		const updated = await this.#run(`change:${changeId}`, (client) =>
+			options?.reason || options?.category
+				? client.discardSurfaceChange(changeId, undefined, options)
+				: client.discardSurfaceChange(changeId),
+		);
 		if (!updated) return false;
 		const openCount = countOpenSurfaceChanges(updated.changes);
 		const hasMerged = updated.changes.some((change) => change.status === "merged");
@@ -5325,7 +5335,10 @@ export class SurfacesStore {
 		return true;
 	}
 
-	async discardExploration(exploration: SurfaceExplorationSet): Promise<boolean> {
+	async discardExploration(
+		exploration: SurfaceExplorationSet,
+		options?: { readonly reason?: string | null; readonly category?: SurfaceDiscardCategory | null },
+	): Promise<boolean> {
 		if (this.state.insteadOf?.explorationId === exploration.id) this.store.set({ insteadOf: undefined });
 		if (this.isLocalInteractive && isLocalSurfaceId(exploration.surfaceId)) {
 			const workspace = this.workspace(exploration.surfaceId);
@@ -5369,13 +5382,17 @@ export class SurfacesStore {
 		}
 		if (this.#options.client?.discardExploration && !isLocalSurfaceId(exploration.surfaceId)) {
 			const result = await this.#run(`exploration:discard:${exploration.id}`, async (client) => {
-				await client.discardExploration!(exploration.id);
+				if (options?.reason || options?.category) {
+					await client.discardExploration!(exploration.id, undefined, options);
+				} else {
+					await client.discardExploration!(exploration.id);
+				}
 				return true;
 			});
 			if (!result) return false;
 		} else {
 			for (const variantId of exploration.variantSessionIds) {
-				await this.discardSession(variantId);
+				await this.discardSession(variantId, options);
 			}
 		}
 		const drawer = this.state.drawer;
@@ -5391,7 +5408,10 @@ export class SurfacesStore {
 		return true;
 	}
 
-	async discardSession(sessionId: string): Promise<boolean> {
+	async discardSession(
+		sessionId: string,
+		options?: { readonly reason?: string | null; readonly category?: SurfaceDiscardCategory | null },
+	): Promise<boolean> {
 		const session = this.session(sessionId);
 		if (!session) return false;
 		if (this.isLocalInteractive && isLocalSurfaceId(session.surfaceId)) {
@@ -5413,7 +5433,9 @@ export class SurfacesStore {
 			return true;
 		}
 		const closed = await this.#run(`discard-session:${sessionId}`, (client) =>
-			client.discardSurfaceSession(sessionId),
+			options?.reason || options?.category
+				? client.discardSurfaceSession(sessionId, undefined, options)
+				: client.discardSurfaceSession(sessionId),
 		);
 		if (!closed) return false;
 		if (this.drawerOpenOn(sessionId)) this.store.set({ drawer: undefined });
@@ -5630,7 +5652,13 @@ export class SurfacesStore {
 		return this.reply(sessionId, t("Retry and complete the requested changes."));
 	}
 
-	async reply(sessionId: string, text: string, files: readonly File[] = [], changeId?: string): Promise<boolean> {
+	async reply(
+		sessionId: string,
+		text: string,
+		files: readonly File[] = [],
+		changeId?: string,
+		mode?: SurfaceSteerMode,
+	): Promise<boolean> {
 		const message = text.trim();
 		if (!message || this.state.busy[`reply:${sessionId}`]) return false;
 		const length = surfaceMessageLength(message);
@@ -5691,11 +5719,13 @@ export class SurfacesStore {
 			const surfaceId = existing?.surfaceId;
 			if (files.length && !surfaceId) throw new Error(t("This session is not available."));
 			const attached = surfaceId ? await this.#uploadImages(client, surfaceId, files) : undefined;
-			return targetChangeId
-				? client.replySurfaceSession(sessionId, message, true, attached, targetChangeId)
-				: attached
-					? client.replySurfaceSession(sessionId, message, true, attached)
-					: client.replySurfaceSession(sessionId, message);
+			return mode
+				? client.replySurfaceSession(sessionId, message, true, attached, targetChangeId ?? null, undefined, mode)
+				: targetChangeId
+					? client.replySurfaceSession(sessionId, message, true, attached, targetChangeId)
+					: attached
+						? client.replySurfaceSession(sessionId, message, true, attached)
+						: client.replySurfaceSession(sessionId, message);
 		});
 		if (!updated) {
 			this.store.set((state) => ({ notes: state.notes.filter((item) => item.id !== note.id) }));
@@ -5900,7 +5930,11 @@ export class SurfacesStore {
 		return true;
 	}
 
-	async discardOptionGroup(sessionId: string, optionGroupKey: string): Promise<boolean> {
+	async discardOptionGroup(
+		sessionId: string,
+		optionGroupKey: string,
+		options?: { readonly reason?: string | null; readonly category?: SurfaceDiscardCategory | null },
+	): Promise<boolean> {
 		const found = this.#sessionAt(sessionId);
 		if (!found) return false;
 		const pickKey = optionGroupId(sessionId, optionGroupKey);
@@ -5970,7 +6004,9 @@ export class SurfacesStore {
 				.map((change) => change.id),
 		);
 		const updated = await this.#run(`option-group:${pickKey}`, (client) =>
-			client.discardSurfaceOptionGroup(sessionId, optionGroupKey),
+			options?.reason || options?.category
+				? client.discardSurfaceOptionGroup(sessionId, optionGroupKey, undefined, options)
+				: client.discardSurfaceOptionGroup(sessionId, optionGroupKey),
 		);
 		if (!updated) return false;
 		clearPick();

@@ -40,6 +40,7 @@ import {
 	CLAUDE_WORKER_CATALOG,
 	CLAUDE_WORKER_SYSTEM_NOTE,
 	type ClaudeWorkerOutcome,
+	type ClaudeWorkerTelemetry,
 	claudeWorkerBlocked,
 	claudeWorkerBrief,
 	claudeWorkerLogins,
@@ -196,6 +197,7 @@ import {
 	resolveRunPictureLane,
 } from "./cloud-run-picture-lane.ts";
 import { CloudRunResumeRpc } from "./cloud-run-resume.ts";
+import { recordCloudRunTelemetrySummary } from "./cloud-run-telemetry.ts";
 import { NATIVE_AUTHORITY_LEASE_SECONDS } from "./cloud-runner-broker.ts";
 import { assertCloudRuntimeBundle } from "./cloud-runtime-bundle.ts";
 import {
@@ -249,9 +251,11 @@ import {
 	type CloudSurfaceToolsPort,
 	type ControlPlaneSurfaceToolsPortOptions,
 	createArchiveSurfaceTool,
+	createCancelSurfaceSessionTurnTool,
 	createConfigureSurfaceRuntimeTool,
 	createControlPlaneSurfaceToolsPort,
 	createCreateSurfaceTool,
+	createInspectSurfaceSessionTool,
 	createManageSurfaceAutomationTool,
 	createStartSurfaceSessionTool,
 	createSteerSurfaceSessionTool,
@@ -270,6 +274,7 @@ import {
 	parseSurfaceWholeTurnInput,
 	type SurfaceCodingTurnBinding,
 } from "./cloud-surface-turn-context.ts";
+import { createGeminiSurfaceCriticEvaluator, verifySurfaceSessionCompletion } from "./cloud-surface-verifier.ts";
 import {
 	CLOUD_ASK_MEMBER_INPUT_SCHEMA,
 	cloudAskMemberFinalKey,
@@ -434,7 +439,13 @@ type CloudRuntimeSurfaceToolsPort = Pick<CloudSurfaceToolsPort, "createSurface" 
 	Partial<
 		Pick<
 			CloudSurfaceToolsPort,
-			"archiveSurface" | "listSurfaceSenses" | "manageAutomation" | "steerSurfaceSession" | "configureSurfaceRuntime"
+			| "archiveSurface"
+			| "listSurfaceSenses"
+			| "manageAutomation"
+			| "steerSurfaceSession"
+			| "inspectSurfaceSession"
+			| "cancelSurfaceSessionTurn"
+			| "configureSurfaceRuntime"
 		>
 	>;
 
@@ -981,6 +992,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 					outputFolder,
 					home: homeRequest,
 					composition,
+					observability,
 				});
 			}
 			if (wake.kind === "agent" && wake.source.kind === "light-ask") {
@@ -1481,6 +1493,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 										machine: { id: home.machineId, name: home.machine },
 										review: input.review,
 										...(input.log ? { steps: new CloudCodexHomeSteps(input.log) } : {}),
+										observability,
 										endSession: async (sessionId, reason) => {
 											await withAbortScopes(
 												[],
@@ -1838,6 +1851,10 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 																			(context.agentKind === "cofounder"
 																				? "Co-Founder"
 																				: context.agent.name),
+																		...(context.agentKind !== "cofounder"
+																			? { callbackAgentId: identity.staffAgentId }
+																			: {}),
+																		parentRunId: binding.runId,
 																	},
 																	toolContext,
 																),
@@ -1855,6 +1872,28 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 																							? "Co-Founder"
 																							: context.agent.name),
 																				},
+																				toolContext,
+																			),
+																	}),
+																]
+															: []),
+														...(this.#surfaceTools.inspectSurfaceSession
+															? [
+																	createInspectSurfaceSessionTool({
+																		inspectSurfaceSession: (sessionId, toolContext) =>
+																			this.#surfaceTools!.inspectSurfaceSession!(
+																				sessionId,
+																				toolContext,
+																			),
+																	}),
+																]
+															: []),
+														...(this.#surfaceTools.cancelSurfaceSessionTurn
+															? [
+																	createCancelSurfaceSessionTurnTool({
+																		cancelSurfaceSessionTurn: (cancelRequest, toolContext) =>
+																			this.#surfaceTools!.cancelSurfaceSessionTurn!(
+																				cancelRequest,
 																				toolContext,
 																			),
 																	}),
@@ -2531,6 +2570,9 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 		let studioPictureLane: ResolvedRunPictureLane | undefined;
 		let surfaceFolderSearch: CloudFolderSearch | undefined;
 		let lastProviderSessionId = `surface-session:${sessionId}`;
+		let lastToolCalls = 0;
+		let lastTtftMs: number | undefined;
+		const turnStartedAt = performance.now();
 		let turnResult: Awaited<ReturnType<typeof runSurfaceSessionTurn>>;
 		try {
 			studioPictureLane =
@@ -2736,17 +2778,43 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 							: isInternalTurn
 								? "Your turn ended without calling surface_reply. Make sure you called stage_surface_patch with the combined resolution, then call surface_reply now."
 								: "Your turn ended without calling surface_reply or surface_ask. Call surface_reply now with a brief summary of what you staged, or call surface_ask strictly if hard-blocked (it escalates to the Co-Founder).",
-					tools: (runIdentity, operations) => ({
-						tools: isInternalTurn
-							? [...spec.buildTools(runIdentity, operations), surfaceReplyTool]
-							: [...spec.buildTools(runIdentity, operations), surfaceReplyTool, surfaceAskTool],
-						assertContext: (requestSignal, timeoutMs) => gateway.assertReadableContext(requestSignal, timeoutMs),
-						checkRun: (requestSignal, timeoutMs) => gateway.checkRun(requestSignal, timeoutMs),
-						recordContextView: (frame, outputs, requestSignal) =>
-							gateway.recordContextView(frame, outputs, requestSignal),
-						fenceContextView: (frame, outputs, requestSignal) =>
-							gateway.fenceContextView(frame, outputs, requestSignal),
-					}),
+					tools: async (runIdentity, operations, openedRun) => {
+						const openedLog = await openCloudRunLog({
+							resume: new CloudRunResumeRpc({ run: openedRun, control: this.#paths }),
+							folder: new CloudRunLogCompanyFolder({
+								environmentId: runIdentity.environmentId,
+								runId: binding.runId,
+								folder: folderClient,
+								control: this.#paths,
+							}),
+							log: {
+								runId: binding.runId,
+								protection: new CloudRunLogRpcProtection({
+									environmentId: runIdentity.environmentId,
+									jobId: binding.jobId,
+									runId: binding.runId,
+									call: (method, argumentsValue, requestSignal) =>
+										this.#paths.call(method, argumentsValue, requestSignal),
+								}),
+								signal: openedRun.signal,
+								effectful: (tool, parsed) => !isCloudParallelReadCall(tool, parsed),
+							},
+							lines: { call: new MemoryCompactChannel().call, lane: new MemoryCompactLane() },
+						}).catch(() => undefined);
+						return {
+							tools: isInternalTurn
+								? [...spec.buildTools(runIdentity, operations), surfaceReplyTool]
+								: [...spec.buildTools(runIdentity, operations), surfaceReplyTool, surfaceAskTool],
+							assertContext: (requestSignal, timeoutMs) =>
+								gateway.assertReadableContext(requestSignal, timeoutMs),
+							checkRun: (requestSignal, timeoutMs) => gateway.checkRun(requestSignal, timeoutMs),
+							recordContextView: (frame, outputs, requestSignal) =>
+								gateway.recordContextView(frame, outputs, requestSignal),
+							fenceContextView: (frame, outputs, requestSignal) =>
+								gateway.fenceContextView(frame, outputs, requestSignal),
+							...(openedLog?.log ? { runLog: { log: openedLog.log, lines: openedLog.lines } } : {}),
+						};
+					},
 					command: this.#command,
 					binarySha256: this.#sha256,
 					identityRoot,
@@ -2758,6 +2826,8 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 				});
 
 				lastProviderSessionId = sessionResult.providerSessionId;
+				lastToolCalls += sessionResult.toolCalls;
+				if (lastTtftMs === undefined && sessionResult.ttftMs !== undefined) lastTtftMs = sessionResult.ttftMs;
 				if (sessionResult.usageSignal && !isGeminiRun) {
 					await this.#recordUsageSignalKind(binding, sessionResult.usageSignal);
 				}
@@ -2909,8 +2979,60 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			await studioPictureLane?.close();
 		}
 
+		await recordCloudRunTelemetrySummary({
+			call: (method, args, reqSignal) => this.#paths.call(method, args, reqSignal),
+			binding,
+			summary: {
+				harness: isGeminiRun ? "gemini" : "codex",
+				model: isGeminiRun ? (context.gemini?.model ?? null) : binding.model,
+				runKind: "surface",
+				surfaceSessionId: sessionId,
+				durationMs: Math.max(0, Math.round(performance.now() - turnStartedAt)),
+				ttftMs: lastTtftMs ?? null,
+				turns: 1,
+				toolCalls: lastToolCalls,
+				outcome:
+					turnResult.cause !== undefined
+						? signal.aborted
+							? "cancelled"
+							: "failed"
+						: turnResult.state === "needs_input"
+							? "needs_input"
+							: turnResult.state === "failed"
+								? "failed"
+								: "succeeded",
+			},
+		});
 		if (turnResult.cause !== undefined) {
 			throw turnResult.cause;
+		}
+		const reviewPolicy =
+			sessionTurnRaw.reviewPolicy === "checks_only" || sessionTurnRaw.reviewPolicy === "critic"
+				? sessionTurnRaw.reviewPolicy
+				: "none";
+		if (reviewPolicy !== "none" && turnResult.state === "ready" && turnInput.isInternal !== true && !signal.aborted) {
+			await verifySurfaceSessionCompletion({
+				sessionId,
+				prompt: turnInput.prompt,
+				reviewPolicy,
+				port: surfaceTools,
+				context: {
+					companyId: identity.companyId,
+					runId: binding.runId,
+					callId: `verify:${sessionId}`,
+					argumentSha256: createHash("sha256").update(sessionId).digest("hex"),
+					signal,
+				},
+				observability,
+				...(geminiSession?.apiKey
+					? {
+							critic: createGeminiSurfaceCriticEvaluator({
+								apiKey: geminiSession.apiKey,
+								...(geminiSession.apiBaseUrl ? { baseUrl: geminiSession.apiBaseUrl } : {}),
+							}),
+						}
+					: {}),
+			});
 		}
 		return { providerSessionId: lastProviderSessionId, delivery: { messageCount: 0, finalMessageId: null } };
 	}
@@ -2927,6 +3049,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			outputFolder: string;
 			home: Promise<CloudCompanyHome | undefined>;
 			composition: ReturnType<CloudRuntimeObservability["start"]>;
+			observability: CloudRuntimeObservability;
 		},
 	): Promise<{ providerSessionId: string; delivery: { messageCount: number; finalMessageId: string | null } }> {
 		const { binding, identity, wake } = input;
@@ -3067,11 +3190,17 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 						CLOUD_CLAUDE_USAGE_MS,
 					).catch(() => undefined);
 				let outcome: ClaudeWorkerOutcome;
+				let workerTelemetry: ClaudeWorkerTelemetry | undefined;
+				const workerStartedAt = performance.now();
 				if (!home) outcome = claudeWorkerBlocked(cloudHomeRefusalWords(undefined));
 				else
 					outcome = await runClaudeWorker({
 						brief: { ...brief, earlier },
 						member,
+						observability: input.observability,
+						onTelemetry: (telemetry) => {
+							workerTelemetry = telemetry;
+						},
 						logins: claudeWorkerLogins(host.logins, {
 							leaseId: binding.leaseId,
 							runId: binding.runId,
@@ -3152,6 +3281,32 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 						signal: runSignal,
 					});
 				if (usageMark.owed) await recordUsage(usageMark.owed);
+				await recordCloudRunTelemetrySummary({
+					call: (method, args, reqSignal) => this.#paths.call(method, args, reqSignal),
+					binding,
+					summary: {
+						harness: "claude-code",
+						model: workerTelemetry?.model ?? outcome.model ?? null,
+						runKind: "claude-worker",
+						inputTokens: workerTelemetry?.tokens.inputTokens ?? 0,
+						outputTokens: workerTelemetry?.tokens.outputTokens ?? 0,
+						cachedInputTokens: workerTelemetry?.tokens.cachedInputTokens ?? 0,
+						cacheWriteInputTokens: workerTelemetry?.tokens.cacheWriteInputTokens ?? 0,
+						totalTokens: workerTelemetry?.tokens.totalTokens ?? 0,
+						totalCostUsd: workerTelemetry?.totalCostUsd ?? null,
+						durationMs:
+							workerTelemetry?.durationMs ?? Math.max(0, Math.round(performance.now() - workerStartedAt)),
+						apiDurationMs: workerTelemetry?.durationApiMs ?? null,
+						turns: workerTelemetry?.turns ?? 0,
+						toolCalls: workerTelemetry?.toolCalls ?? outcome.steps,
+						subagentCalls: workerTelemetry?.subagentCalls ?? 0,
+						maxSubagentDepth: workerTelemetry?.maxSubagentDepth ?? 0,
+						permissionDenials: workerTelemetry?.permissionDenials ?? 0,
+						outcome: outcome.outcome === "succeeded" ? "succeeded" : "blocked",
+						errorCode: outcome.boxFailure ?? outcome.claudeSide ?? null,
+						stepHighlights: workerTelemetry?.stepHighlights ?? [],
+					},
+				});
 				runSignal.throwIfAborted();
 				if (log) await withAbortScopes([], (closeSignal) => log.close(closeSignal), 10_000).catch(() => undefined);
 				const outputs = home

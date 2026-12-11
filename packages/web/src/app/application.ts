@@ -2251,6 +2251,10 @@ export function mountApplication(
 				image: (path, signal) => (cardImage ? cardImage(path, signal) : Promise.resolve(null)),
 				app: (name) => cardApp(name),
 				conversation: (sessionId) => controller.conversation(sessionId, false),
+				surfaces: surfacesStoreOf(controller),
+				openSurface: (surfaceSlug) => {
+					location.hash = `#/c/${controller.profile.profileId}/s/${encodeURIComponent(surfaceSlug)}`;
+				},
 			};
 		};
 		questionsHost();

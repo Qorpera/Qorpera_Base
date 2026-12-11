@@ -88,9 +88,9 @@ begin
 		'qorpera_surface_escalations is private to security definer functions'
 	);
 	perform pg_temp.spe_assert(
-		has_function_privilege('service_role', 'public.qorpera_native_surface_steer_session(uuid,uuid,text,text,uuid)', 'EXECUTE')
-		and not has_function_privilege('authenticated', 'public.qorpera_native_surface_steer_session(uuid,uuid,text,text,uuid)', 'EXECUTE')
-		and not has_function_privilege('anon', 'public.qorpera_native_surface_steer_session(uuid,uuid,text,text,uuid)', 'EXECUTE'),
+		has_function_privilege('service_role', 'public.qorpera_native_surface_steer_session(uuid,uuid,text,text,uuid,text)', 'EXECUTE')
+		and not has_function_privilege('authenticated', 'public.qorpera_native_surface_steer_session(uuid,uuid,text,text,uuid,text)', 'EXECUTE')
+		and not has_function_privilege('anon', 'public.qorpera_native_surface_steer_session(uuid,uuid,text,text,uuid,text)', 'EXECUTE'),
 		'qorpera_native_surface_steer_session is service_role only'
 	);
 	perform pg_temp.spe_assert(
@@ -451,18 +451,16 @@ begin
 		'native_surface_steer_session attaches valid change_id, resolves open escalation, and exposes it as reply target'
 	);
 
-	v_errcode := null;
-	begin
-		perform set_config('request.jwt.claims', '{"role":"service_role"}', true);
-		set local role service_role;
-		perform public.qorpera_native_surface_steer_session(
-			v_company, v_sess_merge, 'Duplicate steer after resolution.', 'Co-Founder', null
-		);
-	exception when others then
-		v_errcode := sqlstate;
-	end;
+	perform set_config('request.jwt.claims', '{"role":"service_role"}', true);
+	set local role service_role;
+	v_steered := public.qorpera_native_surface_steer_session(
+		v_company, v_sess_merge, 'Follow-up note while queued.', 'Co-Founder', null, 'queue'
+	);
 	reset role;
-	perform pg_temp.spe_assert(v_errcode = '55000', 'steering rejects already-queued session once escalation is resolved: ' || coalesce(v_errcode, 'null'));
+	perform pg_temp.spe_assert(
+		v_steered ->> 'state' = 'queued' and (v_steered ->> 'pendingSteer')::boolean,
+		'steering in queue mode accepts already-queued sessions and marks pendingSteer'
+	);
 
 	v_errcode := null;
 	begin
@@ -482,32 +480,28 @@ begin
 	v_sess_ready := (public.qorpera_start_surface_session(v_surface, 'Completed check', 'Ready session') ->> 'id')::uuid;
 	reset role;
 	update public.qorpera_surface_sessions set state = 'ready' where id = v_sess_ready;
-	v_errcode := null;
-	begin
-		perform set_config('request.jwt.claims', '{"role":"service_role"}', true);
-		set local role service_role;
-		perform public.qorpera_native_surface_steer_session(
-			v_company, v_sess_ready, 'Steer idle ready session.', 'Co-Founder', null
-		);
-	exception when others then
-		v_errcode := sqlstate;
-	end;
+	perform set_config('request.jwt.claims', '{"role":"service_role"}', true);
+	set local role service_role;
+	v_steered := public.qorpera_native_surface_steer_session(
+		v_company, v_sess_ready, 'Steer idle ready session.', 'Co-Founder', null
+	);
 	reset role;
-	perform pg_temp.spe_assert(v_errcode = '55000', 'steering rejects ready sessions without conflict: ' || coalesce(v_errcode, 'null'));
+	perform pg_temp.spe_assert(
+		v_steered ->> 'state' = 'queued',
+		'steering accepts ready sessions and re-queues them'
+	);
 
 	update public.qorpera_surface_sessions set state = 'completed' where id = v_sess_ready;
-	v_errcode := null;
-	begin
-		perform set_config('request.jwt.claims', '{"role":"service_role"}', true);
-		set local role service_role;
-		perform public.qorpera_native_surface_steer_session(
-			v_company, v_sess_ready, 'Steer completed session.', 'Co-Founder', null
-		);
-	exception when others then
-		v_errcode := sqlstate;
-	end;
+	perform set_config('request.jwt.claims', '{"role":"service_role"}', true);
+	set local role service_role;
+	v_steered := public.qorpera_native_surface_steer_session(
+		v_company, v_sess_ready, 'Steer completed session.', 'Co-Founder', null
+	);
 	reset role;
-	perform pg_temp.spe_assert(v_errcode = '55000', 'steering rejects completed sessions: ' || coalesce(v_errcode, 'null'));
+	perform pg_temp.spe_assert(
+		v_steered ->> 'state' = 'queued',
+		'steering accepts completed sessions and re-queues them'
+	);
 
 	update public.qorpera_surface_sessions set state = 'discarded' where id = v_sess_discarded;
 	v_errcode := null;
