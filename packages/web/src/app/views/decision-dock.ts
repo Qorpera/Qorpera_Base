@@ -15,6 +15,7 @@ import { agentFigure } from "../../ui/avatar.ts";
 import { h, personAvatar, replace } from "../../ui/dom.ts";
 import { renderInteractionCard } from "../../ui/interaction-card.ts";
 import type { MailAddressCalls } from "../../ui/mail-address.ts";
+import { canShipMission } from "../../ui/mission-brief-card.ts";
 import { presentationLocale, t } from "../../ui/preferences.ts";
 import type { OpenQuestions } from "../open-questions.ts";
 import type { QuestionDockHost } from "./question-dock.ts";
@@ -535,7 +536,8 @@ export class DecisionDock {
 
 	#drawSurfaceStrip(): number {
 		const surfaces = this.#host.surfaces;
-		if (!surfaces) {
+		const readyMissions = (this.#host.readyMissions?.() ?? []).filter((mission) => canShipMission(mission));
+		if (!surfaces && readyMissions.length === 0) {
 			this.#surfaceStrip.hidden = true;
 			this.#surfaceKey = "";
 			return 0;
@@ -546,13 +548,27 @@ export class DecisionDock {
 			readonly surfaceSlug: string;
 			readonly surfaceId: string;
 			readonly title: string;
-			readonly kind: "question" | "exploration" | "ready";
+			readonly kind: "question" | "exploration" | "ready" | "mission";
 			readonly sessionId?: string;
 			readonly explorationId?: string;
+			readonly missionId?: string;
 			readonly questionText?: string;
 			readonly options?: readonly string[];
 		}> = [];
-		for (const workspace of Object.values(surfaces.state.workspaces)) {
+		for (const mission of readyMissions) {
+			const surfaceNames = [...new Set(mission.tasks.map((task) => task.surfaceTitle))].join(" + ");
+			items.push({
+				key: `m:${mission.id}:${mission.updatedAt}`,
+				surfaceTitle: surfaceNames || t("Mission Control"),
+				surfaceSlug: mission.tasks[0]?.surfaceSlug ?? "",
+				surfaceId: mission.id,
+				title: mission.title,
+				kind: "mission",
+				missionId: mission.id,
+				questionText: mission.goal,
+			});
+		}
+		for (const workspace of Object.values(surfaces?.state.workspaces ?? {})) {
 			const surfaceTitle = workspace.surface.title;
 			const surfaceSlug = workspace.surface.slug;
 			const surfaceId = workspace.surface.id;
@@ -633,7 +649,7 @@ export class DecisionDock {
 					h(
 						"div",
 						{ class: "decision-surface-actions" },
-						...(item.kind === "question" && item.sessionId && item.options?.length
+						...(item.kind === "question" && surfaces && item.sessionId && item.options?.length
 							? item.options.slice(0, 4).map((option) =>
 									h(
 										"button",
@@ -647,7 +663,19 @@ export class DecisionDock {
 									),
 								)
 							: []),
-						item.kind === "exploration" && item.explorationId
+						item.kind === "mission" && item.missionId && this.#host.shipMission
+							? h(
+									"button",
+									{
+										type: "button",
+										class: "btn btn-small btn-primary",
+										"data-act": "mission-ship",
+										onclick: () => void this.#host.shipMission?.(item.missionId!),
+									},
+									t("Approve & Ship Mission"),
+								)
+							: null,
+						item.kind === "exploration" && surfaces && item.explorationId
 							? h(
 									"button",
 									{
@@ -662,7 +690,7 @@ export class DecisionDock {
 									t("Compare"),
 								)
 							: null,
-						item.kind === "ready" && item.sessionId
+						item.kind === "ready" && surfaces && item.sessionId
 							? h(
 									"button",
 									{
@@ -674,7 +702,7 @@ export class DecisionDock {
 									t("Approve"),
 								)
 							: null,
-						this.#host.openSurface
+						this.#host.openSurface && item.surfaceSlug
 							? h(
 									"button",
 									{

@@ -153,6 +153,10 @@ export const CLOUD_RUNTIME_TOOL_OPERATIONS = [
 	"coding_subworktree_diff",
 	"coding_subworktree_merge",
 	"coding_subworktree_cleanup",
+	"manage_mission",
+	"swarm_post_note",
+	"swarm_read_board",
+	"spawn_cross_surface_session",
 ] as const;
 /** Closed vocabulary; the SQL ingestion function checks the same list. */
 export const CLOUD_RUNTIME_OPERATIONS = [

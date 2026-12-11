@@ -11,6 +11,7 @@ export * from "./company-computer-native-endpoint.ts";
 export * from "./env-allowlist.ts";
 export * from "./folder-key.ts";
 export * from "./idle-rule.ts";
+export * from "./missions.ts";
 export * from "./phone-calls.ts";
 export type {
 	KnownRpcName,

@@ -129,6 +129,7 @@ import type { CloudMachineCommandGateway } from "./cloud-machine-command-http.ts
 import { type CloudMachineCodingValues, cloudMachineTools } from "./cloud-machine-tools.ts";
 import { cloudMemberOfferTools } from "./cloud-member-offer-tools.ts";
 import { cloudMemoryTools, composeCloudAgentMemory, unavailableCloudAgentMemory } from "./cloud-memory-tools.ts";
+import { cloudMissionBoardTools, cloudMissionTools } from "./cloud-mission-tools.ts";
 import type { CloudNativeCodingDriver } from "./cloud-native-coding-runtime.ts";
 import {
 	type CloudCompanyContextSource,
@@ -364,6 +365,10 @@ function parseSurfaceSessionTurnPayload(sessionTurnRaw: Record<string, unknown>,
 		? sessionTurnRaw.claimedPaths.filter((p): p is string => typeof p === "string" && p.trim().length > 0)
 		: [];
 	const siblingSessions = parseSurfaceSiblingSessions(sessionTurnRaw.siblingSessions);
+	const missionId =
+		typeof sessionTurnRaw.missionId === "string" && sessionTurnRaw.missionId.trim()
+			? sessionTurnRaw.missionId.trim()
+			: null;
 	const previewContext = parseSurfacePreviewContext(sessionTurnRaw.previewContext);
 	const sessionOpenChanges = parseSurfaceSessionOpenChanges(sessionTurnRaw.sessionOpenChanges);
 	const replyChangeId =
@@ -415,6 +420,7 @@ function parseSurfaceSessionTurnPayload(sessionTurnRaw: Record<string, unknown>,
 		resolvedChanges,
 		claimedPaths,
 		siblingSessions,
+		missionId,
 		previewContext,
 		sessionOpenChanges,
 		replyChangeId,
@@ -962,6 +968,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 						...(this.#companyData ? { companyData: this.#companyData } : {}),
 						...(inboxMail ? { inboxMail } : {}),
 						...(surfaceSession ? { surfaceSession } : {}),
+						pathControl: this.#paths,
 						...(codingGeminiSession ? { gemini: codingGeminiSession } : {}),
 						...(attachCodingVoice ? { voice: attachCodingVoice } : {}),
 						...(codingPictureLane?.channel
@@ -1937,6 +1944,14 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 																	}),
 																]
 															: []),
+														...cloudMissionTools({
+															binding,
+															companyId: identity.companyId,
+															control: this.#paths,
+															agentId: identity.staffAgentId,
+															agentLabel:
+																context.agentKind === "cofounder" ? "Co-Founder" : context.agent.name,
+														}),
 													]),
 										]
 									: []),
@@ -2316,6 +2331,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			resolvedChanges,
 			claimedPaths,
 			siblingSessions,
+			missionId,
 			previewContext,
 			sessionOpenChanges,
 			replyChangeId,
@@ -2434,6 +2450,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			resolvedChanges,
 			...(claimedPaths.length > 0 ? { claimedPaths } : {}),
 			...(siblingSessions.length > 0 ? { siblingSessions } : {}),
+			...(missionId ? { missionId } : {}),
 			...(voiceModel ? { voiceModel } : {}),
 			...(voiceName ? { voiceName } : {}),
 			...(imageModel ? { imageModel } : {}),
@@ -2517,6 +2534,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			resolvedChanges,
 			claimedPaths,
 			siblingSessions,
+			missionId,
 			previewContext,
 			sessionOpenChanges,
 			replyChangeId,
@@ -2585,6 +2603,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			...(resolvedChanges.length > 0 ? { resolvedChanges } : {}),
 			...(claimedPaths.length > 0 ? { claimedPaths } : {}),
 			...(siblingSessions.length > 0 ? { siblingSessions } : {}),
+			...(missionId ? { missionId } : {}),
 			...(voiceModel ? { voiceModel } : {}),
 			...(voiceName ? { voiceName } : {}),
 			...(imageModel ? { imageModel } : {}),
@@ -3018,12 +3037,24 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 								const inboxTools = surfaceInboxMail
 									? buildInboxOpsMailTools({ inboxMail: surfaceInboxMail, identity: runIdentity, operations })
 									: [];
+								const missionBoardTools = turnReq.input.missionId
+									? cloudMissionBoardTools({
+											binding,
+											companyId: runIdentity.companyId,
+											control: this.#paths,
+											agentId: runIdentity.staffAgentId,
+											agentLabel: turnReq.input.surfaceTitle,
+											defaultMissionId: turnReq.input.missionId,
+											defaultSurfaceSlug: turnReq.input.surfaceSlug,
+										})
+									: [];
 								const baseTools = [
 									...turnReq.tools,
 									...inboxTools,
 									...folderTools,
 									...searchTools,
 									...dataTools,
+									...missionBoardTools,
 								];
 								if (geminiSession && !turnReq.input.isInternal) {
 									const subReadOnly = baseTools.filter(

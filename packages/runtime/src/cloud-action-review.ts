@@ -344,6 +344,7 @@ export function cloudActionEffect(
 		case "inspect_surface_session":
 		case "subagent_status":
 		case "coding_subworktree_diff":
+		case "swarm_read_board":
 		// more_tools' describe shows tools' descriptions and forms (T3-6). Its use is never classified as more_tools: the
 		// boundary runs it as the call of the tool it names.
 		case "more_tools":
@@ -560,6 +561,9 @@ export function cloudActionEffect(
 		case "coding_subworktree_create":
 		case "coding_subworktree_merge":
 		case "coding_subworktree_cleanup":
+		case "manage_mission":
+		case "swarm_post_note":
+		case "spawn_cross_surface_session":
 		case "coding_record_change":
 		case "coding_publish_artifact":
 		case "coding_report_progress":

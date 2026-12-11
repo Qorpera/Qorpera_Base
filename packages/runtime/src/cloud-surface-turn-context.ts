@@ -597,6 +597,7 @@ export interface SurfaceTurnBriefInput {
 	readonly resolvedChanges?: readonly SurfaceTurnResolvedChange[] | null;
 	readonly claimedPaths?: readonly string[] | null;
 	readonly siblingSessions?: readonly SurfaceSiblingSession[] | null;
+	readonly missionId?: string | null;
 	readonly recordChange?: CloudSurfaceToolsPort["recordChange"];
 	readonly publishArtifact?: CloudSurfaceToolsPort["publishArtifact"];
 	readonly reportProgress?: CloudSurfaceToolsPort["reportProgress"];
@@ -1108,6 +1109,17 @@ export function buildSurfaceTurnBrief(binding: SurfaceTurnBriefInput): string {
 			}
 		}
 		sections.push(lines.join("\n"));
+	}
+
+	if (!binding.isInternalReconciliation && binding.missionId) {
+		sections.push(
+			[
+				"## Mission Coordination",
+				`This session is part of Mission \`${binding.missionId}\`.`,
+				`Shared contract files live under \`QorperaOS/missions/${binding.missionId}/contracts/\`.`,
+				"Use `swarm_read_board` to read contracts or findings posted by sibling tasks across Surfaces, and `swarm_post_note` to publish API shapes, schemas, or handoffs for downstream tasks.",
+			].join("\n"),
+		);
 	}
 
 	const previewBaseChanges = binding.previewBaseChanges ?? [];

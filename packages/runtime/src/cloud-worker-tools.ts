@@ -193,7 +193,13 @@ export function cloudWorkerTools(
 	wake: Pick<CloudWakeEnvelope, "kind" | "source">,
 	/** Whether this run's workers can use company machines (only when a node serves them); and the run's todos and
 	 * workers as files. */
-	options: { machines?: boolean; folderTodos: CloudFolderTodos; folderWorkers: CloudFolderWorkers },
+	options: {
+		machines?: boolean;
+		folderTodos: CloudFolderTodos;
+		folderWorkers: CloudFolderWorkers;
+		allowSubworkers?: boolean;
+		workerDepth?: number;
+	},
 ): readonly CloudNativeTool[] {
 	const admitted = parseCloudNativeToolBinding(binding),
 		expected = Object.freeze({ ...identity });
@@ -284,9 +290,21 @@ export function cloudWorkerTools(
 				return reportSaved(content) ? { ...content, completesTurn: true } : content;
 			},
 		};
-		return [report];
+		if (!(options.allowSubworkers === true && (options.workerDepth ?? 0) < 2)) {
+			return [report];
+		}
+		return [report, ...buildParentTools(options, assertContext, folderTodos, folderWorkers)];
 	}
 
+	return buildParentTools(options, assertContext, folderTodos, folderWorkers);
+}
+
+function buildParentTools(
+	options: { machines?: boolean },
+	assertContext: (context: CloudToolContext) => void,
+	folderTodos: CloudFolderTodos,
+	folderWorkers: CloudFolderWorkers,
+): CloudNativeTool[] {
 	const todo: CloudNativeTool = {
 		name: "manage_todo" satisfies CloudRuntimeToolOperation,
 		source: "runtime",

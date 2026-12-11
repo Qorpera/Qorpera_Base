@@ -50,6 +50,7 @@ import {
 } from "./cloud-coding-preflight-land.ts";
 import { cloudCodingSubworktreeTools } from "./cloud-coding-subworktree-tools.ts";
 import type { CloudCompanyFolderClient } from "./cloud-company-folder-client.ts";
+import type { CloudCompanyPathControl } from "./cloud-company-path-gateway.ts";
 import {
 	cloudControlBackoffMs,
 	cloudControlEnded,
@@ -60,6 +61,7 @@ import type { CloudCompanyDataDoor } from "./cloud-data-tools.ts";
 import { type CloudFolderSearch, cloudFolderSearchTool } from "./cloud-folder-search-tool.ts";
 import type { GeminiToolSessionUsage, GeminiUsageReceipt } from "./cloud-gemini-tool-session.ts";
 import type { CloudCodingChannel } from "./cloud-home-channel-client.ts";
+import { cloudMissionBoardTools } from "./cloud-mission-tools.ts";
 import {
 	cloudNativeContextIdentity,
 	cloudNativeContextWithPromptCacheKey,
@@ -183,6 +185,7 @@ export interface CloudNativeCodingTurnContext {
 	voice?: CloudVoiceChannel;
 	gemini?: CloudCodingGeminiSession;
 	subagentExecutor?: CloudSubagentExecutor;
+	pathControl?: Pick<CloudCompanyPathControl, "call">;
 }
 export interface CloudCodingClaudeHost {
 	readonly channel: (binding: CloudNativeToolBinding) => CloudCodingChannel;
@@ -1435,6 +1438,20 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 								reportProgress: surfaceSession.reportProgress,
 							}),
 						]
+					: []),
+				...(surfaceSession &&
+				!surfaceSession.isInternalReconciliation &&
+				surfaceSession.missionId &&
+				context.pathControl
+					? cloudMissionBoardTools({
+							binding,
+							companyId: initial.identity.companyId,
+							control: context.pathControl,
+							agentId: initial.identity.staffAgentId,
+							agentLabel: surfaceSession.surfaceTitle,
+							defaultMissionId: surfaceSession.missionId,
+							defaultSurfaceSlug: surfaceSession.surfaceSlug,
+						})
 					: []),
 				...(surfaceSession && !surfaceSession.isInternalReconciliation && surfaceSession.configureSurfaceRuntime
 					? [

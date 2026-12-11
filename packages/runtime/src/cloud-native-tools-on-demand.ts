@@ -71,6 +71,10 @@ export const CLOUD_DIRECT_TOOLS: Readonly<Record<CloudToolKind, ReadonlySet<stri
 		"cancel_surface_session_turn",
 		"configure_surface_runtime",
 		"manage_surface_automation",
+		"manage_mission",
+		"swarm_post_note",
+		"swarm_read_board",
+		"spawn_cross_surface_session",
 	]),
 	employee: new Set(STAFF_DIRECT),
 	worker: new Set([
@@ -94,6 +98,8 @@ export const CLOUD_DIRECT_TOOLS: Readonly<Record<CloudToolKind, ReadonlySet<stri
 		"subagent_wait",
 		"subagent_status",
 		"subagent_cancel",
+		"swarm_post_note",
+		"swarm_read_board",
 	]),
 };
 
@@ -174,6 +180,10 @@ const INDEX_LINES: Readonly<Record<string, string>> = {
 	subagent_wait: "wait for async subagents and collect their structured findings",
 	subagent_status: "check live status and results of subagents spawned in this run",
 	subagent_cancel: "cancel a running ephemeral subagent",
+	manage_mission: "create, extend, inspect, list, or cancel multi-Surface Missions with task DAGs",
+	swarm_post_note: "post a contract, finding, or handoff note to a Mission's shared blackboard",
+	swarm_read_board: "read a Mission's shared blackboard notes and contracts path",
+	spawn_cross_surface_session: "spawn a coordinated follow-up session on another company Surface",
 };
 
 /** Bytes of a tool's description: the boundary's bound. */

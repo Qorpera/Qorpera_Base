@@ -734,6 +734,13 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		title: "Parallel subagents, isolated sub-worktrees, and path claims",
 		text: "Agents can now spawn up to six parallel ephemeral subagents (scout, verifier, analyst, and disjoint editor roles up to nesting depth two) sharing the parent run's authority, and coding sessions can isolate parallel edits in sibling git worktrees before squash-merging back cleanly. When starting parallel Surface sessions, pass claimedPaths to flag overlapping scopes immediately and inject active sibling paths into each session's turn brief so parallel builders avoid collisions.",
 	},
+	{
+		id: "missions-dag-and-cross-surface-swarms",
+		kind: "capability",
+		date: "2026-12-11",
+		title: "Cross-Surface Missions, task DAGs, and shared blackboard",
+		text: "You can now orchestrate multi-Surface goals as Missions with task dependencies and claimed paths: Qorpera dispatches dependency-free tasks in parallel across Surfaces and automatically starts downstream tasks as upstream tracks become ready. Participating agents coordinate over each Mission's shared blackboard and contract folder, and you can hand off follow-up sessions across Surfaces directly. Founders review the Mission tree and atomically ship all ready tracks in dependency order from Mission Control.",
+	},
 ]);
 
 export const REFLECTION_DECISIONS = ["use", "later", "not", "reviewed"] as const;
