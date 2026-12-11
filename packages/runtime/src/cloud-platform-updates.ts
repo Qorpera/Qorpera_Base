@@ -741,6 +741,13 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		title: "Cross-Surface Missions, task DAGs, and shared blackboard",
 		text: "You can now orchestrate multi-Surface goals as Missions with task dependencies and claimed paths: Qorpera dispatches dependency-free tasks in parallel across Surfaces and automatically starts downstream tasks as upstream tracks become ready. Participating agents coordinate over each Mission's shared blackboard and contract folder, and you can hand off follow-up sessions across Surfaces directly. Founders review the Mission tree and atomically ship all ready tracks in dependency order from Mission Control.",
 	},
+	{
+		id: "institutional-memory-and-swarm-diagnostics",
+		kind: "behaviour",
+		date: "2026-12-11",
+		title: "Compounding lessons, cached reading, and swarm diagnostics",
+		text: "Every agent run now receives the company's live reading in its cached head, and every Surface and coding turn automatically receives distilled lessons from founder discards, verification retries, and shipped Missions alongside the company skills index. Founders can inspect live harness telemetry, token spend, subagent adoption, discard categories, and Surface reliability from the Swarm Runtime tab in Diagnostics.",
+	},
 ]);
 
 export const REFLECTION_DECISIONS = ["use", "later", "not", "reviewed"] as const;

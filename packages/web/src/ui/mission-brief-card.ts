@@ -1,4 +1,4 @@
-import type { SwarmMission, SwarmTask } from "@qorpera/contracts";
+import { isUuid, type SwarmMission, type SwarmTask } from "@qorpera/contracts";
 import { h } from "./dom.ts";
 import { t } from "./preferences.ts";
 
@@ -10,12 +10,13 @@ export interface MissionBriefCardActions {
 	readonly busy?: boolean;
 }
 
-const MISSION_REF_PATTERN = /\[mission:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\]/gi;
+const MISSION_REF_PATTERN = /\[mission:([^\]]+)\]/gi;
 
 export function extractMissionIds(text: string): string[] {
 	const ids = new Set<string>();
 	for (const match of text.matchAll(MISSION_REF_PATTERN)) {
-		if (match[1]) ids.add(match[1].toLowerCase());
+		const candidate = match[1]?.trim();
+		if (candidate && isUuid(candidate)) ids.add(candidate.toLowerCase());
 	}
 	return [...ids];
 }

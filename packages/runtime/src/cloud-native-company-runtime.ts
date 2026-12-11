@@ -124,6 +124,7 @@ import {
 import { synthesizeGeminiSpeech } from "./cloud-gemini-tts.ts";
 import { cloudGoodWillTools } from "./cloud-good-will-tools.ts";
 import { cloudHiringTools } from "./cloud-hiring-tools.ts";
+import { loadSurfaceInstitutionalMemory } from "./cloud-lesson-distiller.ts";
 import { composeCloudLightAsk } from "./cloud-light-ask.ts";
 import type { CloudMachineCommandGateway } from "./cloud-machine-command-http.ts";
 import { type CloudMachineCodingValues, cloudMachineTools } from "./cloud-machine-tools.ts";
@@ -369,6 +370,17 @@ function parseSurfaceSessionTurnPayload(sessionTurnRaw: Record<string, unknown>,
 		typeof sessionTurnRaw.missionId === "string" && sessionTurnRaw.missionId.trim()
 			? sessionTurnRaw.missionId.trim()
 			: null;
+	const surfaceLessons = Array.isArray(sessionTurnRaw.surfaceLessons)
+		? sessionTurnRaw.surfaceLessons
+				.map((item) => {
+					if (typeof item === "string") return item.trim();
+					if (item && typeof item === "object" && typeof (item as { lesson?: unknown }).lesson === "string") {
+						return String((item as { lesson: string }).lesson).trim();
+					}
+					return "";
+				})
+				.filter((text) => text.length > 0)
+		: [];
 	const previewContext = parseSurfacePreviewContext(sessionTurnRaw.previewContext);
 	const sessionOpenChanges = parseSurfaceSessionOpenChanges(sessionTurnRaw.sessionOpenChanges);
 	const replyChangeId =
@@ -421,6 +433,7 @@ function parseSurfaceSessionTurnPayload(sessionTurnRaw: Record<string, unknown>,
 		claimedPaths,
 		siblingSessions,
 		missionId,
+		surfaceLessons,
 		previewContext,
 		sessionOpenChanges,
 		replyChangeId,
@@ -1163,7 +1176,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 						return unavailableCloudAgentSkills(cloudRuntimeErrorCategory(error, signal));
 					}),
 					readCloudAgentHeadVision(notebooks.composition, signal),
-					this.#surfaceFirst ? Promise.resolve(null) : readCloudAgentHeadReading(notebooks.composition, signal),
+					readCloudAgentHeadReading(notebooks.composition, signal),
 				]);
 				return {
 					initialPresence: await initialPresenceRequest,
@@ -2332,6 +2345,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			claimedPaths,
 			siblingSessions,
 			missionId,
+			surfaceLessons,
 			previewContext,
 			sessionOpenChanges,
 			replyChangeId,
@@ -2367,13 +2381,14 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			}
 		};
 		// WHY: loadSurfaceSharedAssets already reads brief.md, voice.md, and tokens.json; derive identityContext instead of reading them twice.
-		const [briefMarkdown, sharedSnapshot, memberImages] = await Promise.all([
+		const [briefMarkdown, sharedSnapshot, memberImages, institutionalMemory] = await Promise.all([
 			readOptionalText(`QorperaOS/surfaces/${surfaceSlug}/brief.md`),
 			loadSurfaceSharedAssets(folderClient, signal, productFolderRoots).catch((error) => {
 				if (signal.aborted) throw error;
 				return null;
 			}),
 			this.#surfaceMemberImages(identity.companyId, sessionId, leaseToken, signal),
+			loadSurfaceInstitutionalMemory(folderClient, surfaceSlug, signal),
 		]);
 		const identityContext =
 			surfaceSlug !== "identity" &&
@@ -2451,6 +2466,11 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			...(claimedPaths.length > 0 ? { claimedPaths } : {}),
 			...(siblingSessions.length > 0 ? { siblingSessions } : {}),
 			...(missionId ? { missionId } : {}),
+			...(surfaceLessons.length > 0 ? { surfaceLessons } : {}),
+			...(institutionalMemory.playbookMarkdown
+				? { surfacePlaybookMarkdown: institutionalMemory.playbookMarkdown }
+				: {}),
+			...(institutionalMemory.companySkills.length > 0 ? { companySkills: institutionalMemory.companySkills } : {}),
 			...(voiceModel ? { voiceModel } : {}),
 			...(voiceName ? { voiceName } : {}),
 			...(imageModel ? { imageModel } : {}),
@@ -2535,6 +2555,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			claimedPaths,
 			siblingSessions,
 			missionId,
+			surfaceLessons,
 			previewContext,
 			sessionOpenChanges,
 			replyChangeId,
@@ -2551,7 +2572,18 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 		const imageModel: CloudRuntimeImageModel | undefined = isCloudRuntimeImageModel(sessionTurnRaw.imageModel)
 			? sessionTurnRaw.imageModel
 			: context.imageModel;
-		const memberImagesSection = surfaceMemberImagesSection(await memberImagesRequest, "company_read");
+		const folderClient = new CloudCompanyFolderClient({
+			binding,
+			identity,
+			control: this.#paths,
+			bytes: this.#folderBytes(binding, identity),
+			...(this.#eventHooks ? { signedHooks: this.#eventHooks } : {}),
+		});
+		const [memberImagesResolved, institutionalMemory] = await Promise.all([
+			memberImagesRequest,
+			loadSurfaceInstitutionalMemory(folderClient, surfaceSlug, signal),
+		]);
+		const memberImagesSection = surfaceMemberImagesSection(memberImagesResolved, "company_read");
 		const turnInput: SurfaceSessionTurnInput = {
 			sessionId,
 			surfaceId,
@@ -2604,20 +2636,17 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			...(claimedPaths.length > 0 ? { claimedPaths } : {}),
 			...(siblingSessions.length > 0 ? { siblingSessions } : {}),
 			...(missionId ? { missionId } : {}),
+			...(surfaceLessons.length > 0 ? { surfaceLessons } : {}),
+			...(institutionalMemory.playbookMarkdown
+				? { surfacePlaybookMarkdown: institutionalMemory.playbookMarkdown }
+				: {}),
+			...(institutionalMemory.companySkills.length > 0 ? { companySkills: institutionalMemory.companySkills } : {}),
 			...(voiceModel ? { voiceModel } : {}),
 			...(voiceName ? { voiceName } : {}),
 			...(imageModel ? { imageModel } : {}),
 			...(openScenesOps.length > 0 ? { openScenesOps } : {}),
 			leaseToken,
 		};
-
-		const folderClient = new CloudCompanyFolderClient({
-			binding,
-			identity,
-			control: this.#paths,
-			bytes: this.#folderBytes(binding, identity),
-			...(this.#eventHooks ? { signedHooks: this.#eventHooks } : {}),
-		});
 		const companyInterfacesRequest = this.#loadCompanyInterfacesContext(binding, () => folderClient, signal);
 		companyInterfacesRequest.catch(() => undefined);
 		const stagedNotePaths = new Set<string>();

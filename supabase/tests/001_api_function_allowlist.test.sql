@@ -485,6 +485,8 @@ insert into api_function_allowlist(signature, anon, authenticated, reason) value
 	('public.qorpera_post_mission_note(uuid,text,text)', false, true, 'member: qorpera_assert_surface_member(profile, true); posts a teammate review note on a swarm mission board (20260930968000)'),
 	('public.qorpera_cancel_mission(uuid)', false, true, 'member: qorpera_assert_surface_member(profile, true); cancels a swarm mission and stops active sessions (20260930968000)'),
 	('public.qorpera_ship_mission(uuid)', false, true, 'member: qorpera_assert_surface_member(profile, true); atomically approves and ships ready mission tasks in dependency order (20260930968000)'),
+	('public.qorpera_read_swarm_diagnostics(uuid,integer)', false, true, 'member: qorpera_assert_surface_member(profile, false); reads aggregated swarm runtime telemetry, discard rates, lessons, and recent traces (20260930969000)'),
+	('public.qorpera_dismiss_swarm_lesson(uuid)', false, true, 'member: qorpera_assert_surface_member(profile, true); dismisses a distilled swarm lesson from future turns (20260930969000)'),
 	('public.qorpera_link_surface_track_pr(uuid,jsonb,text)', false, true, 'member: qorpera_assert_surface_member(profile, true) + qorpera_assert_surfaces_enabled(); links or unlinks an external GitHub pull request on a surface track (20260930938000)'),
 	('public.qorpera_list_automations(uuid)', false, true, 'member: qorpera_assert_surface_member(company, false); lists company surface automations (20260930843000)'),
 	('public.qorpera_list_company_code_repositories(uuid)', false, true, 'member: qorpera_assert_surface_member(company, false); lists company code repositories available for binding to live-build surfaces (20260930934000)'),

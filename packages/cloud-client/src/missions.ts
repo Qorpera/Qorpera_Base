@@ -1,8 +1,10 @@
 import {
 	parseSwarmBoardNote,
+	parseSwarmDiagnosticsReport,
 	parseSwarmMission,
 	parseSwarmMissionList,
 	type SwarmBoardNote,
+	type SwarmDiagnosticsReport,
 	type SwarmMission,
 } from "@qorpera/contracts";
 import type { SupabaseClient } from "@supabase/supabase-js";
@@ -87,5 +89,14 @@ export class CloudMissionsClient {
 			note: parseSwarmBoardNote(rec.note, "note"),
 			totalNotes: typeof rec.totalNotes === "number" ? rec.totalNotes : 1,
 		};
+	}
+
+	async readSwarmDiagnostics(companyId: string, days = 7, signal?: AbortSignal): Promise<SwarmDiagnosticsReport> {
+		const data = await this.#rpc("qorpera_read_swarm_diagnostics", { p_company_id: companyId, p_days: days }, signal);
+		return parseSwarmDiagnosticsReport(data, "diagnostics");
+	}
+
+	async dismissSwarmLesson(lessonId: string, signal?: AbortSignal): Promise<void> {
+		await this.#rpc("qorpera_dismiss_swarm_lesson", { p_lesson_id: lessonId }, signal);
 	}
 }

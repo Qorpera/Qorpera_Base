@@ -1003,8 +1003,6 @@ export const SURFACES: Record<string, string> = {
 	"Ready to ship": "Klar til udgivelse",
 	Shipping: "Udgiver",
 	Shipped: "Udgivet",
-	Cancelled: "Annulleret",
-	Queued: "I kø",
 	Running: "Kører",
 	Checking: "Tjekker",
 	"{ready} of {total} tasks ready": "{ready} af {total} opgaver klar",

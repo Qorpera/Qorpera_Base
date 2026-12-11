@@ -174,6 +174,11 @@ export interface SurfaceSessionTurnInput {
 	readonly claimedPaths?: readonly string[] | null;
 	readonly siblingSessions?: readonly SurfaceSiblingSession[] | null;
 	readonly missionId?: string | null;
+	readonly surfaceLessons?: readonly string[] | null;
+	readonly surfacePlaybookMarkdown?: string | null;
+	readonly companySkills?:
+		| readonly { readonly name: string; readonly path: string; readonly summary: string }[]
+		| null;
 	readonly leaseToken?: string | null;
 	readonly voiceModel?: string | null;
 	readonly voiceName?: string | null;
@@ -1532,6 +1537,9 @@ export async function runSurfaceSessionTurn(
 			claimedPaths: input.claimedPaths ?? null,
 			siblingSessions: input.siblingSessions ?? null,
 			missionId: input.missionId ?? null,
+			surfaceLessons: input.surfaceLessons ?? null,
+			surfacePlaybookMarkdown: input.surfacePlaybookMarkdown ?? null,
+			companySkills: input.companySkills ?? null,
 		});
 
 		let outcome: SurfaceSessionTurnExecutionOutcome;
@@ -1791,6 +1799,9 @@ export async function runSurfaceSessionTurn(
 				claimedPaths: input.claimedPaths ?? null,
 				siblingSessions: input.siblingSessions ?? null,
 				missionId: input.missionId ?? null,
+				surfaceLessons: input.surfaceLessons ?? null,
+				surfacePlaybookMarkdown: input.surfacePlaybookMarkdown ?? null,
+				companySkills: input.companySkills ?? null,
 				recordChange: recordChange.bind(ports.surfaceTools),
 			};
 			const codeRequest: SurfaceCodeRepoTurnRequest = {

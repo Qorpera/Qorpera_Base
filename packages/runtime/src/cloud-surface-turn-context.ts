@@ -598,6 +598,11 @@ export interface SurfaceTurnBriefInput {
 	readonly claimedPaths?: readonly string[] | null;
 	readonly siblingSessions?: readonly SurfaceSiblingSession[] | null;
 	readonly missionId?: string | null;
+	readonly surfaceLessons?: readonly string[] | null;
+	readonly surfacePlaybookMarkdown?: string | null;
+	readonly companySkills?:
+		| readonly { readonly name: string; readonly path: string; readonly summary: string }[]
+		| null;
 	readonly recordChange?: CloudSurfaceToolsPort["recordChange"];
 	readonly publishArtifact?: CloudSurfaceToolsPort["publishArtifact"];
 	readonly reportProgress?: CloudSurfaceToolsPort["reportProgress"];
@@ -1120,6 +1125,36 @@ export function buildSurfaceTurnBrief(binding: SurfaceTurnBriefInput): string {
 				"Use `swarm_read_board` to read contracts or findings posted by sibling tasks across Surfaces, and `swarm_post_note` to publish API shapes, schemas, or handoffs for downstream tasks.",
 			].join("\n"),
 		);
+	}
+
+	const surfaceLessons = (binding.surfaceLessons ?? []).filter((item) => item.trim().length > 0);
+	const playbook = binding.surfacePlaybookMarkdown?.trim() || "";
+	if (!binding.isInternalReconciliation && (surfaceLessons.length > 0 || playbook.length > 0)) {
+		const lines: string[] = [
+			"## Surface Playbook & Lessons Learned",
+			"Follow these durable lessons distilled from prior founder feedback, discards, and verified runs on this Surface:",
+		];
+		if (playbook) {
+			lines.push(playbook.slice(0, 6000));
+		}
+		if (surfaceLessons.length > 0) {
+			for (const lesson of surfaceLessons.slice(0, 12)) {
+				lines.push(`- ${lesson.trim()}`);
+			}
+		}
+		sections.push(lines.join("\n"));
+	}
+
+	const companySkills = binding.companySkills ?? [];
+	if (!binding.isInternalReconciliation && companySkills.length > 0) {
+		const lines: string[] = [
+			"## Company Skills",
+			"Reusable company playbooks available in `/company/QorperaOS/skills/` (read the full `SKILL.md` before applying when relevant):",
+		];
+		for (const skill of companySkills.slice(0, 16)) {
+			lines.push(`- **${skill.name}** (\`${skill.path}\`): ${skill.summary}`);
+		}
+		sections.push(lines.join("\n"));
 	}
 
 	const previewBaseChanges = binding.previewBaseChanges ?? [];
