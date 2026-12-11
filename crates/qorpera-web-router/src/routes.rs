@@ -310,6 +310,8 @@ pub struct CustomDomainRecord {
     pub hostname: String,
     pub is_apex: bool,
     pub is_primary: bool,
+    #[serde(default)]
+    pub proxied: bool,
     pub status: DomainStatus,
     pub verification_token: String,
     #[serde(default)]
@@ -1471,6 +1473,7 @@ mod tests {
                     hostname: "nordicbakery.dk".to_string(),
                     is_apex: true,
                     is_primary: true,
+                    proxied: false,
                     status: DomainStatus::TlsActive,
                     verification_token: "tok".to_string(),
                     last_checked_at: None,
@@ -1482,6 +1485,7 @@ mod tests {
                     hostname: "www.nordicbakery.dk".to_string(),
                     is_apex: false,
                     is_primary: false,
+                    proxied: false,
                     status: DomainStatus::DnsVerified,
                     verification_token: "tok2".to_string(),
                     last_checked_at: None,
@@ -1493,6 +1497,7 @@ mod tests {
                     hostname: "unverified.dk".to_string(),
                     is_apex: true,
                     is_primary: false,
+                    proxied: false,
                     status: DomainStatus::PendingDns,
                     verification_token: "tok3".to_string(),
                     last_checked_at: None,

@@ -14,6 +14,7 @@ export interface SiteCustomDomain {
 	readonly hostname: string;
 	readonly isApex: boolean;
 	readonly isPrimary: boolean;
+	readonly proxied: boolean;
 	readonly status: CustomDomainStatus;
 	readonly verificationToken: string;
 	readonly lastCheckedAt: string | null;
@@ -40,6 +41,7 @@ export interface CompanySiteHostingState {
 	readonly edgeIpv4: string | null;
 	readonly edgeIpv6: string | null;
 	readonly edgeCnameTarget: string | null;
+	readonly grantedPlatformDomains: readonly string[];
 	readonly sites: ReadonlyMap<string, SiteHostingEntry>;
 }
 
@@ -49,6 +51,7 @@ export interface AddedSiteDomain {
 	readonly hostname: string;
 	readonly isApex: boolean;
 	readonly isPrimary: boolean;
+	readonly proxied: boolean;
 	readonly status: CustomDomainStatus;
 	readonly verificationToken: string;
 	readonly dns: SiteDnsSetup;
@@ -103,7 +106,13 @@ export interface WebSiteHosting {
 	setPublic(siteId: string, isPublic: boolean, signal?: AbortSignal): Promise<boolean>;
 	checkSlug(siteId: string, slug: string, signal?: AbortSignal): Promise<SiteSlugAvailability>;
 	setSlug(siteId: string, slug: string, signal?: AbortSignal): Promise<UpdatedSiteSlug>;
-	addDomain(siteId: string, hostname: string, isApex: boolean, signal?: AbortSignal): Promise<AddedSiteDomain>;
+	addDomain(
+		siteId: string,
+		hostname: string,
+		isApex: boolean,
+		signal?: AbortSignal,
+		options?: { readonly proxied?: boolean },
+	): Promise<AddedSiteDomain>;
 	removeDomain(domainId: string, signal?: AbortSignal): Promise<boolean>;
 	setPrimaryDomain(domainId: string, signal?: AbortSignal): Promise<string>;
 	recheckDomain(domainId: string, signal?: AbortSignal): Promise<CustomDomainStatus>;
@@ -236,6 +245,7 @@ function parseCustomDomain(value: unknown): SiteCustomDomain | undefined {
 		hostname: item.hostname,
 		isApex: item.isApex,
 		isPrimary: item.isPrimary,
+		proxied: item.proxied === true,
 		status: item.status as CustomDomainStatus,
 		verificationToken: item.verificationToken,
 		lastCheckedAt: nullableString(item.lastCheckedAt),
@@ -341,7 +351,10 @@ export function validateSiteSlugInput(slug: string): SiteSlugValidationProblem |
 	return undefined;
 }
 
-export function validateCustomDomainInput(hostname: string): string | undefined {
+export function validateCustomDomainInput(
+	hostname: string,
+	grantedPlatformDomains: readonly string[] = [],
+): string | undefined {
 	const cleaned = hostname.trim().toLowerCase().replace(/\.$/, "");
 	if (cleaned.length < 4 || cleaned.length > 253 || !FQDN_PATTERN.test(cleaned)) {
 		return "Enter a valid domain name such as example.dk or www.example.dk.";
@@ -349,7 +362,13 @@ export function validateCustomDomainInput(hostname: string): string | undefined 
 	if (/^[0-9.]+$/.test(cleaned)) {
 		return "IP addresses cannot be added as custom domains.";
 	}
-	if (/(?:^|\.)qorpera\.(?:com|site)$/.test(cleaned)) {
+	if (/(?:^|\.)qorpera\.site$/.test(cleaned)) {
+		return "Platform domains cannot be added as custom domains.";
+	}
+	if (
+		/(?:^|\.)qorpera\.com$/.test(cleaned) &&
+		!grantedPlatformDomains.some((domain) => cleanHostname(domain) === cleaned)
+	) {
 		return "Platform domains cannot be added as custom domains.";
 	}
 	return undefined;
@@ -396,6 +415,12 @@ export function parseCompanySiteHostingState(value: unknown): CompanySiteHosting
 			domains,
 		});
 	}
+	const grantedPlatformDomains = Array.isArray(input.grantedPlatformDomains)
+		? input.grantedPlatformDomains
+				.filter((item): item is string => typeof item === "string")
+				.map((item) => cleanHostname(item))
+				.filter((item) => FQDN_PATTERN.test(item))
+		: [];
 	return {
 		hostsDomain: nullableString(input.hostsDomain),
 		hostsEnabled: input.hostsEnabled === true,
@@ -404,6 +429,7 @@ export function parseCompanySiteHostingState(value: unknown): CompanySiteHosting
 		edgeIpv4: nullableString(input.edgeIpv4),
 		edgeIpv6: nullableString(input.edgeIpv6),
 		edgeCnameTarget: nullableString(input.edgeCnameTarget),
+		grantedPlatformDomains,
 		sites,
 	};
 }
@@ -437,6 +463,7 @@ export function parseAddedSiteDomain(value: unknown): AddedSiteDomain {
 		hostname: input.hostname,
 		isApex: input.isApex,
 		isPrimary: input.isPrimary,
+		proxied: input.proxied === true,
 		status: input.status as CustomDomainStatus,
 		verificationToken: input.verificationToken,
 		dns: {
@@ -512,6 +539,7 @@ export function parseUpdatedSiteSlug(value: unknown, siteId: string): UpdatedSit
 
 export function createWebSiteHosting(cloud: Cloud, company: { profileId: string }): WebSiteHosting {
 	if (!UUID_PATTERN.test(company.profileId)) throw new Error("Invalid company for site hosting.");
+	let grantedPlatformDomains: readonly string[] = [];
 	return {
 		async read(signal) {
 			signal?.throwIfAborted();
@@ -520,7 +548,9 @@ export function createWebSiteHosting(cloud: Cloud, company: { profileId: string 
 				HOSTING_TIMEOUT_MS,
 				signal,
 			);
-			return parseCompanySiteHostingState(raw);
+			const parsed = parseCompanySiteHostingState(raw);
+			grantedPlatformDomains = parsed.grantedPlatformDomains;
+			return parsed;
 		},
 		async setPublic(siteId, isPublic, signal) {
 			signal?.throwIfAborted();
@@ -566,22 +596,34 @@ export function createWebSiteHosting(cloud: Cloud, company: { profileId: string 
 			);
 			return parseUpdatedSiteSlug(raw, siteId);
 		},
-		async addDomain(siteId, hostname, isApex, signal) {
+		async addDomain(siteId, hostname, isApex, signal, options) {
 			signal?.throwIfAborted();
 			if (!UUID_PATTERN.test(siteId)) throw new Error("Invalid site.");
-			const problem = validateCustomDomainInput(hostname);
+			const problem = validateCustomDomainInput(hostname, grantedPlatformDomains);
 			if (problem) throw new Error(problem);
+			const cleaned = hostname.trim().toLowerCase().replace(/\.$/, "");
 			const raw = await withCloudDeadline(
 				(deadline) =>
-					cloud.rpc(
-						"qorpera_add_company_site_domain",
-						{
-							p_site_id: siteId,
-							p_hostname: hostname.trim().toLowerCase().replace(/\.$/, ""),
-							p_is_apex: isApex,
-						},
-						deadline,
-					),
+					options?.proxied !== undefined
+						? cloud.rpc(
+								"qorpera_add_company_site_domain",
+								{
+									p_site_id: siteId,
+									p_hostname: cleaned,
+									p_is_apex: isApex,
+									p_proxied: options.proxied,
+								},
+								deadline,
+							)
+						: cloud.rpc(
+								"qorpera_add_company_site_domain",
+								{
+									p_site_id: siteId,
+									p_hostname: cleaned,
+									p_is_apex: isApex,
+								},
+								deadline,
+							),
 				HOSTING_TIMEOUT_MS,
 				signal,
 			);

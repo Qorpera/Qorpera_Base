@@ -5,6 +5,7 @@ import {
 	cloudConnectorOperation,
 	cloudConnectorOperationReads,
 } from "@qorpera/runtime/cloud-connector-catalog";
+import { createCloudflareConnectorAdapters } from "@qorpera/runtime/cloud-connector-cloudflare";
 import { createGitHubConnectorAdapters } from "@qorpera/runtime/cloud-connector-github";
 import {
 	createGmailConnectorAdapters,
@@ -15,10 +16,10 @@ import { expect, it } from "vitest";
 
 const client = { clientId: "client-id-test", clientSecret: "client-secret-test" };
 
-it("declares GitHub, Gmail and Google Drive with closed, runtime-parsable operation schemas", () => {
-	expect(CLOUD_CONNECTORS.map((connector) => connector.id)).toEqual(["github", "gmail", "google_drive"]);
+it("declares GitHub, Gmail, Google Drive and Cloudflare with closed, runtime-parsable operation schemas", () => {
+	expect(CLOUD_CONNECTORS.map((connector) => connector.id)).toEqual(["github", "gmail", "google_drive", "cloudflare"]);
 	const rows = cloudConnectorCatalogRows();
-	expect(rows).toHaveLength(30);
+	expect(rows).toHaveLength(35);
 	expect(new Set(rows.map((row) => row.toolName)).size).toBe(rows.length);
 	for (const row of rows) {
 		expect(row.toolName).toMatch(/^[a-z][a-z0-9_]{0,63}$/);
@@ -66,6 +67,11 @@ it("counts a granted operation as a read only when it is this build's read, at i
 	expect(cloudConnectorOperationReads(granted("github", "list_check_runs"))).toBe(true);
 	expect(cloudConnectorOperationReads(granted("github", "list_branches"))).toBe(true);
 	expect(cloudConnectorOperationReads(granted("gmail", "read_thread"))).toBe(true);
+	expect(cloudConnectorOperationReads(granted("cloudflare", "list_zones"))).toBe(true);
+	expect(cloudConnectorOperationReads(granted("cloudflare", "list_dns_records"))).toBe(true);
+	expect(cloudConnectorOperationReads(granted("cloudflare", "zone_analytics"))).toBe(true);
+	expect(cloudConnectorOperationReads(granted("cloudflare", "upsert_dns_record"))).toBe(false);
+	expect(cloudConnectorOperationReads(granted("cloudflare", "purge_cache"))).toBe(false);
 	expect(cloudConnectorOperationReads(granted("github", "create_repository"))).toBe(false);
 	expect(cloudConnectorOperationReads(granted("github", "create_pull_request"))).toBe(false);
 	expect(cloudConnectorOperationReads(granted("github", "update_pull_request"))).toBe(false);
@@ -83,6 +89,7 @@ it("pins every compiled adapter to the catalog row it implements", () => {
 		...createGitHubConnectorAdapters(),
 		...createGmailConnectorAdapters({ client }),
 		...createGoogleDriveConnectorAdapters({ client }),
+		...createCloudflareConnectorAdapters(),
 	];
 	const rows = cloudConnectorCatalogRows();
 	expect(adapters).toHaveLength(rows.length);

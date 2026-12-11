@@ -25,12 +25,14 @@ import {
 	type SurfaceAutomationSummary,
 	type SurfaceChangeUnit,
 	type SurfaceCombineTracksResult,
+	type SurfaceExternalHostProvider,
 	type SurfaceHistoryDirection,
 	type SurfaceHistoryState,
 	type SurfaceImageRef,
 	type SurfaceKind,
 	type SurfaceMigrationChecklist,
 	type SurfacePreviewCompositionState,
+	type SurfacePublishTarget,
 	type SurfaceReconciliation,
 	type SurfaceSession,
 	type SurfaceSessionArtifact,
@@ -82,6 +84,12 @@ export interface BindSurfaceRepositoryInput {
 	readonly repositoryKey: string;
 	readonly repositorySubpath?: string | null;
 	readonly defaultBranch?: string | null;
+}
+
+export interface SetSurfaceExternalHostInput {
+	readonly externalHostUrl: string | null;
+	readonly externalHostProvider: SurfaceExternalHostProvider | null;
+	readonly publishTarget: SurfacePublishTarget;
 }
 
 export interface SetSurfaceAppRuntimeConfigInput {
@@ -706,6 +714,24 @@ export class CloudSurfacesClient {
 	async getSurfaceAppRuntimeConfig(surfaceId: string, signal?: AbortSignal): Promise<SurfaceAppRuntimeConfig> {
 		const data = await this.#rpc("qorpera_get_surface_app_runtime_config", { p_surface_id: surfaceId }, signal);
 		return parseSurfaceAppRuntimeConfig(data, "runtimeConfig");
+	}
+
+	async setSurfaceExternalHost(
+		surfaceId: string,
+		input: SetSurfaceExternalHostInput,
+		signal?: AbortSignal,
+	): Promise<SurfaceSummary> {
+		const data = await this.#rpc(
+			"qorpera_set_surface_external_host",
+			{
+				p_surface_id: surfaceId,
+				p_external_host_url: input.externalHostUrl,
+				p_external_host_provider: input.externalHostProvider,
+				p_publish_target: input.publishTarget,
+			},
+			signal,
+		);
+		return parseSurfaceSummary(data, "surface");
 	}
 
 	async setSurfaceAppRuntimeConfig(

@@ -359,6 +359,35 @@ function deliverableKindLabel(kind: SurfaceDeliverableKind): string {
 	return t("Article");
 }
 
+function safePrUrl(url: string | null | undefined): string | null {
+	if (!url) return null;
+	try {
+		const parsed = new URL(url);
+		return parsed.protocol === "https:" ? parsed.href : null;
+	} catch {
+		return null;
+	}
+}
+
+function sessionPrLink(session: SurfaceSession): HTMLElement | null {
+	const href = safePrUrl(session.externalPr?.url);
+	if (!href) return null;
+	const num = session.externalPr?.number;
+	const label = num ? `PR #${num}` : t("PR");
+	return h(
+		"a",
+		{
+			class: "surface-drawer-pr-link",
+			href,
+			target: "_blank",
+			rel: "noopener noreferrer",
+			title: t("Open pull request on GitHub"),
+		},
+		h("span", null, label),
+		icon("external"),
+	);
+}
+
 function sameDeps(prev: readonly unknown[] | undefined, next: readonly unknown[]): boolean {
 	if (!prev || prev.length !== next.length) return false;
 	for (let i = 0; i < next.length; i++) {
@@ -1319,6 +1348,8 @@ export class SurfaceSessionDrawer {
 		)
 			return null;
 		const { mark, label } = sessionMark(session);
+		const prHref = safePrUrl(session.externalPr?.url);
+		const prLabel = prHref ? (session.externalPr?.number ? `PR #${session.externalPr.number}` : t("PR")) : null;
 		return h(
 			"button",
 			{
@@ -1332,6 +1363,7 @@ export class SurfaceSessionDrawer {
 				? h("span", { class: "surface-state is-running", role: "img", "aria-label": t("Working") })
 				: h("span", { class: `surface-state${mark ? ` ${mark}` : ""}`, "aria-hidden": "true" }),
 			h("span", { class: "surface-session-row-title" }, session.title),
+			prLabel ? h("span", { class: "surface-session-row-pr" }, prLabel) : null,
 			label ? h("span", { class: `surface-session-row-meta${mark ? ` ${mark}` : ""}` }, label) : null,
 		);
 	}
@@ -1518,7 +1550,14 @@ export class SurfaceSessionDrawer {
 		this.#input.setAttribute("aria-label", t("Steer this session…"));
 		this.#send.setAttribute("aria-label", t("Send"));
 		const hasOutputs = this.#sessionOutputs(session, resolvedSurface, ownedNotes).length > 0;
-		const headDeps: readonly unknown[] = [session.id, session.title, hasOutputs];
+		const prLink = sessionPrLink(session);
+		const headDeps: readonly unknown[] = [
+			session.id,
+			session.title,
+			hasOutputs,
+			session.externalPr?.url ?? null,
+			session.externalPr?.number ?? null,
+		];
 		if (!sameDeps(this.#focusedHeadDeps, headDeps)) {
 			this.#focusedHeadDeps = headDeps;
 			this.#head.className = "surface-drawer-head";
@@ -1535,6 +1574,7 @@ export class SurfaceSessionDrawer {
 					icon("back"),
 				),
 				h("div", { class: "surface-drawer-title" }, h("h2", null, session.title)),
+				...(prLink ? [prLink] : []),
 				...(hasOutputs
 					? [
 							h(

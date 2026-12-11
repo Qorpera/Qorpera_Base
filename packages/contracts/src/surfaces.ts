@@ -95,6 +95,15 @@ export type SurfaceFigure = (typeof SURFACE_FIGURES)[number];
 export const SURFACE_PUBLISH_STATUSES = ["idle", "publishing", "failed"] as const;
 export type SurfacePublishStatus = (typeof SURFACE_PUBLISH_STATUSES)[number];
 
+export const SURFACE_EXTERNAL_HOST_PROVIDERS = ["cloudflare", "vercel", "custom"] as const;
+export type SurfaceExternalHostProvider = (typeof SURFACE_EXTERNAL_HOST_PROVIDERS)[number];
+
+export const SURFACE_PUBLISH_TARGETS = ["qorpera_edge", "github_pr", "github_push"] as const;
+export type SurfacePublishTarget = (typeof SURFACE_PUBLISH_TARGETS)[number];
+
+export const SURFACE_EXTERNAL_HOST_URL_PATTERN =
+	/^https:\/\/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+(?:\/[^\s\u0000-\u001f\u007f]*)?$/;
+
 export const SURFACE_PUBLISH_ASK_STATUSES = ["open", "declined"] as const;
 export type SurfacePublishAskStatus = (typeof SURFACE_PUBLISH_ASK_STATUSES)[number];
 
@@ -319,6 +328,9 @@ export interface SurfaceSummary {
 	readonly repositoryKey: string | null;
 	readonly repositorySubpath?: string | null;
 	readonly defaultBranch?: string;
+	readonly externalHostUrl?: string | null;
+	readonly externalHostProvider?: SurfaceExternalHostProvider | null;
+	readonly publishTarget?: SurfacePublishTarget;
 	readonly folderRoot: string | null;
 	readonly siteSlug: string | null;
 	readonly previewMode: SurfacePreviewMode;
@@ -960,6 +972,18 @@ function parseSurfacePublishAsk(value: unknown, label: string): SurfacePublishAs
 	};
 }
 
+export function isSurfaceExternalHostUrl(value: unknown): value is string {
+	return (
+		typeof value === "string" &&
+		value.length >= 12 &&
+		value.length <= 255 &&
+		!value.includes("@") &&
+		!value.includes("?") &&
+		!value.includes("#") &&
+		SURFACE_EXTERNAL_HOST_URL_PATTERN.test(value)
+	);
+}
+
 export function parseSurfaceSummary(value: unknown, label = "surface"): SurfaceSummary {
 	const raw = parseRecord(value, label);
 	if (typeof raw.autoPublish !== "boolean") throw new WireValueError(`${label}.autoPublish`);
@@ -1017,6 +1041,26 @@ export function parseSurfaceSummary(value: unknown, label = "surface"): SurfaceS
 				: (() => {
 						throw new WireValueError(`${label}.defaultBranch`);
 					})();
+	const externalHostUrl =
+		raw.externalHostUrl === undefined
+			? undefined
+			: raw.externalHostUrl === null
+				? null
+				: isSurfaceExternalHostUrl(raw.externalHostUrl)
+					? raw.externalHostUrl
+					: (() => {
+							throw new WireValueError(`${label}.externalHostUrl`);
+						})();
+	const externalHostProvider =
+		raw.externalHostProvider === undefined
+			? undefined
+			: raw.externalHostProvider === null
+				? null
+				: parseEnum(raw.externalHostProvider, SURFACE_EXTERNAL_HOST_PROVIDERS, `${label}.externalHostProvider`);
+	const publishTarget =
+		raw.publishTarget === undefined || raw.publishTarget === null
+			? undefined
+			: parseEnum(raw.publishTarget, SURFACE_PUBLISH_TARGETS, `${label}.publishTarget`);
 	return {
 		id: parseUuid(raw.id, `${label}.id`),
 		slug: parseSurfaceSlug(raw.slug, `${label}.slug`),
@@ -1032,6 +1076,9 @@ export function parseSurfaceSummary(value: unknown, label = "surface"): SurfaceS
 		repositoryKey: parseOptionalText(raw.repositoryKey, `${label}.repositoryKey`, 200),
 		...(repositorySubpath !== undefined ? { repositorySubpath } : {}),
 		...(defaultBranch !== undefined ? { defaultBranch } : {}),
+		...(externalHostUrl !== undefined ? { externalHostUrl } : {}),
+		...(externalHostProvider !== undefined ? { externalHostProvider } : {}),
+		...(publishTarget !== undefined ? { publishTarget } : {}),
 		folderRoot: parseOptionalText(raw.folderRoot, `${label}.folderRoot`, 256),
 		siteSlug: parseOptionalText(raw.siteSlug, `${label}.siteSlug`, 64),
 		previewMode: parseEnum(raw.previewMode, SURFACE_PREVIEW_MODES, `${label}.previewMode`),

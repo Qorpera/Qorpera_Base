@@ -12,6 +12,7 @@ import {
 	sharedProductAssetCandidates,
 } from "@qorpera/contracts";
 import { withAbortScope } from "./abort-scope.ts";
+import type { CodeGitHubSync, CodeGitHubSyncOutcome } from "./code-github-sync.ts";
 import {
 	CODE_AREA_IN_QORPERA_REF,
 	type CodeHostJob,
@@ -136,6 +137,7 @@ export type SurfaceSiteTreeRead = (
 export interface SurfaceCodeHostWorkerOptions {
 	readonly control: SurfaceCodeHostControl;
 	readonly hosts: Pick<CodeHostJobs, "run">;
+	readonly githubSync?: Pick<CodeGitHubSync, "run">;
 	readonly readTree?: SurfaceSiteTreeRead;
 	readonly readBuiltTree?: CodeSiteTreeRead;
 	readonly readPlan?: SurfacePreviewPlanRead;
@@ -1003,6 +1005,7 @@ function isUnseededAreaRefusal(error: unknown): boolean {
 export class SurfaceCodeHostWorker {
 	readonly #control: SurfaceCodeHostControl;
 	readonly #hosts: Pick<CodeHostJobs, "run">;
+	readonly #githubSync: Pick<CodeGitHubSync, "run"> | undefined;
 	readonly #readTree: SurfaceSiteTreeRead;
 	readonly #readBuiltTree: CodeSiteTreeRead;
 	readonly #readPlan: SurfacePreviewPlanRead;
@@ -1041,6 +1044,7 @@ export class SurfaceCodeHostWorker {
 	constructor(options: SurfaceCodeHostWorkerOptions) {
 		this.#control = options.control;
 		this.#hosts = options.hosts;
+		this.#githubSync = options.githubSync;
 		this.#readTree = options.readTree ?? readSurfaceSiteTree;
 		this.#readBuiltTree = options.readBuiltTree ?? readCodeSiteTree;
 		this.#readPlan = options.readPlan ?? readSurfacePreviewPlan;
@@ -3082,6 +3086,18 @@ export class SurfaceCodeHostWorker {
 			);
 			return true;
 		};
+		if (pub.publishTarget === "github_pr" || pub.publishTarget === "github_push") {
+			return await this.#publishToGitHub(
+				pub,
+				repository,
+				environmentId,
+				explicitHeadSha,
+				controlPlane,
+				leaseField,
+				failPublish,
+				signal,
+			);
+		}
 		const productFolderRoots = await this.#resolveProductFolderRoots(pub.profileId, signal);
 		const area = codeAreaPath(repository);
 		const readPublish = async (codeHostJob: CodeHostJob, seedFirst: boolean): Promise<PreparedSurfaceSite> => {
@@ -3163,6 +3179,234 @@ export class SurfaceCodeHostWorker {
 			},
 			signal,
 		);
+	}
+
+	async #publishToGitHub(
+		pub: ClaimedSurfacePublishJob,
+		repository: CloudCodingRepository,
+		environmentId: string,
+		explicitHeadSha: string | null,
+		controlPlane: ReturnType<typeof createControlPlaneBridge>,
+		leaseField: { readonly leaseToken?: string | null },
+		failPublish: (errorDetail: string) => Promise<true>,
+		signal: AbortSignal,
+	): Promise<boolean> {
+		if (!this.#githubSync) {
+			return await failPublish("GitHub publishing is not configured on this worker.");
+		}
+		const githubRepo = pub.githubRepository?.trim() ?? "";
+		const parts = githubRepo.split("/");
+		const githubOwner = parts.length === 2 ? (parts[0]?.trim() ?? "") : "";
+		const githubName = parts.length === 2 ? (parts[1]?.trim() ?? "") : "";
+		if (
+			!githubOwner ||
+			!githubName ||
+			!/^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/.test(githubOwner) ||
+			!/^[A-Za-z0-9_.-]{1,100}$/.test(githubName)
+		) {
+			return await failPublish("Connect this surface to an imported GitHub repository before publishing to GitHub.");
+		}
+		const area = codeAreaPath(repository);
+		const resolveHead = async (codeHostJob: CodeHostJob, seedFirst: boolean): Promise<string> => {
+			if (seedFirst) {
+				await prepareSurfaceRepository(codeHostJob, { repository, slug: repository.name });
+			}
+			const resolveJob: CodeHostJob = seedFirst ? { ...codeHostJob, preparedKeptArea: area } : codeHostJob;
+			const resolved = await resolveMainHeadAndTree(resolveJob, repository, explicitHeadSha, {
+				readOnly: !seedFirst,
+			});
+			return resolved.headSha;
+		};
+		let headSha: string;
+		try {
+			let ran: { readonly yielded: false; readonly value: string } | { readonly yielded: true };
+			try {
+				ran = await this.#runYieldable<string>(
+					pub.profileId,
+					environmentId,
+					signal,
+					(codeHostJob) => resolveHead(codeHostJob, false),
+					{ readOnly: true },
+				);
+			} catch (error) {
+				if (!isUnseededAreaRefusal(error) || signal.aborted) throw error;
+				ran = await this.#runYieldable<string>(pub.profileId, environmentId, signal, (codeHostJob) =>
+					resolveHead(codeHostJob, true),
+				);
+			}
+			if (ran.yielded) {
+				this.#emit({
+					event: "surface-code-host-yielded",
+					kind: "publish",
+					jobId: pub.jobId,
+					surfaceId: pub.surfaceId,
+				});
+				return false;
+			}
+			headSha = ran.value;
+		} catch (error) {
+			if (signal.aborted) throw error;
+			return await failPublish(
+				surfaceFailureDetail(error, null, "Surface publish read failed", { native: Boolean(this.#nativeEdge) }),
+			);
+		}
+		const baseBranch = pub.defaultBranch?.trim() || "main";
+		const formatFailure = (outcome: Extract<CodeGitHubSyncOutcome, { state: "refused" | "failed" }>): string => {
+			if (outcome.state === "refused") {
+				if (outcome.code === "GITHUB_SYNC_AUTH_REFUSED") {
+					return "GitHub rejected the push. Reconnect GitHub with write access to this repository.";
+				}
+				if (outcome.code === "GITHUB_SYNC_NON_FAST_FORWARD") {
+					return "GitHub branch has newer commits. Pull from GitHub first and retry publish.";
+				}
+				if (outcome.code === "GITHUB_SYNC_DEFAULT_BRANCH_PROTECTED") {
+					return "Default branch is protected on GitHub. Switch publish target to GitHub PR.";
+				}
+				if (outcome.code === "GITHUB_SYNC_SECRET_DETECTED") {
+					return "Push blocked because a secret pattern was detected in the repository.";
+				}
+				return outcome.messages?.[0] || `GitHub refused publish (${outcome.code}).`;
+			}
+			return `GitHub publish failed (${outcome.code}).`;
+		};
+		const token = pub.leaseToken ?? pub.jobId;
+		if (pub.publishTarget === "github_push") {
+			const pushed = await this.#githubSync.run(
+				{
+					kind: "github_sync",
+					requestId: pub.jobId,
+					token,
+					companyId: pub.profileId,
+					environmentId,
+					owner: repository.owner,
+					name: repository.name,
+					op: "push",
+					githubRepo,
+					githubOwner,
+					githubName,
+					remoteBranch: baseBranch,
+					localRef: headSha,
+					allowDefaultBranch: true,
+				},
+				signal,
+			);
+			if (pushed.state === "busy") {
+				this.#emit({
+					event: "surface-code-host-yielded",
+					kind: "publish",
+					jobId: pub.jobId,
+					surfaceId: pub.surfaceId,
+				});
+				return false;
+			}
+			if (pushed.state !== "done") {
+				return await failPublish(formatFailure(pushed));
+			}
+			this.#emit({
+				event: "surface-code-host-github-published",
+				jobId: pub.jobId,
+				surfaceId: pub.surfaceId,
+				target: "github_push",
+				githubRepo,
+				branch: baseBranch,
+				headSha,
+			});
+		} else {
+			const slugPart =
+				(pub.surfaceSlug || repository.name)
+					.toLowerCase()
+					.replace(/[^a-z0-9-]+/g, "-")
+					.replace(/^-+|-+$/g, "")
+					.slice(0, 32) || "site";
+			const headBranch = `qorpera/${slugPart}-${headSha.slice(0, 8)}`;
+			const pushed = await this.#githubSync.run(
+				{
+					kind: "github_sync",
+					requestId: pub.jobId,
+					token,
+					companyId: pub.profileId,
+					environmentId,
+					owner: repository.owner,
+					name: repository.name,
+					op: "push",
+					githubRepo,
+					githubOwner,
+					githubName,
+					remoteBranch: headBranch,
+					localRef: headSha,
+					allowDefaultBranch: false,
+				},
+				signal,
+			);
+			if (pushed.state === "busy") {
+				this.#emit({
+					event: "surface-code-host-yielded",
+					kind: "publish",
+					jobId: pub.jobId,
+					surfaceId: pub.surfaceId,
+				});
+				return false;
+			}
+			if (pushed.state !== "done") {
+				return await failPublish(formatFailure(pushed));
+			}
+			const label = pub.surfaceTitle?.trim() || pub.surfaceSlug?.trim() || repository.name;
+			const pr = await this.#githubSync.run(
+				{
+					kind: "github_sync",
+					requestId: `${pub.jobId}-pr`,
+					token,
+					companyId: pub.profileId,
+					environmentId,
+					owner: repository.owner,
+					name: repository.name,
+					op: "create_pr",
+					githubRepo,
+					githubOwner,
+					githubName,
+					headBranch,
+					baseBranch,
+					title: `Publish ${label} (${headSha.slice(0, 7)})`,
+					body: pub.externalHostUrl
+						? `Published from Qorpera for ${pub.externalHostUrl}.\n\nCommit: \`${headSha}\``
+						: `Published from Qorpera.\n\nCommit: \`${headSha}\``,
+				},
+				signal,
+			);
+			if (pr.state === "busy") {
+				this.#emit({
+					event: "surface-code-host-yielded",
+					kind: "publish",
+					jobId: pub.jobId,
+					surfaceId: pub.surfaceId,
+				});
+				return false;
+			}
+			if (pr.state !== "done") {
+				return await failPublish(formatFailure(pr));
+			}
+			this.#emit({
+				event: "surface-code-host-github-published",
+				jobId: pub.jobId,
+				surfaceId: pub.surfaceId,
+				target: "github_pr",
+				githubRepo,
+				headBranch,
+				baseBranch,
+				headSha,
+				...(pr.result === "pr_created" ? { prUrl: pr.url, prNumber: pr.number } : {}),
+			});
+		}
+		await controlPlane.completeSurfacePublish(
+			{
+				jobId: pub.jobId,
+				status: "published",
+				publishedHeadSha: headSha,
+				...leaseField,
+			},
+			signal,
+		);
+		return true;
 	}
 
 	async #runCleanup(cleanup: ClaimedSurfaceCleanupJob, signal: AbortSignal): Promise<boolean> {

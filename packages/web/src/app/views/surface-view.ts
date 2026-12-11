@@ -10,8 +10,8 @@ import {
 } from "@qorpera/contracts";
 import { reviveFigures } from "../../ui/avatar.ts";
 import { type ContextMenu, type MenuEntry, openContextMenu, openMenu } from "../../ui/context-menu.ts";
-import { growToText, h, icon, personAvatar } from "../../ui/dom.ts";
-import type { GitHubAutosyncCardWatch } from "../../ui/github-autosync-card.ts";
+import { growToText, h, icon, personAvatar, replace } from "../../ui/dom.ts";
+import { type GitHubAutosyncCardWatch, gitHubAutosyncPieceLine } from "../../ui/github-autosync-card.ts";
 import { reviveGroupAvatars } from "../../ui/group-avatar.ts";
 import { playOnce } from "../../ui/motion.ts";
 import { t } from "../../ui/preferences.ts";
@@ -370,6 +370,7 @@ export class SurfaceView {
 	readonly #reportSlot = h("div", { class: "surface-report-slot", hidden: true });
 	readonly #compareColumns = h("div", { class: "surface-compare-columns" });
 	readonly #frames = h("div", { class: "surface-frames", hidden: true });
+	readonly #syncLine = h("div", { class: "surface-sync-bar", hidden: true });
 	readonly #banner = h("div", { class: "surface-banners" });
 	readonly #chips = h("div", { class: "surface-chips" });
 	readonly #targetRow = h("div", { class: "surface-target-row" });
@@ -420,6 +421,7 @@ export class SurfaceView {
 	#workbenchMode = false;
 	#workbenchFullPreview = false;
 	#directApply = false;
+	#stopSyncLine: (() => void) | undefined;
 	#historyShown = "";
 	#framesMode: "none" | "primary" | "compare" = "none";
 	#pointing = false;
@@ -509,7 +511,7 @@ export class SurfaceView {
 			onPassSent: (previewId, pass) => host.store.markPreviewPassConsumed(previewId, pass),
 			onNeedFreshPass: (previewId, stalePass) => this.#needFreshPass(previewId, stalePass),
 		});
-		this.#topSlot.append(this.#banner);
+		this.#topSlot.append(this.#syncLine, this.#banner);
 		this.#phoneSizer.append(
 			this.#phoneBody,
 			this.#loadingSlot,
@@ -906,6 +908,14 @@ export class SurfaceView {
 		if (!this.#input.disabled) this.#input.focus({ preventScroll: true });
 	}
 
+	#clearSyncLine(): void {
+		this.#stopSyncLine?.();
+		this.#stopSyncLine = undefined;
+		this.#syncLine.hidden = true;
+		replace(this.#syncLine);
+		this.#syncTopSlot();
+	}
+
 	// WHY: Keep a warm SurfaceView shell in the LRU while clearing live door/local iframes and global listeners that detach destroys.
 	park(): void {
 		if (this.#deactivated || this.#disposed || this.#parked) return;
@@ -913,6 +923,7 @@ export class SurfaceView {
 		this.#needsRevive = true;
 		this.#cancelReady?.();
 		this.#cancelReady = undefined;
+		this.#clearSyncLine();
 		this.#workbench?.park();
 		this.#address.close();
 		if (this.#pointing) this.#setPointing(false);
@@ -974,6 +985,7 @@ export class SurfaceView {
 		this.#attachedReportParked = false;
 		this.#cancelReady?.();
 		this.#cancelReady = undefined;
+		this.#clearSyncLine();
 		this.#workbench?.deactivate();
 		this.#address.close();
 		if (this.#pointing) this.#setPointing(false);
@@ -1031,6 +1043,7 @@ export class SurfaceView {
 		const state = store.state;
 		const surface = this.surface;
 		if (!surface) {
+			this.#clearSyncLine();
 			this.#hasNotch = false;
 			this.#barOpen = false;
 			this.#barPinned = false;
@@ -1100,6 +1113,7 @@ export class SurfaceView {
 		const isWorkbenchCapable = isAppWorkbenchSurface(surface, look);
 		const useWorkbench = isWorkbenchCapable && !this.#workbenchFullPreview;
 		if (useWorkbench) {
+			this.#clearSyncLine();
 			this.#workbenchMode = true;
 			this.#directApply = false;
 			this.el.classList.add("is-workbench");
@@ -1542,20 +1556,24 @@ export class SurfaceView {
 		const live = surface.archetype === "live_build";
 		const served = this.#host.isSiteLive?.(surface);
 		const siteLive = served === true;
-		const addressShown = live && siteLive;
+		const externalHostUrl = surface.externalHostUrl?.trim() || null;
+		const hasExternalHost = Boolean(externalHostUrl);
+		const addressShown = live && (siteLive || hasExternalHost);
 		const reader = addressShown ? this.#host.siteHosting?.(surface) : undefined;
-		const addressKey = this.#address.sync(addressShown, reader, surface.liveUrl);
+		const addressKey = this.#address.sync(addressShown, reader, surface.liveUrl || externalHostUrl);
 		const mark = this.#address.mark();
 		const site: AddressMark =
 			!live || !this.#host.isSiteLive
 				? "live"
-				: served === undefined
-					? "unknown"
-					: !siteLive
-						? "private"
-						: reader && surface.liveUrl && !(mark === "unknown" && this.#address.readFailed)
-							? mark
-							: "live";
+				: hasExternalHost
+					? "live"
+					: served === undefined
+						? "unknown"
+						: !siteLive
+							? "private"
+							: reader && surface.liveUrl && !(mark === "unknown" && this.#address.readFailed)
+								? mark
+								: "live";
 		this.#sitePublic = site === "live";
 		if (site === "private" && !this.#address.isWriting) this.#publishWhileNotLive(surface);
 		if (!directApply && mark === "live" && !this.#address.isWriting) this.#switchAutoPublishOffOwed(surface);
@@ -1580,7 +1598,7 @@ export class SurfaceView {
 			const historyBusy = Boolean(state.busy[`history:${surface.id}`] || history?.busy);
 			const canBack = Boolean(canEdit && history?.canBack && !historyBusy && !isLocalSurfaceId(surface.id));
 			const canForward = Boolean(canEdit && history?.canForward && !historyBusy && !isLocalSurfaceId(surface.id));
-			const showSettings = Boolean(live && siteLive && this.#address.button());
+			const showSettings = Boolean(live && (siteLive || hasExternalHost) && this.#address.button());
 			const historyKey = JSON.stringify([
 				surface.id,
 				canBack,
@@ -1667,6 +1685,9 @@ export class SurfaceView {
 			surface.archetype,
 			look.kind,
 			surface.liveUrl,
+			surface.externalHostUrl ?? null,
+			surface.externalHostProvider ?? null,
+			surface.publishTarget ?? "qorpera_edge",
 			surface.repositoryKey,
 			surface.repositorySubpath ?? null,
 			surface.defaultBranch ?? "main",
@@ -2518,12 +2539,29 @@ export class SurfaceView {
 			);
 		}
 		this.#banner.replaceChildren(...banners);
+		this.#drawSyncLine(surface);
 		this.#syncTopSlot();
 		this.el.classList.toggle("has-banner", banners.length > 0);
 	}
 
+	#drawSyncLine(surface: SurfaceSummary | undefined): void {
+		const show = Boolean(surface && surface.sourceKind === "code_repo" && !this.#directApply && !this.#workbenchMode);
+		const watch = show ? this.#host.githubAutosync?.() : undefined;
+		if (watch && !this.#stopSyncLine) {
+			this.#stopSyncLine = watch.subscribe(() => this.#drawSyncLine(this.surface));
+		}
+		if (!watch && this.#stopSyncLine) {
+			this.#stopSyncLine();
+			this.#stopSyncLine = undefined;
+		}
+		const line = watch && surface ? gitHubAutosyncPieceLine(watch, surface.id) : null;
+		this.#syncLine.hidden = !line;
+		replace(this.#syncLine, line);
+		this.#syncTopSlot();
+	}
+
 	#syncTopSlot(): void {
-		this.#topSlot.hidden = this.#banner.childElementCount === 0;
+		this.#topSlot.hidden = this.#banner.childElementCount === 0 && this.#syncLine.hidden;
 	}
 
 	#setPointing(active: boolean): void {
@@ -2884,12 +2922,12 @@ export class SurfaceView {
 			case "publish-menu": {
 				const box = target.getBoundingClientRect();
 				const items = [];
-				if (surface.liveUrl) {
-					const url = surface.liveUrl;
+				const openUrl = surface.externalHostUrl?.trim() || surface.liveUrl;
+				if (openUrl) {
 					items.push({
-						label: t("Open {host}", { host: hostOf(url) }),
+						label: t("Open {host}", { host: hostOf(openUrl) }),
 						icon: "external",
-						select: () => window.open(url, "_blank", "noopener"),
+						select: () => window.open(openUrl, "_blank", "noopener"),
 					});
 				}
 				items.push({
