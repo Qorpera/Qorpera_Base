@@ -8,6 +8,7 @@ import { SurfaceLayoutView } from "../src/app/views/surface-layout-view.ts";
 import { SurfaceReportView } from "../src/app/views/surface-report-view.ts";
 import { studioHtmlDependencyChanged } from "../src/app/views/surface-studio-html.ts";
 import { SurfaceStudioView } from "../src/app/views/surface-studio-view.ts";
+import { PAGE_PATCH, PAGE_PATCH_READY, PAGE_PATCHED, PAGE_READY } from "../src/ui/page-frame.ts";
 import { CHANGES, change, fakeClient, session, storeWith, summary, workspace } from "./surface-fixtures.ts";
 
 const ROOT = "surfaces/demo";
@@ -323,6 +324,191 @@ describe("Slice 21 Batch 5 fixes", () => {
 		expect(view.el.querySelector(".studio-stage:not(.is-empty)")).not.toBeNull();
 		life.abort();
 		view.dispose();
+		store.dispose();
+	});
+
+	it("patches Studio HTML pages, modules, and Report HTML deliverables in place when scripts stay unchanged and remounts when scripts change", async () => {
+		const attachPatchPort = (iframe: HTMLIFrameElement) => {
+			const post = vi.spyOn(iframe.contentWindow as Window, "postMessage").mockImplementation(() => {});
+			iframe.dispatchEvent(new Event("load"));
+			const readyEvent = new MessageEvent("message", { data: { type: PAGE_READY } });
+			Object.defineProperty(readyEvent, "source", { value: iframe.contentWindow });
+			window.dispatchEvent(readyEvent);
+			const [, , transfer] = post.mock.calls[0] as unknown as [unknown, string, MessagePort[]];
+			const port = transfer[0]!;
+			const patches: string[] = [];
+			port.addEventListener("message", (event: MessageEvent) => {
+				const data = event.data as Record<string, unknown> | null;
+				if (data?.type === PAGE_PATCH && typeof data.id === "number") {
+					patches.push(String(data.html ?? ""));
+					port.postMessage({ type: PAGE_PATCHED, id: data.id, ok: true });
+				}
+			});
+			port.start();
+			port.postMessage({ type: PAGE_PATCH_READY });
+			return patches;
+		};
+
+		const surface = studioSurface();
+		const patchChange = change(CHANGES[0], 1, "staged", { surfaceId: surface.id, kind: "folder_patch" });
+		const activeSession = session(["staged"], { surfaceId: surface.id, changes: [patchChange] });
+		const store = storeWith(
+			fakeClient({
+				listSurfaces: vi.fn(async () => [surface]),
+				getSurfaceWorkspace: vi.fn(async () => workspace([activeSession], { surface })),
+			}),
+		);
+		await store.load();
+		await store.openSurface(surface.slug);
+		store.openDrawer(surface.id, activeSession.id);
+		store.setMode("preview");
+
+		const life = new AbortController();
+		const layoutJson = JSON.stringify({
+			schema: SURFACE_LAYOUT_SCHEMA,
+			tabs: [
+				{
+					id: "overview",
+					title: "Overview",
+					blocks: [
+						{ type: "artifacts", heading: "Pages" },
+						{ type: "module", from: "widget", heading: "Widget" },
+					],
+				},
+			],
+		});
+		const studioPatches: Record<
+			string,
+			{ readonly op: "write_text"; readonly path: string; readonly content: string }[]
+		> = {
+			[patchChange.id]: [
+				{
+					op: "write_text",
+					path: "preview.html",
+					content: "<!doctype html><style>p{color:#111}</style><p>V1</p><script>window.a=1;</script>",
+				},
+				{
+					op: "write_text",
+					path: "widget/index.html",
+					content: "<!doctype html><p>Widget V1</p><script>window.w=1;</script>",
+				},
+			],
+		};
+		const studioView = new SurfaceStudioView({
+			store,
+			surface,
+			signal: life.signal,
+			baseFiles: {
+				[`${ROOT}/layout.json`]: layoutJson,
+			},
+			patches: studioPatches,
+			timeSlice: false,
+		});
+		document.body.append(studioView.el);
+
+		const pageSection = studioView.el.querySelector<HTMLElement>(
+			'section.studio-html-card[data-file$="preview.html"]',
+		)!;
+		const pageIframe = pageSection.querySelector<HTMLIFrameElement>("iframe.studio-html-frame")!;
+		const modSection = studioView.el.querySelector<HTMLElement>('section.studio-module[data-module="widget"]')!;
+		const modIframe = modSection.querySelector<HTMLIFrameElement>("iframe.studio-module-frame")!;
+		const pagePatches = attachPatchPort(pageIframe);
+		const modPatches = attachPatchPort(modIframe);
+		await new Promise((resolve) => setTimeout(resolve, 15));
+
+		studioPatches[patchChange.id] = [
+			{
+				op: "write_text",
+				path: "preview.html",
+				content: "<!doctype html><style>p{color:#05f}</style><p>V2</p><script>window.a=1;</script>",
+			},
+			{
+				op: "write_text",
+				path: "widget/index.html",
+				content: "<!doctype html><p>Widget V2</p><script>window.w=1;</script>",
+			},
+		];
+		studioView.update();
+		await vi.waitFor(() => expect(pagePatches).toHaveLength(1));
+		await vi.waitFor(() => expect(modPatches).toHaveLength(1));
+		expect(studioView.el.querySelector('section.studio-html-card[data-file$="preview.html"]')).toBe(pageSection);
+		expect(studioView.el.querySelector("iframe.studio-html-frame")).toBe(pageIframe);
+		expect(studioView.el.querySelector('section.studio-module[data-module="widget"]')).toBe(modSection);
+		expect(studioView.el.querySelector("iframe.studio-module-frame")).toBe(modIframe);
+		expect(pagePatches[0]).toContain("V2");
+		expect(modPatches[0]).toContain("Widget V2");
+		expect(studioView.el.dataset.projectionMode).toBe("patch");
+
+		studioPatches[patchChange.id] = [
+			{
+				op: "write_text",
+				path: "preview.html",
+				content: "<!doctype html><style>p{color:#05f}</style><p>V3</p><script>window.a=2;</script>",
+			},
+			{
+				op: "write_text",
+				path: "widget/index.html",
+				content: "<!doctype html><p>Widget V2</p><script>window.w=1;</script>",
+			},
+		];
+		studioView.update();
+		expect(studioView.el.querySelector("iframe.studio-html-frame")).not.toBe(pageIframe);
+		expect(studioView.el.querySelector("iframe.studio-module-frame")).toBe(modIframe);
+
+		const reportPatchMap: Record<
+			string,
+			{ readonly op: "write_text"; readonly path: string; readonly content: string }[]
+		> = {
+			[patchChange.id]: [
+				{
+					op: "write_text",
+					path: "report.html",
+					content: "<!doctype html><title>Report</title><p>R1</p><script>window.r=1;</script>",
+				},
+			],
+		};
+		const reportView = new SurfaceReportView({
+			store,
+			surface,
+			signal: life.signal,
+			baseFiles: {},
+			patches: reportPatchMap,
+			timeSlice: false,
+		});
+		document.body.append(reportView.el);
+		const reportLayout = reportView.el.querySelector<HTMLElement>(".report-layout.is-html")!;
+		const reportIframe = reportView.el.querySelector<HTMLIFrameElement>("iframe.report-html-frame")!;
+		const reportPatches = attachPatchPort(reportIframe);
+		await new Promise((resolve) => setTimeout(resolve, 15));
+
+		reportPatchMap[patchChange.id] = [
+			{
+				op: "write_text",
+				path: "report.html",
+				content: "<!doctype html><title>Report</title><p>R2</p><script>window.r=1;</script>",
+			},
+		];
+		reportView.update();
+		await vi.waitFor(() => expect(reportPatches).toHaveLength(1));
+		expect(reportView.el.querySelector(".report-layout.is-html")).toBe(reportLayout);
+		expect(reportView.el.querySelector("iframe.report-html-frame")).toBe(reportIframe);
+		expect(reportPatches[0]).toContain("R2");
+		expect(reportView.el.dataset.projectionMode).toBe("patch");
+
+		reportPatchMap[patchChange.id] = [
+			{
+				op: "write_text",
+				path: "report.html",
+				content: "<!doctype html><title>Report</title><p>R3</p><script>window.r=2;</script>",
+			},
+		];
+		reportView.update();
+		expect(reportView.el.querySelector("iframe.report-html-frame")).not.toBe(reportIframe);
+		expect(reportView.el.dataset.projectionMode).toBe("mount");
+
+		life.abort();
+		studioView.dispose();
+		reportView.dispose();
 		store.dispose();
 	});
 });

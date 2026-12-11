@@ -10,6 +10,7 @@ import { AppFrame } from "../../ui/app-frame.ts";
 import { h } from "../../ui/dom.ts";
 import { markdown } from "../../ui/markdown.ts";
 import { playOnce } from "../../ui/motion.ts";
+import { htmlScriptSignature } from "../../ui/page-frame.ts";
 import { t } from "../../ui/preferences.ts";
 import { surfaceSkeleton } from "../../ui/skeleton.ts";
 import { createFrameBudget, hasBrowserCompositor, yieldToMain } from "../../ui/time-slice.ts";
@@ -224,7 +225,22 @@ export class SurfaceReportView {
 	#settleTimer: ReturnType<typeof setTimeout> | undefined;
 	#renderSeq = 0;
 	#parked = false;
-	readonly #htmlFrames: AppFrame[] = [];
+	#activeHtmlSlot:
+		| {
+				readonly path: string;
+				readonly base: string;
+				readonly scriptSignature: string | undefined;
+				readonly frame: AppFrame;
+				readonly layout: HTMLElement;
+				readonly card: HTMLElement;
+				readonly ctx: {
+					files: Readonly<Record<string, string>>;
+					binaries: Readonly<Record<string, StudioBinaryRef>>;
+					folderRoot: string | null | undefined;
+				};
+				html: string;
+		  }
+		| undefined;
 	readonly #pdfs: SurfacePdfViewer;
 	#postPage: AbortController | null = null;
 
@@ -266,27 +282,25 @@ export class SurfaceReportView {
 		this.#baseFiles = files;
 	}
 
-	#disposeLiveParts(): void {
-		for (const frame of this.#htmlFrames) frame.dispose();
-		this.#htmlFrames.length = 0;
+	#disposeLiveParts(preserveActiveHtml = false): void {
+		if (!preserveActiveHtml && this.#activeHtmlSlot) {
+			this.#activeHtmlSlot.frame.dispose();
+			this.#activeHtmlSlot = undefined;
+		}
 		this.#postPage?.abort();
 		this.#postPage = null;
 	}
 
-	#createHtmlFrame(
-		html: string,
-		htmlPath: string,
+	#createReportAppFrame(
+		live: string,
+		base: string,
 		title: string,
-		files: Readonly<Record<string, string>>,
-		binaries: Readonly<Record<string, StudioBinaryRef>>,
-		compiledTokensCss: string,
-		folderRoot: string | null | undefined,
-	): HTMLElement {
-		const live = prepareStudioHtmlPreview(html, htmlPath, files, compiledTokensCss, binaries, folderRoot);
-		if (live === null) {
-			return h("p", { class: "studio-html-fallback" }, t("This page can't be shown live."));
-		}
-		const base = studioFrameBase(htmlPath, folderRoot);
+		ctx: {
+			files: Readonly<Record<string, string>>;
+			binaries: Readonly<Record<string, StudioBinaryRef>>;
+			folderRoot: string | null | undefined;
+		},
+	): AppFrame {
 		const frame: AppFrame = new AppFrame(
 			{ html: live, base },
 			t("Page: {name}", { name: title }),
@@ -295,10 +309,10 @@ export class SurfaceReportView {
 				if (call.method !== "file") return { ok: false, error: t("This page can't be shown here.") };
 				const rawPath = typeof call.params.path === "string" ? call.params.path : "";
 				const rawBase = typeof call.params.base === "string" ? call.params.base : "";
-				const key = resolveStudioFrameAssetPath(folderRoot, rawBase, rawPath);
+				const key = resolveStudioFrameAssetPath(ctx.folderRoot, rawBase, rawPath);
 				if (!key) return { ok: false, error: t("This file isn't available.") };
-				if (Object.hasOwn(binaries, key)) {
-					const ref = binaries[key]!;
+				if (Object.hasOwn(ctx.binaries, key)) {
+					const ref = ctx.binaries[key]!;
 					try {
 						const bytes = await this.#options.store.readStudioBinary(ref, frame.signal);
 						if (frame.signal.aborted) return { ok: false, error: t("This file isn't available.") };
@@ -307,16 +321,128 @@ export class SurfaceReportView {
 						return { ok: false, error: t("This file isn't available.") };
 					}
 				}
-				if (Object.hasOwn(files, key)) {
-					return { ok: true, value: new Blob([files[key]!], { type: studioAssetMimeType(key) }) };
+				if (Object.hasOwn(ctx.files, key)) {
+					return { ok: true, value: new Blob([ctx.files[key]!], { type: studioAssetMimeType(key) }) };
 				}
 				return { ok: false, error: t("This file isn't available.") };
 			},
 			() => undefined,
 			{ again: true },
 		);
-		this.#htmlFrames.push(frame);
-		return frame.frame;
+		return frame;
+	}
+
+	#mountOrPatchHtmlLayout(
+		htmlDoc: ReportHtmlDoc,
+		files: Readonly<Record<string, string>>,
+		binaries: Readonly<Record<string, StudioBinaryRef>>,
+		compiledTokensCss: string,
+		folderRoot: string | null | undefined,
+	): { readonly layout: HTMLElement; readonly reused: boolean } {
+		const live = prepareStudioHtmlPreview(htmlDoc.html, htmlDoc.path, files, compiledTokensCss, binaries, folderRoot);
+		const head = h(
+			"div",
+			{ class: "studio-section-head" },
+			h("h2", null, htmlDoc.title),
+			htmlDoc.changed ? h("span", { class: "studio-changed-pill" }, t("Updated")) : null,
+		);
+		const cardClass = `studio-section studio-html-card report-html-card${htmlDoc.changed ? " is-changed" : ""}`;
+		if (live === null) {
+			this.#disposeLiveParts(false);
+			const card = h(
+				"section",
+				{ class: cardClass, "data-report-slug": htmlDoc.slug, "data-file": htmlDoc.path },
+				head,
+				h("p", { class: "studio-html-fallback" }, t("This page can't be shown live.")),
+			);
+			return { layout: h("div", { class: "report-layout is-html" }, card), reused: false };
+		}
+		const base = studioFrameBase(htmlDoc.path, folderRoot);
+		const scriptSignature = htmlScriptSignature(live);
+		const prev = this.#activeHtmlSlot;
+		if (
+			prev &&
+			prev.path === htmlDoc.path &&
+			prev.base === base &&
+			prev.layout.parentElement === this.el &&
+			prev.frame.frame.parentElement === prev.card &&
+			prev.frame.canPatch &&
+			scriptSignature !== undefined &&
+			scriptSignature === prev.scriptSignature
+		) {
+			this.#disposeLiveParts(true);
+			prev.ctx.files = files;
+			prev.ctx.binaries = binaries;
+			prev.ctx.folderRoot = folderRoot;
+			prev.card.className = cardClass;
+			prev.card.dataset.reportSlug = htmlDoc.slug;
+			const oldHead = prev.card.querySelector(".studio-section-head");
+			if (oldHead) oldHead.replaceWith(head);
+			else prev.card.prepend(head);
+			prev.frame.frame.title = t("Page: {name}", { name: htmlDoc.title });
+			if (live !== prev.html) {
+				prev.html = live;
+				const liveFrame = prev.frame;
+				const startedAt = performance.now();
+				void liveFrame.patch({ html: live, base }).then((ok) => {
+					if (this.#lifetime.signal.aborted || this.#activeHtmlSlot?.frame !== liveFrame) return;
+					if (ok) {
+						this.el.dataset.projectionMode = "patch";
+						this.el.dataset.projectionMs = String(Math.max(0, Math.round(performance.now() - startedAt)));
+						return;
+					}
+					liveFrame.dispose();
+					const replacement = this.#createReportAppFrame(live, base, htmlDoc.title, prev.ctx);
+					this.#activeHtmlSlot = {
+						...prev,
+						frame: replacement,
+						html: live,
+					};
+					liveFrame.frame.replaceWith(replacement.frame);
+					this.el.dataset.projectionMode = "mount";
+				});
+			}
+			return { layout: prev.layout, reused: true };
+		}
+		this.#disposeLiveParts(false);
+		const ctx = { files, binaries, folderRoot };
+		const frame = this.#createReportAppFrame(live, base, htmlDoc.title, ctx);
+		const card = h(
+			"section",
+			{ class: cardClass, "data-report-slug": htmlDoc.slug, "data-file": htmlDoc.path },
+			head,
+			frame.frame,
+		);
+		const layout = h("div", { class: "report-layout is-html" }, card);
+		this.#activeHtmlSlot = {
+			path: htmlDoc.path,
+			base,
+			scriptSignature,
+			frame,
+			layout,
+			card,
+			ctx,
+			html: live,
+		};
+		this.el.dataset.projectionMode = "mount";
+		return { layout, reused: false };
+	}
+
+	#reconcileRoot(children: readonly HTMLElement[]): void {
+		const keep = new Set<ChildNode>(children);
+		for (let child = this.el.firstChild; child; ) {
+			const sibling = child.nextSibling;
+			if (!keep.has(child)) child.remove();
+			child = sibling;
+		}
+		let cursor = this.el.firstChild;
+		for (const node of children) {
+			if (node === cursor) {
+				cursor = cursor.nextSibling;
+				continue;
+			}
+			this.el.insertBefore(node, cursor);
+		}
 	}
 
 	#clearSettleTimer(): void {
@@ -544,13 +670,13 @@ export class SurfaceReportView {
 		const plan = this.#buildRenderPlan(params, composition, reports, htmlDocs, pdfDocs, markdownDocs);
 		if (!this.#isRenderActive(params.seq)) return;
 		if (!plan.article || !plan.sectionTasks) {
-			this.el.replaceChildren(...plan.children);
+			this.#reconcileRoot(plan.children);
 			if (plan.leavingSkeleton) playOnce(this.el, "is-entering");
 			return;
 		}
 		const tasks = plan.sectionTasks;
 		if (tasks[0]) plan.article.append(tasks[0]());
-		this.el.replaceChildren(...plan.children);
+		this.#reconcileRoot(plan.children);
 		if (plan.leavingSkeleton) playOnce(this.el, "is-entering");
 		budget.reset();
 		for (let i = 1; i < tasks.length; i++) {
@@ -594,7 +720,7 @@ export class SurfaceReportView {
 		if (plan.article && plan.sectionTasks) {
 			for (const task of plan.sectionTasks) plan.article.append(task());
 		}
-		this.el.replaceChildren(...plan.children);
+		this.#reconcileRoot(plan.children);
 		if (plan.leavingSkeleton) playOnce(this.el, "is-entering");
 	}
 
@@ -611,7 +737,6 @@ export class SurfaceReportView {
 		readonly sectionTasks?: readonly (() => HTMLElement)[];
 		readonly leavingSkeleton: boolean;
 	} {
-		this.#disposeLiveParts();
 		const { surface, workspace, initialLoading, updatingPhase, mode, activeReportSlug } = params;
 		const structuredItems: ReportSwitcherItem[] = [
 			...reports.map((doc) => ({
@@ -742,6 +867,7 @@ export class SurfaceReportView {
 		}
 
 		if (mode === "compare") {
+			this.#disposeLiveParts();
 			const leavingSkeleton = this.#showingSkeleton;
 			this.#showingSkeleton = false;
 			children.push(this.#renderCompare(reports, htmlDocs, pdfDocs, markdownDocs));
@@ -749,6 +875,7 @@ export class SurfaceReportView {
 		}
 
 		if (!activeItem) {
+			this.#disposeLiveParts();
 			if (initialLoading) {
 				this.#showingSkeleton = true;
 				return { children: [surfaceSkeleton(t("Opening studio…"), "report")], leavingSkeleton: false };
@@ -770,6 +897,23 @@ export class SurfaceReportView {
 
 		const leavingSkeleton = this.#showingSkeleton;
 		this.#showingSkeleton = false;
+
+		if (activeItem.kind === "html") {
+			const htmlDoc = activeItem.doc;
+			const fallbackCss = this.#options.store.companyIdentityTokens()?.css ?? "";
+			const compiledTokensCss = compiledTokensCssFrom(composition.files, surface.folderRoot, fallbackCss);
+			const { layout } = this.#mountOrPatchHtmlLayout(
+				htmlDoc,
+				composition.files,
+				composition.binaries,
+				compiledTokensCss,
+				surface.folderRoot,
+			);
+			children.push(layout);
+			return { children, leavingSkeleton };
+		}
+
+		this.#disposeLiveParts();
 
 		if (activeItem.kind === "report" && activeItem.doc.evidence?.question !== undefined) {
 			const life = new AbortController();
@@ -895,37 +1039,6 @@ export class SurfaceReportView {
 
 			children.push(h("div", { class: "report-layout" }, article, toc));
 			return { children, article, sectionTasks, leavingSkeleton };
-		}
-
-		if (activeItem.kind === "html") {
-			const htmlDoc = activeItem.doc;
-			const fallbackCss = this.#options.store.companyIdentityTokens()?.css ?? "";
-			const compiledTokensCss = compiledTokensCssFrom(composition.files, surface.folderRoot, fallbackCss);
-			const card = h(
-				"section",
-				{
-					class: `studio-section studio-html-card report-html-card${htmlDoc.changed ? " is-changed" : ""}`,
-					"data-report-slug": htmlDoc.slug,
-					"data-file": htmlDoc.path,
-				},
-				h(
-					"div",
-					{ class: "studio-section-head" },
-					h("h2", null, htmlDoc.title),
-					htmlDoc.changed ? h("span", { class: "studio-changed-pill" }, t("Updated")) : null,
-				),
-				this.#createHtmlFrame(
-					htmlDoc.html,
-					htmlDoc.path,
-					htmlDoc.title,
-					composition.files,
-					composition.binaries,
-					compiledTokensCss,
-					surface.folderRoot,
-				),
-			);
-			children.push(h("div", { class: "report-layout is-html" }, card));
-			return { children, leavingSkeleton };
 		}
 
 		if (activeItem.kind === "pdf") {

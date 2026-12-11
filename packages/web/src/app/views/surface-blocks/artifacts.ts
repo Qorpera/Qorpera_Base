@@ -56,8 +56,18 @@ export interface StudioHtmlFrame {
 	readonly owned?: (dispose: () => void) => void;
 }
 
+export interface StudioHtmlSectionSpec {
+	readonly key: string;
+	readonly className: string;
+	readonly attrs?: Readonly<Record<string, string>>;
+	readonly head: HTMLElement | null;
+	readonly frame: StudioHtmlFrame;
+	readonly styleProp?: readonly [string, string];
+}
+
 export interface StudioHtmlPages {
 	readonly frame: (page: StudioHtmlFrame) => HTMLElement;
+	readonly section?: (spec: StudioHtmlSectionSpec) => HTMLElement;
 	readonly linksChanged: (html: string, htmlPath: string) => boolean;
 }
 
@@ -415,40 +425,45 @@ export function prepareArtifacts(
 	for (const page of pages) {
 		pieces.push({
 			heavy: true,
-			build: () =>
-				h(
-					"section",
-					{
-						class: `studio-section studio-html-card${page.changed ? " is-changed" : ""}`,
-						"data-file": page.path,
-					},
-					sectionHead(
-						page.title,
-						page.changed,
-						expandButton(page.title, () =>
-							fullscreen.openContent(
-								page.title,
-								(onClose) =>
-									htmlPages.frame({
-										html: page.html,
-										path: page.path,
-										title: page.title,
-										files: ctx.files,
-										className: "studio-html-frame is-fullscreen",
-										owned: onClose,
-									}),
-								"frame",
-							),
+			build: () => {
+				const head = sectionHead(
+					page.title,
+					page.changed,
+					expandButton(page.title, () =>
+						fullscreen.openContent(
+							page.title,
+							(onClose) =>
+								htmlPages.frame({
+									html: page.html,
+									path: page.path,
+									title: page.title,
+									files: ctx.files,
+									className: "studio-html-frame is-fullscreen",
+									owned: onClose,
+								}),
+							"frame",
 						),
 					),
-					htmlPages.frame({
-						html: page.html,
-						path: page.path,
-						title: page.title,
-						files: ctx.files,
-						className: "studio-html-frame",
-					}),
-				),
+				);
+				const className = `studio-section studio-html-card${page.changed ? " is-changed" : ""}`;
+				const frameSpec = {
+					html: page.html,
+					path: page.path,
+					title: page.title,
+					files: ctx.files,
+					className: "studio-html-frame",
+				};
+				if (htmlPages.section) {
+					return htmlPages.section({
+						key: `html:${page.path}`,
+						className,
+						attrs: { "data-file": page.path },
+						head,
+						frame: frameSpec,
+					});
+				}
+				return h("section", { class: className, "data-file": page.path }, head, htmlPages.frame(frameSpec));
+			},
 		});
 	}
 	if (pdfs) {

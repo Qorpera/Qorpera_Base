@@ -5090,6 +5090,10 @@ async fn surface_preview_layered_switch_and_tenant_scoped_blobs() {
         payload["assets"]["/assets/hero.png"],
         format!("/__qorpera/b/{hero_v3_sha}")
     );
+    assert_eq!(
+        payload["assets"]["/styles/main.css"],
+        format!("/__qorpera/b/{css_v2_sha}")
+    );
 
     let (st, _, body) = http_call(
         pub_addr,

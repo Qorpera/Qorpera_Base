@@ -18,7 +18,7 @@ import { button, fmtBytes, fmtTime, h, icon, replace } from "../../ui/dom.ts";
 import { WebFileDownloads } from "../../ui/file-downloads.ts";
 import { markdown } from "../../ui/markdown.ts";
 import { reducedMotion } from "../../ui/motion.ts";
-import { framePage } from "../../ui/page-frame.ts";
+import { framePage, htmlScriptSignature } from "../../ui/page-frame.ts";
 import { presentationDay, presentationLocale, previousDay, t, timeZoneOption } from "../../ui/preferences.ts";
 import { linesSkeleton, listSkeleton } from "../../ui/skeleton.ts";
 import { assembleApp, PageFiles } from "../interface-apps.ts";
@@ -104,6 +104,19 @@ interface Opened {
 	readonly version?: CloudMemberFolderVersion;
 	text?: string;
 	image?: string;
+}
+
+interface ActivePageSlot {
+	readonly path: string;
+	readonly source: HTMLElement;
+	readonly stage: HTMLElement;
+	frame: AppFrame | undefined;
+	scriptSignature: string | undefined;
+	base: string;
+	handedTokens: Set<string>;
+	html: string;
+	live: string;
+	seq: number;
 }
 
 const PAGE = 200;
@@ -241,6 +254,7 @@ export class CompanyFolderBrowser {
 	#loading = false;
 	readonly #search: HTMLInputElement;
 	readonly #frames = new Set<AppFrame>();
+	#activePage: ActivePageSlot | undefined;
 	/** A page's view, kept while the same page stays open. */
 	#pageView: "page" | "source" = "page";
 	/** The open page across the window. */
@@ -1358,9 +1372,26 @@ export class CompanyFolderBrowser {
 		const page = opened.text !== undefined && PAGES.has(extension(opened.path)) ? opened.text : undefined;
 		// What the frame is handed, or null when the page can't be shown live (ui/page-frame.ts).
 		const live = page !== undefined ? framePage(page) : null;
+		const activePage = this.#activePage;
+		if (
+			page !== undefined &&
+			live !== null &&
+			opened.version === undefined &&
+			activePage &&
+			activePage.path === opened.path &&
+			activePage.stage.isConnected &&
+			this.#preview.contains(activePage.stage)
+		) {
+			activePage.source.textContent = page;
+			activePage.live = live;
+			if (activePage.frame && activePage.frame.frame.parentElement === activePage.stage) {
+				void this.#patchActivePage(activePage, name, live);
+			}
+			return;
+		}
 		let body: HTMLElement;
 		if (opened.image) body = h("img", { class: "files-image", src: opened.image, alt: name });
-		else if (page !== undefined) body = this.#page(page, live, name, opened.path);
+		else if (page !== undefined) body = this.#page(page, live, name, opened.path, opened.version === undefined);
 		else if (opened.text !== undefined)
 			body = MARKDOWN.has(extension(opened.path))
 				? h("div", { class: "files-doc" }, markdown(opened.text))
@@ -1386,10 +1417,10 @@ export class CompanyFolderBrowser {
 		if (file)
 			actions.unshift(
 				file.bytes <= MAX_DOWNLOAD_BYTES
-					? button(
-							[icon("download"), t("Download")],
-							() => void this.#run(() => this.#download(opened.path, file)),
-						)
+					? button([icon("download"), t("Download")], () => {
+							const latest = this.#opened?.file ?? file;
+							void this.#run(() => this.#download(opened.path, latest));
+						})
 					: h(
 							"span",
 							{ class: "files-note" },
@@ -1418,7 +1449,11 @@ export class CompanyFolderBrowser {
 			live !== null
 				? [
 						this.#iconButton("expand", t("Show {name} large", { name }), () =>
-							this.#showLarge(live, name, opened.path),
+							this.#showLarge(
+								this.#activePage?.path === opened.path ? this.#activePage.live : live,
+								name,
+								opened.path,
+							),
 						),
 					]
 				: [],
@@ -1427,7 +1462,7 @@ export class CompanyFolderBrowser {
 
 	/** A page, live in its frame or as its source. The frame is made the first time the page shows and kept while the
 	 * source shows, so the page keeps its state. A page that can't be shown live shows its source, and says so. */
-	#page(html: string, live: string | null, name: string, path: string): HTMLElement {
+	#page(html: string, live: string | null, name: string, path: string, trackActive = false): HTMLElement {
 		const stage = h("div", { class: "files-page-stage" });
 		const source = h("pre", { class: "files-text files-page-source" }, html);
 		if (live === null)
@@ -1442,15 +1477,32 @@ export class CompanyFolderBrowser {
 			role: "group",
 			"aria-label": t("Show the page or its source"),
 		});
+		const slot = trackActive
+			? {
+					path,
+					source,
+					stage,
+					frame: undefined as AppFrame | undefined,
+					scriptSignature: htmlScriptSignature(live),
+					base: "",
+					handedTokens: new Set<string>(),
+					html: live,
+					live,
+					seq: 0,
+				}
+			: undefined;
+		if (slot) this.#activePage = slot;
 		let frame: HTMLIFrameElement | undefined;
 		const show = (view: "page" | "source") => {
 			this.#pageView = view;
-			if (view === "page" && !frame) {
-				const made = this.#frame(path, live, t("Page: {name}", { name }), "files-page-frame");
+			const current = slot ? slot.frame?.frame : frame;
+			if (view === "page" && !current) {
+				const made = this.#frame(path, slot?.live ?? live, t("Page: {name}", { name }), "files-page-frame", slot);
 				frame = made;
 				stage.prepend(made);
 			}
-			if (frame) frame.hidden = view !== "page";
+			const shown = slot ? slot.frame?.frame : frame;
+			if (shown) shown.hidden = view !== "page";
 			source.hidden = view !== "source";
 			for (const control of views.querySelectorAll<HTMLButtonElement>("button"))
 				control.setAttribute("aria-pressed", String(control.dataset.view === view));
@@ -1487,23 +1539,98 @@ export class CompanyFolderBrowser {
 		dialog.open();
 	}
 
-	#disposeDisconnectedFrames(): void {
+	#disposeDisconnectedFrames(keepSlot?: ActivePageSlot): void {
 		for (const done of this.#frames)
 			if (!done.frame.isConnected) {
 				done.dispose();
 				this.#frames.delete(done);
 			}
+		if (this.#activePage && this.#activePage !== keepSlot && !this.#activePage.stage.isConnected) {
+			this.#activePage = undefined;
+		}
 	}
 
-	#frame(path: string, live: string, title: string, className: string): HTMLIFrameElement {
-		this.#disposeDisconnectedFrames();
+	async #patchActivePage(slot: ActivePageSlot, name: string, live: string): Promise<void> {
+		const seq = ++slot.seq;
+		const signal = this.#signal();
+		const root = slot.path.includes("/") ? slot.path.slice(0, slot.path.lastIndexOf("/")) : "";
+		const folder = this.#client;
+		if (!folder) return;
+		const startedAt = performance.now();
+		const assembled = await assembleApp(folder, { path: root, entry: baseName(slot.path) }, signal).catch(() => null);
+		if (signal.aborted || this.#activePage !== slot || slot.seq !== seq) return;
+		const nextPage = assembled?.ok ? assembled.framed : { html: live };
+		const nextSig = assembled?.ok ? assembled.scriptSignature : htmlScriptSignature(live);
+		const nextBase = nextPage.base ?? "";
+		const liveFrame = slot.frame;
+		if (
+			liveFrame &&
+			liveFrame.frame.parentElement === slot.stage &&
+			liveFrame.canPatch &&
+			nextSig !== undefined &&
+			nextSig === slot.scriptSignature &&
+			nextBase === slot.base
+		) {
+			if (nextPage.html === slot.html) return;
+			const allFiles = nextPage.files ?? [];
+			const deltaFiles = allFiles.filter(([token]) => !slot.handedTokens.has(token));
+			const keepTokens = allFiles.map(([token]) => token);
+			const patched = await liveFrame.patch({ ...nextPage, files: deltaFiles }, keepTokens);
+			if (signal.aborted || this.#activePage !== slot || slot.seq !== seq) return;
+			if (patched && slot.frame === liveFrame) {
+				slot.html = nextPage.html;
+				slot.handedTokens = new Set(keepTokens);
+				this.#preview.dataset.projectionMode = "patch";
+				this.#preview.dataset.projectionMs = String(Math.max(0, Math.round(performance.now() - startedAt)));
+				return;
+			}
+		}
+		if (slot.frame) {
+			const oldEl = slot.frame.frame;
+			const wasHidden = oldEl.hidden;
+			slot.frame.dispose();
+			this.#frames.delete(slot.frame);
+			const nextEl = this.#frame(slot.path, live, t("Page: {name}", { name }), "files-page-frame", slot);
+			nextEl.hidden = wasHidden;
+			oldEl.replaceWith(nextEl);
+			this.#preview.dataset.projectionMode = "mount";
+		}
+	}
+
+	#frame(path: string, live: string, title: string, className: string, slot?: ActivePageSlot): HTMLIFrameElement {
+		this.#disposeDisconnectedFrames(slot);
 		const signal = this.#signal();
 		const root = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
 		const folder = this.#client!;
 		const files = new PageFiles(folder, root, signal);
 		const page = assembleApp(folder, { path: root, entry: baseName(path) }, signal).then(
-			(assembled) => (assembled.ok ? assembled.framed : { html: live }),
-			() => ({ html: live }),
+			(assembled) => {
+				if (assembled.ok) {
+					if (slot) {
+						slot.scriptSignature = assembled.scriptSignature;
+						slot.base = assembled.framed.base ?? "";
+						slot.handedTokens = new Set((assembled.framed.files ?? []).map(([token]) => token));
+						slot.html = assembled.framed.html;
+					}
+					return assembled.framed;
+				}
+				if (slot) {
+					slot.scriptSignature = htmlScriptSignature(live);
+					slot.base = "";
+					slot.handedTokens = new Set();
+					slot.html = live;
+				}
+				return { html: live };
+			},
+			() => {
+				if (slot) {
+					slot.scriptSignature = htmlScriptSignature(live);
+					slot.base = "";
+					slot.handedTokens = new Set();
+					slot.html = live;
+				}
+				return { html: live };
+			},
 		);
 		const frame = new AppFrame(
 			page,
@@ -1513,6 +1640,10 @@ export class CompanyFolderBrowser {
 			() => undefined,
 			{ again: true },
 		);
+		if (slot) {
+			slot.frame = frame;
+			this.#preview.dataset.projectionMode = "mount";
+		}
 		this.#frames.add(frame);
 		frame.frame.addEventListener("load", () => {
 			frame.frame.dataset.shown = "true";

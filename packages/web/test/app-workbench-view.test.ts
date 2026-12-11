@@ -5,7 +5,14 @@ import { isAppWorkbenchSurface } from "../src/app/surface-kinds.ts";
 import { SITE_DOOR_PASS, SITE_DOOR_READY, SITE_DOOR_SHOWN } from "../src/app/views/site-view.ts";
 import { SurfaceRail } from "../src/app/views/surface-rail.ts";
 import { type SurfaceMount, SurfaceView, type SurfaceViewHost } from "../src/app/views/surface-view.ts";
-import { PAGE_CONTENT, PAGE_FRAME_URL, PAGE_READY } from "../src/ui/page-frame.ts";
+import {
+	PAGE_CONTENT,
+	PAGE_FRAME_URL,
+	PAGE_PATCH,
+	PAGE_PATCH_READY,
+	PAGE_PATCHED,
+	PAGE_READY,
+} from "../src/ui/page-frame.ts";
 import {
 	CHANGES,
 	COMPANY,
@@ -1883,6 +1890,76 @@ describe("AppWorkbenchView", () => {
 		press(view, `[data-act="retry-track"][data-session="${SESSION_2}"]`);
 		await flush();
 		expect(replySurfaceSession).toHaveBeenCalledWith(SESSION_2, "Retry and complete the requested changes.");
+
+		unsub();
+		view.dispose();
+		store.dispose();
+	});
+
+	it("patches HTML artifact mockups in place across revisions when scripts stay unchanged and remounts when scripts change", async () => {
+		const webApp = appSummary();
+		let revision = 1;
+		let html = "<!doctype html><html><body><h1>Mockup V1</h1><script>window.m = 1;</script></body></html>";
+		const trackA = () =>
+			session(["staged"], {
+				id: SESSION,
+				surfaceId: webApp.id,
+				title: "Landing Mockup",
+				artifacts: [mockupArtifact({ revision })],
+			});
+		const client = fakeClient({
+			listSurfaces: vi.fn(async () => [webApp]),
+			getSurfaceWorkspace: vi.fn(async () => workspace([trackA()], { surface: webApp })),
+			getSurfaceSessionArtifact: vi.fn(async () => mockupArtifact({ revision, contentText: html })),
+		});
+		const store = storeWith(client);
+		await store.load();
+		const view = await mountApp(store);
+		const unsub = store.store.subscribe(() => view.update());
+		await openSession(view, SESSION);
+
+		press(view, `[data-act="open-artifact"][data-artifact="${ARTIFACT_MOCKUP}"]`);
+		await flush();
+		view.update();
+
+		const mockupFrame = q<HTMLIFrameElement>(view, ".workbench-artifact-iframe");
+		const post = vi.spyOn(mockupFrame.contentWindow as Window, "postMessage").mockImplementation(() => {});
+		mockupFrame.dispatchEvent(new Event("load"));
+		const readyEvent = new MessageEvent("message", { data: { type: PAGE_READY } });
+		Object.defineProperty(readyEvent, "source", { value: mockupFrame.contentWindow });
+		window.dispatchEvent(readyEvent);
+		const [, , transfer] = post.mock.calls[0] as unknown as [unknown, string, MessagePort[]];
+		const port = transfer[0]!;
+		const patches: string[] = [];
+		port.addEventListener("message", (event: MessageEvent) => {
+			const data = event.data as Record<string, unknown> | null;
+			if (data?.type === PAGE_PATCH && typeof data.id === "number") {
+				patches.push(String(data.html ?? ""));
+				port.postMessage({ type: PAGE_PATCHED, id: data.id, ok: true });
+			}
+		});
+		port.start();
+		port.postMessage({ type: PAGE_PATCH_READY });
+		await new Promise((resolve) => setTimeout(resolve, 15));
+
+		revision = 2;
+		html = "<!doctype html><html><body><h1>Mockup V2</h1><script>window.m = 1;</script></body></html>";
+		await store.refreshWorkspace(SURFACE);
+		await flush();
+		view.update();
+		await vi.waitFor(() => expect(patches).toHaveLength(1));
+		expect(q<HTMLIFrameElement>(view, ".workbench-artifact-iframe")).toBe(mockupFrame);
+		expect(patches[0]).toContain("Mockup V2");
+		await vi.waitFor(() =>
+			expect(mockupFrame.closest<HTMLElement>(".workbench-artifact-pane")?.dataset.projectionMode).toBe("patch"),
+		);
+
+		revision = 3;
+		html = "<!doctype html><html><body><h1>Mockup V3</h1><script>window.m = 2;</script></body></html>";
+		await store.refreshWorkspace(SURFACE);
+		await flush();
+		view.update();
+		expect(q<HTMLIFrameElement>(view, ".workbench-artifact-iframe")).not.toBe(mockupFrame);
 
 		unsub();
 		view.dispose();

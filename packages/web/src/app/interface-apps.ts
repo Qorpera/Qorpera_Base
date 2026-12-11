@@ -54,6 +54,7 @@ import type { AppAnswer, AppCall, FramedPage } from "../ui/app-frame.ts";
 import { folderLinkPath } from "../ui/folder-links.ts";
 import { webHref } from "../ui/markdown.ts";
 import {
+	documentScriptSignature,
 	framePage,
 	type InertHtmlParse,
 	PAGE_FRAME_URL,
@@ -825,21 +826,9 @@ async function readPage(files: AppFiles, entry: string): Promise<PageRead | null
 				)
 			: null;
 	if (modules && !files.warm) for (const [token, blob] of modules.files) handed.set(token, blob);
-	let scriptSignature: string | undefined;
-	if (!files.warm && page.querySelector("base, frameset, noscript") === null) {
-		const scripts = [...page.querySelectorAll("script")].map((script) => [
-			script.getAttribute("type") ?? "",
-			script.getAttribute("src") ?? "",
-			script.hasAttribute("nomodule") ? "1" : "0",
-			script.hasAttribute("async") ? "1" : "0",
-			script.hasAttribute("defer") ? "1" : "0",
-			script.getAttribute("crossorigin") ?? "",
-			script.getAttribute("integrity") ?? "",
-			script.textContent ?? "",
-		]);
-		const moduleTokens = modules ? [...modules.files.keys()].sort() : [];
-		scriptSignature = JSON.stringify({ scripts, moduleTokens });
-	}
+	const scriptSignature = !files.warm
+		? documentScriptSignature(page, modules ? [...modules.files.keys()] : [])
+		: undefined;
 	return {
 		page,
 		inert: parsed,

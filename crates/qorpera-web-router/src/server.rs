@@ -2872,6 +2872,8 @@ fn plan_preview_switch(
             assets.insert(format!("/{path}"), format!("{PREVIEW_BLOB_PREFIX}{sha}"));
         }
     }
+    let changed_css_set: std::collections::HashSet<&str> =
+        changed_css_paths.iter().map(String::as_str).collect();
     let mut extra_paths: Vec<&String> = to_dep
         .manifest
         .files
@@ -2879,6 +2881,7 @@ fn plan_preview_switch(
         .filter(|(path, file)| {
             !is_preview_html_file(path, file)
                 && !is_preview_js_file(path, file)
+                && !changed_css_set.contains(path.as_str())
                 && !is_content_hashed_preview_asset(path)
                 && to_blob_by_path.contains_key(*path)
         })
@@ -3206,37 +3209,51 @@ async fn handle_preview_switch(
                 }
             }
             let dom_ready = if can_dom {
-                let from_res = state
-                    .blobs
-                    .get_encoded(&from_html.1.sha256, AcceptedEncodings::IDENTITY)
-                    .await;
-                let to_res = state
-                    .blobs
-                    .get_encoded(&to_html.1.sha256, AcceptedEncodings::IDENTITY)
-                    .await;
-                match (from_res, to_res) {
-                    (Ok(from_blob), Ok(to_blob)) => {
-                        match (
-                            std::str::from_utf8(&from_blob.bytes),
-                            std::str::from_utf8(&to_blob.bytes),
-                        ) {
-                            (Ok(from_str), Ok(to_str)) => {
-                                let from_scripts = extract_html_script_blocks(from_str);
-                                let to_scripts = extract_html_script_blocks(to_str);
-                                if let (Some(a), Some(b)) = (from_scripts, to_scripts) {
-                                    if a == b {
-                                        Some(to_str.to_string())
+                if from_html.1.sha256 == to_html.1.sha256 {
+                    match state
+                        .blobs
+                        .get_encoded(&to_html.1.sha256, AcceptedEncodings::IDENTITY)
+                        .await
+                    {
+                        Ok(to_blob) => std::str::from_utf8(&to_blob.bytes)
+                            .ok()
+                            .filter(|s| extract_html_script_blocks(s).is_some())
+                            .map(str::to_string),
+                        Err(_) => None,
+                    }
+                } else {
+                    let from_res = state
+                        .blobs
+                        .get_encoded(&from_html.1.sha256, AcceptedEncodings::IDENTITY)
+                        .await;
+                    let to_res = state
+                        .blobs
+                        .get_encoded(&to_html.1.sha256, AcceptedEncodings::IDENTITY)
+                        .await;
+                    match (from_res, to_res) {
+                        (Ok(from_blob), Ok(to_blob)) => {
+                            match (
+                                std::str::from_utf8(&from_blob.bytes),
+                                std::str::from_utf8(&to_blob.bytes),
+                            ) {
+                                (Ok(from_str), Ok(to_str)) => {
+                                    let from_scripts = extract_html_script_blocks(from_str);
+                                    let to_scripts = extract_html_script_blocks(to_str);
+                                    if let (Some(a), Some(b)) = (from_scripts, to_scripts) {
+                                        if a == b {
+                                            Some(to_str.to_string())
+                                        } else {
+                                            None
+                                        }
                                     } else {
                                         None
                                     }
-                                } else {
-                                    None
                                 }
+                                _ => None,
                             }
-                            _ => None,
                         }
+                        _ => None,
                     }
-                    _ => None,
                 }
             } else {
                 None

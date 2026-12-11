@@ -232,3 +232,26 @@ export function framePage(html: string): string | null {
 	if (!mayContainUnfit(html)) return html;
 	return frameParsedPage(new DOMParser().parseFromString(html, "text/html"), html);
 }
+
+const SCRIPT_SIGNATURE_RE = /<\s*(?:script|base|frameset|noscript)[\t\n\f\r />]/i;
+const EMPTY_SCRIPT_SIGNATURE = '{"scripts":[],"moduleTokens":[]}';
+
+export function documentScriptSignature(page: Document, moduleTokens: readonly string[] = []): string | undefined {
+	if (page.querySelector("base, frameset, noscript") !== null) return undefined;
+	const scripts = [...page.querySelectorAll("script")].map((script) => [
+		script.getAttribute("type") ?? "",
+		script.getAttribute("src") ?? "",
+		script.hasAttribute("nomodule") ? "1" : "0",
+		script.hasAttribute("async") ? "1" : "0",
+		script.hasAttribute("defer") ? "1" : "0",
+		script.getAttribute("crossorigin") ?? "",
+		script.getAttribute("integrity") ?? "",
+		script.textContent ?? "",
+	]);
+	return JSON.stringify({ scripts, moduleTokens: [...moduleTokens].sort() });
+}
+
+export function htmlScriptSignature(html: string): string | undefined {
+	if (!SCRIPT_SIGNATURE_RE.test(html)) return EMPTY_SCRIPT_SIGNATURE;
+	return documentScriptSignature(parseHtmlInert(html).doc);
+}

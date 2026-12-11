@@ -1021,6 +1021,9 @@ pub fn render_preview_inspector_script(origins: &[String]) -> String {
 				if (typeof patch.content === "string") {{
 					const style = existingStyle || document.createElement("style");
 					style.setAttribute("data-qorpera-css-patch", targetPath);
+					const media = link.getAttribute("media");
+					if (media) style.setAttribute("media", media);
+					else style.removeAttribute("media");
 					if (style.textContent !== patch.content) style.textContent = patch.content;
 					if (!existingStyle) link.after(style);
 					link.disabled = true;
@@ -1054,8 +1057,31 @@ pub fn render_preview_inspector_script(origins: &[String]) -> String {
 				el.setAttribute(attr, mapped);
 			}}
 		}};
+		const mapSrcset = (el) => {{
+			const raw = el.getAttribute("srcset");
+			if (!raw) return;
+			let changed = false;
+			const parts = raw.split(",").map((entry) => {{
+				const trimmed = entry.trim();
+				if (!trimmed) return entry;
+				const space = trimmed.search(/\s/);
+				const urlPart = space === -1 ? trimmed : trimmed.slice(0, space);
+				const rest = space === -1 ? "" : trimmed.slice(space);
+				const p = normalizePathname(urlPart);
+				const mapped = p && Object.prototype.hasOwnProperty.call(assets, p) ? assets[p] : null;
+				if (typeof mapped === "string" && mapped.startsWith("{PREVIEW_BLOB_PREFIX}")) {{
+					changed = true;
+					return mapped + rest;
+				}}
+				return trimmed;
+			}});
+			if (changed) el.setAttribute("srcset", parts.join(", "));
+		}};
 		for (const el of Array.from(doc.querySelectorAll("img[src], source[src], video[src], audio[src], track[src]"))) {{
 			mapAttr(el, "src", false);
+		}}
+		for (const el of Array.from(doc.querySelectorAll("img[srcset], source[srcset]"))) {{
+			mapSrcset(el);
 		}}
 		for (const el of Array.from(doc.querySelectorAll("video[poster]"))) {{
 			mapAttr(el, "poster", false);

@@ -15,6 +15,7 @@ import { type AppAnswer, type AppCall, AppFrame } from "../../ui/app-frame.ts";
 import { h } from "../../ui/dom.ts";
 import { markdown } from "../../ui/markdown.ts";
 import { playOnce } from "../../ui/motion.ts";
+import { htmlScriptSignature } from "../../ui/page-frame.ts";
 import { t } from "../../ui/preferences.ts";
 import { surfaceSkeleton } from "../../ui/skeleton.ts";
 import { createFrameBudget, hasBrowserCompositor, yieldToMain } from "../../ui/time-slice.ts";
@@ -33,6 +34,7 @@ import {
 	PROSE_TEXT_FILE_RE,
 	renderPlainDoc,
 	type StudioDoc,
+	type StudioHtmlSectionSpec,
 	type StudioSvgAsset,
 	SVG_FILE_RE,
 	svgDataUrl,
@@ -228,6 +230,27 @@ export class SurfaceStudioView {
 	#layout: SurfaceLayoutView | undefined;
 	readonly #tour: StudioTourController;
 	readonly #htmlFrames: { readonly frame: AppFrame; readonly owner: symbol }[] = [];
+	readonly #persistentSections = new Map<
+		string,
+		{
+			readonly frame: AppFrame;
+			readonly owner: symbol;
+			readonly section: HTMLElement;
+			head: HTMLElement | null;
+			readonly base: string;
+			readonly moduleBridge: boolean;
+			readonly scriptSignature: string | undefined;
+			readonly ctx: {
+				readable: Readonly<Record<string, string>>;
+				binaries: Readonly<Record<string, StudioBinaryRef>>;
+				folderRoot: string;
+				title: string;
+				listen: ((data: unknown) => void) | undefined;
+			};
+			html: string;
+		}
+	>();
+	readonly #claimedSections = new Set<string>();
 	#tab = "overview";
 	#shownTab: string | undefined;
 	#renderedTab: string | null = null;
@@ -395,20 +418,41 @@ export class SurfaceStudioView {
 		card.addEventListener("animationend", () => card.classList.remove("is-revealed"), { once: true });
 	}
 
-	#disposeHtmlFrames(preserveInFlightTell = false): void {
+	#disposeFrameEntry(
+		entry: { readonly frame: AppFrame; readonly owner: symbol },
+		preserveInFlightTell: boolean,
+	): void {
 		const pending = preserveInFlightTell ? this.#pendingTell : null;
 		const keepOwner = pending?.isSending() ? pending.owner : undefined;
+		if (keepOwner !== undefined && entry.owner === keepOwner && pending) {
+			const frame = entry.frame;
+			pending.onDone(() => {
+				setTimeout(() => frame.dispose(), 0);
+			});
+		} else {
+			entry.frame.dispose();
+		}
+	}
+
+	#disposeHtmlFrames(preserveInFlightTell = false, keepPersistent = false): void {
 		for (const entry of this.#htmlFrames) {
-			if (keepOwner !== undefined && entry.owner === keepOwner && pending) {
-				const frame = entry.frame;
-				pending.onDone(() => {
-					setTimeout(() => frame.dispose(), 0);
-				});
-			} else {
-				entry.frame.dispose();
-			}
+			this.#disposeFrameEntry(entry, preserveInFlightTell);
 		}
 		this.#htmlFrames.length = 0;
+		if (!keepPersistent) {
+			for (const entry of this.#persistentSections.values()) {
+				this.#disposeFrameEntry(entry, preserveInFlightTell);
+			}
+			this.#persistentSections.clear();
+		}
+	}
+
+	#sweepPersistentSections(): void {
+		for (const [key, entry] of [...this.#persistentSections.entries()]) {
+			if (this.#claimedSections.has(key)) continue;
+			this.#disposeFrameEntry(entry, false);
+			this.#persistentSections.delete(key);
+		}
 	}
 
 	async #askSurface(prompt: string, title?: string): Promise<boolean> {
@@ -743,6 +787,182 @@ export class SurfaceStudioView {
 		return frame.frame;
 	}
 
+	#createStudioAppFrame(
+		live: string,
+		base: string,
+		className: string,
+		moduleBridge: boolean,
+		frameOwner: symbol,
+		ctx: {
+			readable: Readonly<Record<string, string>>;
+			binaries: Readonly<Record<string, StudioBinaryRef>>;
+			folderRoot: string;
+			title: string;
+			listen: ((data: unknown) => void) | undefined;
+		},
+	): AppFrame {
+		const frame: AppFrame = new AppFrame(
+			{ html: live, base },
+			t("Page: {name}", { name: ctx.title }),
+			className,
+			moduleBridge
+				? (call) =>
+						this.#handleModuleCall(
+							call,
+							ctx.readable,
+							ctx.binaries,
+							ctx.folderRoot,
+							ctx.title,
+							frameOwner,
+							() => frame.frame.closest("dialog") ?? this.el,
+							frame.signal,
+						)
+				: (call) =>
+						call.method === "file"
+							? this.#readFrameFile(call, ctx.readable, ctx.binaries, ctx.folderRoot, frame.signal)
+							: Promise.resolve({ ok: false, error: t("This page can't be shown here.") }),
+			() => undefined,
+			{ again: true },
+		);
+		window.addEventListener(
+			"message",
+			(event) => {
+				if (event.source !== null && event.source === frame.frame.contentWindow) ctx.listen?.(event.data);
+			},
+			{ signal: frame.signal },
+		);
+		return frame;
+	}
+
+	#mountOrPatchSection(
+		spec: StudioHtmlSectionSpec,
+		binaries: Readonly<Record<string, StudioBinaryRef>>,
+		compiledTokensCss: string,
+		allFiles: Readonly<Record<string, string>>,
+	): HTMLElement {
+		const folderRoot = this.#options.surface.folderRoot?.replace(/^\/+|\/+$/g, "") ?? "";
+		const live = prepareStudioHtmlPreview(
+			spec.frame.html,
+			spec.frame.path,
+			spec.frame.files,
+			compiledTokensCss,
+			binaries,
+			folderRoot,
+		);
+		if (live === null) {
+			const existing = this.#persistentSections.get(spec.key);
+			if (existing) {
+				this.#disposeFrameEntry(existing, false);
+				this.#persistentSections.delete(spec.key);
+			}
+			const fallback = h("p", { class: "studio-html-fallback" }, t("This page can't be shown live."));
+			if (spec.styleProp) fallback.style.setProperty(spec.styleProp[0], spec.styleProp[1]);
+			return h("section", { class: spec.className, ...(spec.attrs ?? {}) }, spec.head, fallback);
+		}
+		const base = studioFrameBase(spec.frame.path, folderRoot);
+		const moduleBridge = spec.frame.moduleBridge === true;
+		const scriptSignature = htmlScriptSignature(live);
+		const prev = this.#persistentSections.get(spec.key);
+		if (
+			prev &&
+			prev.section.parentElement === this.#renderedGrid &&
+			prev.frame.frame.parentElement === prev.section &&
+			prev.base === base &&
+			prev.moduleBridge === moduleBridge &&
+			prev.frame.canPatch &&
+			scriptSignature !== undefined &&
+			scriptSignature === prev.scriptSignature
+		) {
+			this.#claimedSections.add(spec.key);
+			const filesChanged = prev.ctx.readable !== allFiles || prev.ctx.binaries !== binaries;
+			prev.ctx.readable = allFiles;
+			prev.ctx.binaries = binaries;
+			prev.ctx.folderRoot = folderRoot;
+			prev.ctx.title = spec.frame.title;
+			prev.ctx.listen = spec.frame.listen;
+			prev.section.className = spec.className;
+			if (spec.attrs) {
+				for (const [attr, value] of Object.entries(spec.attrs)) prev.section.setAttribute(attr, value);
+			}
+			if (prev.head && spec.head) {
+				prev.head.replaceWith(spec.head);
+				prev.head = spec.head;
+			} else if (prev.head && !spec.head) {
+				prev.head.remove();
+				prev.head = null;
+			} else if (!prev.head && spec.head) {
+				prev.section.prepend(spec.head);
+				prev.head = spec.head;
+			}
+			prev.frame.frame.className = spec.frame.className;
+			prev.frame.frame.title = t("Page: {name}", { name: spec.frame.title });
+			if (spec.styleProp) prev.frame.frame.style.setProperty(spec.styleProp[0], spec.styleProp[1]);
+			if (live !== prev.html) {
+				prev.html = live;
+				const liveFrame = prev.frame;
+				const startedAt = performance.now();
+				void liveFrame.patch({ html: live, base }).then((ok) => {
+					if (this.#lifetime.signal.aborted || this.#persistentSections.get(spec.key)?.frame !== liveFrame) return;
+					if (ok) {
+						this.el.dataset.projectionMode = "patch";
+						this.el.dataset.projectionMs = String(Math.max(0, Math.round(performance.now() - startedAt)));
+						if (moduleBridge) liveFrame.changed();
+						return;
+					}
+					liveFrame.dispose();
+					const replacement = this.#createStudioAppFrame(
+						live,
+						base,
+						spec.frame.className,
+						moduleBridge,
+						prev.owner,
+						prev.ctx,
+					);
+					if (spec.styleProp) replacement.frame.style.setProperty(spec.styleProp[0], spec.styleProp[1]);
+					this.#persistentSections.set(spec.key, {
+						...prev,
+						frame: replacement,
+						html: live,
+					});
+					liveFrame.frame.replaceWith(replacement.frame);
+					this.el.dataset.projectionMode = "mount";
+				});
+			} else if (moduleBridge && filesChanged) {
+				prev.frame.changed();
+			}
+			return prev.section;
+		}
+		if (prev) {
+			this.#disposeFrameEntry(prev, false);
+			this.#persistentSections.delete(spec.key);
+		}
+		const owner = Symbol(spec.frame.title);
+		const ctx = {
+			readable: allFiles,
+			binaries,
+			folderRoot,
+			title: spec.frame.title,
+			listen: spec.frame.listen,
+		};
+		const frame = this.#createStudioAppFrame(live, base, spec.frame.className, moduleBridge, owner, ctx);
+		if (spec.styleProp) frame.frame.style.setProperty(spec.styleProp[0], spec.styleProp[1]);
+		const section = h("section", { class: spec.className, ...(spec.attrs ?? {}) }, spec.head, frame.frame);
+		this.#persistentSections.set(spec.key, {
+			frame,
+			owner,
+			section,
+			head: spec.head,
+			base,
+			moduleBridge,
+			scriptSignature,
+			ctx,
+			html: live,
+		});
+		this.#claimedSections.add(spec.key);
+		this.el.dataset.projectionMode = "mount";
+		return section;
+	}
+
 	async #load(): Promise<void> {
 		const loadFiles = this.#options.loadFiles;
 		if (!loadFiles) return;
@@ -995,7 +1215,10 @@ export class SurfaceStudioView {
 			parsed,
 		);
 		if (!this.#isRenderActive(params.seq)) return;
-		this.#disposeHtmlFrames();
+		const reuseGrid =
+			Boolean(plan.gridTasks) && this.#renderedTab === this.#tab && this.#renderedGrid?.parentElement === this.el;
+		this.#disposeHtmlFrames(false, reuseGrid);
+		this.#claimedSections.clear();
 		const tail = [
 			...(this.#tour.el.hidden ? [] : [this.#tour.el]),
 			...(this.#pendingTell && this.#pendingTell.bar.parentElement === this.el ? [this.#pendingTell.bar] : []),
@@ -1007,7 +1230,6 @@ export class SurfaceStudioView {
 			if (plan.leavingSkeleton) playOnce(this.el, "is-entering");
 			return;
 		}
-		const reuseGrid = this.#renderedTab === this.#tab && this.#renderedGrid?.parentElement === this.el;
 		const grid = reuseGrid ? this.#renderedGrid! : h("div", { class: "studio-grid" });
 		this.#renderedTab = this.#tab;
 		this.#renderedGrid = grid;
@@ -1028,6 +1250,7 @@ export class SurfaceStudioView {
 				built.push(task.build());
 			}
 			reconcileChildren(grid, built);
+			this.#sweepPersistentSections();
 			return;
 		}
 		let start = 0;
@@ -1049,6 +1272,7 @@ export class SurfaceStudioView {
 			}
 			grid.append(task.build());
 		}
+		this.#sweepPersistentSections();
 	}
 
 	#renderSync(params: {
@@ -1112,7 +1336,10 @@ export class SurfaceStudioView {
 			baseTokensCss,
 			parsed,
 		);
-		this.#disposeHtmlFrames();
+		const reuseGrid =
+			Boolean(plan.gridTasks) && this.#renderedTab === this.#tab && this.#renderedGrid?.parentElement === this.el;
+		this.#disposeHtmlFrames(false, reuseGrid);
+		this.#claimedSections.clear();
 		const tail = [
 			...(this.#tour.el.hidden ? [] : [this.#tour.el]),
 			...(this.#pendingTell && this.#pendingTell.bar.parentElement === this.el ? [this.#pendingTell.bar] : []),
@@ -1124,7 +1351,6 @@ export class SurfaceStudioView {
 			if (plan.leavingSkeleton) playOnce(this.el, "is-entering");
 			return;
 		}
-		const reuseGrid = this.#renderedTab === this.#tab && this.#renderedGrid?.parentElement === this.el;
 		const grid = reuseGrid ? this.#renderedGrid! : h("div", { class: "studio-grid" });
 		this.#renderedTab = this.#tab;
 		this.#renderedGrid = grid;
@@ -1132,10 +1358,12 @@ export class SurfaceStudioView {
 			const built = plan.gridTasks.map((task) => task.build());
 			reconcileChildren(this.el, [...plan.children, grid, ...tail]);
 			reconcileChildren(grid, built);
+			this.#sweepPersistentSections();
 			return;
 		}
 		for (const task of plan.gridTasks) grid.append(task.build());
 		this.el.replaceChildren(...plan.children, grid, ...tail);
+		this.#sweepPersistentSections();
 		if (plan.leavingSkeleton) playOnce(this.el, "is-entering");
 	}
 
@@ -1528,6 +1756,7 @@ export class SurfaceStudioView {
 						files,
 						frame.moduleBridge === true,
 					),
+				section: (spec) => this.#mountOrPatchSection(spec, binaries, page.previewTokensCss, files),
 				linksChanged: (html, path) =>
 					studioHtmlDependencyChanged(
 						html,

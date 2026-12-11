@@ -22,6 +22,7 @@ import {
 } from "../src/app/views/company-folder.ts";
 import { chooseInCompanyFolder } from "../src/app/views/company-folder-choose.ts";
 import { AppFrame } from "../src/ui/app-frame.ts";
+import { PAGE_PATCH, PAGE_PATCH_READY, PAGE_PATCHED } from "../src/ui/page-frame.ts";
 import { setLanguagePreference, setTimeZonePreference } from "../src/ui/preferences.ts";
 import { deferred, id, settle, visibleText } from "./fixtures.ts";
 
@@ -2214,5 +2215,88 @@ describe("choose mode: Open's \"A file…\" on an agent's computer (202609307580
 		await settle();
 		expect(usage).toHaveBeenCalledTimes(3);
 		expect(host.querySelector(".storage-foot")?.textContent).toContain("3.0 KiB in total");
+	});
+
+	it("patches an open HTML page preview in place on refresh when scripts stay unchanged and remounts when scripts change", async () => {
+		const { fake, src, host, browser } = await opened();
+		fake.folders.add("designs");
+		fake.contents.set("designs/live.html", "<h1>V1</h1><script>x=1</script>");
+		browser.showDocuments();
+		await settle();
+		await click(row(host, "designs"));
+		await click(row(host, "live.html"));
+
+		const iframe = host.querySelector<HTMLIFrameElement>(".files-preview iframe.files-page-frame")!;
+		const post = vi.spyOn(iframe.contentWindow!, "postMessage").mockImplementation(() => {});
+		ready(iframe);
+		iframe.dispatchEvent(new Event("load"));
+		await settle();
+		const [, , transfer] = post.mock.calls[0] as unknown as [unknown, string, MessagePort[]];
+		const port = transfer[0]!;
+		const patches: string[] = [];
+		port.addEventListener("message", (event: MessageEvent) => {
+			const data = event.data as Record<string, unknown> | null;
+			if (data?.type === PAGE_PATCH && typeof data.id === "number") {
+				patches.push(String(data.html ?? ""));
+				port.postMessage({ type: PAGE_PATCHED, id: data.id, ok: true });
+			}
+		});
+		port.start();
+		port.postMessage({ type: PAGE_PATCH_READY });
+		await new Promise((resolve) => setTimeout(resolve, 15));
+
+		const pushUpdate = async (seq: number, html: string) => {
+			fake.contents.set("designs/live.html", html);
+			fake.bump(seq);
+			vi.useFakeTimers();
+			try {
+				fake.changes.push({
+					asOfSeq: seq,
+					resync: false,
+					next: { afterSeq: seq, cursor: null },
+					more: false,
+					events: [
+						{
+							kind: "change_set",
+							seq,
+							commitId: id(300 + seq),
+							at,
+							by: { kind: "agent", staffAgentId: agent },
+							changes: [
+								{
+									unitNo: 1,
+									op: "write",
+									kind: "file",
+									path: "designs/live.html",
+									version: id(600 + seq),
+									priorVersion: id(599 + seq),
+									updatedAt: at,
+									file: file(html),
+									target: null,
+								},
+							],
+						},
+					],
+				});
+				src.hint(seq);
+				await vi.advanceTimersByTimeAsync(1000);
+			} finally {
+				vi.useRealTimers();
+			}
+			await settle();
+		};
+
+		await pushUpdate(5, "<h1>V2</h1><script>x=1</script>");
+		await vi.waitFor(() => expect(patches).toHaveLength(1));
+		expect(host.querySelector(".files-preview iframe.files-page-frame")).toBe(iframe);
+		expect(patches[0]).toContain("V2");
+		expect(host.querySelector(".files-page-source")?.textContent).toContain("V2");
+		await vi.waitFor(() =>
+			expect(host.querySelector<HTMLElement>(".files-preview")?.dataset.projectionMode).toBe("patch"),
+		);
+
+		await pushUpdate(6, "<h1>V3</h1><script>x=2</script>");
+		await vi.waitFor(() => expect(host.querySelector(".files-preview iframe.files-page-frame")).not.toBe(iframe));
+		expect(host.querySelector<HTMLElement>(".files-preview")?.dataset.projectionMode).toBe("mount");
 	});
 });

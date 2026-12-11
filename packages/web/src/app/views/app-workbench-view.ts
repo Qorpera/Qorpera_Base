@@ -14,7 +14,7 @@ import { AppFrame } from "../../ui/app-frame.ts";
 import { SurfaceDialog } from "../../ui/dialog.ts";
 import { confirmDialog, fmtTime, growToText, h, icon, personAvatar, replace } from "../../ui/dom.ts";
 import { gitHubAutosyncPieceLine } from "../../ui/github-autosync-card.ts";
-import { framePage } from "../../ui/page-frame.ts";
+import { framePage, htmlScriptSignature } from "../../ui/page-frame.ts";
 import { t } from "../../ui/preferences.ts";
 import { uiScale } from "../../ui/scale.ts";
 import { surfaceMessageLength } from "../surface-message-length.ts";
@@ -267,9 +267,26 @@ export class AppWorkbenchView {
 	#liveMount: SurfaceMount | undefined;
 	#liveMountedFor = "";
 	#liveMountParked = false;
-	readonly #artifactFrames = new Map<"design" | "files", AppFrame>();
+	readonly #artifactFrames = new Map<
+		"design" | "files",
+		{
+			readonly frame: AppFrame;
+			readonly stage: HTMLElement;
+			readonly artifactId: string;
+			readonly scriptSignature: string | undefined;
+			html: string;
+		}
+	>();
 	#artifactDialog: SurfaceDialog | undefined;
-	#dialogMockupFrame: AppFrame | undefined;
+	#dialogMockupFrame:
+		| {
+				readonly frame: AppFrame;
+				readonly artifactId: string;
+				readonly scriptSignature: string | undefined;
+				readonly titleEl: HTMLElement;
+				html: string;
+		  }
+		| undefined;
 	#historyOpen = false;
 	#bodyResizeObserver: ResizeObserver | undefined;
 	#cachedSheetBodyWidth = 0;
@@ -396,19 +413,19 @@ export class AppWorkbenchView {
 
 	#disposeArtifactFrame(group?: "design" | "files"): void {
 		if (group) {
-			const frame = this.#artifactFrames.get(group);
-			if (!frame) return;
-			frame.dispose();
+			const entry = this.#artifactFrames.get(group);
+			if (!entry) return;
+			entry.frame.dispose();
 			this.#artifactFrames.delete(group);
 			return;
 		}
-		for (const frame of this.#artifactFrames.values()) frame.dispose();
+		for (const entry of this.#artifactFrames.values()) entry.frame.dispose();
 		this.#artifactFrames.clear();
 	}
 
 	#closeArtifactDialog(): void {
 		if (this.#dialogMockupFrame) {
-			this.#dialogMockupFrame.dispose();
+			this.#dialogMockupFrame.frame.dispose();
 			this.#dialogMockupFrame = undefined;
 		}
 		if (this.#artifactDialog) {
@@ -2046,18 +2063,148 @@ export class AppWorkbenchView {
 			items.map((item) => [item.id, item.title, item.revision]),
 		]);
 		if ((group === "design" ? this.#designPaneKey : this.#filePaneKey) === paneKey) return;
-		this.#disposeArtifactFrame(group);
 		if (group === "design") this.#designPaneKey = paneKey;
 		else this.#filePaneKey = paneKey;
 
-		let canExpand = false;
-		let viewer: HTMLElement;
-		if (loading) {
-			viewer = h("div", { class: "workbench-pane-empty" }, h("p", null, t("Loading…")));
-		} else if (resolved.contentFormat === "html" && resolved.contentText !== null) {
+		const picker =
+			items.length > 1
+				? h(
+						"select",
+						{
+							class: "workbench-artifact-select",
+							"aria-label": group === "design" ? t("Design") : t("Files"),
+							"data-group": group,
+						},
+						...items.map((item) => h("option", { value: item.id, selected: item.id === current.id }, item.title)),
+					)
+				: h("strong", { class: "workbench-artifact-heading", title: resolved.title }, resolved.title);
+		picker.addEventListener("change", () => {
+			if (picker instanceof HTMLSelectElement) this.#selectArtifact(group, picker.value);
+		});
+
+		const makeHead = (canExpand: boolean): HTMLElement =>
+			h(
+				"div",
+				{ class: "workbench-artifact-head" },
+				picker,
+				h("span", { class: "workbench-artifact-kind" }, artifactKindLabel(resolved.kind)),
+				h("span", { class: "workbench-sheet-gap" }),
+				canExpand
+					? h(
+							"button",
+							{
+								type: "button",
+								class: "workbench-icon-btn",
+								title: t("Show {name} large", { name: resolved.title }),
+								"aria-label": t("Show {name} large", { name: resolved.title }),
+								"data-act": "expand-artifact",
+								"data-artifact": current.id,
+							},
+							icon("expand"),
+						)
+					: null,
+				close,
+			);
+
+		const prev = this.#artifactFrames.get(group);
+		if (
+			(loading || (resolved.contentText === null && !loadFailed)) &&
+			resolved.contentFormat === "html" &&
+			prev &&
+			prev.artifactId === current.id &&
+			prev.stage.parentElement === container &&
+			prev.frame.frame.parentElement === prev.stage
+		) {
+			const existingHead = container.querySelector(".workbench-artifact-head");
+			const nextHead = makeHead(true);
+			if (existingHead) existingHead.replaceWith(nextHead);
+			else container.prepend(nextHead);
+			return;
+		}
+
+		if (!loading && resolved.contentFormat === "html" && resolved.contentText !== null) {
 			const framed = framePage(resolved.contentText);
 			if (framed !== null) {
-				canExpand = true;
+				const scriptSignature = htmlScriptSignature(framed);
+				const dialogSlot = this.#dialogMockupFrame;
+				if (dialogSlot && dialogSlot.artifactId === current.id && framed !== dialogSlot.html) {
+					dialogSlot.titleEl.textContent = resolved.title;
+					if (
+						dialogSlot.frame.canPatch &&
+						scriptSignature !== undefined &&
+						scriptSignature === dialogSlot.scriptSignature
+					) {
+						dialogSlot.html = framed;
+						dialogSlot.frame.frame.title = resolved.title;
+						const liveDialog = dialogSlot.frame;
+						void liveDialog.patch({ html: framed });
+					} else if (dialogSlot.frame.frame.isConnected) {
+						const oldEl = dialogSlot.frame.frame;
+						dialogSlot.frame.dispose();
+						const replacement = new AppFrame(
+							{ html: framed },
+							resolved.title,
+							"page-preview-frame",
+							refuseMockupCall,
+							() => {},
+						);
+						this.#dialogMockupFrame = {
+							frame: replacement,
+							artifactId: current.id,
+							scriptSignature,
+							titleEl: dialogSlot.titleEl,
+							html: framed,
+						};
+						oldEl.replaceWith(replacement.frame);
+					}
+				}
+				if (
+					prev &&
+					prev.artifactId === current.id &&
+					prev.stage.parentElement === container &&
+					prev.frame.frame.parentElement === prev.stage &&
+					prev.frame.canPatch &&
+					scriptSignature !== undefined &&
+					scriptSignature === prev.scriptSignature
+				) {
+					const existingHead = container.querySelector(".workbench-artifact-head");
+					const nextHead = makeHead(true);
+					if (existingHead) existingHead.replaceWith(nextHead);
+					else container.prepend(nextHead);
+					prev.frame.frame.title = resolved.title;
+					if (framed !== prev.html) {
+						prev.html = framed;
+						const liveFrame = prev.frame;
+						const startedAt = performance.now();
+						void liveFrame.patch({ html: framed }).then((ok) => {
+							if (this.#disposed || this.#artifactFrames.get(group)?.frame !== liveFrame) return;
+							if (ok) {
+								container.dataset.projectionMode = "patch";
+								container.dataset.projectionMs = String(Math.max(0, Math.round(performance.now() - startedAt)));
+								return;
+							}
+							liveFrame.dispose();
+							const replacement = new AppFrame(
+								{ html: framed },
+								resolved.title,
+								"workbench-artifact-iframe",
+								refuseMockupCall,
+								() => {},
+							);
+							this.#artifactFrames.set(group, {
+								frame: replacement,
+								stage: prev.stage,
+								artifactId: current.id,
+								scriptSignature,
+								html: framed,
+							});
+							replace(prev.stage, replacement.frame);
+							container.dataset.projectionMode = "mount";
+						});
+					}
+					return;
+				}
+				this.#disposeArtifactFrame(group);
 				const frame = new AppFrame(
 					{ html: framed },
 					resolved.title,
@@ -2065,20 +2212,36 @@ export class AppWorkbenchView {
 					refuseMockupCall,
 					() => {},
 				);
-				this.#artifactFrames.set(group, frame);
-				viewer = frame.frame;
-			} else {
-				viewer = h(
-					"div",
-					{ class: "workbench-artifact-unframed" },
-					h(
-						"p",
-						{ class: "workbench-artifact-unframed-note" },
-						t("This page can't be shown live, so its source is shown."),
-					),
-					h("pre", { class: "workbench-artifact-pre" }, resolved.contentText),
-				);
+				const stage = h("div", { class: "workbench-artifact-stage" }, frame.frame);
+				this.#artifactFrames.set(group, {
+					frame,
+					stage,
+					artifactId: current.id,
+					scriptSignature,
+					html: framed,
+				});
+				container.dataset.projectionMode = "mount";
+				replace(container, makeHead(true), stage);
+				return;
 			}
+		}
+
+		this.#disposeArtifactFrame(group);
+		let canExpand = false;
+		let viewer: HTMLElement;
+		if (loading) {
+			viewer = h("div", { class: "workbench-pane-empty" }, h("p", null, t("Loading…")));
+		} else if (resolved.contentFormat === "html" && resolved.contentText !== null) {
+			viewer = h(
+				"div",
+				{ class: "workbench-artifact-unframed" },
+				h(
+					"p",
+					{ class: "workbench-artifact-unframed-note" },
+					t("This page can't be shown live, so its source is shown."),
+				),
+				h("pre", { class: "workbench-artifact-pre" }, resolved.contentText),
+			);
 		} else if (resolved.contentFormat === "markdown" && resolved.contentText !== null) {
 			canExpand = true;
 			viewer = h("div", { class: "workbench-artifact-markdown" }, cachedSurfaceMarkdown(resolved.contentText));
@@ -2106,48 +2269,7 @@ export class AppWorkbenchView {
 			);
 		}
 
-		const picker =
-			items.length > 1
-				? h(
-						"select",
-						{
-							class: "workbench-artifact-select",
-							"aria-label": group === "design" ? t("Design") : t("Files"),
-							"data-group": group,
-						},
-						...items.map((item) => h("option", { value: item.id, selected: item.id === current.id }, item.title)),
-					)
-				: h("strong", { class: "workbench-artifact-heading", title: resolved.title }, resolved.title);
-		picker.addEventListener("change", () => {
-			if (picker instanceof HTMLSelectElement) this.#selectArtifact(group, picker.value);
-		});
-
-		replace(
-			container,
-			h(
-				"div",
-				{ class: "workbench-artifact-head" },
-				picker,
-				h("span", { class: "workbench-artifact-kind" }, artifactKindLabel(resolved.kind)),
-				h("span", { class: "workbench-sheet-gap" }),
-				canExpand
-					? h(
-							"button",
-							{
-								type: "button",
-								class: "workbench-icon-btn",
-								title: t("Show {name} large", { name: resolved.title }),
-								"aria-label": t("Show {name} large", { name: resolved.title }),
-								"data-act": "expand-artifact",
-								"data-artifact": current.id,
-							},
-							icon("expand"),
-						)
-					: null,
-				close,
-			),
-			h("div", { class: "workbench-artifact-stage" }, viewer),
-		);
+		replace(container, makeHead(canExpand), h("div", { class: "workbench-artifact-stage" }, viewer));
 	}
 
 	#selectArtifact(group: "design" | "files", artifactId: string): void {
@@ -2170,18 +2292,20 @@ export class AppWorkbenchView {
 			cached && (!summary || cached.revision >= summary.revision) && cached.contentText !== null ? cached : summary;
 		if (!artifact || artifact.contentText === null) return;
 		this.#closeArtifactDialog();
+		const titleEl = h("h2", null, artifact.title);
 		let body: HTMLElement;
 		if (artifact.contentFormat === "html") {
 			const framed = framePage(artifact.contentText);
 			if (framed === null) return;
-			this.#dialogMockupFrame = new AppFrame(
-				{ html: framed },
-				artifact.title,
-				"page-preview-frame",
-				refuseMockupCall,
-				() => {},
-			);
-			body = this.#dialogMockupFrame.frame;
+			const frame = new AppFrame({ html: framed }, artifact.title, "page-preview-frame", refuseMockupCall, () => {});
+			this.#dialogMockupFrame = {
+				frame,
+				artifactId: artifact.id,
+				scriptSignature: htmlScriptSignature(framed),
+				titleEl,
+				html: framed,
+			};
+			body = frame.frame;
 		} else if (artifact.contentFormat === "markdown") {
 			body = h(
 				"div",
@@ -2195,13 +2319,13 @@ export class AppWorkbenchView {
 		}
 		const dialog = new SurfaceDialog(artifact.title, "file-preview-dialog page-preview-dialog", () => {
 			if (this.#dialogMockupFrame) {
-				this.#dialogMockupFrame.dispose();
+				this.#dialogMockupFrame.frame.dispose();
 				this.#dialogMockupFrame = undefined;
 			}
 			if (this.#artifactDialog === dialog) this.#artifactDialog = undefined;
 		});
 		this.#artifactDialog = dialog;
-		dialog.content.append(h("h2", null, artifact.title), body);
+		dialog.content.append(titleEl, body);
 		dialog.open();
 	}
 
