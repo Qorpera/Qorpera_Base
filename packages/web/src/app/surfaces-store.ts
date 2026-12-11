@@ -13,6 +13,7 @@ import {
 	isMissingSurfaceRpcError,
 	isSurfacesDisabledError,
 	type SetSurfaceAppRuntimeConfigInput,
+	type SetSurfaceExternalHostInput,
 	type StartSurfaceSessionOptions,
 } from "@qorpera/cloud-client/surfaces";
 import {
@@ -33,10 +34,12 @@ import {
 	type SurfaceChangeUnit,
 	type SurfaceCombineTracksResult,
 	type SurfaceExplorationSet,
+	type SurfaceExternalHostProvider,
 	type SurfaceHistoryDirection,
 	type SurfaceImageRef,
 	type SurfaceMigrationChecklist,
 	type SurfacePreviewCompositionState,
+	type SurfacePublishTarget,
 	type SurfaceReconciliation,
 	type SurfaceSession,
 	type SurfaceSessionArtifact,
@@ -137,6 +140,7 @@ export type SurfacesClient = Pick<
 			| "createSurface"
 			| "listCompanyCodeRepositories"
 			| "bindSurfaceRepository"
+			| "setSurfaceExternalHost"
 			| "getSurfaceAppRuntimeConfig"
 			| "setSurfaceAppRuntimeConfig"
 			| "grantAppSecret"
@@ -331,6 +335,9 @@ export interface CreateSurfaceInput {
 	readonly repositoryKey?: string | null;
 	readonly repositorySubpath?: string | null;
 	readonly defaultBranch?: string;
+	readonly externalHostUrl?: string | null;
+	readonly externalHostProvider?: SurfaceExternalHostProvider | null;
+	readonly publishTarget?: SurfacePublishTarget;
 }
 
 export interface CreateScheduledAgentInput {
@@ -4069,9 +4076,13 @@ export class SurfacesStore {
 		const repositorySubpath =
 			input.archetype === "live_build" ? input.repositorySubpath?.trim() || undefined : undefined;
 		const defaultBranch = input.archetype === "live_build" ? input.defaultBranch?.trim() || undefined : undefined;
+		const externalHostUrl = input.archetype === "live_build" ? input.externalHostUrl?.trim() || null : null;
+		const externalHostProvider = externalHostUrl ? (input.externalHostProvider ?? "custom") : null;
+		const publishTarget: SurfacePublishTarget =
+			input.archetype === "live_build" ? (input.publishTarget ?? "qorpera_edge") : "qorpera_edge";
 		if (this.state.source === "cloud" && this.#options.client?.createSurface) {
 			const cloudSlug = input.archetype === "studio" ? slug : explicitSlug || undefined;
-			const created = await this.#run("surface:create", (client) =>
+			let created = await this.#run("surface:create", (client) =>
 				client.createSurface!(this.#options.companyId, {
 					title,
 					...(cloudSlug ? { slug: cloudSlug } : {}),
@@ -4087,15 +4098,29 @@ export class SurfacesStore {
 				}),
 			);
 			if (!created) return undefined;
+			if (
+				input.archetype === "live_build" &&
+				(externalHostUrl !== null || publishTarget !== "qorpera_edge") &&
+				this.#options.client.setSurfaceExternalHost
+			) {
+				const configured = await this.#run(`surface:external-host:${created.id}`, (client) =>
+					client.setSurfaceExternalHost!(created!.id, {
+						externalHostUrl,
+						externalHostProvider,
+						publishTarget,
+					}),
+				);
+				if (configured) created = configured;
+			}
 			this.#surfacesMutationEpoch += 1;
 			const look: SurfaceLook = { kind: input.kind ?? surfaceLookOf(created).kind };
 			this.store.set((state) => ({
-				surfaces: sortSurfaces([...state.surfaces.filter((item) => item.id !== created.id), created]),
+				surfaces: sortSurfaces([...state.surfaces.filter((item) => item.id !== created!.id), created!]),
 				workspaces: {
 					...state.workspaces,
-					[created.id]: { ...localWorkspace(created), briefSummary: description },
+					[created!.id]: { ...localWorkspace(created!), briefSummary: description },
 				},
-				surfaceLooks: { ...state.surfaceLooks, [created.id]: look },
+				surfaceLooks: { ...state.surfaceLooks, [created!.id]: look },
 				...(look.kind === "mobile_app" ? { device: "mobile" as const } : {}),
 				error: undefined,
 			}));
@@ -4112,6 +4137,9 @@ export class SurfacesStore {
 				? {
 						repositorySubpath: repositorySubpath ?? null,
 						defaultBranch: defaultBranch ?? "main",
+						externalHostUrl,
+						externalHostProvider,
+						publishTarget,
 					}
 				: {}),
 			folderRoot,
@@ -4223,6 +4251,54 @@ export class SurfacesStore {
 			repositoryKey: input.repositoryKey.trim().toLowerCase(),
 			repositorySubpath: input.repositorySubpath?.trim().replace(/^\/+|\/+$/g, "") || null,
 			defaultBranch: input.defaultBranch?.trim() || "main",
+		};
+		this.store.set((state) => {
+			const existing = state.workspaces[surfaceId];
+			return {
+				surfaces: state.surfaces.map((item) => (item.id === surfaceId ? updated : item)),
+				...(existing
+					? { workspaces: { ...state.workspaces, [surfaceId]: { ...existing, surface: updated } } }
+					: {}),
+				error: undefined,
+			};
+		});
+		return updated;
+	}
+
+	async setSurfaceExternalHost(
+		surfaceId: string,
+		input: SetSurfaceExternalHostInput,
+	): Promise<SurfaceSummary | undefined> {
+		if (
+			this.state.source === "cloud" &&
+			!isLocalSurfaceId(surfaceId) &&
+			this.#options.client?.setSurfaceExternalHost
+		) {
+			const updated = await this.#run(`surface:external-host:${surfaceId}`, (client) =>
+				client.setSurfaceExternalHost!(surfaceId, input),
+			);
+			if (!updated) return undefined;
+			this.#surfacesMutationEpoch += 1;
+			this.store.set((state) => {
+				const existing = state.workspaces[surfaceId];
+				return {
+					surfaces: state.surfaces.map((item) => (item.id === surfaceId ? updated : item)),
+					...(existing
+						? { workspaces: { ...state.workspaces, [surfaceId]: { ...existing, surface: updated } } }
+						: {}),
+					error: undefined,
+				};
+			});
+			return updated;
+		}
+		const surface = this.state.surfaces.find((item) => item.id === surfaceId);
+		if (!surface || surface.sourceKind !== "code_repo") return undefined;
+		const normalizedUrl = input.externalHostUrl?.trim().replace(/\/+$/, "") || null;
+		const updated: SurfaceSummary = {
+			...surface,
+			externalHostUrl: normalizedUrl,
+			externalHostProvider: normalizedUrl ? (input.externalHostProvider ?? "custom") : null,
+			publishTarget: input.publishTarget,
 		};
 		this.store.set((state) => {
 			const existing = state.workspaces[surfaceId];

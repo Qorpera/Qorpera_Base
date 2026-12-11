@@ -895,4 +895,9 @@ export const SETTINGS: Record<string, string> = {
 		"Bruges når du overtager et live telefonopkald fra en agent.",
 	"Phone number saved for call transfers.": "Telefonnummer gemt til omstilling af opkald.",
 	"Phone number removed.": "Telefonnummer fjernet.",
+	"DNS records, cache purges and edge analytics for your domains.":
+		"DNS-poster, cache-rydning og edge-analyse for dine domæner.",
+	"Connect with API token": "Forbind med API-token",
+	"A scoped Cloudflare API token with Zone Read, DNS Edit and Cache Purge.":
+		"Et afgrænset Cloudflare API-token med Zone Read, DNS Edit og Cache Purge.",
 };

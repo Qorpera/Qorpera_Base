@@ -273,6 +273,7 @@ export function siteDomain(
 		hostname,
 		isApex: hostname.split(".").length === 2,
 		isPrimary: false,
+		proxied: false,
 		status,
 		verificationToken: "9f3a1c",
 		lastCheckedAt: null,
@@ -288,6 +289,7 @@ export interface HostingWorld {
 	hostsDomain?: string;
 	hostsEnabled?: boolean;
 	takenSlugs?: string[];
+	grantedPlatformDomains?: string[];
 	publicEnabled: boolean;
 	domainsEnabled: boolean;
 }
@@ -298,6 +300,7 @@ export function fakeSiteHosting(world: Partial<HostingWorld> = {}) {
 		hostsDomain: "qorpera.com",
 		hostsEnabled: true,
 		takenSlugs: [],
+		grantedPlatformDomains: [],
 		publicEnabled: true,
 		domainsEnabled: true,
 		...world,
@@ -312,6 +315,7 @@ export function fakeSiteHosting(world: Partial<HostingWorld> = {}) {
 		edgeIpv4: "203.0.113.7",
 		edgeIpv6: "2001:db8::7",
 		edgeCnameTarget: "edge.qorpera.com",
+		grantedPlatformDomains: [...(now.grantedPlatformDomains ?? [])],
 		sites: new Map(
 			now.entry
 				? [
@@ -354,11 +358,19 @@ export function fakeSiteHosting(world: Partial<HostingWorld> = {}) {
 			return { siteId, slug: cleaned, url: `https://${cleaned}.${hostsDomain()}/` };
 		}),
 		addDomain: vi.fn(
-			async (siteId: string, hostname: string, isApex: boolean, _signal?: AbortSignal): Promise<AddedSiteDomain> => {
+			async (
+				siteId: string,
+				hostname: string,
+				isApex: boolean,
+				_signal?: AbortSignal,
+				options?: { readonly proxied?: boolean },
+			): Promise<AddedSiteDomain> => {
 				made++;
+				const proxied = options?.proxied === true;
 				const domain = siteDomain(hostname, "pending_dns", {
 					id: `77777777-7777-4777-8777-7777777777b${made}`,
 					isApex,
+					proxied,
 				});
 				now.entry?.domains.push(domain);
 				return {
@@ -367,6 +379,7 @@ export function fakeSiteHosting(world: Partial<HostingWorld> = {}) {
 					hostname,
 					isApex,
 					isPrimary: false,
+					proxied,
 					status: "pending_dns",
 					verificationToken: domain.verificationToken,
 					dns: {

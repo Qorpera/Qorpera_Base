@@ -1,6 +1,7 @@
 import type {
 	SurfaceAutomationOutputMode,
 	SurfaceChangeStatus,
+	SurfacePublishTarget,
 	SurfaceSessionState,
 	SurfaceSourceKind,
 } from "@qorpera/contracts";
@@ -143,6 +144,11 @@ export interface ClaimedSurfacePublishJob {
 	readonly repositoryKey: string | null;
 	readonly repositorySubpath?: string | null;
 	readonly defaultBranch?: string | null;
+	readonly surfaceSlug?: string | null;
+	readonly surfaceTitle?: string | null;
+	readonly publishTarget?: SurfacePublishTarget;
+	readonly externalHostUrl?: string | null;
+	readonly githubRepository?: string | null;
 	readonly siteId: string | null;
 	readonly payload: Readonly<Record<string, unknown>>;
 }

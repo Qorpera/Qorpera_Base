@@ -90,7 +90,10 @@ describe("site-hosting", () => {
 		expect(validateCustomDomainInput("minbutik.dk")).toBeUndefined();
 		expect(validateCustomDomainInput("www.minbutik.dk")).toBeUndefined();
 		expect(validateCustomDomainInput("bad.qorpera.site")).toBeDefined();
+		expect(validateCustomDomainInput("bad.qorpera.site", ["bad.qorpera.site"])).toBeDefined();
 		expect(validateCustomDomainInput("bad.qorpera.com")).toBeDefined();
+		expect(validateCustomDomainInput("qorpera.com", ["qorpera.com"])).toBeUndefined();
+		expect(validateCustomDomainInput("www.qorpera.com", ["qorpera.com"])).toBeDefined();
 		expect(validateCustomDomainInput("93.164.62.162")).toBeDefined();
 		expect(isApexHostname("minbutik.dk")).toBe(true);
 		expect(isApexHostname("www.minbutik.dk")).toBe(false);
@@ -341,6 +344,86 @@ describe("site-hosting", () => {
 				SITE_ID,
 			),
 		).toThrow();
+	});
+
+	it("reads grantedPlatformDomains and forwards p_proxied when adding a Cloudflare proxied domain", async () => {
+		const rpc = vi.fn(async (name: string, args?: Record<string, unknown>) => {
+			if (name === "qorpera_company_site_hosting") {
+				return {
+					schema: "qorpera.company-site-hosting/v1",
+					hostsDomain: "qorpera.site",
+					hostsEnabled: true,
+					publicEnabled: true,
+					domainsEnabled: true,
+					edgeIpv4: "93.164.62.162",
+					edgeIpv6: null,
+					edgeCnameTarget: "sites.qorpera.site",
+					grantedPlatformDomains: ["qorpera.com"],
+					sites: [
+						{
+							siteId: SITE_ID,
+							slug: "qorpera-web",
+							isPublic: true,
+							deploymentKind: "static",
+							storageMode: "blob",
+							liveDeploymentId: DEPLOYMENT_ID,
+							domains: [
+								{
+									id: DOMAIN_ID,
+									hostname: "qorpera.com",
+									isApex: true,
+									isPrimary: true,
+									proxied: true,
+									status: "tls_active",
+									verificationToken: "a".repeat(32),
+									lastCheckedAt: "2026-12-11T10:00:00Z",
+									verifiedAt: "2026-12-11T09:55:00Z",
+									tlsActiveAt: "2026-12-11T09:56:00Z",
+									lastError: null,
+								},
+							],
+						},
+					],
+				};
+			}
+			return {
+				schema: "qorpera.company-site-domain/v1",
+				id: DOMAIN_ID,
+				siteId: SITE_ID,
+				hostname: String(args?.p_hostname ?? "qorpera.com"),
+				isApex: Boolean(args?.p_is_apex),
+				isPrimary: false,
+				proxied: Boolean(args?.p_proxied),
+				status: "pending_dns",
+				verificationToken: "b".repeat(32),
+				dns: {
+					recordType: "A",
+					ipv4: "93.164.62.162",
+					ipv6: null,
+					cnameTarget: "sites.qorpera.site",
+					txtHost: "_qorpera.qorpera.com",
+					txtValue: `qorpera-verify=${"b".repeat(32)}`,
+				},
+			};
+		});
+
+		const client = createWebSiteHosting({ rpc } as unknown as Cloud, { profileId: COMPANY_ID });
+		const state = await client.read();
+		expect(state.grantedPlatformDomains).toEqual(["qorpera.com"]);
+		expect(state.sites.get(SITE_ID)?.domains[0]?.proxied).toBe(true);
+
+		const added = await client.addDomain(SITE_ID, "qorpera.com", true, undefined, { proxied: true });
+		expect(added.proxied).toBe(true);
+		expect(rpc).toHaveBeenLastCalledWith(
+			"qorpera_add_company_site_domain",
+			{
+				p_site_id: SITE_ID,
+				p_hostname: "qorpera.com",
+				p_is_apex: true,
+				p_proxied: true,
+			},
+			expect.any(AbortSignal),
+		);
 	});
 
 	it("forwards AbortSignal to site hosting and company site RPCs", async () => {

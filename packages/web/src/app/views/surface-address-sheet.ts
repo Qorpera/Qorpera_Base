@@ -2,14 +2,18 @@ import type {
 	BindSurfaceRepositoryInput,
 	GrantSurfaceAppSecretInput,
 	SetSurfaceAppRuntimeConfigInput,
+	SetSurfaceExternalHostInput,
 } from "@qorpera/cloud-client/surfaces";
 import {
 	type CompanyCodeRepositorySummary,
+	isSurfaceExternalHostUrl,
 	isSurfaceLinkedDatabaseName,
 	isSurfaceRuntimeEnvKey,
 	type SurfaceAppRuntimeConfig,
 	type SurfaceAppSecretScope,
 	type SurfaceAppTargetEnv,
+	type SurfaceExternalHostProvider,
+	type SurfacePublishTarget,
 	type SurfaceSummary,
 } from "@qorpera/contracts";
 import { CloudRpcError } from "../../cloud/client.ts";
@@ -54,6 +58,16 @@ export interface SurfaceCodeSourceBinding {
 	readonly lastError?: () => string | undefined;
 }
 
+export interface SurfaceExternalHostBinding {
+	readonly externalHostUrl: string | null;
+	readonly externalHostProvider: SurfaceExternalHostProvider | null;
+	readonly publishTarget: SurfacePublishTarget;
+	readonly repositoryKey: string | null;
+	readonly defaultBranch: string;
+	readonly save: (input: SetSurfaceExternalHostInput) => Promise<boolean>;
+	readonly lastError?: () => string | undefined;
+}
+
 export interface SurfaceRuntimeConfigBinding {
 	readonly load: (signal?: AbortSignal) => Promise<SurfaceAppRuntimeConfig | undefined>;
 	readonly saveConfig: (input: SetSurfaceAppRuntimeConfigInput) => Promise<SurfaceAppRuntimeConfig | undefined>;
@@ -82,6 +96,7 @@ export interface SurfaceAddressSetup {
 	readonly publicChanged?: (isPublic: boolean) => void;
 	readonly slugChanged?: (updated: UpdatedSiteSlug) => void;
 	readonly codeSource?: () => SurfaceCodeSourceBinding | undefined;
+	readonly externalHost?: () => SurfaceExternalHostBinding | undefined;
 	readonly runtimeConfig?: () => SurfaceRuntimeConfigBinding | undefined;
 	readonly autoPublish?: () => SurfaceAutoPublishBinding | undefined;
 }
@@ -100,7 +115,7 @@ export interface SurfaceAddressHost {
 export function surfaceAddressBindings(
 	host: SurfaceAddressHost,
 	getSurface: () => SurfaceSummary | undefined,
-): Pick<SurfaceAddressSetup, "codeSource" | "runtimeConfig" | "autoPublish"> {
+): Pick<SurfaceAddressSetup, "codeSource" | "externalHost" | "runtimeConfig" | "autoPublish"> {
 	return {
 		codeSource: () => {
 			const surface = getSurface();
@@ -111,6 +126,19 @@ export function surfaceAddressBindings(
 				defaultBranch: surface.defaultBranch ?? "main",
 				listRepositories: (abort) => host.store.listCodeRepositories(abort),
 				save: async (input) => Boolean(await host.store.bindSurfaceRepository(surface.id, input)),
+				lastError: () => host.store.state.error,
+			};
+		},
+		externalHost: () => {
+			const surface = getSurface();
+			if (!surface || surface.sourceKind !== "code_repo") return undefined;
+			return {
+				externalHostUrl: surface.externalHostUrl ?? null,
+				externalHostProvider: surface.externalHostProvider ?? null,
+				publishTarget: surface.publishTarget ?? "qorpera_edge",
+				repositoryKey: surface.repositoryKey,
+				defaultBranch: surface.defaultBranch ?? "main",
+				save: async (input) => Boolean(await host.store.setSurfaceExternalHost(surface.id, input)),
 				lastError: () => host.store.state.error,
 			};
 		},
@@ -152,6 +180,7 @@ type Page =
 	| { readonly kind: "main" }
 	| { readonly kind: "edit" }
 	| { readonly kind: "source" }
+	| { readonly kind: "external" }
 	| { readonly kind: "runtime" }
 	| { readonly kind: "add"; readonly from?: string }
 	| { readonly kind: "domain"; readonly hostname: string };
@@ -160,6 +189,7 @@ type Shown =
 	| { readonly kind: "main" }
 	| { readonly kind: "edit" }
 	| { readonly kind: "source" }
+	| { readonly kind: "external" }
 	| { readonly kind: "runtime" }
 	| { readonly kind: "add"; readonly from?: string }
 	| { readonly kind: "domain"; readonly domain: SiteCustomDomain };
@@ -248,12 +278,13 @@ function cleanDomain(text: string): string {
 		.replace(/\.$/, "");
 }
 
-function pending(hostname: string): SiteCustomDomain {
+function pending(hostname: string, proxied = false): SiteCustomDomain {
 	return {
 		id: "",
 		hostname,
 		isApex: isApexHostname(hostname),
 		isPrimary: false,
+		proxied,
 		status: "pending_dns",
 		verificationToken: "",
 		lastCheckedAt: null,
@@ -261,6 +292,32 @@ function pending(hostname: string): SiteCustomDomain {
 		tlsActiveAt: null,
 		lastError: null,
 	};
+}
+
+function normalizeExternalHostInput(raw: string): string | null {
+	const trimmed = raw.trim();
+	if (!trimmed) return null;
+	const prefixed = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+	let parsed: URL;
+	try {
+		parsed = new URL(prefixed);
+	} catch {
+		return null;
+	}
+	if (parsed.protocol !== "https:" || parsed.username || parsed.password || parsed.search || parsed.hash) return null;
+	const normalized = `${parsed.origin.toLowerCase()}${parsed.pathname === "/" ? "" : parsed.pathname}`;
+	return isSurfaceExternalHostUrl(normalized) ? normalized : null;
+}
+
+function externalProviderLabel(provider: SurfaceExternalHostProvider | null | undefined): string {
+	switch (provider) {
+		case "cloudflare":
+			return "Cloudflare";
+		case "vercel":
+			return "Vercel";
+		default:
+			return t("Custom host");
+	}
 }
 
 function openLine(count: number, shop: string | null, domain: string): string {
@@ -445,6 +502,30 @@ export class SurfaceAddress {
 		h("option", { value: "prod" }, t("Production")),
 		h("option", { value: "dev" }, t("Preview")),
 	);
+	readonly #proxiedField = h("input", {
+		type: "checkbox",
+		class: "surface-address-checkbox",
+		"data-key": "domain-proxied",
+	});
+	readonly #externalUrlField = h("input", {
+		type: "url",
+		class: "surface-address-input",
+		maxlength: "2048",
+		autocomplete: "off",
+		autocapitalize: "none",
+		spellcheck: "false",
+		"data-key": "external-url",
+	});
+	readonly #externalProviderSelect = h(
+		"select",
+		{
+			class: "surface-address-select",
+			"data-key": "external-provider",
+		},
+		h("option", { value: "cloudflare" }, t("Cloudflare")),
+		h("option", { value: "vercel" }, t("Vercel")),
+		h("option", { value: "custom" }, t("Custom host")),
+	);
 	#target: SurfaceSiteHosting | undefined;
 	#targetEpoch = 0;
 	#liveUrl = "";
@@ -458,6 +539,8 @@ export class SurfaceAddress {
 	#going = false;
 	#savingSlug = false;
 	#savingSource = false;
+	#savingExternal = false;
+	#savingPublishTarget = false;
 	#sourceRepos: readonly CompanyCodeRepositorySummary[] = [];
 	#sourceReposLoaded = false;
 	#sourceReposLoading = false;
@@ -498,6 +581,10 @@ export class SurfaceAddress {
 		this.#field.setAttribute("aria-label", t("Your own domain"));
 		this.#field.placeholder = t("yourdomain.com");
 		this.#field.addEventListener("input", () => this.#syncConnectButton());
+		this.#proxiedField.setAttribute("aria-label", t("Proxied through Cloudflare"));
+		this.#externalUrlField.setAttribute("aria-label", t("External live URL"));
+		this.#externalUrlField.placeholder = t("https://qorpera.com");
+		this.#externalProviderSelect.setAttribute("aria-label", t("Host provider"));
 		this.#slugField.setAttribute("aria-label", t("Site address"));
 		this.#slugField.addEventListener("input", () => this.#onSlugInput());
 		this.#sourceRepoSelect.setAttribute("aria-label", t("Repository"));
@@ -539,6 +626,8 @@ export class SurfaceAddress {
 			this.#going ||
 			this.#savingSlug ||
 			this.#savingSource ||
+			this.#savingExternal ||
+			this.#savingPublishTarget ||
 			this.#savingRuntime ||
 			this.#grantingSecret ||
 			this.#creatingSecret ||
@@ -566,11 +655,15 @@ export class SurfaceAddress {
 			this.#failed = false;
 			this.#problem = undefined;
 			this.#field.value = "";
+			this.#proxiedField.checked = false;
+			this.#externalUrlField.value = "";
 			this.#slugField.value = "";
 			this.#writing = 0;
 			this.#going = false;
 			this.#savingSlug = false;
 			this.#savingSource = false;
+			this.#savingExternal = false;
+			this.#savingPublishTarget = false;
 			this.#sourceRepos = [];
 			this.#sourceReposLoaded = false;
 			this.#sourceReposLoading = false;
@@ -599,6 +692,7 @@ export class SurfaceAddress {
 		}
 		if (this.#open && this.#paintKey() !== this.#painted) this.#paint();
 		const autoPublish = this.#setup.autoPublish?.();
+		const externalHost = this.#setup.externalHost?.();
 		return url
 			? JSON.stringify([
 					this.mark(),
@@ -606,18 +700,26 @@ export class SurfaceAddress {
 					this.#open,
 					autoPublish?.enabled ?? null,
 					autoPublish?.busy ?? null,
+					externalHost?.externalHostUrl ?? null,
+					externalHost?.externalHostProvider ?? null,
+					externalHost?.publishTarget ?? null,
 				])
 			: "";
 	}
 
 	mark(): AddressMark {
+		if (this.#setup.externalHost?.()?.externalHostUrl?.trim()) return "live";
 		const known = this.#known;
 		if (known === undefined) return "unknown";
 		return known?.isPublic ? "live" : "private";
 	}
 
 	name(): string {
-		return this.#working()?.hostname ?? hostOf(this.#liveUrl);
+		const working = this.#working();
+		if (working) return working.hostname;
+		const externalUrl = this.#setup.externalHost?.()?.externalHostUrl?.trim();
+		if (externalUrl) return hostOf(externalUrl);
+		return hostOf(this.#liveUrl);
 	}
 
 	#working(): SiteCustomDomain | undefined {
@@ -627,7 +729,10 @@ export class SurfaceAddress {
 
 	#openUrl(): string {
 		const working = this.#working();
-		return working ? `https://${working.hostname}/` : this.#liveUrl;
+		if (working) return `https://${working.hostname}/`;
+		const externalUrl = this.#setup.externalHost?.()?.externalHostUrl?.trim();
+		if (externalUrl) return externalUrl;
+		return this.#liveUrl;
 	}
 
 	button(): HTMLButtonElement | null {
@@ -970,9 +1075,11 @@ export class SurfaceAddress {
 							? this.#sheet.querySelector<HTMLElement>('[data-key="edit-slug"]')
 							: from.kind === "source"
 								? this.#sheet.querySelector<HTMLElement>('[data-key="code-source"]')
-								: from.kind === "runtime"
-									? this.#sheet.querySelector<HTMLElement>('[data-key="runtime-config"]')
-									: null;
+								: from.kind === "external"
+									? this.#sheet.querySelector<HTMLElement>('[data-key="external-host"]')
+									: from.kind === "runtime"
+										? this.#sheet.querySelector<HTMLElement>('[data-key="runtime-config"]')
+										: null;
 		const target =
 			page.kind === "add" && this.#field.isConnected
 				? this.#field
@@ -982,9 +1089,11 @@ export class SurfaceAddress {
 						? this.#sourceRepoSelect
 						: page.kind === "source" && this.#sourceRepoField.isConnected
 							? this.#sourceRepoField
-							: page.kind === "runtime" && this.#runtimeDbField.isConnected
-								? this.#runtimeDbField
-								: (back ?? this.#sheet.querySelector<HTMLElement>(".surface-address-back"));
+							: page.kind === "external" && this.#externalUrlField.isConnected
+								? this.#externalUrlField
+								: page.kind === "runtime" && this.#runtimeDbField.isConnected
+									? this.#runtimeDbField
+									: (back ?? this.#sheet.querySelector<HTMLElement>(".surface-address-back"));
 		(target ?? this.#sheet).focus();
 	}
 
@@ -1002,7 +1111,11 @@ export class SurfaceAddress {
 
 	#canEditSlug(): boolean {
 		return Boolean(
-			this.#known?.hosting.hostsEnabled && this.#setup.canManage() && !this.#working() && this.#nativeSuffix(),
+			this.#known?.hosting.hostsEnabled &&
+				this.#setup.canManage() &&
+				!this.#working() &&
+				!this.#setup.externalHost?.()?.externalHostUrl?.trim() &&
+				this.#nativeSuffix(),
 		);
 	}
 
@@ -1251,7 +1364,7 @@ export class SurfaceAddress {
 			this.#field.focus();
 			return;
 		}
-		if (validateCustomDomainInput(hostname)) {
+		if (validateCustomDomainInput(hostname, this.#known?.hosting.grantedPlatformDomains)) {
 			this.#problem = t("That does not look like a domain.");
 			this.#paint();
 			this.#field.focus();
@@ -1259,24 +1372,31 @@ export class SurfaceAddress {
 		}
 		if (this.#known?.domains.some((domain) => domain.hostname === hostname)) {
 			this.#field.value = "";
+			this.#proxiedField.checked = false;
 			this.#go({ kind: "domain", hostname });
 			return;
 		}
+		const proxied = this.#proxiedField.checked;
 		const inside = this.#sheet.contains(document.activeElement);
 		const from = this.#page;
 		this.#field.value = "";
+		this.#proxiedField.checked = false;
 		this.#problem = undefined;
 		this.#page = { kind: "domain", hostname };
 		void this.#write(
 			(known) => {
-				known.domains = [...known.domains, pending(hostname)];
+				known.domains = [...known.domains, pending(hostname, proxied)];
 				return (now) => {
 					now.domains = now.domains.filter((domain) => !(domain.id === "" && domain.hostname === hostname));
 					if (!this.#field.value) this.#field.value = typed;
+					this.#proxiedField.checked = proxied;
 					if (this.#page.kind === "domain" && this.#page.hostname === hostname) this.#page = from;
 				};
 			},
-			(client, siteId) => client.addDomain(siteId, hostname, isApexHostname(hostname), this.#setup.signal),
+			(client, siteId) =>
+				proxied
+					? client.addDomain(siteId, hostname, isApexHostname(hostname), this.#setup.signal, { proxied: true })
+					: client.addDomain(siteId, hostname, isApexHostname(hostname), this.#setup.signal),
 			phrase("The domain could not be added. Try again."),
 			(known, added) => {
 				known.domains = known.domains.map((domain) =>
@@ -1287,6 +1407,7 @@ export class SurfaceAddress {
 								hostname: added.hostname,
 								isApex: added.isApex,
 								isPrimary: added.isPrimary,
+								proxied: added.proxied,
 								status: added.status,
 								verificationToken: added.verificationToken,
 							}
@@ -1343,6 +1464,9 @@ export class SurfaceAddress {
 		if (page.kind === "source") {
 			return this.#setup.canManage() && this.#setup.codeSource?.() ? page : MAIN;
 		}
+		if (page.kind === "external") {
+			return this.#setup.canManage() && this.#setup.externalHost?.() ? page : MAIN;
+		}
 		if (page.kind === "runtime") {
 			return this.#setup.runtimeConfig?.() ? page : MAIN;
 		}
@@ -1363,6 +1487,7 @@ export class SurfaceAddress {
 	#paintKey(): string {
 		const known = this.#known;
 		const source = this.#setup.codeSource?.();
+		const externalHost = this.#setup.externalHost?.();
 		const autoPublish = this.#setup.autoPublish?.();
 		const availableDbs = this.#setup.runtimeConfig?.()?.availableDatabases?.();
 		return JSON.stringify([
@@ -1374,12 +1499,23 @@ export class SurfaceAddress {
 			this.#armed,
 			this.#going,
 			this.#savingSource,
+			this.#savingExternal,
+			this.#savingPublishTarget,
 			this.#sourceCustomRepo,
 			this.#sourceReposLoaded,
 			this.#sourceReposLoading,
 			this.#sourceReposFailed,
 			this.#sourceRepos.map((repo) => [repo.repositoryKey, repo.sourceBranch]),
 			source ? [source.repositoryKey ?? "", source.repositorySubpath ?? "", source.defaultBranch] : null,
+			externalHost
+				? [
+						externalHost.externalHostUrl ?? "",
+						externalHost.externalHostProvider ?? "",
+						externalHost.publishTarget,
+						externalHost.repositoryKey ?? "",
+						externalHost.defaultBranch,
+					]
+				: null,
 			autoPublish ? [autoPublish.enabled, autoPublish.busy] : null,
 			availableDbs ?? null,
 			this.#runtimeLoading,
@@ -1423,6 +1559,7 @@ export class SurfaceAddress {
 								domain.status,
 								domain.isPrimary,
 								domain.isApex,
+								domain.proxied,
 								domain.verificationToken,
 								domain.lastCheckedAt !== null,
 								domain.lastError,
@@ -1462,17 +1599,19 @@ export class SurfaceAddress {
 				? this.#editPage()
 				: shown.kind === "source"
 					? this.#sourcePage()
-					: shown.kind === "runtime"
-						? this.#runtimePage()
-						: shown.kind === "add"
-							? this.#addPage(shown.from)
-							: shown.kind === "domain"
-								? securing(shown.domain)
-									? this.#securingPage(shown.domain)
-									: verified(shown.domain)
-										? this.#managePage(shown.domain)
-										: this.#handPage(shown.domain)
-								: this.#mainPage()),
+					: shown.kind === "external"
+						? this.#externalPage()
+						: shown.kind === "runtime"
+							? this.#runtimePage()
+							: shown.kind === "add"
+								? this.#addPage(shown.from)
+								: shown.kind === "domain"
+									? securing(shown.domain)
+										? this.#securingPage(shown.domain)
+										: verified(shown.domain)
+											? this.#managePage(shown.domain)
+											: this.#handPage(shown.domain)
+									: this.#mainPage()),
 		);
 		replace(this.#sheet, page);
 		this.#sheet.hidden = false;
@@ -1523,6 +1662,8 @@ export class SurfaceAddress {
 	#mainPage(): (HTMLElement | null)[] {
 		const known = this.#known;
 		const manage = this.#setup.canManage();
+		const externalHost = this.#setup.externalHost?.();
+		const externalUrl = externalHost?.externalHostUrl?.trim() || null;
 		const name = this.name();
 		const cut = NATIVE_SITE_HOST.test(name) ? name.indexOf(".") : name.lastIndexOf(".");
 		const shownName = h(
@@ -1550,8 +1691,11 @@ export class SurfaceAddress {
 					),
 				)
 			: shownName;
-		const under =
-			known === undefined
+		const under = externalUrl
+			? this.#quietLine(
+					t("Served via {provider}", { provider: externalProviderLabel(externalHost?.externalHostProvider) }),
+				)
+			: known === undefined
 				? this.#failed
 					? this.#quietLine(t("Where the site lives could not be read just now."))
 					: null
@@ -1564,15 +1708,32 @@ export class SurfaceAddress {
 							: known.hosting.publicEnabled
 								? this.#goButton()
 								: this.#quietLine(t(REFUSALS.PUBLIC_SITES_DISABLED!));
+		const showPipeline = Boolean(
+			externalHost &&
+				(externalUrl || externalHost.publishTarget !== "qorpera_edge" || (manage && externalHost.repositoryKey)),
+		);
+		const pipeline = showPipeline && externalHost ? this.#pipelineStrip(externalHost, known) : null;
+		const routeSection = manage && showPipeline && externalHost ? this.#publishRouteSection(externalHost) : null;
 		const autoPublish = manage ? this.#setup.autoPublish?.() : undefined;
 		const autoPublishRow = autoPublish ? this.#autoPublishRow(autoPublish) : null;
 		const source = manage ? this.#setup.codeSource?.() : undefined;
 		const sourceRow = source ? this.#sourceRow(source) : null;
+		const externalRow = manage && externalHost ? this.#externalHostRow(externalHost) : null;
 		const runtime = this.#setup.runtimeConfig?.();
 		const runtimeRow = runtime ? this.#runtimeRow(runtime) : null;
-		const configRows = [autoPublishRow, sourceRow, runtimeRow].filter((item): item is HTMLElement => item !== null);
-		const head = h("div", { class: "surface-address-head" }, nameRow, under, this.#problemLine());
-		if (!known) return [head, configRows.length > 0 ? this.#group(...configRows) : null];
+		const configRows = [autoPublishRow, sourceRow, externalRow, runtimeRow].filter(
+			(item): item is HTMLElement => item !== null,
+		);
+		const head = h("div", { class: "surface-address-head" }, nameRow, under, pipeline, this.#problemLine());
+		const canOpenLive = Boolean(known?.isPublic || externalUrl);
+		if (!known) {
+			return [
+				head,
+				canOpenLive ? this.#group(this.#openRow(), this.#copyRow()) : null,
+				routeSection,
+				configRows.length > 0 ? this.#group(...configRows) : null,
+			];
+		}
 		const domains = known.domains.map((domain) => this.#domainRow(domain, manage));
 		if (domains.length === 0 && manage)
 			domains.push(
@@ -1587,7 +1748,8 @@ export class SurfaceAddress {
 			);
 		return [
 			head,
-			known.isPublic ? this.#group(this.#openRow(), this.#copyRow()) : null,
+			canOpenLive ? this.#group(this.#openRow(), this.#copyRow()) : null,
+			routeSection,
 			domains.length > 0 ? this.#group(...domains) : null,
 			configRows.length > 0 ? this.#group(...configRows) : null,
 			known.isPublic && manage
@@ -1601,6 +1763,247 @@ export class SurfaceAddress {
 						}),
 					)
 				: null,
+		];
+	}
+
+	#pipelineStrip(binding: SurfaceExternalHostBinding, known: Known | null | undefined): HTMLElement {
+		const repo = binding.repositoryKey?.trim() || "";
+		const repoShort = repo ? (repo.split("/").at(-1) ?? repo) : t("Not linked");
+		const externalUrl = binding.externalHostUrl?.trim() || null;
+		const working = this.#working();
+		const liveHost = externalUrl ? hostOf(externalUrl) : working ? working.hostname : hostOf(this.#liveUrl);
+		const liveProvider = externalUrl
+			? externalProviderLabel(binding.externalHostProvider)
+			: known?.isPublic
+				? t("Qorpera Edge")
+				: t("Private");
+		const node = (label: string, value: string, active: boolean) =>
+			h(
+				"div",
+				{ class: `surface-address-pipe-node${active ? " is-active" : ""}`, title: value },
+				h("span", { class: "surface-address-pipe-label" }, label),
+				h("span", { class: "surface-address-pipe-value" }, value),
+			);
+		return h(
+			"div",
+			{ class: "surface-address-pipeline", "aria-label": t("Live pipeline") },
+			node(t("GitHub"), repoShort, Boolean(repo)),
+			h("span", { class: "surface-address-pipe-arrow", "aria-hidden": "true" }, "→"),
+			node(t("Preview"), t("Qorpera"), Boolean(repo || known)),
+			h("span", { class: "surface-address-pipe-arrow", "aria-hidden": "true" }, "→"),
+			node(liveProvider, liveHost || t("Not live"), Boolean(externalUrl || known?.isPublic)),
+		);
+	}
+
+	#publishRouteSection(binding: SurfaceExternalHostBinding): HTMLElement {
+		const hasRepo = Boolean(binding.repositoryKey?.trim());
+		const options: readonly {
+			readonly value: SurfacePublishTarget;
+			readonly label: string;
+			readonly needsRepo: boolean;
+		}[] = [
+			{ value: "qorpera_edge", label: t("Qorpera Edge"), needsRepo: false },
+			{ value: "github_pr", label: t("GitHub PR"), needsRepo: true },
+			{ value: "github_push", label: t("Push branch"), needsRepo: true },
+		];
+		return h(
+			"div",
+			{ class: "surface-address-route" },
+			h("span", { class: "surface-address-route-label" }, t("Publish target")),
+			h(
+				"div",
+				{ class: "surface-address-route-seg", role: "group", "aria-label": t("Publish target") },
+				...options.map((option) => {
+					const active = binding.publishTarget === option.value;
+					const disabled = this.#savingPublishTarget || (option.needsRepo && !hasRepo);
+					return h(
+						"button",
+						{
+							type: "button",
+							class: `surface-address-route-btn${active ? " is-on" : ""}`,
+							"aria-pressed": String(active),
+							"data-key": `publish-target:${option.value}`,
+							disabled,
+							...(option.needsRepo && !hasRepo ? { title: t("Connect a GitHub repository first") } : {}),
+							onclick: () => this.#setPublishTarget(option.value),
+						},
+						option.label,
+					);
+				}),
+			),
+		);
+	}
+
+	#externalHostRow(binding: SurfaceExternalHostBinding): HTMLElement {
+		const externalUrl = binding.externalHostUrl?.trim();
+		const summary = externalUrl
+			? `${hostOf(externalUrl)} · ${externalProviderLabel(binding.externalHostProvider)}`
+			: t("Connect");
+		return this.#row({
+			key: "external-host",
+			glyph: "link",
+			label: t("External host"),
+			end: h(
+				"span",
+				{ class: "surface-address-row-end surface-address-source-summary", title: summary },
+				summary,
+				icon("chevron"),
+			),
+			press: () => this.#openExternalHost(binding),
+		});
+	}
+
+	#openExternalHost(binding: SurfaceExternalHostBinding): void {
+		if (!this.#setup.canManage()) return;
+		this.#externalUrlField.value = binding.externalHostUrl ?? "";
+		this.#externalProviderSelect.value = binding.externalHostProvider ?? "cloudflare";
+		this.#go({ kind: "external" });
+	}
+
+	#setPublishTarget(nextTarget: SurfacePublishTarget): void {
+		const binding = this.#setup.externalHost?.();
+		if (this.#savingPublishTarget || !binding || !this.#setup.canManage()) return;
+		if (binding.publishTarget === nextTarget) return;
+		const target = this.#target;
+		const epoch = this.#targetEpoch;
+		this.#savingPublishTarget = true;
+		this.#problem = undefined;
+		this.#paint();
+		this.#setup.changed();
+		void binding
+			.save({
+				externalHostUrl: binding.externalHostUrl,
+				externalHostProvider: binding.externalHostProvider,
+				publishTarget: nextTarget,
+			})
+			.then(
+				(ok) => {
+					if (this.#setup.signal.aborted || epoch !== this.#targetEpoch || target !== this.#target) return;
+					this.#savingPublishTarget = false;
+					if (!ok) this.#problem = binding.lastError?.() ?? t("That didn't work. Try again.");
+					this.#changed();
+				},
+				() => {
+					if (this.#setup.signal.aborted || epoch !== this.#targetEpoch || target !== this.#target) return;
+					this.#savingPublishTarget = false;
+					this.#problem = binding.lastError?.() ?? t("That didn't work. Try again.");
+					this.#changed();
+				},
+			);
+	}
+
+	#saveExternalHost(clear = false): void {
+		const binding = this.#setup.externalHost?.();
+		if (this.#savingExternal || !binding || !this.#setup.canManage()) return;
+		let externalHostUrl: string | null = null;
+		let externalHostProvider: SurfaceExternalHostProvider | null = null;
+		if (!clear) {
+			const raw = this.#externalUrlField.value.trim();
+			if (raw.length > 0) {
+				const normalized = normalizeExternalHostInput(raw);
+				if (!normalized) {
+					this.#problem = t("Enter a valid https:// URL such as https://qorpera.com.");
+					this.#paint();
+					this.#externalUrlField.focus();
+					return;
+				}
+				externalHostUrl = normalized;
+				externalHostProvider = (this.#externalProviderSelect.value || "cloudflare") as SurfaceExternalHostProvider;
+			}
+		}
+		const target = this.#target;
+		const epoch = this.#targetEpoch;
+		const inside = this.#sheet.contains(document.activeElement);
+		this.#savingExternal = true;
+		this.#problem = undefined;
+		this.#paint();
+		this.#setup.changed();
+		void binding
+			.save({
+				externalHostUrl,
+				externalHostProvider,
+				publishTarget: binding.publishTarget,
+			})
+			.then(
+				(ok) => {
+					if (this.#setup.signal.aborted || epoch !== this.#targetEpoch || target !== this.#target) return;
+					this.#savingExternal = false;
+					if (ok) {
+						this.#page = MAIN;
+						this.#changed();
+						if (inside && this.#open) this.#land({ kind: "external" });
+					} else {
+						this.#problem = binding.lastError?.() ?? t("That didn't work. Try again.");
+						this.#changed();
+					}
+				},
+				() => {
+					if (this.#setup.signal.aborted || epoch !== this.#targetEpoch || target !== this.#target) return;
+					this.#savingExternal = false;
+					this.#problem = binding.lastError?.() ?? t("That didn't work. Try again.");
+					this.#changed();
+				},
+			);
+	}
+
+	#externalPage(): (HTMLElement | null)[] {
+		const binding = this.#setup.externalHost?.();
+		const hasExisting = Boolean(binding?.externalHostUrl?.trim());
+		this.#externalUrlField.disabled = this.#savingExternal;
+		this.#externalProviderSelect.disabled = this.#savingExternal;
+		return [
+			this.#top(t("External host"), MAIN),
+			h(
+				"form",
+				{
+					class: "surface-address-body",
+					autocomplete: "off",
+					onsubmit: (event: SubmitEvent) => {
+						event.preventDefault();
+						this.#saveExternalHost(false);
+					},
+				},
+				h(
+					"p",
+					{ class: "surface-address-hint" },
+					t("Connect the existing live URL where this repository is hosted (such as Cloudflare Pages or Vercel)."),
+				),
+				h("label", { class: "surface-address-field" }, h("span", null, t("Live URL")), this.#externalUrlField),
+				h(
+					"label",
+					{ class: "surface-address-field" },
+					h("span", null, t("Host provider")),
+					this.#externalProviderSelect,
+				),
+				h(
+					"div",
+					{ class: "surface-address-actions-row" },
+					hasExisting
+						? h(
+								"button",
+								{
+									type: "button",
+									class: "surface-address-clear-btn",
+									"data-key": "clear-external-host",
+									disabled: this.#savingExternal,
+									onclick: () => this.#saveExternalHost(true),
+								},
+								t("Disconnect"),
+							)
+						: null,
+					h(
+						"button",
+						{
+							type: "submit",
+							class: "surface-address-pill",
+							"data-key": "save-external-host",
+							disabled: this.#savingExternal,
+						},
+						this.#savingExternal ? t("Saving…") : t("Save"),
+					),
+				),
+				this.#problemLine(),
+			),
 		];
 	}
 
@@ -2679,6 +3082,17 @@ export class SurfaceAddress {
 				},
 				this.#field,
 				h(
+					"label",
+					{ class: "surface-address-check" },
+					this.#proxiedField,
+					h(
+						"span",
+						{ class: "surface-address-check-copy" },
+						h("strong", null, t("Proxied through Cloudflare")),
+						h("small", null, t("Keep orange cloud enabled and verify via TXT record.")),
+					),
+				),
+				h(
 					"div",
 					{ class: "surface-address-end" },
 					h(
@@ -2713,12 +3127,21 @@ export class SurfaceAddress {
 				: reason
 					? this.#waiting(domain.hostname, records, reason, check.txtOnWrongName)
 					: this.#lines(domain.hostname, records, count, shop);
+		const proxiedNote = domain.proxied
+			? h(
+					"p",
+					{ class: "surface-address-hint" },
+					t(
+						"Cloudflare proxy enabled — keep the orange cloud on; Qorpera verifies ownership with the TXT record.",
+					),
+				)
+			: null;
 		const rows: HTMLElement[] = [];
 		if (records.length > 0 && reason !== "domain_not_found") rows.push(this.#messageRow(domain.hostname, records));
 		if (manage && domain.id) rows.push(this.#removeRow(domain));
 		return [
 			this.#top(domain.hostname, MAIN),
-			h("div", { class: "surface-address-body" }, ...body, this.#problemLine()),
+			h("div", { class: "surface-address-body" }, ...body, proxiedNote, this.#problemLine()),
 			rows.length > 0 ? this.#group(...rows) : null,
 		];
 	}

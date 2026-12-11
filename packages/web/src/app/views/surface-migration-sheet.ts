@@ -1,5 +1,12 @@
 import type { ApplySurfaceMigrationInput } from "@qorpera/cloud-client/surfaces";
-import type { SurfaceAutomationSummary, SurfaceMigrationChecklist, SurfaceSummary } from "@qorpera/contracts";
+import {
+	isSurfaceExternalHostUrl,
+	type SurfaceAutomationSummary,
+	type SurfaceExternalHostProvider,
+	type SurfaceMigrationChecklist,
+	type SurfacePublishTarget,
+	type SurfaceSummary,
+} from "@qorpera/contracts";
 import { SurfaceDialog } from "../../ui/dialog.ts";
 import { h, icon } from "../../ui/dom.ts";
 import { phrase, t } from "../../ui/preferences.ts";
@@ -376,6 +383,52 @@ export function openCreateSurfaceSheet(
 	);
 	const sourceFields = createCodeSourceFields((signal) => store.listCodeRepositories(signal), undefined, abort.signal);
 	sourceFields.el.hidden = true;
+	let publishTargetEdited = false;
+	const externalUrlInput = h("input", {
+		type: "url",
+		class: "surface-create-input",
+		placeholder: t("https://qorpera.com"),
+		autocomplete: "off",
+		"data-key": "create-external-url",
+	});
+	const externalProviderSelect = h(
+		"select",
+		{ class: "surface-sheet-select surface-source-select", "data-key": "create-external-provider" },
+		h("option", { value: "cloudflare", selected: true }, t("Cloudflare")),
+		h("option", { value: "vercel" }, t("Vercel")),
+		h("option", { value: "custom" }, t("Custom host")),
+	);
+	const publishTargetSelect = h(
+		"select",
+		{ class: "surface-sheet-select surface-source-select", "data-key": "create-publish-target" },
+		h("option", { value: "qorpera_edge", selected: true }, t("Qorpera Edge")),
+		h("option", { value: "github_pr" }, t("Open GitHub PR")),
+		h("option", { value: "github_push" }, t("Push to branch")),
+	);
+	publishTargetSelect.addEventListener("change", () => {
+		publishTargetEdited = true;
+	});
+	externalUrlInput.addEventListener("input", () => {
+		if (!publishTargetEdited && externalUrlInput.value.trim().length > 0) {
+			publishTargetSelect.value = "github_pr";
+		}
+	});
+	const externalPanel = h(
+		"div",
+		{ class: "surface-create-external", hidden: true },
+		h(
+			"label",
+			{ class: "surface-create-field" },
+			h("span", null, t("Existing live URL (optional)")),
+			externalUrlInput,
+		),
+		h(
+			"div",
+			{ class: "surface-source-row" },
+			h("label", { class: "surface-create-field" }, h("span", null, t("Host provider")), externalProviderSelect),
+			h("label", { class: "surface-create-field" }, h("span", null, t("Publish target")), publishTargetSelect),
+		),
+	);
 	const freshBtn = h(
 		"button",
 		{ type: "button", class: "surface-create-source-tab is-on", "aria-pressed": "true", "data-source-mode": "fresh" },
@@ -398,6 +451,7 @@ export function openCreateSurfaceSheet(
 		existingBtn.classList.toggle("is-on", mode === "existing");
 		existingBtn.setAttribute("aria-pressed", String(mode === "existing"));
 		sourceFields.el.hidden = mode !== "existing";
+		externalPanel.hidden = mode !== "existing";
 		if (mode === "existing") sourceFields.loadRepositories();
 	};
 	freshBtn.addEventListener("click", () => setSourceMode("fresh"));
@@ -412,6 +466,7 @@ export function openCreateSurfaceSheet(
 			existingBtn,
 		),
 		sourceFields.el,
+		externalPanel,
 	);
 
 	const heroTile = h("span", { class: "surface-tile is-stage", "aria-hidden": "true" }, surfaceFigure(figure));
@@ -559,7 +614,14 @@ export function openCreateSurfaceSheet(
 			return;
 		}
 		let sourceBinding:
-			| { readonly repositoryKey: string; readonly repositorySubpath: string | null; readonly defaultBranch: string }
+			| {
+					readonly repositoryKey: string;
+					readonly repositorySubpath: string | null;
+					readonly defaultBranch: string;
+					readonly externalHostUrl: string | null;
+					readonly externalHostProvider: SurfaceExternalHostProvider | null;
+					readonly publishTarget: SurfacePublishTarget;
+			  }
 			| undefined;
 		if (selected.archetype === "live_build" && sourceMode === "existing") {
 			const parsed = sourceFields.read();
@@ -568,10 +630,43 @@ export function openCreateSurfaceSheet(
 				parsed.focusEl.focus();
 				return;
 			}
+			let externalHostUrl: string | null = null;
+			let externalHostProvider: SurfaceExternalHostProvider | null = null;
+			const rawExternal = externalUrlInput.value.trim();
+			if (rawExternal.length > 0) {
+				const prefixed = /^https?:\/\//i.test(rawExternal) ? rawExternal : `https://${rawExternal}`;
+				let normalized: string | null = null;
+				try {
+					const parsedUrl = new URL(prefixed);
+					if (
+						parsedUrl.protocol === "https:" &&
+						!parsedUrl.username &&
+						!parsedUrl.password &&
+						!parsedUrl.search &&
+						!parsedUrl.hash
+					) {
+						const candidate = `${parsedUrl.origin.toLowerCase()}${parsedUrl.pathname === "/" ? "" : parsedUrl.pathname}`;
+						if (isSurfaceExternalHostUrl(candidate)) normalized = candidate;
+					}
+				} catch {
+					normalized = null;
+				}
+				if (!normalized) {
+					status.textContent = t("Enter a valid https:// URL such as https://qorpera.com.");
+					externalUrlInput.focus();
+					return;
+				}
+				externalHostUrl = normalized;
+				externalHostProvider = (externalProviderSelect.value || "cloudflare") as SurfaceExternalHostProvider;
+			}
+			const publishTarget = (publishTargetSelect.value || "qorpera_edge") as SurfacePublishTarget;
 			sourceBinding = {
 				repositoryKey: parsed.repositoryKey,
 				repositorySubpath: parsed.repositorySubpath,
 				defaultBranch: parsed.defaultBranch,
+				externalHostUrl,
+				externalHostProvider,
+				publishTarget,
 			};
 		}
 		submit.disabled = true;
@@ -592,6 +687,9 @@ export function openCreateSurfaceSheet(
 						repositoryKey: sourceBinding.repositoryKey,
 						repositorySubpath: sourceBinding.repositorySubpath,
 						defaultBranch: sourceBinding.defaultBranch,
+						externalHostUrl: sourceBinding.externalHostUrl,
+						externalHostProvider: sourceBinding.externalHostProvider,
+						publishTarget: sourceBinding.publishTarget,
 					}
 				: {}),
 		});

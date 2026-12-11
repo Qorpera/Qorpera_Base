@@ -322,6 +322,24 @@ describe("connector client", () => {
 		expect(cloud.rpc).toHaveBeenCalledTimes(1);
 	});
 
+	it("captures a Cloudflare API token and rejects OAuth sign-in for Cloudflare", async () => {
+		const cloud = cloudWith(() => ticket);
+		const fetch = vi.fn<typeof globalThis.fetch>(async () => Response.json({}));
+		const connectors = createWebConnectors(cloud, profile, fetch);
+		await connectors.captureToken("cloudflare", "cf_token_value", undefined);
+		expect(cloud.rpc).toHaveBeenCalledWith(
+			"qorpera_begin_cloud_secret_capture",
+			expect.objectContaining({ p_owner_kind: "company", p_owner_user_id: null, p_connector_id: "cloudflare" }),
+		);
+		expect(JSON.parse(String(fetch.mock.calls[0]![1]?.body))).toMatchObject({
+			schema: "qorpera.cloud-secret-capture-request/v1",
+			fields: { access_token: "cf_token_value" },
+		});
+		await expect(connectors.beginSignIn("cloudflare", undefined)).rejects.toThrow(
+			"This service connects with an API token.",
+		);
+	});
+
 	it("refuses a ticket whose id is not a UUID before any request leaves", async () => {
 		const cloud = cloudWith(() => ({ ...ticket, ticketId: "../../v1/operations" }));
 		const fetch = vi.fn<typeof globalThis.fetch>();

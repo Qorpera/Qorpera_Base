@@ -62,7 +62,9 @@ export function openPublishSheet(store: SurfacesStore, initialSurface: SurfaceSu
 		const total = Math.max(entries.length, surface.unpublishedChangeCount);
 		const hasUnpublished = total > 0 || surface.hasUnpublishedChanges;
 		const merging = store.isSurfaceMerging(surfaceId);
-		const host = hostOf(surface.liveUrl?.trim() || null);
+		const host = hostOf(surface.externalHostUrl?.trim() || surface.liveUrl?.trim() || null);
+		const publishTarget = surface.publishTarget ?? "qorpera_edge";
+		const branch = surface.defaultBranch?.trim() || "main";
 
 		const me = store.userId;
 		const ask = surface.publishAsk ?? null;
@@ -91,6 +93,8 @@ export function openPublishSheet(store: SurfacesStore, initialSurface: SurfaceSu
 			publishDetail ?? "",
 			beingFixed,
 			host,
+			publishTarget,
+			branch,
 			look.kind,
 			look.accent ?? "",
 			publishing,
@@ -288,6 +292,22 @@ export function openPublishSheet(store: SurfacesStore, initialSurface: SurfaceSu
 					t("No"),
 				)
 			: null;
+		const publishActionLabel =
+			publishTarget === "github_pr"
+				? t("Open GitHub PR")
+				: publishTarget === "github_push"
+					? t("Push to {branch}", { branch })
+					: t("Publish");
+		const routeLabel =
+			publishTarget === "github_pr"
+				? host
+					? t("Preview → GitHub PR ({branch}) → {host}", { branch, host })
+					: t("Preview → GitHub PR ({branch})", { branch })
+				: publishTarget === "github_push"
+					? host
+						? t("Preview → Push {branch} → {host}", { branch, host })
+						: t("Preview → Push {branch}", { branch })
+					: null;
 		const lastBtn =
 			hasUnpublished || publishDisabled
 				? h(
@@ -298,7 +318,7 @@ export function openPublishSheet(store: SurfacesStore, initialSurface: SurfaceSu
 							disabled: publishDisabled,
 							"data-act": "confirm-publish",
 						},
-						publishInProgress ? t("Publishing…") : merging ? t("Merging…") : t("Publish"),
+						publishInProgress ? t("Publishing…") : merging ? t("Merging…") : publishActionLabel,
 					)
 				: h("button", { type: "button", class: "btn btn-primary", "data-act": "cancel" }, t("Done"));
 
@@ -324,6 +344,7 @@ export function openPublishSheet(store: SurfacesStore, initialSurface: SurfaceSu
 					h("p", null, host ? `${surface.title} · ${host}` : surface.title),
 				),
 			),
+			...(routeLabel ? [h("p", { class: "surface-publish-route" }, routeLabel)] : []),
 			...(publishError ? [h("p", { class: "surface-sheet-error", role: "alert" }, publishError)] : []),
 			...(publishDetail
 				? [
