@@ -727,7 +727,7 @@ begin
 		and (select phase from public.qorpera_coding_sessions where worker_id = v_worker_timeout) = 'cancelled'
 		and exists (
 			select 1 from public.qorpera_surface_session_messages m
-			where m.session_id = v_session_timeout and m.body like 'Session timed out after worker retry%'
+			where m.session_id = v_session_timeout and m.body = 'Qorpera lost contact with the assistant, so the work stopped. Reply to try again.'
 		),
 		'second unclaimed timeout cancels worker and transitions surface session to failed with readable message'
 	);

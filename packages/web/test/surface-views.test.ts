@@ -1649,7 +1649,13 @@ describe("the surface page", () => {
 			id: "33333333-3333-4333-8333-333333333341",
 			title: "Broken session",
 			state: "failed",
-			messages: [sessionMessage(MESSAGE_IDS[0], "system", "Session timed out after worker retry. Reply to retry.")],
+			messages: [
+				sessionMessage(
+					MESSAGE_IDS[0],
+					"system",
+					"Qorpera lost contact with the assistant, so the work stopped. Reply to try again.",
+				),
+			],
 		});
 		const readySession = session(["staged"], {
 			id: "33333333-3333-4333-8333-333333333342",
