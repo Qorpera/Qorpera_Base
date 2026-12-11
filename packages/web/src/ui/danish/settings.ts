@@ -895,4 +895,10 @@ export const SETTINGS: Record<string, string> = {
 		"Bruges når du overtager et live telefonopkald fra en agent.",
 	"Phone number saved for call transfers.": "Telefonnummer gemt til omstilling af opkald.",
 	"Phone number removed.": "Telefonnummer fjernet.",
+	"Parallel Claude sessions": "Parallelle Claude-sessioner",
+	"{count} (default)": "{count} (standard)",
+	"{active} active now · up to {cap} concurrent Claude Code runs":
+		"{active} aktive nu · op til {cap} samtidige Claude Code-kørsler",
+	"Parallel Claude session limit could not be saved. Try again.":
+		"Grænsen for parallelle Claude-sessioner kunne ikke gemmes. Prøv igen.",
 };

@@ -303,6 +303,7 @@ export class AppWorkbenchView {
 	#selectedFileId: string | null = null;
 	#armedKey: string | null = null;
 	#armTimer: ReturnType<typeof setTimeout> | undefined;
+	readonly #combineSelected = new Set<string>();
 	#parked = false;
 	#deactivated = false;
 	#disposed = false;
@@ -553,6 +554,7 @@ export class AppWorkbenchView {
 		if (switchingSurface) {
 			this.#lastTrackAutoSyncKey = "";
 			this.#lastInitialTrackSyncKey = "";
+			this.#combineSelected.clear();
 			this.#selectedDesignId = null;
 			this.#selectedFileId = null;
 			this.#historyOpen = false;
@@ -1106,22 +1108,44 @@ export class AppWorkbenchView {
 	}
 
 	#drawSessions(surface: SurfaceSummary, workspace: SurfaceWorkspace | undefined, openId: string | null): void {
+		const store = this.#host.store;
 		const active = workspace?.activeSessions ?? [];
 		const history = workspace?.recentHistory ?? [];
 		this.#page.inert = openId !== null;
+		const combinableIds = new Set(
+			active.filter((session) => sessionSection(session) === "ready" && canApproveSession(session)).map((s) => s.id),
+		);
+		for (const id of [...this.#combineSelected]) {
+			if (!combinableIds.has(id)) this.#combineSelected.delete(id);
+		}
+		const canCombine = combinableIds.size >= 2;
+		const combineSelected = [...this.#combineSelected].sort();
+		const combineBusy = Boolean(store.state.busy[`combine-tracks:${surface.id}`]);
+		const combineArmed = this.#armedKey === "combine-ship";
 		const key = JSON.stringify([
 			surface.id,
 			this.#historyOpen,
-			active.map((s) => [s.id, formatTrackTitle(s), trackStateMeta(s).label, fmtTime(s.updatedAt)]),
+			canCombine,
+			combineSelected,
+			combineBusy,
+			combineArmed,
+			active.map((s) => [
+				s.id,
+				formatTrackTitle(s),
+				trackStateMeta(s).label,
+				s.checksSummary?.status ?? null,
+				fmtTime(s.updatedAt),
+			]),
 			history.map((s) => [s.id, formatTrackTitle(s), s.state]),
 		]);
 		if (key === this.#sessionsKey) return;
 		this.#sessionsKey = key;
 
-		const row = (session: SurfaceSession): HTMLElement => {
+		const row = (session: SurfaceSession, allowCombine = false): HTMLElement => {
 			const meta = trackStateMeta(session);
 			const closed = isClosedSession(session);
-			return h(
+			const checks = !closed && session.checksSummary ? checksMeta(session.checksSummary) : null;
+			const btn = h(
 				"button",
 				{
 					type: "button",
@@ -1130,6 +1154,7 @@ export class AppWorkbenchView {
 					"data-session": session.id,
 				},
 				h("span", { class: "workbench-session-title" }, formatTrackTitle(session)),
+				checks ? h("span", { class: `workbench-pill is-${checks.tone}` }, checks.label) : null,
 				closed || meta.tone === "danger"
 					? h("span", { class: "workbench-session-state" }, meta.label)
 					: h(
@@ -1138,11 +1163,28 @@ export class AppWorkbenchView {
 							fmtTime(session.updatedAt),
 						),
 			);
+			if (!allowCombine) return btn;
+			const checked = this.#combineSelected.has(session.id);
+			return h(
+				"div",
+				{ class: `workbench-session-item${checked ? " is-selected" : ""}` },
+				h("input", {
+					type: "checkbox",
+					class: "workbench-combine-check",
+					checked,
+					disabled: combineBusy,
+					"aria-label": t("Select {title} to combine", { title: formatTrackTitle(session) }),
+					"data-act": "toggle-combine-track",
+					"data-session": session.id,
+				}),
+				btn,
+			);
 		};
 		const sections = SESSION_SECTIONS.flatMap((section) => {
 			const members = active.filter((session) => sessionSection(session) === section);
 			if (members.length === 0) return [];
 			const label = sessionSectionLabel(section);
+			const showCombineBar = section === "ready" && canCombine && combineSelected.length >= 2;
 			return [
 				h(
 					"section",
@@ -1153,7 +1195,48 @@ export class AppWorkbenchView {
 						h("span", null, label),
 						h("span", { class: "workbench-section-count" }, String(members.length)),
 					),
-					...members.map(row),
+					showCombineBar
+						? h(
+								"div",
+								{ class: "workbench-combine-bar", role: "region", "aria-label": t("Combine tracks") },
+								h(
+									"button",
+									{
+										type: "button",
+										class: "btn btn-small",
+										disabled: combineBusy,
+										"data-act": "combine-preview",
+									},
+									t("Preview combined ({count})", { count: combineSelected.length }),
+								),
+								h(
+									"button",
+									{
+										type: "button",
+										class: `btn btn-small btn-primary workbench-approve-btn${combineArmed ? " is-confirming" : ""}`,
+										disabled: combineBusy,
+										"data-act": "combine-ship",
+									},
+									approveLabel(
+										t("Combine & approve ({count})", { count: combineSelected.length }),
+										combineArmed,
+									),
+								),
+								h(
+									"button",
+									{
+										type: "button",
+										class: "workbench-text-btn",
+										disabled: combineBusy,
+										"data-act": "combine-clear",
+									},
+									t("Clear selection"),
+								),
+							)
+						: null,
+					...members.map((session) =>
+						row(session, section === "ready" && canCombine && combinableIds.has(session.id)),
+					),
 				),
 			];
 		});
@@ -1169,7 +1252,7 @@ export class AppWorkbenchView {
 							icon("chevron"),
 							h("span", null, t("Approved and closed ({count})", { count: history.length })),
 						),
-						h("div", { class: "workbench-history-list" }, ...history.map(row)),
+						h("div", { class: "workbench-history-list" }, ...history.map((session) => row(session))),
 					) as HTMLDetailsElement)
 				: null;
 		historyEl?.addEventListener("toggle", () => {
@@ -2544,6 +2627,39 @@ export class AppWorkbenchView {
 				store.selectTrack(surface.id, sessionId);
 				this.update(surface);
 				this.#sheetHead.querySelector<HTMLElement>('[data-act="close-session"]')?.focus({ preventScroll: true });
+				return;
+			}
+			case "toggle-combine-track": {
+				const sessionId = target.dataset.session;
+				if (!sessionId) return;
+				const checked = target instanceof HTMLInputElement ? target.checked : !this.#combineSelected.has(sessionId);
+				if (checked) this.#combineSelected.add(sessionId);
+				else this.#combineSelected.delete(sessionId);
+				this.#disarm();
+				this.update(surface);
+				return;
+			}
+			case "combine-clear":
+				this.#combineSelected.clear();
+				this.#disarm();
+				this.update(surface);
+				return;
+			case "combine-preview": {
+				const ids = [...this.#combineSelected];
+				if (ids.length < 2) return;
+				const result = await store.combineTracks(surface.id, ids, false);
+				if (!result || !this.#isActiveSurface(surface.id)) return;
+				store.setMode("preview");
+				this.#options.onFullPreview?.();
+				return;
+			}
+			case "combine-ship": {
+				const ids = [...this.#combineSelected];
+				if (ids.length < 2 || event.detail > 1 || !this.#arm("combine-ship")) return;
+				const result = await store.combineTracks(surface.id, ids, true);
+				if (!this.#isActiveSurface(surface.id)) return;
+				if (result) this.#combineSelected.clear();
+				this.update(this.#surface!);
 				return;
 			}
 			case "close-session":

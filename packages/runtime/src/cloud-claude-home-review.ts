@@ -17,6 +17,9 @@ import {
 export const CLAUDE_REVIEW_HOOK_PATH = "/opt/qorpera/review-hook";
 export const CLAUDE_REVIEW_HOOK_TOOLS = Object.freeze(["Write", "Edit", "NotebookEdit"] as const);
 export type ClaudeReviewedFileTool = (typeof CLAUDE_REVIEW_HOOK_TOOLS)[number];
+export const CLAUDE_SUBAGENT_GUARD_HOOK_SECONDS = 15;
+export const CLAUDE_SUBAGENT_TERMINAL_TOOL_BLOCKED =
+	"SUBAGENT_TERMINAL_TOOL_BLOCKED: Only the parent session may call coding_finish or coding_ask. Return your findings to the parent session instead.";
 
 export const CLAUDE_REPEAT_COMMAND =
 	"When you are woken because it was approved, run that exact command again with your Bash tool, unchanged and in the same folder. Made unchanged, it runs without another review.";
@@ -131,6 +134,33 @@ export interface ClaudeFileCall {
 	readonly tool: ClaudeReviewedFileTool;
 	readonly path: string;
 	readonly input: Readonly<Record<string, unknown>>;
+}
+
+export interface ClaudeSubagentToolGuardResult {
+	readonly matched: boolean;
+	readonly refusal?: string;
+}
+
+export function cloudClaudeSubagentTerminalToolGuard(
+	hookText: string,
+	blockedTools: ReadonlySet<string>,
+): ClaudeSubagentToolGuardResult {
+	if (blockedTools.size === 0) return { matched: false };
+	let value: unknown;
+	try {
+		value = JSON.parse(hookText);
+	} catch {
+		return { matched: false };
+	}
+	if (!value || typeof value !== "object" || Array.isArray(value)) return { matched: false };
+	const hook = value as Record<string, unknown>;
+	const tool = hook.tool_name;
+	if (typeof tool !== "string" || !blockedTools.has(tool)) return { matched: false };
+	const fromSubagent =
+		(typeof hook.agent_id === "string" && hook.agent_id.trim().length > 0) ||
+		(typeof hook.agent_type === "string" && hook.agent_type.trim().length > 0) ||
+		(typeof hook.parent_tool_use_id === "string" && hook.parent_tool_use_id.trim().length > 0);
+	return fromSubagent ? { matched: true, refusal: CLAUDE_SUBAGENT_TERMINAL_TOOL_BLOCKED } : { matched: true };
 }
 
 export function cloudClaudeFileCall(hookText: string, realPath?: string): ClaudeFileCall | undefined {

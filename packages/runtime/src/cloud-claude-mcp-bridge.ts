@@ -15,8 +15,8 @@ const SUPPORTED_PROTOCOL_VERSIONS: ReadonlySet<string> = new Set([
 	"2025-11-25",
 ]);
 const MAX_LINE_BYTES = 4 * 1024 * 1024;
-const MAX_CONNECTIONS = 8;
-const MAX_IN_FLIGHT_TOOL_CALLS = 32;
+const MAX_CONNECTIONS = 32;
+const MAX_IN_FLIGHT_TOOL_CALLS = 64;
 const DATA_IMAGE_URL = /^data:(image\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=]+)$/;
 
 export interface CloudClaudeMcpToolDescriptor {

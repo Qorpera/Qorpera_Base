@@ -3633,4 +3633,71 @@ describe("removing a session from the Sessions list", () => {
 
 		controller.abort();
 	});
+
+	it("toggles side-by-side exploration compare mode from the drawer exploration card", async () => {
+		const expId = "66666666-6666-4666-8666-666666666611";
+		const v1 = session(["staged"], {
+			id: SESSION,
+			explorationId: expId,
+			explorationVariantLabel: "Editorial",
+		});
+		const v2 = session(["staged"], {
+			id: "33333333-3333-4333-8333-333333333339",
+			explorationId: expId,
+			explorationVariantLabel: "Minimal",
+			changes: [change(CHANGES[1], 1, "staged", { sessionId: "33333333-3333-4333-8333-333333333339" })],
+		});
+		const client = fakeClient({
+			listSurfaces: vi.fn(async () => [summary()]),
+			getSurfaceWorkspace: vi.fn(async () =>
+				workspace([v1, v2], {
+					explorations: [
+						{
+							id: expId,
+							surfaceId: SURFACE,
+							title: "Hero directions",
+							status: "open",
+							variantSessionIds: [v1.id, v2.id],
+							chosenSessionId: null,
+							createdAt: "2026-12-11T10:00:00Z",
+							resolvedAt: null,
+						},
+					],
+				}),
+			),
+		});
+		const store = storeWith(client);
+		await store.load();
+		store.openPreviewPanel(SURFACE);
+		const view = new SurfaceView({ store, mount: () => undefined, openMigration: () => undefined }, "website");
+		document.body.append(view.el);
+		await flush();
+		view.update();
+
+		const compareBtn = view.el.querySelector<HTMLButtonElement>(
+			`[data-act="compare-exploration"][data-exploration="${expId}"]`,
+		);
+		expect(compareBtn).not.toBeNull();
+		expect(compareBtn?.textContent).toBe("Compare");
+
+		compareBtn!.click();
+		await flush();
+		view.update();
+		expect(store.state.mode).toBe("compare");
+		expect(store.state.compareTargetId).toBe(expId);
+		expect(
+			view.el.querySelector<HTMLButtonElement>(`[data-act="compare-exploration"][data-exploration="${expId}"]`)
+				?.textContent,
+		).toBe("Exit compare");
+
+		view.el
+			.querySelector<HTMLButtonElement>(`[data-act="compare-exploration"][data-exploration="${expId}"]`)!
+			.click();
+		await flush();
+		view.update();
+		expect(store.state.mode).toBe("preview");
+
+		view.dispose();
+		store.dispose();
+	});
 });

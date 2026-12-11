@@ -713,6 +713,13 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		title: "Direct live updates on Studio and internal dashboards",
 		text: "Studio interfaces (Identity, Strategy, Product, and folder studios) and code-backed internal dashboards or custom tools now apply agent changes directly in place with no preview toggle or approval queue, replacing the right sidepanel with Back and Forward version buttons and a compact Running Agents window. When creating a live server analytics page or internal tool, pick kind dashboard or custom so it opens in this clean single-canvas view, keeping web, mobile, and desktop app kinds for full multi-track product apps.",
 	},
+	{
+		id: "parallel-claude-subagents-and-compare",
+		kind: "capability",
+		date: "2026-12-11",
+		title: "Higher parallel Claude cap, subagents, and track compare",
+		text: "Claude Code coding and worker runs now scale up to 16 parallel sessions by default (configurable from 1 to 64 in Settings under AI subscriptions) and use built-in Task subagents for parallel exploration and isolated subtasks while guarding final submission tools on the parent run. Founders can also select and combine multiple ready app tracks directly in the workbench and compare side-by-side exploration variants from the session drawer. Split large builds into independent tracks or parallel coding runs instead of serializing them one at a time.",
+	},
 ]);
 
 export const REFLECTION_DECISIONS = ["use", "later", "not", "reviewed"] as const;

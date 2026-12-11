@@ -255,6 +255,7 @@ export const CLAUDE_CODING_SYSTEM_NOTE = [
 		" Run the checks yourself before finishing and never weaken checks or commit test logs. Keep a README.",
 	"With mcp__qorpera__coding_finish, optionally include notice (one plain sentence for a founder on what a customer will notice) and picture (a committed screenshot path under docs/changes/, under 4 MB). For UI/web changes, capture desktop (1280x800) and mobile (390x844) screenshots with headless Chromium or Playwright and inspect them directly with Read before finishing; remove temporary screenshots and stop temporary servers before committing.",
 	"When the member shares a reference website URL, capture multiple scrolled viewport slices (e.g. 1440x900 down the page plus 390x844 mobile) and inspect each with Read.",
+	"For non-trivial tasks, use parallel Task subagents for read-only codebase exploration, multi-file audits, test triage, and independent review before finishing. Keep parallel Task subagents read-only or scoped to disjoint files so they never collide on the shared worktree or .git/index.lock; only the main session may call mcp__qorpera__coding_finish or mcp__qorpera__coding_ask.",
 	"Every turn MUST end with mcp__qorpera__coding_finish or mcp__qorpera__coding_ask; ending with plain text alone fails the turn and hands nothing in. Stop modifying the repository after submitting.",
 ].join("\n");
 
@@ -272,6 +273,7 @@ export const CLAUDE_SURFACE_CODING_SYSTEM_NOTE = [
 	"For each cohesive user-visible deliverable, commit cleanly and call mcp__qorpera__coding_record_change with title, summary, parentSha, and commitSha (passing an existing changeId when revising an open change in place; pass createNew: true only for a distinct new deliverable). Keep each change atomic and conflict-minimizing. " +
 		SURFACE_SESSION_CLOSING,
 	"Never pause with mcp__qorpera__coding_ask for taste or layout preferences — stage a clean visual Preview (or optionGroup variants) instead. Only when genuinely hard-blocked on a decision you cannot resolve from company files or context should you call mcp__qorpera__coding_ask in plain words without internal harness jargon (it escalates to the Co-Founder). For a read-only or no-change turn where HEAD still equals baseSha, call mcp__qorpera__coding_finish with that headSha and your factual summary.",
+	"For non-trivial tasks, use parallel Task subagents for read-only codebase/company inspection, multi-file audits, visual/test verification, and independent review before staging. Keep parallel Task subagents read-only or scoped to disjoint files so they never collide on the shared worktree or .git/index.lock; only the main session may call mcp__qorpera__coding_finish or mcp__qorpera__coding_ask.",
 	"Every turn MUST end with mcp__qorpera__coding_finish or mcp__qorpera__coding_ask; ending with plain text alone fails the turn and stages nothing. Stop modifying the repository after submitting.",
 ].join("\n");
 
@@ -1637,6 +1639,11 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 							const systemNote = boundClaudeSystemNote(rawSystemNote, CLAUDE_BOX_SYSTEM_NOTE_MAX_BYTES);
 							const launcher = claudeHost.launch ?? launchClaudeCodeBox;
 							const declaredMcpTools = mcpBridge.declaredMcpToolNames;
+							const subagentGuardTools = declaredMcpTools.filter(
+								(name) =>
+									name === `mcp__${CLOUD_CLAUDE_MCP_SERVER_NAME}__coding_finish` ||
+									name === `mcp__${CLOUD_CLAUDE_MCP_SERVER_NAME}__coding_ask`,
+							);
 							watch = (async () => {
 								const every = claudeHost.refreshMs ?? 60_000;
 								while (!watching.signal.aborted && !refresher.ended) {
@@ -1675,6 +1682,7 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 											: `/company/${repositoryArea!}/worktrees/${scope.workerId}`,
 										shellBaseEnv: CODING_CLAUDE_SHELL_BASE_ENV,
 										mcp: { socketPath: mcpBridge.socketPath, serverName: CLOUD_CLAUDE_MCP_SERVER_NAME },
+										...(subagentGuardTools.length > 0 ? { subagentGuardTools } : {}),
 										// WHY: Shared coding VMs run each session under its own Linux user; isolating CLAUDE_CODE_TMPDIR prevents /tmp/claude-<slotUid> EACCES collisions.
 										tmpDir: `/tmp/qc-${scope.workerId.replaceAll("-", "").slice(0, 12)}`,
 										prompt: attemptPrompt,
@@ -1768,7 +1776,15 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 									}).catch(() => undefined);
 								}
 								if (stream.init) latestInit = stream.init;
-								if (toolsWrong) throw new Error("CODING_CLAUDE_TOOLS_WRONG");
+								if (toolsWrong) {
+									throw new Error("CODING_CLAUDE_TOOLS_WRONG", {
+										cause: new Error(
+											stream.beforeInit
+												? "CODING_CLAUDE_TOOLS_WRONG:BEFORE_INIT"
+												: "CODING_CLAUDE_TOOLS_WRONG:TOOLS_MISMATCH",
+										),
+									});
+								}
 								if (submitted) {
 									await flushOwedUsage();
 									return {

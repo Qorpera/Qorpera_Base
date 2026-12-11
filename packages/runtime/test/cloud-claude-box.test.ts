@@ -18,6 +18,7 @@ import {
 	CLAUDE_BOX_TOOLS_KEPT_OUT,
 	CLAUDE_CODE_MINIMUM_VERSION,
 	CLAUDE_CODE_PIN,
+	CLAUDE_WARM_REVIEWER_CONCURRENCY,
 	ClaudeCodeReviewer,
 	claudeBoxArguments,
 	claudeBoxEnvironment,
@@ -33,7 +34,13 @@ import {
 	claudeWarmReviewerInvocation,
 	startClaudeCodeBox,
 	WarmClaudeReviewer,
+	WarmClaudeReviewerPool,
 } from "@qorpera/runtime/cloud-claude-box";
+import {
+	CLAUDE_SUBAGENT_GUARD_HOOK_SECONDS,
+	CLAUDE_SUBAGENT_TERMINAL_TOOL_BLOCKED,
+	cloudClaudeSubagentTerminalToolGuard,
+} from "@qorpera/runtime/cloud-claude-home-review";
 import { expect, it, vi } from "vitest";
 
 const root = join(import.meta.dirname, "../../..");
@@ -818,4 +825,120 @@ it("passes --resume when resumeSessionId is valid and rejects unsafe session ids
 			}),
 		).toThrow("Invalid Claude resume session");
 	}
+});
+
+it("installs a PreToolUse subagent terminal-tool guard compatible with tmpDir and rejects subagent finish/ask calls", () => {
+	const guardTools = ["mcp__qorpera__coding_finish", "mcp__qorpera__coding_ask"];
+	expect(JSON.parse(claudeBoxSettings(undefined, { subagentGuardTools: guardTools })).hooks).toEqual({
+		PreToolUse: [
+			{
+				matcher: "mcp__qorpera__coding_finish|mcp__qorpera__coding_ask",
+				hooks: [
+					{ type: "command", command: CLAUDE_BOX_PATHS.reviewHook, timeout: CLAUDE_SUBAGENT_GUARD_HOOK_SECONDS },
+				],
+			},
+		],
+	});
+	expect(JSON.parse(claudeBoxSettings(undefined, { reviewHook: true, subagentGuardTools: guardTools })).hooks).toEqual(
+		{
+			PreToolUse: [
+				{
+					matcher: "Write|Edit|NotebookEdit",
+					hooks: [{ type: "command", command: CLAUDE_BOX_PATHS.reviewHook, timeout: 600 }],
+				},
+				{
+					matcher: "mcp__qorpera__coding_finish|mcp__qorpera__coding_ask",
+					hooks: [
+						{
+							type: "command",
+							command: CLAUDE_BOX_PATHS.reviewHook,
+							timeout: CLAUDE_SUBAGENT_GUARD_HOOK_SECONDS,
+						},
+					],
+				},
+			],
+		},
+	);
+	const inv = claudeBoxInvocation({
+		...base,
+		login: { folder: `${scratch}/login` },
+		homeFolders: CLAUDE_BOX_CODING_FOLDERS,
+		cwd: "/company",
+		tmpDir: "/tmp/qc-0123456789ab",
+		subagentGuardTools: guardTools,
+	});
+	expect(pairs(inv.args, "--ro-bind")).toContainEqual([`${scratch}/review-hook`, CLAUDE_BOX_PATHS.reviewHook]);
+	for (const bad of [["bad tool"], ["mcp__a", "mcp__a"], ["a|b"]]) {
+		expect(() => claudeBoxSettings(undefined, { subagentGuardTools: bad })).toThrow(
+			"Invalid Claude subagent guard tools",
+		);
+	}
+
+	const blocked = new Set(guardTools);
+	expect(
+		cloudClaudeSubagentTerminalToolGuard(JSON.stringify({ tool_name: "mcp__qorpera__coding_finish" }), blocked),
+	).toEqual({ matched: true });
+	expect(
+		cloudClaudeSubagentTerminalToolGuard(
+			JSON.stringify({ tool_name: "mcp__qorpera__coding_finish", agent_id: "sub-1" }),
+			blocked,
+		),
+	).toEqual({ matched: true, refusal: CLAUDE_SUBAGENT_TERMINAL_TOOL_BLOCKED });
+	expect(
+		cloudClaudeSubagentTerminalToolGuard(
+			JSON.stringify({ tool_name: "mcp__qorpera__coding_ask", agent_type: "Explore" }),
+			blocked,
+		),
+	).toEqual({ matched: true, refusal: CLAUDE_SUBAGENT_TERMINAL_TOOL_BLOCKED });
+	expect(
+		cloudClaudeSubagentTerminalToolGuard(
+			JSON.stringify({ tool_name: "mcp__qorpera__coding_finish", parent_tool_use_id: "toolu_123" }),
+			blocked,
+		),
+	).toEqual({ matched: true, refusal: CLAUDE_SUBAGENT_TERMINAL_TOOL_BLOCKED });
+	expect(
+		cloudClaudeSubagentTerminalToolGuard(JSON.stringify({ tool_name: "Write", agent_id: "sub-1" }), blocked),
+	).toEqual({ matched: false });
+	expect(cloudClaudeSubagentTerminalToolGuard("not json", blocked)).toEqual({ matched: false });
+});
+
+it("runs up to maxConcurrency reviews in parallel when configured and recycles warm reviewers in a pool", async () => {
+	expect(CLAUDE_WARM_REVIEWER_CONCURRENCY).toBe(4);
+	let active = 0;
+	let peak = 0;
+	const releases: (() => void)[] = [];
+	const run = vi.fn(async () => {
+		active += 1;
+		peak = Math.max(peak, active);
+		await new Promise<void>((resolve) => {
+			releases.push(resolve);
+		});
+		active -= 1;
+		return { decision: "allow" };
+	});
+	const reviewer = new ClaudeCodeReviewer(run, undefined, 2);
+	const input = { instructions: "i", prompt: "p", model: "haiku", effort: "low" as const };
+	const p1 = reviewer.review(input, new AbortController().signal);
+	const p2 = reviewer.review(input, new AbortController().signal);
+	const p3 = reviewer.review(input, new AbortController().signal);
+	await new Promise((resolve) => setTimeout(resolve, 10));
+	expect(peak).toBe(2);
+	expect(releases.length).toBe(2);
+	releases.shift()!();
+	await new Promise((resolve) => setTimeout(resolve, 10));
+	expect(releases.length).toBe(2);
+	releases.shift()!();
+	releases.shift()!();
+	await Promise.all([p1, p2, p3]);
+	expect(reviewer.reviews).toBe(3);
+
+	const pool = new WarmClaudeReviewerPool({
+		configuration: CLAUDE_BOX_CONFIGURATION,
+		scratchRoot: scratch,
+		relayPath: `${scratch}/egress.sock`,
+		login: { folder: `${scratch}/login` },
+		spawnBox: vi.fn() as never,
+	});
+	await pool.close();
+	await expect(pool.review(input, new AbortController().signal)).rejects.toThrow("The reviewer is closed");
 });

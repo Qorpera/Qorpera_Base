@@ -9,10 +9,10 @@ export interface RpcCatalogEntry {
 }
 
 export const RPC_CATALOG_META = {
-	migrationCount: 994,
-	lastMigration: "20260930964000_folder_read_actor_guard_marker.sql",
-	migrationsSha256: "0626a7f37866e4e1865ffff95b489fc68aed54599d5e720d1298f79ff91020e5",
-	rpcCount: 3102,
+	migrationCount: 995,
+	lastMigration: "20260930965000_swarm_phase0_observability_and_parallel_cap.sql",
+	migrationsSha256: "8475618a3687b75368fdf6d41173ee1e0d96036e6098090690b0c8d20e5d6452",
+	rpcCount: 3104,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -1443,6 +1443,7 @@ export const RPC_CATALOG = {
 	qorpera_get_member_company_path_command: { overloads: [{ r: ["p_command_id"], o: [] }], roles: ["authenticated"] },
 	qorpera_get_member_default_models: { overloads: [{ r: [], o: ["p_profile_id"] }], roles: ["authenticated"] },
 	qorpera_get_member_phone_settings: { overloads: [{ r: [], o: [] }], roles: ["authenticated"] },
+	qorpera_get_my_claude_parallel_cap: { overloads: [{ r: [], o: [] }], roles: ["authenticated"] },
 	qorpera_get_native_account_refresh: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: ["authenticated"] },
 	qorpera_get_phone_call: { overloads: [{ r: ["p_binding","p_phone_call_id"], o: [] }], roles: ["service_role"] },
 	qorpera_get_routine_payer: { overloads: [{ r: ["p_routine_id"], o: [] }], roles: ["authenticated"] },
@@ -2735,6 +2736,7 @@ export const RPC_CATALOG = {
 	qorpera_set_member_picture: { overloads: [{ r: ["p_object_name"], o: [] }], roles: ["authenticated","service_role"] },
 	qorpera_set_member_surface_rail: { overloads: [{ r: ["p_profile_id","p_layout","p_expected"], o: [] }], roles: ["authenticated"] },
 	qorpera_set_model_login_sign_in: { overloads: [{ r: ["p_profile_id","p_enabled"], o: [] }], roles: ["service_role"] },
+	qorpera_set_my_claude_parallel_cap: { overloads: [{ r: ["p_cap"], o: [] }], roles: ["authenticated"] },
 	qorpera_set_preview_selection: { overloads: [{ r: ["p_surface_id"], o: ["p_toggled_change_ids","p_exploration_session_id","p_compare_session_ids","p_active_route"] }], roles: ["authenticated","service_role"] },
 	qorpera_set_primary_site_domain: { overloads: [{ r: ["p_domain_id"], o: [] }], roles: ["authenticated"] },
 	qorpera_set_provider_connection_status: { overloads: [{ r: ["p_profile_id","p_connection_id","p_status"], o: [] }], roles: ["authenticated","service_role"] },

@@ -514,7 +514,9 @@ insert into api_function_allowlist(signature, anon, authenticated, reason) value
 	('public.qorpera_set_member_phone_number(text)', false, true, 'member: auth.uid(); sets or clears only the caller''s own validated E.164 phone number (20260930947000)'),
 	('public.qorpera_github_autosync_status(uuid)', false, true, 'member: auth.uid() + any member of the company; reads its GitHub auto-sync, no secret and no hook address (20260930956000)'),
 	('public.qorpera_github_autosync_turn_on(uuid,text)', false, true, 'member: auth.uid() + owner or admin; turns GitHub auto-sync on for the company''s repositories brought in from GitHub (20260930956000)'),
-	('public.qorpera_github_autosync_turn_off(uuid,text)', false, true, 'member: auth.uid() + owner or admin; turns GitHub auto-sync off and queues the hook''s removal on GitHub (20260930956000)');
+	('public.qorpera_github_autosync_turn_off(uuid,text)', false, true, 'member: auth.uid() + owner or admin; turns GitHub auto-sync off and queues the hook''s removal on GitHub (20260930956000)'),
+	('public.qorpera_get_my_claude_parallel_cap()', false, true, 'member: auth.role() = authenticated + auth.uid(); reads only the caller''s own effective parallel Claude Code run cap and live active lease count (20260930965000)'),
+	('public.qorpera_set_my_claude_parallel_cap(smallint)', false, true, 'member: auth.role() = authenticated + auth.uid(); sets or clears only the caller''s own per-member parallel Claude Code run cap override between 1 and 64 (20260930965000)');
 
 do $$
 declare v_unknown text[]; v_unlisted text[]; v_changed text[]; v_stale text[];

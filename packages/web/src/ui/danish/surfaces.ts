@@ -978,4 +978,11 @@ export const SURFACES: Record<string, string> = {
 	"Live update failed.": "Live-opdatering fejlede.",
 	"Reply to {title}": "Svar til {title}",
 	"Stop agent": "Stop agent",
+	"Select {title} to combine": "Vælg {title} til at kombinere",
+	"Combine tracks": "Kombiner spor",
+	"Preview combined ({count})": "Forhåndsvis kombineret ({count})",
+	"Combine & approve ({count})": "Kombiner og godkend ({count})",
+	"Clear selection": "Ryd valg",
+	Compare: "Sammenlign",
+	"Exit compare": "Afslut sammenligning",
 };

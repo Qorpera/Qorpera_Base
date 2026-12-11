@@ -142,6 +142,7 @@ export const CLOUD_RUNTIME_TOOL_OPERATIONS = [
 	"surface_ask",
 	"place_phone_call",
 	"read_phone_call",
+	"more_tools",
 ] as const;
 /** Closed vocabulary; the SQL ingestion function checks the same list. */
 export const CLOUD_RUNTIME_OPERATIONS = [

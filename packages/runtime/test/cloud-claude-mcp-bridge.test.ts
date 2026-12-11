@@ -358,7 +358,7 @@ describe("CloudClaudeMcpBridge", () => {
 		const bridge = new CloudClaudeMcpBridge({ boundary, signal: controller.signal });
 		await bridge.listen(dir);
 		try {
-			const lines = Array.from({ length: 33 }, (_, idx) =>
+			const lines = Array.from({ length: 65 }, (_, idx) =>
 				JSON.stringify({
 					jsonrpc: "2.0",
 					id: idx + 1,
@@ -366,7 +366,7 @@ describe("CloudClaudeMcpBridge", () => {
 					params: { name: "hold", arguments: {} },
 				}),
 			);
-			lines.push(JSON.stringify({ jsonrpc: "2.0", id: 99, method: "ping" }));
+			lines.push(JSON.stringify({ jsonrpc: "2.0", id: 999, method: "ping" }));
 			const immediate: Array<{ id: number; error?: { code: number }; result?: unknown }> = [];
 			await new Promise<void>((resolve, reject) => {
 				const socket = connect(bridge.socketPath);
@@ -395,8 +395,8 @@ describe("CloudClaudeMcpBridge", () => {
 					}
 				});
 			});
-			expect(immediate.find((r) => r.id === 33)?.error?.code).toBe(-32000);
-			expect(immediate.find((r) => r.id === 99)?.result).toEqual({});
+			expect(immediate.find((r) => r.id === 65)?.error?.code).toBe(-32000);
+			expect(immediate.find((r) => r.id === 999)?.result).toEqual({});
 		} finally {
 			release();
 			await bridge.close();

@@ -792,6 +792,7 @@ describe("unified agents, the retired Members surface, and Thetaband orchestrati
 		const foot = explorationCard.ownerDocument.querySelector(".surface-overview-card.is-exploration .is-options")!;
 		expect([...foot.querySelectorAll("button")].map((button) => button.textContent)).toEqual([
 			"Use this one",
+			"Compare",
 			"None of these",
 		]);
 		foot.querySelector<HTMLButtonElement>('[data-act="instead-of"]')!.click();

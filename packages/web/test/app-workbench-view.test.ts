@@ -1965,4 +1965,79 @@ describe("AppWorkbenchView", () => {
 		view.dispose();
 		store.dispose();
 	});
+
+	it("shows checks badges on ready tracks and combines selected tracks for preview or armed approval", async () => {
+		const webApp = appSummary();
+		const trackA = session(["staged"], {
+			id: SESSION,
+			surfaceId: webApp.id,
+			title: "Checkout Flow",
+			checksSummary: { status: "passed", summary: "All passed", commands: [] },
+		});
+		const trackB = session(["staged"], {
+			id: SESSION_2,
+			surfaceId: webApp.id,
+			title: "Billing Banner",
+			changes: [change(CHANGES[1], 1, "staged", { sessionId: SESSION_2, title: "Banner" })],
+			checksSummary: { status: "failed", summary: "1 test failed", commands: [] },
+		});
+		const combineSurfaceTracks = vi.fn(async (_surfaceId: string, sessionIds: readonly string[], land = false) => ({
+			surfaceId: webApp.id,
+			sessionIds: [...sessionIds],
+			changeIds: [CHANGES[0], CHANGES[1]],
+			mode: land ? ("land" as const) : ("preview" as const),
+			previewState: trackPreview(null, { toggledChangeIds: [CHANGES[0], CHANGES[1]] }),
+			jobId: land ? "99999999-9999-4999-8999-999999999999" : null,
+		}));
+		const client = fakeClient({
+			listSurfaces: vi.fn(async () => [webApp]),
+			getSurfaceWorkspace: vi.fn(async () => workspace([trackA, trackB], { surface: webApp })),
+			combineSurfaceTracks,
+		});
+		const store = storeWith(client);
+		await store.load();
+		const view = await mountApp(store);
+
+		expect(view.el.querySelectorAll(".workbench-session-row .workbench-pill")).toHaveLength(2);
+		expect(view.el.textContent).toContain("Checks passed");
+		expect(view.el.textContent).toContain("Checks failed");
+
+		const checks = [...view.el.querySelectorAll<HTMLInputElement>('[data-act="toggle-combine-track"]')];
+		expect(checks).toHaveLength(2);
+		expect(view.el.querySelector(".workbench-combine-bar")).toBeNull();
+
+		checks[0]!.click();
+		await flush();
+		view.update();
+		expect(view.el.querySelector(".workbench-combine-bar")).toBeNull();
+
+		q<HTMLInputElement>(view, `[data-act="toggle-combine-track"][data-session="${SESSION_2}"]`).click();
+		await flush();
+		view.update();
+		expect(view.el.querySelector(".workbench-combine-bar")).not.toBeNull();
+
+		press(view, '[data-act="combine-preview"]');
+		await flush();
+		view.update();
+		expect(combineSurfaceTracks).toHaveBeenCalledWith(webApp.id, [SESSION, SESSION_2], false);
+		expect(store.state.mode).toBe("preview");
+
+		press(view, '[data-act="back-to-workbench"]');
+		await flush();
+		view.update();
+
+		press(view, '[data-act="combine-ship"]');
+		await flush();
+		view.update();
+		expect(combineSurfaceTracks).toHaveBeenCalledTimes(1);
+
+		press(view, '[data-act="combine-ship"]');
+		await flush();
+		view.update();
+		expect(combineSurfaceTracks).toHaveBeenCalledTimes(2);
+		expect(combineSurfaceTracks).toHaveBeenLastCalledWith(webApp.id, [SESSION, SESSION_2], true);
+
+		view.dispose();
+		store.dispose();
+	});
 });

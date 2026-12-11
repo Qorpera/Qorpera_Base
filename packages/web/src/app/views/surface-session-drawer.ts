@@ -1216,6 +1216,7 @@ export class SurfaceSessionDrawer {
 		const picked = variants.find((item) => item.id === pickedId) ?? variants[0];
 		const busy = Boolean(state.busy[`exploration:${exploration.id}`]);
 		const running = variants.some(isRunningSession);
+		const comparing = state.mode === "compare" && state.compareTargetId === exploration.id;
 		const ownedNotes = reportsOwnedBy(state, surface.id, { kind: "exploration", id: exploration.id });
 		const noteNodes = this.#noteButtons(ownedNotes);
 		return h(
@@ -1288,6 +1289,20 @@ export class SurfaceSessionDrawer {
 							},
 							t("Use this one"),
 						),
+						variants.length >= 2
+							? h(
+									"button",
+									{
+										type: "button",
+										class: `surface-overview-act${comparing ? " is-primary" : " is-quiet"}`,
+										disabled: busy,
+										"aria-pressed": String(comparing),
+										"data-act": "compare-exploration",
+										"data-exploration": exploration.id,
+									},
+									comparing ? t("Exit compare") : t("Compare"),
+								)
+							: null,
 						h(
 							"button",
 							{
@@ -2074,6 +2089,15 @@ export class SurfaceSessionDrawer {
 				if (set && session) void store.chooseVariant(set, session);
 				return;
 			}
+			case "compare-exploration":
+				if (exploration) {
+					if (store.state.mode === "compare" && store.state.compareTargetId === exploration) {
+						store.setMode("preview");
+					} else {
+						store.compareExploration(exploration);
+					}
+				}
+				return;
 			case "instead-of":
 				if (exploration) store.askInstead(surfaceId, exploration);
 				return;
