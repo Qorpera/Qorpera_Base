@@ -97,6 +97,7 @@ interface Serving {
 
 /** Changes in the folder put the page together again at most this often. */
 const CHANGE_MS = 1500;
+const CHANGE_COALESCE_MS = 120;
 
 export function sameTarget(a: AppPanelTarget, b: AppPanelTarget): boolean {
 	return (
@@ -134,12 +135,16 @@ export class AppPanel {
 	readonly #back: { readonly href: string; readonly label: string } | undefined;
 	#frame: AppFrame | undefined;
 	#page: string | undefined;
+	#scriptSignature: string | undefined;
+	#base: string | undefined;
+	#handedTokens = new Set<string>();
 	#files: PageFiles | undefined;
 	#path: string | undefined;
 	#loading: Promise<void> | undefined;
 	#again = false;
 	#againFresh = false;
 	#timer: ReturnType<typeof setTimeout> | undefined;
+	#lastChangeAt = 0;
 	/** An app's page only: the open questions that point at it, drawn by Qorpera over the page's corner. */
 	#dock: QuestionDock | undefined;
 	/** The company's colours as last read (null: none), for the base style of an app's page. */
@@ -289,10 +294,13 @@ export class AppPanel {
 	/** At most once each CHANGE_MS, however often the folder changes (a busy company changes it every second). */
 	#changed(): void {
 		if (this.#timer !== undefined) return;
+		const elapsed = Date.now() - this.#lastChangeAt;
+		const delay = elapsed >= CHANGE_MS ? CHANGE_COALESCE_MS : Math.max(CHANGE_COALESCE_MS, CHANGE_MS - elapsed);
 		this.#timer = setTimeout(() => {
 			this.#timer = undefined;
+			this.#lastChangeAt = Date.now();
 			void this.reload(false);
-		}, CHANGE_MS);
+		}, delay);
 	}
 
 	#heading(title: string, manifest: AppManifest | null, owner: string | null): void {
@@ -314,6 +322,9 @@ export class AppPanel {
 		this.#dropProgram();
 		this.#serve(null);
 		this.#page = undefined;
+		this.#scriptSignature = undefined;
+		this.#base = undefined;
+		this.#handedTokens.clear();
 		this.#files = undefined;
 		this.#withdraw();
 		this.#body.classList.remove("is-dark");
@@ -476,6 +487,8 @@ export class AppPanel {
 	}
 
 	async #load(fresh: boolean): Promise<void> {
+		const startedAt = performance.now();
+		const prevServingVersion = this.#serving?.version;
 		const signal = this.#lifetime.signal;
 		const waiting = h("p", { class: "side-panel-status" }, t("Opening…"));
 		if (!this.#frame && !this.#program) replace(this.#body, waiting);
@@ -486,6 +499,7 @@ export class AppPanel {
 		const folder = this.#host.folder();
 		let page: FramedPage;
 		let key: string;
+		let scriptSignature: string | undefined;
 		let files: PageFiles | undefined;
 		let served: (CompanyApp & { readonly manifest: AppManifest }) | null = null;
 		let name: string;
@@ -545,6 +559,7 @@ export class AppPanel {
 			if (!assembled.ok) return this.#status(assembled.message);
 			page = assembled.framed;
 			key = assembled.key;
+			scriptSignature = assembled.scriptSignature;
 			dark = assembled.scheme === "dark";
 		} else {
 			const path = this.target.path;
@@ -557,6 +572,7 @@ export class AppPanel {
 			if (assembled.ok) {
 				page = assembled.framed;
 				key = assembled.key;
+				scriptSignature = assembled.scriptSignature;
 				files = new PageFiles(folder, root, signal);
 			} else {
 				const entry = (await folder.read(path, signal)).entry;
@@ -579,6 +595,35 @@ export class AppPanel {
 			}
 		}
 		const same = !fresh && this.#frame !== undefined && key === this.#page;
+		const manifestChanged = served !== null && prevServingVersion !== served.version;
+		const nextBase = page.base ?? "";
+		const canPatchInPlace =
+			!fresh &&
+			!same &&
+			!manifestChanged &&
+			this.#frame !== undefined &&
+			this.#frame.canPatch &&
+			scriptSignature !== undefined &&
+			scriptSignature === this.#scriptSignature &&
+			nextBase === (this.#base ?? "");
+		if (canPatchInPlace && this.#frame) {
+			const liveFrame = this.#frame;
+			const allFiles = page.files ?? [];
+			const deltaFiles = allFiles.filter(([token]) => !this.#handedTokens.has(token));
+			const keepTokens = allFiles.map(([token]) => token);
+			const patched = await liveFrame.patch({ ...page, files: deltaFiles }, keepTokens);
+			if (signal.aborted) return;
+			if (patched && this.#frame === liveFrame) {
+				this.#page = key;
+				this.#handedTokens = new Set(keepTokens);
+				this.#files = files;
+				this.#body.classList.toggle("is-dark", dark);
+				this.el.dataset.projectionMode = "patch";
+				this.el.dataset.projectionMs = String(Math.max(0, Math.round(performance.now() - startedAt)));
+				liveFrame.changed();
+				return;
+			}
+		}
 		// With a new page, and under the same page when the app's manifest changed: what it may read and ask for now.
 		if (!same || (served !== null && this.#serving?.version !== served.version)) this.#serve(served);
 		if (same) {
@@ -595,7 +640,12 @@ export class AppPanel {
 		});
 		this.#frame = frame;
 		this.#page = key;
+		this.#scriptSignature = scriptSignature;
+		this.#base = nextBase;
+		this.#handedTokens = new Set((page.files ?? []).map(([token]) => token));
 		this.#files = files;
+		this.el.dataset.projectionMode = "mount";
+		this.el.dataset.projectionMs = String(Math.max(0, Math.round(performance.now() - startedAt)));
 		// What stands behind the page until it has drawn: white, or the dark page's own colour.
 		this.#body.classList.toggle("is-dark", dark);
 		// The frame document loads, then the page written into it: "Opening…" stays over it until the page is there.
@@ -634,6 +684,9 @@ export class AppPanel {
 		this.#frame = undefined;
 		this.#serve(null);
 		this.#page = undefined;
+		this.#scriptSignature = undefined;
+		this.#base = undefined;
+		this.#handedTokens.clear();
 		this.#files = undefined;
 		this.#withdraw();
 		this.#dropProgram();

@@ -1,4 +1,12 @@
-import { PAGE_CONTENT, PAGE_ESCAPE, PAGE_FRAME_URL, PAGE_READY } from "./page-frame.ts";
+import {
+	PAGE_CONTENT,
+	PAGE_ESCAPE,
+	PAGE_FRAME_URL,
+	PAGE_PATCH,
+	PAGE_PATCH_READY,
+	PAGE_PATCHED,
+	PAGE_READY,
+} from "./page-frame.ts";
 
 /* An interface app's frame (deploy/first-node/RUNTIME-INTERFACE-APPS.md §5): the Company File's locked frame
  * (ui/page-frame.ts: sandboxed with no origin, no network, a fixed frame document), with one difference that makes it
@@ -36,6 +44,13 @@ export type AppCallHandler = (call: AppCall) => Promise<AppAnswer>;
 const MAX_ID = 2 ** 31;
 /** Calls a frame may have refused before it is stopped. */
 const MAX_REFUSED = 300;
+const DEFAULT_PATCH_TIMEOUT_MS = 2_000;
+
+interface PendingPatch {
+	readonly id: number;
+	readonly resolve: (ok: boolean) => void;
+	readonly timer: ReturnType<typeof setTimeout>;
+}
 
 export class AppFrame {
 	readonly frame: HTMLIFrameElement;
@@ -48,6 +63,9 @@ export class AppFrame {
 	#port: MessagePort | undefined;
 	#handed = false;
 	#ready = false;
+	#patchReady = false;
+	#patchSeq = 0;
+	#pendingPatch: PendingPatch | undefined;
 	#loads = 0;
 	/** Calls refused: a page that keeps asking for what it may not have is stopped. */
 	#refused = 0;
@@ -99,6 +117,36 @@ export class AppFrame {
 		);
 	}
 
+	get canPatch(): boolean {
+		return this.#patchReady && Boolean(this.#port) && !this.#lifetime.signal.aborted;
+	}
+
+	patch(page: FramedPage, keepTokens?: readonly string[], timeoutMs = DEFAULT_PATCH_TIMEOUT_MS): Promise<boolean> {
+		const port = this.#port;
+		if (!this.#patchReady || !port || this.#lifetime.signal.aborted) return Promise.resolve(false);
+		this.#settlePatch(false);
+		const id = ++this.#patchSeq;
+		return new Promise<boolean>((resolve) => {
+			const timer = setTimeout(() => {
+				if (this.#pendingPatch?.id === id) this.#settlePatch(false);
+			}, timeoutMs);
+			this.#pendingPatch = { id, resolve, timer };
+			try {
+				port.postMessage({
+					type: PAGE_PATCH,
+					id,
+					html: page.html,
+					files: (page.files ?? []).map(([token, blob]) => [token, blob]),
+					...(keepTokens !== undefined ? { keepTokens: [...keepTokens] } : {}),
+					missing: [...(page.missing ?? [])],
+					...(page.said && page.said.length > 0 ? { said: [...page.said] } : {}),
+				});
+			} catch {
+				this.#settlePatch(false);
+			}
+		});
+	}
+
 	/** Tells the page that something it reads changed. */
 	changed(): void {
 		this.#port?.postMessage({ type: "qorpera-app-change" });
@@ -115,10 +163,20 @@ export class AppFrame {
 	}
 
 	dispose(): void {
+		this.#settlePatch(false);
+		this.#patchReady = false;
 		this.#lifetime.abort();
 		this.#page = undefined;
 		this.#port?.close();
 		this.#port = undefined;
+	}
+
+	#settlePatch(ok: boolean): void {
+		const pending = this.#pendingPatch;
+		if (!pending) return;
+		this.#pendingPatch = undefined;
+		clearTimeout(pending.timer);
+		pending.resolve(ok);
 	}
 
 	#leave(): void {
@@ -139,6 +197,8 @@ export class AppFrame {
 		}
 		if (data.type !== PAGE_READY) return;
 		if (this.#again) {
+			this.#settlePatch(false);
+			this.#patchReady = false;
 			this.#port?.close();
 			this.#port = undefined;
 			this.#handed = false;
@@ -182,7 +242,17 @@ export class AppFrame {
 
 	async #call(data: unknown): Promise<void> {
 		if (typeof data !== "object" || data === null || Array.isArray(data)) return;
-		const { type, id, method, params } = data as Record<string, unknown>;
+		const { type, id, method, params, ok } = data as Record<string, unknown>;
+		if (type === PAGE_PATCH_READY) {
+			this.#patchReady = true;
+			return;
+		}
+		if (type === PAGE_PATCHED) {
+			if (this.#pendingPatch && id === this.#pendingPatch.id) {
+				this.#settlePatch(ok === true);
+			}
+			return;
+		}
 		if (type !== "qorpera-app-call" || typeof id !== "number" || !Number.isSafeInteger(id) || id < 1 || id > MAX_ID)
 			return;
 		const port = this.#port;

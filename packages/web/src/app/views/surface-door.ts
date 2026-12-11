@@ -88,16 +88,55 @@ export function applyIdentityTokensToFrame(
 // WHY: Matches SiteView's sandbox so previews run scripts and forms on their own origin without touching this app's page.
 const SANDBOX = "allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox";
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 15_000;
+const DEFAULT_SWITCH_TIMEOUT_MS = 4_000;
 const MAX_RELOAD_RECOVERIES = 2;
+
+export const PREVIEW_SWITCH_MESSAGE = "qorpera-preview-switch";
+export const PREVIEW_SWITCHED_MESSAGE = "qorpera-preview-switched";
+
+export type SurfaceProjectionMode = "noop" | "css" | "dom" | "reload" | "door";
+
+export interface SurfaceProjectionMetric {
+	readonly previewId: string;
+	readonly path: string;
+	readonly mode: SurfaceProjectionMode;
+	readonly elapsedMs: number;
+	readonly serverMs?: number;
+	readonly transferBytes?: number;
+	readonly changedFiles?: number;
+	readonly totalFiles?: number;
+	readonly preservedState: boolean;
+	readonly fallback: boolean;
+}
 
 interface DoorSlot {
 	readonly key: string;
-	readonly previewId: string;
+	previewId: string;
 	readonly iframe: HTMLIFrameElement;
+	readonly action: string;
+	pass: string;
+	path: string;
+	sent: boolean;
+	layered: boolean;
+	readonly startedAt: number;
+	timeout: ReturnType<typeof setTimeout> | undefined;
+}
+
+interface PendingSwitch {
+	readonly id: number;
+	readonly slot: DoorSlot;
+	readonly previewId: string;
 	readonly action: string;
 	readonly pass: string;
 	readonly path: string;
-	sent: boolean;
+	title: string;
+	readonly targetKey: string;
+	readonly startedAt: number;
+	navigating: boolean;
+	serverMs?: number;
+	transferBytes?: number;
+	changedFiles?: number;
+	totalFiles?: number;
 	timeout: ReturnType<typeof setTimeout> | undefined;
 }
 
@@ -105,7 +144,9 @@ export interface SurfaceDoorOptions {
 	readonly onPick?: (target: PointToChangeTarget) => void;
 	readonly onShownChange?: () => void;
 	readonly onRetry?: () => void;
+	readonly onProjectionMetric?: (metric: SurfaceProjectionMetric) => void;
 	readonly handshakeTimeoutMs?: number;
+	readonly switchTimeoutMs?: number;
 	readonly isPassUsable?: (previewId: string, pass: string) => boolean;
 	readonly onPassSent?: (previewId: string, pass: string) => void;
 	readonly onNeedFreshPass?: (previewId: string, stalePass?: string) => Promise<boolean> | undefined;
@@ -236,6 +277,10 @@ export class SurfaceDoorStage {
 	readonly #options: SurfaceDoorOptions;
 	#active: DoorSlot | undefined;
 	#staging: DoorSlot | undefined;
+	#switching: PendingSwitch | undefined;
+	#switchSeq = 0;
+	#fallbackNextDoor = false;
+	#lastMetric: SurfaceProjectionMetric | undefined;
 	#lastSync: { readonly frame: SurfacePreviewFrameState; readonly title: string } | undefined;
 	#requestSeq = 0;
 	#retriedPreviewId: string | undefined;
@@ -264,6 +309,10 @@ export class SurfaceDoorStage {
 
 	get hasShown(): boolean {
 		return Boolean(this.#active);
+	}
+
+	get lastMetric(): SurfaceProjectionMetric | undefined {
+		return this.#lastMetric;
 	}
 
 	sync(frame: SurfacePreviewFrameState, title: string): void {
@@ -299,6 +348,17 @@ export class SurfaceDoorStage {
 		if (frame.status === "ready" && (previewId || (frame.doorActionUrl && frame.memberPass))) {
 			const path = frame.activeRoute.startsWith("/") ? frame.activeRoute : "/";
 			const targetKey = `${previewId}\0${path}`;
+			const switching = this.#switching;
+			if (
+				switching &&
+				switching.previewId === previewId &&
+				switching.path === path &&
+				(!frame.doorActionUrl || switching.action === frame.doorActionUrl)
+			) {
+				switching.title = title;
+				this.#restPill();
+				return;
+			}
 			if (
 				this.#active &&
 				this.#active.previewId === previewId &&
@@ -306,6 +366,7 @@ export class SurfaceDoorStage {
 				(!frame.doorActionUrl || this.#active.action === frame.doorActionUrl)
 			) {
 				this.#active.iframe.title = title;
+				this.#dropSwitching();
 				this.#dropStaging();
 				this.#retriedPreviewId = undefined;
 				this.#failedPreviewKey = undefined;
@@ -341,6 +402,7 @@ export class SurfaceDoorStage {
 				}
 			}
 			if (!frame.doorActionUrl || !frame.memberPass) {
+				this.#dropSwitching();
 				this.#dropStaging();
 				if (this.#failedPreviewKey === targetKey) {
 					this.#restPill();
@@ -365,6 +427,7 @@ export class SurfaceDoorStage {
 				return;
 			}
 			if (previewId && this.#options.isPassUsable && !this.#options.isPassUsable(previewId, frame.memberPass)) {
+				this.#dropSwitching();
 				this.#dropStaging();
 				if (this.#failedPreviewKey === targetKey) {
 					this.#restPill();
@@ -382,61 +445,24 @@ export class SurfaceDoorStage {
 			this.#failedPreviewKey = undefined;
 			this.#requestedPassKey = undefined;
 			if (this.#retriedPreviewId && this.#retriedPreviewId !== previewId) this.#retriedPreviewId = undefined;
-			this.#dropStaging();
-			const key = `${previewId}\0${frame.doorActionUrl}\0${frame.memberPass}\0${path}`;
-			const iframe = h("iframe", {
-				class: "surface-frame is-staging",
-				sandbox: SANDBOX,
-				referrerpolicy: "no-referrer",
-				title,
-			});
-			const slot: DoorSlot = {
-				key,
-				previewId,
-				iframe,
-				action: frame.doorActionUrl,
-				pass: frame.memberPass,
-				path,
-				sent: false,
-				timeout: undefined,
-			};
-			const timeoutMs = this.#options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS;
-			if (timeoutMs > 0) {
-				slot.timeout = setTimeout(() => {
-					slot.timeout = undefined;
-					if (this.#lifetime.signal.aborted || this.#staging !== slot) return;
-					if (!slot.iframe.isConnected) {
-						this.#dropStaging();
-						return;
-					}
-					this.#dropStaging();
-					if (previewId && this.#options.onNeedFreshPass && this.#retriedPreviewId !== previewId) {
-						this.#retriedPreviewId = previewId;
-						this.#restPill();
-						if (!this.#active) this.#showWaiting("running", t("Reconnecting preview…"));
-						this.#requestFreshPass(previewId, `${previewId}\0${slot.pass}`, targetKey, slot.pass);
-						return;
-					}
-					this.#failedPreviewKey = targetKey;
-					this.#restPill();
-					this.#dropActive();
-					this.#showWaiting("failed", t("The preview could not be opened."));
-				}, timeoutMs);
+			const active = this.#active;
+			if (
+				active?.layered &&
+				active.action === frame.doorActionUrl &&
+				active.iframe.isConnected &&
+				active.iframe.contentWindow !== null
+			) {
+				this.#startSwitch(active, previewId, frame.doorActionUrl, frame.memberPass, path, title, targetKey);
+				return;
 			}
-			this.#staging = slot;
-			this.el.append(iframe);
-			iframe.src = SITE_DOOR_URL;
-			this.#restPill();
-			if (this.#active) {
-				this.#waiting.hidden = true;
-			} else {
-				this.#showWaiting("running", t("Opening preview…"));
-			}
+			this.#dropSwitching();
+			this.#mountStaging(previewId, frame.doorActionUrl, frame.memberPass, path, title, targetKey);
 			return;
 		}
 		this.#retriedPreviewId = undefined;
 		this.#failedPreviewKey = undefined;
 		this.#requestedPassKey = undefined;
+		this.#dropSwitching();
 		this.#dropStaging();
 		if (
 			frame.status === "composing" ||
@@ -460,6 +486,162 @@ export class SurfaceDoorStage {
 			frame.status === "failed" ? "failed" : "running",
 			previewStatusText(frame) || t("Preview appears here when a change is ready."),
 		);
+	}
+
+	#mountStaging(
+		previewId: string,
+		doorActionUrl: string,
+		memberPass: string,
+		path: string,
+		title: string,
+		targetKey: string,
+	): void {
+		this.#dropStaging();
+		const key = `${previewId}\0${doorActionUrl}\0${memberPass}\0${path}`;
+		const iframe = h("iframe", {
+			class: "surface-frame is-staging",
+			sandbox: SANDBOX,
+			referrerpolicy: "no-referrer",
+			title,
+		});
+		const slot: DoorSlot = {
+			key,
+			previewId,
+			iframe,
+			action: doorActionUrl,
+			pass: memberPass,
+			path,
+			sent: false,
+			layered: false,
+			startedAt: performance.now(),
+			timeout: undefined,
+		};
+		const timeoutMs = this.#options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS;
+		if (timeoutMs > 0) {
+			slot.timeout = setTimeout(() => {
+				slot.timeout = undefined;
+				if (this.#lifetime.signal.aborted || this.#staging !== slot) return;
+				if (!slot.iframe.isConnected) {
+					this.#dropStaging();
+					return;
+				}
+				this.#dropStaging();
+				if (previewId && this.#options.onNeedFreshPass && this.#retriedPreviewId !== previewId) {
+					this.#retriedPreviewId = previewId;
+					this.#restPill();
+					if (!this.#active) this.#showWaiting("running", t("Reconnecting preview…"));
+					this.#requestFreshPass(previewId, `${previewId}\0${slot.pass}`, targetKey, slot.pass);
+					return;
+				}
+				this.#failedPreviewKey = targetKey;
+				this.#restPill();
+				this.#dropActive();
+				this.#showWaiting("failed", t("The preview could not be opened."));
+			}, timeoutMs);
+		}
+		this.#staging = slot;
+		this.el.append(iframe);
+		iframe.src = SITE_DOOR_URL;
+		this.#restPill();
+		if (this.#active) {
+			this.#waiting.hidden = true;
+		} else {
+			this.#showWaiting("running", t("Opening preview…"));
+		}
+	}
+
+	#startSwitch(
+		active: DoorSlot,
+		previewId: string,
+		action: string,
+		pass: string,
+		path: string,
+		title: string,
+		targetKey: string,
+	): void {
+		this.#dropSwitching();
+		this.#dropStaging();
+		const targetWindow = active.iframe.contentWindow;
+		if (!targetWindow) {
+			active.layered = false;
+			this.#mountStaging(previewId, action, pass, path, title, targetKey);
+			return;
+		}
+		const id = ++this.#switchSeq;
+		const pending: PendingSwitch = {
+			id,
+			slot: active,
+			previewId,
+			action,
+			pass,
+			path,
+			title,
+			targetKey,
+			startedAt: performance.now(),
+			navigating: false,
+			timeout: undefined,
+		};
+		const timeoutMs = this.#options.switchTimeoutMs ?? DEFAULT_SWITCH_TIMEOUT_MS;
+		if (timeoutMs > 0) {
+			pending.timeout = setTimeout(() => {
+				pending.timeout = undefined;
+				this.#failSwitch(pending);
+			}, timeoutMs);
+		}
+		this.#switching = pending;
+		if (previewId) this.#options.onPassSent?.(previewId, pass);
+		targetWindow.postMessage({ type: PREVIEW_SWITCH_MESSAGE, id, pass, path }, location.origin);
+		this.#waiting.hidden = true;
+		this.#restPill();
+	}
+
+	#failSwitch(pending: PendingSwitch): void {
+		if (this.#lifetime.signal.aborted || this.#switching !== pending) return;
+		this.#dropSwitching();
+		pending.slot.layered = false;
+		this.#fallbackNextDoor = true;
+		if (pending.previewId && this.#options.onNeedFreshPass && this.#retriedPreviewId !== pending.previewId) {
+			this.#retriedPreviewId = pending.previewId;
+			this.#restPill();
+			this.#requestFreshPass(
+				pending.previewId,
+				`${pending.previewId}\0${pending.pass}`,
+				pending.targetKey,
+				pending.pass,
+			);
+			return;
+		}
+		if (
+			!pending.previewId ||
+			!this.#options.isPassUsable ||
+			this.#options.isPassUsable(pending.previewId, pending.pass)
+		) {
+			this.#mountStaging(
+				pending.previewId,
+				pending.action,
+				pending.pass,
+				pending.path,
+				pending.title,
+				pending.targetKey,
+			);
+			return;
+		}
+		this.#failedPreviewKey = pending.targetKey;
+		this.#restPill();
+		this.#dropActive();
+		this.#showWaiting("failed", t("The preview could not be opened."));
+	}
+
+	#recordMetric(metric: SurfaceProjectionMetric): void {
+		this.#lastMetric = metric;
+		this.el.dataset.projectionMode = metric.mode;
+		this.el.dataset.projectionMs = String(metric.elapsedMs);
+		if (metric.transferBytes !== undefined) {
+			this.el.dataset.projectionBytes = String(metric.transferBytes);
+		} else {
+			delete this.el.dataset.projectionBytes;
+		}
+		this.#options.onProjectionMetric?.(metric);
 	}
 
 	setFigure(key: string, make: (() => HTMLElement) | null): void {
@@ -495,11 +677,13 @@ export class SurfaceDoorStage {
 	clear(): void {
 		this.#lastSync = undefined;
 		this.#mark = null;
+		this.#fallbackNextDoor = false;
 		if (this.#inspectorActive) {
 			this.#postInspectorMode(false);
 			this.#inspectorActive = false;
 		}
 		this.resetRetryState();
+		this.#dropSwitching();
 		this.#dropStaging();
 		this.#dropActive();
 		this.#retryBtn.hidden = true;
@@ -521,7 +705,8 @@ export class SurfaceDoorStage {
 				this.#lifetime.signal.aborted ||
 				this.#requestSeq !== reqSeq ||
 				this.#requestedPassKey !== requestKey ||
-				this.#staging
+				this.#staging ||
+				this.#switching
 			)
 				return;
 			this.#requestedPassKey = undefined;
@@ -571,6 +756,15 @@ export class SurfaceDoorStage {
 		this.#waitingState.hidden = show;
 	}
 
+	#dropSwitching(): void {
+		if (!this.#switching) return;
+		if (this.#switching.timeout) {
+			clearTimeout(this.#switching.timeout);
+			this.#switching.timeout = undefined;
+		}
+		this.#switching = undefined;
+	}
+
 	#dropStaging(): void {
 		if (!this.#staging) return;
 		if (this.#staging.timeout) {
@@ -582,6 +776,7 @@ export class SurfaceDoorStage {
 	}
 
 	#dropActive(): void {
+		this.#dropSwitching();
 		if (!this.#active) return;
 		this.#active.iframe.remove();
 		this.#active = undefined;
@@ -605,6 +800,7 @@ export class SurfaceDoorStage {
 		const recoveryKey = `${slot.previewId}\0${slot.path}`;
 		const attempts = (this.#reloadRecoveries.get(recoveryKey) ?? 0) + 1;
 		this.#reloadRecoveries.set(recoveryKey, attempts);
+		this.#dropSwitching();
 		if (this.#staging === slot) this.#dropStaging();
 		if (this.#active === slot) this.#dropActive();
 		if (slot.previewId) this.#options.onPassSent?.(slot.previewId, slot.pass);
@@ -631,7 +827,7 @@ export class SurfaceDoorStage {
 
 	#onMessage(event: MessageEvent): void {
 		if (event.origin !== location.origin || event.source === null) return;
-		const data = event.data as { type?: unknown; target?: unknown } | null;
+		const data = event.data as Record<string, unknown> | null;
 		if (!data || typeof data !== "object") return;
 		const staging = this.#staging;
 		const stagingWindow = staging?.iframe.contentWindow ?? null;
@@ -668,6 +864,7 @@ export class SurfaceDoorStage {
 					clearTimeout(staging.timeout);
 					staging.timeout = undefined;
 				}
+				staging.layered = data.layered === true;
 				const previous = this.#active;
 				this.#active = staging;
 				this.#staging = undefined;
@@ -679,6 +876,16 @@ export class SurfaceDoorStage {
 				previous?.iframe.remove();
 				this.#waiting.hidden = true;
 				this.#restPill();
+				const fallback = this.#fallbackNextDoor;
+				this.#fallbackNextDoor = false;
+				this.#recordMetric({
+					previewId: staging.previewId,
+					path: staging.path,
+					mode: "door",
+					elapsedMs: Math.max(0, Math.round(performance.now() - staging.startedAt)),
+					preservedState: false,
+					fallback,
+				});
 				this.#options.onShownChange?.();
 				if (this.#inspectorActive) this.#postInspectorMode(true);
 				if (this.#identityTokens) this.#postIdentityTokens();
@@ -693,8 +900,105 @@ export class SurfaceDoorStage {
 			return;
 		}
 		if (data.type === SITE_DOOR_SHOWN) {
+			if (data.layered === true) active.layered = true;
+			const switching = this.#switching;
+			if (switching && switching.slot === active && switching.navigating) {
+				this.#dropSwitching();
+				this.#retriedPreviewId = undefined;
+				this.#failedPreviewKey = undefined;
+				this.#requestedPassKey = undefined;
+				this.#waiting.hidden = true;
+				this.#restPill();
+				this.#recordMetric({
+					previewId: switching.previewId,
+					path: switching.path,
+					mode: "reload",
+					elapsedMs: Math.max(0, Math.round(performance.now() - switching.startedAt)),
+					...(switching.serverMs !== undefined ? { serverMs: switching.serverMs } : {}),
+					...(switching.transferBytes !== undefined ? { transferBytes: switching.transferBytes } : {}),
+					...(switching.changedFiles !== undefined ? { changedFiles: switching.changedFiles } : {}),
+					...(switching.totalFiles !== undefined ? { totalFiles: switching.totalFiles } : {}),
+					preservedState: false,
+					fallback: false,
+				});
+				this.#options.onShownChange?.();
+			}
 			if (this.#inspectorActive) this.#postInspectorMode(true);
 			if (this.#identityTokens) this.#postIdentityTokens();
+			return;
+		}
+		if (data.type === PREVIEW_SWITCHED_MESSAGE) {
+			const switching = this.#switching;
+			if (!switching || switching.slot !== active || data.id !== switching.id) return;
+			if (data.ok !== true) {
+				this.#failSwitch(switching);
+				return;
+			}
+			const rawMode = data.mode;
+			const mode: SurfaceProjectionMode =
+				rawMode === "noop" || rawMode === "css" || rawMode === "dom" || rawMode === "reload" ? rawMode : "reload";
+			const serverMs =
+				typeof data.serverMs === "number" && Number.isFinite(data.serverMs) ? data.serverMs : undefined;
+			const transferBytes =
+				typeof data.transferBytes === "number" && Number.isFinite(data.transferBytes)
+					? data.transferBytes
+					: undefined;
+			const changedFiles =
+				typeof data.changedFiles === "number" && Number.isFinite(data.changedFiles) ? data.changedFiles : undefined;
+			const totalFiles =
+				typeof data.totalFiles === "number" && Number.isFinite(data.totalFiles) ? data.totalFiles : undefined;
+			if (data.pendingNavigation === true || mode === "reload") {
+				switching.navigating = true;
+				switching.serverMs = serverMs;
+				switching.transferBytes = transferBytes;
+				switching.changedFiles = changedFiles;
+				switching.totalFiles = totalFiles;
+				active.previewId = switching.previewId;
+				active.path = switching.path;
+				active.pass = switching.pass;
+				active.iframe.title = switching.title;
+				if (switching.timeout) {
+					clearTimeout(switching.timeout);
+					switching.timeout = undefined;
+				}
+				const navTimeout = this.#options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS;
+				if (navTimeout > 0) {
+					switching.timeout = setTimeout(() => {
+						switching.timeout = undefined;
+						this.#failSwitch(switching);
+					}, navTimeout);
+				}
+				return;
+			}
+			this.#dropSwitching();
+			active.previewId = switching.previewId;
+			active.path = switching.path;
+			active.pass = switching.pass;
+			active.iframe.title = switching.title;
+			this.#retriedPreviewId = undefined;
+			this.#failedPreviewKey = undefined;
+			this.#requestedPassKey = undefined;
+			this.#waiting.hidden = true;
+			this.#restPill();
+			const elapsedMs =
+				typeof data.elapsedMs === "number" && Number.isFinite(data.elapsedMs)
+					? Math.max(0, Math.round(data.elapsedMs))
+					: Math.max(0, Math.round(performance.now() - switching.startedAt));
+			this.#recordMetric({
+				previewId: switching.previewId,
+				path: switching.path,
+				mode,
+				elapsedMs,
+				...(serverMs !== undefined ? { serverMs } : {}),
+				...(transferBytes !== undefined ? { transferBytes } : {}),
+				...(changedFiles !== undefined ? { changedFiles } : {}),
+				...(totalFiles !== undefined ? { totalFiles } : {}),
+				preservedState: data.preservedState !== false,
+				fallback: false,
+			});
+			if (this.#inspectorActive) this.#postInspectorMode(true);
+			if (this.#identityTokens) this.#postIdentityTokens();
+			this.#options.onShownChange?.();
 			return;
 		}
 		if (data.type === SURFACE_INSPECTOR_PICK_MESSAGE && this.#options.onPick) {

@@ -11,7 +11,14 @@ import {
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { SurfacesClient } from "../src/app/surfaces-store.ts";
 import { SITE_DOOR_PASS, SITE_DOOR_READY, SITE_DOOR_SHOWN, SITE_DOOR_URL } from "../src/app/views/site-view.ts";
-import { previewStatusText, publishFailureText, SurfaceDoorStage } from "../src/app/views/surface-door.ts";
+import {
+	PREVIEW_SWITCH_MESSAGE,
+	PREVIEW_SWITCHED_MESSAGE,
+	previewStatusText,
+	publishFailureText,
+	SurfaceDoorStage,
+	type SurfaceProjectionMetric,
+} from "../src/app/views/surface-door.ts";
 import { openPublishSheet } from "../src/app/views/surface-publish-sheet.ts";
 import { SurfaceRail } from "../src/app/views/surface-rail.ts";
 import { SurfaceReportView } from "../src/app/views/surface-report-view.ts";
@@ -3428,5 +3435,202 @@ describe("removing a session from the Sessions list", () => {
 		expect(getSurfaceWorkspace).toHaveBeenCalledTimes(1);
 		expect(getSurfaceWorkspace).toHaveBeenCalledWith(app.id, expect.any(AbortSignal));
 		store.dispose();
+	});
+
+	it("switches layered SurfaceDoorStage previews in place for css, dom, and reload without remounting the door frame", () => {
+		const consumed = new Set<string>();
+		const metrics: SurfaceProjectionMetric[] = [];
+		const onShownChange = vi.fn();
+		const controller = new AbortController();
+		const stage = new SurfaceDoorStage(controller.signal, {
+			isPassUsable: (_previewId, pass) => !consumed.has(pass),
+			onPassSent: (_previewId, pass) => consumed.add(pass),
+			onShownChange,
+			onProjectionMetric: (metric) => metrics.push(metric),
+		});
+		document.body.append(stage.el);
+
+		const slotAction = "https://thetaband--p0.qorpera.site/__qorpera/member";
+		const pass1 = VALID_PASS;
+		const pass2 = `${VALID_PASS.slice(0, -1)}2`;
+		const pass3 = `${VALID_PASS.slice(0, -1)}3`;
+		const pass4 = `${VALID_PASS.slice(0, -1)}4`;
+
+		stage.sync(
+			previewFrame({ previewId: PREVIEW_IDS[0], doorActionUrl: slotAction, memberPass: pass1, activeRoute: "/" }),
+			"Preview v1",
+		);
+		const doorIframe = stage.el.querySelector<HTMLIFrameElement>("iframe.is-staging")!;
+		const posted = spyFrameMessages(doorIframe);
+		sendFromFrame(doorIframe, { type: SITE_DOOR_READY });
+		sendFromFrame(doorIframe, { type: SITE_DOOR_SHOWN, layered: true });
+		expect([...stage.el.querySelectorAll("iframe.surface-frame")]).toEqual([doorIframe]);
+		expect(stage.lastMetric?.mode).toBe("door");
+		expect(stage.el.dataset.projectionMode).toBe("door");
+		posted.length = 0;
+
+		stage.sync(
+			previewFrame({ previewId: PREVIEW_IDS[1], doorActionUrl: slotAction, memberPass: pass2, activeRoute: "/" }),
+			"Preview v2",
+		);
+		expect([...stage.el.querySelectorAll("iframe.surface-frame")]).toEqual([doorIframe]);
+		expect(consumed.has(pass2)).toBe(true);
+		expect(posted).toEqual([
+			{
+				message: { type: PREVIEW_SWITCH_MESSAGE, id: 1, pass: pass2, path: "/" },
+				origin: location.origin,
+			},
+		]);
+
+		stage.sync(
+			previewFrame({ previewId: PREVIEW_IDS[1], doorActionUrl: slotAction, memberPass: null, activeRoute: "/" }),
+			"Preview v2",
+		);
+		expect([...stage.el.querySelectorAll("iframe.surface-frame")]).toEqual([doorIframe]);
+
+		sendFromFrame(doorIframe, {
+			type: PREVIEW_SWITCHED_MESSAGE,
+			id: 1,
+			ok: true,
+			mode: "css",
+			elapsedMs: 9,
+			serverMs: 3,
+			transferBytes: 512,
+			changedFiles: 1,
+			totalFiles: 14,
+			preservedState: true,
+		});
+		expect([...stage.el.querySelectorAll("iframe.surface-frame")]).toEqual([doorIframe]);
+		expect(doorIframe.title).toBe("Preview v2");
+		expect(stage.lastMetric).toMatchObject({
+			previewId: PREVIEW_IDS[1],
+			mode: "css",
+			elapsedMs: 9,
+			serverMs: 3,
+			transferBytes: 512,
+			changedFiles: 1,
+			totalFiles: 14,
+			preservedState: true,
+			fallback: false,
+		});
+		expect(stage.el.dataset.projectionMode).toBe("css");
+		expect(stage.el.dataset.projectionBytes).toBe("512");
+
+		const preview3 = "77777777-7777-4777-8777-777777777773";
+		stage.sync(
+			previewFrame({ previewId: preview3, doorActionUrl: slotAction, memberPass: pass3, activeRoute: "/" }),
+			"Preview v3",
+		);
+		expect(posted.at(-1)?.message).toEqual({ type: PREVIEW_SWITCH_MESSAGE, id: 2, pass: pass3, path: "/" });
+		sendFromFrame(doorIframe, {
+			type: PREVIEW_SWITCHED_MESSAGE,
+			id: 2,
+			ok: true,
+			mode: "dom",
+			elapsedMs: 14,
+			transferBytes: 1840,
+			changedFiles: 2,
+			preservedState: true,
+		});
+		expect([...stage.el.querySelectorAll("iframe.surface-frame")]).toEqual([doorIframe]);
+		expect(stage.lastMetric?.mode).toBe("dom");
+		expect(stage.lastMetric?.preservedState).toBe(true);
+
+		const preview4 = "77777777-7777-4777-8777-777777777774";
+		stage.sync(
+			previewFrame({ previewId: preview4, doorActionUrl: slotAction, memberPass: pass4, activeRoute: "/pricing" }),
+			"Preview v4",
+		);
+		expect(posted.at(-1)?.message).toEqual({ type: PREVIEW_SWITCH_MESSAGE, id: 3, pass: pass4, path: "/pricing" });
+		sendFromFrame(doorIframe, {
+			type: PREVIEW_SWITCHED_MESSAGE,
+			id: 3,
+			ok: true,
+			mode: "reload",
+			pendingNavigation: true,
+			serverMs: 5,
+			transferBytes: 160,
+			changedFiles: 3,
+			totalFiles: 14,
+		});
+		expect([...stage.el.querySelectorAll("iframe.surface-frame")]).toEqual([doorIframe]);
+		expect(stage.lastMetric?.mode).toBe("dom");
+
+		sendFromFrame(doorIframe, { type: SITE_DOOR_SHOWN, layered: true });
+		expect([...stage.el.querySelectorAll("iframe.surface-frame")]).toEqual([doorIframe]);
+		expect(stage.lastMetric).toMatchObject({
+			previewId: preview4,
+			path: "/pricing",
+			mode: "reload",
+			serverMs: 5,
+			transferBytes: 160,
+			preservedState: false,
+			fallback: false,
+		});
+		expect(metrics.map((item) => item.mode)).toEqual(["door", "css", "dom", "reload"]);
+		expect(onShownChange).toHaveBeenCalledTimes(4);
+		controller.abort();
+	});
+
+	it("falls back to a fresh site-door iframe when a layered preview switch fails or times out", async () => {
+		const consumed = new Set<string>();
+		const remints: { previewId: string; stalePass?: string }[] = [];
+		const controller = new AbortController();
+		const stage = new SurfaceDoorStage(controller.signal, {
+			switchTimeoutMs: 25,
+			isPassUsable: (_previewId, pass) => !consumed.has(pass),
+			onPassSent: (_previewId, pass) => consumed.add(pass),
+			onNeedFreshPass: (previewId, stalePass) => {
+				remints.push({ previewId, stalePass });
+				return Promise.resolve(true);
+			},
+		});
+		document.body.append(stage.el);
+
+		const slotAction = "https://thetaband--p0.qorpera.site/__qorpera/member";
+		const pass1 = VALID_PASS;
+		const pass2 = `${VALID_PASS.slice(0, -1)}2`;
+		const pass3 = `${VALID_PASS.slice(0, -1)}3`;
+		const pass4 = `${VALID_PASS.slice(0, -1)}4`;
+		const pass5 = `${VALID_PASS.slice(0, -1)}5`;
+
+		stage.sync(previewFrame({ previewId: PREVIEW_IDS[0], doorActionUrl: slotAction, memberPass: pass1 }), "v1");
+		const first = stage.el.querySelector<HTMLIFrameElement>("iframe.is-staging")!;
+		spyFrameMessages(first);
+		sendFromFrame(first, { type: SITE_DOOR_READY });
+		sendFromFrame(first, { type: SITE_DOOR_SHOWN, layered: true });
+
+		stage.sync(previewFrame({ previewId: PREVIEW_IDS[1], doorActionUrl: slotAction, memberPass: pass2 }), "v2");
+		sendFromFrame(first, { type: PREVIEW_SWITCHED_MESSAGE, id: 1, ok: false, error: "http_401" });
+		expect(remints).toEqual([{ previewId: PREVIEW_IDS[1], stalePass: pass2 }]);
+		expect(stage.el.querySelector("iframe.is-shown")).toBe(first);
+
+		stage.sync(previewFrame({ previewId: PREVIEW_IDS[1], doorActionUrl: slotAction, memberPass: pass3 }), "v2");
+		const fallbackFrame = stage.el.querySelector<HTMLIFrameElement>("iframe.is-staging")!;
+		expect(fallbackFrame).not.toBeNull();
+		expect(fallbackFrame).not.toBe(first);
+		const fallbackPosted = spyFrameMessages(fallbackFrame);
+		sendFromFrame(fallbackFrame, { type: SITE_DOOR_READY });
+		expect(fallbackPosted[0]?.message).toMatchObject({ type: SITE_DOOR_PASS, pass: pass3 });
+		sendFromFrame(fallbackFrame, { type: SITE_DOOR_SHOWN, layered: true });
+		expect([...stage.el.querySelectorAll("iframe.surface-frame")]).toEqual([fallbackFrame]);
+		expect(stage.lastMetric).toMatchObject({ mode: "door", fallback: true });
+
+		const preview3 = "77777777-7777-4777-8777-777777777779";
+		stage.sync(previewFrame({ previewId: preview3, doorActionUrl: slotAction, memberPass: pass4 }), "v3");
+		await new Promise((resolve) => setTimeout(resolve, 60));
+		expect(remints).toHaveLength(2);
+		expect(remints[1]).toEqual({ previewId: preview3, stalePass: pass4 });
+
+		stage.sync(previewFrame({ previewId: preview3, doorActionUrl: slotAction, memberPass: pass5 }), "v3");
+		const recovered = stage.el.querySelector<HTMLIFrameElement>("iframe.is-staging")!;
+		expect(recovered).not.toBe(fallbackFrame);
+		spyFrameMessages(recovered);
+		sendFromFrame(recovered, { type: SITE_DOOR_READY });
+		sendFromFrame(recovered, { type: SITE_DOOR_SHOWN });
+		expect([...stage.el.querySelectorAll("iframe.surface-frame")]).toEqual([recovered]);
+		expect(stage.lastMetric).toMatchObject({ mode: "door", fallback: true });
+
+		controller.abort();
 	});
 });

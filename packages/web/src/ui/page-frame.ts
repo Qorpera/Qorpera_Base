@@ -2,6 +2,9 @@ export const PAGE_FRAME_URL = "./page-preview/";
 export const PAGE_READY = "qorpera-page-ready";
 export const PAGE_CONTENT = "qorpera-page";
 export const PAGE_ESCAPE = "qorpera-page-escape";
+export const PAGE_PATCH = "qorpera-page-patch";
+export const PAGE_PATCHED = "qorpera-page-patched";
+export const PAGE_PATCH_READY = "qorpera-page-patch-ready";
 const NETWORK_HINTS = new Set(["dns-prefetch", "preconnect"]);
 
 const DECLARATIVE_SHADOW_ROOT = ["shadowrootmode", "shadowroot"];

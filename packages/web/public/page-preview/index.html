@@ -642,13 +642,59 @@
 		return text === "" ? null : text;
 	};
 
+	const headOf = getter(Document.prototype, "head");
+	const bodyOf = getter(Document.prototype, "body");
+	const titleDesc = Object.getOwnPropertyDescriptor(Document.prototype, "title");
+	const importNode = Document.prototype.importNode;
+	const childNodesOf = getter(Node.prototype, "childNodes");
+	const nextSiblingOf = getter(Node.prototype, "nextSibling");
+	const nodeNameOf = getter(Node.prototype, "nodeName");
+	const nodeValueDesc = Object.getOwnPropertyDescriptor(Node.prototype, "nodeValue");
+	const textContentDesc = Object.getOwnPropertyDescriptor(Node.prototype, "textContent");
+	const attributesOf = getter(Element.prototype, "attributes");
+	const attrCountOf = getter(NamedNodeMap.prototype, "length");
+	const attrItemOf = NamedNodeMap.prototype.item;
+	const attrNameOf = getter(Attr.prototype, "name");
+	const attrValueOf = getter(Attr.prototype, "value");
+	const activeElementOf = getter(Document.prototype, "activeElement");
+	const isConnectedOf = getter(Node.prototype, "isConnected");
+	const focusEl = typeof HTMLElement === "function" ? HTMLElement.prototype.focus : null;
+	const scrollToWin = typeof window.scrollTo === "function" ? window.scrollTo : null;
+	const mapGet = Map.prototype.get;
+	const mapSet = Map.prototype.set;
+	const mapHas = Map.prototype.has;
+	const mapDelete = Map.prototype.delete;
+	const mapForEach = Map.prototype.forEach;
+	const setAdd = Set.prototype.add;
+	const setHas = Set.prototype.has;
+	const inputValueDesc =
+		typeof HTMLInputElement === "function" ? Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value") : null;
+	const inputCheckedDesc =
+		typeof HTMLInputElement === "function" ? Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "checked") : null;
+	const textareaValueDesc =
+		typeof HTMLTextAreaElement === "function"
+			? Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")
+			: null;
+	const textareaDefaultDesc =
+		typeof HTMLTextAreaElement === "function"
+			? Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "defaultValue")
+			: null;
+	const selectValueDesc =
+		typeof HTMLSelectElement === "function" ? Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value") : null;
+	const selectOptionsOf =
+		typeof HTMLSelectElement === "function" ? getter(HTMLSelectElement.prototype, "options") : null;
+	const optionValueOf =
+		typeof HTMLOptionElement === "function" ? getter(HTMLOptionElement.prototype, "value") : null;
+	const detailsOpenDesc =
+		typeof HTMLDetailsElement === "function" ? Object.getOwnPropertyDescriptor(HTMLDetailsElement.prototype, "open") : null;
+
 	const send = MessagePort.prototype.postMessage;
 	const dataOf = getter(MessageEvent.prototype, "data");
 	const startPort = MessagePort.prototype.start;
 	const freeze = Object.freeze;
 	const PromiseOf = Promise;
 	const ErrorOf = Error;
-	const bridge = (port, base) => {
+	const bridge = (port, base, onPatch) => {
 		const pending = new Map();
 		const changes = [];
 		const watchers = new Map();
@@ -662,6 +708,10 @@
 			function answer(event) {
 				const data = apply(dataOf, event, []);
 				if (!data || typeof data !== "object") return;
+				if (data.type === "qorpera-page-patch") {
+					if (onPatch) onPatch(data);
+					return;
+				}
 				if (data.type === "qorpera-app-change") {
 					for (let index = 0; index < changes.length; index++)
 						try {
@@ -1032,20 +1082,271 @@
 		return seen;
 	};
 
+	const isScriptNode = (node) =>
+		node && apply(nodeType, node, []) === 1 && apply(localNameOf, node, []) === "script";
+	const keyOfNode = (node) => {
+		if (!node || apply(nodeType, node, []) !== 1) return null;
+		const id = apply(attribute, node, ["id"]);
+		if (id) return `id:${id}`;
+		const key = apply(attribute, node, ["data-key"]);
+		if (key) return `key:${key}`;
+		return null;
+	};
+	const syncAttrsSafe = (cur, next) => {
+		const curAttrs = apply(attributesOf, cur, []);
+		const curLen = apply(attrCountOf, curAttrs, []);
+		const toRemove = [];
+		for (let i = 0; i < curLen; i++) {
+			const attr = apply(attrItemOf, curAttrs, [i]);
+			const name = apply(attrNameOf, attr, []);
+			if (!apply(hasAttribute, next, [name])) toRemove[toRemove.length] = name;
+		}
+		for (let i = 0; i < toRemove.length; i++) apply(removeAttribute, cur, [toRemove[i]]);
+		const nextAttrs = apply(attributesOf, next, []);
+		const nextLen = apply(attrCountOf, nextAttrs, []);
+		for (let i = 0; i < nextLen; i++) {
+			const attr = apply(attrItemOf, nextAttrs, [i]);
+			const name = apply(attrNameOf, attr, []);
+			const value = apply(attrValueOf, attr, []);
+			if (apply(attribute, cur, [name]) !== value) apply(setAttribute, cur, [name, value]);
+		}
+	};
+	const morphElSafe = (cur, next) => {
+		const local = apply(localNameOf, cur, []);
+		const isInput = local === "input" && inputValueDesc && inputCheckedDesc;
+		const isTextarea = local === "textarea" && textareaValueDesc && textareaDefaultDesc;
+		const isSelect = local === "select" && selectValueDesc && selectOptionsOf && optionValueOf;
+		const isDetails = local === "details" && detailsOpenDesc;
+		const prevDefaultVal = isInput ? apply(attribute, cur, ["value"]) : null;
+		const prevDefaultChecked = isInput ? apply(hasAttribute, cur, ["checked"]) : false;
+		const liveVal = isInput
+			? apply(inputValueDesc.get, cur, [])
+			: isTextarea
+				? apply(textareaValueDesc.get, cur, [])
+				: isSelect
+					? apply(selectValueDesc.get, cur, [])
+					: null;
+		const liveChecked = isInput ? apply(inputCheckedDesc.get, cur, []) : false;
+		const liveOpen = isDetails ? apply(detailsOpenDesc.get, cur, []) : false;
+		const prevOpenAttr = isDetails ? apply(hasAttribute, cur, ["open"]) : false;
+		syncAttrsSafe(cur, next);
+		if (isInput) {
+			if (apply(attribute, next, ["value"]) === prevDefaultVal && liveVal !== null)
+				apply(inputValueDesc.set, cur, [liveVal]);
+			if (apply(hasAttribute, next, ["checked"]) === prevDefaultChecked)
+				apply(inputCheckedDesc.set, cur, [liveChecked]);
+			return;
+		}
+		if (isTextarea) {
+			const prevText = apply(textareaDefaultDesc.get, cur, []);
+			const nextText = apply(textContentDesc.get, next, []) || "";
+			if (apply(textContentDesc.get, cur, []) !== nextText) apply(textContentDesc.set, cur, [nextText]);
+			if (liveVal !== prevText && liveVal !== null) apply(textareaValueDesc.set, cur, [liveVal]);
+			return;
+		}
+		morphChildrenSafe(cur, next);
+		if (isSelect && liveVal !== null) {
+			const opts = apply(selectOptionsOf, cur, []);
+			const optLen = apply(count, opts, []);
+			for (let i = 0; i < optLen; i++) {
+				if (apply(optionValueOf, apply(item, opts, [i]), []) === liveVal) {
+					apply(selectValueDesc.set, cur, [liveVal]);
+					break;
+				}
+			}
+		}
+		if (isDetails && prevOpenAttr === apply(hasAttribute, next, ["open"])) {
+			apply(detailsOpenDesc.set, cur, [liveOpen]);
+		}
+		if (seenFiles) seenFiles(cur);
+	};
+	const morphChildrenSafe = (curParent, nextParent) => {
+		const keyed = new Map();
+		const existing = [];
+		const curList = apply(childNodesOf, curParent, []);
+		const curLen = apply(count, curList, []);
+		for (let i = 0; i < curLen; i++) {
+			const child = apply(item, curList, [i]);
+			if (isScriptNode(child)) continue;
+			existing[existing.length] = child;
+			const key = keyOfNode(child);
+			if (key && !apply(mapHas, keyed, [key])) apply(mapSet, keyed, [key, child]);
+		}
+		const used = new Set();
+		const ordered = [];
+		let cursor = 0;
+		const nextList = apply(childNodesOf, nextParent, []);
+		const nextLen = apply(count, nextList, []);
+		for (let i = 0; i < nextLen; i++) {
+			const nextChild = apply(item, nextList, [i]);
+			if (isScriptNode(nextChild) || isForbiddenFrame(nextChild)) continue;
+			let match = null;
+			const nextType = apply(nodeType, nextChild, []);
+			const nextName = apply(nodeNameOf, nextChild, []);
+			const nextNs = nextType === 1 ? apply(namespaceOf, nextChild, []) : null;
+			const key = keyOfNode(nextChild);
+			if (key && apply(mapHas, keyed, [key])) {
+				const candidate = apply(mapGet, keyed, [key]);
+				if (
+					!apply(setHas, used, [candidate]) &&
+					apply(nodeType, candidate, []) === nextType &&
+					apply(nodeNameOf, candidate, []) === nextName &&
+					(nextType !== 1 || apply(namespaceOf, candidate, []) === nextNs)
+				) {
+					match = candidate;
+				}
+			}
+			if (!match) {
+				while (cursor < existing.length && apply(setHas, used, [existing[cursor]])) cursor++;
+				if (
+					cursor < existing.length &&
+					apply(nodeType, existing[cursor], []) === nextType &&
+					apply(nodeNameOf, existing[cursor], []) === nextName &&
+					(nextType !== 1 || apply(namespaceOf, existing[cursor], []) === nextNs) &&
+					!keyOfNode(existing[cursor])
+				) {
+					match = existing[cursor];
+					cursor++;
+				}
+			}
+			if (match) {
+				apply(setAdd, used, [match]);
+				if (nextType === 1) {
+					morphElSafe(match, nextChild);
+				} else {
+					const nextVal = apply(nodeValueDesc.get, nextChild, []);
+					if (apply(nodeValueDesc.get, match, []) !== nextVal) apply(nodeValueDesc.set, match, [nextVal]);
+				}
+				ordered[ordered.length] = match;
+			} else {
+				const imported = apply(importNode, document, [nextChild, true]);
+				strip(imported);
+				if (!isForbiddenFrame(imported)) {
+					ordered[ordered.length] = imported;
+					if (seenFiles) seenFiles(imported);
+				}
+			}
+		}
+		for (let i = 0; i < existing.length; i++) {
+			const old = existing[i];
+			if (!apply(setHas, used, [old]) && apply(parentNodeOf, old, []) === curParent) {
+				apply(nativeRemoveChild, curParent, [old]);
+			}
+		}
+		let anchor = apply(firstChildOf, curParent, []);
+		for (let i = 0; i < ordered.length; i++) {
+			const node = ordered[i];
+			while (anchor && isScriptNode(anchor)) anchor = apply(nextSiblingOf, anchor, []);
+			if (anchor === node) {
+				anchor = apply(nextSiblingOf, anchor, []);
+			} else {
+				apply(nativeInsertBefore, curParent, [node, anchor]);
+			}
+		}
+	};
+	const createPatchHandler = (port, handed) => (data) => {
+		const id = data.id;
+		const reply = (ok) => {
+			try {
+				apply(send, port, [{ type: "qorpera-page-patched", id, ok }]);
+			} catch {}
+		};
+		if (typeof id !== "number" || typeof data.html !== "string") {
+			reply(false);
+			return;
+		}
+		try {
+			if (Array.isArray(data.files)) {
+				for (let i = 0; i < data.files.length; i++) {
+					const pair = data.files[i];
+					if (
+						Array.isArray(pair) &&
+						typeof pair[0] === "string" &&
+						pair[1] instanceof BlobOf &&
+						!apply(mapHas, handed, [pair[0]])
+					) {
+						apply(mapSet, handed, [pair[0], makeUrl(pair[1])]);
+					}
+				}
+			}
+			const resolvedHtml = stripMarkupFrames(
+				apply(replaceText, data.html, [TOKEN, (token) => apply(mapGet, handed, [token]) ?? token]),
+			);
+			const nextDoc = apply(parseHtml, new Parser(), [resolvedHtml, "text/html"]);
+			const scrollX = typeof window.scrollX === "number" ? window.scrollX : 0;
+			const scrollY = typeof window.scrollY === "number" ? window.scrollY : 0;
+			const focused = apply(activeElementOf, document, []);
+			const curRoot = apply(documentElementOf, document, []);
+			const nextRoot = apply(documentElementOf, nextDoc, []);
+			if (curRoot && nextRoot) syncAttrsSafe(curRoot, nextRoot);
+			const curHead = apply(headOf, document, []);
+			const nextHead = apply(headOf, nextDoc, []);
+			if (curHead && nextHead) morphChildrenSafe(curHead, nextHead);
+			const curBody = apply(bodyOf, document, []);
+			const nextBody = apply(bodyOf, nextDoc, []);
+			if (curBody && nextBody) {
+				syncAttrsSafe(curBody, nextBody);
+				morphChildrenSafe(curBody, nextBody);
+			}
+			if (titleDesc && titleDesc.set && titleDesc.get) {
+				const nextTitle = apply(titleDesc.get, nextDoc, []);
+				if (apply(titleDesc.get, document, []) !== nextTitle) apply(titleDesc.set, document, [nextTitle]);
+			}
+			if (Array.isArray(data.missing)) {
+				for (let i = 0; i < data.missing.length; i++)
+					if (typeof data.missing[i] === "string")
+						said(`${data.missing[i]} is not in the page's folder, so the page shows without it`);
+			}
+			if (Array.isArray(data.said)) {
+				for (let i = 0; i < data.said.length; i++) if (typeof data.said[i] === "string") said(data.said[i]);
+			}
+			if (Array.isArray(data.keepTokens)) {
+				const keep = new Set();
+				for (let i = 0; i < data.keepTokens.length; i++)
+					if (typeof data.keepTokens[i] === "string") apply(setAdd, keep, [data.keepTokens[i]]);
+				const dropList = [];
+				apply(mapForEach, handed, [
+					(url, token) => {
+						if (!apply(setHas, keep, [token])) dropList[dropList.length] = [token, url];
+					},
+				]);
+				for (let i = 0; i < dropList.length; i++) {
+					apply(mapDelete, handed, [dropList[i][0]]);
+					try {
+						dropUrl(dropList[i][1]);
+					} catch {}
+				}
+			}
+			if (scrollToWin) {
+				try {
+					apply(scrollToWin, window, [scrollX, scrollY]);
+				} catch {}
+			}
+			if (focused && focusEl && apply(isConnectedOf, focused, []) && apply(activeElementOf, document, []) !== focused) {
+				try {
+					apply(focusEl, focused, [{ preventScroll: true }]);
+				} catch {}
+			}
+			reply(true);
+		} catch {
+			reply(false);
+		}
+	};
+
 	addEventListener("message", function take(event) {
 		const data = event.data;
 		if (event.source !== app || !data || data.type !== "qorpera-page" || typeof data.html !== "string") return;
 		removeEventListener("message", take);
 		const port = event.ports && event.ports.length === 1 ? event.ports[0] : null;
 		const base = typeof data.base === "string" ? data.base : "";
-		const live = port ? bridge(port, base) : null;
 		const handed = new Map();
+		const live = port ? bridge(port, base, createPatchHandler(port, handed)) : null;
 		if (Array.isArray(data.files))
 			for (const pair of data.files)
 				if (Array.isArray(pair) && typeof pair[0] === "string" && pair[1] instanceof BlobOf)
-					handed.set(pair[0], makeUrl(pair[1]));
+					apply(mapSet, handed, [pair[0], makeUrl(pair[1])]);
 		const html = stripMarkupFrames(
-			handed.size ? data.html.replace(TOKEN, (token) => handed.get(token) ?? token) : data.html,
+			handed.size ? data.html.replace(TOKEN, (token) => apply(mapGet, handed, [token]) ?? token) : data.html,
 		);
 		if (Array.isArray(data.missing))
 			for (const path of data.missing)
@@ -1072,6 +1373,7 @@
 				]);
 			},
 		]);
+		if (port) apply(send, port, [{ type: "qorpera-page-patch-ready" }]);
 	});
 	app.postMessage({ type: "qorpera-page-ready" }, "*");
 })();

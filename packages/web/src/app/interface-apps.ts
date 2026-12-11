@@ -284,6 +284,7 @@ export type AssembledApp =
 			readonly files: number;
 			readonly bytes: number;
 			readonly scheme?: AppScheme;
+			readonly scriptSignature?: string;
 	  }
 	| { readonly ok: false; readonly reason: "missing" | "not_shown"; readonly message: string };
 
@@ -603,6 +604,7 @@ interface PageRead {
 	readonly missing: readonly string[];
 	readonly said: readonly string[];
 	readonly later: readonly string[];
+	readonly scriptSignature?: string;
 }
 
 export async function assembleApp(
@@ -644,6 +646,7 @@ export async function assembleApp(
 		files: files.count,
 		bytes: files.bytes,
 		...(scheme ? { scheme } : {}),
+		...(read.scriptSignature !== undefined ? { scriptSignature: read.scriptSignature } : {}),
 	};
 }
 
@@ -822,7 +825,30 @@ async function readPage(files: AppFiles, entry: string): Promise<PageRead | null
 				)
 			: null;
 	if (modules && !files.warm) for (const [token, blob] of modules.files) handed.set(token, blob);
-	return { page, inert: parsed, files: handed, missing: [...missing], said: [...(modules?.said ?? [])], later };
+	let scriptSignature: string | undefined;
+	if (!files.warm && page.querySelector("base, frameset, noscript") === null) {
+		const scripts = [...page.querySelectorAll("script")].map((script) => [
+			script.getAttribute("type") ?? "",
+			script.getAttribute("src") ?? "",
+			script.hasAttribute("nomodule") ? "1" : "0",
+			script.hasAttribute("async") ? "1" : "0",
+			script.hasAttribute("defer") ? "1" : "0",
+			script.getAttribute("crossorigin") ?? "",
+			script.getAttribute("integrity") ?? "",
+			script.textContent ?? "",
+		]);
+		const moduleTokens = modules ? [...modules.files.keys()].sort() : [];
+		scriptSignature = JSON.stringify({ scripts, moduleTokens });
+	}
+	return {
+		page,
+		inert: parsed,
+		files: handed,
+		missing: [...missing],
+		said: [...(modules?.said ?? [])],
+		later,
+		...(scriptSignature !== undefined ? { scriptSignature } : {}),
+	};
 }
 
 export class PageFiles {

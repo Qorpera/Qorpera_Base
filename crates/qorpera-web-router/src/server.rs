@@ -18,14 +18,16 @@ use crate::routes::{
     HostScope, ManifestFile, ResolvedHost, RouteTable, SharedRoutes, SiteRecord, StaticResolution,
 };
 use crate::security::{
-    check_cross_site_write, constant_time_eq, extract_client_ip_parts, frame_ancestors_csp,
-    inject_preview_banner, inject_preview_inspector_with_tag, is_content_hashed_preview_asset,
-    is_trusted_peer, parse_cookie, prefers_danish, render_almost_ready_page,
-    render_app_unavailable_page, render_not_found_page, render_not_live_page,
-    render_password_page, render_preview_inspector_script, render_takedown_page,
-    sanitize_next_path, sanitize_redirect_location, sign_preview_cookie, sign_session_cookie,
+    check_cross_site_write, constant_time_eq, extract_client_ip_parts, extract_html_script_blocks,
+    frame_ancestors_csp, inject_preview_banner, inject_preview_inspector_with_tag,
+    is_content_hashed_preview_asset, is_trusted_peer, parse_cookie, prefers_danish,
+    render_almost_ready_page, render_app_unavailable_page, render_not_found_page,
+    render_not_live_page, render_password_page, render_preview_inspector_script,
+    render_takedown_page, rewrite_css_urls_for_preview, sanitize_next_path,
+    sanitize_redirect_location, sign_preview_cookie, sign_session_cookie,
     sign_surface_preview_cookie, verify_preview_cookie, verify_session_cookie,
-    verify_surface_preview_cookie, HSTS_HEADER, INSPECTOR_PATH, SITE_SESSION_COOKIE,
+    verify_surface_preview_cookie, HSTS_HEADER, INSPECTOR_PATH, PREVIEW_BLOB_PREFIX,
+    PREVIEW_SWITCH_PATH, SITE_SESSION_COOKIE,
 };
 use crate::telemetry::AppTelemetryTracker;
 use crate::trace::{
@@ -1719,6 +1721,25 @@ async fn handle_public_inner(
         return preview_inspector_response(&state, &req);
     }
 
+    if let HostScope::PreviewSlot(slot) = scope {
+        if req.uri().path() == PREVIEW_SWITCH_PATH {
+            let host_s = host.to_string();
+            let client_ip_s = client_ip_bucket.to_string();
+            let from_version = preview_version_id.unwrap_or_default();
+            drop(route_table);
+            return handle_preview_switch(
+                state,
+                site,
+                slot,
+                &host_s,
+                &client_ip_s,
+                &from_version,
+                req,
+            )
+            .await;
+        }
+    }
+
     let preview_mode = match scope {
         HostScope::NextHost => PreviewMode::NextBanner,
         HostScope::PreviewSlot(_) => PreviewMode::SurfaceInspector,
@@ -1739,6 +1760,54 @@ async fn handle_public_inner(
         return res;
     };
     let deployment = chosen.deployment;
+
+    if matches!(scope, HostScope::PreviewSlot(_)) {
+        if let Some(sha256) = req.uri().path().strip_prefix(PREVIEW_BLOB_PREFIX) {
+            if !is_valid_sha256(sha256) {
+                return html_response(StatusCode::NOT_FOUND, render_not_found_page(), true);
+            }
+            let Some(resolved_path) = route_table
+                .preview_blob_path_for(&deployment.id, sha256)
+                .map(str::to_string)
+            else {
+                return html_response(StatusCode::NOT_FOUND, render_not_found_page(), true);
+            };
+            let Some(file) = deployment.manifest.files.get(&resolved_path) else {
+                return html_response(StatusCode::NOT_FOUND, render_not_found_page(), true);
+            };
+            if file.content_type.starts_with("text/html") {
+                return html_response(StatusCode::NOT_FOUND, render_not_found_page(), true);
+            }
+            let ct_hdr = route_table.content_type_header(&file.content_type);
+            let etag_hdr = route_table.etag_header(&file.sha256);
+            let custom_headers = route_table.compiled_headers_for(&deployment.id);
+            drop(route_table);
+            if let Some(version_id) = chosen.db_version_id {
+                if matches!(*req.method(), Method::GET | Method::HEAD)
+                    && !ensure_db_blob(&state, &site.id, version_id, &resolved_path, file).await
+                {
+                    return text_response(StatusCode::SERVICE_UNAVAILABLE, "blob unavailable");
+                }
+            }
+            return serve_static_file(
+                &state.blobs,
+                &state.inspector_asset,
+                &state.preview_html_cache,
+                custom_headers.as_deref(),
+                &resolved_path,
+                file,
+                ct_hdr,
+                etag_hdr,
+                200,
+                false,
+                PreviewMode::SurfaceBlob,
+                frame_ancestors,
+                &site.slug,
+                &req,
+            )
+            .await;
+        }
+    }
 
     if is_reserved_platform_path(req.uri().path()) {
         return html_response(StatusCode::NOT_FOUND, render_not_found_page(), true);
@@ -2485,6 +2554,796 @@ async fn handle_member_pass(
     res
 }
 
+const MAX_PREVIEW_SWITCH_HTML_BYTES: usize = 512 * 1024;
+const MAX_PREVIEW_SWITCH_CSS_INLINE_FILE_BYTES: usize = 128 * 1024;
+const MAX_PREVIEW_SWITCH_CSS_INLINE_TOTAL_BYTES: usize = 256 * 1024;
+const MAX_PREVIEW_SWITCH_ASSETS: usize = 512;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PreviewSwitchRequest {
+    pass: String,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    current_path: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PreviewSwitchCssPatch {
+    path: String,
+    sha256: String,
+    url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PreviewSwitchResponse {
+    mode: &'static str,
+    from_version: String,
+    to_version: String,
+    next_path: String,
+    server_ms: u64,
+    changed_files: usize,
+    total_files: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    html: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    css: Vec<PreviewSwitchCssPatch>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    assets: HashMap<String, String>,
+}
+
+fn is_preview_js_file(path: &str, file: &ManifestFile) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".js")
+        || lower.ends_with(".mjs")
+        || lower.ends_with(".cjs")
+        || lower.ends_with(".wasm")
+        || file.content_type.contains("javascript")
+        || file.content_type.contains("wasm")
+}
+
+fn is_preview_css_file(path: &str, file: &ManifestFile) -> bool {
+    path.to_ascii_lowercase().ends_with(".css") || file.content_type.starts_with("text/css")
+}
+
+fn is_preview_html_file(path: &str, file: &ManifestFile) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".html") || lower.ends_with(".htm") || file.content_type.starts_with("text/html")
+}
+
+fn strip_path_query_hash(path: &str) -> &str {
+    let without_hash = path.split('#').next().unwrap_or(path);
+    without_hash.split('?').next().unwrap_or(without_hash)
+}
+
+fn redirects_equal(a: &[crate::routes::RedirectRule], b: &[crate::routes::RedirectRule]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .all(|(x, y)| x.from == y.from && x.to == y.to && x.status == y.status)
+}
+
+fn headers_equal(a: &[crate::routes::HeaderRule], b: &[crate::routes::HeaderRule]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .all(|(x, y)| x.path_prefix == y.path_prefix && x.headers == y.headers)
+}
+
+struct PreviewBlobTarget {
+    path: String,
+    file: ManifestFile,
+    blob_url: Option<String>,
+}
+
+enum PreviewSwitchPlan {
+    Noop {
+        changed_files: usize,
+        total_files: usize,
+    },
+    Reload {
+        changed_files: usize,
+        total_files: usize,
+        warm_sha256: Option<String>,
+        warm_bytes: usize,
+    },
+    Css {
+        changed_files: usize,
+        total_files: usize,
+        to_db_version: Option<String>,
+        css_targets: Vec<PreviewBlobTarget>,
+        to_blob_by_path: HashMap<String, String>,
+    },
+    Dom {
+        changed_files: usize,
+        total_files: usize,
+        from_db_version: Option<String>,
+        to_db_version: Option<String>,
+        from_html: (String, ManifestFile),
+        to_html: (String, ManifestFile),
+        css_targets: Vec<PreviewBlobTarget>,
+        to_blob_by_path: HashMap<String, String>,
+        assets: HashMap<String, String>,
+    },
+}
+
+fn plan_preview_switch(
+    route_table: &RouteTable,
+    site: &SiteRecord,
+    slot: u8,
+    from_version_id: &str,
+    to_version_id: &str,
+    next_path: &str,
+    current_path: &str,
+) -> PreviewSwitchPlan {
+    let scope = HostScope::PreviewSlot(slot);
+    let Some(to_chosen) = site.deployment_for(scope, Some(to_version_id)) else {
+        return PreviewSwitchPlan::Reload {
+            changed_files: 0,
+            total_files: 0,
+            warm_sha256: None,
+            warm_bytes: 0,
+        };
+    };
+    let to_dep = to_chosen.deployment;
+    let total_files = to_dep.manifest.files.len();
+    let target_clean = strip_path_query_hash(next_path);
+    let current_clean = strip_path_query_hash(current_path);
+    let warm_candidate = if to_dep.kind == DeploymentKind::Static {
+        match resolve_static_path(&to_dep.manifest, target_clean) {
+            StaticResolution::File { file, .. } | StaticResolution::SpaFallback { file, .. }
+                if file.content_type.starts_with("text/html") =>
+            {
+                Some((file.sha256.clone(), file.bytes))
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let reload_with = |changed_files: usize| PreviewSwitchPlan::Reload {
+        changed_files,
+        total_files,
+        warm_sha256: warm_candidate.as_ref().map(|(s, _)| s.clone()),
+        warm_bytes: warm_candidate.as_ref().map_or(0, |(_, b)| *b),
+    };
+
+    let Some(from_chosen) = site.deployment_for(scope, Some(from_version_id)) else {
+        return reload_with(total_files);
+    };
+    let from_dep = from_chosen.deployment;
+    if from_dep.kind != DeploymentKind::Static || to_dep.kind != DeploymentKind::Static {
+        return reload_with(0);
+    }
+    if target_clean != current_clean {
+        return reload_with(0);
+    }
+    if from_dep.id == to_dep.id {
+        return PreviewSwitchPlan::Noop {
+            changed_files: 0,
+            total_files,
+        };
+    }
+    if !redirects_equal(&from_dep.manifest.redirects, &to_dep.manifest.redirects)
+        || !headers_equal(&from_dep.manifest.headers, &to_dep.manifest.headers)
+        || from_dep.manifest.spa_fallback != to_dep.manifest.spa_fallback
+    {
+        return reload_with(0);
+    }
+
+    let mut changed_files = 0usize;
+    let mut js_changed = false;
+    let mut css_removed = false;
+    let mut non_css_other_changed = false;
+    let mut changed_css_paths: Vec<String> = Vec::new();
+    let mut changed_asset_paths: Vec<String> = Vec::new();
+
+    for (path, to_file) in &to_dep.manifest.files {
+        let same = from_dep
+            .manifest
+            .files
+            .get(path)
+            .is_some_and(|f| f.sha256 == to_file.sha256 && f.content_type == to_file.content_type);
+        if same {
+            continue;
+        }
+        changed_files += 1;
+        if is_preview_js_file(path, to_file) {
+            js_changed = true;
+        } else if is_preview_css_file(path, to_file) {
+            changed_css_paths.push(path.clone());
+        } else if !is_preview_html_file(path, to_file) {
+            non_css_other_changed = true;
+            changed_asset_paths.push(path.clone());
+        }
+    }
+    for (path, from_file) in &from_dep.manifest.files {
+        if to_dep.manifest.files.contains_key(path) {
+            continue;
+        }
+        changed_files += 1;
+        if is_preview_js_file(path, from_file) {
+            js_changed = true;
+        } else if is_preview_css_file(path, from_file) {
+            css_removed = true;
+        } else if !is_preview_html_file(path, from_file) {
+            non_css_other_changed = true;
+        }
+    }
+
+    if changed_files == 0 {
+        return PreviewSwitchPlan::Noop {
+            changed_files: 0,
+            total_files,
+        };
+    }
+    if js_changed || css_removed {
+        return reload_with(changed_files);
+    }
+
+    let (from_html_path, from_html_file) = match resolve_static_path(&from_dep.manifest, target_clean) {
+        StaticResolution::File {
+            path,
+            file,
+            status: 200,
+        }
+        | StaticResolution::SpaFallback { path, file }
+            if file.content_type.starts_with("text/html") =>
+        {
+            (path.into_owned(), file.clone())
+        }
+        _ => return reload_with(changed_files),
+    };
+    let (to_html_path, to_html_file) = match resolve_static_path(&to_dep.manifest, target_clean) {
+        StaticResolution::File {
+            path,
+            file,
+            status: 200,
+        }
+        | StaticResolution::SpaFallback { path, file }
+            if file.content_type.starts_with("text/html") =>
+        {
+            (path.into_owned(), file.clone())
+        }
+        _ => return reload_with(changed_files),
+    };
+
+    changed_css_paths.sort();
+    let to_blob_by_path: HashMap<String, String> = to_dep
+        .manifest
+        .files
+        .iter()
+        .filter_map(|(path, file)| {
+            route_table
+                .preview_blob_path_for(&to_dep.id, &file.sha256)
+                .map(|_| (path.clone(), file.sha256.clone()))
+        })
+        .collect();
+
+    let css_targets: Vec<PreviewBlobTarget> = changed_css_paths
+        .iter()
+        .filter_map(|path| {
+            let file = to_dep.manifest.files.get(path)?.clone();
+            let blob_url = route_table
+                .preview_blob_path_for(&to_dep.id, &file.sha256)
+                .map(|_| format!("{PREVIEW_BLOB_PREFIX}{}", file.sha256));
+            Some(PreviewBlobTarget {
+                path: path.clone(),
+                file,
+                blob_url,
+            })
+        })
+        .collect();
+
+    if from_html_file.sha256 == to_html_file.sha256 && !non_css_other_changed {
+        if css_targets.is_empty() {
+            return PreviewSwitchPlan::Noop {
+                changed_files,
+                total_files,
+            };
+        }
+        return PreviewSwitchPlan::Css {
+            changed_files,
+            total_files,
+            to_db_version: to_chosen.db_version_id.map(str::to_string),
+            css_targets,
+            to_blob_by_path,
+        };
+    }
+
+    if from_html_file.bytes > MAX_PREVIEW_SWITCH_HTML_BYTES
+        || to_html_file.bytes > MAX_PREVIEW_SWITCH_HTML_BYTES
+    {
+        return reload_with(changed_files);
+    }
+
+    let mut assets: HashMap<String, String> = HashMap::new();
+    changed_asset_paths.sort();
+    for path in &changed_asset_paths {
+        if assets.len() >= MAX_PREVIEW_SWITCH_ASSETS {
+            break;
+        }
+        if let Some(sha) = to_blob_by_path.get(path) {
+            assets.insert(format!("/{path}"), format!("{PREVIEW_BLOB_PREFIX}{sha}"));
+        }
+    }
+    let mut extra_paths: Vec<&String> = to_dep
+        .manifest
+        .files
+        .iter()
+        .filter(|(path, file)| {
+            !is_preview_html_file(path, file)
+                && !is_preview_js_file(path, file)
+                && !is_content_hashed_preview_asset(path)
+                && to_blob_by_path.contains_key(*path)
+        })
+        .map(|(path, _)| path)
+        .collect();
+    extra_paths.sort();
+    for path in extra_paths {
+        if assets.len() >= MAX_PREVIEW_SWITCH_ASSETS {
+            break;
+        }
+        if let Some(sha) = to_blob_by_path.get(path) {
+            assets
+                .entry(format!("/{path}"))
+                .or_insert_with(|| format!("{PREVIEW_BLOB_PREFIX}{sha}"));
+        }
+    }
+
+    PreviewSwitchPlan::Dom {
+        changed_files,
+        total_files,
+        from_db_version: from_chosen.db_version_id.map(str::to_string),
+        to_db_version: to_chosen.db_version_id.map(str::to_string),
+        from_html: (from_html_path, from_html_file),
+        to_html: (to_html_path, to_html_file),
+        css_targets,
+        to_blob_by_path,
+        assets,
+    }
+}
+
+async fn load_preview_css_patches(
+    state: &RouterState,
+    site_id: &str,
+    to_db_version: Option<&str>,
+    css_targets: Vec<PreviewBlobTarget>,
+    to_blob_by_path: &HashMap<String, String>,
+) -> Option<Vec<PreviewSwitchCssPatch>> {
+    let mut patches = Vec::with_capacity(css_targets.len());
+    let mut total_inline = 0usize;
+    for target in css_targets {
+        let Some(url) = target.blob_url else {
+            return None;
+        };
+        let mut content = None;
+        if target.file.bytes <= MAX_PREVIEW_SWITCH_CSS_INLINE_FILE_BYTES
+            && total_inline + target.file.bytes <= MAX_PREVIEW_SWITCH_CSS_INLINE_TOTAL_BYTES
+        {
+            if let Some(ver) = to_db_version {
+                if !ensure_db_blob(state, site_id, ver, &target.path, &target.file).await {
+                    return None;
+                }
+            }
+            if let Ok(payload) = state
+                .blobs
+                .get_encoded(&target.file.sha256, AcceptedEncodings::IDENTITY)
+                .await
+            {
+                if let Ok(text) = std::str::from_utf8(&payload.bytes) {
+                    if let Some(rewritten) =
+                        rewrite_css_urls_for_preview(text, &target.path, |p| to_blob_by_path.get(p).map(String::as_str))
+                    {
+                        total_inline += rewritten.len();
+                        content = Some(rewritten);
+                    }
+                }
+            }
+        }
+        patches.push(PreviewSwitchCssPatch {
+            path: target.path,
+            sha256: target.file.sha256,
+            url,
+            content,
+        });
+    }
+    Some(patches)
+}
+
+fn spawn_warm_preview_html(state: &RouterState, sha256: String, bytes: usize) {
+    if bytes > PREVIEW_HTML_CACHE_ENTRY_MAX_BYTES {
+        return;
+    }
+    if !matches!(
+        state
+            .preview_html_cache
+            .lookup(&sha256, ContentEncoding::Brotli),
+        PreviewCacheLookup::Miss
+    ) {
+        return;
+    }
+    let blobs = Arc::clone(&state.blobs);
+    let cache = Arc::clone(&state.preview_html_cache);
+    let inject_tag = state.inspector_asset.inject_tag.clone();
+    tokio::spawn(async move {
+        let Ok(payload) = blobs.get_encoded(&sha256, AcceptedEncodings::IDENTITY).await else {
+            return;
+        };
+        let transformed = Bytes::from(inject_preview_inspector_with_tag(&payload.bytes, &inject_tag));
+        cache.put(&sha256, ContentEncoding::Identity, Some(transformed.clone()));
+        let compressed = tokio::task::spawn_blocking(move || {
+            compress_bytes_for_encoding(&transformed, ContentEncoding::Brotli)
+        })
+        .await
+        .ok()
+        .flatten();
+        cache.put(&sha256, ContentEncoding::Brotli, compressed);
+    });
+}
+
+async fn handle_preview_switch(
+    state: Arc<RouterState>,
+    site: Arc<SiteRecord>,
+    slot: u8,
+    host: &str,
+    client_ip: &str,
+    from_version_id: &str,
+    req: Request<Incoming>,
+) -> Response<BoxBody> {
+    let started = Instant::now();
+    if *req.method() != Method::POST {
+        return Response::builder()
+            .status(StatusCode::METHOD_NOT_ALLOWED)
+            .header("allow", "POST")
+            .header("cache-control", "no-store, no-transform")
+            .body(full_body(Bytes::new()))
+            .unwrap();
+    }
+    let expected_origin = format!("https://{host}");
+    let origin_ok = req
+        .headers()
+        .get("origin")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|sent| sent.trim().eq_ignore_ascii_case(&expected_origin));
+    if !origin_ok {
+        return text_response(StatusCode::FORBIDDEN, "cross-origin preview switch refused");
+    }
+
+    let limit_key = format!("member|{}|{client_ip}", site.id);
+    let decision = state.member_limiter.check(&limit_key);
+    if !decision.allowed {
+        return Response::builder()
+            .status(StatusCode::TOO_MANY_REQUESTS)
+            .header("retry-after", decision.retry_after_secs.to_string())
+            .header("cache-control", "no-store, no-transform")
+            .body(full_body("Too many attempts"))
+            .unwrap();
+    }
+
+    let accepted = req
+        .headers()
+        .get("accept-encoding")
+        .and_then(|v| v.to_str().ok())
+        .map_or(AcceptedEncodings::IDENTITY, AcceptedEncodings::from_header);
+    let Some(backend) = state.auth_backend.as_ref() else {
+        return text_response(StatusCode::UNAUTHORIZED, "unauthorized");
+    };
+    let body_bytes = match read_limited_body(
+        req.into_body(),
+        MAX_FORM_BODY_BYTES,
+        state.body_read_timeout,
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(BodyReadError::TooLarge) => {
+            return text_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
+        }
+        Err(BodyReadError::Timeout) => {
+            return text_response(StatusCode::REQUEST_TIMEOUT, "body timeout");
+        }
+        Err(BodyReadError::Failed) => {
+            return text_response(StatusCode::BAD_REQUEST, "invalid request body");
+        }
+    };
+    let Ok(parsed) = serde_json::from_slice::<PreviewSwitchRequest>(&body_bytes) else {
+        return text_response(StatusCode::BAD_REQUEST, "invalid preview switch payload");
+    };
+    if parsed.pass.is_empty() {
+        return text_response(StatusCode::UNAUTHORIZED, "missing pass");
+    }
+    let next_path = sanitize_next_path(parsed.path.as_deref().unwrap_or("/"));
+    let current_path = sanitize_next_path(parsed.current_path.as_deref().unwrap_or("/"));
+
+    let Some(redeemed) = backend.redeem_member_pass(host.to_string(), parsed.pass).await else {
+        return text_response(StatusCode::UNAUTHORIZED, "invalid pass");
+    };
+    if redeemed.site_id != site.id {
+        return text_response(StatusCode::UNAUTHORIZED, "invalid pass");
+    }
+    let Some(to_version_id) = redeemed.version_id.as_deref().filter(|v| !v.is_empty()) else {
+        return text_response(StatusCode::UNAUTHORIZED, "invalid pass");
+    };
+
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let token = sign_surface_preview_cookie(
+        &state.cookie_secret,
+        &redeemed.site_id,
+        slot,
+        to_version_id,
+        redeemed.password_version,
+        now_unix + redeemed.max_age,
+    );
+    let set_cookie = format!(
+        "{SITE_SESSION_COOKIE}={token}; Path=/; Max-Age={}; HttpOnly; Secure; SameSite=None; Partitioned",
+        redeemed.max_age
+    );
+
+    let plan = {
+        let route_table = state.routes.load();
+        let latest_site = route_table
+            .site_by_id(&site.id)
+            .unwrap_or_else(|| Arc::clone(&site));
+        plan_preview_switch(
+            &route_table,
+            &latest_site,
+            slot,
+            from_version_id,
+            to_version_id,
+            &next_path,
+            &current_path,
+        )
+    };
+
+    let response_payload = match plan {
+        PreviewSwitchPlan::Noop {
+            changed_files,
+            total_files,
+        } => PreviewSwitchResponse {
+            mode: "noop",
+            from_version: from_version_id.to_string(),
+            to_version: to_version_id.to_string(),
+            next_path: next_path.clone(),
+            server_ms: started.elapsed().as_millis() as u64,
+            changed_files,
+            total_files,
+            html: None,
+            css: Vec::new(),
+            assets: HashMap::new(),
+        },
+        PreviewSwitchPlan::Reload {
+            changed_files,
+            total_files,
+            warm_sha256,
+            warm_bytes,
+        } => {
+            if let Some(sha) = warm_sha256 {
+                spawn_warm_preview_html(&state, sha, warm_bytes);
+            }
+            PreviewSwitchResponse {
+                mode: "reload",
+                from_version: from_version_id.to_string(),
+                to_version: to_version_id.to_string(),
+                next_path: next_path.clone(),
+                server_ms: started.elapsed().as_millis() as u64,
+                changed_files,
+                total_files,
+                html: None,
+                css: Vec::new(),
+                assets: HashMap::new(),
+            }
+        }
+        PreviewSwitchPlan::Css {
+            changed_files,
+            total_files,
+            to_db_version,
+            css_targets,
+            to_blob_by_path,
+        } => match load_preview_css_patches(
+            &state,
+            &site.id,
+            to_db_version.as_deref(),
+            css_targets,
+            &to_blob_by_path,
+        )
+        .await
+        {
+            Some(css) => PreviewSwitchResponse {
+                mode: "css",
+                from_version: from_version_id.to_string(),
+                to_version: to_version_id.to_string(),
+                next_path: next_path.clone(),
+                server_ms: started.elapsed().as_millis() as u64,
+                changed_files,
+                total_files,
+                html: None,
+                css,
+                assets: HashMap::new(),
+            },
+            None => PreviewSwitchResponse {
+                mode: "reload",
+                from_version: from_version_id.to_string(),
+                to_version: to_version_id.to_string(),
+                next_path: next_path.clone(),
+                server_ms: started.elapsed().as_millis() as u64,
+                changed_files,
+                total_files,
+                html: None,
+                css: Vec::new(),
+                assets: HashMap::new(),
+            },
+        },
+        PreviewSwitchPlan::Dom {
+            changed_files,
+            total_files,
+            from_db_version,
+            to_db_version,
+            from_html,
+            to_html,
+            css_targets,
+            to_blob_by_path,
+            assets,
+        } => {
+            let mut can_dom = true;
+            if let Some(ver) = from_db_version.as_deref() {
+                if !ensure_db_blob(&state, &site.id, ver, &from_html.0, &from_html.1).await {
+                    can_dom = false;
+                }
+            }
+            if can_dom {
+                if let Some(ver) = to_db_version.as_deref() {
+                    if !ensure_db_blob(&state, &site.id, ver, &to_html.0, &to_html.1).await {
+                        can_dom = false;
+                    }
+                }
+            }
+            let dom_ready = if can_dom {
+                let from_res = state
+                    .blobs
+                    .get_encoded(&from_html.1.sha256, AcceptedEncodings::IDENTITY)
+                    .await;
+                let to_res = state
+                    .blobs
+                    .get_encoded(&to_html.1.sha256, AcceptedEncodings::IDENTITY)
+                    .await;
+                match (from_res, to_res) {
+                    (Ok(from_blob), Ok(to_blob)) => {
+                        match (
+                            std::str::from_utf8(&from_blob.bytes),
+                            std::str::from_utf8(&to_blob.bytes),
+                        ) {
+                            (Ok(from_str), Ok(to_str)) => {
+                                let from_scripts = extract_html_script_blocks(from_str);
+                                let to_scripts = extract_html_script_blocks(to_str);
+                                if let (Some(a), Some(b)) = (from_scripts, to_scripts) {
+                                    if a == b {
+                                        Some(to_str.to_string())
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let css_loaded = if dom_ready.is_some() {
+                load_preview_css_patches(
+                    &state,
+                    &site.id,
+                    to_db_version.as_deref(),
+                    css_targets,
+                    &to_blob_by_path,
+                )
+                .await
+            } else {
+                None
+            };
+            match (dom_ready, css_loaded) {
+                (Some(html), Some(css)) => PreviewSwitchResponse {
+                    mode: "dom",
+                    from_version: from_version_id.to_string(),
+                    to_version: to_version_id.to_string(),
+                    next_path: next_path.clone(),
+                    server_ms: started.elapsed().as_millis() as u64,
+                    changed_files,
+                    total_files,
+                    html: Some(html),
+                    css,
+                    assets,
+                },
+                _ => {
+                    spawn_warm_preview_html(&state, to_html.1.sha256, to_html.1.bytes);
+                    PreviewSwitchResponse {
+                        mode: "reload",
+                        from_version: from_version_id.to_string(),
+                        to_version: to_version_id.to_string(),
+                        next_path: next_path.clone(),
+                        server_ms: started.elapsed().as_millis() as u64,
+                        changed_files,
+                        total_files,
+                        html: None,
+                        css: Vec::new(),
+                        assets: HashMap::new(),
+                    }
+                }
+            }
+        }
+    };
+
+    let raw_json = Bytes::from(serde_json::to_vec(&response_payload).unwrap_or_default());
+    let (body_bytes, encoding) = if raw_json.len() >= 1024 {
+        let preferred_enc = accepted
+            .ranked_sidecars()
+            .into_iter()
+            .flatten()
+            .next()
+            .map_or(ContentEncoding::Identity, |(enc, _)| enc);
+        if preferred_enc != ContentEncoding::Identity {
+            let compressed = if raw_json.len() >= 16 * 1024 {
+                let raw_clone = raw_json.clone();
+                tokio::task::spawn_blocking(move || {
+                    compress_bytes_for_encoding(&raw_clone, preferred_enc)
+                })
+                .await
+                .ok()
+                .flatten()
+            } else {
+                compress_bytes_for_encoding(&raw_json, preferred_enc)
+            };
+            if let Some(comp) = compressed {
+                (comp, preferred_enc.header_value())
+            } else {
+                (raw_json, None)
+            }
+        } else {
+            (raw_json, None)
+        }
+    } else {
+        (raw_json, None)
+    };
+
+    let len = body_bytes.len();
+    let mut res = Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "application/json; charset=utf-8")
+        .header("content-length", len.to_string())
+        .header("cache-control", "no-store, no-transform")
+        .header("vary", "Accept-Encoding")
+        .header("strict-transport-security", HSTS_HEADER)
+        .header("x-content-type-options", "nosniff")
+        .header("x-robots-tag", "noindex, nofollow, noarchive")
+        .header("cross-origin-resource-policy", "same-origin")
+        .header("set-cookie", set_cookie)
+        .body(full_body(body_bytes))
+        .unwrap();
+    if let Some(enc) = encoding {
+        res.headers_mut().insert(
+            HeaderName::from_static("content-encoding"),
+            HeaderValue::from_static(enc),
+        );
+    }
+    res.headers_mut().insert(
+        HeaderName::from_static("content-security-policy"),
+        state.frame_ancestors_header.clone(),
+    );
+    res
+}
+
 async fn handle_unlock(
     state: Arc<RouterState>,
     site: &crate::routes::SiteRecord,
@@ -2626,6 +3485,7 @@ enum PreviewMode {
     None,
     NextBanner,
     SurfaceInspector,
+    SurfaceBlob,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2655,7 +3515,7 @@ async fn serve_static_file(
     }
 
     let is_html = file.content_type.starts_with("text/html");
-    let transforms_html = is_html && preview_mode != PreviewMode::None;
+    let transforms_html = is_html && matches!(preview_mode, PreviewMode::NextBanner | PreviewMode::SurfaceInspector);
     let is_surface_inspector_html = is_html && preview_mode == PreviewMode::SurfaceInspector;
     let effective_etag = if is_surface_inspector_html {
         HeaderValue::from_str(&format!("\"{}-si-{}\"", file.sha256, inspector_asset.version)).ok()
@@ -2889,7 +3749,7 @@ async fn serve_static_file(
             PreviewMode::SurfaceInspector => {
                 Bytes::from(inject_preview_inspector_with_tag(&payload.bytes, &inspector_asset.inject_tag))
             }
-            PreviewMode::None => payload.bytes,
+            PreviewMode::None | PreviewMode::SurfaceBlob => payload.bytes,
         };
         let len = final_bytes.len();
         let body = if *req.method() == Method::HEAD {
@@ -2983,10 +3843,11 @@ fn build_static_response(
     body: BoxBody,
 ) -> Response<BoxBody> {
     let cache_control = if !is_public {
-        if preview_mode == PreviewMode::SurfaceInspector
-            && !is_html
-            && file.immutable
-            && is_content_hashed_preview_asset(resolved_path)
+        if preview_mode == PreviewMode::SurfaceBlob
+            || (preview_mode == PreviewMode::SurfaceInspector
+                && !is_html
+                && file.immutable
+                && is_content_hashed_preview_asset(resolved_path))
         {
             "private, max-age=31536000, immutable"
         } else {
@@ -3056,7 +3917,7 @@ fn build_static_response(
         apply_compiled_custom_headers(rules, resolved_path, is_public, headers);
     }
     if let Some(csp) = frame_ancestors {
-        if preview_mode == PreviewMode::SurfaceInspector {
+        if matches!(preview_mode, PreviewMode::SurfaceInspector | PreviewMode::SurfaceBlob) {
             headers.remove(HeaderName::from_static("x-frame-options"));
             headers.insert(HeaderName::from_static("content-security-policy"), csp.clone());
         } else {

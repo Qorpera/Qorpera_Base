@@ -8,6 +8,8 @@ pub const SITE_SESSION_COOKIE: &str = "__Host-qorpera_site";
 pub const CLIENT_IP_HEADER: &str = "x-qorpera-client-ip";
 pub const HSTS_HEADER: &str = "max-age=31536000";
 pub const INSPECTOR_PATH: &str = "/__qorpera/inspector.js";
+pub const PREVIEW_BLOB_PREFIX: &str = "/__qorpera/b/";
+pub const PREVIEW_SWITCH_PATH: &str = "/__qorpera/preview/switch";
 
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
@@ -515,6 +517,384 @@ pub fn is_content_hashed_preview_asset(path: &str) -> bool {
     has_digit && ((all_hex && (has_lower || has_upper)) || (has_lower && has_upper))
 }
 
+fn ascii_eq_ignore_case(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.eq_ignore_ascii_case(y))
+}
+
+fn find_ascii_ignore_case(haystack: &[u8], needle: &[u8], start: usize) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < start + needle.len() {
+        return None;
+    }
+    let last = haystack.len() - needle.len();
+    for i in start..=last {
+        if ascii_eq_ignore_case(&haystack[i..i + needle.len()], needle) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn past_html_comment(bytes: &[u8], open: usize) -> usize {
+    let mut i = open + 4;
+    if i >= bytes.len() {
+        return bytes.len();
+    }
+    if bytes[i] == b'>' {
+        return i + 1;
+    }
+    let mut state = 0u8;
+    if bytes[i] == b'-' {
+        i += 1;
+        if i >= bytes.len() {
+            return bytes.len();
+        }
+        if bytes[i] == b'>' {
+            return i + 1;
+        }
+        if bytes[i] == b'-' {
+            i += 1;
+            state = 2;
+        }
+    }
+    while i < bytes.len() {
+        let ch = bytes[i];
+        i += 1;
+        match state {
+            0 => {
+                if ch == b'-' {
+                    state = 1;
+                }
+            }
+            1 => {
+                state = if ch == b'-' { 2 } else { 0 };
+            }
+            2 => {
+                if ch == b'>' {
+                    return i;
+                }
+                if ch == b'!' {
+                    state = 3;
+                } else if ch != b'-' {
+                    state = 0;
+                }
+            }
+            _ => {
+                if ch == b'>' {
+                    return i;
+                }
+                state = if ch == b'-' { 1 } else { 0 };
+            }
+        }
+    }
+    bytes.len()
+}
+
+fn scan_html_tag_end(bytes: &[u8], mut i: usize) -> (Option<usize>, bool) {
+    let mut has_shadow_root_attr = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'>' {
+            return (Some(i + 1), has_shadow_root_attr);
+        }
+        if b.is_ascii_whitespace() || b == b'/' {
+            i += 1;
+            continue;
+        }
+        let attr_start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && !matches!(bytes[i], b'=' | b'>' | b'/') {
+            i += 1;
+        }
+        let attr_name = &bytes[attr_start..i];
+        if ascii_eq_ignore_case(attr_name, b"shadowrootmode") || ascii_eq_ignore_case(attr_name, b"shadowroot") {
+            has_shadow_root_attr = true;
+        }
+        let mut eq = i;
+        while eq < bytes.len() && bytes[eq].is_ascii_whitespace() {
+            eq += 1;
+        }
+        if eq < bytes.len() && bytes[eq] == b'=' {
+            i = eq + 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && matches!(bytes[i], b'"' | b'\'') {
+                let quote = bytes[i];
+                i += 1;
+                while i < bytes.len() && bytes[i] != quote {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+            } else {
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                    i += 1;
+                }
+            }
+        }
+    }
+    (None, has_shadow_root_attr)
+}
+
+fn find_raw_text_close(bytes: &[u8], tag: &[u8], mut from: usize) -> Option<usize> {
+    let close_prefix = [b'<', b'/'];
+    while from + 2 + tag.len() <= bytes.len() {
+        let Some(pos) = find_ascii_ignore_case(bytes, &close_prefix, from) else {
+            return None;
+        };
+        let name_start = pos + 2;
+        let name_end = name_start + tag.len();
+        if name_end <= bytes.len()
+            && ascii_eq_ignore_case(&bytes[name_start..name_end], tag)
+            && (name_end == bytes.len()
+                || bytes[name_end].is_ascii_whitespace()
+                || matches!(bytes[name_end], b'>' | b'/'))
+        {
+            let mut end = name_end;
+            while end < bytes.len() && bytes[end] != b'>' {
+                end += 1;
+            }
+            if end < bytes.len() {
+                return Some(end + 1);
+            }
+            return None;
+        }
+        from = pos + 2;
+    }
+    None
+}
+
+pub fn extract_html_script_blocks(html: &str) -> Option<Vec<String>> {
+    let bytes = html.as_bytes();
+    let mut scripts = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if bytes.len() >= i + 4 && &bytes[i..i + 4] == b"<!--" {
+            i = past_html_comment(bytes, i);
+            continue;
+        }
+        let next = bytes.get(i + 1).copied().unwrap_or(0);
+        if next == b'!' || next == b'?' {
+            let mut end = i + 2;
+            while end < bytes.len() && bytes[end] != b'>' {
+                end += 1;
+            }
+            i = (end + 1).min(bytes.len());
+            continue;
+        }
+        let closing = next == b'/';
+        let name_start = if closing { i + 2 } else { i + 1 };
+        if name_start >= bytes.len() || !bytes[name_start].is_ascii_alphabetic() {
+            i += 1;
+            continue;
+        }
+        let mut name_end = name_start + 1;
+        while name_end < bytes.len()
+            && !bytes[name_end].is_ascii_whitespace()
+            && !matches!(bytes[name_end], b'>' | b'/')
+        {
+            name_end += 1;
+        }
+        let tag = &bytes[name_start..name_end];
+        let (Some(tag_end), has_shadow) = scan_html_tag_end(bytes, name_end) else {
+            return None;
+        };
+        if !closing {
+            if has_shadow
+                || ascii_eq_ignore_case(tag, b"base")
+                || ascii_eq_ignore_case(tag, b"frameset")
+                || ascii_eq_ignore_case(tag, b"noscript")
+            {
+                return None;
+            }
+            if ascii_eq_ignore_case(tag, b"script") {
+                let close_end = find_raw_text_close(bytes, b"script", tag_end)?;
+                scripts.push(html[i..close_end].trim().to_string());
+                i = close_end;
+                continue;
+            }
+            if ascii_eq_ignore_case(tag, b"style")
+                || ascii_eq_ignore_case(tag, b"textarea")
+                || ascii_eq_ignore_case(tag, b"title")
+                || ascii_eq_ignore_case(tag, b"xmp")
+                || ascii_eq_ignore_case(tag, b"noframes")
+                || ascii_eq_ignore_case(tag, b"noembed")
+                || ascii_eq_ignore_case(tag, b"iframe")
+            {
+                i = find_raw_text_close(bytes, tag, tag_end).unwrap_or(bytes.len());
+                continue;
+            }
+        }
+        i = tag_end;
+    }
+    Some(scripts)
+}
+
+fn resolve_manifest_rel_path(base_dir: &str, raw: &str) -> Option<String> {
+    let mut parts: Vec<&str> = if raw.starts_with('/') {
+        Vec::new()
+    } else if base_dir.is_empty() {
+        Vec::new()
+    } else {
+        base_dir.split('/').filter(|s| !s.is_empty()).collect()
+    };
+    let body = raw.trim_start_matches('/');
+    for seg in body.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            parts.pop()?;
+        } else {
+            parts.push(seg);
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
+fn has_url_scheme(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.is_empty() || !bytes[0].is_ascii_alphabetic() {
+        return false;
+    }
+    for &b in &bytes[1..] {
+        if b == b':' {
+            return true;
+        }
+        if !(b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) {
+            return false;
+        }
+    }
+    false
+}
+
+pub fn rewrite_css_urls_for_preview<'a, F>(css: &str, css_path: &str, lookup_blob: F) -> Option<String>
+where
+    F: Fn(&str) -> Option<&'a str>,
+{
+    let bytes = css.as_bytes();
+    if find_ascii_ignore_case(bytes, b"@import", 0).is_some() {
+        return None;
+    }
+    let base_dir = css_path.rsplit_once('/').map_or("", |(dir, _)| dir);
+    let mut out = String::with_capacity(css.len() + 64);
+    let mut copied = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if matches!(bytes[i], b'"' | b'\'') {
+            let quote = bytes[i];
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                let done = bytes[i] == quote;
+                i += 1;
+                if done {
+                    break;
+                }
+            }
+            continue;
+        }
+        let prev_is_ident = i > 0
+            && (bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'_' | b'-'));
+        if !prev_is_ident
+            && i + 4 <= bytes.len()
+            && ascii_eq_ignore_case(&bytes[i..i + 4], b"url(")
+        {
+            let call_start = i;
+            let mut j = i + 4;
+            let mut quote: Option<u8> = None;
+            while j < bytes.len() {
+                let b = bytes[j];
+                if let Some(q) = quote {
+                    if b == b'\\' {
+                        j = (j + 2).min(bytes.len());
+                        continue;
+                    }
+                    if b == q {
+                        quote = None;
+                    }
+                    j += 1;
+                } else if matches!(b, b'"' | b'\'') {
+                    quote = Some(b);
+                    j += 1;
+                } else if b == b')' {
+                    break;
+                } else {
+                    j += 1;
+                }
+            }
+            if j >= bytes.len() || bytes[j] != b')' {
+                i += 4;
+                continue;
+            }
+            let inner = css[i + 4..j].trim();
+            let unquoted = if (inner.starts_with('"') && inner.ends_with('"') && inner.len() >= 2)
+                || (inner.starts_with('\'') && inner.ends_with('\'') && inner.len() >= 2)
+            {
+                inner[1..inner.len() - 1].trim()
+            } else {
+                inner
+            };
+            if !unquoted.is_empty()
+                && !unquoted.starts_with('#')
+                && !unquoted.starts_with("//")
+                && !has_url_scheme(unquoted)
+                && !unquoted.contains('\\')
+                && !unquoted.contains('"')
+            {
+                let (before_hash, hash_part) = match unquoted.find('#') {
+                    Some(idx) => (&unquoted[..idx], &unquoted[idx..]),
+                    None => (unquoted, ""),
+                };
+                let (path_part, query_part) = match before_hash.find('?') {
+                    Some(idx) => (&before_hash[..idx], &before_hash[idx..]),
+                    None => (before_hash, ""),
+                };
+                if let Some(resolved) = resolve_manifest_rel_path(base_dir, path_part) {
+                    let replacement = if query_part.is_empty() {
+                        if let Some(sha) = lookup_blob(&resolved) {
+                            format!("url(\"{PREVIEW_BLOB_PREFIX}{sha}{hash_part}\")")
+                        } else {
+                            format!("url(\"/{resolved}{hash_part}\")")
+                        }
+                    } else {
+                        format!("url(\"/{resolved}{query_part}{hash_part}\")")
+                    };
+                    out.push_str(&css[copied..call_start]);
+                    out.push_str(&replacement);
+                    copied = j + 1;
+                }
+            }
+            i = j + 1;
+            continue;
+        }
+        i += 1;
+    }
+    if copied == 0 {
+        return Some(css.to_string());
+    }
+    out.push_str(&css[copied..]);
+    Some(out)
+}
+
 pub fn render_preview_inspector_script(origins: &[String]) -> String {
     let allowed = serde_json::to_string(origins).unwrap_or_else(|_| "[]".to_string());
     format!(
@@ -533,6 +913,9 @@ pub fn render_preview_inspector_script(origins: &[String]) -> String {
 		document.documentElement.append(box, badge);
 	}};
 	const hide = () => {{ if (box) box.style.display = "none"; if (badge) badge.style.display = "none"; }};
+	const isOverlay = (node) =>
+		node === box || node === badge || (node && node.nodeType === 1 && node.hasAttribute("data-qorpera-preview"));
+	const isScriptEl = (node) => node && node.nodeType === 1 && node.tagName === "SCRIPT";
 	const selectorOf = (el) => {{
 		if (!el || el.nodeType !== 1) return "body";
 		const parts = [];
@@ -585,9 +968,451 @@ pub fn render_preview_inspector_script(origins: &[String]) -> String {
 		document.documentElement.style.cursor = "";
 		window.parent.postMessage({{ type: "qorpera-inspector-pick", target }}, parentOrigin);
 	}};
+	const normalizePathname = (raw) => {{
+		try {{
+			const u = new URL(raw, location.href);
+			if (u.origin !== location.origin) return null;
+			return u.pathname;
+		}} catch {{
+			return null;
+		}}
+	}};
+	const hasImportRule = () => {{
+		try {{
+			for (const sheet of Array.from(document.styleSheets || [])) {{
+				let rules;
+				try {{ rules = sheet.cssRules; }} catch {{ continue; }}
+				if (!rules) continue;
+				for (const rule of Array.from(rules)) {{
+					if (rule.type === 3) return true;
+				}}
+			}}
+		}} catch {{}}
+		return false;
+	}};
+	const waitLinkLoad = (link) => new Promise((resolve) => {{
+		let done = false;
+		const finish = () => {{ if (done) return; done = true; resolve(); }};
+		const timer = setTimeout(finish, 2500);
+		const onEnd = () => {{ clearTimeout(timer); finish(); }};
+		link.addEventListener("load", onEnd, {{ once: true }});
+		link.addEventListener("error", onEnd, {{ once: true }});
+	}});
+	const applyCssPatches = async (patches) => {{
+		if (!Array.isArray(patches) || patches.length === 0) return true;
+		const links = Array.from(document.querySelectorAll('link[rel~="stylesheet" i]'));
+		const waits = [];
+		let matchedAny = false;
+		for (const patch of patches) {{
+			if (!patch || typeof patch.path !== "string") continue;
+			const targetPath = patch.path.startsWith("/") ? patch.path : "/" + patch.path;
+			let matched = false;
+			for (const link of links) {{
+				const orig = link.dataset.qorperaOrigHref || normalizePathname(link.getAttribute("href") || "");
+				if (orig !== targetPath) continue;
+				matched = true;
+				matchedAny = true;
+				link.dataset.qorperaOrigHref = targetPath;
+				const nextSibling = link.nextElementSibling;
+				const existingStyle =
+					nextSibling && nextSibling.tagName === "STYLE" && nextSibling.getAttribute("data-qorpera-css-patch") === targetPath
+						? nextSibling
+						: null;
+				if (typeof patch.content === "string") {{
+					const style = existingStyle || document.createElement("style");
+					style.setAttribute("data-qorpera-css-patch", targetPath);
+					if (style.textContent !== patch.content) style.textContent = patch.content;
+					if (!existingStyle) link.after(style);
+					link.disabled = true;
+				}} else if (typeof patch.url === "string" && patch.url.startsWith("{PREVIEW_BLOB_PREFIX}")) {{
+					if (existingStyle) existingStyle.remove();
+					link.disabled = false;
+					if (link.getAttribute("href") !== patch.url) {{
+						waits.push(waitLinkLoad(link));
+						link.setAttribute("href", patch.url);
+					}}
+				}}
+			}}
+			if (!matched && hasImportRule()) return false;
+		}}
+		if (!matchedAny && hasImportRule()) return false;
+		if (waits.length > 0) await Promise.all(waits);
+		return true;
+	}};
+	const rewriteDocAssets = (doc, assets) => {{
+		if (!assets || typeof assets !== "object") return;
+		const mapAttr = (el, attr, keepOrigHref) => {{
+			const raw = el.getAttribute(attr);
+			if (!raw) return;
+			const p = normalizePathname(raw);
+			if (!p) return;
+			const mapped = Object.prototype.hasOwnProperty.call(assets, p) ? assets[p] : null;
+			if (keepOrigHref && !el.hasAttribute("data-qorpera-orig-href")) {{
+				el.setAttribute("data-qorpera-orig-href", p);
+			}}
+			if (typeof mapped === "string" && mapped.startsWith("{PREVIEW_BLOB_PREFIX}")) {{
+				el.setAttribute(attr, mapped);
+			}}
+		}};
+		for (const el of Array.from(doc.querySelectorAll("img[src], source[src], video[src], audio[src], track[src]"))) {{
+			mapAttr(el, "src", false);
+		}}
+		for (const el of Array.from(doc.querySelectorAll("video[poster]"))) {{
+			mapAttr(el, "poster", false);
+		}}
+		for (const el of Array.from(doc.querySelectorAll('link[rel~="stylesheet" i][href]'))) {{
+			mapAttr(el, "href", true);
+		}}
+		for (const el of Array.from(doc.querySelectorAll("image[href], use[href]"))) {{
+			mapAttr(el, "href", false);
+		}}
+	}};
+	const syncAttributes = (cur, next, isRoot) => {{
+		const keepVars = [];
+		let savedCursor = "";
+		if (isRoot) {{
+			savedCursor = cur.style.cursor || "";
+			for (let i = 0; i < cur.style.length; i++) {{
+				const prop = cur.style[i];
+				if (prop && prop.startsWith("--")) keepVars.push([prop, cur.style.getPropertyValue(prop)]);
+			}}
+		}}
+		const keepOrigHref = cur.tagName === "LINK" ? cur.getAttribute("data-qorpera-orig-href") : null;
+		const curNames = Array.from(cur.attributes).map((a) => a.name);
+		for (const name of curNames) {{
+			if (name === "data-qorpera-orig-href" && keepOrigHref !== null) continue;
+			if (!next.hasAttribute(name)) cur.removeAttribute(name);
+		}}
+		for (const attr of Array.from(next.attributes)) {{
+			if (cur.getAttribute(attr.name) !== attr.value) cur.setAttribute(attr.name, attr.value);
+		}}
+		if (isRoot) {{
+			for (const [k, v] of keepVars) cur.style.setProperty(k, v);
+			if (active && savedCursor) cur.style.cursor = savedCursor;
+		}}
+	}};
+	const nodeKeyOf = (node) => {{
+		if (!node || node.nodeType !== 1) return null;
+		const id = node.getAttribute("id");
+		if (id) return "id:" + id;
+		const key = node.getAttribute("data-key");
+		if (key) return "key:" + key;
+		return null;
+	}};
+	const morphElement = (cur, next) => {{
+		const tag = cur.tagName;
+		const isInput = tag === "INPUT";
+		const isTextarea = tag === "TEXTAREA";
+		const isSelect = tag === "SELECT";
+		const prevDefaultVal = isInput ? cur.getAttribute("value") : null;
+		const prevDefaultChecked = isInput ? cur.hasAttribute("checked") : false;
+		const liveVal = isInput || isTextarea || isSelect ? cur.value : null;
+		const liveChecked = isInput ? cur.checked : false;
+		const liveOpen = tag === "DETAILS" ? cur.open : false;
+		const prevOpenAttr = tag === "DETAILS" ? cur.hasAttribute("open") : false;
+		syncAttributes(cur, next, false);
+		if (isInput) {{
+			const nextDefaultVal = next.getAttribute("value");
+			const nextDefaultChecked = next.hasAttribute("checked");
+			if (nextDefaultVal === prevDefaultVal && liveVal !== null) cur.value = liveVal;
+			if (nextDefaultChecked === prevDefaultChecked) cur.checked = liveChecked;
+			return;
+		}}
+		if (isTextarea) {{
+			const prevText = cur.defaultValue;
+			const nextText = next.textContent || "";
+			if (cur.textContent !== nextText) cur.textContent = nextText;
+			if (liveVal !== prevText && liveVal !== null) cur.value = liveVal;
+			return;
+		}}
+		morphChildren(cur, next);
+		if (isSelect && liveVal !== null) {{
+			for (const opt of Array.from(cur.options)) {{
+				if (opt.value === liveVal) {{ cur.value = liveVal; break; }}
+			}}
+		}}
+		if (tag === "DETAILS" && prevOpenAttr === next.hasAttribute("open")) {{
+			cur.open = liveOpen;
+		}}
+	}};
+	const morphChildren = (curParent, nextParent) => {{
+		const keyed = new Map();
+		const existing = [];
+		for (const child of Array.from(curParent.childNodes)) {{
+			if (isOverlay(child) || isScriptEl(child)) continue;
+			existing.push(child);
+			const key = nodeKeyOf(child);
+			if (key && !keyed.has(key)) keyed.set(key, child);
+		}}
+		const used = new Set();
+		const ordered = [];
+		let cursor = 0;
+		for (const nextChild of Array.from(nextParent.childNodes)) {{
+			if (isScriptEl(nextChild)) continue;
+			let match = null;
+			const key = nodeKeyOf(nextChild);
+			if (key && keyed.has(key)) {{
+				const candidate = keyed.get(key);
+				if (!used.has(candidate) && candidate.nodeType === nextChild.nodeType && candidate.nodeName === nextChild.nodeName && candidate.namespaceURI === nextChild.namespaceURI) {{
+					match = candidate;
+				}}
+			}}
+			if (!match) {{
+				while (cursor < existing.length && used.has(existing[cursor])) cursor++;
+				if (
+					cursor < existing.length &&
+					existing[cursor].nodeType === nextChild.nodeType &&
+					existing[cursor].nodeName === nextChild.nodeName &&
+					existing[cursor].namespaceURI === nextChild.namespaceURI &&
+					!nodeKeyOf(existing[cursor])
+				) {{
+					match = existing[cursor];
+					cursor++;
+				}}
+			}}
+			if (match) {{
+				used.add(match);
+				if (match.nodeType === 1) {{
+					morphElement(match, nextChild);
+				}} else if (match.nodeValue !== nextChild.nodeValue) {{
+					match.nodeValue = nextChild.nodeValue;
+				}}
+				ordered.push(match);
+			}} else {{
+				ordered.push(document.importNode(nextChild, true));
+			}}
+		}}
+		for (const old of existing) {{
+			if (!used.has(old) && old.parentNode === curParent) old.remove();
+		}}
+		let anchor = curParent.firstChild;
+		for (const node of ordered) {{
+			while (anchor && (isOverlay(anchor) || isScriptEl(anchor))) anchor = anchor.nextSibling;
+			if (anchor === node) {{
+				anchor = anchor.nextSibling;
+			}} else {{
+				curParent.insertBefore(node, anchor);
+			}}
+		}}
+	}};
+	const syncHead = (nextHead) => {{
+		if (!document.head || !nextHead) return;
+		for (const patchStyle of Array.from(document.head.querySelectorAll("style[data-qorpera-css-patch]"))) {{
+			patchStyle.remove();
+		}}
+		const keepNode = (node) =>
+			isScriptEl(node) || (node.nodeType === 1 && node.tagName === "STYLE" && node.hasAttribute("data-qorpera-identity-tokens"));
+		const existing = [];
+		for (const child of Array.from(document.head.childNodes)) {{
+			if (keepNode(child)) continue;
+			existing.push(child);
+		}}
+		const used = new Set();
+		const ordered = [];
+		for (const nextChild of Array.from(nextHead.childNodes)) {{
+			if (keepNode(nextChild)) continue;
+			let match = null;
+			if (nextChild.nodeType === 1 && nextChild.tagName === "LINK") {{
+				const orig = nextChild.getAttribute("data-qorpera-orig-href") || nextChild.getAttribute("href");
+				match = existing.find(
+					(c) =>
+						!used.has(c) &&
+						c.nodeType === 1 &&
+						c.tagName === "LINK" &&
+						((c.getAttribute("data-qorpera-orig-href") || c.getAttribute("href")) === orig),
+				) || null;
+			}} else if (nextChild.nodeType === 1 && nextChild.tagName === "TITLE") {{
+				match = existing.find((c) => !used.has(c) && c.nodeType === 1 && c.tagName === "TITLE") || null;
+			}} else if (nextChild.nodeType === 1 && nextChild.tagName === "STYLE") {{
+				match = existing.find((c) => !used.has(c) && c.nodeType === 1 && c.tagName === "STYLE") || null;
+			}} else if (nextChild.nodeType === 1 && nextChild.tagName === "META") {{
+				const name = nextChild.getAttribute("name") || nextChild.getAttribute("property") || nextChild.getAttribute("charset");
+				match = existing.find(
+					(c) =>
+						!used.has(c) &&
+						c.nodeType === 1 &&
+						c.tagName === "META" &&
+						((c.getAttribute("name") || c.getAttribute("property") || c.getAttribute("charset")) === name),
+				) || null;
+			}}
+			if (match) {{
+				used.add(match);
+				if (match.tagName === "LINK") match.disabled = false;
+				syncAttributes(match, nextChild, false);
+				if (match.tagName === "STYLE" || match.tagName === "TITLE") {{
+					if (match.textContent !== nextChild.textContent) match.textContent = nextChild.textContent;
+				}}
+				ordered.push(match);
+			}} else {{
+				ordered.push(document.importNode(nextChild, true));
+			}}
+		}}
+		for (const old of existing) {{
+			if (!used.has(old) && old.parentNode === document.head) old.remove();
+		}}
+		let anchor = document.head.firstChild;
+		for (const node of ordered) {{
+			while (anchor && keepNode(anchor)) anchor = anchor.nextSibling;
+			if (anchor === node) {{
+				anchor = anchor.nextSibling;
+			}} else {{
+				document.head.insertBefore(node, anchor);
+			}}
+		}}
+	}};
+	const waitPaint = () => new Promise((resolve) => {{
+		const timer = setTimeout(resolve, 80);
+		if (typeof requestAnimationFrame === "function") {{
+			requestAnimationFrame(() => {{ clearTimeout(timer); resolve(); }});
+		}} else {{
+			clearTimeout(timer);
+			resolve();
+		}}
+	}});
+	const handlePreviewSwitch = async (origin, data) => {{
+		const id = data.id;
+		const pass = data.pass;
+		const path = typeof data.path === "string" && data.path.startsWith("/") ? data.path : "/";
+		const started = performance.now();
+		const reply = (payload) => {{
+			try {{
+				window.parent.postMessage(Object.assign({{ type: "qorpera-preview-switched", id }}, payload), origin);
+			}} catch {{}}
+		}};
+		if (typeof id !== "number" || typeof pass !== "string" || !pass) {{
+			reply({{ ok: false, error: "invalid_switch_request" }});
+			return;
+		}}
+		try {{
+			const res = await fetch("{PREVIEW_SWITCH_PATH}", {{
+				method: "POST",
+				credentials: "same-origin",
+				headers: {{ "content-type": "application/json" }},
+				body: JSON.stringify({{ pass, path, currentPath: location.pathname || "/" }}),
+			}});
+			if (!res.ok) {{
+				reply({{ ok: false, error: "http_" + res.status }});
+				return;
+			}}
+			const rawText = await res.text();
+			const contentLength = Number(res.headers.get("content-length") || 0);
+			const transferBytes = contentLength > 0 ? contentLength : rawText.length;
+			const payload = JSON.parse(rawText);
+			const mode = payload && typeof payload.mode === "string" ? payload.mode : "reload";
+			const serverMs = typeof payload.serverMs === "number" ? payload.serverMs : undefined;
+			const changedFiles = typeof payload.changedFiles === "number" ? payload.changedFiles : undefined;
+			const totalFiles = typeof payload.totalFiles === "number" ? payload.totalFiles : undefined;
+			if (mode === "noop") {{
+				reply({{
+					ok: true,
+					mode: "noop",
+					elapsedMs: Math.round(performance.now() - started),
+					serverMs,
+					transferBytes,
+					changedFiles: changedFiles || 0,
+					totalFiles,
+					preservedState: true,
+				}});
+				return;
+			}}
+			if (mode === "css") {{
+				const applied = await applyCssPatches(payload.css);
+				if (!applied) {{
+					reply({{
+						ok: true,
+						mode: "reload",
+						pendingNavigation: true,
+						elapsedMs: Math.round(performance.now() - started),
+						serverMs,
+						transferBytes,
+						changedFiles,
+						totalFiles,
+						preservedState: false,
+					}});
+					location.reload();
+					return;
+				}}
+				await waitPaint();
+				reply({{
+					ok: true,
+					mode: "css",
+					elapsedMs: Math.round(performance.now() - started),
+					serverMs,
+					transferBytes,
+					changedFiles,
+					totalFiles,
+					preservedState: true,
+				}});
+				return;
+			}}
+			if (mode === "dom" && typeof payload.html === "string") {{
+				const scrollX = window.scrollX;
+				const scrollY = window.scrollY;
+				const focused = document.activeElement;
+				const selStart = focused && typeof focused.selectionStart === "number" ? focused.selectionStart : null;
+				const selEnd = focused && typeof focused.selectionEnd === "number" ? focused.selectionEnd : null;
+				const nextDoc = new DOMParser().parseFromString(payload.html, "text/html");
+				rewriteDocAssets(nextDoc, payload.assets);
+				syncAttributes(document.documentElement, nextDoc.documentElement, true);
+				syncHead(nextDoc.head);
+				if (Array.isArray(payload.css) && payload.css.length > 0) {{
+					await applyCssPatches(payload.css);
+				}}
+				if (document.body && nextDoc.body) {{
+					syncAttributes(document.body, nextDoc.body, false);
+					morphChildren(document.body, nextDoc.body);
+				}}
+				if (typeof nextDoc.title === "string") document.title = nextDoc.title;
+				if (window.scrollX !== scrollX || window.scrollY !== scrollY) window.scrollTo(scrollX, scrollY);
+				if (focused && focused.isConnected && document.activeElement !== focused && typeof focused.focus === "function") {{
+					try {{
+						focused.focus({{ preventScroll: true }});
+						if (selStart !== null && selEnd !== null && typeof focused.setSelectionRange === "function") {{
+							focused.setSelectionRange(selStart, selEnd);
+						}}
+					}} catch {{}}
+				}}
+				await waitPaint();
+				reply({{
+					ok: true,
+					mode: "dom",
+					elapsedMs: Math.round(performance.now() - started),
+					serverMs,
+					transferBytes,
+					changedFiles,
+					totalFiles,
+					preservedState: true,
+				}});
+				return;
+			}}
+			const nextPath = typeof payload.nextPath === "string" && payload.nextPath.startsWith("/") ? payload.nextPath : path;
+			reply({{
+				ok: true,
+				mode: "reload",
+				pendingNavigation: true,
+				elapsedMs: Math.round(performance.now() - started),
+				serverMs,
+				transferBytes,
+				changedFiles,
+				totalFiles,
+				preservedState: false,
+			}});
+			if (nextPath === location.pathname + location.search) {{
+				location.reload();
+			}} else {{
+				location.replace(nextPath);
+			}}
+		}} catch (err) {{
+			reply({{ ok: false, error: err && err.message ? String(err.message).slice(0, 120) : "switch_failed" }});
+		}}
+	}};
 	window.addEventListener("message", (event) => {{
 		if (event.source !== window.parent || !allowed.has(event.origin)) return;
 		if (!event.data || typeof event.data !== "object") return;
+		if (event.data.type === "qorpera-preview-switch") {{
+			void handlePreviewSwitch(event.origin, event.data);
+			return;
+		}}
 		if (event.data.type === "qorpera:identity-tokens-css") {{
 			const vars = event.data.vars;
 			if (!vars || typeof vars !== "object" || Array.isArray(vars)) return;
@@ -612,7 +1437,7 @@ pub fn render_preview_inspector_script(origins: &[String]) -> String {
 		if (announced || !window.parent || window.parent === window) return;
 		announced = true;
 		for (const origin of allowed) {{
-			try {{ window.parent.postMessage({{ type: "qorpera-preview-ready" }}, origin); }} catch {{}}
+			try {{ window.parent.postMessage({{ type: "qorpera-preview-ready", layered: true }}, origin); }} catch {{}}
 		}}
 	}};
 	const scheduleReady = () => {{
@@ -801,5 +1626,45 @@ mod tests {
         assert!(!is_content_hashed_preview_asset("photo-20240115.jpg"));
         assert!(!is_content_hashed_preview_asset("assets/branding-statement.css"));
         assert!(!is_content_hashed_preview_asset("index.html"));
+    }
+
+    #[test]
+    fn extracts_html_script_blocks_and_rejects_unsafe_tags() {
+        let html_a = "<!doctype html><html><head><!-- <script>ignored()</script> --><script src=\"/app.js\"></script></head><body><textarea><script>text()</script></textarea><script>const x = 1;</script></body></html>";
+        let html_b = "<!doctype html><html><head><script src=\"/app.js\"></script></head><body><h1>Changed</h1><script>const x = 1;</script></body></html>";
+        let html_c = "<!doctype html><html><head><script src=\"/app.js\"></script></head><body><h1>Changed</h1><script>const x = 2;</script></body></html>";
+        assert_eq!(extract_html_script_blocks(html_a), extract_html_script_blocks(html_b));
+        assert_ne!(extract_html_script_blocks(html_a), extract_html_script_blocks(html_c));
+        assert!(extract_html_script_blocks("<html><head><base href=\"/x/\"></head></html>").is_none());
+        assert!(extract_html_script_blocks("<html><body><noscript>no</noscript></body></html>").is_none());
+        assert!(extract_html_script_blocks("<html><body><template shadowrootmode=\"open\"></template></body></html>").is_none());
+    }
+
+    #[test]
+    fn rewrites_css_urls_to_immutable_preview_blobs_and_rejects_imports() {
+        let hero_sha = "a".repeat(64);
+        let font_sha = "b".repeat(64);
+        let css = ".hero{background:url(../assets/hero.png);font-face:url('/fonts/inter.woff2#main');icon:url(data:image/svg+xml,x);ext:url(https://cdn.example/a.png);}";
+        let rewritten = rewrite_css_urls_for_preview(css, "styles/main.css", |path| match path {
+            "assets/hero.png" => Some(hero_sha.as_str()),
+            "fonts/inter.woff2" => Some(font_sha.as_str()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(rewritten.contains(&format!("url(\"/__{}b/{hero_sha}\")", "qorpera/")));
+        assert!(rewritten.contains(&format!("url(\"/__{}b/{font_sha}#main\")", "qorpera/")));
+        assert!(rewritten.contains("url(data:image/svg+xml,x)"));
+        assert!(rewritten.contains("url(https://cdn.example/a.png)"));
+        assert!(rewrite_css_urls_for_preview("@import url('./other.css');", "styles/main.css", |_| None).is_none());
+    }
+
+    #[test]
+    fn inspector_script_includes_layered_preview_switch_protocol() {
+        let script = render_preview_inspector_script(&["https://app.qorpera.com".to_string()]);
+        assert!(script.contains("qorpera-preview-switch"));
+        assert!(script.contains("qorpera-preview-switched"));
+        assert!(script.contains("layered: true"));
+        assert!(script.contains(PREVIEW_SWITCH_PATH));
+        assert!(script.contains(PREVIEW_BLOB_PREFIX));
     }
 }

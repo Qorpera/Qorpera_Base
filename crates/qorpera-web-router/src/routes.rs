@@ -479,6 +479,8 @@ pub struct RouteTable {
     upstream_overrides: HashMap<String, UpstreamOverride>,
     content_type_headers: Arc<HashMap<String, HeaderValue, FastStrBuildHasher>>,
     compiled_headers: Arc<HashMap<String, Arc<[CompiledHeaderRule]>, FastStrBuildHasher>>,
+    preview_blobs_by_deployment:
+        Arc<HashMap<String, Arc<HashMap<String, String, FastStrBuildHasher>>, FastStrBuildHasher>>,
 }
 
 pub struct SharedRoutes {
@@ -550,6 +552,8 @@ impl RouteTable {
         let mut content_type_headers = HashMap::with_hasher(FastStrBuildHasher);
         let mut compiled_headers =
             HashMap::with_capacity_and_hasher(snapshot.sites.len(), FastStrBuildHasher);
+        let mut preview_blobs_by_deployment =
+            HashMap::with_capacity_and_hasher(snapshot.sites.len(), FastStrBuildHasher);
         for site in snapshot.sites {
             let active = !site.taken_down;
             if let Some(ref dep) = site.live_deployment {
@@ -570,6 +574,9 @@ impl RouteTable {
                 if let Some(rules) = compile_manifest_headers(&dep.manifest) {
                     compiled_headers.insert(dep.id.clone(), rules);
                 }
+                if let Some(index) = collect_preview_blob_index(&dep.manifest) {
+                    preview_blobs_by_deployment.insert(dep.id.clone(), index);
+                }
                 deployment_snapshot_upstreams.insert(
                     dep.id.clone(),
                     SnapshotUpstream {
@@ -582,6 +589,11 @@ impl RouteTable {
                 collect_precomputed_headers(&dep.manifest, &mut content_type_headers);
                 if let Some(rules) = compile_manifest_headers(&dep.manifest) {
                     compiled_headers.insert(dep.id.clone(), rules);
+                }
+            }
+            for dep in site.db_previews.values() {
+                if let Some(index) = collect_preview_blob_index(&dep.manifest) {
+                    preview_blobs_by_deployment.insert(dep.id.clone(), index);
                 }
             }
             let arc = Arc::new(site);
@@ -616,7 +628,21 @@ impl RouteTable {
             upstream_overrides: HashMap::new(),
             content_type_headers: Arc::new(content_type_headers),
             compiled_headers: Arc::new(compiled_headers),
+            preview_blobs_by_deployment: Arc::new(preview_blobs_by_deployment),
         }
+    }
+
+    #[inline]
+    pub fn site_by_id(&self, site_id: &str) -> Option<Arc<SiteRecord>> {
+        self.sites_by_id.get(site_id).map(Arc::clone)
+    }
+
+    #[inline]
+    pub fn preview_blob_path_for(&self, deployment_id: &str, sha256: &str) -> Option<&str> {
+        self.preview_blobs_by_deployment
+            .get(deployment_id)
+            .and_then(|map| map.get(sha256))
+            .map(String::as_str)
     }
 
     #[inline]
@@ -1008,6 +1034,44 @@ fn collect_precomputed_headers(
                 .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
             content_types.insert(file.content_type.clone(), hv);
         }
+    }
+}
+
+fn collect_preview_blob_index(
+    manifest: &SiteManifest,
+) -> Option<Arc<HashMap<String, String, FastStrBuildHasher>>> {
+    if manifest.files.is_empty() {
+        return None;
+    }
+    let mut index: HashMap<String, String, FastStrBuildHasher> =
+        HashMap::with_capacity_and_hasher(manifest.files.len(), FastStrBuildHasher);
+    let mut ambiguous: HashSet<String> = HashSet::new();
+    for (path, file) in &manifest.files {
+        if file.content_type.starts_with("text/html") {
+            continue;
+        }
+        if ambiguous.contains(&file.sha256) {
+            continue;
+        }
+        if let Some(existing_path) = index.get(&file.sha256) {
+            let existing_ct = manifest
+                .files
+                .get(existing_path)
+                .map_or("", |f| f.content_type.as_str());
+            if existing_ct != file.content_type.as_str() {
+                index.remove(&file.sha256);
+                ambiguous.insert(file.sha256.clone());
+            } else if path.as_str() < existing_path.as_str() {
+                index.insert(file.sha256.clone(), path.clone());
+            }
+            continue;
+        }
+        index.insert(file.sha256.clone(), path.clone());
+    }
+    if index.is_empty() {
+        None
+    } else {
+        Some(Arc::new(index))
     }
 }
 

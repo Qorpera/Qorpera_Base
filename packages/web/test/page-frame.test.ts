@@ -9,6 +9,9 @@ import {
 	PAGE_CONTENT,
 	PAGE_ESCAPE,
 	PAGE_FRAME_URL,
+	PAGE_PATCH,
+	PAGE_PATCH_READY,
+	PAGE_PATCHED,
 	PAGE_READY,
 	parseHtmlInert,
 	serializeHtmlInert,
@@ -874,5 +877,258 @@ describe("an HTML page's frame", () => {
 		expect(policy(site)).toContain("frame-ancestors 'none'");
 		expect(policy(site)).toMatch(/^default-src 'self';/);
 		expect(policy(site)).not.toMatch(/frame-src|child-src/);
+	});
+
+	it("patches over the private port only after PAGE_PATCH_READY and handles ok, failure, timeout, and dispose", async () => {
+		const frame = standAlone("<p>One</p>", "Page: one.html");
+		document.body.append(frame.frame);
+		const post = vi.spyOn(frame.frame.contentWindow!, "postMessage").mockImplementation(() => {});
+		loaded(frame);
+		ready(frame.frame.contentWindow);
+		const [, , transfer] = post.mock.calls[0] as unknown as [unknown, string, MessagePort[]];
+		const port = transfer[0]!;
+		port.start();
+
+		expect(frame.canPatch).toBe(false);
+		expect(await frame.patch({ html: "<p>Early</p>" })).toBe(false);
+
+		const received: Record<string, unknown>[] = [];
+		port.addEventListener("message", (event: MessageEvent) => {
+			received.push(event.data as Record<string, unknown>);
+		});
+		port.postMessage({ type: PAGE_PATCH_READY });
+		await vi.waitFor(() => expect(frame.canPatch).toBe(true));
+
+		const okPromise = frame.patch({ html: "<p>Two</p>" }, ["tok-1"]);
+		await vi.waitFor(() => expect(received).toHaveLength(1));
+		expect(received[0]).toMatchObject({ type: PAGE_PATCH, id: 1, html: "<p>Two</p>", keepTokens: ["tok-1"] });
+		port.postMessage({ type: PAGE_PATCHED, id: 999, ok: false });
+		port.postMessage({ type: PAGE_PATCHED, id: 1, ok: true });
+		expect(await okPromise).toBe(true);
+
+		const failPromise = frame.patch({ html: "<p>Three</p>" });
+		await vi.waitFor(() => expect(received).toHaveLength(2));
+		port.postMessage({ type: PAGE_PATCHED, id: 2, ok: false });
+		expect(await failPromise).toBe(false);
+
+		const timeoutPromise = frame.patch({ html: "<p>Timeout</p>" }, undefined, 20);
+		expect(await timeoutPromise).toBe(false);
+
+		const disposedPromise = frame.patch({ html: "<p>Disposed</p>" }, undefined, 5000);
+		frame.dispose();
+		expect(await disposedPromise).toBe(false);
+		expect(frame.canPatch).toBe(false);
+	});
+
+	it("morphs page-preview DOM in place, preserves inputs and scripts, revokes dropped blobs, and strips forbidden frames during patches", () => {
+		const script = frameDocument.slice(frameDocument.indexOf("<script>"), frameDocument.indexOf("</script>"));
+		const body = script.slice(
+			script.indexOf("const isScriptNode ="),
+			script.indexOf('addEventListener("message", function take'),
+		);
+		const doc = document.implementation.createHTMLDocument("App");
+		doc.head.innerHTML = "<style>p { color: black; }</style><script>window.boot = 1;</script>";
+		doc.body.innerHTML =
+			'<main id="app"><h1 id="title">Before</h1><input id="note" value="init"><img id="pic" src="blob:old-1"></main><script>window.run = 1;</script>';
+		const titleEl = doc.getElementById("title")!;
+		const inputEl = doc.getElementById("note") as HTMLInputElement;
+		inputEl.value = "typed by user";
+		const headScript = doc.head.querySelector("script")!;
+		const bodyScript = doc.body.querySelector("script")!;
+
+		const sent: Record<string, unknown>[] = [];
+		const createdBlobs: string[] = [];
+		const revokedBlobs: string[] = [];
+		const makeUrl = (blob: Blob) => {
+			const url = `blob:new-${createdBlobs.length + 1}-${blob.size}`;
+			createdBlobs.push(url);
+			return url;
+		};
+		const dropUrl = (url: string) => {
+			revokedBlobs.push(url);
+		};
+		const getter = (proto: object, prop: string) => Object.getOwnPropertyDescriptor(proto, prop)?.get;
+		const allFrames = "iframe, frame, frameset, object, embed, portal, fencedframe";
+		const isForbiddenFrame = (node: Node | null) =>
+			Boolean(node && node.nodeType === 1 && (node as Element).matches(allFrames));
+		const strip = (node: Node | null) => {
+			if (!node || typeof node !== "object") return;
+			if (node.nodeType === 1 && (node as Element).matches(allFrames)) {
+				(node as Element).remove();
+				return;
+			}
+			if (node.nodeType === 1 || node.nodeType === 11) {
+				for (const el of [...(node as ParentNode).querySelectorAll(allFrames)]) el.remove();
+			}
+		};
+		const stripMarkupFrames = (html: string) => {
+			const parsed = new DOMParser().parseFromString(html, "text/html");
+			for (const el of [...parsed.querySelectorAll(allFrames)]) el.remove();
+			return parsed.documentElement.outerHTML;
+		};
+
+		const factory = new Function(
+			"apply",
+			"document",
+			"window",
+			"DOMParser",
+			"Parser",
+			"BlobOf",
+			"TOKEN",
+			"replaceText",
+			"parseHtml",
+			"stripMarkupFrames",
+			"strip",
+			"isForbiddenFrame",
+			"seenFiles",
+			"said",
+			"send",
+			"makeUrl",
+			"dropUrl",
+			"nodeType",
+			"localNameOf",
+			"namespaceOf",
+			"attribute",
+			"hasAttribute",
+			"setAttribute",
+			"removeAttribute",
+			"attributesOf",
+			"attrCountOf",
+			"attrItemOf",
+			"attrNameOf",
+			"attrValueOf",
+			"documentElementOf",
+			"headOf",
+			"bodyOf",
+			"titleDesc",
+			"importNode",
+			"childNodesOf",
+			"firstChildOf",
+			"nextSiblingOf",
+			"parentNodeOf",
+			"nodeNameOf",
+			"nodeValueDesc",
+			"textContentDesc",
+			"count",
+			"item",
+			"nativeRemoveChild",
+			"nativeInsertBefore",
+			"activeElementOf",
+			"isConnectedOf",
+			"focusEl",
+			"scrollToWin",
+			"mapGet",
+			"mapSet",
+			"mapHas",
+			"mapDelete",
+			"mapForEach",
+			"setAdd",
+			"setHas",
+			"inputValueDesc",
+			"inputCheckedDesc",
+			"textareaValueDesc",
+			"textareaDefaultDesc",
+			"selectValueDesc",
+			"selectOptionsOf",
+			"optionValueOf",
+			"detailsOpenDesc",
+			`${body}\nreturn createPatchHandler;`,
+		) as (
+			...args: unknown[]
+		) => (port: object, handed: Map<string, string>) => (data: Record<string, unknown>) => void;
+
+		const createPatchHandler = factory(
+			Reflect.apply,
+			doc,
+			window,
+			DOMParser,
+			DOMParser,
+			Blob,
+			/qorpera-file-[0-9a-f]{32}-[a-z0-9]*/g,
+			String.prototype.replace,
+			DOMParser.prototype.parseFromString,
+			stripMarkupFrames,
+			strip,
+			isForbiddenFrame,
+			null,
+			() => {},
+			(message: Record<string, unknown>) => sent.push(message),
+			makeUrl,
+			dropUrl,
+			getter(Node.prototype, "nodeType"),
+			getter(Element.prototype, "localName"),
+			getter(Element.prototype, "namespaceURI"),
+			Element.prototype.getAttribute,
+			Element.prototype.hasAttribute,
+			Element.prototype.setAttribute,
+			Element.prototype.removeAttribute,
+			getter(Element.prototype, "attributes"),
+			getter(NamedNodeMap.prototype, "length"),
+			NamedNodeMap.prototype.item,
+			getter(Attr.prototype, "name"),
+			getter(Attr.prototype, "value"),
+			getter(Document.prototype, "documentElement"),
+			getter(Document.prototype, "head"),
+			getter(Document.prototype, "body"),
+			Object.getOwnPropertyDescriptor(Document.prototype, "title"),
+			Document.prototype.importNode,
+			getter(Node.prototype, "childNodes"),
+			getter(Node.prototype, "firstChild"),
+			getter(Node.prototype, "nextSibling"),
+			getter(Node.prototype, "parentNode"),
+			getter(Node.prototype, "nodeName"),
+			Object.getOwnPropertyDescriptor(Node.prototype, "nodeValue"),
+			Object.getOwnPropertyDescriptor(Node.prototype, "textContent"),
+			getter(NodeList.prototype, "length"),
+			NodeList.prototype.item,
+			Node.prototype.removeChild,
+			Node.prototype.insertBefore,
+			getter(Document.prototype, "activeElement"),
+			getter(Node.prototype, "isConnected"),
+			HTMLElement.prototype.focus,
+			null,
+			Map.prototype.get,
+			Map.prototype.set,
+			Map.prototype.has,
+			Map.prototype.delete,
+			Map.prototype.forEach,
+			Set.prototype.add,
+			Set.prototype.has,
+			Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value"),
+			Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "checked"),
+			Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value"),
+			Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "defaultValue"),
+			Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value"),
+			getter(HTMLSelectElement.prototype, "options"),
+			getter(HTMLOptionElement.prototype, "value"),
+			Object.getOwnPropertyDescriptor(HTMLDetailsElement.prototype, "open"),
+		);
+
+		const oldToken = `qorpera-file-${"1".repeat(32)}-svg`;
+		const newToken = `qorpera-file-${"2".repeat(32)}-svg`;
+		const handed = new Map<string, string>([[oldToken, "blob:old-1"]]);
+		const onPatch = createPatchHandler({}, handed);
+
+		onPatch({
+			id: 4,
+			html: `<!doctype html><html><head><title>Patched</title><style>p { color: blue; }</style><script>window.boot = 1;</script></head><body><main id="app"><h1 id="title">After</h1><input id="note" value="init"><img id="pic" src="${newToken}"><iframe srcdoc="<p>evil</p>"></iframe><object data="x"></object></main><script>window.run = 1;</script></body></html>`,
+			files: [[newToken, new Blob(["<svg/>"], { type: "image/svg+xml" })]],
+			keepTokens: [newToken],
+		});
+
+		expect(sent).toEqual([{ type: PAGE_PATCHED, id: 4, ok: true }]);
+		expect(doc.title).toBe("Patched");
+		expect(doc.getElementById("title")).toBe(titleEl);
+		expect(titleEl.textContent).toBe("After");
+		expect(doc.getElementById("note")).toBe(inputEl);
+		expect(inputEl.value).toBe("typed by user");
+		expect(doc.head.querySelector("script")).toBe(headScript);
+		expect(doc.body.querySelector("script")).toBe(bodyScript);
+		expect(doc.head.querySelector("style")?.textContent).toContain("blue");
+		expect(doc.getElementById("pic")?.getAttribute("src")).toBe("blob:new-1-6");
+		expect(doc.querySelector("iframe, object")).toBeNull();
+		expect(revokedBlobs).toEqual(["blob:old-1"]);
+		expect(handed.has(oldToken)).toBe(false);
+		expect(handed.get(newToken)).toBe("blob:new-1-6");
 	});
 });

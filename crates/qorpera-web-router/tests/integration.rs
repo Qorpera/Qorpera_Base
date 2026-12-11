@@ -4665,3 +4665,498 @@ async fn wake_storm_preserves_per_caller_trace_ids_server_timing_and_handles_hea
     backend_task.abort();
     app_host_task.abort();
 }
+
+#[tokio::test]
+async fn surface_preview_layered_switch_and_tenant_scoped_blobs() {
+    let dir = tempdir().unwrap();
+    let blobs = Arc::new(BlobStore::new(dir.path().to_path_buf(), 8 * 1024 * 1024, 8 * 1024 * 1024));
+
+    let html_v1 = Bytes::from(
+        "<!doctype html><html><head><link rel=\"stylesheet\" href=\"/styles/main.css\"></head><body><h1>V1</h1><img src=\"/assets/hero.png\"><script>window.__v = 1;</script></body></html>",
+    );
+    let html_v3 = Bytes::from(
+        "<!doctype html><html><head><link rel=\"stylesheet\" href=\"/styles/main.css\"></head><body><h1>V3 Updated</h1><img src=\"/assets/hero.png\"><script>window.__v = 1;</script></body></html>",
+    );
+    let html_v5 = Bytes::from(
+        "<!doctype html><html><head><link rel=\"stylesheet\" href=\"/styles/main.css\"></head><body><h1>V5 Script</h1><img src=\"/assets/hero.png\"><script>window.__v = 5;</script></body></html>",
+    );
+    let css_v1 = Bytes::from("body{color:#111;background:url(../assets/hero.png);}");
+    let css_v2 = Bytes::from("body{color:#0e84ff;background:url(../assets/hero.png);}");
+    let hero_v1 = Bytes::from("png-v1-bytes");
+    let hero_v3 = Bytes::from("png-v3-bytes-updated");
+    let app_js_v1 = Bytes::from("console.log('v1');");
+    let app_js_v4 = Bytes::from("console.log('v4');");
+    let other_tenant_secret = Bytes::from("secret-tenant-b-asset");
+
+    let html_v1_sha = sha256_hex(&html_v1);
+    let html_v3_sha = sha256_hex(&html_v3);
+    let html_v5_sha = sha256_hex(&html_v5);
+    let css_v1_sha = sha256_hex(&css_v1);
+    let css_v2_sha = sha256_hex(&css_v2);
+    let hero_v1_sha = sha256_hex(&hero_v1);
+    let hero_v3_sha = sha256_hex(&hero_v3);
+    let app_js_v1_sha = sha256_hex(&app_js_v1);
+    let app_js_v4_sha = sha256_hex(&app_js_v4);
+    let other_secret_sha = sha256_hex(&other_tenant_secret);
+
+    for (sha, bytes) in [
+        (&html_v1_sha, html_v1.clone()),
+        (&html_v3_sha, html_v3.clone()),
+        (&html_v5_sha, html_v5.clone()),
+        (&css_v1_sha, css_v1.clone()),
+        (&css_v2_sha, css_v2.clone()),
+        (&hero_v1_sha, hero_v1.clone()),
+        (&hero_v3_sha, hero_v3.clone()),
+        (&app_js_v1_sha, app_js_v1.clone()),
+        (&app_js_v4_sha, app_js_v4.clone()),
+        (&other_secret_sha, other_tenant_secret.clone()),
+    ] {
+        blobs.put(sha, bytes, true).await.unwrap();
+    }
+
+    let make_files = |html_sha: &str,
+                      html_len: usize,
+                      css_sha: &str,
+                      css_len: usize,
+                      hero_sha: &str,
+                      hero_len: usize,
+                      js_sha: &str,
+                      js_len: usize| {
+        HashMap::from([
+            (
+                "index.html".to_string(),
+                ManifestFile {
+                    sha256: html_sha.to_string(),
+                    bytes: html_len,
+                    content_type: "text/html; charset=utf-8".to_string(),
+                    immutable: false,
+                },
+            ),
+            (
+                "styles/main.css".to_string(),
+                ManifestFile {
+                    sha256: css_sha.to_string(),
+                    bytes: css_len,
+                    content_type: "text/css; charset=utf-8".to_string(),
+                    immutable: false,
+                },
+            ),
+            (
+                "assets/hero.png".to_string(),
+                ManifestFile {
+                    sha256: hero_sha.to_string(),
+                    bytes: hero_len,
+                    content_type: "image/png".to_string(),
+                    immutable: false,
+                },
+            ),
+            (
+                "assets/app.js".to_string(),
+                ManifestFile {
+                    sha256: js_sha.to_string(),
+                    bytes: js_len,
+                    content_type: "text/javascript; charset=utf-8".to_string(),
+                    immutable: false,
+                },
+            ),
+        ])
+    };
+
+    let mut site = site_record("site-layered", "layered-shop", true, None);
+    site.preview_deployments.insert(
+        "ver-1".to_string(),
+        static_deployment(
+            "dep-v1",
+            make_files(
+                &html_v1_sha,
+                html_v1.len(),
+                &css_v1_sha,
+                css_v1.len(),
+                &hero_v1_sha,
+                hero_v1.len(),
+                &app_js_v1_sha,
+                app_js_v1.len(),
+            ),
+        ),
+    );
+    site.preview_deployments.insert(
+        "ver-2-css".to_string(),
+        static_deployment(
+            "dep-v2",
+            make_files(
+                &html_v1_sha,
+                html_v1.len(),
+                &css_v2_sha,
+                css_v2.len(),
+                &hero_v1_sha,
+                hero_v1.len(),
+                &app_js_v1_sha,
+                app_js_v1.len(),
+            ),
+        ),
+    );
+    site.preview_deployments.insert(
+        "ver-3-dom".to_string(),
+        static_deployment(
+            "dep-v3",
+            make_files(
+                &html_v3_sha,
+                html_v3.len(),
+                &css_v2_sha,
+                css_v2.len(),
+                &hero_v3_sha,
+                hero_v3.len(),
+                &app_js_v1_sha,
+                app_js_v1.len(),
+            ),
+        ),
+    );
+    site.preview_deployments.insert(
+        "ver-4-js".to_string(),
+        static_deployment(
+            "dep-v4",
+            make_files(
+                &html_v3_sha,
+                html_v3.len(),
+                &css_v2_sha,
+                css_v2.len(),
+                &hero_v3_sha,
+                hero_v3.len(),
+                &app_js_v4_sha,
+                app_js_v4.len(),
+            ),
+        ),
+    );
+    site.preview_deployments.insert(
+        "ver-5-script".to_string(),
+        static_deployment(
+            "dep-v5",
+            make_files(
+                &html_v5_sha,
+                html_v5.len(),
+                &css_v2_sha,
+                css_v2.len(),
+                &hero_v3_sha,
+                hero_v3.len(),
+                &app_js_v4_sha,
+                app_js_v4.len(),
+            ),
+        ),
+    );
+
+    let mut other_site = site_record("site-other", "other-tenant", true, None);
+    other_site.preview_deployments.insert(
+        "other-v1".to_string(),
+        static_deployment(
+            "dep-other-v1",
+            HashMap::from([(
+                "secret.png".to_string(),
+                ManifestFile {
+                    sha256: other_secret_sha.clone(),
+                    bytes: other_tenant_secret.len(),
+                    content_type: "image/png".to_string(),
+                    immutable: false,
+                },
+            )]),
+        ),
+    );
+
+    let snapshot = EdgeSnapshot {
+        hosts_domain: "qorpera.site".to_string(),
+        hosts_enabled: true,
+        public_enabled: true,
+        domains_enabled: true,
+        sites: vec![site, other_site],
+        ..Default::default()
+    };
+
+    let host = "layered-shop--p0.qorpera.site";
+    let auth = Arc::new(MemoryAuthBackend::default());
+    for (pass, ver) in [
+        ("pass-v1", "ver-1"),
+        ("pass-v2-css", "ver-2-css"),
+        ("pass-v3-dom", "ver-3-dom"),
+        ("pass-v3-noop", "ver-3-dom"),
+        ("pass-v4-js", "ver-4-js"),
+        ("pass-v5-script", "ver-5-script"),
+        ("pass-route-change", "ver-5-script"),
+    ] {
+        auth.insert_member_pass(
+            host,
+            pass,
+            RedeemedMemberPass {
+                site_id: "site-layered".to_string(),
+                version_id: Some(ver.to_string()),
+                password_version: 4,
+                max_age: 43200,
+            },
+        );
+    }
+
+    let mut cfg = test_config(None);
+    cfg.auth_backend = Some(Arc::clone(&auth) as Arc<dyn EdgeAuthBackend>);
+    let state = Arc::new(RouterState::new(Arc::clone(&blobs), snapshot, &cfg));
+    let bound = BoundServers::bind(&cfg, state).await.unwrap();
+    let pub_addr = bound.public_addr;
+    let (_p, _i) = bound.spawn();
+
+    let (st, _, _) = http_call(
+        pub_addr,
+        get(host, &format!("/__qorpera/b/{hero_v1_sha}"), &[]),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    let init_req = Request::builder()
+        .method("POST")
+        .uri("/__qorpera/member")
+        .header("host", host)
+        .header("origin", "https://app.qorpera.com")
+        .header("sec-fetch-site", "cross-site")
+        .body(Full::new(Bytes::from("pass=pass-v1&path=/")))
+        .unwrap();
+    let (st, hdrs, _) = http_call(pub_addr, init_req).await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    let cookie_v1 = first_cookie(&hdrs);
+
+    let (st, blob_hdrs, body) = http_call(
+        pub_addr,
+        get(
+            host,
+            &format!("/__qorpera/b/{hero_v1_sha}"),
+            &[("cookie", cookie_v1.as_str())],
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body, hero_v1);
+    assert_eq!(
+        blob_hdrs.get("cache-control").unwrap(),
+        "private, max-age=31536000, immutable"
+    );
+    assert_eq!(blob_hdrs.get("content-type").unwrap(), "image/png");
+    assert_eq!(
+        blob_hdrs.get("cross-origin-resource-policy").unwrap(),
+        "same-origin"
+    );
+
+    let (st, _, _) = http_call(
+        pub_addr,
+        get(
+            host,
+            &format!("/__qorpera/b/{hero_v1_sha}"),
+            &[
+                ("cookie", cookie_v1.as_str()),
+                ("if-none-match", &format!("\"{hero_v1_sha}\"")),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_MODIFIED);
+
+    let (st, _, _) = http_call(
+        pub_addr,
+        get(
+            host,
+            &format!("/__qorpera/b/{other_secret_sha}"),
+            &[("cookie", cookie_v1.as_str())],
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    let (st, _, _) = http_call(
+        pub_addr,
+        get(
+            host,
+            &format!("/__qorpera/b/{html_v1_sha}"),
+            &[("cookie", cookie_v1.as_str())],
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    let (st, _, _) = http_call(
+        pub_addr,
+        get(host, "/__qorpera/b/not-a-sha", &[("cookie", cookie_v1.as_str())]),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    let post_switch = |cookie: Option<&str>, origin: Option<&str>, body: String| {
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri("/__qorpera/preview/switch")
+            .header("host", host)
+            .header("content-type", "application/json");
+        if let Some(c) = cookie {
+            builder = builder.header("cookie", c);
+        }
+        if let Some(o) = origin {
+            builder = builder.header("origin", o).header("sec-fetch-site", "same-origin");
+        }
+        builder.body(Full::new(Bytes::from(body))).unwrap()
+    };
+
+    let (st, _, _) = http_call(
+        pub_addr,
+        post_switch(
+            None,
+            Some(&format!("https://{host}")),
+            "{\"pass\":\"pass-v2-css\",\"path\":\"/\",\"currentPath\":\"/\"}".to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    let (st, _, _) = http_call(
+        pub_addr,
+        post_switch(
+            Some(&cookie_v1),
+            Some("https://app.qorpera.com"),
+            "{\"pass\":\"pass-v2-css\",\"path\":\"/\",\"currentPath\":\"/\"}".to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _, _) = http_call(
+        pub_addr,
+        post_switch(
+            Some(&cookie_v1),
+            None,
+            "{\"pass\":\"pass-v2-css\",\"path\":\"/\",\"currentPath\":\"/\"}".to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _, _) = http_call(
+        pub_addr,
+        get(host, "/__qorpera/preview/switch", &[("cookie", cookie_v1.as_str())]),
+    )
+    .await;
+    assert_eq!(st, StatusCode::METHOD_NOT_ALLOWED);
+
+    let (st, hdrs, body) = http_call(
+        pub_addr,
+        post_switch(
+            Some(&cookie_v1),
+            Some(&format!("https://{host}")),
+            "{\"pass\":\"pass-v2-css\",\"path\":\"/\",\"currentPath\":\"/\"}".to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let cookie_v2 = first_cookie(&hdrs);
+    let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(payload["mode"], "css");
+    assert_eq!(payload["changedFiles"], 1);
+    let css_patch = &payload["css"][0];
+    assert_eq!(css_patch["path"], "styles/main.css");
+    assert_eq!(css_patch["url"], format!("/__qorpera/b/{css_v2_sha}"));
+    assert!(css_patch["content"]
+        .as_str()
+        .unwrap()
+        .contains(&format!("url(\"/__qorpera/b/{hero_v1_sha}\")")));
+
+    let (st, _, _) = http_call(
+        pub_addr,
+        post_switch(
+            Some(&cookie_v2),
+            Some(&format!("https://{host}")),
+            "{\"pass\":\"pass-v2-css\",\"path\":\"/\",\"currentPath\":\"/\"}".to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    let (st, hdrs, body) = http_call(
+        pub_addr,
+        post_switch(
+            Some(&cookie_v2),
+            Some(&format!("https://{host}")),
+            "{\"pass\":\"pass-v3-dom\",\"path\":\"/\",\"currentPath\":\"/\"}".to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let cookie_v3 = first_cookie(&hdrs);
+    let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(payload["mode"], "dom");
+    assert_eq!(payload["changedFiles"], 2);
+    assert!(payload["html"].as_str().unwrap().contains("V3 Updated"));
+    assert_eq!(
+        payload["assets"]["/assets/hero.png"],
+        format!("/__qorpera/b/{hero_v3_sha}")
+    );
+
+    let (st, _, body) = http_call(
+        pub_addr,
+        get(
+            host,
+            &format!("/__qorpera/b/{hero_v3_sha}"),
+            &[("cookie", cookie_v3.as_str())],
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body, hero_v3);
+
+    let (st, hdrs, body) = http_call(
+        pub_addr,
+        post_switch(
+            Some(&cookie_v3),
+            Some(&format!("https://{host}")),
+            "{\"pass\":\"pass-v3-noop\",\"path\":\"/\",\"currentPath\":\"/\"}".to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let cookie_v3_again = first_cookie(&hdrs);
+    let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(payload["mode"], "noop");
+    assert_eq!(payload["changedFiles"], 0);
+
+    let (st, hdrs, body) = http_call(
+        pub_addr,
+        post_switch(
+            Some(&cookie_v3_again),
+            Some(&format!("https://{host}")),
+            "{\"pass\":\"pass-v4-js\",\"path\":\"/\",\"currentPath\":\"/\"}".to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let cookie_v4 = first_cookie(&hdrs);
+    let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(payload["mode"], "reload");
+
+    let (st, hdrs, body) = http_call(
+        pub_addr,
+        post_switch(
+            Some(&cookie_v4),
+            Some(&format!("https://{host}")),
+            "{\"pass\":\"pass-v5-script\",\"path\":\"/\",\"currentPath\":\"/\"}".to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let cookie_v5 = first_cookie(&hdrs);
+    let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(payload["mode"], "reload");
+
+    let (st, _, body) = http_call(
+        pub_addr,
+        post_switch(
+            Some(&cookie_v5),
+            Some(&format!("https://{host}")),
+            "{\"pass\":\"pass-route-change\",\"path\":\"/about\",\"currentPath\":\"/\"}".to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(payload["mode"], "reload");
+    assert_eq!(payload["nextPath"], "/about");
+}

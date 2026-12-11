@@ -907,6 +907,78 @@ describe("the site door", () => {
 		site.dispatchEvent(new Event("load"));
 		expect(parent.postMessage).toHaveBeenCalledTimes(6);
 	});
+
+	it("forwards layered preview readiness and relays validated preview switch messages", () => {
+		const { parent, say, site } = runDoor();
+		const previewOrigin = "https://nordic-shop--p0.qorpera.site";
+		const action = `${previewOrigin}/__qorpera/member`;
+		const siteWindow = { postMessage: vi.fn() };
+		Object.defineProperty(site, "contentWindow", { configurable: true, get: () => siteWindow });
+
+		say({ type: "qorpera-preview-switch", id: 1, pass: pass(1).pass, path: "/" });
+		expect(siteWindow.postMessage).not.toHaveBeenCalled();
+
+		say({ type: SITE_DOOR_PASS, action, pass: pass(0).pass, path: "/" });
+		say({ type: "qorpera-preview-ready", layered: true }, siteWindow, previewOrigin);
+		expect(parent.postMessage).toHaveBeenLastCalledWith(
+			{ type: SITE_DOOR_SHOWN, layered: true },
+			"https://app.qorpera.com",
+		);
+
+		say({ type: "qorpera-preview-switch", id: 0, pass: pass(1).pass, path: "/" });
+		say({ type: "qorpera-preview-switch", id: 1, pass: "short", path: "/" });
+		say({ type: "qorpera-preview-switch", id: 1, pass: pass(1).pass, path: "no-leading-slash" });
+		say({ type: "qorpera-preview-switch", id: 1, pass: pass(1).pass, path: "/" }, {}, "https://app.qorpera.com");
+		say({ type: "qorpera-preview-switch", id: 1, pass: pass(1).pass, path: "/" }, parent, previewOrigin);
+		expect(siteWindow.postMessage).not.toHaveBeenCalled();
+
+		say({ type: "qorpera-preview-switch", id: 7, pass: pass(1).pass, path: "/pricing", extra: "dropped" });
+		expect(siteWindow.postMessage).toHaveBeenCalledExactlyOnceWith(
+			{ type: "qorpera-preview-switch", id: 7, pass: pass(1).pass, path: "/pricing" },
+			previewOrigin,
+		);
+
+		say({ type: "qorpera-preview-switched", id: 7, ok: true, mode: "css" }, {}, previewOrigin);
+		say(
+			{ type: "qorpera-preview-switched", id: 7, ok: true, mode: "css" },
+			siteWindow,
+			"https://other--p0.qorpera.site",
+		);
+		expect(parent.postMessage).toHaveBeenCalledTimes(2);
+
+		say(
+			{
+				type: "qorpera-preview-switched",
+				id: 7,
+				ok: true,
+				mode: "css",
+				elapsedMs: 12,
+				serverMs: 4,
+				transferBytes: 420,
+				changedFiles: 1,
+				totalFiles: 18,
+				preservedState: true,
+				injectedField: "ignored",
+			},
+			siteWindow,
+			previewOrigin,
+		);
+		expect(parent.postMessage).toHaveBeenLastCalledWith(
+			{
+				type: "qorpera-preview-switched",
+				id: 7,
+				ok: true,
+				mode: "css",
+				elapsedMs: 12,
+				serverMs: 4,
+				transferBytes: 420,
+				changedFiles: 1,
+				totalFiles: 18,
+				preservedState: true,
+			},
+			"https://app.qorpera.com",
+		);
+	});
 });
 
 describe("site view parking and reload recovery", () => {
