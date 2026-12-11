@@ -391,6 +391,19 @@ export function hostingNotingPublic(store: Store<CompanyState>, hosting: WebSite
 				writes.finished += 1;
 			}
 		},
+		setAccess: async (siteId, change, signal) => {
+			writes.running += 1;
+			try {
+				const result = await hosting.setAccess(siteId, change, signal);
+				const known = store.get().sitesPublic;
+				if (known?.get(siteId) !== result.isPublic)
+					store.set({ sitesPublic: new Map(known ?? []).set(siteId, result.isPublic) });
+				return result;
+			} finally {
+				writes.running -= 1;
+				writes.finished += 1;
+			}
+		},
 		setSlug: async (siteId, slug, signal) => {
 			const updated = await hosting.setSlug(siteId, slug, signal);
 			const list = store.get().siteList;

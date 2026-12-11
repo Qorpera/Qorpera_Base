@@ -309,7 +309,7 @@ function lastStagedNotes(session: SurfaceSession): ReadonlyMap<string, string> {
 	return notes;
 }
 
-function sessionMark(session: SurfaceSession): { readonly mark: string; readonly label: string } {
+export function sessionMark(session: SurfaceSession): { readonly mark: string; readonly label: string } {
 	if (session.state === "failed") return { mark: "is-failed", label: t("Failed") };
 	if (session.state === "needs_input" || session.question) return { mark: "is-asking", label: t("Needs you") };
 	if (isRunningSession(session)) return { mark: "is-running", label: "" };

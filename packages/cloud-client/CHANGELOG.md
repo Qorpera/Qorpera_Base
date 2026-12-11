@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- `CloudSurfacesClient.setSurfaceExternalHost(surfaceId, {externalHostUrl, externalHostProvider, publishTarget})` (`surfaces.ts`, migration `20260930965000_external_host_cloudflare_proxy_and_site_access.sql`) calling `qorpera_set_surface_external_host`. Ported from #2600.
 - Added `CloudSurfacesClient.stepSurfaceHistory(surfaceId, direction, signal?)` calling `qorpera_step_surface_history` and re-exported `SurfaceHistoryDirection`, `SurfaceHistoryState`, and `StepSurfaceHistoryResult` (`surfaces.ts`, migration `20260930960000_surface_direct_apply_and_history.sql`).
 - Removed `CloudSurfacesClient.approveProposedSurface` (`surfaces.ts`, migration `20260930958000_surface_direct_create_and_archive.sql`): interfaces are created directly as `"active"` with no proposed approval flow.
 - The Co-Founder's seeded instructions and first todo (`company-state-files.ts`) no longer speak of toggleable changes waiting in Changes: founders open a session and approve it as a whole.

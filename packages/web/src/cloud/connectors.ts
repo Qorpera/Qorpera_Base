@@ -3,7 +3,7 @@ import { isRecord } from "@qorpera/contracts";
 import { type Cloud, CloudRpcError } from "./client.ts";
 import { UUID_PATTERN } from "./parse.ts";
 
-export type HostedConnectorId = "gmail" | "google_drive" | "github";
+export type HostedConnectorId = "gmail" | "google_drive" | "github" | "cloudflare";
 export type SignInConnectorId = HostedConnectorId | "bank";
 
 export interface WebBankChoice {
@@ -17,10 +17,12 @@ export const HOSTED_CONNECTORS: ReadonlyArray<{
 	label: string;
 	logo: string;
 	token?: true;
+	tokenOnly?: true;
 }> = [
 	{ id: "gmail", label: "Gmail", logo: "provider-gmail.svg" },
 	{ id: "google_drive", label: "Google Drive", logo: "provider-drive.svg" },
 	{ id: "github", label: "GitHub", logo: "provider-github.svg", token: true },
+	{ id: "cloudflare", label: "Cloudflare", logo: "provider-cloudflare.svg", token: true, tokenOnly: true },
 ];
 
 export function connectorTokenLooksValid(token: string): boolean {
@@ -459,6 +461,8 @@ export function createWebConnectors(
 		},
 		async beginSignIn(connectorId, existingSecretId, signal, bank) {
 			if ((connectorId === "bank") !== (bank !== undefined)) throw new Error("Invalid bank sign-in.");
+			if (HOSTED_CONNECTORS.find((item) => item.id === connectorId)?.tokenOnly)
+				throw new Error("This service connects with an API token.");
 			const returnTo = `${location.origin}/${location.hash}`;
 			return start(connectorId, await ticket(connectorId, existingSecretId, signal), returnTo, signal, bank);
 		},

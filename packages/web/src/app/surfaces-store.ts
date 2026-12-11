@@ -13,6 +13,7 @@ import {
 	isMissingSurfaceRpcError,
 	isSurfacesDisabledError,
 	type SetSurfaceAppRuntimeConfigInput,
+	type SetSurfaceExternalHostInput,
 	type StartSurfaceSessionOptions,
 } from "@qorpera/cloud-client/surfaces";
 import {
@@ -37,6 +38,7 @@ import {
 	type SurfaceImageRef,
 	type SurfaceMigrationChecklist,
 	type SurfacePreviewCompositionState,
+	type SurfacePublishTarget,
 	type SurfaceReconciliation,
 	type SurfaceSession,
 	type SurfaceSessionArtifact,
@@ -137,6 +139,7 @@ export type SurfacesClient = Pick<
 			| "createSurface"
 			| "listCompanyCodeRepositories"
 			| "bindSurfaceRepository"
+			| "setSurfaceExternalHost"
 			| "getSurfaceAppRuntimeConfig"
 			| "setSurfaceAppRuntimeConfig"
 			| "grantAppSecret"
@@ -379,6 +382,9 @@ export interface SurfacesState {
 	readonly publishedChangeIds: Readonly<Record<string, true>>;
 	readonly studioPatches: Readonly<Record<string, readonly StudioPatchOp[]>>;
 	readonly variantPick: Readonly<Record<string, string>>;
+	readonly layersOff: Readonly<Record<string, true>>;
+	readonly layered: Readonly<Record<string, true>>;
+	readonly layerPublish: Readonly<Record<string, LayerPublishRun>>;
 	readonly insteadOf?: { readonly surfaceId: string; readonly explorationId: string };
 	readonly collapsed: Readonly<Record<string, true>>;
 	readonly notes: readonly SurfaceNote[];
@@ -759,13 +765,69 @@ export function openExplorations(workspace: SurfaceWorkspace | undefined): Surfa
 	return workspace?.explorations.filter((set) => set.status === "open") ?? [];
 }
 
+export type LayerPublishStep = "build" | "review" | "ship" | "done" | "failed";
+
+export interface LayerPublishRun {
+	readonly step: LayerPublishStep;
+	readonly sessionIds: readonly string[];
+	readonly count: number;
+	readonly target: SurfacePublishTarget;
+	readonly error?: string;
+}
+
+export interface SurfaceLayer {
+	readonly session: SurfaceSession;
+	readonly ready: boolean;
+	readonly on: boolean;
+}
+
+const LAYER_PUBLISH_POLL_MS = 3_000;
+const LAYER_PUBLISH_WAIT_MS = 10 * 60_000;
+
+export function isLayerReady(session: SurfaceSession): boolean {
+	return !isRunningSession(session) && session.changes.some((change) => change.status === "staged");
+}
+
+export function surfaceLayers(
+	state: Pick<SurfacesState, "layersOff">,
+	workspace: SurfaceWorkspace | undefined,
+): SurfaceLayer[] {
+	if (!workspace) return [];
+	const layers: SurfaceLayer[] = [];
+	for (const session of workspace.activeSessions) {
+		if (isOpenVariant(session, workspace)) continue;
+		const ready = isLayerReady(session);
+		const needsYou =
+			session.state === "failed" ||
+			session.state === "needs_input" ||
+			Boolean(session.question) ||
+			session.changes.some((change) => change.status === "conflicted");
+		if (!ready && !needsYou && !isRunningSession(session)) continue;
+		layers.push({ session, ready, on: ready && !state.layersOff[session.id] });
+	}
+	return layers;
+}
+
 export function shownSessionIds(
-	state: Pick<SurfacesState, "drawer" | "variantPick">,
+	state: Pick<SurfacesState, "drawer" | "variantPick"> & Partial<Pick<SurfacesState, "layersOff" | "layered">>,
 	workspace: SurfaceWorkspace | undefined,
 ): ReadonlySet<string> {
 	if (!workspace) return new Set();
 	const drawer = state.drawer;
-	if (drawer && drawer.surfaceId === workspace.surface.id && !drawer.explorationId) return new Set([drawer.sessionId]);
+	const focused =
+		drawer && drawer.surfaceId === workspace.surface.id && !drawer.explorationId ? drawer.sessionId : null;
+	const layersOff = state.layersOff;
+	if (layersOff && state.layered?.[workspace.surface.id]) {
+		const shown = new Set<string>();
+		if (focused) shown.add(focused);
+		for (const layer of surfaceLayers({ layersOff }, workspace)) if (layer.on) shown.add(layer.session.id);
+		for (const exploration of openExplorations(workspace)) {
+			const picked = state.variantPick[exploration.id] ?? exploration.variantSessionIds[0];
+			if (picked) shown.add(picked);
+		}
+		return shown;
+	}
+	if (focused) return new Set([focused]);
 	return new Set(
 		openExplorations(workspace)
 			.map((exploration) => state.variantPick[exploration.id] ?? exploration.variantSessionIds[0])
@@ -1942,6 +2004,9 @@ export class SurfacesStore {
 			publishedChangeIds: {},
 			studioPatches: {},
 			variantPick: {},
+			layersOff: {},
+			layered: {},
+			layerPublish: {},
 			collapsed: {},
 			notes: [],
 			sessionImages: {},
@@ -5188,7 +5253,8 @@ export class SurfacesStore {
 		return outcome;
 	}
 
-	async approveAll(sessionId: string): Promise<boolean> {
+	async approveAll(sessionId: string, options: { readonly offerUndo?: boolean } = {}): Promise<boolean> {
+		const offerUndo = options.offerUndo !== false;
 		const before = this.session(sessionId);
 		const found = this.#sessionAt(sessionId);
 		if (this.isLocalInteractive && found && isLocalSurfaceId(found.workspace.surface.id)) {
@@ -5209,7 +5275,7 @@ export class SurfacesStore {
 			this.#commitLocalChangesToBase(found.workspace.surface.id, openIds);
 			if (this.drawerOpenOn(sessionId)) this.store.set({ drawer: undefined });
 			this.#applySession(updated, "history");
-			if (openIds.length > 0) {
+			if (offerUndo && openIds.length > 0) {
 				this.#offerUndo(formatTrackTitle(updated), openIds, this.#undoVerb(found.workspace.surface));
 			}
 			return true;
@@ -5236,8 +5302,8 @@ export class SurfacesStore {
 		this.#applySession(updated, approvalOutcome(updated, false));
 		const verb = this.#undoVerbFor(updated.surfaceId);
 		const label = formatTrackTitle(updated);
-		if (merged.length > 0) this.#offerUndo(label, merged, verb);
-		else if (merging.length > 0) this.#offerPendingMerge(updated.surfaceId, label, merging, verb);
+		if (offerUndo && merged.length > 0) this.#offerUndo(label, merged, verb);
+		else if (offerUndo && merging.length > 0) this.#offerPendingMerge(updated.surfaceId, label, merging, verb);
 		else if (updated.changes.some(isOpenChange)) void this.refreshWorkspace(updated.surfaceId);
 		void this.refreshSurfaces();
 		return true;
@@ -6796,6 +6862,174 @@ export class SurfacesStore {
 				for (const resolve of debouncedWaiters) resolve();
 			}
 		}
+	}
+
+	useLayers(surfaceId: string, on: boolean): void {
+		if (Boolean(this.state.layered[surfaceId]) === on) return;
+		this.store.set((state) => {
+			const layered = { ...state.layered };
+			if (on) layered[surfaceId] = true;
+			else delete layered[surfaceId];
+			return { layered };
+		});
+		void this.#syncPreview(surfaceId);
+	}
+
+	layers(surfaceId: string): SurfaceLayer[] {
+		return surfaceLayers(this.state, this.workspace(surfaceId));
+	}
+
+	async setLayerOn(surfaceId: string, sessionId: string, on: boolean): Promise<void> {
+		this.store.set((state) => {
+			const layersOff = { ...state.layersOff };
+			if (on) delete layersOff[sessionId];
+			else layersOff[sessionId] = true;
+			return {
+				layersOff,
+				...(state.mode === "live" || state.mode === "report"
+					? { mode: "preview" as const, activeReportSlug: undefined }
+					: {}),
+			};
+		});
+		await this.#syncPreview(surfaceId);
+	}
+
+	layerPublish(surfaceId: string): LayerPublishRun | undefined {
+		return this.state.layerPublish[surfaceId];
+	}
+
+	clearLayerPublish(surfaceId: string): void {
+		const run = this.state.layerPublish[surfaceId];
+		if (!run || run.step === "build" || run.step === "review" || run.step === "ship") return;
+		this.store.set((state) => {
+			const layerPublish = { ...state.layerPublish };
+			delete layerPublish[surfaceId];
+			return { layerPublish };
+		});
+	}
+
+	async publishLayers(surfaceId: string): Promise<boolean> {
+		const surface = this.state.surfaces.find((item) => item.id === surfaceId);
+		const running = this.state.layerPublish[surfaceId];
+		if (!surface || (running && running.step !== "done" && running.step !== "failed")) return false;
+		const sessionIds = this.layers(surfaceId)
+			.filter((layer) => layer.on)
+			.map((layer) => layer.session.id);
+		if (sessionIds.length === 0) return false;
+		const target = surface.publishTarget ?? "qorpera_edge";
+		const put = (step: LayerPublishStep, error?: string) =>
+			this.store.set((state) => ({
+				layerPublish: {
+					...state.layerPublish,
+					[surfaceId]: { step, sessionIds, count: sessionIds.length, target, ...(error ? { error } : {}) },
+				},
+			}));
+		const fail = (error: string | undefined) => {
+			put("failed", error || t("Publishing stopped. Nothing went live."));
+			return false;
+		};
+		put("build");
+		const changeIds = new Set<string>();
+		for (const sessionId of sessionIds) {
+			for (const change of this.session(sessionId)?.changes ?? [])
+				if (change.status === "staged") changeIds.add(change.id);
+			if (!(await this.approveAll(sessionId, { offerUndo: false }))) return fail(this.state.error);
+		}
+		const changeStatus = () => {
+			const statuses: SurfaceChangeUnit["status"][] = [];
+			for (const session of this.workspace(surfaceId)?.activeSessions ?? []) {
+				for (const change of session.changes) if (changeIds.has(change.id)) statuses.push(change.status);
+			}
+			for (const session of this.workspace(surfaceId)?.recentHistory ?? []) {
+				for (const change of session.changes) if (changeIds.has(change.id)) statuses.push(change.status);
+			}
+			return statuses;
+		};
+		const landed = await this.#waitForSurface(
+			surfaceId,
+			() => !changeStatus().some((status) => status === "merging" || status === "staged"),
+		);
+		if (!landed) return fail(t("Building took too long. Try Publish again."));
+		if (changeStatus().some((status) => status === "conflicted"))
+			return fail(t("A layer clashed with the live site. Ask for a fix, then publish again."));
+		put("review");
+		await Promise.all([this.refreshWorkspace(surfaceId), this.refreshSurfaces()]);
+		put("ship");
+		const before = this.state.surfaces.find((item) => item.id === surfaceId);
+		const alreadyShipping = before?.publishStatus === "publishing";
+		const nothingLeft = Boolean(before && before.unpublishedChangeCount === 0 && !before.hasUnpublishedChanges);
+		if (!alreadyShipping && !nothingLeft && !(await this.publish(surfaceId, { quiet: true })))
+			return fail(this.state.error);
+		const shipped = await this.#waitForSurface(
+			surfaceId,
+			() => this.state.surfaces.find((item) => item.id === surfaceId)?.publishStatus !== "publishing",
+		);
+		if (!shipped) return fail(t("Publishing took too long. Check back in a moment."));
+		const after = this.state.surfaces.find((item) => item.id === surfaceId);
+		if (after?.publishStatus === "failed") return fail(after.lastPublishError?.split("\n")[0]);
+		put("done");
+		return true;
+	}
+
+	#waitForSurface(surfaceId: string, done: () => boolean): Promise<boolean> {
+		if (done()) return Promise.resolve(true);
+		return new Promise((resolve) => {
+			const signal = this.#options.signal;
+			const started = Date.now();
+			let poll: ReturnType<typeof setTimeout> | undefined;
+			const finish = (value: boolean) => {
+				unsubscribe();
+				clearTimeout(poll);
+				signal.removeEventListener("abort", aborted);
+				resolve(value);
+			};
+			const aborted = () => finish(false);
+			const unsubscribe = this.store.subscribe(() => {
+				if (done()) finish(true);
+			});
+			const tick = () => {
+				if (Date.now() - started > LAYER_PUBLISH_WAIT_MS) return finish(false);
+				void Promise.all([this.refreshWorkspace(surfaceId), this.refreshSurfaces()]).then(() => {
+					if (done()) finish(true);
+				});
+				poll = setTimeout(tick, LAYER_PUBLISH_POLL_MS);
+			};
+			signal.addEventListener("abort", aborted, { once: true });
+			poll = setTimeout(tick, LAYER_PUBLISH_POLL_MS);
+		});
+	}
+
+	async setSurfaceExternalHost(
+		surfaceId: string,
+		input: SetSurfaceExternalHostInput,
+	): Promise<SurfaceSummary | undefined> {
+		const surface = this.state.surfaces.find((item) => item.id === surfaceId);
+		if (!surface || surface.sourceKind !== "code_repo") return undefined;
+		const local = this.state.source !== "cloud" || isLocalSurfaceId(surfaceId);
+		const updated = local
+			? {
+					...surface,
+					externalHostUrl: input.externalHostUrl,
+					externalHostProvider: input.externalHostUrl ? (input.externalHostProvider ?? "custom") : null,
+					publishTarget: input.publishTarget,
+				}
+			: await this.#run(`surface:external-host:${surfaceId}`, async (client) => {
+					if (!client.setSurfaceExternalHost) throw new Error(this.#options.unavailableMessage);
+					return await client.setSurfaceExternalHost(surfaceId, input);
+				});
+		if (!updated) return undefined;
+		this.#surfacesMutationEpoch += 1;
+		this.store.set((state) => {
+			const existing = state.workspaces[surfaceId];
+			return {
+				surfaces: state.surfaces.map((item) => (item.id === surfaceId ? updated : item)),
+				...(existing
+					? { workspaces: { ...state.workspaces, [surfaceId]: { ...existing, surface: updated } } }
+					: {}),
+				error: undefined,
+			};
+		});
+		return updated;
 	}
 
 	async publish(surfaceId: string, options: QuietCall = {}): Promise<boolean> {

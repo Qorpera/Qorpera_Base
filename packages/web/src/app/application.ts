@@ -3889,6 +3889,29 @@ export function mountApplication(
 							},
 							loadStudioFiles,
 							live: { numbers: numbersHost(), data: dataHost() },
+							sitePanel: true,
+							cloudflare: () => {
+								if (!managesSites()) return undefined;
+								const connectors = createWebConnectors(cloud, controller.profile);
+								const current = async (signal?: AbortSignal) =>
+									(await connectors.list(signal)).find(
+										(item) => item.connectorId === "cloudflare" && item.status === "active",
+									);
+								return {
+									connected: async (signal) => Boolean(await current(signal)),
+									connect: async (token, signal) => {
+										await connectors.captureToken(
+											"cloudflare",
+											token,
+											(await current(signal))?.secretId,
+											signal,
+										);
+										const fresh = await current(signal);
+										if (fresh && !fresh.availableToAllAgents)
+											await connectors.grantAllAgents(fresh.secretId, signal);
+									},
+								};
+							},
 						},
 						route.id ?? "",
 					);

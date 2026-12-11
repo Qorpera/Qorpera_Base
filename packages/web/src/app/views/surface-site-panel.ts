@@ -1,0 +1,2350 @@
+import {
+	type CompanyCodeRepositorySummary,
+	isSurfaceExternalHostUrl,
+	type SurfaceExternalHostProvider,
+	type SurfacePublishTarget,
+	type SurfaceSummary,
+} from "@qorpera/contracts";
+import {
+	type CompanySiteHostingState,
+	type CustomDomainStatus,
+	domainDnsSetup,
+	isApexHostname,
+	registrableDomain,
+	type SiteAccess,
+	type SiteAccessChange,
+	type SiteCustomDomain,
+	type SiteDnsRecord,
+	type SiteHostingEntry,
+	siteAccessOf,
+	siteDnsRecords,
+	validateCustomDomainInput,
+	validateSiteAccessChange,
+} from "../../cloud/site-hosting.ts";
+import { conversationTimestampLabel } from "../../ui/conversation-timestamps.ts";
+import { h, icon } from "../../ui/dom.ts";
+import { phrase, t } from "../../ui/preferences.ts";
+import { type LayerPublishRun, openExplorations, type SurfaceLayer, type SurfacesStore } from "../surfaces-store.ts";
+import { toClipboard } from "./site-shared.ts";
+import { addressRefusal, type SurfaceSiteHosting } from "./surface-address-sheet.ts";
+import { sessionMark } from "./surface-session-drawer.ts";
+
+export interface SurfaceCloudflareAccess {
+	connected(signal?: AbortSignal): Promise<boolean>;
+	connect(token: string, signal?: AbortSignal): Promise<void>;
+}
+
+export interface SurfaceSitePanelHost {
+	readonly store: SurfacesStore;
+	readonly siteHosting?: (surface: SurfaceSummary) => SurfaceSiteHosting | undefined;
+	readonly managesSites?: () => boolean;
+	readonly cloudflare?: () => SurfaceCloudflareAccess | undefined;
+	readonly moreSettings?: (anchor: HTMLElement) => void;
+	readonly changed: () => void;
+	readonly signal: AbortSignal;
+}
+
+export type SitePanelGate =
+	| { readonly kind: "password"; readonly name: string; readonly pending: boolean }
+	| { readonly kind: "offline"; readonly name: string; readonly message: string; readonly pending: boolean };
+
+type AddStep = "idle" | "enter" | "where" | "cf" | "cfrun" | "dns";
+type Wizard = 0 | 1 | 2 | 3;
+type PublishWord = "edge" | "pr" | "push";
+
+interface HostDraft {
+	repositoryKey: string;
+	provider: SurfaceExternalHostProvider;
+	url: string;
+	target: SurfacePublishTarget;
+}
+
+interface Loaded {
+	readonly state: CompanySiteHostingState;
+	readonly entry: SiteHostingEntry;
+}
+
+export const SITE_PANEL_POLL_MS = 15_000;
+export const SITE_PANEL_DONE_MS = 5_000;
+export const SITE_PANEL_ARM_MS = 4_000;
+const COPIED_MS = 1_600;
+const DEFAULT_OFFLINE_MESSAGE = phrase("We are making some changes. Back soon.");
+const PROVIDERS: readonly SurfaceExternalHostProvider[] = ["cloudflare", "vercel", "custom"];
+const WIZARD_TARGETS: readonly SurfacePublishTarget[] = ["github_pr", "github_push", "qorpera_edge"];
+const SEGMENT_TARGETS: readonly SurfacePublishTarget[] = ["qorpera_edge", "github_pr", "github_push"];
+const HOST_DASHBOARDS: Readonly<Record<SurfaceExternalHostProvider, string | null>> = {
+	cloudflare: "https://dash.cloudflare.com",
+	vercel: "https://vercel.com/dashboard",
+	custom: null,
+};
+
+function wordOf(target: SurfacePublishTarget): PublishWord {
+	return target === "github_pr" ? "pr" : target === "github_push" ? "push" : "edge";
+}
+
+function layerCount(count: number): string {
+	return count === 1 ? t("1 layer") : t("{count} layers", { count });
+}
+
+function hostName(provider: SurfaceExternalHostProvider | null | undefined): string {
+	return provider === "cloudflare" ? "Cloudflare" : provider === "vercel" ? "Vercel" : t("your host");
+}
+
+function hostNameCap(provider: SurfaceExternalHostProvider | null | undefined): string {
+	return provider === "cloudflare" ? "Cloudflare" : provider === "vercel" ? "Vercel" : t("Your host");
+}
+
+function hostOfUrl(url: string | null | undefined): string {
+	if (!url) return "";
+	try {
+		return new URL(url).host;
+	} catch {
+		return url.replace(/^https?:\/\//, "").replace(/\/.*$/, "");
+	}
+}
+
+export function normalizeExternalHostUrl(raw: string): string | null {
+	const trimmed = raw.trim();
+	if (!trimmed) return null;
+	const withScheme = /^[a-z]+:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+	const cleaned = withScheme.replace(/\/+$/, "").toLowerCase();
+	return isSurfaceExternalHostUrl(cleaned) ? cleaned : null;
+}
+
+function repoLabel(repo: Pick<CompanyCodeRepositorySummary, "owner" | "name">): string {
+	return `${repo.owner}/${repo.name}`;
+}
+
+function liveDomain(entry: SiteHostingEntry | undefined): SiteCustomDomain | undefined {
+	const domains = entry?.domains ?? [];
+	return (
+		domains.find((domain) => domain.isPrimary && domain.status === "tls_active") ??
+		domains.find((domain) => domain.status === "tls_active")
+	);
+}
+
+function domainWaiting(status: CustomDomainStatus): boolean {
+	return status === "pending_dns" || status === "failed" || status === "moved";
+}
+
+export function siteDomainRecords(state: CompanySiteHostingState, domain: SiteCustomDomain): SiteDnsRecord[] {
+	const dns = domainDnsSetup(state, domain);
+	if (domain.proxied) {
+		const routed = dns.cnameTarget ? { ...dns, recordType: "CNAME" as const } : dns;
+		return siteDnsRecords(domain.hostname, routed);
+	}
+	const records = siteDnsRecords(domain.hostname, dns);
+	return domain.isApex ? records : records.filter((record) => record.type !== "TXT");
+}
+
+function recordName(record: SiteDnsRecord): string {
+	return record.host || "@";
+}
+
+function accessProblemText(problem: string): string {
+	if (problem === "Keep the message to one short paragraph.") return t("Keep the message to one short paragraph.");
+	if (problem === "Use at least 10 characters for the password.")
+		return t("Use at least 10 characters for the password.");
+	return t("Write a short message for visitors.");
+}
+
+function domainProblemText(problem: string): string {
+	if (problem === "IP addresses cannot be added as custom domains.")
+		return t("IP addresses cannot be added as custom domains.");
+	if (problem === "Platform domains cannot be added as custom domains.")
+		return t("Platform domains cannot be added as custom domains.");
+	return t("Enter a valid domain name such as example.dk or www.example.dk.");
+}
+
+export class SurfaceSitePanel {
+	readonly el = h("aside", { class: "surface-site-panel", "aria-label": t("Site") });
+	readonly #host: SurfaceSitePanelHost;
+	readonly #top = h("div", { class: "surface-site-top" });
+	readonly #body = h("div", { class: "surface-site-body" });
+	readonly #foot = h("div", { class: "surface-site-foot" });
+	readonly #askSlot = h("div", { class: "surface-site-ask" });
+	readonly #publishSlot = h("div", { class: "surface-site-publish-slot" });
+	readonly #passwordInput = h("input", {
+		class: "surface-site-input",
+		type: "text",
+		autocomplete: "off",
+		spellcheck: "false",
+		placeholder: t("Choose a password"),
+	});
+	readonly #messageInput = h("textarea", { class: "surface-site-input", rows: 2, maxlength: 280 });
+	readonly #domainInput = h("input", {
+		class: "surface-site-input",
+		type: "text",
+		autocomplete: "off",
+		spellcheck: "false",
+		placeholder: t("shop.example.com"),
+	});
+	readonly #tokenInput = h("input", {
+		class: "surface-site-input",
+		type: "password",
+		autocomplete: "off",
+		placeholder: t("Token with Zone, DNS, Edit"),
+	});
+	readonly #urlInput = h("input", {
+		class: "surface-site-input",
+		type: "url",
+		autocomplete: "off",
+		spellcheck: "false",
+		placeholder: t("https://example.com"),
+	});
+	#surface: SurfaceSummary | undefined;
+	#target: SurfaceSiteHosting | undefined;
+	#loaded: Loaded | undefined;
+	#readFailed = false;
+	#reading: AbortController | undefined;
+	#pollTimer: ReturnType<typeof setTimeout> | undefined;
+	#password: string | undefined;
+	#passwordFor = "";
+	#siteOpen = false;
+	#pending: SiteAccess | null = null;
+	#accessStep: "idle" | "applying" | "done" = "idle";
+	#accessProblem: string | undefined;
+	#accessTimer: ReturnType<typeof setTimeout> | undefined;
+	#alsoPublish = false;
+	#armed = false;
+	#armTimer: ReturnType<typeof setTimeout> | undefined;
+	#doneTimer: ReturnType<typeof setTimeout> | undefined;
+	#doneFor: LayerPublishRun | undefined;
+	#copied = "";
+	#copiedTimer: ReturnType<typeof setTimeout> | undefined;
+	#wizard: Wizard = 0;
+	#draft: HostDraft | undefined;
+	#repos: readonly CompanyCodeRepositorySummary[] | undefined;
+	#reposFailed = false;
+	#hostProblem: string | undefined;
+	#hostSaving = false;
+	#add: AddStep = "idle";
+	#addHost = "";
+	#addProblem: string | undefined;
+	#addBusy = false;
+	#dnsAt: "cf" | "other" = "other";
+	#proxied = true;
+	#cfConnected: boolean | undefined;
+	#cfSessionId: string | undefined;
+	#checking = false;
+	#shownKey = "";
+	#composer: HTMLElement | undefined;
+
+	constructor(host: SurfaceSitePanelHost) {
+		this.#host = host;
+		this.el.append(this.#top, this.#body, this.#foot);
+		this.#foot.append(this.#askSlot, this.#publishSlot);
+		this.#domainInput.addEventListener("keydown", (event) => {
+			if (event.key !== "Enter") return;
+			event.preventDefault();
+			this.#submitDomain();
+		});
+		this.#urlInput.addEventListener("input", () => {
+			if (this.#draft) this.#draft.url = this.#urlInput.value;
+			if (this.#hostProblem) {
+				this.#hostProblem = undefined;
+				this.#paint(true);
+			}
+		});
+		this.#tokenInput.addEventListener("input", () => this.#syncTokenButton());
+		this.#messageInput.addEventListener("input", () => {
+			if (this.#pending === "offline") this.#host.changed();
+		});
+		host.signal.addEventListener("abort", () => this.#stopTimers());
+	}
+
+	get siteOpen(): boolean {
+		return this.#siteOpen;
+	}
+
+	get tall(): boolean {
+		return this.#siteOpen || this.#host.store.state.mode !== "live";
+	}
+
+	adoptComposer(composer: HTMLElement): void {
+		this.#composer = composer;
+		if (composer.parentElement !== this.#askSlot) this.#askSlot.append(composer);
+	}
+
+	gate(): SitePanelGate | undefined {
+		const surface = this.#surface;
+		const entry = this.#loaded?.entry;
+		if (!surface || !entry || this.#served()) return undefined;
+		const name = this.#siteName();
+		if (this.#siteOpen && this.#pending && this.#pending !== "live") {
+			return this.#pending === "password"
+				? { kind: "password", name, pending: true }
+				: {
+						kind: "offline",
+						name,
+						message: this.#messageInput.value.trim() || t(DEFAULT_OFFLINE_MESSAGE),
+						pending: true,
+					};
+		}
+		if (this.#siteOpen && this.#pending === "live") return undefined;
+		if (this.#host.store.state.mode !== "live") return undefined;
+		const access = siteAccessOf(entry);
+		if (access === "password") return { kind: "password", name, pending: false };
+		if (access === "offline")
+			return { kind: "offline", name, message: entry.offlineMessage ?? t(DEFAULT_OFFLINE_MESSAGE), pending: false };
+		return undefined;
+	}
+
+	close(): void {
+		if (!this.#siteOpen) return;
+		this.#siteOpen = false;
+		this.#pending = this.#accessStep === "applying" ? this.#pending : null;
+		this.#wizard = 0;
+		this.#paint(true);
+		this.#host.changed();
+	}
+
+	update(surface: SurfaceSummary | undefined): void {
+		if (surface?.id !== this.#surface?.id) this.#reset();
+		this.#surface = surface;
+		if (!surface) {
+			this.#shownKey = "";
+			return;
+		}
+		const target = this.#host.siteHosting?.(surface);
+		if (target?.siteId !== this.#target?.siteId || target?.client !== this.#target?.client) {
+			this.#target = target;
+			this.#loaded = undefined;
+			this.#readFailed = false;
+			if (target) void this.#read();
+		}
+		const run = this.#host.store.layerPublish(surface.id);
+		if (run?.step === "done" && this.#doneFor !== run) {
+			this.#doneFor = run;
+			clearTimeout(this.#doneTimer);
+			this.#doneTimer = setTimeout(() => this.#host.store.clearLayerPublish(surface.id), SITE_PANEL_DONE_MS);
+		}
+		this.#paint(false);
+	}
+
+	#reset(): void {
+		this.#stopTimers();
+		this.#reading?.abort();
+		this.#reading = undefined;
+		this.#target = undefined;
+		this.#loaded = undefined;
+		this.#password = undefined;
+		this.#passwordFor = "";
+		this.#siteOpen = false;
+		this.#pending = null;
+		this.#accessStep = "idle";
+		this.#accessProblem = undefined;
+		this.#alsoPublish = false;
+		this.#armed = false;
+		this.#wizard = 0;
+		this.#draft = undefined;
+		this.#add = "idle";
+		this.#addHost = "";
+		this.#addProblem = undefined;
+		this.#cfSessionId = undefined;
+		this.#shownKey = "";
+	}
+
+	#stopTimers(): void {
+		clearTimeout(this.#pollTimer);
+		clearTimeout(this.#armTimer);
+		clearTimeout(this.#doneTimer);
+		clearTimeout(this.#accessTimer);
+		clearTimeout(this.#copiedTimer);
+	}
+
+	#served(): boolean {
+		const surface = this.#surface;
+		return Boolean(surface?.externalHostUrl && surface.publishTarget && surface.publishTarget !== "qorpera_edge");
+	}
+
+	#siteName(): string {
+		const surface = this.#surface;
+		if (this.#served()) return hostOfUrl(surface?.externalHostUrl);
+		const domain = liveDomain(this.#loaded?.entry);
+		return domain?.hostname ?? hostOfUrl(surface?.liveUrl) ?? surface?.title ?? "";
+	}
+
+	#canManage(): boolean {
+		return this.#host.managesSites?.() === true;
+	}
+
+	async #read(): Promise<void> {
+		const target = this.#target;
+		if (!target) return;
+		this.#reading?.abort();
+		const reading = new AbortController();
+		this.#reading = reading;
+		clearTimeout(this.#pollTimer);
+		try {
+			const state = await target.client.read(AbortSignal.any([reading.signal, this.#host.signal]));
+			if (reading.signal.aborted || target !== this.#target) return;
+			const entry = state.sites.get(target.siteId);
+			this.#loaded = entry ? { state, entry } : undefined;
+			this.#readFailed = !entry;
+		} catch {
+			if (reading.signal.aborted || target !== this.#target) return;
+			this.#readFailed = true;
+		}
+		this.#settleAddFlow();
+		this.#paint(false);
+		this.#host.changed();
+		this.#schedule();
+		if (this.#loaded && siteAccessOf(this.#loaded.entry) === "password") void this.#loadPassword();
+	}
+
+	#schedule(): void {
+		clearTimeout(this.#pollTimer);
+		const waiting = this.#loaded?.entry.domains.some((domain) => domain.status !== "tls_active");
+		if (!waiting && this.#add !== "cfrun" && this.#add !== "dns") return;
+		this.#pollTimer = setTimeout(() => {
+			if (!this.#host.signal.aborted) void this.#read();
+		}, SITE_PANEL_POLL_MS);
+	}
+
+	async #loadPassword(): Promise<void> {
+		const target = this.#target;
+		if (!target || !this.#canManage() || this.#passwordFor === target.siteId) return;
+		this.#passwordFor = target.siteId;
+		try {
+			const password = await target.client.password(target.siteId, this.#host.signal);
+			if (target !== this.#target) return;
+			this.#password = password;
+			this.#paint(true);
+		} catch {
+			if (target === this.#target) this.#passwordFor = "";
+		}
+	}
+
+	#paintKey(): string {
+		const surface = this.#surface;
+		const store = this.#host.store;
+		const state = store.state;
+		if (!surface) return "";
+		const workspace = store.workspace(surface.id);
+		return JSON.stringify([
+			surface,
+			state.mode,
+			state.layersOff,
+			state.layerPublish[surface.id] ?? null,
+			workspace?.activeSessions ?? null,
+			workspace?.explorations ?? null,
+			this.#loaded?.entry ?? null,
+			this.#loaded?.state.edgeCnameTarget ?? null,
+			this.#readFailed,
+			this.#password ?? null,
+			this.#siteOpen,
+			this.#pending,
+			this.#accessStep,
+			this.#accessProblem ?? null,
+			this.#alsoPublish,
+			this.#armed,
+			this.#copied,
+			this.#wizard,
+			this.#draft ?? null,
+			this.#repos?.length ?? null,
+			this.#reposFailed,
+			this.#hostProblem ?? null,
+			this.#hostSaving,
+			this.#add,
+			this.#addHost,
+			this.#addProblem ?? null,
+			this.#addBusy,
+			this.#dnsAt,
+			this.#proxied,
+			this.#cfConnected ?? null,
+			this.#cfSessionId ?? null,
+			this.#checking,
+			this.#canManage(),
+			Boolean(state.busy[`surface:external-host:${surface.id}`]),
+		]);
+	}
+
+	#paint(force: boolean): void {
+		const surface = this.#surface;
+		if (!surface) return;
+		const key = this.#paintKey();
+		if (!force && key === this.#shownKey) return;
+		this.#shownKey = key;
+		const focused = document.activeElement;
+		const focusKey =
+			focused instanceof HTMLElement && this.el.contains(focused) && !(focused instanceof HTMLInputElement)
+				? focused.dataset.key
+				: undefined;
+		const tall = this.tall;
+		this.el.classList.toggle("is-tall", tall);
+		this.el.classList.toggle("is-site-open", this.#siteOpen);
+		this.#top.replaceChildren(...this.#topRow(surface));
+		const showLayers = !this.#siteOpen && this.#host.store.state.mode !== "live";
+		this.#body.hidden = !tall;
+		this.#foot.hidden = !showLayers;
+		if (this.#siteOpen)
+			this.#body.replaceChildren(this.#wizard > 0 ? this.#wizardView(surface) : this.#siteView(surface));
+		else if (showLayers) this.#body.replaceChildren(this.#layersView(surface));
+		else this.#body.replaceChildren();
+		if (showLayers) this.#publishSlot.replaceChildren(this.#publishView(surface));
+		if (this.#composer && this.#composer.parentElement !== this.#askSlot) this.#askSlot.append(this.#composer);
+		if (focusKey)
+			this.el.querySelector<HTMLElement>(`[data-key="${CSS.escape(focusKey)}"]`)?.focus({ preventScroll: true });
+		this.#syncTokenButton();
+	}
+
+	#status(): { readonly tone: string; readonly short: string } {
+		const surface = this.#surface;
+		if (this.#served())
+			return { tone: "is-live", short: t("Live on {host}", { host: hostNameCap(surface?.externalHostProvider) }) };
+		if (this.#accessStep === "applying") return { tone: "is-updating", short: t("Updating…") };
+		const entry = this.#loaded?.entry;
+		if (!entry) return { tone: "is-unknown", short: this.#readFailed || !this.#target ? t("Site") : t("Checking…") };
+		const access = siteAccessOf(entry);
+		if (access === "password") return { tone: "is-password", short: t("Password protected") };
+		if (access === "offline") return { tone: "is-offline", short: t("Offline") };
+		return { tone: "is-live", short: t("Live for everyone") };
+	}
+
+	#topRow(surface: SurfaceSummary): HTMLElement[] {
+		const store = this.#host.store;
+		const name = this.#siteName();
+		const status = this.#status();
+		const address = h(
+			"button",
+			{
+				type: "button",
+				class: "surface-site-address",
+				"aria-expanded": String(this.#siteOpen),
+				"aria-label": t("Domain and hosting for {site}", { site: name }),
+				"data-key": "address",
+				onClick: () => this.#toggleSite(),
+			},
+			h("span", { class: "surface-site-bead", "aria-hidden": "true" }, icon("globe")),
+			h(
+				"span",
+				{ class: "surface-site-address-copy" },
+				h("span", { class: "surface-site-address-name" }, name),
+				h(
+					"span",
+					{ class: `surface-site-status ${status.tone}` },
+					h("span", { class: "surface-site-dot", "aria-hidden": "true" }),
+					status.short,
+				),
+			),
+			h(
+				"span",
+				{ class: "surface-site-chevron", "aria-hidden": "true" },
+				icon(this.#siteOpen ? "chevron" : "chevron-down"),
+			),
+		);
+		if (this.#siteOpen) {
+			return [
+				address,
+				h(
+					"button",
+					{
+						type: "button",
+						class: "surface-site-done",
+						"aria-label": t("Close domain and hosting"),
+						"data-key": "site-done",
+						onClick: () => this.close(),
+					},
+					t("Done"),
+				),
+			];
+		}
+		const preview = store.state.mode !== "live";
+		const ready = store.layers(surface.id).filter((layer) => layer.ready).length;
+		return [
+			address,
+			h(
+				"div",
+				{ class: "surface-site-seg", role: "group", "aria-label": t("Show on the page") },
+				h(
+					"button",
+					{
+						type: "button",
+						class: "surface-site-seg-btn",
+						"aria-pressed": String(!preview),
+						"data-key": "show-live",
+						onClick: () => store.setMode("live"),
+					},
+					h("span", { class: "surface-site-live-dot", "aria-hidden": "true" }),
+					t("Live now"),
+				),
+				h(
+					"button",
+					{
+						type: "button",
+						class: "surface-site-seg-btn",
+						"aria-pressed": String(preview),
+						"data-key": "show-preview",
+						onClick: () => store.setMode("preview"),
+					},
+					t("Preview"),
+					h("span", { class: `surface-site-count${ready > 0 ? " has-layers" : ""}` }, String(ready)),
+				),
+			),
+		];
+	}
+
+	#toggleSite(): void {
+		if (this.#siteOpen) {
+			this.close();
+			return;
+		}
+		this.#siteOpen = true;
+		this.#wizard = 0;
+		this.#copied = "";
+		this.#hostProblem = undefined;
+		if (this.#target && !this.#loaded) void this.#read();
+		this.#paint(true);
+		this.#host.changed();
+	}
+
+	#layersView(surface: SurfaceSummary): HTMLElement {
+		const store = this.#host.store;
+		const layers = store.layers(surface.id);
+		const run = store.layerPublish(surface.id);
+		const busy = Boolean(run && run.step !== "done" && run.step !== "failed");
+		const ready = layers.filter((layer) => layer.ready);
+		const on = ready.filter((layer) => layer.on).length;
+		const explorations = openExplorations(store.workspace(surface.id));
+		let n = 0;
+		const rows = layers.map((layer) => {
+			if (layer.ready) n += 1;
+			return this.#layerRow(surface, layer, layer.ready ? n : 0, busy);
+		});
+		const explorationRows = explorations.map((exploration) =>
+			h(
+				"button",
+				{
+					type: "button",
+					class: "surface-site-layer is-exploration",
+					"data-key": `exploration:${exploration.id}`,
+					onClick: () => store.openExplorationDrawer(surface.id, exploration.id),
+				},
+				h("span", { class: "surface-site-layer-n", "aria-hidden": "true" }, icon("sparkle")),
+				h(
+					"span",
+					{ class: "surface-site-layer-copy" },
+					h("b", null, exploration.title),
+					h("span", null, t("Pick one of {count} versions", { count: exploration.variantSessionIds.length })),
+				),
+			),
+		);
+		return h(
+			"div",
+			{ class: "surface-site-layers" },
+			h(
+				"div",
+				{ class: "surface-site-layers-head" },
+				h("h2", null, t("Layers")),
+				ready.length > 0 ? h("span", null, t("{on} of {count} on", { on, count: ready.length })) : null,
+			),
+			rows.length + explorationRows.length > 0
+				? h("div", { class: "surface-site-layer-list" }, ...rows, ...explorationRows)
+				: h("p", { class: "surface-site-empty" }, t("No layers yet. Ask for a change below and it arrives here.")),
+		);
+	}
+
+	#layerRow(surface: SurfaceSummary, layer: SurfaceLayer, n: number, busy: boolean): HTMLElement {
+		const store = this.#host.store;
+		const session = layer.session;
+		const mark = sessionMark(session);
+		const working = mark.mark === "is-running";
+		const meta = working
+			? session.currentActivity?.trim() || t("Building")
+			: mark.mark === "is-failed" || mark.mark === "is-asking"
+				? mark.label
+				: conversationTimestampLabel(new Date(session.updatedAt));
+		const title = session.title || session.prompt;
+		const row = h(
+			"div",
+			{ class: `surface-site-layer${layer.on ? " is-on" : ""}${working ? " is-working" : ""}` },
+			h(
+				"button",
+				{
+					type: "button",
+					class: "surface-site-layer-open",
+					"data-key": `open:${session.id}`,
+					title: t("Open {title}", { title }),
+					onClick: () => store.openDrawer(surface.id, session.id),
+				},
+				h(
+					"span",
+					{ class: `surface-site-layer-n${layer.on ? " is-on" : ""}`, "aria-hidden": "true" },
+					n > 0 ? String(n) : "",
+				),
+				h("span", { class: "surface-site-layer-copy" }, h("b", null, title), h("span", { class: mark.mark }, meta)),
+			),
+		);
+		if (layer.ready) {
+			row.append(
+				h("button", {
+					type: "button",
+					class: "surface-switch surface-site-switch",
+					role: "switch",
+					"aria-checked": String(layer.on),
+					"aria-label": layer.on
+						? t("Hide {title} on the preview", { title })
+						: t("Show {title} on the preview", { title }),
+					disabled: busy,
+					"data-key": `layer:${session.id}`,
+					onClick: () => {
+						this.#disarm();
+						void store.setLayerOn(surface.id, session.id, !layer.on);
+					},
+				}),
+			);
+		} else if (working) {
+			row.append(
+				h("span", { class: "surface-state is-running", role: "img", "aria-label": t("Still being built") }),
+			);
+		}
+		return row;
+	}
+
+	#publishView(surface: SurfaceSummary): HTMLElement {
+		const store = this.#host.store;
+		const run = store.layerPublish(surface.id);
+		if (run && (run.step === "build" || run.step === "review" || run.step === "ship"))
+			return this.#runView(surface, run);
+		if (run?.step === "done") return this.#doneView(surface, run);
+		const on = store.layers(surface.id).filter((layer) => layer.on).length;
+		const target = surface.publishTarget ?? "qorpera_edge";
+		const word = wordOf(target);
+		const armed = this.#armed && on > 0;
+		const label =
+			on === 0
+				? t("Turn on a layer to publish")
+				: armed
+					? word === "pr"
+						? t("Confirm: open a PR with {layers}", { layers: layerCount(on) })
+						: word === "push"
+							? t("Confirm: push {layers}", { layers: layerCount(on) })
+							: t("Confirm: publish {layers}", { layers: layerCount(on) })
+					: word === "pr"
+						? t("Open a PR with {layers}", { layers: layerCount(on) })
+						: word === "push"
+							? t("Push {layers}", { layers: layerCount(on) })
+							: t("Publish {layers}", { layers: layerCount(on) });
+		const note =
+			run?.step === "failed"
+				? (run.error ?? t("Publishing stopped. Nothing went live."))
+				: on === 0
+					? t("Only you can see layers until you publish.")
+					: armed
+						? this.#armedNote(surface, word)
+						: "";
+		return h(
+			"div",
+			{ class: "surface-site-publish-idle" },
+			h(
+				"button",
+				{
+					type: "button",
+					class: `surface-site-publish${armed ? " is-armed" : ""}`,
+					disabled: on === 0 || !store.canStartSessions(surface),
+					"data-key": "publish",
+					onClick: () => this.#publishClick(surface),
+				},
+				label,
+			),
+			h(
+				"span",
+				{
+					class: `surface-site-note${run?.step === "failed" ? " is-problem" : ""}`,
+					role: run?.step === "failed" ? "alert" : null,
+				},
+				note,
+			),
+		);
+	}
+
+	#armedNote(surface: SurfaceSummary, word: PublishWord): string {
+		const repo = surface.repositoryKey ?? "GitHub";
+		if (word === "pr") return t("Click again to open a pull request on {repo}.", { repo });
+		if (word === "push")
+			return t("Click again to push to main. {host} deploys it.", {
+				host: hostNameCap(surface.externalHostProvider),
+			});
+		const access = this.#loaded ? siteAccessOf(this.#loaded.entry) : "live";
+		return access === "live"
+			? t("Click again to put them live on {site}.", { site: this.#siteName() })
+			: t("Click again. Visitors see them once the site is live again.");
+	}
+
+	#publishClick(surface: SurfaceSummary): void {
+		const store = this.#host.store;
+		if (store.layerPublish(surface.id)?.step === "failed") store.clearLayerPublish(surface.id);
+		if (!this.#armed) {
+			this.#armed = true;
+			clearTimeout(this.#armTimer);
+			this.#armTimer = setTimeout(() => this.#disarm(), SITE_PANEL_ARM_MS);
+			this.#paint(true);
+			return;
+		}
+		this.#disarm();
+		void store.publishLayers(surface.id);
+	}
+
+	#disarm(): void {
+		clearTimeout(this.#armTimer);
+		if (!this.#armed) return;
+		this.#armed = false;
+		this.#paint(true);
+	}
+
+	#runView(surface: SurfaceSummary, run: LayerPublishRun): HTMLElement {
+		const word = wordOf(run.target);
+		const repo = surface.repositoryKey ?? "GitHub";
+		const order = ["build", "review", "ship"] as const;
+		const at = order.indexOf(run.step as (typeof order)[number]);
+		const note =
+			run.step === "build"
+				? t("Building {layers} into the site", { layers: layerCount(run.count) })
+				: run.step === "review"
+					? t("Checking the merged result")
+					: word === "pr"
+						? t("Opening a pull request on {repo}", { repo })
+						: word === "push"
+							? t("Pushing to main on {repo}", { repo })
+							: t("Shipping to {site}", { site: this.#siteName() });
+		const shipLabel = word === "pr" ? t("Open PR") : word === "push" ? t("Push") : t("Ship");
+		return h(
+			"div",
+			{ class: "surface-site-run", role: "status" },
+			h(
+				"div",
+				{ class: "surface-site-run-head" },
+				h("span", { class: "surface-site-run-icon", "aria-hidden": "true" }, icon("send")),
+				h("span", { class: "surface-site-run-copy" }, h("b", null, t("Publishing")), h("span", null, note)),
+			),
+			h(
+				"div",
+				{ class: "surface-site-stages" },
+				...order.map((step, index) =>
+					h(
+						"div",
+						{ class: `surface-site-stage${index < at ? " is-done" : index === at ? " is-doing" : ""}` },
+						h("span", { class: "surface-site-stage-bar", "aria-hidden": "true" }),
+						h(
+							"span",
+							{ class: "surface-site-stage-label" },
+							index < at ? icon("check") : null,
+							step === "build" ? t("Build") : step === "review" ? t("Review") : shipLabel,
+						),
+					),
+				),
+			),
+		);
+	}
+
+	#doneView(surface: SurfaceSummary, run: LayerPublishRun): HTMLElement {
+		const word = wordOf(run.target);
+		const host = hostNameCap(surface.externalHostProvider);
+		const repo = surface.repositoryKey ?? "GitHub";
+		const access = this.#loaded ? siteAccessOf(this.#loaded.entry) : "live";
+		const title =
+			word === "pr"
+				? t("Pull request opened")
+				: word === "push"
+					? t("Pushed to main")
+					: access === "live"
+						? t("Live on {site}", { site: this.#siteName() })
+						: access === "password"
+							? t("Published behind the password")
+							: t("Published, site still offline");
+		const note =
+			word === "pr"
+				? t("{layers} on {repo}. {host} deploys after you merge.", { layers: layerCount(run.count), repo, host })
+				: word === "push"
+					? t("{layers} sent. {host} is deploying now.", { layers: layerCount(run.count), host })
+					: t("Shipped {layers} just now", { layers: layerCount(run.count) });
+		return h(
+			"div",
+			{ class: "surface-site-done-card", role: "status" },
+			h("span", { class: "surface-site-done-icon", "aria-hidden": "true" }, icon("check")),
+			h("span", { class: "surface-site-run-copy" }, h("b", null, title), h("span", null, note)),
+		);
+	}
+
+	#siteView(surface: SurfaceSummary): HTMLElement {
+		return h(
+			"div",
+			{ class: "surface-site-sheet" },
+			h("h2", null, t("Who can see the site")),
+			this.#served() ? this.#servedNote(surface) : this.#accessCard(surface),
+			h("h2", null, t("Publishing")),
+			this.#publishingCard(surface),
+			h("h2", null, t("Domains")),
+			this.#domainsView(surface),
+			this.#host.moreSettings
+				? h(
+						"button",
+						{
+							type: "button",
+							class: "surface-site-link",
+							"data-key": "more-settings",
+							onClick: (event: Event) =>
+								this.#host.moreSettings?.(
+									this.#top.querySelector<HTMLElement>(".surface-site-address") ??
+										(event.currentTarget as HTMLElement),
+								),
+						},
+						icon("settings"),
+						t("More site settings"),
+					)
+				: null,
+		);
+	}
+
+	#servedNote(surface: SurfaceSummary): HTMLElement {
+		const host = hostNameCap(surface.externalHostProvider);
+		const dashboard = HOST_DASHBOARDS[surface.externalHostProvider ?? "custom"] ?? surface.externalHostUrl;
+		return h(
+			"div",
+			{ class: "surface-site-card" },
+			h(
+				"span",
+				{ class: "surface-site-card-copy" },
+				h("b", null, t("{host} serves {site}", { host, site: this.#siteName() })),
+				h(
+					"span",
+					null,
+					t(
+						"Who can see it is set there, since Qorpera only sends it changes. Switch Publish to Qorpera Edge to control it here.",
+					),
+				),
+			),
+			dashboard
+				? h(
+						"a",
+						{
+							class: "surface-site-btn",
+							href: dashboard,
+							target: "_blank",
+							rel: "noopener noreferrer",
+							"data-key": "open-host",
+						},
+						t("Open {host}", { host }),
+						icon("external"),
+					)
+				: null,
+		);
+	}
+
+	#accessCard(surface: SurfaceSummary): HTMLElement {
+		const entry = this.#loaded?.entry;
+		if (!entry) {
+			return h(
+				"div",
+				{ class: "surface-site-card" },
+				h(
+					"span",
+					{ class: "surface-site-note" },
+					this.#readFailed || !this.#target
+						? t("The site settings could not be read. Try again in a moment.")
+						: t("Checking…"),
+				),
+			);
+		}
+		const status = siteAccessOf(entry);
+		const shown = this.#pending ?? status;
+		const busy = this.#accessStep === "applying";
+		const manage = this.#canManage();
+		const labels: Readonly<Record<SiteAccess, string>> = {
+			live: t("Live"),
+			password: t("Password"),
+			offline: t("Offline"),
+		};
+		const segment = h(
+			"div",
+			{ class: "surface-site-seg is-wide", role: "group", "aria-label": t("Site status") },
+			...(["live", "password", "offline"] as const).map((access) =>
+				h(
+					"button",
+					{
+						type: "button",
+						class: `surface-site-seg-btn is-${access}`,
+						"aria-pressed": String(shown === access),
+						disabled: busy || !manage,
+						"data-key": `access:${access}`,
+						onClick: () => this.#pickAccess(access),
+					},
+					h("span", { class: "surface-site-dot", "aria-hidden": "true" }),
+					labels[access],
+				),
+			),
+		);
+		const card = h("div", { class: "surface-site-card" }, segment);
+		if (!this.#pending) {
+			if (this.#accessStep === "done")
+				card.append(
+					h(
+						"span",
+						{ class: "surface-site-ok", role: "status" },
+						icon("check"),
+						status === "live"
+							? t("{site} is live for everyone", { site: this.#siteName() })
+							: status === "password"
+								? t("{site} is behind a password", { site: this.#siteName() })
+								: t("{site} is offline", { site: this.#siteName() }),
+					),
+				);
+			card.append(
+				h(
+					"span",
+					{ class: "surface-site-note" },
+					status === "live"
+						? t("Anyone can visit. Publishing puts layers here right away.")
+						: status === "password"
+							? t(
+									"Only people with the password can visit. Search engines skip it. Publishing still works behind the password.",
+								)
+							: t("Visitors get your back-soon message. Domains, HTTPS and your layers are untouched."),
+				),
+			);
+			if (status === "password" && this.#password) card.append(this.#passwordRow(this.#password));
+			if (!manage)
+				card.append(h("span", { class: "surface-site-note" }, t("Only founders and admins can change this.")));
+			return card;
+		}
+		card.append(this.#pendingView(surface, status, this.#pending));
+		return card;
+	}
+
+	#passwordRow(password: string): HTMLElement {
+		return h(
+			"div",
+			{ class: "surface-site-secret" },
+			h("span", null, t("Password")),
+			h("b", null, password),
+			this.#copyButton("password", password),
+		);
+	}
+
+	#copyButton(key: string, text: string): HTMLButtonElement {
+		return h(
+			"button",
+			{
+				type: "button",
+				class: "surface-site-copy",
+				"data-key": `copy:${key}`,
+				onClick: () => {
+					void toClipboard(text).then((copied) => {
+						if (!copied) return;
+						this.#copied = key;
+						clearTimeout(this.#copiedTimer);
+						this.#copiedTimer = setTimeout(() => {
+							this.#copied = "";
+							this.#paint(true);
+						}, COPIED_MS);
+						this.#paint(true);
+					});
+				},
+			},
+			this.#copied === key ? t("Copied") : t("Copy"),
+		);
+	}
+
+	#pickAccess(access: SiteAccess): void {
+		const entry = this.#loaded?.entry;
+		if (!entry) return;
+		this.#alsoPublish = false;
+		this.#accessProblem = undefined;
+		this.#accessStep = "idle";
+		this.#pending = access === siteAccessOf(entry) ? null : access;
+		if (this.#pending === "password") this.#passwordInput.value = this.#password ?? "";
+		if (this.#pending === "offline") this.#messageInput.value = entry.offlineMessage ?? t(DEFAULT_OFFLINE_MESSAGE);
+		this.#paint(true);
+		this.#host.changed();
+		if (this.#pending === "password") queueMicrotask(() => this.#passwordInput.focus());
+		if (this.#pending === "offline") queueMicrotask(() => this.#messageInput.focus());
+	}
+
+	#pendingView(surface: SurfaceSummary, status: SiteAccess, pending: SiteAccess): HTMLElement {
+		const store = this.#host.store;
+		const site = this.#siteName();
+		const busy = this.#accessStep === "applying";
+		const on = store.layers(surface.id).filter((layer) => layer.on).length;
+		const run = store.layerPublish(surface.id);
+		const offerPublish = pending === "live" && on > 0 && (!run || run.step === "done" || run.step === "failed");
+		const copy: Readonly<Record<SiteAccess, { title: string; body: string; action: string; busy: string }>> = {
+			live: {
+				title: t("Put {site} live", { site }),
+				body:
+					status === "offline"
+						? t("It is offline now. Anyone will be able to visit, and they get what you last published.")
+						: t(
+								"It is behind a password now. Anyone will be able to visit, and they get what you last published.",
+							),
+				action: t("Put site live"),
+				busy: t("Going live…"),
+			},
+			password: {
+				title: t("Put {site} behind a password", { site }),
+				body: t(
+					"Visitors see a password screen and search engines stop indexing it. Domains and layers stay as they are.",
+				),
+				action: t("Turn on password"),
+				busy: t("Locking…"),
+			},
+			offline: {
+				title: t("Take {site} offline", { site }),
+				body: t("Visitors see a short page with your message. Bring it back any time; nothing is deleted."),
+				action: t("Take site offline"),
+				busy: t("Taking offline…"),
+			},
+		};
+		const chosen = copy[pending];
+		this.#passwordInput.disabled = busy;
+		this.#messageInput.disabled = busy;
+		return h(
+			"div",
+			{ class: "surface-site-pending" },
+			h("span", { class: "surface-site-card-copy" }, h("b", null, chosen.title), h("span", null, chosen.body)),
+			pending === "password"
+				? h(
+						"label",
+						{ class: "surface-site-field" },
+						h("span", null, t("Password for visitors")),
+						this.#passwordInput,
+					)
+				: null,
+			pending === "offline"
+				? h(
+						"label",
+						{ class: "surface-site-field" },
+						h("span", null, t("Message for visitors")),
+						this.#messageInput,
+					)
+				: null,
+			offerPublish
+				? h(
+						"div",
+						{ class: "surface-site-toggle-row" },
+						h("span", null, t("Also publish the {layers} that are on", { layers: layerCount(on) })),
+						h("button", {
+							type: "button",
+							class: "surface-switch surface-site-switch",
+							role: "switch",
+							"aria-checked": String(this.#alsoPublish),
+							"aria-label": t("Also publish the {layers} that are on", { layers: layerCount(on) }),
+							disabled: busy,
+							"data-key": "also-publish",
+							onClick: () => {
+								this.#alsoPublish = !this.#alsoPublish;
+								this.#paint(true);
+							},
+						}),
+					)
+				: null,
+			pending === "live"
+				? null
+				: h(
+						"span",
+						{ class: "surface-site-note is-eye" },
+						icon("show"),
+						t("The page shows what visitors will get."),
+					),
+			this.#accessProblem ? h("span", { class: "surface-site-problem", role: "alert" }, this.#accessProblem) : null,
+			h(
+				"div",
+				{ class: "surface-site-actions" },
+				h(
+					"button",
+					{
+						type: "button",
+						class: "surface-site-btn",
+						disabled: busy,
+						"data-key": "access-cancel",
+						onClick: () => {
+							this.#pending = null;
+							this.#alsoPublish = false;
+							this.#accessProblem = undefined;
+							this.#paint(true);
+							this.#host.changed();
+						},
+					},
+					t("Cancel"),
+				),
+				h(
+					"button",
+					{
+						type: "button",
+						class: `surface-site-btn is-primary is-${pending}`,
+						disabled: busy,
+						"data-key": "access-apply",
+						onClick: () => void this.#applyAccess(surface),
+					},
+					busy ? h("span", { class: "surface-site-spinner", "aria-hidden": "true" }) : null,
+					busy ? chosen.busy : chosen.action,
+				),
+			),
+		);
+	}
+
+	async #applyAccess(surface: SurfaceSummary): Promise<void> {
+		const target = this.#target;
+		const pending = this.#pending;
+		const loaded = this.#loaded;
+		if (!target || !pending || !loaded || this.#accessStep === "applying") return;
+		const typed = this.#passwordInput.value.trim();
+		const change: SiteAccessChange =
+			pending === "live"
+				? { access: "live" }
+				: pending === "password"
+					? typed && typed !== this.#password
+						? { access: "password", password: typed }
+						: { access: "password" }
+					: { access: "offline", message: this.#messageInput.value.trim() };
+		const problem = validateSiteAccessChange(change);
+		if (problem) {
+			this.#accessProblem = accessProblemText(problem);
+			this.#paint(true);
+			return;
+		}
+		const publishToo = pending === "live" && this.#alsoPublish;
+		this.#accessStep = "applying";
+		this.#accessProblem = undefined;
+		this.#paint(true);
+		this.#host.changed();
+		try {
+			const result = await target.client.setAccess(target.siteId, change, this.#host.signal);
+			if (target !== this.#target) return;
+			const entry = { ...loaded.entry, isPublic: result.isPublic, offlineMessage: result.offlineMessage };
+			const sites = new Map(loaded.state.sites).set(target.siteId, entry);
+			this.#loaded = { state: { ...loaded.state, sites }, entry };
+			if (change.access === "password" && change.password) this.#password = change.password;
+			this.#pending = null;
+			this.#alsoPublish = false;
+			this.#accessStep = "done";
+			clearTimeout(this.#accessTimer);
+			this.#accessTimer = setTimeout(() => {
+				if (this.#accessStep !== "done") return;
+				this.#accessStep = "idle";
+				this.#paint(true);
+			}, SITE_PANEL_DONE_MS);
+			if (result.access === "password") void this.#loadPassword();
+			if (publishToo) void this.#host.store.publishLayers(surface.id);
+		} catch (error) {
+			if (target !== this.#target) return;
+			this.#accessStep = "idle";
+			this.#accessProblem = addressRefusal(error, phrase("The change did not go through. Try again."));
+		}
+		this.#paint(true);
+		this.#host.changed();
+	}
+
+	#publishingCard(surface: SurfaceSummary): HTMLElement {
+		const store = this.#host.store;
+		const manage = this.#canManage();
+		if (!surface.externalHostUrl) {
+			return h(
+				"div",
+				{ class: "surface-site-card" },
+				h(
+					"span",
+					{ class: "surface-site-card-copy" },
+					h("b", null, t("Publish goes to Qorpera Edge")),
+					h(
+						"span",
+						null,
+						t(
+							"Qorpera builds the site and serves {site}. Already have the site on GitHub and a host? Connect it and keep working the way you do.",
+							{ site: this.#siteName() },
+						),
+					),
+				),
+				h(
+					"button",
+					{
+						type: "button",
+						class: "surface-site-btn",
+						disabled: !manage,
+						"data-key": "connect-host",
+						onClick: () => this.#startWizard(surface),
+					},
+					h("img", { class: "surface-site-logo", src: "./assets/provider-github.svg", alt: "" }),
+					t("Connect a site you already host"),
+				),
+			);
+		}
+		const target = surface.publishTarget ?? "qorpera_edge";
+		const extHost = hostOfUrl(surface.externalHostUrl);
+		const hostLine =
+			target === "qorpera_edge"
+				? t("Served by Qorpera Edge · {site}", { site: extHost })
+				: surface.externalHostProvider === "custom"
+					? t("Hosted elsewhere · {site}", { site: extHost })
+					: t("Hosted on {host} · {site}", { host: hostNameCap(surface.externalHostProvider), site: extHost });
+		const saving = Boolean(store.state.busy[`surface:external-host:${surface.id}`]);
+		const shortLabels: Readonly<Record<SurfacePublishTarget, string>> = {
+			qorpera_edge: t("Qorpera Edge"),
+			github_pr: t("Pull request"),
+			github_push: t("Push"),
+		};
+		return h(
+			"div",
+			{ class: "surface-site-card" },
+			h(
+				"div",
+				{ class: "surface-site-repo" },
+				h("img", { class: "surface-site-logo", src: "./assets/provider-github.svg", alt: "" }),
+				h(
+					"span",
+					{ class: "surface-site-card-copy" },
+					h("b", null, surface.repositoryKey ?? t("No repository")),
+					h("span", null, hostLine),
+				),
+				h(
+					"button",
+					{
+						type: "button",
+						class: "surface-site-btn is-small",
+						disabled: !manage || saving,
+						"data-key": "change-host",
+						onClick: () => this.#startWizard(surface),
+					},
+					t("Change"),
+				),
+			),
+			h(
+				"div",
+				{ class: "surface-site-target" },
+				h("span", null, t("Publish to")),
+				h(
+					"div",
+					{ class: "surface-site-seg", role: "group", "aria-label": t("Publish to") },
+					...SEGMENT_TARGETS.map((option) =>
+						h(
+							"button",
+							{
+								type: "button",
+								class: "surface-site-seg-btn",
+								"aria-pressed": String(target === option),
+								disabled: !manage || saving,
+								"data-key": `target:${option}`,
+								onClick: () => void this.#setTarget(surface, option),
+							},
+							shortLabels[option],
+						),
+					),
+				),
+			),
+			h(
+				"span",
+				{ class: "surface-site-note" },
+				this.#targetNote(surface.externalHostProvider ?? "custom", surface.repositoryKey ?? "GitHub", target),
+			),
+			h(
+				"button",
+				{
+					type: "button",
+					class: "surface-site-link is-quiet",
+					disabled: !manage || saving,
+					"data-key": "disconnect-host",
+					onClick: () => {
+						this.#disarm();
+						void store.setSurfaceExternalHost(surface.id, {
+							externalHostUrl: null,
+							externalHostProvider: null,
+							publishTarget: "qorpera_edge",
+						});
+					},
+				},
+				t("Disconnect repository"),
+			),
+		);
+	}
+
+	#targetNote(provider: SurfaceExternalHostProvider, repo: string, target: SurfacePublishTarget): string {
+		const host = hostName(provider);
+		const hostCap = hostNameCap(provider);
+		if (target === "github_pr")
+			return t("Changes arrive as a pull request on {repo}. {host} deploys them when you merge.", {
+				repo,
+				host: hostCap,
+			});
+		if (target === "github_push")
+			return t("Changes go straight to main on {repo}. {host} deploys them right away.", { repo, host: hostCap });
+		return t("Qorpera serves {site} from {repo}. Point the domain at Qorpera and {host} is no longer used.", {
+			site: this.#siteName(),
+			repo,
+			host,
+		});
+	}
+
+	async #setTarget(surface: SurfaceSummary, target: SurfacePublishTarget): Promise<void> {
+		if ((surface.publishTarget ?? "qorpera_edge") === target) return;
+		this.#disarm();
+		this.#pending = null;
+		await this.#host.store.setSurfaceExternalHost(surface.id, {
+			externalHostUrl: surface.externalHostUrl ?? null,
+			externalHostProvider: surface.externalHostProvider ?? null,
+			publishTarget: target,
+		});
+		this.#host.changed();
+	}
+
+	#startWizard(surface: SurfaceSummary): void {
+		this.#wizard = 1;
+		this.#hostProblem = undefined;
+		this.#draft = {
+			repositoryKey: surface.repositoryKey ?? "",
+			provider: surface.externalHostProvider ?? "cloudflare",
+			url: surface.externalHostUrl ?? (this.#siteName() ? `https://${this.#siteName()}` : ""),
+			target: surface.externalHostUrl ? (surface.publishTarget ?? "github_pr") : "github_pr",
+		};
+		this.#urlInput.value = this.#draft.url;
+		this.#paint(true);
+		if (!this.#repos) void this.#loadRepos();
+	}
+
+	async #loadRepos(): Promise<void> {
+		this.#reposFailed = false;
+		try {
+			this.#repos = await this.#host.store.listCodeRepositories(this.#host.signal);
+		} catch {
+			this.#reposFailed = true;
+		}
+		this.#paint(true);
+	}
+
+	#wizardView(surface: SurfaceSummary): HTMLElement {
+		const draft = this.#draft;
+		const step = this.#wizard;
+		if (!draft) return h("div");
+		const titles: Readonly<Record<1 | 2 | 3, { title: string; sub: string }>> = {
+			1: {
+				title: t("Which repository is the site?"),
+				sub: t("Qorpera reads the code from GitHub, so every layer is previewed on the real site."),
+			},
+			2: {
+				title: t("Where does it run today?"),
+				sub: t("Nothing changes on your host yet. We only need to know where visitors see it."),
+			},
+			3: {
+				title: t("What should Publish do?"),
+				sub: t("Pick how finished layers leave Qorpera. You can switch any time."),
+			},
+		};
+		const shown = titles[step === 0 ? 1 : step];
+		const body = step === 1 ? this.#repoStep(draft) : step === 2 ? this.#hostStep(draft) : this.#targetStep(draft);
+		const nextDisabled = this.#hostSaving || (step === 1 && !draft.repositoryKey);
+		return h(
+			"div",
+			{ class: "surface-site-wizard" },
+			h(
+				"div",
+				{ class: "surface-site-wizard-head" },
+				h(
+					"button",
+					{
+						type: "button",
+						class: "surface-site-icon-btn",
+						"aria-label": t("Back"),
+						"data-key": "wizard-back",
+						onClick: () => {
+							this.#wizard = (step > 1 ? step - 1 : 0) as Wizard;
+							this.#hostProblem = undefined;
+							this.#paint(true);
+						},
+					},
+					icon("back"),
+				),
+				h(
+					"span",
+					{ class: "surface-site-card-copy" },
+					h("b", null, t("Connect a site you already host")),
+					h("span", null, t("Step {step} of 3", { step })),
+				),
+			),
+			h(
+				"div",
+				{ class: "surface-site-progress", "aria-hidden": "true" },
+				...[1, 2, 3].map((index) => h("span", { class: index <= step ? "is-on" : "" })),
+			),
+			h("h3", null, shown.title),
+			h("p", { class: "surface-site-note" }, shown.sub),
+			body,
+			h(
+				"div",
+				{ class: "surface-site-actions" },
+				h(
+					"button",
+					{
+						type: "button",
+						class: "surface-site-btn",
+						"data-key": "wizard-cancel",
+						onClick: () => {
+							this.#wizard = 0;
+							this.#draft = undefined;
+							this.#hostProblem = undefined;
+							this.#paint(true);
+						},
+					},
+					t("Cancel"),
+				),
+				h(
+					"button",
+					{
+						type: "button",
+						class: "surface-site-btn is-primary",
+						disabled: nextDisabled,
+						"data-key": "wizard-next",
+						onClick: () => void this.#wizardNext(surface),
+					},
+					step === 3 ? (this.#hostSaving ? t("Connecting…") : t("Connect site")) : t("Continue"),
+				),
+			),
+		);
+	}
+
+	#choice(
+		key: string,
+		pressed: boolean,
+		label: string,
+		note: string,
+		press: () => void,
+		end?: Node | null,
+		badge?: string,
+	): HTMLElement {
+		return h(
+			"button",
+			{
+				type: "button",
+				class: "surface-site-choice",
+				"aria-pressed": String(pressed),
+				"data-key": key,
+				onClick: press,
+			},
+			h("span", { class: "surface-site-radio", "aria-hidden": "true" }),
+			h(
+				"span",
+				{ class: "surface-site-card-copy" },
+				h(
+					"span",
+					{ class: "surface-site-choice-title" },
+					h("b", null, label),
+					badge ? h("span", { class: "surface-site-badge" }, badge) : null,
+				),
+				h("span", null, note),
+			),
+			end ?? null,
+		);
+	}
+
+	#repoStep(draft: HostDraft): HTMLElement {
+		const repos = this.#repos;
+		const pick = (key: string) => {
+			draft.repositoryKey = key;
+			this.#paint(true);
+		};
+		if (!repos)
+			return h(
+				"p",
+				{ class: "surface-site-note" },
+				this.#reposFailed
+					? t("The repositories could not be loaded. Try again in a moment.")
+					: t("Loading repositories…"),
+			);
+		if (repos.length === 0)
+			return h(
+				"p",
+				{ class: "surface-site-note" },
+				t("No GitHub repositories are connected yet. Connect GitHub in Company connections first."),
+			);
+		return h(
+			"div",
+			{ class: "surface-site-choices" },
+			...repos.map((repo) =>
+				this.#choice(
+					`repo:${repo.repositoryKey}`,
+					draft.repositoryKey === repo.repositoryKey,
+					repoLabel(repo),
+					t("Branch {branch}", { branch: repo.sourceBranch }),
+					() => pick(repo.repositoryKey),
+					h("img", { class: "surface-site-logo", src: "./assets/provider-github.svg", alt: "" }),
+				),
+			),
+		);
+	}
+
+	#hostStep(draft: HostDraft): HTMLElement {
+		const notes: Readonly<Record<SurfaceExternalHostProvider, string>> = {
+			cloudflare: t("Pages, Workers, or DNS behind the orange cloud"),
+			vercel: t("Deploys from GitHub on every push"),
+			custom: t("Netlify, your own server or anything else"),
+		};
+		const labels: Readonly<Record<SurfaceExternalHostProvider, string>> = {
+			cloudflare: "Cloudflare",
+			vercel: "Vercel",
+			custom: t("Somewhere else"),
+		};
+		return h(
+			"div",
+			{ class: "surface-site-choices" },
+			...PROVIDERS.map((provider) =>
+				this.#choice(
+					`provider:${provider}`,
+					draft.provider === provider,
+					labels[provider],
+					notes[provider],
+					() => {
+						draft.provider = provider;
+						this.#paint(true);
+					},
+					provider === "cloudflare"
+						? h("img", { class: "surface-site-logo", src: "./assets/provider-cloudflare.svg", alt: "" })
+						: provider === "custom"
+							? icon("globe")
+							: h("span", { class: "surface-site-vercel", "aria-hidden": "true" }),
+				),
+			),
+			h("label", { class: "surface-site-field" }, h("span", null, t("Address visitors use today")), this.#urlInput),
+			this.#hostProblem ? h("span", { class: "surface-site-problem", role: "alert" }, this.#hostProblem) : null,
+		);
+	}
+
+	#targetStep(draft: HostDraft): HTMLElement {
+		const repo = draft.repositoryKey || "GitHub";
+		const labels: Readonly<Record<SurfacePublishTarget, string>> = {
+			github_pr: t("Open a pull request"),
+			github_push: t("Push to main"),
+			qorpera_edge: t("Qorpera Edge"),
+		};
+		const hostCap = hostNameCap(draft.provider);
+		const flow =
+			draft.target === "qorpera_edge"
+				? [
+						t("Qorpera builds"),
+						t("Qorpera Edge"),
+						hostOfUrl(normalizeExternalHostUrl(draft.url)) || this.#siteName(),
+					]
+				: draft.target === "github_pr"
+					? [t("Pull request"), t("You merge"), t("{host} deploys", { host: hostCap })]
+					: [t("Push to main"), t("{host} deploys", { host: hostCap })];
+		return h(
+			"div",
+			{ class: "surface-site-choices" },
+			...WIZARD_TARGETS.map((target) =>
+				this.#choice(
+					`wizard-target:${target}`,
+					draft.target === target,
+					labels[target],
+					this.#targetNote(draft.provider, repo, target),
+					() => {
+						draft.target = target;
+						this.#paint(true);
+					},
+					null,
+					target === "github_pr" ? t("Recommended") : undefined,
+				),
+			),
+			h(
+				"div",
+				{ class: "surface-site-flow" },
+				h("span", null, t("When you click Publish")),
+				h(
+					"div",
+					{ class: "surface-site-flow-steps" },
+					...flow
+						.flatMap((label, index) => [
+							h("span", { class: "surface-site-flow-step" }, label),
+							index < flow.length - 1 ? icon("chevron") : null,
+						])
+						.filter((node): node is HTMLElement | SVGSVGElement => node !== null),
+				),
+			),
+		);
+	}
+
+	async #wizardNext(surface: SurfaceSummary): Promise<void> {
+		const draft = this.#draft;
+		if (!draft) return;
+		if (this.#wizard === 2 && !normalizeExternalHostUrl(this.#urlInput.value)) {
+			this.#hostProblem = t("Enter a valid https:// address such as https://example.com.");
+			this.#paint(true);
+			return;
+		}
+		if (this.#wizard < 3) {
+			this.#wizard = (this.#wizard + 1) as Wizard;
+			this.#hostProblem = undefined;
+			this.#paint(true);
+			return;
+		}
+		const url = normalizeExternalHostUrl(this.#urlInput.value);
+		if (!url) {
+			this.#wizard = 2;
+			this.#hostProblem = t("Enter a valid https:// address such as https://example.com.");
+			this.#paint(true);
+			return;
+		}
+		const store = this.#host.store;
+		this.#hostSaving = true;
+		this.#hostProblem = undefined;
+		this.#paint(true);
+		let ok = true;
+		if (draft.repositoryKey && draft.repositoryKey !== surface.repositoryKey) {
+			const repo = this.#repos?.find((item) => item.repositoryKey === draft.repositoryKey);
+			ok = Boolean(
+				await store.bindSurfaceRepository(surface.id, {
+					repositoryKey: draft.repositoryKey,
+					repositorySubpath: null,
+					defaultBranch: repo?.sourceBranch ?? null,
+				}),
+			);
+		}
+		if (ok)
+			ok = Boolean(
+				await store.setSurfaceExternalHost(surface.id, {
+					externalHostUrl: url,
+					externalHostProvider: draft.provider,
+					publishTarget: draft.target,
+				}),
+			);
+		this.#hostSaving = false;
+		if (!ok) {
+			this.#hostProblem = store.state.error ?? t("The site could not be connected. Try again.");
+			this.#paint(true);
+			return;
+		}
+		this.#wizard = 0;
+		this.#draft = undefined;
+		this.#pending = null;
+		this.#disarm();
+		this.#paint(true);
+		this.#host.changed();
+	}
+
+	#domainsView(surface: SurfaceSummary): HTMLElement {
+		const loaded = this.#loaded;
+		const rows: HTMLElement[] = [];
+		const native =
+			loaded?.state.hostsDomain && loaded.entry.slug
+				? `${loaded.entry.slug}.${loaded.state.hostsDomain}`
+				: hostOfUrl(surface.liveUrl);
+		if (this.#served()) {
+			const host = hostNameCap(surface.externalHostProvider);
+			rows.push(
+				this.#domainRow(
+					hostOfUrl(surface.externalHostUrl),
+					t("Pointed at {host}, managed there", { host: hostName(surface.externalHostProvider) }),
+					t("On {host}", { host }),
+					surface.externalHostProvider === "cloudflare" ? "is-cf" : "is-ok",
+				),
+			);
+			if (native)
+				rows.push(this.#domainRow(native, t("Preview address, only you can see layers"), t("Connected"), "is-ok"));
+			return h("div", { class: "surface-site-domains" }, ...rows);
+		}
+		const main = liveDomain(loaded?.entry);
+		for (const domain of loaded?.entry.domains ?? []) {
+			const waiting = domainWaiting(domain.status);
+			const note = waiting
+				? t("Waiting for the DNS records")
+				: domain.status === "dns_verified"
+					? t("HTTPS ready in a few minutes")
+					: domain.proxied
+						? t("Proxied through Cloudflare")
+						: domain.id === main?.id
+							? t("Main address")
+							: t("Also opens the site");
+			rows.push(
+				this.#domainRow(
+					domain.hostname,
+					note,
+					waiting ? t("Pending") : t("Connected"),
+					waiting ? "is-wait" : domain.proxied ? "is-cf" : "is-ok",
+					waiting ? () => this.#resumeDomain(domain) : undefined,
+				),
+			);
+		}
+		if (native) rows.push(this.#domainRow(native, t("Free address, always on"), t("Connected"), "is-ok"));
+		return h("div", { class: "surface-site-domains" }, ...rows, this.#addView(surface));
+	}
+
+	#domainRow(name: string, note: string, badge: string, tone: string, press?: () => void): HTMLElement {
+		const parts = [
+			h(
+				"span",
+				{ class: `surface-site-domain-icon ${tone}`, "aria-hidden": "true" },
+				tone === "is-cf"
+					? h("img", { class: "surface-site-logo", src: "./assets/provider-cloudflare.svg", alt: "" })
+					: icon("globe"),
+			),
+			h("span", { class: "surface-site-card-copy" }, h("b", null, name), h("span", null, note)),
+			h("span", { class: `surface-site-badge ${tone}` }, badge),
+		];
+		return press
+			? h(
+					"button",
+					{ type: "button", class: "surface-site-domain", "data-key": `domain:${name}`, onClick: press },
+					...parts,
+				)
+			: h("div", { class: "surface-site-domain" }, ...parts);
+	}
+
+	#resumeDomain(domain: SiteCustomDomain): void {
+		this.#addHost = domain.hostname;
+		this.#dnsAt = domain.proxied ? "cf" : "other";
+		this.#proxied = domain.proxied;
+		this.#add = "dns";
+		this.#addProblem = undefined;
+		this.#paint(true);
+	}
+
+	#addView(surface: SurfaceSummary): HTMLElement | null {
+		const manage = this.#canManage();
+		const loaded = this.#loaded;
+		if (!loaded) return null;
+		if (this.#add === "idle") {
+			if (!manage || !loaded.state.domainsEnabled) return null;
+			return h(
+				"button",
+				{
+					type: "button",
+					class: "surface-site-link",
+					"data-key": "add-domain",
+					onClick: () => {
+						this.#add = "enter";
+						this.#addProblem = undefined;
+						this.#domainInput.value = "";
+						this.#paint(true);
+						queueMicrotask(() => this.#domainInput.focus());
+					},
+				},
+				icon("plus"),
+				t("Connect a domain you own"),
+			);
+		}
+		const cancel = h(
+			"button",
+			{
+				type: "button",
+				class: "surface-site-btn",
+				"data-key": "add-cancel",
+				disabled: this.#addBusy,
+				onClick: () => this.#cancelAdd(),
+			},
+			t("Cancel"),
+		);
+		const problem = this.#addProblem
+			? h("span", { class: "surface-site-problem", role: "alert" }, this.#addProblem)
+			: null;
+		if (this.#add === "enter") {
+			return h(
+				"div",
+				{ class: "surface-site-pending" },
+				h("label", { class: "surface-site-field" }, h("span", null, t("Domain")), this.#domainInput),
+				problem,
+				h(
+					"div",
+					{ class: "surface-site-actions" },
+					cancel,
+					h(
+						"button",
+						{
+							type: "button",
+							class: "surface-site-btn is-primary",
+							"data-key": "add-continue",
+							onClick: () => this.#submitDomain(),
+						},
+						t("Continue"),
+					),
+				),
+			);
+		}
+		if (this.#add === "where") {
+			return h(
+				"div",
+				{ class: "surface-site-pending" },
+				h(
+					"span",
+					{ class: "surface-site-card-copy" },
+					h("b", null, t("Where is the DNS for {domain}?", { domain: this.#addHost })),
+					h("span", null, t("Cloudflare works a little differently, so we ask.")),
+				),
+				h(
+					"button",
+					{
+						type: "button",
+						class: "surface-site-choice is-next",
+						"data-key": "dns-cloudflare",
+						onClick: () => {
+							this.#dnsAt = "cf";
+							this.#proxied = true;
+							this.#add = "cf";
+							this.#tokenInput.value = "";
+							void this.#checkCloudflare();
+							this.#paint(true);
+						},
+					},
+					h("img", { class: "surface-site-logo", src: "./assets/provider-cloudflare.svg", alt: "" }),
+					h(
+						"span",
+						{ class: "surface-site-card-copy" },
+						h("b", null, t("Cloudflare")),
+						h("span", null, t("Keep the orange cloud. We can add the records for you.")),
+					),
+					icon("chevron"),
+				),
+				h(
+					"button",
+					{
+						type: "button",
+						class: "surface-site-choice is-next",
+						"data-key": "dns-elsewhere",
+						disabled: this.#addBusy,
+						onClick: () => {
+							this.#dnsAt = "other";
+							this.#proxied = false;
+							void this.#addDomain(surface, false, "dns");
+						},
+					},
+					icon("globe"),
+					h(
+						"span",
+						{ class: "surface-site-card-copy" },
+						h("b", null, t("Somewhere else")),
+						h("span", null, t("GoDaddy, Namecheap, one.com and the rest")),
+					),
+					icon("chevron"),
+				),
+				problem,
+				h("div", { class: "surface-site-actions" }, cancel),
+			);
+		}
+		if (this.#add === "cf") return this.#cloudflareView(surface, cancel, problem);
+		if (this.#add === "cfrun") return this.#cloudflareRun(loaded);
+		return this.#dnsView(loaded, cancel, problem);
+	}
+
+	#cloudflareView(surface: SurfaceSummary, cancel: HTMLElement, problem: HTMLElement | null): HTMLElement {
+		const connected = this.#cfConnected === true;
+		const canAuto = Boolean(this.#host.cloudflare?.());
+		return h(
+			"div",
+			{ class: "surface-site-pending" },
+			h(
+				"span",
+				{ class: "surface-site-card-copy" },
+				h("b", null, t("{domain} on Cloudflare", { domain: this.#addHost })),
+				h(
+					"span",
+					null,
+					connected
+						? t("Cloudflare is already connected, so we can add the records for you.")
+						: t("Connect Cloudflare once and we add the records for you, now and later."),
+				),
+			),
+			h(
+				"div",
+				{ class: "surface-site-toggle-row" },
+				h(
+					"span",
+					{ class: "surface-site-card-copy" },
+					h("b", null, t("Keep Cloudflare proxy on")),
+					h(
+						"span",
+						null,
+						this.#proxied
+							? t("Orange cloud stays. We check a TXT record instead.")
+							: t("DNS only. Traffic comes straight to Qorpera."),
+					),
+				),
+				h("button", {
+					type: "button",
+					class: "surface-switch surface-site-switch is-cf",
+					role: "switch",
+					"aria-checked": String(this.#proxied),
+					"aria-label": t("Keep Cloudflare proxy on"),
+					"data-key": "proxy",
+					onClick: () => {
+						this.#proxied = !this.#proxied;
+						this.#paint(true);
+					},
+				}),
+			),
+			canAuto && !connected
+				? h("label", { class: "surface-site-field" }, h("span", null, t("Cloudflare API token")), this.#tokenInput)
+				: null,
+			canAuto && !connected
+				? h(
+						"span",
+						{ class: "surface-site-note" },
+						t("Saved in Company connections, so agents can keep DNS in order later."),
+					)
+				: null,
+			canAuto && connected
+				? h(
+						"span",
+						{ class: "surface-site-ok" },
+						h("span", { class: "surface-site-dot", "aria-hidden": "true" }),
+						t("Cloudflare is connected."),
+					)
+				: null,
+			problem,
+			h(
+				"div",
+				{ class: "surface-site-actions" },
+				h(
+					"button",
+					{
+						type: "button",
+						class: "surface-site-btn",
+						disabled: this.#addBusy,
+						"data-key": "cf-manual",
+						onClick: () => void this.#addDomain(surface, this.#proxied, "dns"),
+					},
+					t("Add them myself"),
+				),
+				h("span", { class: "surface-site-spacer" }),
+				cancel,
+				canAuto
+					? h(
+							"button",
+							{
+								type: "button",
+								class: "surface-site-btn is-primary",
+								disabled: this.#addBusy || (!connected && !this.#tokenInput.value.trim()),
+								"data-key": "cf-auto",
+								onClick: () => void this.#autoCloudflare(surface),
+							},
+							connected ? t("Add records") : t("Connect and add"),
+						)
+					: null,
+			),
+		);
+	}
+
+	#syncTokenButton(): void {
+		const button = this.el.querySelector<HTMLButtonElement>('[data-key="cf-auto"]');
+		if (button) button.disabled = this.#addBusy || (this.#cfConnected !== true && !this.#tokenInput.value.trim());
+	}
+
+	async #checkCloudflare(): Promise<void> {
+		const access = this.#host.cloudflare?.();
+		if (!access) return;
+		try {
+			this.#cfConnected = await access.connected(this.#host.signal);
+		} catch {
+			this.#cfConnected = false;
+		}
+		this.#paint(true);
+	}
+
+	#pendingDomain(): SiteCustomDomain | undefined {
+		return this.#loaded?.entry.domains.find((domain) => domain.hostname === this.#addHost);
+	}
+
+	#cloudflareSteps(loaded: Loaded): { readonly label: string; readonly at: number }[] {
+		const domain = this.#pendingDomain();
+		const records = domain ? siteDomainRecords(loaded.state, domain) : [];
+		const routing = records.find((record) => record.type !== "TXT");
+		const txt = records.find((record) => record.type === "TXT");
+		return [
+			{
+				label: routing
+					? domain?.proxied
+						? t("Add {type} {name} to {value}, proxied", {
+								type: routing.type,
+								name: recordName(routing),
+								value: routing.value,
+							})
+						: t("Add {type} {name} to {value}", {
+								type: routing.type,
+								name: recordName(routing),
+								value: routing.value,
+							})
+					: t("Add the address record"),
+				at: 0,
+			},
+			{
+				label: txt
+					? t("Add TXT {name} to prove it is yours", { name: recordName(txt) })
+					: t("Wait for the record to resolve"),
+				at: 1,
+			},
+			{ label: t("Issue HTTPS for {domain}", { domain: this.#addHost }), at: 2 },
+		];
+	}
+
+	#cloudflareAt(): number {
+		const domain = this.#pendingDomain();
+		if (!domain) return 0;
+		if (domain.status === "tls_active") return 3;
+		if (domain.status === "dns_verified") return 2;
+		const session = this.#cfSessionId ? this.#host.store.session(this.#cfSessionId) : undefined;
+		return session && sessionMark(session).mark === "is-running" ? 0 : 1;
+	}
+
+	#cloudflareRun(loaded: Loaded): HTMLElement {
+		const at = this.#cloudflareAt();
+		const session = this.#cfSessionId ? this.#host.store.session(this.#cfSessionId) : undefined;
+		const failed = session?.state === "failed";
+		return h(
+			"div",
+			{ class: "surface-site-pending", role: "status" },
+			h("b", null, t("Setting up {domain} on Cloudflare", { domain: this.#addHost })),
+			...this.#cloudflareSteps(loaded).map((step) =>
+				h(
+					"div",
+					{ class: `surface-site-step${at > step.at ? " is-done" : at === step.at ? " is-doing" : ""}` },
+					h(
+						"span",
+						{ class: "surface-site-step-mark", "aria-hidden": "true" },
+						at > step.at ? icon("check") : at === step.at ? h("span", { class: "surface-site-spinner" }) : null,
+					),
+					h("span", null, step.label),
+				),
+			),
+			failed
+				? h(
+						"span",
+						{ class: "surface-site-problem", role: "alert" },
+						t("The records could not be added on Cloudflare. Add them yourself instead."),
+					)
+				: null,
+			h(
+				"div",
+				{ class: "surface-site-actions" },
+				failed || at >= 1
+					? h(
+							"button",
+							{
+								type: "button",
+								class: "surface-site-btn",
+								"data-key": "cf-show-records",
+								onClick: () => {
+									this.#add = "dns";
+									this.#paint(true);
+								},
+							},
+							t("Show the records"),
+						)
+					: null,
+				h("span", { class: "surface-site-spacer" }),
+				h(
+					"button",
+					{ type: "button", class: "surface-site-btn", "data-key": "cf-hide", onClick: () => this.#cancelAdd() },
+					t("Close"),
+				),
+			),
+		);
+	}
+
+	#dnsView(loaded: Loaded, cancel: HTMLElement, problem: HTMLElement | null): HTMLElement {
+		const domain = this.#pendingDomain();
+		const records = domain ? siteDomainRecords(loaded.state, domain) : [];
+		const intro =
+			this.#dnsAt === "cf"
+				? domain?.proxied
+					? t(
+							"Add these in Cloudflare under DNS. Leave the orange cloud on for the CNAME. We check on our own and set up HTTPS.",
+						)
+					: t("Add this in Cloudflare under DNS with the cloud grey. We check on our own and set up HTTPS.")
+				: t(
+						"Add this record where you bought the domain. We check for it on our own and set up HTTPS once it shows up.",
+					);
+		return h(
+			"div",
+			{ class: "surface-site-pending" },
+			h(
+				"span",
+				{ class: "surface-site-card-copy" },
+				h("b", null, t("Point {domain} here", { domain: this.#addHost })),
+				h("span", null, intro),
+			),
+			...records.map((record, index) =>
+				h(
+					"div",
+					{ class: "surface-site-record" },
+					h("span", null, t("Type")),
+					h("b", null, record.type),
+					h(
+						"span",
+						{ class: `surface-site-proxy${domain?.proxied ? " is-on" : ""}` },
+						this.#dnsAt === "cf" && record.type !== "TXT" ? (domain?.proxied ? t("Proxied") : t("DNS only")) : "",
+					),
+					h("span", null, t("Name")),
+					h("b", null, recordName(record)),
+					this.#copyButton(`name:${index}`, recordName(record)),
+					h("span", null, t("Value")),
+					h("b", null, record.value),
+					this.#copyButton(`value:${index}`, record.value),
+				),
+			),
+			problem,
+			h(
+				"div",
+				{ class: "surface-site-actions" },
+				h(
+					"span",
+					{ class: "surface-site-wait" },
+					h("span", { class: "surface-site-dot", "aria-hidden": "true" }),
+					this.#checking ? t("Checking now…") : t("Not found yet. We keep checking."),
+				),
+				cancel,
+				h(
+					"button",
+					{
+						type: "button",
+						class: "surface-site-btn is-primary",
+						disabled: this.#checking || !domain,
+						"data-key": "check-now",
+						onClick: () => void this.#checkNow(),
+					},
+					t("Check now"),
+				),
+			),
+		);
+	}
+
+	#cancelAdd(): void {
+		this.#add = "idle";
+		this.#addHost = "";
+		this.#addProblem = undefined;
+		this.#checking = false;
+		this.#paint(true);
+	}
+
+	#submitDomain(): void {
+		const hostname = this.#domainInput.value
+			.trim()
+			.toLowerCase()
+			.replace(/^https?:\/\//, "")
+			.replace(/[/?#].*$/, "")
+			.replace(/\.$/, "");
+		const invalid = validateCustomDomainInput(hostname);
+		if (invalid) {
+			this.#addProblem = domainProblemText(invalid);
+			this.#paint(true);
+			return;
+		}
+		this.#addHost = hostname;
+		this.#addProblem = undefined;
+		this.#add = "where";
+		this.#paint(true);
+	}
+
+	async #addDomain(surface: SurfaceSummary, proxied: boolean, next: AddStep): Promise<boolean> {
+		const target = this.#target;
+		const loaded = this.#loaded;
+		if (!target || !loaded || this.#addBusy) return false;
+		const existing = this.#pendingDomain();
+		if (existing) {
+			this.#add = next;
+			this.#paint(true);
+			return true;
+		}
+		this.#addBusy = true;
+		this.#addProblem = undefined;
+		this.#paint(true);
+		try {
+			const added = await target.client.addDomain(
+				target.siteId,
+				this.#addHost,
+				isApexHostname(this.#addHost),
+				this.#host.signal,
+				{ proxied },
+			);
+			if (target !== this.#target || surface.id !== this.#surface?.id) return false;
+			const domain: SiteCustomDomain = {
+				id: added.id,
+				hostname: added.hostname,
+				isApex: added.isApex,
+				isPrimary: added.isPrimary,
+				proxied: added.proxied,
+				status: added.status,
+				verificationToken: added.verificationToken,
+				lastCheckedAt: null,
+				verifiedAt: null,
+				tlsActiveAt: null,
+				lastError: null,
+			};
+			const entry = { ...loaded.entry, domains: [...loaded.entry.domains, domain] };
+			this.#loaded = {
+				state: { ...loaded.state, sites: new Map(loaded.state.sites).set(target.siteId, entry) },
+				entry,
+			};
+			this.#add = next;
+			this.#schedule();
+			return true;
+		} catch (error) {
+			if (target === this.#target)
+				this.#addProblem = addressRefusal(error, phrase("The domain could not be added. Try again."));
+			return false;
+		} finally {
+			this.#addBusy = false;
+			this.#paint(true);
+		}
+	}
+
+	async #autoCloudflare(surface: SurfaceSummary): Promise<void> {
+		const access = this.#host.cloudflare?.();
+		if (!access || this.#addBusy) return;
+		const token = this.#tokenInput.value.trim();
+		if (this.#cfConnected !== true) {
+			if (!token) return;
+			this.#addBusy = true;
+			this.#addProblem = undefined;
+			this.#paint(true);
+			try {
+				await access.connect(token, this.#host.signal);
+				this.#cfConnected = true;
+				this.#tokenInput.value = "";
+			} catch {
+				this.#addProblem = t("Cloudflare did not accept that token. Check that it can edit DNS for the zone.");
+				return;
+			} finally {
+				this.#addBusy = false;
+				this.#paint(true);
+			}
+		}
+		if (!(await this.#addDomain(surface, this.#proxied, "cfrun"))) return;
+		const loaded = this.#loaded;
+		const domain = this.#pendingDomain();
+		if (!loaded || !domain) return;
+		const records = siteDomainRecords(loaded.state, domain)
+			.map(
+				(record) =>
+					`${record.type} ${record.host ? `${record.host}.` : ""}${registrableDomain(domain.hostname)} -> ${record.value}${record.type !== "TXT" && domain.proxied ? " (proxied)" : record.type !== "TXT" ? " (DNS only)" : ""}`,
+			)
+			.join("\n");
+		const session = await this.#host.store.startSession(
+			surface.id,
+			`Use the Cloudflare connector to add these DNS records for ${domain.hostname}, then confirm they exist. Do not change any other records or any site files.\n${records}`,
+			{ originKind: "member", originLabel: t("Cloudflare DNS for {domain}", { domain: domain.hostname }) },
+		);
+		this.#cfSessionId = session?.id;
+		this.#paint(true);
+	}
+
+	async #checkNow(): Promise<void> {
+		const target = this.#target;
+		const domain = this.#pendingDomain();
+		if (!target || !domain || this.#checking) return;
+		this.#checking = true;
+		this.#addProblem = undefined;
+		this.#paint(true);
+		try {
+			await target.client.recheckDomain(domain.id, this.#host.signal);
+		} catch (error) {
+			if (target === this.#target)
+				this.#addProblem = addressRefusal(error, phrase("The check did not run. Try again."));
+		}
+		this.#checking = false;
+		if (target === this.#target) await this.#read();
+	}
+
+	#settleAddFlow(): void {
+		if (this.#add !== "dns" && this.#add !== "cfrun") return;
+		const domain = this.#pendingDomain();
+		if (domain?.status === "tls_active") {
+			this.#add = "idle";
+			this.#addHost = "";
+			this.#cfSessionId = undefined;
+		}
+	}
+}
