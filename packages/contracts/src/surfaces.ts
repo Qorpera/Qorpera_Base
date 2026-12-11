@@ -513,6 +513,7 @@ export interface SurfaceSession {
 	readonly pendingSteer?: boolean;
 	readonly discardCategory?: SurfaceDiscardCategory | null;
 	readonly discardReason?: string | null;
+	readonly claimedPaths?: readonly string[];
 	readonly hasActiveChat: boolean;
 	readonly question: SurfaceSessionQuestion | null;
 	readonly notePaths?: readonly string[];
@@ -1487,6 +1488,15 @@ export function parseSurfaceSession(value: unknown, label = "session"): SurfaceS
 		}
 		artifacts = raw.artifacts.map((item, index) => parseSurfaceSessionArtifact(item, `${label}.artifacts[${index}]`));
 	}
+	let claimedPaths: string[] | undefined;
+	if (raw.claimedPaths !== undefined && raw.claimedPaths !== null) {
+		if (!Array.isArray(raw.claimedPaths) || raw.claimedPaths.length > 32) {
+			throw new WireValueError(`${label}.claimedPaths`);
+		}
+		claimedPaths = raw.claimedPaths.map((item, index) =>
+			parseBoundedText(item, `${label}.claimedPaths[${index}]`, 300),
+		);
+	}
 	return {
 		id: parseUuid(raw.id, `${label}.id`),
 		surfaceId: parseUuid(raw.surfaceId, `${label}.surfaceId`),
@@ -1514,6 +1524,7 @@ export function parseSurfaceSession(value: unknown, label = "session"): SurfaceS
 		...(pendingSteer !== undefined ? { pendingSteer } : {}),
 		...(discardCategory !== undefined ? { discardCategory } : {}),
 		...(discardReason !== undefined ? { discardReason } : {}),
+		...(claimedPaths !== undefined ? { claimedPaths } : {}),
 		hasActiveChat: raw.hasActiveChat,
 		question,
 		...(notePaths !== undefined ? { notePaths } : {}),

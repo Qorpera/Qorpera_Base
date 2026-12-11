@@ -327,6 +327,7 @@ export interface StartSurfaceSessionToolRequest {
 	readonly missionId?: string | null;
 	readonly parentRunId?: string | null;
 	readonly reviewPolicy?: SurfaceReviewPolicy;
+	readonly claimedPaths?: readonly string[];
 }
 
 export interface SteerSurfaceSessionRequest {
@@ -442,6 +443,7 @@ export interface CloudSurfaceToolsPort {
 		readonly sessionId: string;
 		readonly sessionIds?: readonly string[];
 		readonly explorationId: string | null;
+		readonly overlappingSiblings?: readonly JsonValue[];
 	}>;
 	steerSurfaceSession?(
 		request: SteerSurfaceSessionRequest,
@@ -1114,6 +1116,9 @@ export function createControlPlaneSurfaceToolsPort(
 						? { p_parent_run_id: request.parentRunId }
 						: {}),
 					...(request.reviewPolicy !== undefined ? { p_review_policy: request.reviewPolicy } : {}),
+					...(request.claimedPaths && request.claimedPaths.length > 0
+						? { p_claimed_paths: [...request.claimedPaths] }
+						: {}),
 				},
 				context.signal,
 			);
@@ -1122,6 +1127,9 @@ export function createControlPlaneSurfaceToolsPort(
 			const sessionIds = Array.isArray(row.sessionIds)
 				? row.sessionIds.map((id, idx) => parseUuid(id, `startSurfaceSession.sessionIds[${idx}]`))
 				: undefined;
+			const overlappingSiblings = Array.isArray(row.overlappingSiblings)
+				? (row.overlappingSiblings as JsonValue[])
+				: undefined;
 			return {
 				sessionId,
 				...(sessionIds !== undefined ? { sessionIds } : {}),
@@ -1129,6 +1137,7 @@ export function createControlPlaneSurfaceToolsPort(
 					row.explorationId === null || row.explorationId === undefined
 						? null
 						: parseUuid(row.explorationId, "startSurfaceSession.explorationId"),
+				...(overlappingSiblings && overlappingSiblings.length > 0 ? { overlappingSiblings } : {}),
 			};
 		},
 
@@ -1975,6 +1984,13 @@ export function createStartSurfaceSessionTool(
 					type: "string",
 					description: "Optional Mission UUID grouping related sessions across Surfaces.",
 				},
+				claimedPaths: {
+					type: "array",
+					maxItems: 32,
+					items: { type: "string", minLength: 1, maxLength: 300 },
+					description:
+						"Optional list of up to 32 disjoint relative repository/folder paths owned by this parallel session to detect and prevent merge conflicts across sibling sessions.",
+				},
 			},
 		},
 		parseArguments(value: JsonValue): JsonValue {
@@ -1994,6 +2010,7 @@ export function createStartSurfaceSessionTool(
 						"notifyOnReady",
 						"reviewPolicy",
 						"missionId",
+						"claimedPaths",
 					],
 				);
 			} catch (error) {
@@ -2055,6 +2072,33 @@ export function createStartSurfaceSessionTool(
 					explorationCount = variantLabels.length as 2 | 3;
 				}
 			}
+			let claimedPaths: string[] | undefined;
+			if (raw.claimedPaths !== undefined && raw.claimedPaths !== null) {
+				if (!Array.isArray(raw.claimedPaths) || raw.claimedPaths.length > 32) {
+					throw new CloudToolArgumentRefusal("claimedPaths must contain at most 32 relative paths");
+				}
+				const seen = new Set<string>();
+				claimedPaths = [];
+				for (const entry of raw.claimedPaths) {
+					if (typeof entry !== "string") {
+						throw new CloudToolArgumentRefusal("claimedPaths entries must be relative path strings");
+					}
+					const cleaned = entry.trim().replace(/^\/+|\/+$/g, "");
+					if (
+						!cleaned ||
+						Buffer.byteLength(cleaned) > 300 ||
+						cleaned.includes("\\") ||
+						cleaned.includes("\0") ||
+						cleaned.split("/").some((part) => !part || part === "." || part === "..")
+					) {
+						throw new CloudToolArgumentRefusal("claimedPaths entries must be safe relative paths");
+					}
+					if (!seen.has(cleaned)) {
+						seen.add(cleaned);
+						claimedPaths.push(cleaned);
+					}
+				}
+			}
 			return {
 				surfaceId: raw.surfaceId,
 				prompt,
@@ -2067,6 +2111,7 @@ export function createStartSurfaceSessionTool(
 				...(notifyOnReady !== undefined ? { notifyOnReady } : {}),
 				...(reviewPolicy !== undefined ? { reviewPolicy } : {}),
 				...(missionId !== undefined ? { missionId } : {}),
+				...(claimedPaths && claimedPaths.length > 0 ? { claimedPaths } : {}),
 			};
 		},
 		async execute(argumentsValue: JsonValue, context: CloudToolContext) {
@@ -2075,6 +2120,7 @@ export function createStartSurfaceSessionTool(
 				readonly sessionId: string;
 				readonly sessionIds?: readonly string[];
 				readonly explorationId: string | null;
+				readonly overlappingSiblings?: readonly JsonValue[];
 			};
 			try {
 				result = await port.startSurfaceSession(parsed, context);
@@ -2088,6 +2134,9 @@ export function createStartSurfaceSessionTool(
 					sessionId: result.sessionId,
 					sessionIds: result.sessionIds ? [...result.sessionIds] : [result.sessionId],
 					explorationId: result.explorationId,
+					...(result.overlappingSiblings && result.overlappingSiblings.length > 0
+						? { overlappingSiblings: [...result.overlappingSiblings] }
+						: {}),
 				}),
 			};
 		},

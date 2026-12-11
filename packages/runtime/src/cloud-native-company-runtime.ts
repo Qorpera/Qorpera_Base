@@ -223,6 +223,8 @@ import {
 	composeCloudAgentSkills,
 	unavailableCloudAgentSkills,
 } from "./cloud-skill-tools.ts";
+import { CloudSubagentManager, createGeminiSubagentExecutor } from "./cloud-subagent-runner.ts";
+import { createCloudSubagentTools } from "./cloud-subagent-tools.ts";
 import { buildInboxOpsMailTools, type SurfaceInboxMailToolsPort } from "./cloud-surface-coding-tools.ts";
 import {
 	parseNativeSurfaceSessionImages,
@@ -269,6 +271,7 @@ import {
 	type CompanyInterfacesContext,
 	loadCompanyInterfacesContext,
 	parseSurfaceConflictDetails,
+	parseSurfaceSiblingSessions,
 	parseSurfaceTurnOpenChanges,
 	parseSurfaceTurnResolvedChanges,
 	parseSurfaceWholeTurnInput,
@@ -357,6 +360,10 @@ function parseSurfaceSessionTurnPayload(sessionTurnRaw: Record<string, unknown>,
 	const conflictDetails = parseSurfaceConflictDetails(sessionTurnRaw.conflictDetails);
 	const openChanges = parseSurfaceTurnOpenChanges(sessionTurnRaw.openChanges);
 	const resolvedChanges = parseSurfaceTurnResolvedChanges(sessionTurnRaw.resolvedChanges);
+	const claimedPaths = Array.isArray(sessionTurnRaw.claimedPaths)
+		? sessionTurnRaw.claimedPaths.filter((p): p is string => typeof p === "string" && p.trim().length > 0)
+		: [];
+	const siblingSessions = parseSurfaceSiblingSessions(sessionTurnRaw.siblingSessions);
 	const previewContext = parseSurfacePreviewContext(sessionTurnRaw.previewContext);
 	const sessionOpenChanges = parseSurfaceSessionOpenChanges(sessionTurnRaw.sessionOpenChanges);
 	const replyChangeId =
@@ -406,6 +413,8 @@ function parseSurfaceSessionTurnPayload(sessionTurnRaw: Record<string, unknown>,
 		conflictDetails,
 		openChanges,
 		resolvedChanges,
+		claimedPaths,
+		siblingSessions,
 		previewContext,
 		sessionOpenChanges,
 		replyChangeId,
@@ -880,9 +889,11 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 					usesPrimaryCodexCoding && !(await hasChatGptPlanDirectory(identityRoot))
 						? new CloudVoiceChannel()
 						: undefined;
-				const [companyInterfaces, rawSurfaceSession] = await Promise.all([
+				const codingGeminiKeyRequest = this.#startGeminiKeyRequest(binding, context.gemini, signal);
+				const [companyInterfaces, rawSurfaceSession, codingGeminiSession] = await Promise.all([
 					this.#loadCompanyInterfacesContext(binding, getFolder, signal),
 					this.#loadSurfaceCodingBinding(binding, context, wake.payload, getFolder, signal, codingStudioVoice),
+					this.#createGeminiSessionOptions(binding, context.gemini, codingGeminiKeyRequest),
 				]);
 				const surfaceSession = rawSurfaceSession
 					? {
@@ -951,6 +962,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 						...(this.#companyData ? { companyData: this.#companyData } : {}),
 						...(inboxMail ? { inboxMail } : {}),
 						...(surfaceSession ? { surfaceSession } : {}),
+						...(codingGeminiSession ? { gemini: codingGeminiSession } : {}),
 						...(attachCodingVoice ? { voice: attachCodingVoice } : {}),
 						...(codingPictureLane?.channel
 							? {
@@ -1428,6 +1440,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 				},
 			};
 			let pictureLane: ResolvedRunPictureLane | undefined;
+			let runSubagentManager: CloudSubagentManager | undefined;
 			try {
 				stage = "native-tools";
 				let workerReported = false;
@@ -1936,6 +1949,40 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 									: []),
 								...(proposals ? proposals.tools(operations) : []),
 							];
+							if (geminiSession) {
+								const readOnlyNames = new Set([
+									"company_read",
+									"company_list",
+									"company_search",
+									"data_describe",
+									"data_query",
+									"recall_memory",
+									"read_skill",
+								]);
+								const readOnlyTools = runTools.filter((t) => readOnlyNames.has(t.name));
+								runSubagentManager = new CloudSubagentManager({
+									executor: createGeminiSubagentExecutor({
+										companyId: identity.companyId,
+										runId: binding.runId,
+										identity,
+										assertActive: (checkSignal) => gateway.assertReadableContext(checkSignal),
+										toolsForSubagent: (subInput) => [
+											...readOnlyTools,
+											...(subInput.manager
+												? createCloudSubagentTools(subInput.manager, {
+														depth: subInput.depth,
+														allowEditor: false,
+													})
+												: []),
+										],
+										...geminiSession,
+										observability,
+									}),
+									signal: run.signal,
+									observability,
+								});
+								runTools.push(...createCloudSubagentTools(runSubagentManager, { allowEditor: false }));
+							}
 							const offered = cloudToolsOnDemand(
 								runTools,
 								work.isWorker ? "worker" : context.agentKind === "cofounder" ? "cofounder" : "employee",
@@ -1977,6 +2024,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 					});
 				return { providerSessionId: result.providerSessionId, delivery };
 			} finally {
+				runSubagentManager?.dispose();
 				await pictureLane?.close();
 				await mouth.close();
 			}
@@ -2266,6 +2314,8 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			conflictDetails,
 			openChanges,
 			resolvedChanges,
+			claimedPaths,
+			siblingSessions,
 			previewContext,
 			sessionOpenChanges,
 			replyChangeId,
@@ -2382,6 +2432,8 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			branchHeadSha,
 			openChanges,
 			resolvedChanges,
+			...(claimedPaths.length > 0 ? { claimedPaths } : {}),
+			...(siblingSessions.length > 0 ? { siblingSessions } : {}),
 			...(voiceModel ? { voiceModel } : {}),
 			...(voiceName ? { voiceName } : {}),
 			...(imageModel ? { imageModel } : {}),
@@ -2463,6 +2515,8 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			conflictDetails,
 			openChanges,
 			resolvedChanges,
+			claimedPaths,
+			siblingSessions,
 			previewContext,
 			sessionOpenChanges,
 			replyChangeId,
@@ -2529,6 +2583,8 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			...(branchHeadSha ? { branchHeadSha } : {}),
 			...(openChanges.length > 0 ? { openChanges } : {}),
 			...(resolvedChanges.length > 0 ? { resolvedChanges } : {}),
+			...(claimedPaths.length > 0 ? { claimedPaths } : {}),
+			...(siblingSessions.length > 0 ? { siblingSessions } : {}),
 			...(voiceModel ? { voiceModel } : {}),
 			...(voiceName ? { voiceName } : {}),
 			...(imageModel ? { imageModel } : {}),
@@ -2569,6 +2625,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			!isGeminiRun && !(await hasChatGptPlanDirectory(identityRoot)) ? new CloudVoiceChannel() : undefined;
 		let studioPictureLane: ResolvedRunPictureLane | undefined;
 		let surfaceFolderSearch: CloudFolderSearch | undefined;
+		let surfaceSubagentManager: CloudSubagentManager | undefined;
 		let lastProviderSessionId = `surface-session:${sessionId}`;
 		let lastToolCalls = 0;
 		let lastTtftMs: number | undefined;
@@ -2961,7 +3018,51 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 								const inboxTools = surfaceInboxMail
 									? buildInboxOpsMailTools({ inboxMail: surfaceInboxMail, identity: runIdentity, operations })
 									: [];
-								return [...turnReq.tools, ...inboxTools, ...folderTools, ...searchTools, ...dataTools];
+								const baseTools = [
+									...turnReq.tools,
+									...inboxTools,
+									...folderTools,
+									...searchTools,
+									...dataTools,
+								];
+								if (geminiSession && !turnReq.input.isInternal) {
+									const subReadOnly = baseTools.filter(
+										(t) =>
+											t.name === "company_read" ||
+											t.name === "company_list" ||
+											t.name === "company_search" ||
+											t.name === "data_describe" ||
+											t.name === "data_query" ||
+											t.name === "read_skill",
+									);
+									surfaceSubagentManager?.dispose();
+									surfaceSubagentManager = new CloudSubagentManager({
+										executor: createGeminiSubagentExecutor({
+											companyId: runIdentity.companyId,
+											runId: binding.runId,
+											identity: runIdentity,
+											assertActive: (checkSignal) => gateway.assertReadableContext(checkSignal),
+											toolsForSubagent: (subInput) => [
+												...subReadOnly,
+												...(subInput.manager
+													? createCloudSubagentTools(subInput.manager, {
+															depth: subInput.depth,
+															allowEditor: false,
+														})
+													: []),
+											],
+											...geminiSession,
+											observability,
+										}),
+										signal: turnReq.signal,
+										observability,
+									});
+									return [
+										...baseTools,
+										...createCloudSubagentTools(surfaceSubagentManager, { allowEditor: false }),
+									];
+								}
+								return baseTools;
 							},
 						}),
 					executeCodeRepoTurn: async () => {
@@ -2975,10 +3076,12 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 				},
 			);
 		} finally {
+			surfaceSubagentManager?.dispose();
 			surfaceFolderSearch?.close();
 			await studioPictureLane?.close();
 		}
 
+		const subagentStats = surfaceSubagentManager?.telemetry;
 		await recordCloudRunTelemetrySummary({
 			call: (method, args, reqSignal) => this.#paths.call(method, args, reqSignal),
 			binding,
@@ -2991,6 +3094,8 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 				ttftMs: lastTtftMs ?? null,
 				turns: 1,
 				toolCalls: lastToolCalls,
+				subagentCalls: subagentStats?.subagentCalls ?? 0,
+				maxSubagentDepth: subagentStats?.maxSubagentDepth ?? 0,
 				outcome:
 					turnResult.cause !== undefined
 						? signal.aborted

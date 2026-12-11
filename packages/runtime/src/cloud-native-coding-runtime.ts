@@ -48,6 +48,7 @@ import {
 	inspectCodingChangeDiff,
 	runCodingFinishConflictPreflight,
 } from "./cloud-coding-preflight-land.ts";
+import { cloudCodingSubworktreeTools } from "./cloud-coding-subworktree-tools.ts";
 import type { CloudCompanyFolderClient } from "./cloud-company-folder-client.ts";
 import {
 	cloudControlBackoffMs,
@@ -57,6 +58,7 @@ import {
 } from "./cloud-control-errors.ts";
 import type { CloudCompanyDataDoor } from "./cloud-data-tools.ts";
 import { type CloudFolderSearch, cloudFolderSearchTool } from "./cloud-folder-search-tool.ts";
+import type { GeminiToolSessionUsage, GeminiUsageReceipt } from "./cloud-gemini-tool-session.ts";
 import type { CloudCodingChannel } from "./cloud-home-channel-client.ts";
 import {
 	cloudNativeContextIdentity,
@@ -93,9 +95,19 @@ import { createChatGptPlanImageLane } from "./cloud-run-picture-lane.ts";
 import { NATIVE_AUTHORITY_LEASE_SECONDS } from "./cloud-runner-broker.ts";
 import { assertCloudRuntimeBundle } from "./cloud-runtime-bundle.ts";
 import type { CloudRuntimeObservability, CloudRuntimeToolOperation } from "./cloud-runtime-observability.ts";
-import { isCloudRuntimeClaudeChoice } from "./cloud-runtime-policy.ts";
+import {
+	type CloudRuntimeGeminiEffort,
+	type CloudRuntimeGeminiModel,
+	isCloudRuntimeClaudeChoice,
+} from "./cloud-runtime-policy.ts";
 import type { ClaudeLoginRunClient } from "./cloud-secret-broker-http.ts";
 import { SITE_NAME_RULE } from "./cloud-site-tools.ts";
+import {
+	type CloudSubagentExecutor,
+	CloudSubagentManager,
+	createGeminiSubagentExecutor,
+} from "./cloud-subagent-runner.ts";
+import { createCloudSubagentTools } from "./cloud-subagent-tools.ts";
 import { STUDIO_STAGE_ARTIFACT_SCHEMA } from "./cloud-surface-artifact-tool.ts";
 import {
 	type CodingWorkspaceKind,
@@ -143,6 +155,18 @@ export interface CloudCodingNativeControl extends CloudNativeToolAuthorityReader
 	): Promise<unknown>;
 }
 
+export interface CloudCodingGeminiSession {
+	readonly model: CloudRuntimeGeminiModel;
+	readonly effort: CloudRuntimeGeminiEffort;
+	readonly apiKey: string;
+	readonly apiBaseUrl?: string;
+	readonly allowLoopback?: boolean;
+	readonly fetch?: typeof fetch;
+	readonly initialSpendMicrodollars: number;
+	readonly monthlyCapCents: number | null;
+	readonly onUsage?: (usage: GeminiToolSessionUsage, signal: AbortSignal) => Promise<GeminiUsageReceipt | undefined>;
+}
+
 export interface CloudNativeCodingTurnContext {
 	binding: CloudNativeToolBinding;
 	identity: CloudNativeToolIdentity;
@@ -157,6 +181,8 @@ export interface CloudNativeCodingTurnContext {
 	pictures?: CloudPictureChannel;
 	attachPicturesToCodex?: boolean;
 	voice?: CloudVoiceChannel;
+	gemini?: CloudCodingGeminiSession;
+	subagentExecutor?: CloudSubagentExecutor;
 }
 export interface CloudCodingClaudeHost {
 	readonly channel: (binding: CloudNativeToolBinding) => CloudCodingChannel;
@@ -255,7 +281,7 @@ export const CLAUDE_CODING_SYSTEM_NOTE = [
 		" Run the checks yourself before finishing and never weaken checks or commit test logs. Keep a README.",
 	"With mcp__qorpera__coding_finish, optionally include notice (one plain sentence for a founder on what a customer will notice) and picture (a committed screenshot path under docs/changes/, under 4 MB). For UI/web changes, capture desktop (1280x800) and mobile (390x844) screenshots with headless Chromium or Playwright and inspect them directly with Read before finishing; remove temporary screenshots and stop temporary servers before committing.",
 	"When the member shares a reference website URL, capture multiple scrolled viewport slices (e.g. 1440x900 down the page plus 390x844 mobile) and inspect each with Read.",
-	"For non-trivial tasks, use parallel Task subagents for read-only codebase exploration, multi-file audits, test triage, and independent review before finishing. Keep parallel Task subagents read-only or scoped to disjoint files so they never collide on the shared worktree or .git/index.lock; only the main session may call mcp__qorpera__coding_finish or mcp__qorpera__coding_ask.",
+	"For non-trivial tasks, use parallel Task subagents for read-only codebase exploration, multi-file audits, test triage, and independent review before finishing. For parallel disjoint file edits, isolate each contributor in a sibling worktree via mcp__qorpera__coding_subworktree_create, inspect with coding_subworktree_diff, squash-merge back with coding_subworktree_merge, and remove with coding_subworktree_cleanup; only the main session may call mcp__qorpera__coding_finish or mcp__qorpera__coding_ask.",
 	"Every turn MUST end with mcp__qorpera__coding_finish or mcp__qorpera__coding_ask; ending with plain text alone fails the turn and hands nothing in. Stop modifying the repository after submitting.",
 ].join("\n");
 
@@ -273,7 +299,7 @@ export const CLAUDE_SURFACE_CODING_SYSTEM_NOTE = [
 	"For each cohesive user-visible deliverable, commit cleanly and call mcp__qorpera__coding_record_change with title, summary, parentSha, and commitSha (passing an existing changeId when revising an open change in place; pass createNew: true only for a distinct new deliverable). Keep each change atomic and conflict-minimizing. " +
 		SURFACE_SESSION_CLOSING,
 	"Never pause with mcp__qorpera__coding_ask for taste or layout preferences — stage a clean visual Preview (or optionGroup variants) instead. Only when genuinely hard-blocked on a decision you cannot resolve from company files or context should you call mcp__qorpera__coding_ask in plain words without internal harness jargon (it escalates to the Co-Founder). For a read-only or no-change turn where HEAD still equals baseSha, call mcp__qorpera__coding_finish with that headSha and your factual summary.",
-	"For non-trivial tasks, use parallel Task subagents for read-only codebase/company inspection, multi-file audits, visual/test verification, and independent review before staging. Keep parallel Task subagents read-only or scoped to disjoint files so they never collide on the shared worktree or .git/index.lock; only the main session may call mcp__qorpera__coding_finish or mcp__qorpera__coding_ask.",
+	"For non-trivial tasks, use parallel Task subagents for read-only codebase/company inspection, multi-file audits, visual/test verification, and independent review before staging. For parallel disjoint file edits, isolate each contributor in a sibling worktree via mcp__qorpera__coding_subworktree_create, inspect with coding_subworktree_diff, squash-merge back with coding_subworktree_merge, and remove with coding_subworktree_cleanup; only the main session may call mcp__qorpera__coding_finish or mcp__qorpera__coding_ask.",
 	"Every turn MUST end with mcp__qorpera__coding_finish or mcp__qorpera__coding_ask; ending with plain text alone fails the turn and stages nothing. Stop modifying the repository after submitting.",
 ].join("\n");
 
@@ -745,7 +771,7 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 				!Number.isSafeInteger(coding.sequence) ||
 				Number(coding.sequence) < 1 ||
 				coding.sequence !== wake.payload.sequence ||
-				(coding.harness !== "codex" && coding.harness !== "claude-code") ||
+				(coding.harness !== "codex" && coding.harness !== "claude-code" && coding.harness !== "gemini") ||
 				coding.branch !== `qorpera/coding/${coding.workerId}` ||
 				typeof coding.goal !== "string" ||
 				!coding.goal.trim() ||
@@ -794,8 +820,10 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 		if (initial.coding.submission !== null && initial.coding.submission !== undefined)
 			throw new Error("CODING_TURN_ALREADY_SUBMITTED");
 		const isClaudeTurn = initial.coding.harness === "claude-code";
+		const isGeminiTurn = initial.coding.harness === "gemini";
 		// WHY: Fail closed before touching turn context or Codex when Claude Code coding is unconfigured.
 		if (isClaudeTurn && !this.#claude) throw new Error("CODING_CLAUDE_DRIVER_UNAVAILABLE");
+		if (isGeminiTurn && !context.gemini) throw new Error("CODING_GEMINI_DRIVER_UNAVAILABLE");
 		const isSurfaceWorkspace = isSurfaceWorkspaceKind(initial.workspaceKind);
 		const surfaceSession = context.surfaceSession;
 		if (isSurfaceWorkspace && !surfaceSession) throw new Error("CODING_SURFACE_SESSION_REQUIRED");
@@ -1301,6 +1329,7 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 				});
 				return {
 					surfaceTools,
+					subworktreeTools: [] as readonly CloudNativeTool[],
 					recordChangeTool: [] as CloudNativeTool[],
 					workbenchTools: [] as CloudNativeTool[],
 					viewAttachmentTool: [] as CloudNativeTool[],
@@ -1445,8 +1474,17 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 							}),
 						]
 					: [];
+			const subworktreeTools = cloudCodingSubworktreeTools({
+				scope,
+				identity: initial.identity,
+				operations,
+				gateway: guarded,
+				checkAuthority: (ctx) =>
+					observedCloudToolAuthority(ctx.observation, () => assertContext(ctx.signal), ctx.signal),
+			});
 			return {
 				surfaceTools: [] as readonly CloudNativeTool[],
+				subworktreeTools,
 				recordChangeTool,
 				workbenchTools,
 				viewAttachmentTool,
@@ -1509,14 +1547,47 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 						const guarded = makeGuardedGateway();
 						const {
 							surfaceTools,
+							subworktreeTools,
 							recordChangeTool,
 							workbenchTools,
 							viewAttachmentTool,
 							pictureTool,
 							searchTool,
 						} = buildPlatformTools(operations, guarded);
+						const subagentManager =
+							context.subagentExecutor || context.gemini
+								? new CloudSubagentManager({
+										executor:
+											context.subagentExecutor ??
+											createGeminiSubagentExecutor({
+												companyId: initial.identity.companyId,
+												runId: binding.runId,
+												identity: initial.identity,
+												assertActive: assertContext,
+												toolsForSubagent: (subInput) => [
+													...searchTool,
+													...(subInput.manager
+														? createCloudSubagentTools(subInput.manager, {
+																depth: subInput.depth,
+																allowEditor: false,
+															})
+														: []),
+												],
+												...context.gemini!,
+												observability: context.observability,
+											}),
+										signal: turnSignal,
+										observability: context.observability,
+									})
+								: undefined;
+						const subagentTools = subagentManager ? createCloudSubagentTools(subagentManager) : [];
 						const tools: CloudNativeTool[] = preparedSurface
-							? [...surfaceTools, finish, ...(surfaceSession?.isInternalReconciliation ? [] : [ask])]
+							? [
+									...surfaceTools,
+									finish,
+									...(surfaceSession?.isInternalReconciliation ? [] : [ask]),
+									...subagentTools,
+								]
 							: [
 									...recordChangeTool,
 									...workbenchTools,
@@ -1525,6 +1596,8 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 									...searchTool,
 									finish,
 									...(surfaceSession?.isInternalReconciliation ? [] : [ask]),
+									...subworktreeTools,
+									...subagentTools,
 								];
 						const boundary = new CloudNativeToolBoundary({
 							companyId: initial.identity.companyId,
@@ -1848,6 +1921,7 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 								lastRecoveryError ? { cause: lastRecoveryError } : undefined,
 							);
 						} finally {
+							subagentManager?.dispose();
 							watching.abort();
 							await box?.close().catch(() => undefined);
 							await watch;
@@ -1866,232 +1940,283 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 				run.close();
 			}
 		}
-		const result = await runCloudNativeRunToolSession({
-			binding,
-			controlPlane: codingControlPlane,
-			command: this.#command,
-			binarySha256: this.#binarySha256,
-			identityRoot,
-			isolation: this.#isolation,
-			...(this.#chatGptPlanAuth ? { chatGptPlanAuth: this.#chatGptPlanAuth } : {}),
-			...(pictures && attachPicturesToCodex ? { pictures } : {}),
-			...(context.voice ? { voice: context.voice } : {}),
-			prompt: effectivePrompt,
-			runtimeInstructions,
-			composeContext: (request) =>
-				cloudNativeContextWithPromptCacheKey(
-					cloudNativeContextIdentity(request),
-					cloudNativePromptCacheKey(
-						"coding",
-						initial.identity.companyId,
-						initial.identity.staffAgentId,
-						initial.repository
-							? `${initial.repository.owner.toLowerCase()}/${initial.repository.name.toLowerCase()}`
-							: `surface:${initial.workspaceKind}`,
-						surfaceSession ? `surface:${surfaceSession.surfaceSlug}` : "standard",
-						request.model,
+		let nonClaudeSubagentManager: CloudSubagentManager | undefined;
+		try {
+			const result = await runCloudNativeRunToolSession({
+				binding,
+				controlPlane: codingControlPlane,
+				command: this.#command,
+				binarySha256: this.#binarySha256,
+				identityRoot,
+				isolation: this.#isolation,
+				...(this.#chatGptPlanAuth ? { chatGptPlanAuth: this.#chatGptPlanAuth } : {}),
+				...(isGeminiTurn && context.gemini ? { gemini: context.gemini } : {}),
+				...(pictures && attachPicturesToCodex ? { pictures } : {}),
+				...(context.voice ? { voice: context.voice } : {}),
+				prompt: effectivePrompt,
+				runtimeInstructions,
+				composeContext: (request) =>
+					cloudNativeContextWithPromptCacheKey(
+						cloudNativeContextIdentity(request),
+						cloudNativePromptCacheKey(
+							"coding",
+							initial.identity.companyId,
+							initial.identity.staffAgentId,
+							initial.repository
+								? `${initial.repository.owner.toLowerCase()}/${initial.repository.name.toLowerCase()}`
+								: `surface:${initial.workspaceKind}`,
+							surfaceSession ? `surface:${surfaceSession.surfaceSlug}` : "standard",
+							request.model,
+						),
 					),
-				),
-			signal,
-			timeoutMs: this.#timeoutMs,
-			observability: context.observability,
-			turnCorrection: async () => (submitted ? undefined : buildTurnCorrection(true)),
-			beginExecution,
-			tools: (identity, operations) => {
-				const guarded = makeGuardedGateway();
-				const { surfaceTools, recordChangeTool, workbenchTools, viewAttachmentTool, pictureTool, searchTool } =
-					buildPlatformTools(operations, guarded);
-				const sessionTools: CloudNativeTool[] = preparedSurface
-					? [
-							...cloudCodingCommandTools({ scope, identity, operations, gateway: guarded }),
-							...surfaceTools,
-							finish,
-							...(surfaceSession?.isInternalReconciliation ? [] : [ask]),
-						]
-					: [
-							...cloudCodingCommandTools({
-								scope,
-								identity,
-								operations,
-								gateway: guarded,
-								...(repositoryArea ? { repositoryArea } : {}),
-							}),
-							...recordChangeTool,
-							...workbenchTools,
-							...viewAttachmentTool,
-							...pictureTool,
-							...searchTool,
-							finish,
-							...(surfaceSession?.isInternalReconciliation ? [] : [ask]),
-						];
-				const offeredNames = new Set(sessionTools.map((tool) => tool.name));
-				const digestedOutputs = new Map<
-					string,
-					{
-						readonly raw: string;
-						readonly kind: string;
-						readonly imageSha256: string | undefined;
-						readonly capture: unknown;
-						readonly digest: {
-							readonly callId: string;
+				signal,
+				timeoutMs: this.#timeoutMs,
+				observability: context.observability,
+				turnCorrection: async () => (submitted ? undefined : buildTurnCorrection(true)),
+				beginExecution,
+				tools: (identity, operations, activeRun) => {
+					const guarded = makeGuardedGateway();
+					const {
+						surfaceTools,
+						subworktreeTools,
+						recordChangeTool,
+						workbenchTools,
+						viewAttachmentTool,
+						pictureTool,
+						searchTool,
+					} = buildPlatformTools(operations, guarded);
+					const commandTools = cloudCodingCommandTools({
+						scope,
+						identity,
+						operations,
+						gateway: guarded,
+						...(repositoryArea && !preparedSurface ? { repositoryArea } : {}),
+					});
+					const subagentExecutor =
+						context.subagentExecutor ??
+						(context.gemini
+							? createGeminiSubagentExecutor({
+									companyId: identity.companyId,
+									runId: binding.runId,
+									identity,
+									assertActive: assertContext,
+									toolsForSubagent: (subInput) => [
+										...searchTool,
+										...(subInput.task.role === "editor" || subInput.task.role === "verifier"
+											? commandTools
+											: commandTools.filter((t) => t.name === "coding_read_command")),
+										...(subInput.manager
+											? createCloudSubagentTools(subInput.manager, {
+													depth: subInput.depth,
+													allowEditor: false,
+												})
+											: []),
+									],
+									...context.gemini,
+									observability: context.observability,
+								})
+							: undefined);
+					nonClaudeSubagentManager = subagentExecutor
+						? new CloudSubagentManager({
+								executor: subagentExecutor,
+								signal: activeRun.signal,
+								observability: context.observability,
+							})
+						: undefined;
+					const subagentTools = nonClaudeSubagentManager ? createCloudSubagentTools(nonClaudeSubagentManager) : [];
+					const sessionTools: CloudNativeTool[] = preparedSurface
+						? [
+								...commandTools,
+								...surfaceTools,
+								finish,
+								...(surfaceSession?.isInternalReconciliation ? [] : [ask]),
+								...subagentTools,
+							]
+						: [
+								...commandTools,
+								...recordChangeTool,
+								...workbenchTools,
+								...viewAttachmentTool,
+								...pictureTool,
+								...searchTool,
+								finish,
+								...(surfaceSession?.isInternalReconciliation ? [] : [ask]),
+								...subworktreeTools,
+								...subagentTools,
+							];
+					const offeredNames = new Set(sessionTools.map((tool) => tool.name));
+					const digestedOutputs = new Map<
+						string,
+						{
+							readonly raw: string;
 							readonly kind: string;
-							readonly sha256: string;
-							readonly bytes: number;
-							readonly readId: string | null;
-							readonly readSha256: string | null;
-							readonly includedBytes: number | null;
-							readonly includedSha256: string | null;
-						};
-					}
-				>();
-				return {
-					tools: sessionTools,
-					assertContext,
-					recordContextView: async (frame, outputs, checked) => {
-						const view = {
-							schema: "qorpera.native-context-view/v1",
-							requestId: frame.requestId,
-							threadId: frame.threadId,
-							turnId: frame.turnId || null,
-							purpose: frame.purpose,
-							outputs: outputs.map((output) => {
-								const cached = digestedOutputs.get(output.callId);
-								if (
-									cached &&
-									cached.raw === output.output &&
-									cached.kind === output.kind &&
-									cached.imageSha256 === output.imageSha256 &&
-									cached.capture === output.capture
-								) {
-									return cached.digest;
-								}
-								const envelope = codingObject(JSON.parse(output.output), "Invalid coding context output");
-								const provenance = codingObject(envelope.provenance, "Invalid coding context output");
-								const content =
-									envelope.content && typeof envelope.content === "object" && !Array.isArray(envelope.content)
-										? (envelope.content as Record<string, unknown>)
-										: undefined;
-								const readId = provenance.companyReadId;
-								const readIdAllowed =
-									isSurfaceWorkspace ||
-									(provenance.tool === "company_search" && offeredNames.has("company_search"));
-								if (readId !== undefined && !readIdAllowed) {
-									throw new Error("CODING_CONTEXT_RESOURCES_REFUSED");
-								}
-								if (
-									readId !== undefined &&
-									(typeof readId !== "string" ||
-										!UUID.test(readId) ||
-										provenance.companyId !== initial.identity.companyId ||
-										provenance.runId !== initial.identity.runId ||
-										typeof content?.sha256 !== "string" ||
-										!SHA.test(content.sha256) ||
-										typeof content?.text !== "string" ||
-										content.includedBytes !== Buffer.byteLength(content.text))
-								) {
-									throw new Error("CODING_CONTEXT_RESOURCES_REFUSED");
-								}
-								const shownImage =
-									!output.capture &&
-									output.imageSha256 !== undefined &&
-									envelope.status === "ok" &&
-									provenance.companyId === initial.identity.companyId &&
-									provenance.runId === initial.identity.runId &&
-									((provenance.source === "worker" &&
-										readId === undefined &&
-										((provenance.tool === "coding_run_command" &&
-											codingShownImageSha256(content?.text) === output.imageSha256) ||
-											(provenance.tool === "coding_view_attachment" &&
-												offeredNames.has("coding_view_attachment") &&
-												codingShownImageSha256(content?.text, CODING_ATTACHMENT_VIEW_SCHEMA) ===
+							readonly imageSha256: string | undefined;
+							readonly capture: unknown;
+							readonly digest: {
+								readonly callId: string;
+								readonly kind: string;
+								readonly sha256: string;
+								readonly bytes: number;
+								readonly readId: string | null;
+								readonly readSha256: string | null;
+								readonly includedBytes: number | null;
+								readonly includedSha256: string | null;
+							};
+						}
+					>();
+					return {
+						tools: sessionTools,
+						assertContext,
+						recordContextView: async (frame, outputs, checked) => {
+							const view = {
+								schema: "qorpera.native-context-view/v1",
+								requestId: frame.requestId,
+								threadId: frame.threadId,
+								turnId: frame.turnId || null,
+								purpose: frame.purpose,
+								outputs: outputs.map((output) => {
+									const cached = digestedOutputs.get(output.callId);
+									if (
+										cached &&
+										cached.raw === output.output &&
+										cached.kind === output.kind &&
+										cached.imageSha256 === output.imageSha256 &&
+										cached.capture === output.capture
+									) {
+										return cached.digest;
+									}
+									const envelope = codingObject(JSON.parse(output.output), "Invalid coding context output");
+									const provenance = codingObject(envelope.provenance, "Invalid coding context output");
+									const content =
+										envelope.content &&
+										typeof envelope.content === "object" &&
+										!Array.isArray(envelope.content)
+											? (envelope.content as Record<string, unknown>)
+											: undefined;
+									const readId = provenance.companyReadId;
+									const readIdAllowed =
+										isSurfaceWorkspace ||
+										(provenance.tool === "company_search" && offeredNames.has("company_search"));
+									if (readId !== undefined && !readIdAllowed) {
+										throw new Error("CODING_CONTEXT_RESOURCES_REFUSED");
+									}
+									if (
+										readId !== undefined &&
+										(typeof readId !== "string" ||
+											!UUID.test(readId) ||
+											provenance.companyId !== initial.identity.companyId ||
+											provenance.runId !== initial.identity.runId ||
+											typeof content?.sha256 !== "string" ||
+											!SHA.test(content.sha256) ||
+											typeof content?.text !== "string" ||
+											content.includedBytes !== Buffer.byteLength(content.text))
+									) {
+										throw new Error("CODING_CONTEXT_RESOURCES_REFUSED");
+									}
+									const shownImage =
+										!output.capture &&
+										output.imageSha256 !== undefined &&
+										envelope.status === "ok" &&
+										provenance.companyId === initial.identity.companyId &&
+										provenance.runId === initial.identity.runId &&
+										((provenance.source === "worker" &&
+											readId === undefined &&
+											((provenance.tool === "coding_run_command" &&
+												codingShownImageSha256(content?.text) === output.imageSha256) ||
+												(provenance.tool === "coding_view_attachment" &&
+													offeredNames.has("coding_view_attachment") &&
+													codingShownImageSha256(content?.text, CODING_ATTACHMENT_VIEW_SCHEMA) ===
+														output.imageSha256) ||
+												(provenance.tool === "make_picture" &&
+													pictureTool.length > 0 &&
+													codingShownImageSha256(content?.text, CODING_MAKE_PICTURE_SCHEMA) ===
+														output.imageSha256))) ||
+											(isSurfaceWorkspace &&
+												provenance.tool === "company_read" &&
+												typeof readId === "string" &&
+												codingShownImageSha256(content?.text, null, "image") === output.imageSha256) ||
+											(isSurfaceWorkspace &&
+												provenance.tool === "make_picture" &&
+												provenance.source === "runtime" &&
+												readId === undefined &&
+												offeredNames.has("make_picture") &&
+												codingShownImageSha256(content?.text, STUDIO_MAKE_PICTURE_SCHEMA, "picture") ===
 													output.imageSha256) ||
-											(provenance.tool === "make_picture" &&
-												pictureTool.length > 0 &&
-												codingShownImageSha256(content?.text, CODING_MAKE_PICTURE_SCHEMA) ===
-													output.imageSha256))) ||
-										(isSurfaceWorkspace &&
-											provenance.tool === "company_read" &&
-											typeof readId === "string" &&
-											codingShownImageSha256(content?.text, null, "image") === output.imageSha256) ||
-										(isSurfaceWorkspace &&
-											provenance.tool === "make_picture" &&
-											provenance.source === "runtime" &&
-											readId === undefined &&
-											offeredNames.has("make_picture") &&
-											codingShownImageSha256(content?.text, STUDIO_MAKE_PICTURE_SCHEMA, "picture") ===
-												output.imageSha256) ||
-										(isSurfaceWorkspace &&
-											provenance.tool === "inspect_surface" &&
-											provenance.source === "runtime" &&
-											readId === undefined &&
-											offeredNames.has("inspect_surface") &&
-											codingShownImageSha256(
-												content?.text,
-												STUDIO_INSPECT_SURFACE_SCHEMA,
-												"surface_screenshot",
-											) === output.imageSha256) ||
-										(isSurfaceWorkspace &&
-											provenance.tool === "stage_surface_artifact" &&
-											provenance.source === "runtime" &&
-											readId === undefined &&
-											offeredNames.has("stage_surface_artifact") &&
-											codingShownImageSha256(
-												content?.text,
-												STUDIO_STAGE_ARTIFACT_SCHEMA,
-												"artifact_image",
-											) === output.imageSha256));
-								if (output.capture || (output.imageSha256 !== undefined && !shownImage))
-									throw new Error("CODING_CONTEXT_RESOURCES_REFUSED");
-								const digest = {
-									callId: output.callId,
-									kind: output.kind,
-									sha256: createHash("sha256").update(output.output).digest("hex"),
-									bytes: Buffer.byteLength(output.output),
-									readId: typeof readId === "string" ? readId : null,
-									readSha256: typeof readId === "string" ? (content!.sha256 as string) : null,
-									includedBytes: typeof readId === "string" ? (content!.includedBytes as number) : null,
-									includedSha256:
-										typeof readId === "string"
-											? createHash("sha256")
-													.update(content!.text as string)
-													.digest("hex")
-											: null,
-								};
-								digestedOutputs.set(output.callId, {
-									raw: output.output,
-									kind: output.kind,
-									imageSha256: output.imageSha256,
-									capture: output.capture,
-									digest,
-								});
-								return digest;
-							}),
-						};
-						const receipt = codingObject(
-							await this.#control.call(
-								"qorpera_record_coding_context_view",
-								{ p_binding: binding, p_view: view },
-								checked,
-							),
-						);
-						if (
-							Object.keys(receipt).sort().join() !== "ordinal,requestId,schema,sha256,viewId" ||
-							receipt.schema !== "qorpera.native-context-view-receipt/v1" ||
-							receipt.requestId !== frame.requestId ||
-							typeof receipt.viewId !== "string" ||
-							!UUID.test(receipt.viewId) ||
-							typeof receipt.sha256 !== "string" ||
-							!SHA.test(receipt.sha256) ||
-							!Number.isSafeInteger(receipt.ordinal) ||
-							Number(receipt.ordinal) < 1 ||
-							Number(receipt.ordinal) > 2_147_483_647
-						)
-							throw new Error("CODING_CONTEXT_RECEIPT_UNCONFIRMED");
-					},
-				};
-			},
-		});
-		if (!submitted) throw new Error("CODING_TURN_ENDED_WITHOUT_SUBMISSION");
-		return { providerSessionId: result.providerSessionId, delivery: { messageCount: 0, finalMessageId: null } };
+											(isSurfaceWorkspace &&
+												provenance.tool === "inspect_surface" &&
+												provenance.source === "runtime" &&
+												readId === undefined &&
+												offeredNames.has("inspect_surface") &&
+												codingShownImageSha256(
+													content?.text,
+													STUDIO_INSPECT_SURFACE_SCHEMA,
+													"surface_screenshot",
+												) === output.imageSha256) ||
+											(isSurfaceWorkspace &&
+												provenance.tool === "stage_surface_artifact" &&
+												provenance.source === "runtime" &&
+												readId === undefined &&
+												offeredNames.has("stage_surface_artifact") &&
+												codingShownImageSha256(
+													content?.text,
+													STUDIO_STAGE_ARTIFACT_SCHEMA,
+													"artifact_image",
+												) === output.imageSha256));
+									if (output.capture || (output.imageSha256 !== undefined && !shownImage))
+										throw new Error("CODING_CONTEXT_RESOURCES_REFUSED");
+									const digest = {
+										callId: output.callId,
+										kind: output.kind,
+										sha256: createHash("sha256").update(output.output).digest("hex"),
+										bytes: Buffer.byteLength(output.output),
+										readId: typeof readId === "string" ? readId : null,
+										readSha256: typeof readId === "string" ? (content!.sha256 as string) : null,
+										includedBytes: typeof readId === "string" ? (content!.includedBytes as number) : null,
+										includedSha256:
+											typeof readId === "string"
+												? createHash("sha256")
+														.update(content!.text as string)
+														.digest("hex")
+												: null,
+									};
+									digestedOutputs.set(output.callId, {
+										raw: output.output,
+										kind: output.kind,
+										imageSha256: output.imageSha256,
+										capture: output.capture,
+										digest,
+									});
+									return digest;
+								}),
+							};
+							const receipt = codingObject(
+								await this.#control.call(
+									"qorpera_record_coding_context_view",
+									{ p_binding: binding, p_view: view },
+									checked,
+								),
+							);
+							if (
+								Object.keys(receipt).sort().join() !== "ordinal,requestId,schema,sha256,viewId" ||
+								receipt.schema !== "qorpera.native-context-view-receipt/v1" ||
+								receipt.requestId !== frame.requestId ||
+								typeof receipt.viewId !== "string" ||
+								!UUID.test(receipt.viewId) ||
+								typeof receipt.sha256 !== "string" ||
+								!SHA.test(receipt.sha256) ||
+								!Number.isSafeInteger(receipt.ordinal) ||
+								Number(receipt.ordinal) < 1 ||
+								Number(receipt.ordinal) > 2_147_483_647
+							)
+								throw new Error("CODING_CONTEXT_RECEIPT_UNCONFIRMED");
+						},
+					};
+				},
+			});
+			if (!submitted) throw new Error("CODING_TURN_ENDED_WITHOUT_SUBMISSION");
+			return { providerSessionId: result.providerSessionId, delivery: { messageCount: 0, finalMessageId: null } };
+		} finally {
+			nonClaudeSubagentManager?.dispose();
+		}
 	}
 }

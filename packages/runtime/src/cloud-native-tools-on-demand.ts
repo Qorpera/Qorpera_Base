@@ -41,6 +41,10 @@ const STAFF_DIRECT = [
 	"send_coworker_message",
 	"manage_todo",
 	"manage_worker",
+	"subagent_spawn",
+	"subagent_wait",
+	"subagent_status",
+	"subagent_cancel",
 	"machine_start",
 	"machine_run",
 	"machine_read",
@@ -86,6 +90,10 @@ export const CLOUD_DIRECT_TOOLS: Readonly<Record<CloudToolKind, ReadonlySet<stri
 		"save_app",
 		"post_app",
 		"app_guide",
+		"subagent_spawn",
+		"subagent_wait",
+		"subagent_status",
+		"subagent_cancel",
 	]),
 };
 
@@ -162,6 +170,10 @@ const INDEX_LINES: Readonly<Record<string, string>> = {
 	manage_surface_automation: "create, update, pause, or delete a recurring Scheduled Agent targeting a Surface",
 	place_phone_call: "place a phone call",
 	read_phone_call: "read a phone call's transcript",
+	subagent_spawn: "spawn 1 to 6 parallel ephemeral subagents (scout, verifier, analyst, editor)",
+	subagent_wait: "wait for async subagents and collect their structured findings",
+	subagent_status: "check live status and results of subagents spawned in this run",
+	subagent_cancel: "cancel a running ephemeral subagent",
 };
 
 /** Bytes of a tool's description: the boundary's bound. */

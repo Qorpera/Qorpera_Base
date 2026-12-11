@@ -145,6 +145,14 @@ export const CLOUD_RUNTIME_TOOL_OPERATIONS = [
 	"place_phone_call",
 	"read_phone_call",
 	"more_tools",
+	"subagent_spawn",
+	"subagent_wait",
+	"subagent_status",
+	"subagent_cancel",
+	"coding_subworktree_create",
+	"coding_subworktree_diff",
+	"coding_subworktree_merge",
+	"coding_subworktree_cleanup",
 ] as const;
 /** Closed vocabulary; the SQL ingestion function checks the same list. */
 export const CLOUD_RUNTIME_OPERATIONS = [

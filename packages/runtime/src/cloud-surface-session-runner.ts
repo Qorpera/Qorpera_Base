@@ -89,6 +89,7 @@ import {
 	type SurfaceConflictDetail,
 	type SurfaceIdentityContext,
 	type SurfaceSharedAssetsContext,
+	type SurfaceSiblingSession,
 	type SurfaceTurnOpenChange,
 	type SurfaceTurnResolvedChange,
 } from "./cloud-surface-turn-context.ts";
@@ -170,6 +171,8 @@ export interface SurfaceSessionTurnInput {
 	readonly branchHeadSha?: string | null;
 	readonly openChanges?: readonly SurfaceTurnOpenChange[] | null;
 	readonly resolvedChanges?: readonly SurfaceTurnResolvedChange[] | null;
+	readonly claimedPaths?: readonly string[] | null;
+	readonly siblingSessions?: readonly SurfaceSiblingSession[] | null;
 	readonly leaseToken?: string | null;
 	readonly voiceModel?: string | null;
 	readonly voiceName?: string | null;
@@ -1525,6 +1528,8 @@ export async function runSurfaceSessionTurn(
 			branchHeadSha: input.branchHeadSha ?? null,
 			openChanges: input.openChanges ?? null,
 			resolvedChanges: input.resolvedChanges ?? null,
+			claimedPaths: input.claimedPaths ?? null,
+			siblingSessions: input.siblingSessions ?? null,
 		});
 
 		let outcome: SurfaceSessionTurnExecutionOutcome;
@@ -1781,6 +1786,8 @@ export async function runSurfaceSessionTurn(
 				branchHeadSha: input.branchHeadSha ?? null,
 				openChanges: input.openChanges ?? null,
 				resolvedChanges: input.resolvedChanges ?? null,
+				claimedPaths: input.claimedPaths ?? null,
+				siblingSessions: input.siblingSessions ?? null,
 				recordChange: recordChange.bind(ports.surfaceTools),
 			};
 			const codeRequest: SurfaceCodeRepoTurnRequest = {

@@ -727,6 +727,13 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		title: "Closed-loop Surface wakes, live steering, and verification",
 		text: "You can now run closed-loop Surface work end to end. Pass notifyOnReady and an optional reviewPolicy (checks or critic) when starting a Surface session to wake automatically when a track or all exploration variants finish, with up to three bounded verification retries before escalating failures. You can also inspect staged changes, checks, artifacts, and siblings directly, steer running or ready tracks in queue or interrupt mode, and cancel an active turn without discarding staged changes.",
 	},
+	{
+		id: "subagents-subworktrees-and-path-claims",
+		kind: "capability",
+		date: "2026-12-11",
+		title: "Parallel subagents, isolated sub-worktrees, and path claims",
+		text: "Agents can now spawn up to six parallel ephemeral subagents (scout, verifier, analyst, and disjoint editor roles up to nesting depth two) sharing the parent run's authority, and coding sessions can isolate parallel edits in sibling git worktrees before squash-merging back cleanly. When starting parallel Surface sessions, pass claimedPaths to flag overlapping scopes immediately and inject active sibling paths into each session's turn brief so parallel builders avoid collisions.",
+	},
 ]);
 
 export const REFLECTION_DECISIONS = ["use", "later", "not", "reviewed"] as const;

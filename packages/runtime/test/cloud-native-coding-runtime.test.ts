@@ -289,6 +289,10 @@ describe("the coding composition of a native turn", () => {
 					"coding_cancel_command",
 					"coding_finish",
 					"coding_ask",
+					"coding_subworktree_create",
+					"coding_subworktree_diff",
+					"coding_subworktree_merge",
+					"coding_subworktree_cleanup",
 				]);
 				expect(options.prompt).toContain("Bounded parent context");
 				expect(options.prompt).toContain("Fix the delay after send");
@@ -1866,6 +1870,10 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 			"coding_record_change",
 			"coding_finish",
 			"coding_ask",
+			"coding_subworktree_create",
+			"coding_subworktree_diff",
+			"coding_subworktree_merge",
+			"coding_subworktree_cleanup",
 		]);
 		expect(finishDescription).toContain("staged on the session branch for founder Preview and approval");
 		expect(finishDescription).not.toContain("lands into");
@@ -2144,6 +2152,10 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 			"coding_view_attachment",
 			"coding_finish",
 			"coding_ask",
+			"coding_subworktree_create",
+			"coding_subworktree_diff",
+			"coding_subworktree_merge",
+			"coding_subworktree_cleanup",
 		]);
 		expect(prompt).toContain("Images the member attached (open each with coding_view_attachment");
 		expect(prompt).toContain(`- clientInputId ${clientInputId}, sha256 ${sha} (image/png)`);
@@ -2505,6 +2517,10 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 				"make_picture",
 				"coding_finish",
 				"coding_ask",
+				"coding_subworktree_create",
+				"coding_subworktree_diff",
+				"coding_subworktree_merge",
+				"coding_subworktree_cleanup",
 			]);
 			expect(fw.files.has(`${worktree}/assets/hero.png`)).toBe(true);
 			expect(capturedInstructions).toContain("Use make_picture to generate bespoke PNG imagery");
@@ -3041,6 +3057,10 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 							"coding_record_change",
 							"coding_finish",
 							"coding_ask",
+							"coding_subworktree_create",
+							"coding_subworktree_diff",
+							"coding_subworktree_merge",
+							"coding_subworktree_cleanup",
 						]);
 						expect((mcpAnswers[2]?.result as { isError: boolean }).isError).toBe(false);
 						expect((mcpAnswers[3]?.result as { isError: boolean }).isError).toBe(false);
@@ -3080,6 +3100,10 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 				"coding_record_change",
 				"coding_finish",
 				"coding_ask",
+				"coding_subworktree_create",
+				"coding_subworktree_diff",
+				"coding_subworktree_merge",
+				"coding_subworktree_cleanup",
 			]);
 			expect(existsSync(observedLoginFolder)).toBe(false);
 			expect(existsSync(observedScratchRoot)).toBe(false);

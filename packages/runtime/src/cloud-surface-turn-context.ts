@@ -131,6 +131,36 @@ export function parseSurfaceConflictDetails(raw: unknown): SurfaceConflictDetail
 	return out;
 }
 
+export interface SurfaceSiblingSession {
+	readonly sessionId: string;
+	readonly title: string;
+	readonly state: string;
+	readonly claimedPaths: readonly string[];
+	readonly affectedPaths: readonly string[];
+	readonly overlapsClaimedPaths: boolean;
+}
+
+export function parseSurfaceSiblingSessions(raw: unknown): SurfaceSiblingSession[] {
+	if (!Array.isArray(raw)) return [];
+	const out: SurfaceSiblingSession[] = [];
+	for (const entry of raw) {
+		if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+		const item = entry as Record<string, unknown>;
+		if (typeof item.sessionId !== "string" || typeof item.title !== "string" || typeof item.state !== "string") {
+			continue;
+		}
+		out.push({
+			sessionId: item.sessionId,
+			title: item.title,
+			state: item.state,
+			claimedPaths: parseOptionalPaths(item.claimedPaths) ?? [],
+			affectedPaths: parseOptionalPaths(item.affectedPaths) ?? [],
+			overlapsClaimedPaths: item.overlapsClaimedPaths === true,
+		});
+	}
+	return out;
+}
+
 export interface SurfaceTurnOpenChange {
 	readonly id: string;
 	readonly seq?: number | null;
@@ -565,6 +595,8 @@ export interface SurfaceTurnBriefInput {
 	readonly branchHeadSha?: string | null;
 	readonly openChanges?: readonly SurfaceTurnOpenChange[] | null;
 	readonly resolvedChanges?: readonly SurfaceTurnResolvedChange[] | null;
+	readonly claimedPaths?: readonly string[] | null;
+	readonly siblingSessions?: readonly SurfaceSiblingSession[] | null;
 	readonly recordChange?: CloudSurfaceToolsPort["recordChange"];
 	readonly publishArtifact?: CloudSurfaceToolsPort["publishArtifact"];
 	readonly reportProgress?: CloudSurfaceToolsPort["reportProgress"];
@@ -1047,6 +1079,35 @@ export function buildSurfaceTurnBrief(binding: SurfaceTurnBriefInput): string {
 				`## Session Branch Sync\nNote: this session has no open staged changes, and the session branch tip (\`${branchHeadSha}\`) differs from \`main\` (\`${mainSha}\`), because ${reason}. First check \`git log ${mainSha}..HEAD\` (and \`git status\`) for any unrecorded commits you still need — record them or save their SHAs to cherry-pick after resetting. Once clear, run \`git reset --hard ${mainSha}\` so HEAD and the working tree start cleanly from \`main\`, then commit and pass \`parentSha: "${mainSha}"\` to \`coding_record_change\`.`,
 			);
 		}
+	}
+
+	const claimedPaths = (binding.claimedPaths ?? []).filter((p) => p.trim().length > 0);
+	const siblingSessions = binding.siblingSessions ?? [];
+	if (!binding.isInternalReconciliation && (claimedPaths.length > 0 || siblingSessions.length > 0)) {
+		const lines: string[] = ["## Parallel Sibling Sessions & Claimed Paths"];
+		if (claimedPaths.length > 0) {
+			lines.push(
+				`Your claimed path scope: ${claimedPaths
+					.slice(0, 32)
+					.map((p) => `\`${p}\``)
+					.join(
+						", ",
+					)}. Keep edits inside your claimed scope unless a shared file strictly requires a minimal coordinated change.`,
+			);
+		}
+		if (siblingSessions.length > 0) {
+			lines.push(
+				"Other active sessions currently running or staged on this same Surface (avoid colliding with their claimed or touched files):",
+			);
+			for (const sib of siblingSessions.slice(0, 12)) {
+				const details: string[] = [`"${sib.title.slice(0, 120)}" (${sib.state})`];
+				if (sib.claimedPaths.length > 0) details.push(`claimed: ${sib.claimedPaths.slice(0, 12).join(", ")}`);
+				if (sib.affectedPaths.length > 0) details.push(`touched: ${sib.affectedPaths.slice(0, 12).join(", ")}`);
+				if (sib.overlapsClaimedPaths) details.push("OVERLAPS YOUR CLAIMED PATHS");
+				lines.push(`- ${details.join(" · ")}`);
+			}
+		}
+		sections.push(lines.join("\n"));
 	}
 
 	const previewBaseChanges = binding.previewBaseChanges ?? [];
