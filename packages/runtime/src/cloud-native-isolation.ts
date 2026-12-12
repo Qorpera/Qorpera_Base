@@ -163,8 +163,6 @@ export function nativeIsolationInvocation(options: {
 	codexHome: string;
 	relayPath: string;
 	fenceSocket?: string;
-	/** The agent's home (slice 1): the host's socket in this same scratch root, which Codex reaches with
-	 * `stdio-to-uds` to run its own shell and file tools on the run's machine. Never a path outside the root. */
 	homeSocket?: string;
 	homeSocketMount?: string;
 	chatGptPlan?: NativeChatGptPlanAccess;
