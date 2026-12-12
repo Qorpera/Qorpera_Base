@@ -6,6 +6,7 @@ import {
 	SURFACE_INSPECTOR_PICK_MESSAGE,
 	type SurfaceHistoryDirection,
 	type SurfacePreviewCompositionState,
+	type SurfacePreviewFrameState,
 	type SurfaceSummary,
 	surfacePageKind,
 } from "@qorpera/contracts";
@@ -451,6 +452,10 @@ export class SurfaceView {
 	readonly #address: SurfaceAddress;
 	readonly #sitePanel: SurfaceSitePanel;
 	readonly #trialLabel = h("span", { class: "surface-trial-label", role: "status", hidden: true });
+	readonly #revision = h("span", { class: "surface-site-revision", role: "status", hidden: true });
+	readonly #deploymentToggle = h("button", { class: "surface-site-deployment", type: "button", hidden: true });
+	#deployedPreviewId?: string;
+	#websiteFrameKey = "";
 	readonly #siteGate = h("div", { class: "surface-site-gate", hidden: true });
 	#siteGateShown = "";
 	#layeredShown = false;
@@ -546,6 +551,12 @@ export class SurfaceView {
 			onPick: (target) => {
 				if (!this.#deactivated && !this.#parked) this.#onPick(target);
 			},
+			onFavicon: (previewId, pixels) => {
+				const surface = this.surface;
+				if (this.#deactivated || this.#parked || !surface || !this.#isLayered(surface)) return;
+				const frame = this.#primaryFrame(surface, host.store.workspace(surface.id)?.previewState);
+				if (frame?.previewId === previewId) this.#sitePanel.setFavicon(pixels);
+			},
 			onShownChange: () => {
 				if (this.#deactivated || this.#parked) return;
 				const surface = this.surface;
@@ -556,7 +567,11 @@ export class SurfaceView {
 			},
 			onRetry: () => {
 				const surface = this.surface;
-				if (surface) void host.store.retryPreview(surface.id);
+				if (!surface) return;
+				this.#framesShown = "";
+				const frame = this.#primaryFrame(surface, host.store.workspace(surface.id)?.previewState);
+				if (frame?.status === "ready" && host.store.websitePreview(surface)) this.#drawFrames(surface);
+				else void host.store.retryPreview(surface.id);
 			},
 			isPassUsable: (previewId, pass) => host.store.isPreviewPassUsable(previewId, pass),
 			onPassSent: (previewId, pass) => host.store.markPreviewPassConsumed(previewId, pass),
@@ -627,7 +642,19 @@ export class SurfaceView {
 			signal: lifetimeSignal,
 		});
 		this.#viewport.append(this.#siteGate);
-		this.#siteHeader.append(this.#trialLabel);
+		this.#siteHeader.append(this.#trialLabel, this.#revision, this.#deploymentToggle);
+		this.#deploymentToggle.addEventListener(
+			"click",
+			() => {
+				const surface = this.surface;
+				if (!surface || host.store.state.mode !== "live") return;
+				const frame = host.store.websitePreview(surface)?.deployed?.frame;
+				if (frame?.status !== "ready" || !frame.previewId) return;
+				this.#deployedPreviewId = this.#deployedPreviewId === frame.previewId ? undefined : frame.previewId;
+				this.update();
+			},
+			{ signal: lifetimeSignal },
+		);
 		this.#stage.append(this.#canvas, this.#drawer.el, this.#sitePanel.el);
 		const navigation = siteNavigation();
 		if (navigation) {
@@ -1266,7 +1293,7 @@ export class SurfaceView {
 				liveBuild &&
 				!localLive &&
 				!remoteCompare &&
-				this.#showPrimary(surface, preview);
+				Boolean(this.#primaryFrame(surface, preview));
 			const waitingForWorkspace = Boolean(
 				!directApply &&
 					!reportMode &&
@@ -1276,7 +1303,10 @@ export class SurfaceView {
 					state.mode !== "live" &&
 					!workspace &&
 					store.isWorkspaceLoading(surface.id) &&
-					(surface.pendingChangeCount > 0 || surface.activeSessionCount > 0 || !surface.siteSlug),
+					(surface.pendingChangeCount > 0 ||
+						surface.activeSessionCount > 0 ||
+						!surface.siteSlug ||
+						isExternallyHostedWebsite(surface)),
 			);
 			const waitingForPreview = Boolean(
 				!directApply &&
@@ -1623,8 +1653,16 @@ export class SurfaceView {
 
 	#layerPreviewReady(surfaceId: string): boolean {
 		const store = this.#host.store;
-		if (!store.layerPreviewReady(surfaceId)) return false;
-		const frame = store.workspace(surfaceId)?.previewState.primary;
+		const trial = store.state.layerTrial;
+		if (
+			trial?.surfaceId === surfaceId && trial.versionId
+				? !store.layerFrameReady(surfaceId)
+				: !store.layerPreviewReady(surfaceId)
+		)
+			return false;
+		const preview = store.workspace(surfaceId)?.previewState;
+		const frame =
+			preview?.primary.status === "live_baseline" && preview.website ? preview.website.frame : preview?.primary;
 		return Boolean(
 			isLocalSurfaceId(surfaceId) ||
 				frame?.status === "live_baseline" ||
@@ -1659,14 +1697,40 @@ export class SurfaceView {
 		return undefined;
 	}
 
-	#showPrimary(surface: SurfaceSummary, preview: SurfacePreviewCompositionState | undefined): boolean {
+	#primaryFrame(
+		surface: SurfaceSummary,
+		preview: SurfacePreviewCompositionState | undefined,
+	): SurfacePreviewFrameState | undefined {
+		if (!preview) return;
 		const store = this.#host.store;
-		if (store.state.mode === "live" || !preview || preview.primary.status === "live_baseline") return false;
-		if (!this.#publicAddress(surface)) return true;
-		if (store.isPreviewSyncing(surface.id) || !store.shownPreviewChangeCount(surface.id)) return false;
-		if (preview.primary.status === "failed" && preview.primary.kept)
-			return store.keptPreviewMatchesLayers(surface.id);
-		return preview.primary.status !== "ready" || store.layerPreviewReady(surface.id);
+		const external = this.#publicAddress(surface);
+		const website = external && store.state.mode !== "compare" ? store.websitePreview(surface) : undefined;
+		if (store.state.mode === "live") {
+			const frame = website?.deployed?.frame;
+			return frame?.status === "ready" && frame.previewId === this.#deployedPreviewId ? frame : undefined;
+		}
+		const { primary } = preview;
+		if (!external) return primary.status === "live_baseline" ? undefined : primary;
+		const selected = store.shownPreviewChangeCount(surface.id) > 0;
+		const syncing = store.isPreviewSyncing(surface.id);
+		if (selected && syncing) return;
+		if (selected && primary.status !== "live_baseline") {
+			if (primary.status === "failed" && primary.kept) {
+				if (store.keptPreviewMatchesLayers(surface.id)) return primary;
+			} else if (primary.status !== "ready" || store.layerFrameReady(surface.id)) return primary;
+		}
+		if (!website) return;
+		if (website.frame) return website.frame;
+		return {
+			previewId: null,
+			status: syncing || !store.state.layered[surface.id] ? "composing" : "failed",
+			doorActionUrl: null,
+			memberPass: null,
+			activeRoute: "/",
+			toggledChangeIds: [],
+			conflictReport: null,
+			errorDetail: null,
+		};
 	}
 
 	#isMountLoading(surface: SurfaceSummary): boolean {
@@ -1717,21 +1781,50 @@ export class SurfaceView {
 						? t("Needs a fix")
 						: !this.#layerPreviewReady(surface.id) || !version.session.changes.some(isOpenChange)
 							? t("Updating preview…")
-							: enabled.length === 1
-								? t("Trying {letter} · with {title}", {
-										letter: version.letter,
-										title: enabled[0]!.session.title,
-									})
-								: enabled.length > 1
-									? t("Trying {letter} · with {count} layers", {
+							: issue === "changed"
+								? t("Trying {letter} · Repository changed", { letter: version.letter })
+								: enabled.length === 1
+									? t("Trying {letter} · with {title}", {
 											letter: version.letter,
-											count: enabled.length,
+											title: enabled[0]!.session.title,
 										})
-									: t("Trying {letter}", { letter: version.letter });
+									: enabled.length > 1
+										? t("Trying {letter} · with {count} layers", {
+												letter: version.letter,
+												count: enabled.length,
+											})
+										: t("Trying {letter}", { letter: version.letter });
 			this.#trialLabel.hidden = !version;
 			if (this.#trialLabel.textContent !== label) this.#trialLabel.textContent = label;
 			this.#trialLabel.title = label;
 		}
+		const website = layered ? store.websitePreview(surface) : undefined;
+		const deployed = website?.deployed;
+		const hasCopy = deployed?.frame?.status === "ready" && deployed.frame.previewId;
+		if (!hasCopy || this.#deployedPreviewId !== hasCopy) this.#deployedPreviewId = undefined;
+		const live = store.state.mode === "live";
+		this.#deploymentToggle.hidden = !live || !hasCopy;
+		if (hasCopy && live && website) {
+			this.#deploymentToggle.textContent = this.#deployedPreviewId ? t("Show public site") : t("Use deployed copy");
+			this.#deploymentToggle.title = this.#deployedPreviewId
+				? t("Show the website visitors see at {address}", { address: website.address })
+				: t("If the site blocks embedding, show the last deployment reported by GitHub.");
+		}
+		const revision =
+			live && this.#deployedPreviewId && deployed
+				? t("Deployed copy · {commit}", { commit: deployed.commitSha.slice(0, 7) })
+				: store.state.mode === "preview" && website && this.#trialLabel.hidden
+					? t("Preview base · {branch} · {commit}", {
+							branch: website.defaultBranch,
+							commit: website.commitSha.slice(0, 7),
+						})
+					: "";
+		this.#revision.hidden = !revision;
+		if (this.#revision.textContent !== revision) this.#revision.textContent = revision;
+		this.#revision.title =
+			live && deployed
+				? t("Deployment reported by GitHub · {date}", { date: new Date(deployed.deployedAt).toLocaleString() })
+				: revision;
 		const gateKey = gate ? JSON.stringify(gate) : "";
 		if (gateKey === this.#siteGateShown) return;
 		this.#siteGateShown = gateKey;
@@ -2330,8 +2423,9 @@ export class SurfaceView {
 		const store = this.#host.store;
 		const look = store.lookOf(surface);
 		const address = this.#publicAddress(surface);
+		const deployed = store.websitePreview(surface)?.deployed;
 		const key = address
-			? JSON.stringify([surface.id, address])
+			? JSON.stringify([surface.id, address, deployed?.commitSha, deployed?.deployedAt])
 			: `${surface.id}:${surface.siteSlug ?? ""}:${surface.archetype}:${look.kind}`;
 		if (key !== this.#mountedFor) {
 			this.#mount?.dispose();
@@ -2534,9 +2628,15 @@ export class SurfaceView {
 				? (explorations.find((item) => item.id === state.compareTargetId) ?? explorations[0])
 				: undefined;
 		const remoteCompare = Boolean(targetExploration && preview && workspace);
-		const showPrimary = liveBuild && !remoteCompare && this.#showPrimary(surface, preview);
-
-		const key = JSON.stringify([state.mode, remoteCompare, targetExploration?.id, showPrimary, preview, surface.id]);
+		const primary = liveBuild && !remoteCompare ? this.#primaryFrame(surface, preview) : undefined;
+		const key = JSON.stringify([
+			state.mode,
+			remoteCompare,
+			targetExploration?.id,
+			primary,
+			remoteCompare && preview,
+			surface.id,
+		]);
 		if (key === this.#framesShown) return;
 		this.#framesShown = key;
 		if (liveBuild && !localLive) {
@@ -2621,8 +2721,16 @@ export class SurfaceView {
 			this.#mountSlot.hidden = true;
 			return;
 		}
-		if (showPrimary && preview) {
+		if (primary) {
 			this.#clearCompare();
+			const websiteKey = store.websitePreview(surface)
+				? JSON.stringify([surface.id, state.mode, primary.previewId, primary.kept?.previewId])
+				: "";
+			if (websiteKey !== this.#websiteFrameKey) {
+				this.#primaryDoor.clear();
+				this.#websiteFrameKey = websiteKey;
+				this.#primaryDoor.setInspectorMode(this.#pointing);
+			}
 			if (this.#framesMode !== "primary") {
 				this.#frames.replaceChildren(this.#primaryDoor.el);
 				this.#framesMode = "primary";
@@ -2631,7 +2739,12 @@ export class SurfaceView {
 			this.#primaryDoor.setFigure(JSON.stringify([surface.icon, look]), () =>
 				surfaceTile(surface, look, "is-loader", "working", "now"),
 			);
-			this.#primaryDoor.sync(preview.primary, t("Preview of {title}", { title: surface.title }));
+			this.#primaryDoor.sync(
+				primary,
+				state.mode === "live"
+					? t("Deployed copy of {title}", { title: surface.title })
+					: t("Preview of {title}", { title: surface.title }),
+			);
 			this.#frames.hidden = false;
 			this.#mountSlot.hidden = true;
 			return;

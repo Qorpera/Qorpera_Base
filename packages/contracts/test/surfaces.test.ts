@@ -41,6 +41,50 @@ import {
 } from "../src/surfaces.ts";
 
 describe("surfaces contracts", () => {
+	it("keeps the working commit separate from a deployment and never accepts website credentials on the wire", () => {
+		const state = {
+			surfaceId: randomUUID(),
+			mode: "single",
+			primary: { status: "live_baseline" },
+			compareFrames: [],
+		};
+		const website = {
+			repositoryKey: "acme/marketing",
+			repositorySubpath: "landing",
+			defaultBranch: "master",
+			address: "https://example.test",
+			commitSha: "b".repeat(40),
+			frame: { previewId: randomUUID(), status: "building" },
+			deployed: {
+				commitSha: "a".repeat(40),
+				deployedAt: "2026-03-15T20:42:00+00:00",
+				frame: { previewId: randomUUID(), status: "ready" },
+			},
+		};
+		const parse = (patch: Record<string, unknown>) =>
+			parseSurfacePreviewCompositionState({ ...state, website: { ...website, ...patch } }).website;
+		expect(parse({})).toMatchObject(website);
+		expect(parse({})?.deployed?.frame).toMatchObject({ toggledChangeIds: [], memberPass: null, doorActionUrl: null });
+		expect(parse({ frame: null, deployed: null, repositorySubpath: null })).toMatchObject({
+			frame: null,
+			deployed: null,
+		});
+		expect(parseSurfacePreviewCompositionState({ ...state, website: null }).website).toBeUndefined();
+		for (const bad of [
+			{ commitSha: "master" },
+			{ address: "http://example.test" },
+			{ repositorySubpath: "../other" },
+			{ frame: { ...website.frame, memberPass: "secret" } },
+			{ frame: { ...website.frame, status: "live_baseline" } },
+			{ frame: { ...website.frame, previewId: null } },
+			{ deployed: { ...website.deployed, commitSha: "0".repeat(40) } },
+			{ deployed: { ...website.deployed, deployedAt: "yesterday" } },
+			{ deployed: { ...website.deployed, frame: website.frame } },
+		]) {
+			expect(() => parse(bad)).toThrow();
+		}
+	});
+
 	it("enforces the multi-change session auto-close invariant", () => {
 		expect(
 			nextSurfaceSessionLifecycleState({

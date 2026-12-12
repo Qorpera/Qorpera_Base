@@ -2454,14 +2454,15 @@ describe("the coding executor over a preview builder's turn", () => {
 	const build = { buildId: randomUUID(), commitSha: headSha, treeSha: baseSha, recipe, attempt: 1 };
 
 	it("parses a builder's claim and runs its build without a model, reporting the built tree", async () => {
-		const { w, control } = builderWorld({ state: "build", build });
+		const websiteBuild = { ...build, repositoryKey: "acme/shop", isolatedCheckout: true };
+		const { w, control } = builderWorld({ state: "build", build: websiteBuild });
 		expect(parseCodingSessionClaim(w.world.claim).previewBuilder).toBe(true);
 		w.host.buildPreview = vi.fn(async () => ({ outcome: "built" as const, builtTreeSha: "c".repeat(40) }));
 		const executor = new CloudCodingExecutor({ control, host: w.host, owner: "exec-test", turnPollMs: 1 });
 		expect(await executor.runOnce(new AbortController().signal)).toBe("completed");
 		expect(w.world.calls.some((call) => call.method === "qorpera_begin_coding_turn")).toBe(false);
 		expect(w.host.buildPreview).toHaveBeenCalledTimes(1);
-		expect(vi.mocked(w.host.buildPreview).mock.calls[0]?.[1]).toEqual(build);
+		expect(vi.mocked(w.host.buildPreview).mock.calls[0]?.[1]).toEqual(websiteBuild);
 		const progress = w.world.calls.find(
 			(call) => call.method === "qorpera_record_coding_progress" && call.args.p_phase,
 		);

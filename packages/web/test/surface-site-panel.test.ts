@@ -5,6 +5,7 @@ import type {
 	SurfacePreviewCompositionState,
 	SurfaceSession,
 	SurfaceSummary,
+	SurfaceWebsitePreview,
 } from "@qorpera/contracts";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { layerProposals, shownSessionIds, surfaceLayers } from "../src/app/surfaces-store.ts";
@@ -20,11 +21,13 @@ import {
 	fakeSiteHosting,
 	HOSTED_SITE,
 	type HostingWorld,
+	PREVIEW_IDS,
 	SURFACE,
 	session,
 	siteDomain,
 	storeWith,
 	summary,
+	VALID_PASS,
 	workspace,
 } from "./surface-fixtures.ts";
 
@@ -54,6 +57,30 @@ function readyPreview(
 	if (!toggledChangeIds.length) return base;
 	return { ...base, primary: { ...base.primary, status: "ready", previewId, toggledChangeIds } };
 }
+
+function websitePreview(): SurfaceWebsitePreview {
+	const clean = workspace([]).previewState.primary;
+	return {
+		repositoryKey: "thetaband/site",
+		repositorySubpath: "landing",
+		defaultBranch: "master",
+		address: "https://thetaband.dk",
+		commitSha: "b".repeat(40),
+		frame: { ...clean, status: "ready", previewId: PREVIEW_IDS[0] },
+		deployed: {
+			commitSha: "a".repeat(40),
+			deployedAt: "2026-03-05T05:33:59Z",
+			frame: { ...clean, status: "ready", previewId: PREVIEW_IDS[1] },
+		},
+	};
+}
+
+const externalWebsite = {
+	externalHostUrl: "https://thetaband.dk",
+	publishTarget: "github_pr",
+	defaultBranch: "master",
+	repositorySubpath: "landing",
+} as const;
 
 function directions(id: string, title: string) {
 	const sessions = ["The collection", "Shop by price", "The studio"].map((label, index) => ({
@@ -91,10 +118,13 @@ interface Setup {
 	readonly sessions?: SurfaceSession[];
 	readonly recentHistory?: SurfaceSession[];
 	readonly teammates?: boolean;
+	readonly multiplePublishers?: boolean;
 	readonly explorations?: SurfaceExplorationSet[];
 	readonly canWrite?: () => boolean;
 	readonly shownPreview?: () => string | undefined;
+	readonly website?: () => SurfaceWebsitePreview;
 	readonly shown?: Partial<SurfaceSummary>;
+	readonly failFirstPass?: boolean;
 	readonly repo?: Partial<CompanyCodeRepositorySummary>;
 	readonly world?: Partial<HostingWorld>;
 	readonly cloudflare?: { connected: () => Promise<boolean>; connect: (token: string) => Promise<void> };
@@ -103,8 +133,13 @@ interface Setup {
 
 async function sitePanel(setup: Setup = {}) {
 	let current = summary(setup.shown);
+	let failPass = setup.failFirstPass;
 	const recentHistory = setup.recentHistory ?? [];
-	let previewState = workspace([]).previewState;
+	const preview = (ids: readonly string[]) => ({
+		...readyPreview(ids),
+		...(setup.website ? { website: setup.website() } : {}),
+	});
+	let previewState = preview([]);
 	vi.spyOn(SurfaceDoorStage.prototype, "hasShown", "get").mockReturnValue(true);
 	vi.spyOn(SurfaceDoorStage.prototype, "lastMetric", "get").mockImplementation(() => ({
 		previewId: (setup.shownPreview ? setup.shownPreview() : previewState.primary.previewId) ?? "",
@@ -144,8 +179,21 @@ async function sitePanel(setup: Setup = {}) {
 			}),
 		),
 		setPreviewSelection: vi.fn(async (_id: string, selection: { toggledChangeIds: readonly string[] }) => {
-			previewState = readyPreview(selection.toggledChangeIds);
+			previewState = preview(selection.toggledChangeIds);
 			return previewState;
+		}),
+		...(setup.website && {
+			mintPreviewPass: vi.fn(async (previewId: string) => {
+				if (failPass) {
+					failPass = false;
+					throw new Error("could not mint");
+				}
+				return {
+					previewId,
+					doorActionUrl: "https://thetaband--p0.qorpera.com/__qorpera/member",
+					memberPass: VALID_PASS,
+				};
+			}),
 		}),
 		discardExploration: vi.fn(async () => undefined),
 		approveSessionAll: vi.fn(async (id: string) => {
@@ -221,7 +269,10 @@ async function sitePanel(setup: Setup = {}) {
 	const store = storeWith(client, {
 		userId: "me",
 		memberName: (id) => (id === "alex" ? "Alex" : undefined),
-		publishers: () => [{ userId: "alex", name: "Alex" }],
+		publishers: () => [
+			{ userId: "alex", name: "Alex" },
+			...(setup.multiplePublishers ? [{ userId: "filip", name: "Filip" }] : []),
+		],
 		teammates: () => (setup.teammates ? [{ userId: "alex", name: "Alex" }] : []),
 	});
 	await store.load();
@@ -342,7 +393,7 @@ describe("reviewing website proposals", () => {
 		expect(checked()[0]?.dataset.key).toBe("try:home-2");
 		await pressEscape();
 		expect(store.state.layerTrial).toBeUndefined();
-		expect(text('[data-key="publish"]')).toBe("Turn on a layer to publish");
+		expect(text('[data-key="publish"]')).toBe("Publish");
 		await press(toggle);
 		expect(checked()).toHaveLength(0);
 		await press("try:home-0");
@@ -883,7 +934,8 @@ describe("the website site panel", () => {
 			["true", "true"],
 		);
 		expect(rows[2]?.querySelector('.surface-state.is-running[aria-label="Still being built"]')).not.toBeNull();
-		expect(text(".surface-site-layers-head span")).toBe("2 of 2 on");
+		expect(panel().querySelector(".surface-site-layers-head")).toBeNull();
+		expect(panel().textContent).not.toContain("Merged changes");
 		expect(panel().querySelector(".surface-site-ask .surface-composer")).not.toBeNull();
 		expect(vi.mocked(client.setPreviewSelection).mock.calls.at(-1)?.[1].toggledChangeIds).toEqual(
 			expect.arrayContaining([HERO_CHANGE, SUMMIT_CHANGE]),
@@ -894,31 +946,29 @@ describe("the website site panel", () => {
 	it("asks twice before publishing, cancels on a layer switch or after four seconds, and keeps the note's line", async () => {
 		const { panel, press, text, client, done } = await sitePanel();
 		const button = () => panel().querySelector<HTMLButtonElement>('[data-key="publish"]')!;
-		expect(button().textContent).toBe("Publish 2 layers");
+		expect(button().textContent).toBe("Publish");
 		expect(panel().querySelector(".surface-site-publish-idle > .surface-site-note")?.textContent).toBe("");
 		await press("publish");
-		expect(button().textContent).toBe("Confirm: publish 2 layers");
+		expect(button().textContent).toBe("Confirm publish");
 		expect(button().classList.contains("is-armed")).toBe(true);
 		expect(text(".surface-site-publish-idle > .surface-site-note")).toBe(
 			"Click again to put them live on thetaband.dk.",
 		);
 		await press(`layer:${SUMMIT}`);
-		expect(button().textContent).toBe("Publish 1 layer");
+		expect(button().textContent).toBe("Publish");
 		expect(panel().querySelector(`[data-key="layer:${SUMMIT}"]`)?.getAttribute("aria-checked")).toBe("false");
 		expect(vi.mocked(client.setPreviewSelection).mock.calls.at(-1)?.[1].toggledChangeIds).toEqual([HERO_CHANGE]);
 		vi.useFakeTimers();
 		button().click();
-		expect(button().textContent).toBe("Confirm: publish 1 layer");
+		expect(button().textContent).toBe("Confirm publish");
 		vi.advanceTimersByTime(SITE_PANEL_ARM_MS);
-		expect(button().textContent).toBe("Publish 1 layer");
+		expect(button().textContent).toBe("Publish");
 		vi.useRealTimers();
 		expect(client.approveSessionAll).not.toHaveBeenCalled();
 		await press(`layer:${HERO}`);
 		expect(button().disabled).toBe(true);
-		expect(button().textContent).toBe("Turn on a layer to publish");
-		expect(text(".surface-site-publish-idle > .surface-site-note")).toBe(
-			"Visitors won’t see these layers until you publish.",
-		);
+		expect(button().textContent).toBe("Publish");
+		expect(text(".surface-site-publish-idle > .surface-site-note")).toBe("");
 		done();
 	});
 
@@ -937,7 +987,7 @@ describe("the website site panel", () => {
 		expect(client.publishSurface).toHaveBeenCalledWith(SURFACE, undefined, expect.objectContaining({ id: SURFACE }));
 		expect(steps).toEqual(["build", "review", "ship", "done"]);
 		expect(text(".surface-site-done-card b")).toBe("Live on thetaband.dk");
-		expect(text(".surface-site-done-card span span")).toBe("Shipped 2 layers just now");
+		expect(text(".surface-site-done-card span span")).toBe("Published just now");
 		expect(panel().querySelector(".surface-site-done-card button")).toBeNull();
 		expect(view.el.querySelector(".surface-toast")?.textContent ?? "").not.toContain("Undo");
 		done();
@@ -963,7 +1013,7 @@ describe("the website site panel", () => {
 	it("keeps all layers together when the old site had auto-publish on approval", async () => {
 		const { press, panel, client, done } = await sitePanel({ shown: { autoPublish: true } });
 		await press("publish");
-		expect(panel().textContent).toContain("Publishing layers turns off auto-publish on approval.");
+		expect(panel().textContent).toContain("Publishing turns off auto-publish on approval.");
 		expect(client.setSurfaceAutoPublish).not.toHaveBeenCalled();
 		await press("publish");
 		expect(client.setSurfaceAutoPublish).toHaveBeenCalledWith(SURFACE, false);
@@ -978,13 +1028,325 @@ describe("the website site panel", () => {
 		await press("show-live");
 		await press("show-preview");
 		await press("publish");
-		expect(panel().querySelector('[data-key="publish"]')?.textContent).toBe("Confirm: publish 2 layers");
+		expect(panel().querySelector('[data-key="publish"]')?.textContent).toBe("Confirm publish");
 		expect(client.publishSurface).not.toHaveBeenCalled();
 		done();
 	});
 
 	it.each(["github_pr", "github_push"] as const)(
-		"keeps %s Live now and empty Preview on the same public page, with a separate link under Domains",
+		"uses the clean %s repository for Preview, and only the confirmed deployment as a Live now copy",
+		async (publishTarget) => {
+			const synced = vi.spyOn(SurfaceDoorStage.prototype, "sync");
+			const { press, panel, store, view, client, settle, done } = await sitePanel({
+				shown: { ...externalWebsite, publishTarget, liveHeadSha: "b".repeat(40) },
+				website: websitePreview,
+				sessions: [],
+			});
+			const toggle = view.el.querySelector<HTMLButtonElement>(".surface-site-deployment")!;
+			const label = view.el.querySelector<HTMLElement>(".surface-site-revision")!;
+			const publicPage = () => view.el.querySelector("iframe.surface-public-site");
+			expect(publicPage()).toBeNull();
+			expect(toggle.hidden).toBe(true);
+			expect(label.textContent).toBe("Preview base · master · bbbbbbb");
+			expect(synced.mock.calls.at(-1)?.[0].previewId).toBe(PREVIEW_IDS[0]);
+			expect(client.mintPreviewPass).toHaveBeenCalledWith(PREVIEW_IDS[0]);
+			expect(client.mintPreviewPass).not.toHaveBeenCalledWith(PREVIEW_IDS[1]);
+			expect(panel().querySelector<HTMLButtonElement>('[data-key="publish"]')?.disabled).toBe(true);
+			await press("show-live");
+			expect(publicPage()?.getAttribute("src")).toBe("./site-live/");
+			expect(toggle.hidden).toBe(false);
+			expect(toggle.textContent).toBe("Use deployed copy");
+			toggle.click();
+			await settle();
+			expect(store.state.mode).toBe("live");
+			expect(publicPage()).toBeNull();
+			expect(toggle.textContent).toBe("Show public site");
+			expect(label.textContent).toBe("Deployed copy · aaaaaaa");
+			expect(synced.mock.calls.at(-1)?.[0]).toMatchObject({ previewId: PREVIEW_IDS[1], toggledChangeIds: [] });
+			expect(client.mintPreviewPass).toHaveBeenCalledWith(PREVIEW_IDS[1]);
+			await press("show-preview");
+			expect(synced.mock.calls.at(-1)?.[0].previewId).toBe(PREVIEW_IDS[0]);
+			await press("show-live");
+			toggle.click();
+			await settle();
+			expect(publicPage()).not.toBeNull();
+			expect(view.el.querySelector("iframe.is-staging")).toBeNull();
+			expect(client.publishSurface).not.toHaveBeenCalled();
+			done();
+		},
+	);
+
+	it("keeps an imported repository without a previous Qorpera publish free of phantom changes", async () => {
+		const { panel, client, press, done } = await sitePanel({
+			sessions: [],
+			shown: {
+				...externalWebsite,
+				hasUnpublishedChanges: true,
+				unpublishedChangeCount: 0,
+				liveHeadSha: "b".repeat(40),
+			},
+			website: websitePreview,
+			shownPreview: () => PREVIEW_IDS[0],
+		});
+		expect(panel().querySelector('[data-key="review-changes"]')).toBeNull();
+		expect(panel().querySelector<HTMLButtonElement>('[data-key="publish"]')?.disabled).toBe(true);
+		expect(panel().textContent).not.toContain("Merged changes");
+		expect(panel().textContent).not.toContain("Layers");
+		await press("publish");
+		expect(client.publishSurface).not.toHaveBeenCalled();
+		done();
+	});
+
+	it("stops a refused website merge before approving the next edit", async () => {
+		const hero = layer(HERO, "Quiet hero", HERO_CHANGE);
+		const { press, client, text, done } = await sitePanel({
+			sessions: [hero, layer(SUMMIT, "New rates", SUMMIT_CHANGE)],
+			shown: { ...externalWebsite, liveHeadSha: "b".repeat(40) },
+			website: websitePreview,
+		});
+		vi.mocked(client.approveSessionAll).mockResolvedValueOnce(hero);
+		await press("publish");
+		await press("publish");
+		expect(client.approveSessionAll).toHaveBeenCalledOnce();
+		expect(client.publishSurface).not.toHaveBeenCalled();
+		expect(text(".surface-site-note.is-problem")).toContain("Review them");
+		done();
+	});
+
+	it("pins the first approval to Preview, then builds only on the previous approved result", async () => {
+		let metadata = websitePreview();
+		const rates = layer(SUMMIT, "New rates", SUMMIT_CHANGE);
+		const { press, client, done } = await sitePanel({
+			sessions: [
+				{ ...rates, changes: [{ ...rates.changes[0]!, previewBaseChangeIds: [HERO_CHANGE] }] },
+				layer(HERO, "Quiet hero", HERO_CHANGE),
+			],
+			shown: { ...externalWebsite, liveHeadSha: "a".repeat(40) },
+			website: () => metadata,
+		});
+		const approve = vi.mocked(client.approveSessionAll);
+		const merge = approve.getMockImplementation()!;
+		const read = vi.mocked(client.getSurfaceWorkspace);
+		const current = read.getMockImplementation()!;
+		read.mockImplementation(async (id) => {
+			const workspace = await current(id);
+			if (!approve.mock.calls.length) return workspace;
+			return {
+				...workspace,
+				surface: { ...workspace.surface, liveHeadSha: metadata.commitSha },
+				previewState: { ...workspace.previewState, website: metadata },
+			};
+		});
+		approve.mockImplementation(async (id) => {
+			metadata = { ...metadata, commitSha: (id === HERO ? "c" : "d").repeat(40) };
+			return merge(id);
+		});
+		await press("publish");
+		await press("publish");
+		expect(approve.mock.calls.map(([, , review]) => review?.websiteBaseSha)).toEqual([
+			"b".repeat(40),
+			"c".repeat(40),
+		]);
+		expect(approve.mock.calls.map(([, , review]) => review?.websiteFollowing)).toEqual([[SUMMIT], []]);
+		expect(client.publishSurface).toHaveBeenCalledOnce();
+		done();
+	});
+
+	it("requires the actual merged-only frame to be visible and drops confirmation when the repository moves", async () => {
+		let metadata = websitePreview();
+		let shown: string | undefined;
+		const { client, press, panel, store, settle, done } = await sitePanel({
+			sessions: [],
+			recentHistory: [layer(HERO, "Quiet hero", HERO_CHANGE, "merged")],
+			shown: {
+				...externalWebsite,
+				hasUnpublishedChanges: true,
+				unpublishedChangeCount: 1,
+				liveHeadSha: "b".repeat(40),
+			},
+			website: () => metadata,
+			shownPreview: () => shown,
+		});
+		const publish = () => panel().querySelector<HTMLButtonElement>('[data-key="publish"]')!;
+		expect(publish().disabled).toBe(true);
+		shown = PREVIEW_IDS[0];
+		await settle();
+		expect(publish().disabled).toBe(false);
+		await press("publish");
+		expect(publish().textContent).toBe("Confirm pull request");
+		expect(panel().querySelector(".surface-publish-change-top")).not.toBeNull();
+		metadata = { ...metadata, commitSha: "c".repeat(40) };
+		await store.retryPreview(SURFACE);
+		await settle();
+		expect(publish().disabled).toBe(true);
+		expect(await store.publishLayers(SURFACE)).toBe(false);
+		expect(client.publishSurface).not.toHaveBeenCalled();
+		done();
+	});
+
+	it("keeps Retry available when a diverged trial fails and its fallback is unrelated", async () => {
+		const { client, store, view, press, panel, done } = await sitePanel({
+			sessions: [optionsSession()],
+			recentHistory: [layer(HERO, "Quiet hero", HERO_CHANGE, "merged")],
+			shown: {
+				...externalWebsite,
+				liveHeadSha: "a".repeat(40),
+				hasUnpublishedChanges: true,
+				unpublishedChangeCount: 1,
+			},
+			website: websitePreview,
+		});
+		await press("options:cards:tone");
+		const failed = readyPreview(["card-0", "card-1"]);
+		vi.mocked(client.setPreviewSelection).mockResolvedValueOnce({
+			...failed,
+			website: websitePreview(),
+			primary: {
+				...failed.primary,
+				status: "failed",
+				kept: { previewId: "unrelated", doorActionUrl: null, memberPass: null },
+			},
+		});
+		await press("try:card-1");
+		expect(store.layerPreviewIssue(SURFACE)).toBe("failed");
+		expect(view.el.querySelector(".surface-trial-label")?.textContent).toBe("Preview unavailable. Try again.");
+		expect(panel().querySelector('[data-key="retry-version"]')).not.toBeNull();
+		await press("retry-version");
+		expect(store.layerPreviewIssue(SURFACE)).toBe("changed");
+		expect(await store.publishLayers(SURFACE)).toBe(false);
+		done();
+	});
+
+	it("keeps a trial visible after upstream edits without letting a diverged change ship", async () => {
+		const synced = vi.spyOn(SurfaceDoorStage.prototype, "sync");
+		const { client, store, view, press, done } = await sitePanel({
+			sessions: [optionsSession()],
+			recentHistory: [layer(HERO, "Quiet hero", HERO_CHANGE, "merged")],
+			shown: {
+				...externalWebsite,
+				liveHeadSha: "a".repeat(40),
+				hasUnpublishedChanges: true,
+				unpublishedChangeCount: 1,
+			},
+			website: websitePreview,
+		});
+		await press("options:cards:tone");
+		await press("try:card-1");
+		expect(store.layerFrameReady(SURFACE)).toBe(true);
+		expect(store.layerPreviewReady(SURFACE)).toBe(false);
+		expect(synced.mock.calls.at(-1)?.[0].toggledChangeIds).toContain("card-1");
+		expect(view.el.querySelector(".surface-trial-label")?.textContent).toBe("Trying A · Repository changed");
+		expect(await store.publishLayers(SURFACE)).toBe(false);
+		expect(client.approveSessionAll).not.toHaveBeenCalled();
+		expect(client.publishSurface).not.toHaveBeenCalled();
+		done();
+	});
+
+	it("never enables a staged version from the wrong website binding", async () => {
+		const { client, view, panel, done } = await sitePanel({
+			sessions: [layer(HERO, "Homepage", HERO_CHANGE)],
+			shown: externalWebsite,
+			website: () => ({ ...websitePreview(), repositorySubpath: "other" }),
+		});
+		expect(view.el.querySelector("iframe.surface-frame")).toBeNull();
+		expect(client.mintPreviewPass).not.toHaveBeenCalled();
+		expect(panel().querySelector<HTMLButtonElement>('[data-key="publish"]:enabled')).toBeNull();
+		done();
+	});
+
+	it("opens the same ready revision after a failed first pass when Retry is clicked", async () => {
+		const { view, client, settle, done } = await sitePanel({
+			sessions: [],
+			shown: externalWebsite,
+			website: websitePreview,
+			failFirstPass: true,
+		});
+		const retry = view.el.querySelector<HTMLButtonElement>(".surface-door-retry")!;
+		expect(retry.hidden).toBe(false);
+		expect(client.mintPreviewPass).toHaveBeenCalledTimes(1);
+		retry.click();
+		await settle();
+		expect(client.mintPreviewPass).toHaveBeenCalledTimes(2);
+		expect(client.mintPreviewPass).toHaveBeenLastCalledWith(PREVIEW_IDS[0]);
+		expect(view.el.querySelector("iframe.is-staging")).not.toBeNull();
+		done();
+	});
+
+	it("switches between a layer and the clean build without letting either stand in for production", async () => {
+		const synced = vi.spyOn(SurfaceDoorStage.prototype, "sync");
+		const { press, store, view, done } = await sitePanel({
+			shown: externalWebsite,
+			website: () => ({ ...websitePreview(), deployed: null }),
+			sessions: [layer(HERO, "Homepage", HERO_CHANGE)],
+		});
+		expect(synced.mock.calls.at(-1)?.[0].toggledChangeIds).toEqual([HERO_CHANGE]);
+		await press(`layer:${HERO}`);
+		expect(synced.mock.calls.at(-1)?.[0].previewId).toBe(PREVIEW_IDS[0]);
+		await press("show-live");
+		expect(view.el.querySelector("iframe.surface-public-site")).not.toBeNull();
+		expect(view.el.querySelector<HTMLButtonElement>(".surface-site-deployment")?.hidden).toBe(true);
+		await press("show-preview");
+		expect(store.previewSelection(SURFACE).toggledChangeIds).toEqual([]);
+		await press(`layer:${HERO}`);
+		expect(synced.mock.calls.at(-1)?.[0].toggledChangeIds).toEqual([HERO_CHANGE]);
+		done();
+	});
+
+	it("keeps a failed build separate from Live now and retries the clean build in place", async () => {
+		const website = websitePreview();
+		let failed = true;
+		const synced = vi.spyOn(SurfaceDoorStage.prototype, "sync");
+		const { view, client, settle, done } = await sitePanel({
+			shown: externalWebsite,
+			website: () => (failed ? { ...website, frame: { ...website.frame!, status: "failed" } } : website),
+			sessions: [],
+		});
+		const retry = view.el.querySelector<HTMLButtonElement>(".surface-door-retry")!;
+		expect(retry.hidden).toBe(false);
+		expect(view.el.querySelector("iframe.surface-public-site")).toBeNull();
+		expect(client.mintPreviewPass).not.toHaveBeenCalled();
+		failed = false;
+		retry.click();
+		await settle();
+		expect(synced.mock.calls.at(-1)?.[0].previewId).toBe(PREVIEW_IDS[0]);
+		expect(client.mintPreviewPass).toHaveBeenCalledWith(PREVIEW_IDS[0]);
+		done();
+	});
+
+	it("forgets a projected deployment when the connection changes or proof disappears", async () => {
+		let metadata: SurfaceWebsitePreview = websitePreview();
+		const { press, view, store, settle, done } = await sitePanel({
+			shown: externalWebsite,
+			website: () => metadata,
+			sessions: [],
+		});
+		await press("show-live");
+		const toggle = view.el.querySelector<HTMLButtonElement>(".surface-site-deployment")!;
+		toggle.click();
+		await settle();
+		expect(view.el.querySelector("iframe.surface-public-site")).toBeNull();
+		metadata = { ...metadata, deployed: null };
+		await store.retryPreview(SURFACE);
+		await settle();
+		expect(toggle.hidden).toBe(true);
+		expect(view.el.querySelector("iframe.surface-public-site")).not.toBeNull();
+		for (const mismatch of [
+			{ address: "https://different.example" },
+			{ repositoryKey: "thetaband/elsewhere" },
+			{ defaultBranch: "other" },
+			{ repositorySubpath: "different" },
+		]) {
+			metadata = { ...websitePreview(), ...mismatch };
+			await store.retryPreview(SURFACE);
+			await settle();
+			expect(toggle.hidden).toBe(true);
+			expect(store.websitePreview(store.workspace(SURFACE)!.surface)).toBeUndefined();
+		}
+		done();
+	});
+
+	it.each(["github_pr", "github_push"] as const)(
+		"uses the %s public address when no build source is available, with a separate link under Domains",
 		async (publishTarget) => {
 			const { press, panel, store, view, client, hosting, done } = await sitePanel({
 				shown: { externalHostUrl: "https://thetaband.dk/SummerSale", publishTarget, liveHeadSha: null },
@@ -1124,7 +1486,7 @@ describe("the website site panel", () => {
 		expect(view.el.querySelector("iframe.surface-public-site")).toBeNull();
 		expect(store.previewSelection(SURFACE)).toEqual(selection);
 		await press("publish");
-		expect(panel().querySelector('[data-key="publish"]')?.textContent).toBe("Confirm: open a PR with 2 layers");
+		expect(panel().querySelector('[data-key="publish"]')?.textContent).toBe("Confirm pull request");
 		expect(client.publishSurface).not.toHaveBeenCalled();
 		await press("publish");
 		expect(text(".surface-site-done-card b")).toBe("Pull request #42 opened");
@@ -1201,7 +1563,7 @@ describe("the website site panel", () => {
 		await press("publish");
 		expect(client.publishSurface).not.toHaveBeenCalled();
 		expect(text(".surface-site-note.is-problem")).toContain("Review them");
-		expect(panel().querySelector('[data-key="publish"]')?.textContent).toBe("Publish merged changes");
+		expect(panel().querySelector('[data-key="publish"]')?.textContent).toBe("Publish");
 		await press("publish");
 		await press("publish");
 		expect(client.publishSurface).toHaveBeenCalledTimes(1);
@@ -1217,8 +1579,8 @@ describe("the website site panel", () => {
 		await press("publish");
 		await press("publish");
 		expect(client.publishSurface).not.toHaveBeenCalled();
-		expect(text('[data-key="merged"]')).toBe("1 merged change");
-		await press("merged");
+		expect(text('[data-key="review-changes"]')).toBe("Review included changes");
+		await press("review-changes");
 		expect(text(".surface-publish-change-top")).toContain("Change 1");
 		const undo = () => panel().querySelector<HTMLButtonElement>('[data-act="rollback"]')!;
 		undo().click();
@@ -1230,7 +1592,27 @@ describe("the website site panel", () => {
 		expect(client.undoSurfaceChange).toHaveBeenCalledWith(HERO_CHANGE);
 		expect(store.layers(SURFACE).filter((item) => item.ready)).toHaveLength(2);
 		expect(store.layerPublish(SURFACE)).toBeUndefined();
-		expect(panel().querySelector('[data-key="merged"]')).toBeNull();
+		expect(panel().querySelector('[data-key="review-changes"]')).toBeNull();
+		done();
+	});
+
+	it.each(["rollback", "ask-menu"])("keeps %s open when leaving publish confirmation", async (action) => {
+		const { press, panel, text, client, settle, done } = await sitePanel({
+			sessions: [],
+			recentHistory: [layer(HERO, "Quiet hero", HERO_CHANGE, "merged")],
+			shown: { hasUnpublishedChanges: true, unpublishedChangeCount: 1 },
+			multiplePublishers: true,
+		});
+		expect(panel().querySelector(".surface-publish-change-top")).toBeNull();
+		await press("publish");
+		panel().querySelector<HTMLButtonElement>(`[data-act="${action}"]`)!.click();
+		await settle();
+		expect(text('[data-key="publish"]')).toBe("Publish");
+		if (action === "rollback") expect(text('[data-act="rollback"]')).toContain("Confirm undo");
+		else expect(panel().querySelector(".surface-publish-ask-person")).not.toBeNull();
+		expect(client.publishSurface).not.toHaveBeenCalled();
+		expect(client.undoSurfaceChange).not.toHaveBeenCalled();
+		expect(client.askSurfacePublish).not.toHaveBeenCalled();
 		done();
 	});
 
@@ -1257,7 +1639,7 @@ describe("the website site panel", () => {
 		await settle();
 		expect(client.declineSurfacePublishAsk).toHaveBeenCalledWith(SURFACE);
 		expect(text(".surface-publish-ask-line")).toBeNull();
-		await press("merged");
+		await press("review-changes");
 		expect(panel().querySelector('[data-act="confirm-publish"]')).toBeNull();
 		panel().querySelector<HTMLButtonElement>('[data-act="ask"]')!.click();
 		await settle();
@@ -1314,7 +1696,7 @@ describe("the website site panel", () => {
 			},
 		});
 		expect(text(".surface-site-status")).toBe("Live on Cloudflare");
-		expect(panel().querySelector('[data-key="publish"]')?.textContent).toBe("Open a PR with 2 layers");
+		expect(panel().querySelector('[data-key="publish"]')?.textContent).toBe("Open a pull request");
 		await press("address");
 		expect(panel().querySelector('[data-key^="access:"]')).toBeNull();
 		expect(text(".surface-site-card b")).toBe("Cloudflare serves thetaband.dk");
@@ -1337,7 +1719,7 @@ describe("the website site panel", () => {
 		});
 		expect(panel().querySelector(".surface-site-problem")).toBeNull();
 		await press("site-done");
-		expect(panel().querySelector('[data-key="publish"]')?.textContent).toBe("Push 2 layers");
+		expect(panel().querySelector('[data-key="publish"]')?.textContent).toBe("Push to main");
 		done();
 	});
 
@@ -1410,7 +1792,7 @@ describe("the website site panel", () => {
 		);
 		expect(text(".surface-site-status")).toBe("Offline");
 		await press("access:live");
-		expect(text(".surface-site-toggle-row span")).toBe("Also publish the 2 layers that are on");
+		expect(text(".surface-site-toggle-row span")).toBe("Also publish selected changes (2)");
 		await press("also-publish");
 		await press("access-apply");
 		expect(hosting.client.setAccess).toHaveBeenLastCalledWith(HOSTED_SITE, { access: "live" }, expect.anything());

@@ -64,6 +64,7 @@ import { glideRows, measureRows } from "../../ui/rail-flip.ts";
 import { RailHover } from "../../ui/rail-hover.ts";
 import { RailSelection } from "../../ui/rail-selection.ts";
 import { railListSkeleton } from "../../ui/skeleton.ts";
+import { surfaceFigure } from "../../ui/surface-figure.ts";
 import { type IdleLine, idleLine } from "../agent-line.ts";
 import { type AuthController, displayName } from "../auth.ts";
 import {
@@ -2257,19 +2258,23 @@ function syncMissionsLink(company: CompanyController, profileId: string, route: 
 		link = h(
 			"a",
 			{
-				class: "rail-item rail-missions-link",
+				class: "rail-surface rail-missions-link",
 				href: `#/c/${profileId}/missions`,
 			},
-			icon("grid"),
-			h("span", { class: "rail-label" }, t("Missions")),
+			h("span", { class: "surface-tile", "aria-hidden": "true" }, surfaceFigure("parcel")),
+			h("span", { class: "rail-surface-text" }, h("span", { class: "rail-surface-name" }, t("Missions"))),
 		);
 		missionsLinks.set(company, link);
 	}
 	const href = `#/c/${profileId}/missions`;
 	if (link.getAttribute("href") !== href) link.setAttribute("href", href);
-	const label = link.querySelector<HTMLElement>(".rail-label");
+	const label = link.querySelector<HTMLElement>(".rail-surface-name");
 	const text = t("Missions");
 	if (label && label.textContent !== text) label.textContent = text;
+	if (link.title !== text) {
+		link.title = text;
+		link.setAttribute("aria-label", text);
+	}
 	const active = route.name === "company" && route.section === "missions";
 	link.classList.toggle("active", active);
 	if (active) link.setAttribute("aria-current", "page");

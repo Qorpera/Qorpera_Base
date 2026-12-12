@@ -734,6 +734,13 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		title: "Coordinate parallel work across surfaces",
 		text: "Use manage_mission to split a goal across surfaces. Set dependencies only where needed, claim files with claimedPaths, and share decisions on the mission board. Choose reviewPolicy and notifyOnReady for checks and a callback. Use separate worktrees for parallel edits by subagents. Enable allowSubworkers only for a Codex worker with write access on its assigned todo. Claude defaults to 16 parallel runs. Members can change the limit and opt into Gemini coding with a key and a compatible executor. A member approves the reviewed work in Mission Control. Merges run in order and stop on failure. Check what already landed before retrying. Save reusable lessons on the board.",
 	},
+	{
+		id: "website-repository-preview",
+		kind: "behaviour",
+		date: "2026-12-12",
+		title: "Website previews and production deployments",
+		text: "Give each website change a short name in the member’s language. Keep the same subject when revising a proposal and give alternatives distinct names. Preview builds the connected repository with the selected edits. Live now opens the public site and can show a rebuilt copy of a production revision that GitHub reported for that address. A pull request or push alone does not confirm deployment. Check the public site before saying a change is live.",
+	},
 ]);
 
 export const REFLECTION_DECISIONS = ["use", "later", "not", "reviewed"] as const;

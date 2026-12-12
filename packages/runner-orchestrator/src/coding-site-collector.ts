@@ -109,10 +109,17 @@ export class CodingSiteCollector {
 		signal: AbortSignal,
 	): Promise<SurfacePreviewBuildOutcome> {
 		const gitClaim = requireGitClaim(claim);
+		if (build.repositoryKey && `code/${build.repositoryKey.toLowerCase()}` !== codeAreaPath(gitClaim.repository)) {
+			return { outcome: "failed", errorDetail: "The website repository changed. Retry the preview." };
+		}
 		const nativeEdge = this.#context.nativeEdge;
 		const execPipeClient = this.#context.execInstancePipe;
 		const useNativeEdge = Boolean(nativeEdge && this.#context.folder && execPipeClient);
-		const useWarmWorkspace = useNativeEdge && build.recipe.folder !== "." && build.recipe.folder !== build.recipe.cwd;
+		const useWarmWorkspace =
+			!build.isolatedCheckout &&
+			useNativeEdge &&
+			build.recipe.folder !== "." &&
+			build.recipe.folder !== build.recipe.cwd;
 		const warmKey = useWarmWorkspace
 			? previewWorkspaceKey(codeAreaPath(gitClaim.repository), build.recipe.cwd)
 			: null;
@@ -136,8 +143,7 @@ export class CodingSiteCollector {
 				maxParallel: 1,
 				failFast: true,
 				caches: [],
-				// WHY: Restore blessed check caches read-only from the default branch so preview builds reuse node_modules without poisoning shared caches.
-				blessedCachesBranch: gitClaim.repository.baseBranch,
+				...(build.isolatedCheckout ? {} : { blessedCachesBranch: gitClaim.repository.baseBranch }),
 				allowCacheSave: false,
 				...(warmKey !== null
 					? {

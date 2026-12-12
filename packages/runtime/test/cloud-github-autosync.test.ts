@@ -3,7 +3,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { GITHUB_API_VERSION } from "../src/cloud-connector-github.ts";
 import {
 	CloudGitHubAutosyncs,
-	GITHUB_AUTOSYNC_EVENTS,
 	type GitHubAutosyncAuthority,
 	GitHubRepositoryHooks,
 } from "../src/cloud-github-autosync.ts";
@@ -67,7 +66,7 @@ describe("GitHub's repository hooks", () => {
 		expect(calls[0]?.body).toEqual({
 			name: "web",
 			active: true,
-			events: [...GITHUB_AUTOSYNC_EVENTS],
+			events: ["push", "pull_request", "pull_request_review", "check_run", "deployment_status"],
 			config: { url: HOOK_URL, content_type: "json", secret: "s".repeat(64), insecure_ssl: "0" },
 		});
 	});

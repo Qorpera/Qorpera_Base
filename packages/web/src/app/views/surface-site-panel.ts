@@ -98,10 +98,6 @@ function wordOf(target: SurfacePublishTarget): PublishWord {
 	return target === "github_pr" ? "pr" : target === "github_push" ? "push" : "edge";
 }
 
-function layerCount(count: number): string {
-	return count === 1 ? t("1 layer") : t("{count} layers", { count });
-}
-
 function hostName(provider: SurfaceExternalHostProvider | null | undefined): string {
 	return provider === "cloudflare" ? "Cloudflare" : provider === "vercel" ? "Vercel" : t("your host");
 }
@@ -231,6 +227,7 @@ export class SurfaceSitePanel {
 		placeholder: t("https://example.com"),
 	});
 	#surface: SurfaceSummary | undefined;
+	#favicon: HTMLCanvasElement | undefined;
 	#target: SurfaceSiteHosting | undefined;
 	#loaded: Loaded | undefined;
 	#readFailed = false;
@@ -244,7 +241,7 @@ export class SurfaceSitePanel {
 	#accessProblem: string | undefined;
 	#accessTimer: ReturnType<typeof setTimeout> | undefined;
 	#alsoPublish = false;
-	#mergedOpen = false;
+	#reviewOpen = false;
 	#askOpen = false;
 	#reviewBusy = false;
 	#confirmUndo?: string;
@@ -368,9 +365,32 @@ export class SurfaceSitePanel {
 		this.#host.changed();
 	}
 
+	setFavicon(pixels: Uint8ClampedArray): void {
+		if (!this.#surface || pixels.length !== 40 * 40 * 4) return;
+		const canvas = document.createElement("canvas");
+		canvas.width = canvas.height = 40;
+		const context = canvas.getContext("2d");
+		if (!context) return;
+		const icon = context.createImageData(40, 40);
+		icon.data.set(pixels);
+		context.putImageData(icon, 0, 0);
+		this.#favicon = canvas;
+		this.#top.querySelector(".surface-site-bead")?.replaceChildren(canvas);
+	}
+
 	update(surface: SurfaceSummary | undefined): void {
 		const newSource = surface?.id !== this.#surface?.id || surface?.repositoryKey !== this.#surface?.repositoryKey;
 		if (surface?.id !== this.#surface?.id) this.#reset();
+		if (
+			newSource ||
+			surface?.repositorySubpath !== this.#surface?.repositorySubpath ||
+			surface?.defaultBranch !== this.#surface?.defaultBranch ||
+			surface?.siteSlug !== this.#surface?.siteSlug ||
+			surface?.externalHostUrl !== this.#surface?.externalHostUrl
+		) {
+			this.#favicon = undefined;
+			this.#shownKey = "";
+		}
 		this.#surface = surface;
 		if (newSource && surface?.externalHostUrl && !this.#repos) void this.#loadRepos();
 		if (!surface) {
@@ -405,7 +425,7 @@ export class SurfaceSitePanel {
 
 	#reset(): void {
 		this.#picker.reset();
-		this.#mergedOpen = false;
+		this.#reviewOpen = false;
 		this.#askOpen = false;
 		this.#reviewBusy = false;
 		this.#confirmUndo = undefined;
@@ -535,7 +555,7 @@ export class SurfaceSitePanel {
 			workspace?.previewState.primary.status,
 			store.canStartSessions(surface),
 			state.layerPublish[surface.id] ?? null,
-			surface.hasUnpublishedChanges || surface.unpublishedChangeCount
+			store.hasPendingWebsiteChanges(surface)
 				? [
 						unpublishedChanges(state, surface.id).map(({ change }) => [change, state.busy[`undo:${change.id}`]]),
 						store.publishTeammates(),
@@ -554,6 +574,7 @@ export class SurfaceSitePanel {
 			this.#accessProblem ?? null,
 			this.#alsoPublish,
 			this.#armed,
+			this.#reviewOpen,
 			this.#copied,
 			this.#wizard,
 			this.#draft ?? null,
@@ -584,7 +605,15 @@ export class SurfaceSitePanel {
 		const store = this.#host.store;
 		this.#picker.sync(surface.id);
 		const picking = store.state.layerTrial?.surfaceId === surface.id;
-		if (picking || this.#siteOpen || store.state.drawer || this.#armed || !surface.unpublishedChangeCount) {
+		if (
+			picking ||
+			this.#siteOpen ||
+			store.state.drawer ||
+			store.state.mode === "live" ||
+			!store.hasPendingWebsiteChanges(surface)
+		)
+			this.#reviewOpen = false;
+		if (picking || this.#siteOpen || store.state.drawer || this.#armed || !store.hasPendingWebsiteChanges(surface)) {
 			this.#confirmUndo = undefined;
 			this.#askOpen = false;
 		}
@@ -693,7 +722,7 @@ export class SurfaceSitePanel {
 				"data-key": "address",
 				onClick: () => this.#toggleSite(),
 			},
-			h("span", { class: "surface-site-bead", "aria-hidden": "true" }, icon("globe")),
+			h("span", { class: "surface-site-bead", "aria-hidden": "true" }, this.#favicon ?? icon("globe")),
 			h(
 				"span",
 				{ class: "surface-site-address-copy" },
@@ -783,8 +812,6 @@ export class SurfaceSitePanel {
 		const layers = store.layers(surface.id);
 		const run = store.layerPublish(surface.id);
 		const busy = Boolean(run && run.step !== "done" && run.step !== "failed");
-		const ready = layers.filter((layer) => layer.ready);
-		const on = ready.filter((layer) => layer.on).length;
 		const proposals = layerProposals(store.workspace(surface.id));
 		let n = 0;
 		const rows = layers.map((layer) => {
@@ -798,23 +825,13 @@ export class SurfaceSitePanel {
 		return h(
 			"div",
 			{ class: "surface-site-layers" },
-			h(
-				"div",
-				{ class: "surface-site-layers-head" },
-				h("h2", null, t("Layers")),
-				ready.length > 0 ? h("span", null, t("{on} of {count} on", { on, count: ready.length })) : null,
-			),
 			this.#picker.notice(),
-			this.#mergedReview(surface, busy),
+			this.#includedChanges(surface, busy),
 			rows.length + proposalRows.length > 0
 				? h("div", { class: "surface-site-layer-list" }, ...rows, ...proposalRows)
-				: surface.hasUnpublishedChanges || surface.unpublishedChangeCount
+				: store.hasPendingWebsiteChanges(surface)
 					? null
-					: h(
-							"p",
-							{ class: "surface-site-empty" },
-							t("No layers yet. Ask for a change below and it arrives here."),
-						),
+					: h("p", { class: "surface-site-empty" }, t("Ask for a change to preview it here.")),
 		);
 	}
 
@@ -877,9 +894,9 @@ export class SurfaceSitePanel {
 		return row;
 	}
 
-	#mergedReview(surface: SurfaceSummary, busy: boolean): HTMLElement | null {
-		if (!surface.hasUnpublishedChanges && !surface.unpublishedChangeCount) return null;
+	#includedChanges(surface: SurfaceSummary, busy: boolean): HTMLElement | null {
 		const store = this.#host.store;
+		if (!store.hasPendingWebsiteChanges(surface)) return null;
 		const entries = unpublishedChanges(store.state, surface.id);
 		const count = Math.max(entries.length, surface.unpublishedChangeCount);
 		const locked =
@@ -901,47 +918,20 @@ export class SurfaceSitePanel {
 			declineBtn.textContent = t("Decline");
 			askNote?.append(declineBtn);
 		}
-		const heading =
-			count === 1 ? t("1 merged change") : count > 1 ? t("{count} merged changes", { count }) : t("Merged changes");
+		const open = this.#reviewOpen || this.#armed;
+		if (!open && !askNote && !this.#reviewProblem) return null;
 		const review = h(
 			"div",
-			{ class: "surface-site-merged" },
+			{ class: "surface-site-review" },
 			askNote,
-			h(
-				"button",
-				{
-					type: "button",
-					class: "surface-proposal-head",
-					"data-key": "merged",
-					"aria-expanded": String(this.#mergedOpen),
-					onClick: () => {
-						this.#mergedOpen = !this.#mergedOpen;
-						this.#askOpen = false;
-						this.#confirmUndo = undefined;
-						this.#disarm();
-						this.#paint(true);
-						if (this.#mergedOpen)
-							this.#body.querySelector(".surface-site-merged-body")?.scrollIntoView?.({ block: "nearest" });
-					},
-				},
-				h("b", null, heading),
-				icon("chevron-down"),
-			),
-			this.#mergedOpen
+			open
 				? h(
 						"div",
-						{ class: "surface-site-merged-body" },
-						h(
-							"span",
-							{ class: "surface-site-note" },
-							t("Already included when you publish. Undo to bring a change back to Layers."),
-						),
+						{ class: "surface-site-review-body" },
+						h("b", null, t("Also included when you publish")),
 						list,
-						!list || count > entries.length
-							? h("span", { class: "surface-site-note" }, t("Some earlier changes aren’t listed here."))
-							: null,
-						askBtn
-							? h("span", { class: "surface-site-note" }, t("Ask a teammate to publish the merged changes."))
+						count > entries.length
+							? h("span", { class: "surface-site-note" }, t("Check the full preview for earlier edits."))
 							: null,
 						askBtn,
 						picker,
@@ -953,6 +943,7 @@ export class SurfaceSitePanel {
 			const action = (event.target as Element).closest<HTMLButtonElement>("button[data-act]");
 			if (!action || action.disabled || readOnly || this.#reviewBusy || this.#host.canWrite?.() === false) return;
 			const { act, change, user } = action.dataset;
+			if (this.#armed && (act === "ask-menu" || act === "rollback")) this.#reviewOpen = true;
 			this.#disarm();
 			this.#reviewProblem = undefined;
 			if (act === "ask-menu" || (act === "rollback" && change !== this.#confirmUndo)) {
@@ -1029,13 +1020,34 @@ export class SurfaceSitePanel {
 		const on = store.layers(surface.id).filter((layer) => layer.on).length;
 		const target = surface.publishTarget ?? "qorpera_edge";
 		const word = wordOf(target);
-		const pending = surface.hasUnpublishedChanges || surface.unpublishedChangeCount > 0;
+		const pending = store.hasPendingWebsiteChanges(surface);
 		const previewReady = this.#host.previewReady(surface.id);
 		const issue = (on > 0 || pending) && !previewReady ? store.layerPreviewIssue(surface.id) : undefined;
+		const review =
+			pending && !this.#armed
+				? h(
+						"button",
+						{
+							type: "button",
+							class: "surface-site-review-link",
+							"data-key": "review-changes",
+							"aria-expanded": String(this.#reviewOpen),
+							onClick: () => {
+								this.#reviewOpen = !this.#reviewOpen;
+								this.#askOpen = false;
+								this.#confirmUndo = undefined;
+								this.#paint(true);
+								if (this.#reviewOpen) this.#body.scrollTop = 0;
+							},
+						},
+						this.#reviewOpen ? t("Close review") : t("Review included changes"),
+					)
+				: null;
 		if (issue === "failed") {
 			return h(
 				"div",
 				{ class: "surface-site-publish-idle" },
+				review,
 				h(
 					"button",
 					{
@@ -1050,40 +1062,38 @@ export class SurfaceSitePanel {
 			);
 		}
 		const armed = this.#armed && previewReady && (on > 0 || pending);
-		const layers = on ? layerCount(on) : t("merged changes");
 		const label =
-			on === 0 && !pending
-				? t("Turn on a layer to publish")
-				: armed
-					? word === "pr"
-						? t("Confirm: open a PR with {layers}", { layers })
-						: word === "push"
-							? t("Confirm: push {layers}", { layers })
-							: t("Confirm: publish {layers}", { layers })
-					: word === "pr"
-						? t("Open a PR with {layers}", { layers })
-						: word === "push"
-							? t("Push {layers}", { layers })
-							: t("Publish {layers}", { layers });
+			word === "pr"
+				? armed
+					? t("Confirm pull request")
+					: t("Open a pull request")
+				: word === "push"
+					? armed
+						? t("Confirm push")
+						: t("Push to {branch}", { branch: surface.defaultBranch ?? "main" })
+					: armed
+						? t("Confirm publish")
+						: t("Publish");
 		const note =
 			run?.step === "failed"
 				? (run.error ?? t("Publishing stopped. Check the site before retrying."))
-				: on === 0 && !pending
-					? t("Visitors won’t see these layers until you publish.")
-					: issue === "conflicted"
-						? t("These changes clash. Switch off a layer or ask for a fix.")
-						: !previewReady
-							? t("Check the preview before publishing.")
-							: armed
-								? this.#armedNote(surface, word)
-								: pending && on > 0
-									? t("Previously merged changes will also be included.")
+				: !on && !pending
+					? ""
+					: issue === "changed"
+						? t("The repository has changed since these edits were prepared. Check the included changes.")
+						: issue === "conflicted"
+							? t("These changes clash. Switch off a change or ask for a fix.")
+							: !previewReady
+								? t("Check the preview before publishing.")
+								: armed
+									? this.#armedNote(surface, word)
 									: "";
 		return h(
 			"div",
 			{ class: "surface-site-publish-idle" },
+			review,
 			surface.autoPublish && on > 0
-				? h("span", { class: "surface-site-note" }, t("Publishing layers turns off auto-publish on approval."))
+				? h("span", { class: "surface-site-note" }, t("Publishing turns off auto-publish on approval."))
 				: null,
 			h(
 				"button",
@@ -1148,6 +1158,7 @@ export class SurfaceSitePanel {
 			clearTimeout(this.#armTimer);
 			this.#armTimer = setTimeout(() => this.#disarm(), SITE_PANEL_ARM_MS);
 			this.#paint(true);
+			if (store.hasPendingWebsiteChanges(surface)) this.#body.scrollTop = 0;
 			return;
 		}
 		this.#disarm();
@@ -1168,7 +1179,7 @@ export class SurfaceSitePanel {
 		const at = order.indexOf(run.step as (typeof order)[number]);
 		const note =
 			run.step === "build"
-				? t("Building {layers} into the site", { layers: run.count ? layerCount(run.count) : t("merged changes") })
+				? t("Building the website")
 				: run.step === "review"
 					? t("Checking the merged result")
 					: word === "pr"
@@ -1225,17 +1236,10 @@ export class SurfaceSitePanel {
 							: t("Published, site still offline");
 		const note =
 			word === "pr"
-				? t("{layers} on {repo}. After merging, check {host} for deployment status.", {
-						layers: run.count ? layerCount(run.count) : t("merged changes"),
-						repo,
-						host,
-					})
+				? t("After merging on {repo}, check {host} for deployment status.", { repo, host })
 				: word === "push"
-					? t("{layers} sent. Check {host} for deployment status.", {
-							layers: run.count ? layerCount(run.count) : t("merged changes"),
-							host,
-						})
-					: t("Shipped {layers} just now", { layers: run.count ? layerCount(run.count) : t("merged changes") });
+					? t("Check {host} for deployment status.", { host })
+					: t("Published just now");
 		return h(
 			"div",
 			{ class: "surface-site-done-card", role: "status" },
@@ -1510,13 +1514,13 @@ export class SurfaceSitePanel {
 				? h(
 						"div",
 						{ class: "surface-site-toggle-row" },
-						h("span", null, t("Also publish the {layers} that are on", { layers: layerCount(on) })),
+						h("span", null, t("Also publish selected changes ({count})", { count: on })),
 						h("button", {
 							type: "button",
 							class: "surface-switch surface-site-switch",
 							role: "switch",
 							"aria-checked": String(this.#alsoPublish),
-							"aria-label": t("Also publish the {layers} that are on", { layers: layerCount(on) }),
+							"aria-label": t("Also publish selected changes ({count})", { count: on }),
 							disabled: busy,
 							"data-key": "also-publish",
 							onClick: () => {
@@ -1527,7 +1531,7 @@ export class SurfaceSitePanel {
 					)
 				: null,
 			offerPublish && surface.autoPublish && this.#alsoPublish
-				? h("span", { class: "surface-site-note" }, t("Publishing layers turns off auto-publish on approval."))
+				? h("span", { class: "surface-site-note" }, t("Publishing turns off auto-publish on approval."))
 				: null,
 			pending === "live"
 				? null
@@ -2867,10 +2871,11 @@ export class SurfaceSitePanel {
 					`${record.type} ${record.host ? `${record.host}.` : ""}${registrableDomain(domain.hostname)} -> ${record.value}${record.type !== "TXT" && domain.proxied ? " (proxied)" : record.type !== "TXT" ? " (DNS only)" : ""}`,
 			)
 			.join("\n");
+		const title = t("Cloudflare DNS for {domain}", { domain: domain.hostname });
 		const session = await this.#host.store.startSession(
 			surface.id,
 			`Use the Cloudflare connector to add these DNS records for ${domain.hostname}, then confirm they exist. If a conflicting record exists, stop and ask before replacing it. Do not change any other records or any site files.\n${records}`,
-			{ originKind: "member", originLabel: t("Cloudflare DNS for {domain}", { domain: domain.hostname }) },
+			{ originKind: "member", originLabel: title, title },
 		);
 		if (this.#surface?.id !== surface.id || this.#add !== "cfrun" || this.#addHost !== domain.hostname) return;
 		this.#cfSessionId = session?.id;

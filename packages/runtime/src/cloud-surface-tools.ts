@@ -1454,7 +1454,11 @@ export function createCodingRecordChangeTool(
 			additionalProperties: false,
 			required: ["title", "summary", "commitSha"],
 			properties: {
-				title: { type: "string", description: "Short plain founder-facing title for this change." },
+				title: {
+					type: "string",
+					description:
+						"Name the visible result in the member’s language. For websites this is the change name in the sidebar. Use 2–6 words such as “Simpler pricing table”. Keep the subject recognizable across revisions and distinguish alternatives.",
+				},
 				summary: { type: "string", description: "1-2 sentences describing what the user will notice." },
 				parentSha: {
 					type: "string",
@@ -1491,7 +1495,7 @@ export function createCodingRecordChangeTool(
 				optionGroupTitle: {
 					type: "string",
 					maxLength: SURFACE_MAX_OPTION_GROUP_TITLE_CHARS,
-					description: "Optional plain founder-facing heading for the optionGroup multiple-choice block.",
+					description: "Short shared subject for the choices in the member’s language, such as “Homepage layout”.",
 				},
 				supersedeKey: {
 					type: "string",
@@ -1948,9 +1952,18 @@ export function createStartSurfaceSessionTool(
 			properties: {
 				surfaceId: { type: "string" },
 				prompt: { type: "string", maxLength: SURFACE_MAX_PROMPT_CHARS },
-				title: { type: "string", maxLength: 160 },
+				title: {
+					type: "string",
+					maxLength: 160,
+					description:
+						"For website sessions supply a concrete 2–6 word title in the member’s language, such as “Larger product photos”. Keep the full request in prompt.",
+				},
 				explorationCount: { type: "integer", enum: [2, 3] },
-				explorationTitle: { type: "string", maxLength: 160 },
+				explorationTitle: {
+					type: "string",
+					maxLength: 160,
+					description: "Short common subject of the directions in the member’s language.",
+				},
 				ownerLabel: {
 					type: "string",
 					maxLength: MAX_OWNER_LABEL_CHARS,
@@ -1961,7 +1974,8 @@ export function createStartSurfaceSessionTool(
 					minItems: 2,
 					maxItems: SURFACE_MAX_COMPARE_VARIANTS,
 					items: { type: "string", minLength: 1, maxLength: MAX_VARIANT_LABEL_CHARS },
-					description: "Optional 2 to 3 custom labels for side-by-side exploration variants.",
+					description:
+						"Give each direction a distinct, concrete name in the member’s language, such as “Compact grid” or “Editorial list”.",
 				},
 				supersedeKey: {
 					type: "string",
@@ -3141,7 +3155,8 @@ export function createStageSurfacePatchTool(
 			type: "string",
 			minLength: 1,
 			maxLength: SURFACE_MAX_CHANGE_TITLE_CHARS,
-			description: "Short plain founder-facing title for this single staged change.",
+			description:
+				"Short name for the visible result in the member’s language. For websites use 2–6 words, keep the subject recognizable on follow-ups and distinguish alternatives.",
 		},
 		summary: {
 			type: "string",
@@ -3197,7 +3212,7 @@ export function createStageSurfacePatchTool(
 		optionGroupTitle: {
 			type: "string",
 			maxLength: SURFACE_MAX_OPTION_GROUP_TITLE_CHARS,
-			description: "Optional plain founder-facing heading for the optionGroup multiple-choice block.",
+			description: "Short shared subject for the choices in the member’s language, such as “Homepage layout”.",
 		},
 		supersedeKey: {
 			type: "string",

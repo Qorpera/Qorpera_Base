@@ -241,6 +241,25 @@ describe("code-host surfaces multi-change engine", () => {
 		).rejects.toThrow(CodeHostChangeConflict);
 	}, 20_000);
 
+	it("does not substitute a reconciliation from a previous website revision for the selected base", async () => {
+		const f = await keptFixture();
+		const old = await f.startSession();
+		const stale = await old.commit({ "old.html": "Old" }, "Old reconciliation");
+		const current = await f.startSession();
+		const baseSha = await current.commit({ "current.html": "Current" }, "New website base");
+		const layer = await f.startSession(baseSha);
+		const headSha = await layer.commit({ "new.html": "Change" }, "New layer");
+		const preview = await composePreviewTree(f.job, {
+			repository: f.repository,
+			baseSha,
+			reconciledCommitSha: stale,
+			changes: [{ changeId: randomUUID(), parentSha: baseSha, headSha }],
+		});
+		if (preview.status !== "ready") throw new Error("expected ready preview");
+		expect(preview.compositeCommitSha).not.toBe(stale);
+		expect(await f.git(f.repo, "--git-dir=.", "rev-parse", `${headSha}^{tree}`)).toBe(preview.compositeTreeSha);
+	});
+
 	it("composes an exploration plus multiple toggled ChangeUnits without mutating main and detects toggle conflicts", async () => {
 		const f = await keptFixture();
 		const seed = await f.startSession();

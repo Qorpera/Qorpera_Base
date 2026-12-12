@@ -497,7 +497,14 @@ begin
 		raise exception 'Approving changes without a matching review must fail';
 	exception when sqlstate '55000' then null;
 	end;
-	perform public.qorpera_review_surface_session(v_first, 'approve_all', null, v_revision);
+	begin
+		perform public.qorpera_review_surface_session(v_first, 'approve_all', null, v_revision);
+		raise exception 'An external website approval must include the previewed revision';
+	exception when sqlstate '55000' then
+		perform pg_temp.ehcp_assert(sqlerrm like 'The website repository changed.%', sqlerrm);
+	end;
+	perform public.qorpera_review_surface_session(v_first, 'approve_all', null,
+		v_revision || jsonb_build_object('websiteBaseSha', repeat('a', 40)));
 	reset role;
 	perform pg_temp.ehcp_assert(
 		(select status in ('merging', 'merged') from public.qorpera_surface_changes where id = v_choice),

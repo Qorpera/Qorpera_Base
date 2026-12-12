@@ -204,6 +204,11 @@ function publishingSnapshot(review: SurfaceSummary) {
 	};
 }
 
+interface SessionApproval extends SurfaceSession {
+	readonly websiteBaseSha?: string;
+	readonly websiteFollowing?: readonly string[];
+}
+
 export class CloudSurfacesClient {
 	readonly #supabase: SupabaseClient;
 	readonly #timeoutMs: number;
@@ -483,7 +488,7 @@ export class CloudSurfacesClient {
 	}
 
 	async #applyReview(
-		session: SurfaceSession,
+		session: SessionApproval,
 		action: "approve_all" | "choose_option" | "choose_exploration",
 		choiceId: string | null,
 		signal?: AbortSignal,
@@ -502,14 +507,22 @@ export class CloudSurfacesClient {
 				p_session_id: session.id,
 				p_action: action,
 				p_choice_id: choiceId,
-				p_review: { branchHeadSha: session.branchHeadSha ?? null, changes },
+				p_review: {
+					branchHeadSha: session.branchHeadSha ?? null,
+					changes,
+					...(action === "approve_all" &&
+						session.websiteBaseSha && {
+							websiteBaseSha: session.websiteBaseSha,
+							...(session.websiteFollowing?.length && { websiteFollowing: session.websiteFollowing }),
+						}),
+				},
 			},
 			signal,
 		);
 		return parseSurfaceSession(data, "session");
 	}
 
-	async approveSessionAll(sessionId: string, signal?: AbortSignal, review?: SurfaceSession): Promise<SurfaceSession> {
+	async approveSessionAll(sessionId: string, signal?: AbortSignal, review?: SessionApproval): Promise<SurfaceSession> {
 		if (review) {
 			if (review.id !== sessionId) throw new Error("Review does not match the session");
 			return this.#applyReview(review, "approve_all", null, signal);
