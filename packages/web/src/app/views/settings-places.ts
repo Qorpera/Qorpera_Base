@@ -18,13 +18,6 @@ export const SETTINGS_TABS = [
 			"people team members invitations staff delete leave good will goodwill tax invoices card payment sales rules agent rules auto-review review approval approve ask first allow automatically safety agents actions permissions virksomhed personer medlemmer invitationer agenter roller slet forlad skat fakturaer kort betaling salg regler agentregler godkendelse godkend spørg først tillad automatisk sikkerhed handlinger tilladelser",
 	},
 	{
-		id: "leaderboard",
-		label: phrase("Leaderboard"),
-		icon: "trophy",
-		keywords:
-			"friends compare ranking awards streak tasks agents companies sales leaderboard venner sammenlign rangliste priser stime opgaver agenter virksomheder salg",
-	},
-	{
 		id: "ai-subscriptions",
 		label: phrase("AI subscriptions"),
 		icon: "key",
@@ -115,12 +108,6 @@ export function settingsPlaces(deletes: boolean): SettingsPlace[] {
 			company,
 			"invoices card payment billing good will tax fakturaer kort betaling skat",
 			goodWillName(),
-		),
-		place(
-			"leaderboard",
-			phrase("Leaderboard"),
-			t("Settings"),
-			"friends compare ranking awards streak venner rangliste",
 		),
 		place(
 			"ai-subscriptions",

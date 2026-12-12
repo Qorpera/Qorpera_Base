@@ -21,7 +21,6 @@ import { type AccountViewState, renderAccount } from "./account.ts";
 import { renderAppearance } from "./appearance.ts";
 import { FriendsController } from "./friends.ts";
 import type { HubController } from "./hub.ts";
-import { LeaderboardView } from "./leaderboard.ts";
 import { AccountSubscriptionsView } from "./settings-ai-subscriptions.ts";
 import { CompanyBrandView } from "./settings-brand.ts";
 import { ConnectionsView, memberPlanSignIn, memberProviderSignIns } from "./settings-connections.ts";
@@ -65,8 +64,6 @@ export class SettingsView {
 	readonly #close: () => void;
 	/** Opens the Friends window over Settings. */
 	readonly #openFriends: () => void;
-	/** Leaderboard, read once its tab shows. */
-	#leaderboard: LeaderboardView | undefined;
 	#diagnostics: DiagnosticsView | undefined;
 	readonly #companyRemoved: (profileId: string) => void;
 	readonly #lifetime = new AbortController();
@@ -405,7 +402,6 @@ export class SettingsView {
 			button.tabIndex = tab === id ? 0 : -1;
 		}
 		if (tab === "general") this.#general();
-		else if (tab === "leaderboard") this.#drawLeaderboard();
 		else if (tab === "diagnostics") this.#drawDiagnostics();
 		else if (tab === "company") this.#drawCompany();
 		else if (tab === "ai-subscriptions" && !this.#company) this.#drawAccountSubscriptions();
@@ -579,14 +575,6 @@ export class SettingsView {
 			this.#myGoodWill = new MyGoodWillView(() => this.#api.getMyGoodWill(), this.#companyLifetime.signal);
 		const mine = company ? undefined : this.#myGoodWill?.el;
 		if (this.#myGoodWillSlot.firstChild !== (mine ?? null)) replace(this.#myGoodWillSlot, mine);
-	}
-
-	#drawLeaderboard(): void {
-		if (this.#lifetime.signal.aborted) return;
-		if (!this.#leaderboard) {
-			this.#leaderboard = new LeaderboardView(this.#api, this.#lifetime.signal, () => this.#openFriends());
-			this.#panels.set("leaderboard", this.#leaderboard.el);
-		} else if (!this.#leaderboard.el.isConnected) void this.#leaderboard.load();
 	}
 
 	#drawDiagnostics(): void {
