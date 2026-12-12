@@ -1,5 +1,5 @@
 import { companyPathKey } from "@qorpera/cloud-client/company-state-shared";
-import type { PhoneCallRecord, SwarmMission } from "@qorpera/contracts";
+import type { PhoneCallRecord } from "@qorpera/contracts";
 import type { EmailDraftAction, EmailDraftContent } from "../../cloud/email-drafts.ts";
 import { isGmailDraft, questionInput } from "../../cloud/interactions.ts";
 import type { InterfaceChangeSubject } from "../../cloud/interface-changes.ts";
@@ -58,7 +58,7 @@ import { interfaceEmblem } from "../../ui/interface-emblem.ts";
 import { matchesKey } from "../../ui/keys.ts";
 import { appCard, type LinkedSite, markdown, markdownBubbles } from "../../ui/markdown.ts";
 import { findMentions, type MentionTarget, matchTargets, mentionParts, mentionQuery } from "../../ui/mentions.ts";
-import { extractMissionIds, renderMissionBriefCard } from "../../ui/mission-brief-card.ts";
+import { extractMissionIds, renderMissionBriefCard, replaceMissionCards } from "../../ui/mission-brief-card.ts";
 import { easing, foldFrom, leave, playOnce, reducedMotion } from "../../ui/motion.ts";
 import { PhoneCallCardController } from "../../ui/phone-call-card.ts";
 import { presentationDay, presentationLocale, presentationTimeZone, t, timeZoneOption } from "../../ui/preferences.ts";
@@ -515,10 +515,6 @@ export class ConversationView {
 	#renderedMetaKey = "";
 	#renderedItems: readonly TranscriptItem[] | undefined;
 	readonly #phoneCallControllers = new Map<string, PhoneCallCardController>();
-	readonly #missionState = new Map<
-		string,
-		{ mission?: SwarmMission; failed?: boolean; busy?: boolean; pending?: boolean }
-	>();
 	readonly #missionSlots = new Map<string, Set<HTMLElement>>();
 	#memberPhoneNumber: string | null | undefined;
 	#memberPhoneRequested = false;
@@ -1094,6 +1090,18 @@ export class ConversationView {
 		);
 		this.#body = h("div", { class: "thread-body" }, this.#conversationPane);
 		this.el = h("section", { class: "thread" }, this.#body);
+		if (actions.missions) {
+			const stopMissions = actions.missions.controller.store.subscribe(() => {
+				for (const [id, slots] of this.#missionSlots) {
+					for (const slot of slots) {
+						if (!this.el.contains(slot)) slots.delete(slot);
+						else this.#paintMissionSlot(id, slot);
+					}
+					if (slots.size === 0) this.#missionSlots.delete(id);
+				}
+			});
+			this.#lifetime.signal.addEventListener("abort", stopMissions, { once: true });
+		}
 		company.signal.addEventListener("abort", () => this.#runNotification.remove(), {
 			once: true,
 			signal: this.#lifetime.signal,
@@ -1178,7 +1186,6 @@ export class ConversationView {
 		}
 		this.#phoneCallControllers.clear();
 		this.#missionSlots.clear();
-		this.#missionState.clear();
 		this.#foldPreviews.clear();
 		this.#messagesSnap = undefined;
 		this.#skillsCheckedProjection = undefined;
@@ -4362,7 +4369,6 @@ export class ConversationView {
 				}
 				slots.add(slot);
 				this.#paintMissionSlot(missionId, slot);
-				this.#ensureMissionLoaded(missionId);
 				container.append(slot);
 			}
 			missionsPart = { key: missionsKey, node: container };
@@ -4408,80 +4414,36 @@ export class ConversationView {
 	}
 
 	#paintMissionSlot(missionId: string, slot: HTMLElement): void {
-		const entry = this.#missionState.get(missionId);
 		const adapter = this.#actions.missions;
-		if (!adapter) {
-			replace(slot);
-			return;
-		}
+		if (!adapter) return;
+		const missions = adapter.controller;
+		const entry = missions.entry(missionId);
 		if (!entry?.mission) {
-			replace(slot, entry?.failed ? null : h("p", { class: "mission-brief-loading" }, t("Loading missions…")));
+			if (!entry && !missions.store.get().loading) void missions.load(missionId);
+			replace(
+				slot,
+				entry?.error
+					? h(
+							"p",
+							{ class: "mission-action-error" },
+							entry.error,
+							h(
+								"button",
+								{ type: "button", class: "mission-more", onclick: () => void missions.load(missionId, true) },
+								t("Retry"),
+							),
+						)
+					: h("p", { class: "mission-brief-loading" }, t("Loading missions…")),
+			);
 			return;
 		}
-		replace(
+		replaceMissionCards(
 			slot,
 			renderMissionBriefCard(entry.mission, {
-				busy: entry.busy === true,
-				onShip: (id) => this.#runMissionAction(id, () => adapter.client.shipMission(id, this.#lifetime.signal)),
-				onCancel: (id) => this.#runMissionAction(id, () => adapter.client.cancelMission(id, this.#lifetime.signal)),
-				onPostNote: async (id, body) => {
-					await this.#runMissionAction(id, async () => {
-						await adapter.client.postMissionNote(id, "review", body, this.#lifetime.signal);
-						return await adapter.client.getMission(id, this.#lifetime.signal);
-					});
-				},
-				...(adapter.onOpenSurface ? { onOpenSurface: adapter.onOpenSurface } : {}),
+				...missions.cardActions(missionId),
+				onOpenSurface: adapter.onOpenSurface,
 			}),
 		);
-	}
-
-	#repaintMission(missionId: string): void {
-		const slots = this.#missionSlots.get(missionId);
-		if (!slots) return;
-		for (const slot of [...slots]) {
-			if (!slot.isConnected) {
-				slots.delete(slot);
-				continue;
-			}
-			this.#paintMissionSlot(missionId, slot);
-		}
-	}
-
-	#ensureMissionLoaded(missionId: string): void {
-		const adapter = this.#actions.missions;
-		if (!adapter || this.#disposed) return;
-		const existing = this.#missionState.get(missionId);
-		if (existing?.mission || existing?.pending) return;
-		const next = { ...existing, pending: true, failed: false };
-		this.#missionState.set(missionId, next);
-		void adapter.client
-			.getMission(missionId, this.#lifetime.signal)
-			.then((mission) => {
-				if (this.#disposed) return;
-				this.#missionState.set(missionId, { mission, pending: false, failed: false, busy: false });
-				this.#repaintMission(missionId);
-			})
-			.catch(() => {
-				if (this.#disposed) return;
-				this.#missionState.set(missionId, { pending: false, failed: true, busy: false });
-				this.#repaintMission(missionId);
-			});
-	}
-
-	async #runMissionAction(missionId: string, action: () => Promise<SwarmMission>): Promise<void> {
-		if (this.#disposed) return;
-		const current = this.#missionState.get(missionId);
-		this.#missionState.set(missionId, { ...current, busy: true });
-		this.#repaintMission(missionId);
-		try {
-			const updated = await action();
-			if (this.#disposed) return;
-			this.#missionState.set(missionId, { mission: updated, pending: false, failed: false, busy: false });
-		} catch {
-			if (this.#disposed) return;
-			this.#missionState.set(missionId, { ...current, busy: false });
-		}
-		this.#repaintMission(missionId);
 	}
 
 	#renderStatus(conversation: ConversationState, canWrite: boolean, session: HostedSession | undefined): void {

@@ -1013,6 +1013,13 @@ export const SURFACES: Record<string, string> = {
 	"Shipped in order: {order}": "Udgivet i rækkefølge: {order}",
 	"Approve & Ship Mission": "Godkend og udgiv mission",
 	"Stop All": "Stop alle",
+	"Confirm stop": "Bekræft stop",
+	Handoff: "Overdragelse",
+	"Mission notes": "Missionsnoter",
+	"See all {count} notes": "Se alle {count} noter",
+	"Mission unavailable in this company.": "Missionen er ikke tilgængelig i denne virksomhed.",
+	"Waiting for each merge to land in dependency order.":
+		"Venter på, at ændringerne flettes i den rækkefølge, de afhænger af hinanden.",
 	"Active missions": "Aktive missioner",
 	"Running tasks": "Kørende opgaver",
 	"Needs attention": "Kræver opmærksomhed",

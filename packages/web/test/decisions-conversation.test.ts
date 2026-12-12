@@ -2,6 +2,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CompanyController, type ConversationState } from "../src/app/company.ts";
+import { MissionsStore } from "../src/app/missions-store.ts";
 import type { OpenQuestions, OpenQuestionsState } from "../src/app/open-questions.ts";
 import { Store } from "../src/app/state.ts";
 import { ConversationView } from "../src/app/views/conversation.ts";
@@ -12,6 +13,7 @@ import type { OpenQuestion } from "../src/cloud/open-questions.ts";
 import { actionReviewCard } from "../src/cloud/review-rules.ts";
 import type { TranscriptCard, TranscriptInteraction, TranscriptItem } from "../src/cloud/transcript.ts";
 import { fixture, id, profileA, session, settle, staff, team, userA } from "./fixtures.ts";
+import { makeMission, missionClient } from "./helpers/mission.ts";
 
 const card: TranscriptInteraction = {
 	kind: "interaction",
@@ -46,7 +48,7 @@ afterEach(() => {
 	sessionStorage.clear();
 });
 
-function setup(cofounder: boolean) {
+function setup(cofounder: boolean, missions?: MissionsStore) {
 	const f = fixture();
 	const company = new CompanyController(f.api, profileA, userA.id);
 	vi.spyOn(company, "loadConversation").mockResolvedValue();
@@ -65,6 +67,7 @@ function setup(cofounder: boolean) {
 	const answered = vi.fn(async () => {});
 	const approved = vi.fn(async () => {});
 	const decisions: QuestionDockHost = {
+		missions,
 		questions: {
 			store,
 			watch: () => stopped,
@@ -90,7 +93,10 @@ function setup(cofounder: boolean) {
 		memberName: () => "Jonas",
 		conversation: (sessionId) => company.conversation(sessionId, false) as Store<ConversationState>,
 	};
-	const view = new ConversationView(company, session.sessionId, { decisions });
+	const view = new ConversationView(company, session.sessionId, {
+		decisions,
+		...(missions ? { missions: { controller: missions } } : {}),
+	});
 	document.body.append(view.el);
 	dispose = () => {
 		view.dispose();
@@ -353,6 +359,43 @@ describe("open decisions in the Co-Founder's chat", () => {
 		runId: id(500 + n),
 		wokenBy: "agent",
 		createdAt: `2026-09-05T10:0${n}:00Z`,
+	});
+	it("synchronizes the inline mission, decision dock and ship failure without a second approval", async () => {
+		const ac = new AbortController();
+		const ready = makeMission({ profileId: profileA.profileId });
+		const client = missionClient(ready);
+		const missions = new MissionsStore(ready.profileId, client, ac.signal);
+		missions.setAccess(true, true);
+		const f = setup(true, missions);
+		try {
+			f.show([update(2, `Review this release [mission:${ready.id}]`)]);
+			await settle();
+			f.view.el.querySelector<HTMLButtonElement>(".thread-fold")!.click();
+			await settle();
+			const inline = () => f.view.el.querySelector<HTMLButtonElement>(".mission-brief-card [data-act=mission-ship]");
+			const dock = () =>
+				f.view.el.querySelector<HTMLButtonElement>(".decision-surface-strip [data-act=mission-ship]");
+			expect(inline()).toBeTruthy();
+			expect(dock()).toBeTruthy();
+			client.shipMission.mockRejectedValueOnce(new Error("Approval changed"));
+			dock()!.click();
+			inline()!.click();
+			await settle();
+			expect(client.shipMission).toHaveBeenCalledTimes(1);
+			expect(f.view.el.querySelectorAll(".mission-action-error")).toHaveLength(2);
+			inline()!.click();
+			await settle();
+			expect(client.shipMission).toHaveBeenCalledTimes(2);
+			expect(inline()).toBeNull();
+			expect(dock()).toBeNull();
+			expect(f.view.el.querySelector(".mission-brief-card")?.textContent).toContain("Shipping");
+			client.listMissions.mockResolvedValue([{ ...ready, status: "completed", updatedAt: "2026-12-11T10:12:00Z" }]);
+			missions.hint();
+			await settle();
+			expect(f.view.el.querySelector(".mission-brief-card")?.textContent).toContain("Shipped");
+		} finally {
+			ac.abort();
+		}
 	});
 	const folds = (f: ReturnType<typeof setup>) =>
 		[...f.view.el.querySelectorAll(".messages .thread-fold")].map((row) => row.textContent);

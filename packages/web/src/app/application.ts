@@ -9,7 +9,6 @@ import {
 	isSurfaceLinkedDatabaseName,
 	type StudioBinaryRef,
 	type SurfaceSummary,
-	type SwarmMission,
 } from "@qorpera/contracts";
 import type { User } from "@supabase/supabase-js";
 import { withAbortScopes } from "../cloud/abort-scope.ts";
@@ -88,6 +87,7 @@ import { CompanyInterfaceFolder } from "./interface-folder.ts";
 import { CompanyInterfacePages } from "./interface-pages.ts";
 import { companyInterfaces, pagesOn } from "./interfaces.ts";
 import { MemberPictures } from "./member-pictures.ts";
+import { MissionsStore } from "./missions-store.ts";
 import { newVersionNotice, runningBuildFiles, watchNewVersion } from "./new-version.ts";
 import { watchOnline } from "./online-mark.ts";
 import { OpenQuestions } from "./open-questions.ts";
@@ -916,10 +916,7 @@ export function mountApplication(
 		| { readonly company: CompanyController; readonly view: MissionControlView; readonly el: HTMLElement }
 		| undefined;
 	const missionsClient = createWebMissions(cloud);
-	const companyMissionsCache = new WeakMap<
-		CompanyController,
-		{ missions: readonly SwarmMission[]; fetched: boolean }
-	>();
+	const appMissions = new WeakMap<CompanyController, MissionsStore>();
 	const openMissionSurface = (controller: CompanyController, surfaceSlug: string, sessionId?: string): void => {
 		const store = surfacesOf(controller);
 		const target = store?.state.surfaces.find((item) => item.slug === surfaceSlug);
@@ -1317,6 +1314,7 @@ export function mountApplication(
 			active.suspend();
 			surfacesStoreOf(active)?.suspend();
 			appQuestions.get(active)?.pause();
+			appMissions.get(active)?.setAccess(false, false);
 			appData.get(active)?.pause();
 			appNumbers.get(active)?.pause();
 			warmCompanies.delete(active.profile.profileId);
@@ -1773,6 +1771,7 @@ export function mountApplication(
 				});
 				const stopSurfaceHints = controller.onInvalidate((resource) => {
 					if (resource === "surfaces" || resource === "company-file") surfaces.onRealtimeHint(resource);
+					if (resource === "surfaces") appMissions.get(controller)?.hint();
 					if (resource === "company-file") {
 						folderListingCaches.get(controller)?.cache.clear();
 						invalidateShellSearchFiles(profile.profileId);
@@ -2259,6 +2258,19 @@ export function mountApplication(
 				current,
 			).folder();
 		};
+		let missions = appMissions.get(controller);
+		if (!missions) {
+			missions = new MissionsStore(controller.profile.profileId, missionsClient, controller.signal);
+			appMissions.set(controller, missions);
+		}
+		const membership = controller.store.get();
+		missions.setAccess(
+			!membership.accessLost &&
+				membership.team?.capabilities.read === true &&
+				!surfacesDisabledOf(controller) &&
+				(route.section === "missions" || (surfacesOf(controller)?.state.surfaces.length ?? 0) > 0),
+			membership.team?.capabilities.write === true,
+		);
 		const questionsHost = (): QuestionDockHost => {
 			let questions = appQuestions.get(controller);
 			if (!questions) {
@@ -2275,23 +2287,6 @@ export function mountApplication(
 				appQuestions.set(controller, questions);
 				controller.signal.addEventListener("abort", questions.watch(), { once: true });
 			}
-			let cachedMissions = companyMissionsCache.get(controller);
-			if (!cachedMissions) {
-				cachedMissions = { missions: [], fetched: false };
-				companyMissionsCache.set(controller, cachedMissions);
-			}
-			const loadedSurfaces = surfacesOf(controller);
-			if (!cachedMissions.fetched && loadedSurfaces && loadedSurfaces.state.surfaces.length > 0) {
-				cachedMissions.fetched = true;
-				void missionsClient
-					.listMissions(controller.profile.profileId, 20, controller.signal)
-					.then((list) => {
-						if (disposed || controller.signal.aborted) return;
-						cachedMissions!.missions = list;
-						if (company === controller) render();
-					})
-					.catch(() => undefined);
-			}
 			return {
 				questions,
 				agent: (agentId) => controller.staffById(agentId),
@@ -2300,17 +2295,10 @@ export function mountApplication(
 				app: (name) => cardApp(name),
 				conversation: (sessionId) => controller.conversation(sessionId, false),
 				surfaces: surfacesStoreOf(controller),
-				openSurface: (surfaceSlug) => {
-					location.hash = `#/c/${controller.profile.profileId}/s/${encodeURIComponent(surfaceSlug)}`;
-				},
-				readyMissions: () => cachedMissions!.missions,
-				shipMission: async (missionId) => {
-					const updated = await missionsClient.shipMission(missionId, controller.signal);
-					cachedMissions!.missions = cachedMissions!.missions.map((item) =>
-						item.id === missionId ? updated : item,
-					);
-					if (company === controller) render();
-				},
+				openSurface: (surfaceSlug, sessionId) => openMissionSurface(controller, surfaceSlug, sessionId),
+				missions,
+				openMissions: () =>
+					navigate({ name: "company", profileId: controller.profile.profileId, section: "missions" }),
 			};
 		};
 		questionsHost();
@@ -3596,7 +3584,7 @@ export function mountApplication(
 							codeReleases: releaseDesk(true),
 							companySites: { client: createWebSites(cloud, controller.profile), canManage: managesSites },
 							missions: {
-								client: missionsClient,
+								controller: missions,
 								onOpenSurface: (surfaceSlug, sessionId) =>
 									openMissionSurface(controller, surfaceSlug, sessionId),
 							},
@@ -3997,6 +3985,10 @@ export function mountApplication(
 				return;
 			}
 			case "missions": {
+				if (surfacesDisabledOf(controller)) {
+					navigate({ name: "company", profileId: controller.profile.profileId, section: "home" }, true);
+					return;
+				}
 				if (!missionsPage) {
 					const loadedMissions = missionControlModule.get();
 					if (!loadedMissions) {
@@ -4008,8 +4000,7 @@ export function mountApplication(
 						return;
 					}
 					const view = new loadedMissions.MissionControlView({
-						companyId: controller.profile.profileId,
-						client: missionsClient,
+						missions,
 						onOpenSurface: (surfaceSlug, sessionId) => openMissionSurface(controller, surfaceSlug, sessionId),
 					});
 					missionsPage = {

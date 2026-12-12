@@ -215,6 +215,10 @@ export class DecisionDock {
 		const unsubscribe = host.questions.store.subscribe(() => this.#draw());
 		this.#stopWatch = host.questions.watch();
 		this.#lifetime.signal.addEventListener("abort", unsubscribe, { once: true });
+		if (host.missions) {
+			const stopMissions = host.missions.store.subscribe(() => this.#draw());
+			this.#lifetime.signal.addEventListener("abort", stopMissions, { once: true });
+		}
 		if (host.surfaces) {
 			const unsubSurfaces = host.surfaces.store.subscribe(() => this.#draw());
 			this.#lifetime.signal.addEventListener("abort", unsubSurfaces, { once: true });
@@ -536,8 +540,11 @@ export class DecisionDock {
 
 	#drawSurfaceStrip(): number {
 		const surfaces = this.#host.surfaces;
-		const readyMissions = (this.#host.readyMissions?.() ?? []).filter((mission) => canShipMission(mission));
+		const missions = this.#host.missions;
+		const writable = missions?.store.get().writable;
+		const readyMissions = (missions?.missions ?? []).filter(canShipMission);
 		if (!surfaces && readyMissions.length === 0) {
+			if (this.#surfaceKey) replace(this.#surfaceStrip);
 			this.#surfaceStrip.hidden = true;
 			this.#surfaceKey = "";
 			return 0;
@@ -552,13 +559,25 @@ export class DecisionDock {
 			readonly sessionId?: string;
 			readonly explorationId?: string;
 			readonly missionId?: string;
+			readonly busy?: boolean;
+			readonly error?: string;
 			readonly questionText?: string;
 			readonly options?: readonly string[];
 		}> = [];
 		for (const mission of readyMissions) {
 			const surfaceNames = [...new Set(mission.tasks.map((task) => task.surfaceTitle))].join(" + ");
 			items.push({
-				key: `m:${mission.id}:${mission.updatedAt}`,
+				key: JSON.stringify([
+					"mission",
+					mission.id,
+					mission.updatedAt,
+					writable,
+					missions?.entry(mission.id)?.busy,
+					missions?.entry(mission.id)?.error,
+					mission.shipError,
+				]),
+				busy: missions?.entry(mission.id)?.busy,
+				error: missions?.entry(mission.id)?.error ?? mission.shipError ?? undefined,
 				surfaceTitle: surfaceNames || t("Mission Control"),
 				surfaceSlug: mission.tasks[0]?.surfaceSlug ?? "",
 				surfaceId: mission.id,
@@ -606,7 +625,12 @@ export class DecisionDock {
 				}
 			}
 			for (const session of workspace.activeSessions) {
-				if (session.state === "ready" && session.openChangeCount > 0 && !session.explorationId) {
+				if (
+					session.state === "ready" &&
+					session.openChangeCount > 0 &&
+					!session.explorationId &&
+					!session.missionId
+				) {
 					items.push({
 						key: `r:${session.id}:${session.openChangeCount}:${session.updatedAt}`,
 						surfaceTitle,
@@ -620,7 +644,7 @@ export class DecisionDock {
 			}
 		}
 		const limited = items.slice(0, 6);
-		const nextKey = `${presentationLocale()}|${limited.map((item) => item.key).join(",")}`;
+		const nextKey = `${presentationLocale()}|${items.length}|${limited.map((item) => item.key).join(",")}`;
 		this.#surfaceStrip.hidden = limited.length === 0;
 		if (nextKey === this.#surfaceKey) return limited.length;
 		this.#surfaceKey = nextKey;
@@ -645,6 +669,7 @@ export class DecisionDock {
 						h("span", { class: "decision-surface-surface" }, item.surfaceTitle),
 						h("strong", { class: "decision-surface-title" }, item.title),
 						item.questionText ? h("p", { class: "decision-surface-question" }, item.questionText) : null,
+						item.error ? h("p", { class: "mission-action-error", role: "alert" }, item.error) : null,
 					),
 					h(
 						"div",
@@ -663,14 +688,15 @@ export class DecisionDock {
 									),
 								)
 							: []),
-						item.kind === "mission" && item.missionId && this.#host.shipMission
+						item.kind === "mission" && item.missionId && missions && writable
 							? h(
 									"button",
 									{
 										type: "button",
 										class: "btn btn-small btn-primary",
 										"data-act": "mission-ship",
-										onclick: () => void this.#host.shipMission?.(item.missionId!),
+										disabled: item.busy === true,
+										onclick: () => void missions.ship(item.missionId!),
 									},
 									t("Approve & Ship Mission"),
 								)
@@ -702,18 +728,29 @@ export class DecisionDock {
 									t("Approve"),
 								)
 							: null,
-						this.#host.openSurface && item.surfaceSlug
+						item.kind === "mission" && this.#host.openMissions
 							? h(
 									"button",
 									{
 										type: "button",
 										class: "btn btn-small",
-										"data-act": "surface-open",
-										onclick: () => this.#host.openSurface?.(item.surfaceSlug, item.sessionId),
+										"data-act": "mission-open",
+										onclick: this.#host.openMissions,
 									},
-									t("Open"),
+									t("Mission Control"),
 								)
-							: null,
+							: this.#host.openSurface && item.surfaceSlug
+								? h(
+										"button",
+										{
+											type: "button",
+											class: "btn btn-small",
+											"data-act": "surface-open",
+											onclick: () => this.#host.openSurface?.(item.surfaceSlug, item.sessionId),
+										},
+										t("Open"),
+									)
+								: null,
 					),
 				),
 			),

@@ -2,7 +2,6 @@ import type { WebCompanyComputer } from "../cloud/computer.ts";
 import type { WebEventHooks } from "../cloud/event-hooks.ts";
 import type { GroupChatDetails, GroupChatDraft } from "../cloud/group-details.ts";
 import type { WebMessageErases } from "../cloud/message-erases.ts";
-import type { WebMissionsClient } from "../cloud/missions.ts";
 import type { WebNativeSubscription } from "../cloud/native-subscription.ts";
 import type { CodeReleases } from "../cloud/releases.ts";
 import type { WebRoutines } from "../cloud/routines.ts";
@@ -12,6 +11,7 @@ import type { SkillSuggestion } from "../cloud/skills.ts";
 import type { HostedStaffAgent } from "../cloud/types.ts";
 import type { FigureChoice } from "../ui/figure-picker.ts";
 import type { InteractionCardApp } from "../ui/interaction-card.ts";
+import type { MissionsStore } from "./missions-store.ts";
 import type { ComputerPanelsLike } from "./views/computer-lazy.ts";
 import type { QuestionDockHost } from "./views/question-dock.ts";
 import type { ReleaseClient, ReleaseDeskOptions } from "./views/release-desk.ts";
@@ -75,7 +75,7 @@ export interface WorkspaceActions {
 	 * Only while the company has a site. `canManage`: the member may see passwords (owner or admin). */
 	companySites?: { readonly client: ThreadSitesClient; readonly canManage: () => boolean };
 	missions?: {
-		readonly client: Pick<WebMissionsClient, "getMission" | "shipMission" | "cancelMission" | "postMissionNote">;
+		readonly controller: MissionsStore;
 		readonly onOpenSurface?: (surfaceSlug: string, sessionId?: string) => void;
 	};
 	/** Supplies already-authorized bytes. No URL from a transcript is fetched. */

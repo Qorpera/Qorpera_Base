@@ -1,5 +1,5 @@
 import { isUuid, type SwarmMission, type SwarmTask } from "@qorpera/contracts";
-import { h } from "./dom.ts";
+import { h, replace } from "./dom.ts";
 import { t } from "./preferences.ts";
 
 export interface MissionBriefCardActions {
@@ -8,6 +8,11 @@ export interface MissionBriefCardActions {
 	readonly onPostNote?: (missionId: string, body: string) => void | Promise<void>;
 	readonly onOpenSurface?: (surfaceSlug: string, sessionId?: string) => void;
 	readonly busy?: boolean;
+	readonly loading?: boolean;
+	readonly error?: string;
+	readonly draft?: string;
+	readonly onDraft?: (value: string) => void;
+	readonly onLoadDetails?: () => void | Promise<void>;
 }
 
 const MISSION_REF_PATTERN = /\[mission:([^\]]+)\]/gi;
@@ -17,6 +22,7 @@ export function extractMissionIds(text: string): string[] {
 	for (const match of text.matchAll(MISSION_REF_PATTERN)) {
 		const candidate = match[1]?.trim();
 		if (candidate && isUuid(candidate)) ids.add(candidate.toLowerCase());
+		if (ids.size >= 4) break;
 	}
 	return [...ids];
 }
@@ -79,23 +85,41 @@ function checksBadgeFor(task: SwarmTask): HTMLElement | null {
 }
 
 export function canShipMission(mission: SwarmMission): boolean {
-	if (mission.status === "completed" || mission.status === "cancelled" || mission.status === "shipping") {
-		return false;
-	}
-	const activeTasks = mission.tasks.filter((task) => task.status !== "cancelled");
-	if (activeTasks.length === 0) return false;
-	return activeTasks.every((task) => task.status === "ready" || task.status === "completed");
+	return (
+		mission.status === "ready" &&
+		mission.tasks.length > 0 &&
+		mission.tasks.every(
+			(task) =>
+				(task.status === "ready" || task.status === "completed") &&
+				!!task.surfaceSessionId &&
+				(task.sessionState === "ready" || task.sessionState === "completed") &&
+				!task.question &&
+				task.checksSummary?.status !== "failed" &&
+				task.checksSummary?.status !== "running",
+		)
+	);
+}
+
+export function replaceMissionCards(parent: HTMLElement, ...cards: HTMLElement[]): void {
+	const active = parent.ownerDocument.activeElement;
+	const input =
+		active instanceof HTMLInputElement && active.classList.contains("mission-note-input") && parent.contains(active)
+			? active
+			: null;
+	const id = input?.closest<HTMLElement>(".mission-brief-card")?.dataset.missionId;
+	const range = input ? ([input.selectionStart, input.selectionEnd] as const) : null;
+	replace(parent, ...cards);
+	if (!range || !id || !isUuid(id)) return;
+	const replacement = parent.querySelector<HTMLInputElement>(`[data-mission-id="${id}"] .mission-note-input`);
+	if (!replacement || replacement.disabled) return;
+	replacement.focus({ preventScroll: true });
+	replacement.setSelectionRange(...range);
 }
 
 export function renderMissionBriefCard(mission: SwarmMission, actions: MissionBriefCardActions = {}): HTMLElement {
-	const activeTasks = mission.tasks.filter((task) => task.status !== "cancelled");
-	const readyCount = activeTasks.filter((task) => task.status === "ready" || task.status === "completed").length;
+	const readyCount = mission.tasks.filter((task) => task.status === "ready" || task.status === "completed").length;
 	const shippable = canShipMission(mission);
-	const cancellable =
-		mission.status === "planning" ||
-		mission.status === "active" ||
-		mission.status === "verifying" ||
-		mission.status === "ready";
+	const cancellable = !["completed", "shipping", "cancelled"].includes(mission.status);
 	const busy = actions.busy === true;
 
 	const header = h(
@@ -113,9 +137,20 @@ export function renderMissionBriefCard(mission: SwarmMission, actions: MissionBr
 			h(
 				"span",
 				{ class: "mission-brief-progress" },
-				t("{ready} of {total} tasks ready", { ready: String(readyCount), total: String(activeTasks.length) }),
+				t("{ready} of {total} tasks ready", { ready: String(readyCount), total: String(mission.tasks.length) }),
 			),
-			h("span", { class: "mission-brief-contracts" }, mission.contractsPath),
+			mission.tasks.length > 0
+				? h("progress", {
+						class: "mission-progress",
+						value: String(readyCount),
+						max: String(mission.tasks.length),
+						"aria-label": t("{ready} of {total} tasks ready", {
+							ready: String(readyCount),
+							total: String(mission.tasks.length),
+						}),
+					})
+				: null,
+			h("code", { class: "mission-brief-contracts" }, mission.contractsPath),
 		),
 	);
 
@@ -128,6 +163,7 @@ export function renderMissionBriefCard(mission: SwarmMission, actions: MissionBr
 				{
 					type: "button",
 					class: "mission-task-surface",
+					disabled: !actions.onOpenSurface,
 					"data-act": "mission-open-surface",
 					"data-surface-slug": task.surfaceSlug,
 					onclick: () => actions.onOpenSurface?.(task.surfaceSlug, task.surfaceSessionId ?? undefined),
@@ -156,13 +192,18 @@ export function renderMissionBriefCard(mission: SwarmMission, actions: MissionBr
 				h(
 					"div",
 					{ class: "mission-task-main" },
-					h("span", { class: "mission-task-key" }, task.taskKey),
+					h(
+						"span",
+						{ class: "mission-task-key", title: task.taskKey },
+						task.taskKey === `session-${task.surfaceSessionId}` ? t("Handoff") : task.taskKey,
+					),
 					h("span", { class: "mission-task-title" }, task.title),
 					surfaceBtn,
 					h("span", { class: `mission-task-status is-${task.status}` }, taskStatusLabel(task.status)),
 					checksBadgeFor(task),
 					changes,
 				),
+				task.question ? h("p", { class: "mission-task-question" }, task.question.text) : null,
 				deps || claims || task.outputSummary
 					? h(
 							"div",
@@ -176,51 +217,71 @@ export function renderMissionBriefCard(mission: SwarmMission, actions: MissionBr
 		}),
 	);
 
-	const recentNotes = mission.boardNotes.slice(-4);
-	const notesSection =
-		recentNotes.length > 0 || actions.onPostNote
-			? (() => {
-					const form = actions.onPostNote
-						? (() => {
-								const input = h("input", {
-									type: "text",
-									class: "mission-note-input",
-									placeholder: t("Add teammate review note…"),
-									"aria-label": t("Add teammate review note…"),
-									disabled: busy,
-								}) as HTMLInputElement;
-								const submit = h(
-									"button",
-									{ type: "submit", class: "btn btn-sm", "data-act": "mission-post-note", disabled: busy },
-									t("Post note"),
-								);
-								const formEl = h("form", { class: "mission-note-form" }, input, submit);
-								formEl.addEventListener("submit", (event) => {
-									event.preventDefault();
-									const text = input.value.trim();
-									if (!text) return;
-									input.value = "";
-									void actions.onPostNote?.(mission.id, text);
-								});
-								return formEl;
-							})()
-						: null;
-					return h(
-						"div",
-						{ class: "mission-board-notes" },
-						...recentNotes.map((note) =>
-							h(
-								"div",
-								{ class: `mission-board-note is-${note.authorKind}` },
-								h("strong", { class: "mission-note-author" }, note.authorLabel),
-								h("span", { class: "mission-note-topic" }, note.topic),
-								h("span", { class: "mission-note-body" }, note.body),
-							),
-						),
-						form,
-					);
-				})()
-			: null;
+	const recentNotes = mission.summaryOnly ? mission.boardNotes.slice(-4) : mission.boardNotes;
+	const noteCount = mission.boardNoteCount ?? recentNotes.length;
+	const notesSection = h("div", { class: "mission-board-notes" });
+	if (recentNotes.length || (cancellable && actions.onPostNote)) {
+		notesSection.append(
+			h(
+				"div",
+				{ class: "mission-board-head" },
+				h("strong", null, t("Mission notes")),
+				actions.onLoadDetails && mission.summaryOnly && noteCount > recentNotes.length
+					? h(
+							"button",
+							{
+								type: "button",
+								class: "mission-more",
+								"data-act": "mission-more-notes",
+								disabled: actions.loading,
+								onclick: actions.onLoadDetails,
+							},
+							t("See all {count} notes", { count: String(noteCount) }),
+						)
+					: null,
+			),
+		);
+		const notes = h(
+			"div",
+			{ class: "mission-notes-list" },
+			...recentNotes.map((note) =>
+				h(
+					"div",
+					{ class: `mission-board-note is-${note.authorKind}` },
+					h("strong", { class: "mission-note-author" }, note.authorLabel),
+					h("span", { class: "mission-note-topic" }, note.topic),
+					h("span", { class: "mission-note-body" }, note.body),
+				),
+			),
+		);
+		if (recentNotes.length) notesSection.append(notes);
+	}
+	if (cancellable && actions.onPostNote) {
+		const input = h("input", {
+			type: "text",
+			class: "mission-note-input",
+			maxlength: "4000",
+			value: actions.draft ?? "",
+			placeholder: t("Add teammate review note…"),
+			"aria-label": t("Add teammate review note…"),
+			disabled: busy,
+		});
+		input.addEventListener("input", () => actions.onDraft?.(input.value));
+		const submit = h(
+			"button",
+			{ type: "submit", class: "btn btn-small", "data-act": "mission-post-note", disabled: busy },
+			t("Post note"),
+		);
+		const form = h("form", { class: "mission-note-form" }, input, submit);
+		form.addEventListener("submit", (event) => {
+			event.preventDefault();
+			const body = input.value.trim();
+			if (!body || busy) return;
+			actions.onDraft?.(input.value);
+			void actions.onPostNote?.(mission.id, body);
+		});
+		notesSection.append(form);
+	}
 
 	const shipSummaryEl =
 		mission.shipSummary && mission.shipSummary.orderedTasks.length > 0
@@ -234,7 +295,7 @@ export function renderMissionBriefCard(mission: SwarmMission, actions: MissionBr
 			: null;
 
 	const footer =
-		shippable || cancellable
+		(shippable && actions.onShip) || (cancellable && actions.onCancel)
 			? h(
 					"footer",
 					{ class: "mission-brief-actions" },
@@ -243,7 +304,7 @@ export function renderMissionBriefCard(mission: SwarmMission, actions: MissionBr
 								"button",
 								{
 									type: "button",
-									class: "btn btn-primary btn-sm",
+									class: "btn btn-primary btn-small",
 									"data-act": "mission-ship",
 									"data-mission-id": mission.id,
 									disabled: busy,
@@ -257,11 +318,27 @@ export function renderMissionBriefCard(mission: SwarmMission, actions: MissionBr
 								"button",
 								{
 									type: "button",
-									class: "btn btn-sm",
+									class: "btn btn-small",
 									"data-act": "mission-cancel",
 									"data-mission-id": mission.id,
 									disabled: busy,
-									onclick: () => void actions.onCancel?.(mission.id),
+									onclick: (event: Event) => {
+										const button = event.currentTarget as HTMLButtonElement;
+										if (button.dataset.armed) {
+											void actions.onCancel?.(mission.id);
+											return;
+										}
+										button.dataset.armed = "true";
+										button.textContent = t("Confirm stop");
+										button.addEventListener(
+											"blur",
+											() => {
+												delete button.dataset.armed;
+												button.textContent = t("Stop All");
+											},
+											{ once: true },
+										);
+									},
 								},
 								t("Stop All"),
 							)
@@ -274,8 +351,17 @@ export function renderMissionBriefCard(mission: SwarmMission, actions: MissionBr
 		{ class: `mission-brief-card is-${mission.status}`, "data-mission-id": mission.id },
 		header,
 		h("p", { class: "mission-brief-goal" }, mission.goal),
-		taskList,
-		notesSection,
+		mission.shipError ? h("p", { class: "mission-action-error", role: "alert" }, mission.shipError) : null,
+		mission.status === "shipping"
+			? h(
+					"p",
+					{ class: "mission-shipping", role: "status" },
+					t("Waiting for each merge to land in dependency order."),
+				)
+			: null,
+		mission.tasks.length ? taskList : null,
+		notesSection.childElementCount ? notesSection : null,
+		actions.error ? h("p", { class: "mission-action-error", role: "alert" }, actions.error) : null,
 		shipSummaryEl,
 		footer,
 	);

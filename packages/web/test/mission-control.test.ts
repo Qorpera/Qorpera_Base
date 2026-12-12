@@ -1,89 +1,13 @@
 // @vitest-environment jsdom
 import type { SwarmMission } from "@qorpera/contracts";
 import { describe, expect, it, vi } from "vitest";
+import { MissionsStore } from "../src/app/missions-store.ts";
 import { parseRoute, routeHash } from "../src/app/router.ts";
 import { MissionControlView } from "../src/app/views/mission-control-view.ts";
 import type { Cloud } from "../src/cloud/client.ts";
 import { createWebMissions } from "../src/cloud/missions.ts";
 import { canShipMission, extractMissionIds, renderMissionBriefCard } from "../src/ui/mission-brief-card.ts";
-
-function makeMission(overrides: Partial<SwarmMission> = {}): SwarmMission {
-	const id = overrides.id ?? "11111111-1111-4111-8111-111111111111";
-	return {
-		id,
-		profileId: "22222222-2222-4222-8222-222222222222",
-		title: "Checkout v2 launch",
-		goal: "Ship checkout API and web flow together",
-		status: "ready",
-		ownerAgentId: null,
-		createdByUserId: null,
-		contractsPath: `QorperaOS/missions/${id}/contracts`,
-		boardNotes: [
-			{
-				id: "33333333-3333-4333-8333-333333333333",
-				topic: "contracts",
-				body: "Checkout endpoint returns { orderId, totalCents }",
-				authorKind: "agent",
-				authorId: null,
-				authorLabel: "Backend API",
-				taskKey: "api",
-				surfaceSlug: "backend-api",
-				createdAt: "2026-12-11T10:00:00Z",
-			},
-		],
-		shipSummary: null,
-		tasks: [
-			{
-				id: "44444444-4444-4444-8444-444444444444",
-				missionId: id,
-				taskKey: "api",
-				surfaceId: "55555555-5555-4555-8555-555555555555",
-				surfaceSlug: "backend-api",
-				surfaceTitle: "Backend API",
-				surfaceSessionId: "66666666-6666-4666-8666-666666666666",
-				title: "Build checkout endpoint",
-				prompt: "Implement /api/checkout",
-				claimedPaths: ["src/api/checkout.ts"],
-				dependsOn: [],
-				reviewPolicy: "checks_only",
-				status: "ready",
-				outputSummary: "Endpoint tested",
-				sessionState: "ready",
-				checksSummary: { status: "passed", summary: "All passed" },
-				question: null,
-				openChangeCount: 1,
-				createdAt: "2026-12-11T10:00:00Z",
-				updatedAt: "2026-12-11T10:05:00Z",
-			},
-			{
-				id: "77777777-7777-4777-8777-777777777777",
-				missionId: id,
-				taskKey: "web",
-				surfaceId: "88888888-8888-4888-8888-888888888888",
-				surfaceSlug: "customer-web",
-				surfaceTitle: "Customer Web",
-				surfaceSessionId: "99999999-9999-4999-8999-999999999999",
-				title: "Wire checkout screen",
-				prompt: "Build UI",
-				claimedPaths: ["src/pages/checkout.tsx"],
-				dependsOn: ["api"],
-				reviewPolicy: "checks_only",
-				status: "ready",
-				outputSummary: "UI verified",
-				sessionState: "ready",
-				checksSummary: { status: "passed", summary: "OK" },
-				question: null,
-				openChangeCount: 2,
-				createdAt: "2026-12-11T10:01:00Z",
-				updatedAt: "2026-12-11T10:06:00Z",
-			},
-		],
-		createdAt: "2026-12-11T10:00:00Z",
-		updatedAt: "2026-12-11T10:06:00Z",
-		completedAt: null,
-		...overrides,
-	};
-}
+import { makeMission, missionClient } from "./helpers/mission.ts";
 
 describe("Mission Brief Card & Mission Control View", () => {
 	it("extracts mission references from Co-Founder chat text", () => {
@@ -112,6 +36,8 @@ describe("Mission Brief Card & Mission Control View", () => {
 		expect(onShip).toHaveBeenCalledWith(mission.id);
 
 		const cancelBtn = card.querySelector<HTMLButtonElement>('[data-act="mission-cancel"]')!;
+		cancelBtn.click();
+		expect(onCancel).not.toHaveBeenCalled();
 		cancelBtn.click();
 		expect(onCancel).toHaveBeenCalledWith(mission.id);
 
@@ -142,22 +68,13 @@ describe("Mission Brief Card & Mission Control View", () => {
 				],
 			},
 		});
-		const client = {
-			listMissions: vi.fn(async () => [ready, completed]),
-			shipMission: vi.fn(async () => ({ ...ready, status: "completed" as const })),
-			cancelMission: vi.fn(async () => ({ ...ready, status: "cancelled" as const })),
-			postMissionNote: vi.fn(async () => ({
-				missionId: ready.id,
-				note: ready.boardNotes[0]!,
-				totalNotes: 2,
-			})),
-		};
-
-		const view = new MissionControlView({
-			companyId: ready.profileId,
-			client,
-		});
-		await view.refresh();
+		const client = missionClient(ready);
+		client.listMissions.mockResolvedValue([ready, completed]);
+		const ac = new AbortController();
+		const missions = new MissionsStore(ready.profileId, client, ac.signal);
+		missions.setAccess(true, true);
+		const view = new MissionControlView({ missions });
+		await vi.waitFor(() => expect(view.missions).toHaveLength(2));
 		expect(view.el.querySelectorAll(".mission-brief-card")).toHaveLength(1);
 		expect(view.el.textContent).toContain("Checkout v2 launch");
 
@@ -169,8 +86,130 @@ describe("Mission Brief Card & Mission Control View", () => {
 		expect(view.el.querySelectorAll(".mission-brief-card")).toHaveLength(2);
 
 		view.el.querySelector<HTMLButtonElement>('[data-act="mission-ship"]')!.click();
-		await vi.waitFor(() => expect(client.shipMission).toHaveBeenCalledWith(ready.id));
+		await vi.waitFor(() => expect(client.shipMission).toHaveBeenCalledWith(ready.id, expect.any(AbortSignal)));
 		view.dispose();
+		ac.abort();
+	});
+
+	it("refuses partial, blocked and stale ready states and keeps failed missions visible", async () => {
+		const mission = makeMission();
+		for (const patch of [
+			{ status: "cancelled" as const },
+			{ sessionState: "running" },
+			{ surfaceSessionId: null },
+			{ question: { text: "Choose", options: [] } },
+			{ checksSummary: { status: "failed" as const } },
+		])
+			expect(canShipMission({ ...mission, tasks: [mission.tasks[0]!, { ...mission.tasks[1]!, ...patch }] })).toBe(
+				false,
+			);
+		expect(canShipMission({ ...mission, status: "failed" })).toBe(false);
+		const failed = { ...mission, status: "failed" as const, shipError: "Review the checkout conflict" };
+		const client = missionClient(failed);
+		const ac = new AbortController();
+		const missions = new MissionsStore(mission.profileId, client, ac.signal);
+		const view = new MissionControlView({ missions, signal: ac.signal });
+		missions.setAccess(true, false);
+		await vi.waitFor(() => expect(view.el.textContent).toContain(failed.shipError));
+		expect(view.el.querySelector("form")).toBeNull();
+		expect(view.el.querySelector("[data-act=mission-cancel]")).toBeNull();
+		view.setFilter("completed");
+		expect(view.el.querySelector(".mission-brief-card")).toBeNull();
+		view.setFilter("active");
+		missions.setAccess(true, true);
+		await vi.waitFor(() => expect(view.el.querySelector("[data-act=mission-cancel]")).not.toBeNull());
+		expect(view.el.querySelector("[data-act=mission-ship]")).toBeNull();
+		ac.abort();
+		expect(missions.store.listenerCount).toBe(0);
+	});
+
+	it("keeps a focused review draft across live updates and a refused post, then clears it on a receipt", async () => {
+		const mission = makeMission({ summaryOnly: true, boardNoteCount: 5 });
+		const client = missionClient(mission);
+		client.getMission.mockResolvedValue({
+			...mission,
+			summaryOnly: false,
+			boardNotes: Array.from({ length: 5 }, () => mission.boardNotes[0]!),
+		});
+		client.postMissionNote.mockRejectedValueOnce(new Error("Cannot post right now"));
+		const ac = new AbortController();
+		const missions = new MissionsStore(mission.profileId, client, ac.signal);
+		missions.setAccess(true, true);
+		const view = new MissionControlView({ missions, signal: ac.signal });
+		document.body.append(view.el);
+		const input = () => view.el.querySelector<HTMLInputElement>(".mission-note-input")!;
+		const submit = () =>
+			view.el.querySelector<HTMLFormElement>("form")!.dispatchEvent(new Event("submit", { cancelable: true }));
+		try {
+			await vi.waitFor(() => expect(input()).toBeTruthy());
+			view.el.querySelector<HTMLButtonElement>("[data-act=mission-more-notes]")!.click();
+			await vi.waitFor(() => expect(view.el.querySelectorAll(".mission-board-note")).toHaveLength(5));
+			input().value = "Verify total";
+			input().dispatchEvent(new Event("input"));
+			input().focus();
+			input().setSelectionRange(3, 5);
+			await missions.refresh();
+			expect(document.activeElement).toBe(input());
+			expect([input().selectionStart, input().selectionEnd]).toEqual([3, 5]);
+			submit();
+			await vi.waitFor(() => expect(view.el.textContent).toContain("Cannot post right now"));
+			expect(input().value).toBe("Verify total");
+			submit();
+			await vi.waitFor(() => expect(input().value).toBe(""));
+			expect(client.postMissionNote).toHaveBeenCalledTimes(2);
+			expect(view.el.textContent).not.toContain("Cannot post right now");
+		} finally {
+			ac.abort();
+			view.el.remove();
+		}
+	});
+
+	it("ignores late reads, suppresses duplicate approvals and waits for a merge result", async () => {
+		const mission = makeMission();
+		const client = missionClient(mission);
+		const ac = new AbortController();
+		const missions = new MissionsStore(mission.profileId, client, ac.signal);
+		missions.setAccess(true, true);
+		const view = new MissionControlView({ missions, signal: ac.signal });
+		await vi.waitFor(() => expect(missions.missions).toHaveLength(1));
+		let finishRead!: (value: SwarmMission[]) => void;
+		client.listMissions.mockImplementationOnce(
+			() =>
+				new Promise((resolve) => {
+					finishRead = resolve;
+				}),
+		);
+		const pending = missions.refresh();
+		await Promise.all([missions.ship(mission.id), missions.ship(mission.id)]);
+		expect(client.shipMission).toHaveBeenCalledTimes(1);
+		expect(view.el.textContent).toContain("Waiting for each merge");
+		expect(view.el.querySelector("[data-act=mission-ship]")).toBeNull();
+		client.listMissions.mockResolvedValue([{ ...mission, status: "shipping" }]);
+		finishRead([mission]);
+		await pending;
+		expect(missions.missions[0]?.status).toBe("shipping");
+		client.listMissions.mockResolvedValue([{ ...mission, shipError: "The merge did not land" }]);
+		await missions.refresh();
+		await vi.waitFor(() => expect(view.el.textContent).toContain("The merge did not land"));
+		expect(view.el.querySelector("[data-act=mission-ship]")).toBeTruthy();
+		missions.setAccess(false, false);
+		expect(missions.missions).toEqual([]);
+		ac.abort();
+	});
+
+	it("refuses a mission in another company even if the viewer belongs to both", async () => {
+		const mission = makeMission();
+		const client = missionClient(mission);
+		const ac = new AbortController();
+		const missions = new MissionsStore("33333333-3333-4333-8333-333333333333", client, ac.signal);
+		missions.setAccess(true, true);
+		await missions.load(mission.id);
+		expect(missions.entry(mission.id)?.mission).toBeUndefined();
+		expect(missions.entry(mission.id)?.error).toMatch(/unavailable/);
+		expect(missions.missions).toHaveLength(0);
+		await missions.ship(mission.id);
+		expect(client.shipMission).not.toHaveBeenCalled();
+		ac.abort();
 	});
 
 	it("parses and hashes the missions route and wraps mission RPCs", async () => {
