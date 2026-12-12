@@ -7,6 +7,7 @@ import {
 	type CloudCodexContextComposer,
 	type CloudCodexLightAsk,
 	type CloudCodexOpening,
+	type CloudCodexSubagentChannel,
 	type CloudCodexToolSessionResult,
 	runCloudCodexToolSession,
 } from "./cloud-codex-tool-session.ts";
@@ -151,6 +152,7 @@ export async function runCloudNativeRunToolSession(options: {
 	opening?: (signal: AbortSignal) => Promise<CloudCodexOpening>;
 	/** The memory compactor and closing (§7.1), as runCloudCodexToolSession takes them. */
 	compactor?: MemoryCompactChannel;
+	subagents?: CloudCodexSubagentChannel;
 	/** A voice call's lane, as runCloudCodexToolSession takes it. */
 	voice?: CloudVoiceChannel;
 	/** The picture lane, as runCloudCodexToolSession takes it. */
@@ -429,6 +431,7 @@ export async function runCloudNativeRunToolSession(options: {
 				...(options.composeContext ? { composeContext: options.composeContext } : {}),
 				...(options.opening ? { opening: options.opening } : {}),
 				...(options.compactor ? { compactor: options.compactor } : {}),
+				...(options.subagents ? { subagents: options.subagents } : {}),
 				...(options.voice ? { voice: options.voice } : {}),
 				...(options.pictures ? { pictures: options.pictures } : {}),
 				...(options.turnCorrection ? { turnCorrection: options.turnCorrection } : {}),

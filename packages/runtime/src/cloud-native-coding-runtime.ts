@@ -39,7 +39,7 @@ import {
 	openClaudeLoginWhenRenewed,
 	wipeClaudeLoginFolder,
 } from "./cloud-claude-worker.ts";
-import type { CloudChatGptPlanAuth } from "./cloud-codex-tool-session.ts";
+import type { CloudChatGptPlanAuth, CloudCodexSubagentChannel } from "./cloud-codex-tool-session.ts";
 import { type CloudCodingCommandGateway, cloudCodingCommandTools } from "./cloud-coding-command-tools.ts";
 import { CODING_INSPECT_IMAGE_SCHEMA } from "./cloud-coding-image-inspect.ts";
 import { CODING_MAKE_PICTURE_SCHEMA, createCodingPictureTool } from "./cloud-coding-picture-tool.ts";
@@ -110,7 +110,7 @@ import { SITE_NAME_RULE } from "./cloud-site-tools.ts";
 import {
 	type CloudSubagentExecutor,
 	CloudSubagentManager,
-	createGeminiSubagentExecutor,
+	createCloudSubagentExecutor,
 } from "./cloud-subagent-runner.ts";
 import { createCloudSubagentTools } from "./cloud-subagent-tools.ts";
 import { STUDIO_STAGE_ARTIFACT_SCHEMA } from "./cloud-surface-artifact-tool.ts";
@@ -1716,6 +1716,7 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 					throw new Error("CODING_CONTEXT_RECEIPT_UNCONFIRMED");
 			};
 		};
+		const codex: CloudCodexSubagentChannel = {};
 		const buildSubagents = (
 			operations: CloudNativeToolOperations,
 			guarded: CloudCodingCommandGateway,
@@ -1723,6 +1724,7 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 			surfaceTools: readonly CloudNativeTool[],
 			searchTools: readonly CloudNativeTool[],
 		) => {
+			if (isClaudeTurn && !context.subagentExecutor) return [];
 			const readOnly = [
 				...searchTools,
 				...surfaceTools.filter((tool) =>
@@ -1733,41 +1735,38 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 			];
 			const executor =
 				context.subagentExecutor ??
-				(context.gemini
-					? createGeminiSubagentExecutor({
-							companyId: initial.identity.companyId,
-							runId: binding.runId,
-							identity: initial.identity,
-							assertActive: assertContext,
-							recordContextView: codingContextRecorder(new Set(readOnly.map((tool) => tool.name)), []),
-							toolsForSubagent: (input) => [
-								...readOnly,
-								...(!preparedSurface
-									? [
-											codingSubagentFileTool(
-												{
-													identity: initial.identity,
-													scope,
-													operations,
-													gateway: guarded,
-													checkAuthority: (ctx) =>
-														observedCloudToolAuthority(
-															ctx.observation,
-															() => assertContext(ctx.signal),
-															ctx.signal,
-														),
-												},
-												input,
-											),
-										]
-									: []),
-								...(input.manager ? createCloudSubagentTools(input.manager, { allowEditor: false }) : []),
-							],
-							...context.gemini,
-							observability: context.observability,
-						})
-					: undefined);
-			if (!executor) return [];
+				createCloudSubagentExecutor({
+					companyId: initial.identity.companyId,
+					runId: binding.runId,
+					identity: initial.identity,
+					assertActive: assertContext,
+					recordContextView: codingContextRecorder(new Set(readOnly.map((tool) => tool.name)), []),
+					toolsForSubagent: (input) => [
+						...readOnly,
+						...(!preparedSurface
+							? [
+									codingSubagentFileTool(
+										{
+											identity: initial.identity,
+											scope,
+											operations,
+											gateway: guarded,
+											checkAuthority: (ctx) =>
+												observedCloudToolAuthority(
+													ctx.observation,
+													() => assertContext(ctx.signal),
+													ctx.signal,
+												),
+										},
+										input,
+									),
+								]
+							: []),
+						...(input.manager ? createCloudSubagentTools(input.manager, { allowEditor: false }) : []),
+					],
+					...(isGeminiTurn && context.gemini ? context.gemini : { codex }),
+					observability: context.observability,
+				});
 			subagentManager = new CloudSubagentManager({
 				executor,
 				signal: activeSignal,
@@ -2203,7 +2202,7 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 				identityRoot,
 				isolation: this.#isolation,
 				...(this.#chatGptPlanAuth ? { chatGptPlanAuth: this.#chatGptPlanAuth } : {}),
-				...(isGeminiTurn && context.gemini ? { gemini: context.gemini } : {}),
+				...(isGeminiTurn && context.gemini ? { gemini: context.gemini } : { subagents: codex }),
 				...(pictures && attachPicturesToCodex ? { pictures } : {}),
 				...(context.voice ? { voice: context.voice } : {}),
 				prompt: effectivePrompt,

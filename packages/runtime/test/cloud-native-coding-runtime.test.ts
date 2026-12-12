@@ -58,6 +58,8 @@ afterEach(() => {
 	vi.useRealTimers();
 });
 
+const subagentTools = ["subagent_spawn", "subagent_wait", "subagent_status", "subagent_cancel"];
+
 function fixture() {
 	const { binding, authority: base } = nativeToolAuthorityFixture();
 	const authority = { ...base, identity: { ...base.identity, sessionId: null as string | null } };
@@ -353,6 +355,7 @@ describe("the coding composition of a native turn", () => {
 					"coding_subworktree_diff",
 					"coding_subworktree_merge",
 					"coding_subworktree_cleanup",
+					...subagentTools,
 				]);
 				expect(options.prompt).toContain("Bounded parent context");
 				expect(options.prompt).toContain("Fix the delay after send");
@@ -1934,6 +1937,7 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 			"coding_subworktree_diff",
 			"coding_subworktree_merge",
 			"coding_subworktree_cleanup",
+			...subagentTools,
 		]);
 		expect(finishDescription).toContain("staged on the session branch for founder Preview and approval");
 		expect(finishDescription).not.toContain("lands into");
@@ -2216,6 +2220,7 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 			"coding_subworktree_diff",
 			"coding_subworktree_merge",
 			"coding_subworktree_cleanup",
+			...subagentTools,
 		]);
 		expect(prompt).toContain("Images the member attached (open each with coding_view_attachment");
 		expect(prompt).toContain(`- clientInputId ${clientInputId}, sha256 ${sha} (image/png)`);
@@ -2581,6 +2586,7 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 				"coding_subworktree_diff",
 				"coding_subworktree_merge",
 				"coding_subworktree_cleanup",
+				...subagentTools,
 			]);
 			expect(fw.files.has(`${worktree}/assets/hero.png`)).toBe(true);
 			expect(capturedInstructions).toContain("Use make_picture to generate bespoke PNG imagery");
@@ -4059,6 +4065,7 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 						"stage_surface_ops_action",
 						"coding_finish",
 						"coding_ask",
+						...subagentTools,
 					]);
 					const opsTool = adapters.tools.find((tool) => tool.name === "stage_surface_ops_action")!;
 					await opsTool.execute(

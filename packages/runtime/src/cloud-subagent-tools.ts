@@ -1,9 +1,11 @@
 import { type JsonValue, UUID_ANY_CASE_PATTERN as UUID } from "@qorpera/contracts";
+import { cloudCommandFits } from "./cloud-command-page-fit.ts";
 import { type CloudNativeTool, CloudToolArgumentRefusal } from "./cloud-native-tool-boundary.ts";
 import type { CloudRuntimeToolOperation } from "./cloud-runtime-observability.ts";
 import {
 	type CloudSubagentRole,
 	type CloudSubagentScope,
+	type CloudSubagentSnapshot,
 	type CloudSubagentTaskSpec,
 	MAX_SPAWN_BATCH,
 	MAX_SUBAGENT_DEPTH,
@@ -103,6 +105,57 @@ function parseTaskSpec(raw: unknown, allowEditor: boolean): CloudSubagentTaskSpe
 		...(worktreePath ? { worktreePath } : {}),
 		...(timeoutMs !== undefined ? { timeoutMs } : {}),
 	};
+}
+
+function reportsForParent(subagents: readonly CloudSubagentSnapshot[], page = 1): JsonValue[] {
+	if (cloudCommandFits({ subagents, reserve: " ".repeat(512) })) {
+		if (page !== 1) throw new CloudToolArgumentRefusal("No such report page");
+		return subagents.map((report) => ({
+			...report,
+			claimedPaths: [...report.claimedPaths],
+			changedPaths: [...report.changedPaths],
+			findings: [...report.findings],
+		}));
+	}
+	if (subagents.length > 1) {
+		for (const length of [512, 128, 48, 0]) {
+			const summaries = subagents.map(({ subagentId, role, status, title, summary, durationMs }) => ({
+				subagentId,
+				role,
+				status,
+				title,
+				summary: summary?.slice(0, length) ?? null,
+				durationMs,
+				more: "Call subagent_status with this subagentId for the full report.",
+			}));
+			if (cloudCommandFits({ subagents: summaries, reserve: " ".repeat(512) })) return summaries;
+		}
+		throw new CloudToolArgumentRefusal("Ask for a single subagentId");
+	}
+	const { summary, findings, changedPaths, claimedPaths, ...details } = subagents[0];
+	const empty = () => ({
+		...details,
+		summary: "",
+		findings: [] as string[],
+		changedPaths: [] as string[],
+		claimedPaths: [] as string[],
+	});
+	const pages = [empty()];
+	const append = (key: "summary" | "findings" | "changedPaths" | "claimedPaths", item: string): void => {
+		const current = pages[pages.length - 1];
+		const next = key === "summary" ? current.summary + item : [...current[key], item];
+		if (cloudCommandFits({ subagents: [{ ...current, [key]: next }], reserve: " ".repeat(512) })) {
+			Object.assign(current, { [key]: next });
+		} else {
+			pages.push({ ...empty(), [key]: key === "summary" ? item : [item] });
+		}
+	};
+	for (const part of summary?.match(/[\s\S]{1,2048}/gu) ?? []) append("summary", part);
+	for (const item of findings) append("findings", item);
+	for (const item of changedPaths) append("changedPaths", item);
+	for (const item of claimedPaths) append("claimedPaths", item);
+	if (page > pages.length) throw new CloudToolArgumentRefusal("No such report page");
+	return [{ ...pages[page - 1], page, nextPage: page < pages.length ? page + 1 : null }];
 }
 
 export function createCloudSubagentTools(
@@ -209,7 +262,7 @@ export function createCloudSubagentTools(
 				value: {
 					schema: "qorpera.subagent-spawn/v1",
 					waited: parsed.wait,
-					subagents: subagents as unknown as JsonValue,
+					subagents: reportsForParent(subagents),
 				},
 			};
 		},
@@ -278,7 +331,7 @@ export function createCloudSubagentTools(
 				kind: "json",
 				value: {
 					schema: "qorpera.subagent-wait/v1",
-					subagents: subagents as unknown as JsonValue,
+					subagents: reportsForParent(subagents),
 				},
 			};
 		},
@@ -288,32 +341,44 @@ export function createCloudSubagentTools(
 		name: "subagent_status" satisfies CloudRuntimeToolOperation,
 		source: "runtime",
 		parallelRead: true,
-		description: "List your direct subagents and their reports, or pass one subagentId for a specific report.",
+		description:
+			"List direct subagents or read one subagentId. For large reports, pass nextPage back as page with that ID and combine the parts in order.",
 		inputSchema: {
 			type: "object",
 			additionalProperties: false,
 			properties: {
 				subagentId: { type: "string", pattern: UUID.source },
+				page: { type: "integer", minimum: 1 },
 			},
 		},
 		parseArguments(value): Record<string, JsonValue> {
 			if (!isRecord(value)) throw new CloudToolArgumentRefusal("subagent_status arguments must be an object");
-			if (Object.keys(value).some((key) => key !== "subagentId")) {
-				throw new CloudToolArgumentRefusal("subagent_status accepts only subagentId");
+			if (Object.keys(value).some((key) => key !== "subagentId" && key !== "page")) {
+				throw new CloudToolArgumentRefusal("subagent_status accepts only subagentId and page");
 			}
 			if (value.subagentId !== undefined && (typeof value.subagentId !== "string" || !UUID.test(value.subagentId))) {
 				throw new CloudToolArgumentRefusal("subagentId must be a UUID");
 			}
-			return value.subagentId !== undefined ? { subagentId: value.subagentId } : {};
+			if (
+				value.page !== undefined &&
+				(value.subagentId === undefined ||
+					typeof value.page !== "number" ||
+					!Number.isSafeInteger(value.page) ||
+					value.page < 1)
+			)
+				throw new CloudToolArgumentRefusal("A page requires a subagentId and a positive page number");
+			return value.subagentId !== undefined
+				? { subagentId: value.subagentId, ...(value.page ? { page: value.page } : {}) }
+				: {};
 		},
 		async execute(value) {
-			const parsed = statusTool.parseArguments(value) as { subagentId?: string };
+			const parsed = statusTool.parseArguments(value) as { subagentId?: string; page?: number };
 			const subagents = manager.status(parsed.subagentId);
 			return {
 				kind: "json",
 				value: {
 					schema: "qorpera.subagent-status/v1",
-					subagents: subagents as unknown as JsonValue,
+					subagents: reportsForParent(subagents, parsed.page),
 				},
 			};
 		},
@@ -348,7 +413,7 @@ export function createCloudSubagentTools(
 				kind: "json",
 				value: {
 					schema: "qorpera.subagent-cancel/v1",
-					subagent: subagent as unknown as JsonValue,
+					subagent: reportsForParent([subagent])[0],
 				},
 			};
 		},

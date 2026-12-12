@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import type { JsonValue } from "@qorpera/contracts";
 import { withAbortScopes } from "./abort-scope.ts";
+import type { CloudCodexSubagentChannel } from "./cloud-codex-tool-session.ts";
 import {
 	type GeminiRunMeter,
 	type GeminiToolSessionUsage,
@@ -545,12 +546,16 @@ const SUBAGENT_REPORT_SCHEMA: { [key: string]: JsonValue } = {
 	},
 };
 
-export interface GeminiSubagentExecutorOptions {
+interface SubagentExecutorOptions {
 	readonly companyId: string;
 	readonly runId: string;
 	readonly identity?: CloudNativeToolIdentity;
 	readonly assertActive: (signal: AbortSignal) => Promise<void>;
 	readonly toolsForSubagent: (input: CloudSubagentExecutionInput) => readonly CloudNativeTool[];
+	readonly observability?: CloudRuntimeObservability;
+}
+
+interface GeminiSubagentOptions {
 	readonly model: CloudRuntimeGeminiModel;
 	readonly effort?: CloudRuntimeGeminiEffort;
 	readonly apiKey: string;
@@ -562,10 +567,11 @@ export interface GeminiSubagentExecutorOptions {
 	readonly initialSpendMicrodollars: number;
 	readonly monthlyCapCents: number | null;
 	readonly onUsage?: (usage: GeminiToolSessionUsage, signal: AbortSignal) => Promise<GeminiUsageReceipt | undefined>;
-	readonly observability?: CloudRuntimeObservability;
 }
 
-export function createGeminiSubagentExecutor(options: GeminiSubagentExecutorOptions): CloudSubagentExecutor {
+export function createCloudSubagentExecutor(
+	options: SubagentExecutorOptions & (GeminiSubagentOptions | { codex: CloudCodexSubagentChannel }),
+): CloudSubagentExecutor {
 	return async (input) => {
 		let reported: CloudSubagentExecutionResult | undefined;
 		const reportTool: CloudNativeTool = {
@@ -579,6 +585,11 @@ export function createGeminiSubagentExecutor(options: GeminiSubagentExecutorOpti
 					throw new CloudToolArgumentRefusal("report_work arguments must be an object");
 				}
 				const rec = value as Record<string, unknown>;
+				if (
+					Object.keys(rec).some((key) => !["summary", "status", "changedPaths", "findings"].includes(key)) ||
+					(rec.status !== undefined && rec.status !== "succeeded" && rec.status !== "failed")
+				)
+					throw new CloudToolArgumentRefusal("Invalid report_work fields or status");
 				const summary = typeof rec.summary === "string" ? rec.summary.trim() : "";
 				if (!summary || summary.length > 8000) {
 					throw new CloudToolArgumentRefusal("summary must be 1 to 8000 characters");
@@ -605,6 +616,7 @@ export function createGeminiSubagentExecutor(options: GeminiSubagentExecutorOpti
 					changedPaths: string[];
 					status: "succeeded" | "failed";
 				};
+				if (reported) throw new CloudToolRefusal("Subagent already reported");
 				reported = {
 					summary: parsed.summary,
 					findings: parsed.findings,
@@ -642,9 +654,22 @@ export function createGeminiSubagentExecutor(options: GeminiSubagentExecutorOpti
 			"",
 			input.task.prompt,
 		].join("\n");
+		const runtimeInstructions = `${roleGuidance[input.task.role]} Always finish by calling report_work with your final summary.`;
 		let usageTotal = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
 		try {
 			await withAbortScopes([input.signal], async (sessionSignal) => {
+				if ("codex" in options) {
+					const execute = options.codex.execute;
+					if (!execute) throw new Error("Codex subagent session is unavailable");
+					await options.assertActive(sessionSignal);
+					usageTotal = await execute({
+						boundary,
+						prompt: contextLines,
+						runtimeInstructions,
+						signal: sessionSignal,
+					});
+					return;
+				}
 				await runCloudGeminiToolSession({
 					boundary,
 					model: options.model,
@@ -666,7 +691,7 @@ export function createGeminiSubagentExecutor(options: GeminiSubagentExecutorOpti
 						};
 					},
 					prompt: contextLines,
-					runtimeInstructions: `${roleGuidance[input.task.role]} Always finish by calling report_work with your final summary.`,
+					runtimeInstructions,
 					beforeModelStart: options.assertActive,
 					recordContextView: options.recordContextView,
 					turnCorrection: async () =>

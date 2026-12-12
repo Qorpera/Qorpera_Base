@@ -66,6 +66,7 @@ import {
 	type CloudChatGptPlanAuth,
 	type CloudCodexContextComposer,
 	type CloudCodexOpening,
+	type CloudCodexSubagentChannel,
 	disposeCloudCodexSpares,
 	prefetchCloudCodexArtifact,
 	prepareCloudCodexSpare,
@@ -226,7 +227,7 @@ import {
 	composeCloudAgentSkills,
 	unavailableCloudAgentSkills,
 } from "./cloud-skill-tools.ts";
-import { CloudSubagentManager, createGeminiSubagentExecutor } from "./cloud-subagent-runner.ts";
+import { CloudSubagentManager, createCloudSubagentExecutor } from "./cloud-subagent-runner.ts";
 import { createCloudSubagentTools } from "./cloud-subagent-tools.ts";
 import { buildInboxOpsMailTools, type SurfaceInboxMailToolsPort } from "./cloud-surface-coding-tools.ts";
 import {
@@ -1491,6 +1492,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 				stage = "native-tools";
 				let workerReported = false;
 				const geminiSession = await this.#createGeminiSessionOptions(binding, context.gemini, geminiKeyRequest);
+				const codex: CloudCodexSubagentChannel = {};
 				pictureLane = await this.#pictureLane({
 					binding,
 					identity: context.identity,
@@ -1511,7 +1513,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 					serviceTier,
 					controlPlane: this.#control,
 					prefetchedRun,
-					...(geminiSession ? { gemini: geminiSession } : {}),
+					...(geminiSession ? { gemini: geminiSession } : { subagents: codex }),
 					beginExecution: async (specification, requestSignal) => {
 						admitted = await this.#admitExecution(binding, context.identity, specification, requestSignal);
 					},
@@ -2070,7 +2072,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 									}),
 								);
 							}
-							if (geminiSession && !reviewing) {
+							if (!reviewing && !work.isWorker) {
 								const readOnlyNames = new Set([
 									"company_read",
 									"company_list",
@@ -2082,7 +2084,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 								]);
 								const readOnlyTools = runTools.filter((t) => readOnlyNames.has(t.name));
 								runSubagentManager = new CloudSubagentManager({
-									executor: createGeminiSubagentExecutor({
+									executor: createCloudSubagentExecutor({
 										companyId: identity.companyId,
 										runId: binding.runId,
 										identity,
@@ -2098,7 +2100,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 													})
 												: []),
 										],
-										...geminiSession,
+										...(geminiSession ?? { codex }),
 										observability,
 									}),
 									signal: run.signal,
@@ -2779,6 +2781,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 		});
 		const isGeminiRun = context.gemini !== undefined;
 		const geminiSession = await this.#createGeminiSessionOptions(binding, context.gemini, geminiKeyRequest);
+		const codex: CloudCodexSubagentChannel = {};
 
 		const studioVoice =
 			!isGeminiRun && !(await hasChatGptPlanDirectory(identityRoot)) ? new CloudVoiceChannel() : undefined;
@@ -2960,7 +2963,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 					binding,
 					serviceTier,
 					controlPlane: this.#control,
-					...(geminiSession ? { gemini: geminiSession } : {}),
+					...(geminiSession ? { gemini: geminiSession } : { subagents: codex }),
 					...(studioVoice ? { voice: studioVoice } : {}),
 					...(studioPictureLane?.channel && studioPictureLane.attachToCodex
 						? { pictures: studioPictureLane.channel }
@@ -3196,7 +3199,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 									...dataTools,
 									...missionBoardTools,
 								];
-								if (geminiSession && !turnReq.input.isInternal) {
+								if (!turnReq.input.isInternal) {
 									const subReadOnly = baseTools.filter(
 										(t) =>
 											t.name === "company_read" ||
@@ -3208,7 +3211,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 									);
 									surfaceSubagentManager?.dispose();
 									surfaceSubagentManager = new CloudSubagentManager({
-										executor: createGeminiSubagentExecutor({
+										executor: createCloudSubagentExecutor({
 											companyId: runIdentity.companyId,
 											runId: binding.runId,
 											identity: runIdentity,
@@ -3224,7 +3227,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 														})
 													: []),
 											],
-											...geminiSession,
+											...(geminiSession ?? { codex }),
 											observability,
 										}),
 										signal: turnReq.signal,

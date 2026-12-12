@@ -18,7 +18,7 @@ import {
 	runCloudGeminiToolSession,
 } from "../src/cloud-gemini-tool-session.ts";
 import { type CloudNativeTool, CloudNativeToolBoundary } from "../src/cloud-native-tool-boundary.ts";
-import { CloudSubagentManager, createGeminiSubagentExecutor } from "../src/cloud-subagent-runner.ts";
+import { CloudSubagentManager, createCloudSubagentExecutor } from "../src/cloud-subagent-runner.ts";
 import { createCloudSubagentTools } from "../src/cloud-subagent-tools.ts";
 
 describe("coding subagent workspace", () => {
@@ -161,7 +161,7 @@ describe("Gemini delegation and spend", () => {
 		};
 		const manager = new CloudSubagentManager({
 			signal: controller.signal,
-			executor: createGeminiSubagentExecutor({
+			executor: createCloudSubagentExecutor({
 				...session,
 				companyId,
 				runId,
@@ -202,5 +202,56 @@ describe("Gemini delegation and spend", () => {
 		meter.confirm({ monthlyCapCents: 100, monthSpendMicrodollars: 1_000_000, capReached: true }, meter.usage);
 		meter.confirm({ monthlyCapCents: 100, monthSpendMicrodollars: 10, capReached: false }, early);
 		expect(() => meter.assertWithinCap()).toThrow(GeminiCapReachedError);
+	});
+});
+
+describe("subagent report sizes", () => {
+	it("retains every child ID and returns complete, parseable pages for the largest reports", async () => {
+		const signal = new AbortController().signal;
+		const summary = "😀<>&".repeat(1600);
+		const findings = Array.from({ length: 32 }, (_, i) => `${i}${"<".repeat(490)}`);
+		const changedPaths = Array.from({ length: 64 }, (_, i) => `src/${i}${"ø".repeat(290)}`);
+		const manager = new CloudSubagentManager({ signal, executor: async () => ({ summary, findings, changedPaths }) });
+		const boundary = new CloudNativeToolBoundary({
+			signal,
+			companyId: randomUUID(),
+			runId: randomUUID(),
+			assertActive: async () => undefined,
+			tools: createCloudSubagentTools(manager),
+		});
+		const call = async (name: string, args: Record<string, unknown>) => {
+			const result = await boundary.invoke(randomUUID(), "qorpera", name, args);
+			const envelope = JSON.parse(result.contentItems[0].text);
+			expect(envelope.status).toBe("ok");
+			expect(envelope.content.truncated).toBe(false);
+			return JSON.parse(envelope.content.text).subagents;
+		};
+		try {
+			const tasks = Array.from({ length: 6 }, (_, i) => ({ title: `Review ${i}`, prompt: "Find defects" }));
+			const reports = await call("subagent_spawn", { tasks });
+			expect(reports).toHaveLength(6);
+			for (const report of reports)
+				expect(report).toMatchObject({
+					status: "succeeded",
+					subagentId: expect.any(String),
+					more: expect.any(String),
+				});
+			const pages = [];
+			let page: number | null = 1;
+			while (page !== null) {
+				const [part] = await call("subagent_status", { subagentId: reports[0].subagentId, page });
+				expect(part.page).toBe(page);
+				pages.push(part);
+				page = part.nextPage;
+				expect(pages.length).toBeLessThan(30);
+			}
+			expect(pages.length).toBeGreaterThan(1);
+			expect(pages.map((part) => part.summary).join("")).toBe(summary);
+			expect(pages.flatMap((part) => part.findings)).toEqual(findings);
+			expect(pages.flatMap((part) => part.changedPaths)).toEqual(changedPaths);
+		} finally {
+			boundary.close();
+			manager.dispose();
+		}
 	});
 });

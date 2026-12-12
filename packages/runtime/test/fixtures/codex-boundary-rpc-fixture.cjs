@@ -347,7 +347,72 @@ if (mode === "descendant") {
 	spawn(process.execPath, ["-e", `process.on('SIGTERM',()=>{});setTimeout(()=>require('node:fs').writeFileSync(${JSON.stringify(evidencePath)},'UNEXPECTED_DESCENDANT_EFFECT'),1500);setTimeout(()=>{},10000);`], { stdio: "ignore" });
 }
 
+const delegated = { threads: [], turns: [], releases: [], stopped: [], denied: null };
+const subagentCall = (at, tool, args) => {
+	const id = `${at.threadId}:${tool}`;
+	write({ id, method: "item/tool/call", params: { ...at, callId: id, namespace: "qorpera", tool, arguments: args } });
+};
+async function delegate(message) {
+	if (message.method === "thread/start") {
+		const id = `child_${delegated.threads.push(message.params)}`;
+		await fence([], { threadId: id, turnId: "", purpose: "prewarm" });
+		write({ id: message.id, result: { thread: { id } } });
+		return;
+	}
+	if (message.method === "turn/start") {
+		const at = { threadId: message.params.threadId, turnId: "turn_" + message.params.threadId };
+		delegated.turns.push(message.params);
+		write({ id: message.id, result: { turn: { id: at.turnId } } });
+		write({ method: "turn/started", params: { threadId: at.threadId, turn: { id: at.turnId } } });
+		await compose(at);
+		await fence([], at);
+		tokenUpdate(usage(correctionUsage.first, correctionUsage.first), at);
+		if (mode === "subagent-mixed") {
+			await fence([{ callId: "delegation", kind: "function_call_output", output: "parent output" }], at);
+			return;
+		}
+		if (mode === "subagent-missing") {
+			write({ method: "turn/completed", params: { threadId: at.threadId, turn: { id: at.turnId, status: "completed", error: null } } });
+			return;
+		}
+		if (at.threadId === "child_1") subagentCall(at, "coding_finish", {});
+		else if (at.threadId === "child_2") subagentCall(at, "subagent_spawn", { title: "Verify", prompt: "Check the count" });
+		else subagentCall(at, "company_list", {});
+		return;
+	}
+	if (message.method === "turn/interrupt") {
+		delegated.stopped.push(message.params.threadId);
+		write({ id: message.id, result: {} });
+		write({ method: "turn/completed", params: { threadId: message.params.threadId, turn: { id: message.params.turnId, status: "interrupted", error: null } } });
+		return;
+	}
+	if (message.id === "delegation") {
+		outputOf(message);
+		delegated.parent = await fence(answered);
+		writeFileSync(evidencePath, JSON.stringify(delegated));
+		done();
+		return;
+	}
+	const [id, tool] = message.id.split(":");
+	if (message.error) {
+		delegated.lateRefused = message.error.code;
+		return;
+	}
+	if (tool === "report_work") return;
+	const at = { threadId: id, turnId: "turn_" + id };
+	const output = message.result.contentItems[0].text;
+	if (tool === "coding_finish") delegated.denied = JSON.parse(output);
+	const released = await fence([{ callId: message.id, kind: "function_call_output", output }], at);
+	delegated.releases.push(released);
+	if (tool === "coding_finish") subagentCall(at, "company_list", {});
+	else subagentCall(at, "report_work", { summary: "Report from " + id });
+}
+
 async function handle(message) {
+	if (mode.startsWith("subagent-") && threadParameters && (message.method === "thread/start" ||
+		message.params?.threadId?.startsWith("child_") || typeof message.id === "string")) {
+		return delegate(message);
+	}
 	if (message.method === "initialize") {
 		// Warm conversations: tests count started processes (spares included).
 		if (evidencePath) appendFileSync(`${evidencePath}.starts`, `${process.pid}\n`);
@@ -744,6 +809,13 @@ async function handle(message) {
 			...(mode === "wrong-fence-turn" ? { turnId: "other_turn" } : {}),
 		});
 		if (mode === "turn-stalled") return;
+		if (mode.startsWith("subagent-")) {
+			write(call("delegation", "subagent_spawn", {
+				tasks: [{ title: "Read", prompt: "Count entries" }, ...(mode === "subagent-nested" || mode === "subagent-cancel"
+					? [{ title: "Inspect", prompt: "Review" }] : [])],
+			}));
+			return;
+		}
 		if (mode === "web-search") {
 			const search = (method, id, at, query) => write({ method, params: { ...at, item: { type: "webSearch", id, query, action: query ? { type: "search", query } : null } } });
 			search("item/started", "ws_call", { threadId, turnId }, "");
