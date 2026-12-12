@@ -20,6 +20,7 @@ import {
 	type SiteViewHost,
 	shownAddress,
 } from "../src/app/views/site-view.ts";
+import { publicSiteMount } from "../src/app/views/surface-public-site.ts";
 import { type Cloud, CloudRpcError } from "../src/cloud/client.ts";
 import { type CompanySite, createWebSites, parseSiteMemberPass, type SiteMemberPass } from "../src/cloud/sites.ts";
 import { setLanguagePreference } from "../src/ui/preferences.ts";
@@ -654,6 +655,65 @@ describe("the site door", () => {
 			.filter((line) => !line.startsWith("#"))
 			.map((line) => line.trim());
 	};
+
+	it("keeps the public viewer script-free and separate from the member pass door", () => {
+		const viewer = rule("/site-live/*");
+		expect(viewer).toContain("X-Frame-Options: SAMEORIGIN");
+		expect(viewer).toContain(
+			"Content-Security-Policy: default-src 'none'; frame-src https:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'",
+		);
+		expect(viewer).not.toContain("! Referrer-Policy");
+		const page = readFileSync(resolve(root, "public/site-live/index.html"), "utf8");
+		expect(page).not.toMatch(/<(script|form|iframe)\b/i);
+		const mount = publicSiteMount("https://qorpera.com/SummerSale");
+		document.body.append(mount.el);
+		const frame = mount.el.querySelector("iframe")!;
+		expect(frame.getAttribute("src")).toBe("./site-live/");
+		expect(frame.getAttribute("referrerpolicy")).toBe("no-referrer");
+		const doc = new DOMParser().parseFromString(page, "text/html");
+		vi.spyOn(frame, "contentDocument", "get").mockReturnValue(doc);
+		frame.dispatchEvent(new Event("load"));
+		const site = doc.querySelector("iframe")!;
+		expect(site.getAttribute("src")).toBe("https://qorpera.com/SummerSale");
+		expect(site.getAttribute("sandbox")).toBe("allow-scripts");
+		expect(site.hasAttribute("credentialless")).toBe(true);
+		expect(site.referrerPolicy).toBe("no-referrer");
+		expect(doc.querySelector("form, input, script")).toBeNull();
+		mount.park?.();
+		expect(mount.el.querySelector("iframe")).toBeNull();
+		mount.activate?.();
+		expect(mount.el.querySelector("iframe")?.getAttribute("src")).toBe("./site-live/");
+		mount.dispose();
+		expect(mount.el.querySelector("iframe")).toBeNull();
+	});
+
+	it("can retry a missing public viewer without navigating the app", () => {
+		const mount = publicSiteMount("https://shop.example.com");
+		document.body.append(mount.el);
+		const first = mount.el.querySelector("iframe")!;
+		first.dispatchEvent(new Event("load"));
+		expect(first.isConnected).toBe(false);
+		mount.el.querySelector("button")!.click();
+		const replacement = mount.el.querySelector("iframe")!;
+		expect(replacement.getAttribute("src")).toBe("./site-live/");
+		first.dispatchEvent(new Event("load"));
+		expect(replacement.isConnected).toBe(true);
+		mount.dispose();
+	});
+
+	it.each([
+		"http://shop.example.com",
+		"https://username:secret@shop.example.com",
+		"https://shop.example.com/?session=private",
+		"https://app.qorpera.com",
+		"https://api.qorpera.com",
+		"https://127.0.0.1",
+		"https://shop.localhost",
+	])("does not frame %s as a public website", (url) => {
+		const mount = publicSiteMount(url);
+		expect(mount.el.querySelector("iframe")).toBeNull();
+		mount.dispose();
+	});
 
 	it("alone sends this site's origin, posts only to a site's pass path, runs only its own script and is framed only here", () => {
 		const door = rule("/site-door/*");
