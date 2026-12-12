@@ -28,7 +28,11 @@ declare
 	v_claimed jsonb;
 	v_lease uuid;
 	v_board jsonb;
+	v_cursor uuid;
+	v_latest uuid;
 	v_cross jsonb;
+	v_cross_lease uuid;
+	v_member_handoff jsonb;
 	v_shipped jsonb;
 	v_cancel_m jsonb;
 	v_errcode text;
@@ -139,6 +143,29 @@ begin
 		'blackboard stores and filters notes by topic'
 	);
 
+	for i in 1..6 loop
+		v_latest := (public.qorpera_native_mission_post_note(
+			v_company, v_mission_id, 'schema', repeat('<', 3999) || i::text
+		) #>> '{note,id}')::uuid;
+	end loop;
+	v_board := public.qorpera_native_mission_read_board(v_company, v_mission_id, 'schema', 200);
+	v_cursor := (v_board ->> 'nextBeforeNoteId')::uuid;
+	perform pg_temp.sp3_assert(v_cursor = v_latest and jsonb_array_length(v_board -> 'notes') = 1
+		and v_board #>> '{notes,0,body}' = repeat('<', 3999) || '6',
+		'board returns a complete latest note and a cursor within the escaped result budget');
+	perform public.qorpera_native_mission_post_note(v_company, v_mission_id, 'schema', 'newer');
+	v_board := public.qorpera_native_mission_read_board(v_company, v_mission_id, 'schema', 200, v_cursor);
+	perform pg_temp.sp3_assert(v_board #>> '{notes,0,body}' = repeat('<', 3999) || '5'
+		and jsonb_array_length(v_board -> 'notes') = 1,
+		'cursor keeps paging past concurrent posts without duplication');
+	v_board := public.qorpera_native_mission_read_board(v_company, v_mission_id, 'contracts', 1);
+	perform pg_temp.sp3_assert(v_board ->> 'nextBeforeNoteId' is null, 'a topic with no older messages has no cursor');
+	v_mission := public.qorpera_native_mission_inspect(v_company, v_mission_id) -> 'mission';
+	perform pg_temp.sp3_assert((v_mission ->> 'boardNoteCount')::int = 9 and v_mission -> 'boardNotes' = '[]'::jsonb
+		and (public.qorpera_native_mission_inspect(v_company) #>> '{missions,0,taskCount}')::int = 3
+		and not (public.qorpera_native_mission_inspect(v_company) #> '{missions,0}' ? 'tasks'),
+		'agent receipts omit large shared notes and mission lists do not inline entire DAGs');
+
 	v_cross := public.qorpera_native_spawn_cross_surface_session(
 		v_company, v_api_surface, 'customer-web', 'Sync brand theme', 'Brand sync', v_mission_id, null, array['src/theme.css'], 'none'
 	);
@@ -152,6 +179,9 @@ begin
 	select (elem ->> 'leaseToken')::uuid into strict v_lease
 	from jsonb_array_elements(v_claimed -> 'sessions') elem
 	where (elem ->> 'sessionId')::uuid = v_api_sess;
+	select (elem ->> 'leaseToken')::uuid into strict v_cross_lease
+	from jsonb_array_elements(v_claimed -> 'sessions') elem
+	where elem ->> 'sessionId' = v_cross ->> 'sessionId';
 	perform public.qorpera_record_surface_change(
 		v_api_sess, 'api checkout', 'Implement checkout', 'git_range', repeat('a', 40), repeat('b', 40),
 		'{}'::uuid[], array['src/api/checkout.ts']
@@ -203,6 +233,16 @@ begin
 		v_docs_sess, 'ready', 'Docs ready.', null, array['src/pages/faq.tsx'], null, v_lease
 	);
 	v_mission := (public.qorpera_native_mission_inspect(v_company, v_mission_id) -> 'mission');
+	perform pg_temp.sp3_assert(
+		v_mission ->> 'status' = 'active' and jsonb_array_length(v_mission -> 'tasks') = 4
+		and exists (select 1 from jsonb_array_elements(v_mission -> 'tasks') t
+			where t ->> 'surfaceSessionId' = v_cross ->> 'sessionId' and t ->> 'status' = 'running'),
+		'a linked handoff keeps the mission open even after the initial DAG is ready'
+	);
+	perform public.qorpera_surface_complete_session_turn(
+		(v_cross ->> 'sessionId')::uuid, 'ready', 'Brand sync complete.', null, array['src/theme.css'], null, v_cross_lease
+	);
+	v_mission := public.qorpera_native_mission_inspect(v_company, v_mission_id) -> 'mission';
 	perform pg_temp.sp3_assert(v_mission ->> 'status' = 'ready', 'mission transitions to ready once all tasks are ready');
 	reset role;
 
@@ -282,13 +322,17 @@ begin
 	v_ordered := v_shipped -> 'shipSummary' -> 'orderedTasks';
 	perform pg_temp.sp3_assert(
 		v_shipped ->> 'status' = 'completed'
-		and jsonb_array_length(v_ordered) = 3
+		and jsonb_array_length(v_ordered) = 4
 		and (v_ordered -> 0 ->> 'taskKey') = 'api',
 		'ship_mission ships tasks in topological order with api first and marks mission completed'
 	);
 	perform pg_temp.sp3_assert(
 		jsonb_array_length(public.qorpera_list_missions(v_company, 10)) = 1
-		and (public.qorpera_get_mission(v_mission_id) ->> 'id')::uuid = v_mission_id,
+		and (public.qorpera_get_mission(v_mission_id) ->> 'id')::uuid = v_mission_id
+		and jsonb_array_length(public.qorpera_list_missions(v_company) #> '{0,boardNotes}') = 4
+		and public.qorpera_list_missions(v_company) #>> '{0,tasks,0,prompt}' is null
+		and jsonb_array_length(public.qorpera_get_mission(v_mission_id) -> 'boardNotes') = 10
+		and public.qorpera_get_mission(v_mission_id) #>> '{tasks,0,prompt}' = 'Implement /api/checkout endpoint',
 		'member list_missions and get_mission return mission details'
 	);
 	reset role;
@@ -308,10 +352,28 @@ begin
 
 	perform pg_temp.sp3_as(v_owner);
 	set local role authenticated;
+	v_errcode := null;
+	begin
+		perform public.qorpera_post_mission_note(v_mission_id, 'review', 'Late write.');
+	exception when others then
+		v_errcode := sqlstate;
+	end;
+	perform pg_temp.sp3_assert(v_errcode = '55000', 'shipped boards cannot be edited');
+	v_member_handoff := public.qorpera_spawn_cross_surface_session(
+		v_api_surface, 'customer-web', 'Member follow-up', 'Member handoff',
+		jsonb_build_object('sessionId', v_cancel_m #>> '{tasks,0,surfaceSessionId}')
+	);
+	perform pg_temp.sp3_assert(
+		v_member_handoff ->> 'missionId' = v_cancel_m ->> 'id'
+		and v_member_handoff ->> 'reviewPolicy' = 'checks_only'
+		and jsonb_array_length(public.qorpera_get_mission((v_cancel_m ->> 'id')::uuid) -> 'tasks') = 2,
+		'a member handoff inherits the source session mission from its own surface'
+	);
 	v_cancel_m := public.qorpera_cancel_mission((v_cancel_m ->> 'id')::uuid);
 	perform pg_temp.sp3_assert(
 		v_cancel_m ->> 'status' = 'cancelled'
-		and (v_cancel_m -> 'tasks' -> 0 ->> 'status') = 'cancelled',
+		and (v_cancel_m -> 'tasks' -> 0 ->> 'status') = 'cancelled'
+		and (v_cancel_m -> 'tasks' -> 1 ->> 'status') = 'cancelled',
 		'cancel_mission cancels mission and active tasks'
 	);
 	reset role;

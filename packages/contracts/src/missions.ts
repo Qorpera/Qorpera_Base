@@ -54,7 +54,7 @@ export interface SwarmTask {
 	readonly surfaceTitle: string;
 	readonly surfaceSessionId: string | null;
 	readonly title: string;
-	readonly prompt: string;
+	readonly prompt: string | null;
 	readonly claimedPaths: readonly string[];
 	readonly dependsOn: readonly string[];
 	readonly reviewPolicy: SurfaceReviewPolicy;
@@ -90,6 +90,9 @@ export interface SwarmMission {
 	readonly createdByUserId: string | null;
 	readonly contractsPath: string;
 	readonly boardNotes: readonly SwarmBoardNote[];
+	readonly boardNoteCount?: number;
+	readonly shipError?: string | null;
+	readonly summaryOnly?: boolean;
 	readonly shipSummary: SwarmMissionShipSummary | null;
 	readonly tasks: readonly SwarmTask[];
 	readonly createdAt: string;
@@ -174,7 +177,7 @@ export function parseSwarmTask(value: unknown, field = "task"): SwarmTask {
 		surfaceTitle: parseStringField(rec.surfaceTitle, `${field}.surfaceTitle`),
 		surfaceSessionId: parseOptionalUuid(rec.surfaceSessionId, `${field}.surfaceSessionId`),
 		title: parseStringField(rec.title, `${field}.title`),
-		prompt: parseStringField(rec.prompt, `${field}.prompt`),
+		prompt: parseOptionalString(rec.prompt, `${field}.prompt`),
 		claimedPaths: parseStringArray(rec.claimedPaths, `${field}.claimedPaths`),
 		dependsOn: parseStringArray(rec.dependsOn, `${field}.dependsOn`),
 		reviewPolicy: reviewPolicy as SurfaceReviewPolicy,
@@ -229,6 +232,12 @@ export function parseSwarmMission(value: unknown, field = "mission"): SwarmMissi
 		createdByUserId: parseOptionalUuid(rec.createdByUserId, `${field}.createdByUserId`),
 		contractsPath: parseStringField(rec.contractsPath, `${field}.contractsPath`),
 		boardNotes: notesRaw.map((note, idx) => parseSwarmBoardNote(note, `${field}.boardNotes[${idx}]`)),
+		boardNoteCount:
+			typeof rec.boardNoteCount === "number" && Number.isInteger(rec.boardNoteCount)
+				? Math.max(rec.boardNoteCount, notesRaw.length)
+				: notesRaw.length,
+		summaryOnly: rec.summaryOnly === true,
+		shipError: parseOptionalString(rec.shipError, `${field}.shipError`),
 		shipSummary: parseShipSummary(rec.shipSummary, `${field}.shipSummary`),
 		tasks: tasksRaw.map((task, idx) => parseSwarmTask(task, `${field}.tasks[${idx}]`)),
 		createdAt: parseStringField(rec.createdAt, `${field}.createdAt`),

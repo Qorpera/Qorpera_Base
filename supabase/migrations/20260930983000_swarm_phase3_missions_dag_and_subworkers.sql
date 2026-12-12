@@ -330,7 +330,7 @@ $$;
 revoke all on function public.qorpera_mission_has_cycle(uuid)
 	from public, anon, authenticated, service_role, qorpera_secret_broker;
 
-create function public.qorpera_mission_json(p_mission public.qorpera_missions)
+create function public.qorpera_mission_json(p_mission public.qorpera_missions, p_view text default 'detail')
 returns jsonb
 language sql stable security definer set search_path = '' as $$
 	select jsonb_build_object(
@@ -342,7 +342,17 @@ language sql stable security definer set search_path = '' as $$
 		'ownerAgentId', p_mission.owner_agent_id,
 		'createdByUserId', p_mission.created_by_user_id,
 		'contractsPath', p_mission.contracts_path,
-		'boardNotes', coalesce(p_mission.board_notes, '[]'::jsonb),
+		'summaryOnly', p_view <> 'detail',
+		'boardNoteCount', jsonb_array_length(p_mission.board_notes),
+		'boardNotes', case p_view
+			when 'agent' then '[]'::jsonb
+			when 'list' then coalesce((
+				select jsonb_agg(item order by ord)
+				from jsonb_array_elements(p_mission.board_notes) with ordinality as n(item, ord)
+				where ord > jsonb_array_length(p_mission.board_notes) - 4
+			), '[]'::jsonb)
+			else p_mission.board_notes
+		end,
 		'shipSummary', p_mission.ship_summary,
 		'shipError', p_mission.ship_error,
 		'createdAt', p_mission.created_at,
@@ -359,15 +369,21 @@ language sql stable security definer set search_path = '' as $$
 					'surfaceTitle', sf.title,
 					'surfaceSessionId', t.surface_session_id,
 					'title', t.title,
-					'prompt', t.prompt,
-					'claimedPaths', to_jsonb(t.claimed_paths),
+					'prompt', case when p_view = 'detail' then t.prompt end,
+					'claimedPaths', case p_view
+						when 'agent' then '[]'::jsonb
+						when 'list' then to_jsonb(t.claimed_paths[1:3])
+						else to_jsonb(t.claimed_paths)
+					end,
 					'dependsOn', to_jsonb(t.depends_on),
 					'reviewPolicy', t.review_policy,
 					'status', t.status,
-					'outputSummary', t.output_summary,
+					'outputSummary', case when p_view = 'detail' then t.output_summary else left(t.output_summary, 240) end,
 					'sessionState', ss.state,
-					'checksSummary', ss.checks_summary,
-					'question', ss.question,
+					'checksSummary', case when p_view = 'detail' or ss.checks_summary is null then ss.checks_summary
+						else jsonb_build_object('status', ss.checks_summary -> 'status') end,
+					'question', case when p_view = 'detail' or ss.question is null then ss.question
+						else jsonb_build_object('text', left(ss.question ->> 'text', 240)) end,
 					'openChangeCount', case
 						when ss.id is null then 0
 						else (
@@ -388,7 +404,7 @@ language sql stable security definer set search_path = '' as $$
 		), '[]'::jsonb)
 	)
 $$;
-revoke all on function public.qorpera_mission_json(public.qorpera_missions)
+revoke all on function public.qorpera_mission_json(public.qorpera_missions, text)
 	from public, anon, authenticated, service_role, qorpera_secret_broker;
 
 create function public.qorpera_mission_dispatch_ready_tasks(p_mission_id uuid)
@@ -428,6 +444,13 @@ begin
 		order by t.created_at asc, t.task_key asc
 		for update of t
 	loop
+		perform 1 from public.qorpera_surfaces where id = v_task.surface_id and status = 'active' for key share;
+		if not found then
+			update public.qorpera_swarm_tasks
+			set status = 'failed', output_summary = 'Target surface is no longer active.', updated_at = clock_timestamp()
+			where id = v_task.id;
+			continue;
+		end if;
 		v_started := public.qorpera_service_start_surface_session(
 			v_mission.profile_id,
 			v_task.surface_id,
@@ -442,12 +465,13 @@ begin
 			true,
 			(select staff_agent_id from public.qorpera_profile_staff where profile_id = v_mission.profile_id
 				and staff_agent_id = v_mission.owner_agent_id and employment_status = 'active'),
-			v_mission.id,
+			null,
 			null,
 			v_task.review_policy,
 			v_task.claimed_paths
 		);
 		v_session_id := (v_started ->> 'sessionId')::uuid;
+		update public.qorpera_surface_sessions set mission_id = p_mission_id where id = v_session_id;
 		update public.qorpera_swarm_tasks
 		set
 			surface_session_id = v_session_id,
@@ -481,6 +505,56 @@ begin
 end $$;
 revoke all on function public.qorpera_mission_dispatch_ready_tasks(uuid)
 	from public, anon, authenticated, service_role, qorpera_secret_broker;
+
+create function public.qorpera_mission_attach_session()
+returns trigger language plpgsql security definer set search_path = '' as $$
+begin
+	perform 1 from public.qorpera_missions
+	where id = new.mission_id and profile_id = new.profile_id and status not in ('completed', 'shipping', 'cancelled')
+	for no key update;
+	if not found then
+		raise exception 'Open mission not found' using errcode = 'P0002';
+	end if;
+	if new.exploration_id is not null then return new; end if;
+	if (select count(*) from public.qorpera_swarm_tasks where mission_id = new.mission_id) >= 32 then
+		raise exception 'A mission accepts at most 32 tasks' using errcode = '22023';
+	end if;
+	insert into public.qorpera_swarm_tasks(
+		mission_id, profile_id, task_key, surface_id, surface_session_id, title, prompt, claimed_paths, review_policy, status
+	)
+	values (
+		new.mission_id, new.profile_id, 'session-' || new.id::text, new.surface_id, new.id, left(new.title, 160),
+		new.prompt, new.claimed_paths, new.review_policy, 'queued'
+	);
+	perform public.qorpera_mission_dispatch_ready_tasks(new.mission_id);
+	return new;
+end $$;
+revoke all on function public.qorpera_mission_attach_session()
+	from public, anon, authenticated, service_role, qorpera_secret_broker;
+create trigger qorpera_mission_attach_session after insert on public.qorpera_surface_sessions
+	for each row when (new.mission_id is not null and not new.is_internal)
+	execute function public.qorpera_mission_attach_session();
+
+select pg_temp.sp3_patch(
+	'public.qorpera_spawn_cross_surface_session(uuid,text,text,text,jsonb)'::regprocedure,
+	array[
+$old$	v_session public.qorpera_surface_sessions%rowtype;$old$,
+$new$	v_session public.qorpera_surface_sessions%rowtype;
+	v_mission_id uuid;$new$,
+$old$	v_title := coalesce(nullif(btrim(coalesce(p_title, '')), ''), 'From ' || v_source.title || ': ' || left(v_prompt, 64));$old$,
+$new$	select m.id into v_mission_id
+	from public.qorpera_surface_sessions origin
+	join public.qorpera_missions m on m.id = origin.mission_id and m.profile_id = origin.profile_id
+	where origin.surface_id = v_source.id and origin.profile_id = v_source.profile_id
+		and origin.id::text = p_source_ref ->> 'sessionId'
+		and m.status not in ('completed','cancelled');
+	v_title := coalesce(nullif(btrim(coalesce(p_title, '')), ''), 'From ' || v_source.title || ': ' || left(v_prompt, 64));$new$,
+$old$		origin_kind, origin_label, origin_ref, created_by_user_id, state, base_sha$old$,
+$new$		origin_kind, origin_label, origin_ref, created_by_user_id, state, base_sha, mission_id, review_policy$new$,
+$old$		v_user_id, 'queued', v_target.live_head_sha$old$,
+$new$		v_user_id, 'queued', v_target.live_head_sha, v_mission_id, case when v_mission_id is null then 'none' else 'checks_only' end$new$
+	]
+);
 
 create function public.qorpera_mission_sync_session_turn(
 	p_session public.qorpera_surface_sessions,
@@ -730,7 +804,7 @@ begin
 	perform public.qorpera_mission_dispatch_ready_tasks(v_mission.id);
 
 	select * into strict v_mission from public.qorpera_missions where id = v_mission.id;
-	return public.qorpera_mission_json(v_mission);
+	return public.qorpera_mission_json(v_mission, 'agent');
 end $$;
 revoke all on function public.qorpera_native_mission_create(uuid, text, text, uuid, jsonb)
 	from public, anon, authenticated, qorpera_secret_broker;
@@ -761,7 +835,7 @@ begin
 	perform public.qorpera_mission_dispatch_ready_tasks(v_mission.id);
 
 	select * into strict v_mission from public.qorpera_missions where id = v_mission.id;
-	return public.qorpera_mission_json(v_mission);
+	return public.qorpera_mission_json(v_mission, 'agent');
 end $$;
 revoke all on function public.qorpera_native_mission_add_tasks(uuid, uuid, jsonb)
 	from public, anon, authenticated, qorpera_secret_broker;
@@ -786,18 +860,23 @@ begin
 		if v_mission.id is null then
 			raise exception 'Mission not found' using errcode = 'P0002';
 		end if;
-		return jsonb_build_object('mission', public.qorpera_mission_json(v_mission));
+		return jsonb_build_object('mission', public.qorpera_mission_json(v_mission, 'agent'));
 	end if;
 
 	return jsonb_build_object(
 		'missions', coalesce((
-			select jsonb_agg(public.qorpera_mission_json(m) order by m.updated_at desc)
+			select jsonb_agg(jsonb_build_object(
+				'id', m.id, 'title', case when length(m.title) > 56 then left(m.title, 55) || '…' else m.title end,
+				'status', m.status, 'updatedAt', m.updated_at,
+				'taskCount', (select count(*) from public.qorpera_swarm_tasks t where t.mission_id = m.id),
+				'boardNoteCount', jsonb_array_length(m.board_notes)
+			) order by m.updated_at desc, m.id)
 			from (
 				select *
 				from public.qorpera_missions
 				where profile_id = p_profile_id
 					and (p_status is null or status = p_status)
-				order by updated_at desc
+				order by updated_at desc, id
 				limit v_limit
 			) m
 		), '[]'::jsonb)
@@ -844,6 +923,21 @@ begin
 		raise exception 'Mission not found' using errcode = 'P0002';
 	end if;
 
+	if v_mission.status in ('completed','shipping','cancelled') then
+		raise exception 'The mission board is closed' using errcode = '55000';
+	end if;
+	if p_task_key is not null and not exists (
+		select 1 from public.qorpera_swarm_tasks t
+		where t.mission_id = p_mission_id and t.task_key = p_task_key
+	) then
+		raise exception 'Mission task not found' using errcode = 'P0002';
+	end if;
+	if p_surface_slug is not null and not exists (
+		select 1 from public.qorpera_surfaces sf
+		where sf.profile_id = p_profile_id and sf.slug = lower(btrim(p_surface_slug))
+	) then
+		raise exception 'Mission surface not found' using errcode = 'P0002';
+	end if;
 	v_note := jsonb_build_object(
 		'id', gen_random_uuid(),
 		'topic', v_topic,
@@ -883,7 +977,8 @@ create function public.qorpera_native_mission_read_board(
 	p_profile_id uuid,
 	p_mission_id uuid,
 	p_topic text default null,
-	p_limit integer default 50
+	p_limit integer default 50,
+	p_before_note_id uuid default null
 )
 returns jsonb
 language plpgsql stable security definer set search_path = '' as $$
@@ -891,7 +986,11 @@ declare
 	v_mission public.qorpera_missions%rowtype;
 	v_topic text := nullif(lower(btrim(coalesce(p_topic, ''))), '');
 	v_limit integer := least(greatest(coalesce(p_limit, 50), 1), 200);
-	v_notes jsonb;
+	v_notes jsonb := '[]'::jsonb;
+	v_before bigint;
+	v_item jsonb;
+	v_bytes integer := 0;
+	v_next uuid;
 begin
 	select * into v_mission
 	from public.qorpera_missions
@@ -900,26 +999,38 @@ begin
 		raise exception 'Mission not found' using errcode = 'P0002';
 	end if;
 
-	select coalesce(jsonb_agg(item order by ord), '[]'::jsonb) into v_notes
-	from (
-		select item, ord
-		from jsonb_array_elements(coalesce(v_mission.board_notes, '[]'::jsonb)) with ordinality as elems(item, ord)
-		where v_topic is null or item ->> 'topic' = v_topic
-		order by ord desc
-		limit v_limit
-	) filtered;
+	if p_before_note_id is not null then
+		select ord into v_before from jsonb_array_elements(v_mission.board_notes) with ordinality as n(item, ord)
+		where item ->> 'id' = p_before_note_id::text and (v_topic is null or item ->> 'topic' = v_topic);
+		if not found then
+			raise exception 'Board cursor expired. Read the latest notes again.' using errcode = '22023';
+		end if;
+	end if;
+	for v_item in
+		select item from jsonb_array_elements(v_mission.board_notes) with ordinality as n(item, ord)
+		where (v_topic is null or item ->> 'topic' = v_topic) and (v_before is null or ord < v_before)
+		order by ord desc limit v_limit + 1
+	loop
+		v_bytes := v_bytes + octet_length(regexp_replace(to_jsonb(v_item::text)::text, U&'[<>&\2028\2029]', '000000', 'g')) + 1;
+		if jsonb_array_length(v_notes) = v_limit or (v_notes <> '[]'::jsonb and v_bytes > 26000) then
+			v_next := (v_notes #>> '{0,id}')::uuid;
+			exit;
+		end if;
+		v_notes := jsonb_build_array(v_item) || v_notes;
+	end loop;
 
 	return jsonb_build_object(
 		'missionId', v_mission.id,
 		'title', v_mission.title,
 		'status', v_mission.status,
 		'contractsPath', v_mission.contracts_path,
+		'nextBeforeNoteId', v_next,
 		'notes', v_notes
 	);
 end $$;
-revoke all on function public.qorpera_native_mission_read_board(uuid, uuid, text, integer)
+revoke all on function public.qorpera_native_mission_read_board(uuid, uuid, text, integer, uuid)
 	from public, anon, authenticated, qorpera_secret_broker;
-grant execute on function public.qorpera_native_mission_read_board(uuid, uuid, text, integer) to service_role;
+grant execute on function public.qorpera_native_mission_read_board(uuid, uuid, text, integer, uuid) to service_role;
 
 create function public.qorpera_native_mission_cancel(
 	p_profile_id uuid,
@@ -931,6 +1042,11 @@ declare
 	v_mission public.qorpera_missions%rowtype;
 	v_session_id uuid;
 begin
+	perform public.qorpera_lock_coding_workers(array(
+		select s.worker_id from public.qorpera_surface_sessions s
+		where s.mission_id = p_mission_id and s.profile_id = p_profile_id and s.worker_id is not null
+			and s.state in ('queued','running','reconciling','reconciling_running')
+	));
 	select * into v_mission
 	from public.qorpera_missions
 	where id = p_mission_id and profile_id = p_profile_id
@@ -940,19 +1056,18 @@ begin
 	end if;
 
 	if v_mission.status in ('cancelled', 'completed') then
-		return public.qorpera_mission_json(v_mission);
+		return public.qorpera_mission_json(v_mission, 'agent');
 	end if;
 	if v_mission.status = 'shipping' then
 		raise exception 'Cannot cancel a mission while shipping' using errcode = '55000';
 	end if;
+	perform 1 from public.qorpera_surface_sessions where mission_id = p_mission_id order by id for update nowait;
 	update public.qorpera_missions set status = 'cancelled' where id = p_mission_id;
 	update public.qorpera_surface_sessions set state = 'failed', current_activity = null, updated_at = clock_timestamp()
 	where mission_id = p_mission_id and verification_request_id is not null;
 	for v_session_id in
-		select t.surface_session_id
-		from public.qorpera_swarm_tasks t
-		join public.qorpera_surface_sessions ss on ss.id = t.surface_session_id
-		where t.mission_id = p_mission_id
+		select ss.id from public.qorpera_surface_sessions ss
+		where ss.mission_id = p_mission_id and not ss.is_internal
 			and ss.state in ('queued', 'running', 'reconciling', 'reconciling_running')
 	loop
 		perform public.qorpera_native_surface_cancel_session_turn(p_profile_id, v_session_id, 'Mission cancelled.');
@@ -968,7 +1083,7 @@ begin
 	where id = p_mission_id
 	returning * into v_mission;
 
-	return public.qorpera_mission_json(v_mission);
+	return public.qorpera_mission_json(v_mission, 'agent');
 end $$;
 revoke all on function public.qorpera_native_mission_cancel(uuid, uuid)
 	from public, anon, authenticated, qorpera_secret_broker;
@@ -1010,12 +1125,6 @@ begin
 	end if;
 
 	v_title := left(coalesce(nullif(btrim(p_title), ''), 'From ' || v_source.title || ': ' || left(btrim(p_prompt), 64)), 160);
-	if p_mission_id is not null and not exists (
-		select 1 from public.qorpera_missions where id = p_mission_id and profile_id = p_profile_id
-			and status not in ('completed', 'shipping', 'cancelled')
-	) then
-		raise exception 'Open mission not found' using errcode = 'P0002';
-	end if;
 
 	v_result := public.qorpera_service_start_surface_session(
 		p_profile_id,
@@ -1066,12 +1175,12 @@ declare
 begin
 	perform public.qorpera_assert_surface_member(p_company_id, false);
 	return coalesce((
-		select jsonb_agg(public.qorpera_mission_json(m) order by m.updated_at desc)
+		select jsonb_agg(public.qorpera_mission_json(m, 'list') order by m.updated_at desc, m.id)
 		from (
 			select *
 			from public.qorpera_missions
 			where profile_id = p_company_id
-			order by updated_at desc
+			order by (status in ('completed','cancelled')), updated_at desc, id
 			limit v_limit
 		) m
 	), '[]'::jsonb);
@@ -1149,7 +1258,8 @@ begin
 		raise exception 'Mission not found' using errcode = 'P0002';
 	end if;
 	perform public.qorpera_assert_surface_member(v_mission.profile_id, true);
-	return public.qorpera_native_mission_cancel(v_mission.profile_id, v_mission.id);
+	perform public.qorpera_native_mission_cancel(v_mission.profile_id, v_mission.id);
+	return public.qorpera_get_mission(p_mission_id);
 end $$;
 revoke all on function public.qorpera_cancel_mission(uuid)
 	from public, anon, service_role, qorpera_secret_broker;

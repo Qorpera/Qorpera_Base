@@ -11,8 +11,8 @@ export interface RpcCatalogEntry {
 export const RPC_CATALOG_META = {
 	migrationCount: 1001,
 	lastMigration: "20260930985000_swarm_gemini_coding_admission.sql",
-	migrationsSha256: "f627e8f1e8100e64c01753a5f2662eefafa4dc00a6e2bb4a65b7e322a4dadcc1",
-	rpcCount: 3149,
+	migrationsSha256: "5db51955015dcf2cdfad2267b2e07e0125f6c78e85ea7f4a6f4a75cc4fb85b8d",
+	rpcCount: 3150,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -1957,10 +1957,11 @@ export const RPC_CATALOG = {
 	qorpera_mint_surface_preview_pass: { overloads: [{ r: ["p_preview_id"], o: [] }], roles: ["authenticated","service_role"] },
 	qorpera_mirror_profile_object: { overloads: [{ r: [], o: [] }], roles: ["service_role"] },
 	qorpera_mission_advance_shipping: { overloads: [{ r: ["p_mission_id","p_initial"], o: [] }], roles: [] },
+	qorpera_mission_attach_session: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_mission_dispatch_ready_tasks: { overloads: [{ r: ["p_mission_id"], o: [] }], roles: [] },
 	qorpera_mission_has_cycle: { overloads: [{ r: ["p_mission_id"], o: [] }], roles: [] },
 	qorpera_mission_insert_tasks: { overloads: [{ r: ["p_profile_id","p_mission_id","p_tasks"], o: [] }], roles: [] },
-	qorpera_mission_json: { overloads: [{ r: ["p_mission"], o: [] }], roles: [] },
+	qorpera_mission_json: { overloads: [{ r: ["p_mission"], o: ["p_view"] }], roles: [] },
 	qorpera_mission_on_land: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_mission_record_lessons: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_mission_sync_session_turn: { overloads: [{ r: ["p_session"], o: ["p_summary"] }], roles: [] },
@@ -2024,7 +2025,7 @@ export const RPC_CATALOG = {
 	qorpera_native_mission_create: { overloads: [{ r: ["p_profile_id","p_title","p_goal"], o: ["p_owner_agent_id","p_tasks"] }], roles: ["service_role"] },
 	qorpera_native_mission_inspect: { overloads: [{ r: ["p_profile_id"], o: ["p_mission_id","p_status","p_limit"] }], roles: ["service_role"] },
 	qorpera_native_mission_post_note: { overloads: [{ r: ["p_profile_id","p_mission_id","p_topic","p_body"], o: ["p_author_label","p_author_kind","p_author_id","p_task_key","p_surface_slug"] }], roles: ["service_role"] },
-	qorpera_native_mission_read_board: { overloads: [{ r: ["p_profile_id","p_mission_id"], o: ["p_topic","p_limit"] }], roles: ["service_role"] },
+	qorpera_native_mission_read_board: { overloads: [{ r: ["p_profile_id","p_mission_id"], o: ["p_topic","p_limit","p_before_note_id"] }], roles: ["service_role"] },
 	qorpera_native_office_browser_grant: { overloads: [{ r: ["p_binding","p_scope","p_lease","p_grant"], o: [] }], roles: ["service_role"] },
 	qorpera_native_office_capture: { overloads: [{ r: ["p_binding","p_scope","p_lease","p_envelope","p_receipt_id","p_idempotency_sha256","p_image","p_action"], o: [] }], roles: ["service_role"] },
 	qorpera_native_office_capture_checked: { overloads: [{ r: ["p_asset_id","p_binding","p_authority","p_descriptor"], o: [] }], roles: [] },

@@ -10,6 +10,7 @@ import {
 	SWARM_MISSION_STATUSES,
 	WireValueError,
 } from "@qorpera/contracts";
+import { cloudCommandFits } from "./cloud-command-page-fit.ts";
 import type { CloudCompanyPathControl } from "./cloud-company-path-gateway.ts";
 import { type CloudNativeToolBinding, parseCloudNativeToolBinding } from "./cloud-native-tool-authority.ts";
 import {
@@ -167,6 +168,51 @@ async function callMissionRpc(
 	}
 }
 
+function missionReceipt(data: JsonValue): string {
+	if (cloudCommandFits(data)) return cloudToolJsonText(data);
+	const result = parseRecord(data, "mission receipt");
+	if (Array.isArray(result.missions)) {
+		return cloudToolJsonText({
+			compact: true,
+			missions: result.missions.map((entry) => {
+				const { id, status, title } = parseRecord(entry, "mission");
+				return { id, status, title: Array.from(String(title)).slice(0, 48).join("") };
+			}),
+		});
+	}
+	if (result.sessionId) {
+		return cloudToolJsonText({
+			compact: true,
+			sessionId: result.sessionId,
+			sourceSurfaceId: result.sourceSurfaceId,
+			targetSurfaceId: result.targetSurfaceId,
+			targetSurfaceSlug: result.targetSurfaceSlug,
+		});
+	}
+	const mission = result.mission ? parseRecord(result.mission, "mission") : result;
+	const tasks = Array.isArray(mission.tasks) ? mission.tasks : [];
+	const summary = {
+		compact: true,
+		id: mission.id,
+		title: mission.title,
+		status: mission.status,
+		shipError: mission.shipError ?? null,
+		contractsPath: mission.contractsPath,
+		boardNoteCount: mission.boardNoteCount ?? 0,
+		tasks: tasks.map((entry) => {
+			const task = parseRecord(entry, "mission task");
+			return {
+				taskKey: task.taskKey,
+				surfaceSessionId: task.surfaceSessionId,
+				surfaceSlug: task.surfaceSlug,
+				status: task.status,
+				reviewPolicy: task.reviewPolicy,
+			};
+		}),
+	};
+	return cloudToolJsonText(result.mission ? { mission: summary } : summary);
+}
+
 function buildBoardTools(options: CloudMissionToolsOptions): CloudNativeTool[] {
 	const defaultMissionId =
 		options.defaultMissionId && isUuid(options.defaultMissionId) ? options.defaultMissionId : null;
@@ -262,7 +308,7 @@ function buildBoardTools(options: CloudMissionToolsOptions): CloudNativeTool[] {
 		source: "runtime",
 		parallelRead: true,
 		description:
-			"Read a Mission's shared blackboard notes and contractsPath to see API contracts, schemas, or findings posted by sibling agents and teammates.",
+			"Read the latest shared mission notes and contractsPath. To read older notes, pass nextBeforeNoteId as beforeNoteId with the same topic.",
 		inputSchema: {
 			type: "object",
 			additionalProperties: false,
@@ -270,12 +316,13 @@ function buildBoardTools(options: CloudMissionToolsOptions): CloudNativeTool[] {
 				missionId: { type: "string" },
 				topic: { type: "string", pattern: TOPIC_PATTERN.source },
 				limit: { type: "integer", minimum: 1, maximum: 200 },
+				beforeNoteId: { type: "string" },
 			},
 		},
 		parseArguments(value): Record<string, JsonValue> {
 			try {
 				const rec = parseRecord(value, "swarm_read_board");
-				const allowed = ["missionId", "topic", "limit"];
+				const allowed = ["missionId", "topic", "limit", "beforeNoteId"];
 				if (Object.keys(rec).some((k) => !allowed.includes(k))) {
 					throw new CloudToolArgumentRefusal("swarm_read_board received unsupported fields");
 				}
@@ -291,6 +338,7 @@ function buildBoardTools(options: CloudMissionToolsOptions): CloudNativeTool[] {
 				return {
 					missionId,
 					...(topic ? { topic } : {}),
+					...(rec.beforeNoteId !== undefined ? { beforeNoteId: parseUuid(rec.beforeNoteId, "beforeNoteId") } : {}),
 					limit,
 				};
 			} catch (error) {
@@ -307,6 +355,7 @@ function buildBoardTools(options: CloudMissionToolsOptions): CloudNativeTool[] {
 					p_mission_id: parsed.missionId!,
 					p_topic: parsed.topic ?? null,
 					p_limit: parsed.limit ?? 50,
+					p_before_note_id: parsed.beforeNoteId ?? null,
 				},
 				context.signal,
 			);
@@ -330,7 +379,7 @@ export function cloudMissionTools(options: CloudMissionToolsOptions): CloudNativ
 		name: "manage_mission" satisfies CloudRuntimeToolOperation,
 		source: "runtime",
 		description:
-			"Create and orchestrate multi-Surface Missions with a task dependency DAG. Dependency-free tasks start immediately in parallel; downstream tasks auto-dispatch as upstream tasks become ready. Actions: create, add_tasks, inspect, list, cancel.",
+			"Plan and coordinate a mission across Surfaces. Create up to 32 tasks in total. Add tasks in batches for long prompts. Independent tasks run in parallel and dependent tasks start as prerequisites become ready. Inspect returns task states. Use swarm_read_board for notes, inspect_surface_session for details and [mission:<uuid>] to share a live card.",
 		inputSchema: {
 			type: "object",
 			additionalProperties: false,
@@ -420,7 +469,7 @@ export function cloudMissionTools(options: CloudMissionToolsOptions): CloudNativ
 					},
 					context.signal,
 				);
-				return { kind: "text", value: cloudToolJsonText(data) };
+				return { kind: "text", value: missionReceipt(data) };
 			}
 			if (action === "add_tasks") {
 				const data = await callMissionRpc(
@@ -433,7 +482,7 @@ export function cloudMissionTools(options: CloudMissionToolsOptions): CloudNativ
 					},
 					context.signal,
 				);
-				return { kind: "text", value: cloudToolJsonText(data) };
+				return { kind: "text", value: missionReceipt(data) };
 			}
 			if (action === "cancel") {
 				const data = await callMissionRpc(
@@ -445,7 +494,7 @@ export function cloudMissionTools(options: CloudMissionToolsOptions): CloudNativ
 					},
 					context.signal,
 				);
-				return { kind: "text", value: cloudToolJsonText(data) };
+				return { kind: "text", value: missionReceipt(data) };
 			}
 			if (action === "inspect") {
 				const data = await callMissionRpc(
@@ -459,7 +508,7 @@ export function cloudMissionTools(options: CloudMissionToolsOptions): CloudNativ
 					},
 					context.signal,
 				);
-				return { kind: "text", value: cloudToolJsonText(data) };
+				return { kind: "text", value: missionReceipt(data) };
 			}
 			const data = await callMissionRpc(
 				options.control,
@@ -472,7 +521,7 @@ export function cloudMissionTools(options: CloudMissionToolsOptions): CloudNativ
 				},
 				context.signal,
 			);
-			return { kind: "text", value: cloudToolJsonText(data) };
+			return { kind: "text", value: missionReceipt(data) };
 		},
 	};
 
@@ -480,7 +529,7 @@ export function cloudMissionTools(options: CloudMissionToolsOptions): CloudNativ
 		name: "spawn_cross_surface_session" satisfies CloudRuntimeToolOperation,
 		source: "runtime",
 		description:
-			"Trigger a coordinated follow-up session on another company Surface (e.g. Brand -> Website token sync or API -> Web UI integration) with optional Mission linkage and claimedPaths.",
+			"Start a follow-up session on another company Surface. Include missionId to add it as a required task for that mission. Use claimedPaths to flag overlapping edits.",
 		inputSchema: {
 			type: "object",
 			additionalProperties: false,
@@ -567,7 +616,7 @@ export function cloudMissionTools(options: CloudMissionToolsOptions): CloudNativ
 				},
 				context.signal,
 			);
-			return { kind: "text", value: cloudToolJsonText(data) };
+			return { kind: "text", value: missionReceipt(data) };
 		},
 	};
 

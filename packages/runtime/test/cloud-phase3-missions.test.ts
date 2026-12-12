@@ -199,6 +199,75 @@ describe("Phase 3 missions, blackboard, cross-surface tools, and sub-worker dept
 		boundary.close();
 	});
 
+	it("keeps all 32 task handles, full notes and cursors usable through the tool reply limit", async () => {
+		const binding = makeBinding();
+		const identity = makeIdentity(binding);
+		const missionId = randomUUID();
+		const beforeNoteId = randomUUID();
+		const mission = {
+			id: missionId,
+			status: "active",
+			title: "<".repeat(160),
+			goal: ">".repeat(8000),
+			contractsPath: `QorperaOS/missions/${missionId}/contracts`,
+			boardNoteCount: 200,
+			tasks: Array.from({ length: 32 }, (_, index) => ({
+				taskKey: `task-${index}`,
+				status: "queued",
+				reviewPolicy: "checks_only",
+				surfaceSlug: "api",
+				surfaceSessionId: randomUUID(),
+				title: "&".repeat(160),
+				outputSummary: "…".repeat(240),
+			})),
+		};
+		const control = {
+			call: vi.fn(async (rpc: string, args: Record<string, unknown>) => {
+				if (rpc === "qorpera_native_mission_read_board")
+					return {
+						notes: [{ id: beforeNoteId, body: "<".repeat(4000) }],
+						nextBeforeNoteId: beforeNoteId,
+					};
+				if (rpc === "qorpera_native_mission_inspect")
+					return args.p_mission_id
+						? { mission }
+						: {
+								missions: Array.from({ length: 50 }, () => ({
+									id: randomUUID(),
+									title: "<".repeat(160),
+									status: "ready",
+								})),
+							};
+				return mission;
+			}),
+		};
+		const boundary = new CloudNativeToolBoundary({
+			companyId: identity.companyId,
+			runId: binding.runId,
+			identity,
+			tools: cloudMissionTools({ binding, companyId: identity.companyId, control, agentId: identity.staffAgentId }),
+			assertActive: async () => undefined,
+			signal: new AbortController().signal,
+		});
+		const invoke = async (name: string, args: Record<string, string>) => {
+			const res = await boundary.invoke(randomUUID(), "qorpera", name, args);
+			expect(res.success).toBe(true);
+			const envelope = JSON.parse(res.contentItems[0].text);
+			expect(envelope.content.truncated).toBe(false);
+			return JSON.parse(envelope.content.text);
+		};
+		const created = await invoke("manage_mission", { action: "create", title: "Test", goal: "Ship" });
+		expect(created.id).toBe(missionId);
+		expect(created.tasks).toHaveLength(32);
+		expect(created.tasks[31].surfaceSessionId).toBe(mission.tasks[31].surfaceSessionId);
+		expect((await invoke("manage_mission", { action: "inspect", missionId })).mission).toEqual(created);
+		expect((await invoke("manage_mission", { action: "list" })).missions).toHaveLength(50);
+		const board = await invoke("swarm_read_board", { missionId, beforeNoteId });
+		expect(board.notes[0].body).toHaveLength(4000);
+		expect(control.call.mock.calls.at(-1)?.[1]).toMatchObject({ p_before_note_id: beforeNoteId });
+		boundary.close();
+	});
+
 	it("injects Mission Coordination section into Surface turn briefs when missionId is set", () => {
 		const missionId = randomUUID();
 		const brief = buildSurfaceTurnBrief({
@@ -333,5 +402,14 @@ describe("Phase 3 missions, blackboard, cross-surface tools, and sub-worker dept
 		});
 		expect(mission.tasks[0]?.checksSummary?.status).toBe("passed");
 		expect(parseSwarmMissionList([mission])).toHaveLength(1);
+		const summary = parseSwarmMission({
+			...mission,
+			summaryOnly: true,
+			shipError: "Retry after review",
+			boardNoteCount: 40,
+			tasks: [{ ...mission.tasks[0], prompt: null }],
+		});
+		expect(summary).toMatchObject({ summaryOnly: true, shipError: "Retry after review", boardNoteCount: 40 });
+		expect(summary.tasks[0].prompt).toBeNull();
 	});
 });
