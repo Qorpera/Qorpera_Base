@@ -26,6 +26,7 @@ import {
 import { conversationTimestampLabel } from "../../ui/conversation-timestamps.ts";
 import { h, icon } from "../../ui/dom.ts";
 import { phrase, t } from "../../ui/preferences.ts";
+import { isExternallyHostedWebsite } from "../surface-kinds.ts";
 import {
 	hasConflictedChange,
 	type LayerPublishRun,
@@ -236,7 +237,7 @@ export class SurfaceSitePanel {
 	#reading: AbortController | undefined;
 	#pollTimer: ReturnType<typeof setTimeout> | undefined;
 	#password: string | undefined;
-	#passwordFor = "";
+	#passwordRead: AbortController | undefined;
 	#siteOpen = false;
 	#pending: SiteAccess | null = null;
 	#accessStep: "idle" | "applying" | "done" = "idle";
@@ -376,11 +377,6 @@ export class SurfaceSitePanel {
 			this.#shownKey = "";
 			return;
 		}
-		if (this.#served() && this.#host.store.state.mode === "live") {
-			queueMicrotask(() => {
-				if (this.#served() && this.#host.store.state.mode === "live") this.#host.store.setMode("preview");
-			});
-		}
 		const target = this.#host.siteHosting?.(surface);
 		if (target?.siteId !== this.#target?.siteId || target?.client !== this.#target?.client) {
 			this.#target = target;
@@ -399,8 +395,9 @@ export class SurfaceSitePanel {
 	}
 
 	#clearSecrets(): void {
+		this.#passwordRead?.abort();
+		this.#passwordRead = undefined;
 		this.#password = undefined;
-		this.#passwordFor = "";
 		this.#tokenInput.value = "";
 		this.#agentConsent.checked = false;
 		this.#passwordInput.value = "";
@@ -448,8 +445,7 @@ export class SurfaceSitePanel {
 	}
 
 	#served(): boolean {
-		const surface = this.#surface;
-		return Boolean(surface?.externalHostUrl && surface.publishTarget && surface.publishTarget !== "qorpera_edge");
+		return Boolean(this.#surface && isExternallyHostedWebsite(this.#surface));
 	}
 
 	#sourceLabel(surface: SurfaceSummary): string {
@@ -494,7 +490,6 @@ export class SurfaceSitePanel {
 		this.#paint(false);
 		this.#host.changed();
 		this.#schedule();
-		if (this.#loaded && siteAccessOf(this.#loaded.entry) === "password") void this.#loadPassword();
 	}
 
 	#schedule(): void {
@@ -508,16 +503,17 @@ export class SurfaceSitePanel {
 
 	async #loadPassword(): Promise<void> {
 		const target = this.#target;
-		if (!this.#siteOpen || !target || !this.#canManage() || this.#passwordFor === target.siteId) return;
-		this.#passwordFor = target.siteId;
+		if (!target || this.#passwordRead) return;
+		const read = new AbortController();
+		this.#passwordRead = read;
+		const signal = AbortSignal.any([read.signal, this.#host.signal]);
 		try {
-			const password = await target.client.password(target.siteId, this.#host.signal);
-			if (target !== this.#target || !this.#siteOpen || !this.#canManage() || this.#passwordFor !== target.siteId)
-				return;
+			const password = await target.client.password(target.siteId, signal);
+			if (signal.aborted || !this.#siteOpen || !this.#canManage() || this.#served()) return;
 			this.#password = password;
 			this.#paint(true);
 		} catch {
-			if (target === this.#target) this.#passwordFor = "";
+			if (this.#passwordRead === read) this.#passwordRead = undefined;
 		}
 	}
 
@@ -584,7 +580,7 @@ export class SurfaceSitePanel {
 	#paint(force: boolean): void {
 		const surface = this.#surface;
 		if (!surface) return;
-		if (!this.#canManage()) this.#clearSecrets();
+		if (!this.#canManage() || (this.#passwordRead && this.#served())) this.#clearSecrets();
 		const store = this.#host.store;
 		this.#picker.sync(surface.id);
 		const picking = store.state.layerTrial?.surfaceId === surface.id;
@@ -738,35 +734,18 @@ export class SurfaceSitePanel {
 			h(
 				"div",
 				{ class: "surface-site-seg", role: "group", "aria-label": t("Show on the page") },
-				this.#served() && surface.externalHostUrl
-					? h(
-							"a",
-							{
-								href: surface.externalHostUrl,
-								target: "_blank",
-								rel: "noopener noreferrer",
-								class: "surface-site-seg-btn",
-								"data-key": "show-live",
-								onClick: () => {
-									this.#disarm();
-									if (store.state.layerTrial) store.tryLayerVersion(surface.id);
-								},
-							},
-							t("Live now"),
-							icon("external"),
-						)
-					: h(
-							"button",
-							{
-								type: "button",
-								class: "surface-site-seg-btn",
-								"aria-pressed": String(!preview),
-								"data-key": "show-live",
-								onClick: () => store.setMode("live"),
-							},
-							h("span", { class: "surface-site-live-dot", "aria-hidden": "true" }),
-							t("Live now"),
-						),
+				h(
+					"button",
+					{
+						type: "button",
+						class: "surface-site-seg-btn",
+						"aria-pressed": String(!preview),
+						"data-key": "show-live",
+						onClick: () => store.setMode("live"),
+					},
+					h("span", { class: "surface-site-live-dot", "aria-hidden": "true" }),
+					t("Live now"),
+				),
 				h(
 					"button",
 					{
@@ -791,7 +770,6 @@ export class SurfaceSitePanel {
 		if (this.#surface && this.#host.store.state.layerTrial) this.#host.store.tryLayerVersion(this.#surface.id);
 		this.#siteOpen = true;
 		this.#accessProblem = undefined;
-		if (this.#loaded && siteAccessOf(this.#loaded.entry) === "password") void this.#loadPassword();
 		this.#wizard = 0;
 		this.#copied = "";
 		this.#hostProblem = undefined;
@@ -1404,7 +1382,10 @@ export class SurfaceSitePanel {
 							: t("Visitors get your back-soon message. Domains, HTTPS and your layers are untouched."),
 				),
 			);
-			if (manage && status === "password" && this.#password) card.append(this.#passwordRow(this.#password));
+			if (manage && status === "password") {
+				if (this.#password) card.append(this.#passwordRow(this.#password));
+				else void this.#loadPassword();
+			}
 			if (!manage)
 				card.append(h("span", { class: "surface-site-note" }, t("Only founders and admins can change this.")));
 			return card;
@@ -1647,7 +1628,6 @@ export class SurfaceSitePanel {
 				this.#accessStep = "idle";
 				this.#paint(true);
 			}, SITE_PANEL_DONE_MS);
-			if (result.access === "password") void this.#loadPassword();
 			if (publishKey && this.#surface) {
 				if (
 					publishKey !== this.#host.store.layerPublishKey(this.#surface) ||
@@ -2242,6 +2222,7 @@ export class SurfaceSitePanel {
 					t("Pointed at {host}, managed there", { host: hostName(surface.externalHostProvider) }),
 					t("On {host}", { host }),
 					surface.externalHostProvider === "cloudflare" ? "is-cf" : "is-ok",
+					surface.externalHostUrl ?? undefined,
 				),
 			);
 			if (native)
@@ -2281,7 +2262,7 @@ export class SurfaceSitePanel {
 		return h("div", { class: "surface-site-domains" }, ...rows, this.#addView(surface));
 	}
 
-	#domainRow(name: string, note: string, badge: string, tone: string, press?: () => void): HTMLElement {
+	#domainRow(name: string, note: string, badge: string, tone: string, action?: string | (() => void)): HTMLElement {
 		const parts = [
 			h(
 				"span",
@@ -2293,10 +2274,24 @@ export class SurfaceSitePanel {
 			h("span", { class: "surface-site-card-copy" }, h("b", null, name), h("span", null, note)),
 			h("span", { class: `surface-site-badge ${tone}` }, badge),
 		];
-		return press
+		if (typeof action === "string")
+			return h(
+				"a",
+				{
+					class: "surface-site-domain",
+					"data-key": "open-site",
+					href: action,
+					target: "_blank",
+					rel: "noopener noreferrer",
+					"aria-label": t("Open {host}", { host: name }),
+				},
+				...parts,
+				icon("external"),
+			);
+		return action
 			? h(
 					"button",
-					{ type: "button", class: "surface-site-domain", "data-key": `domain:${name}`, onClick: press },
+					{ type: "button", class: "surface-site-domain", "data-key": `domain:${name}`, onClick: action },
 					...parts,
 				)
 			: h("div", { class: "surface-site-domain" }, ...parts);

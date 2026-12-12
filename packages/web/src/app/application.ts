@@ -408,11 +408,7 @@ export function mountApplication(
 			"aria-controls": "company-navigation",
 			"aria-expanded": "false",
 			hidden: true,
-			onclick: () => {
-				railLayout.setHidden(false);
-				syncRailReopen();
-				render();
-			},
+			onclick: toggleSidebar,
 		},
 		icon("navigation"),
 	);
@@ -439,6 +435,14 @@ export function mountApplication(
 	);
 	const railLayout = new RailLayout(frame, rail);
 	rail.after(railLayout.el);
+	function toggleSidebar(): void {
+		const toggle = rail.querySelector<HTMLButtonElement>(".rail-sidebar-toggle");
+		const focused = document.activeElement === reopenRailBtn || document.activeElement === toggle;
+		railLayout.toggleHidden();
+		syncRailReopen();
+		render();
+		if (focused) (railLayout.hidden ? reopenRailBtn : toggle)?.focus({ preventScroll: true });
+	}
 	function syncRailReopen(): void {
 		const show = !rail.hidden && railLayout.hidden && !isPhoneLayout();
 		reopenRailBtn.hidden = !show;
@@ -1145,11 +1149,7 @@ export function mountApplication(
 						navigation: { open: navigationOpen, toggle: () => setNavigationOpen(!navigationOpen) },
 						sidebar: {
 							hidden: railLayout.hidden,
-							toggle: () => {
-								railLayout.toggleHidden();
-								syncRailReopen();
-								render();
-							},
+							toggle: toggleSidebar,
 						},
 					}
 				: {}),

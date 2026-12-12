@@ -1333,7 +1333,6 @@ export const SURFACES: Record<string, string> = {
 	"https://example.com": "https://eksempel.dk",
 	Cloudflare: "Cloudflare",
 	"The check did not run. Try again.": "Tjekket kørte ikke. Prøv igen.",
-	"Turn on a layer to preview it here.": "Slå et lag til for at se det her.",
 	"Connecting won’t publish the site or change DNS.":
 		"Der bliver hverken udgivet eller ændret DNS, når du forbinder siden.",
 	"Already hosted? Connect via GitHub": "Har du allerede en hjemmeside? Forbind via GitHub",

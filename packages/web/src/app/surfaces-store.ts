@@ -7019,7 +7019,12 @@ export class SurfacesStore {
 						continue;
 					}
 					if (previewState?.primary.previewId) {
-						this.#previewIdSelectionKey.set(previewState.primary.previewId, info.selectionKey);
+						const { previewId, toggledChangeIds } = previewState.primary;
+						if (this.state.layered[surfaceId] && [...toggledChangeIds].sort().join(",") !== info.toggledKey) {
+							this.#previewIdSelectionKey.delete(previewId);
+						} else {
+							this.#previewIdSelectionKey.set(previewId, info.selectionKey);
+						}
 					}
 					if (previewState && (previewState.primary.status !== "live_baseline" || !info.hasOpenChanges)) {
 						this.#previewSyncRetryCounts.delete(surfaceId);
@@ -7102,6 +7107,14 @@ export class SurfacesStore {
 			: undefined;
 		this.store.set({ layerTrial });
 		if (state.layerTrial?.versionId !== versionId) void this.#syncPreview(surfaceId);
+	}
+
+	keptPreviewMatchesLayers(surfaceId: string): boolean {
+		const kept = this.workspace(surfaceId)?.previewState.primary.kept;
+		return (
+			!!kept &&
+			this.#previewIdSelectionKey.get(kept.previewId) === this.#previewSelectionInfo(surfaceId).selectionKey
+		);
 	}
 
 	layerPreviewReady(surfaceId: string): boolean {

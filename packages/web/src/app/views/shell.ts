@@ -875,7 +875,7 @@ function partsFor(company: CompanyController, redraw: () => void): RailParts {
 			appKeysShown: undefined,
 			appFolding: undefined,
 			appsDrag: undefined as unknown as AppGridDrag,
-			toolbar: h("div", { class: "rail-toolbar" }, close, companyButton, apps, searchToggle, add, sidebarToggle),
+			toolbar: h("div", { class: "rail-toolbar" }),
 			close,
 			sidebarToggle,
 			add,
@@ -1544,6 +1544,13 @@ export function renderRail(container: HTMLElement, company: CompanyController, c
 	parts.searchToggle.title = searchLabel;
 	searchTarget = { company, parts };
 	const reattachedRail = parts.list.parentElement !== container;
+	const { toolbar, close, sidebarToggle, apps, searchToggle, add } = parts;
+	reconcile(
+		toolbar,
+		container.closest(".rail-website")
+			? [close, sidebarToggle, parts.company, apps, searchToggle, add]
+			: [close, parts.company, apps, searchToggle, add, sidebarToggle],
+	);
 	reconcile(container, [parts.toolbar, parts.appsDrawer, parts.list, parts.foot]);
 	parts.collapsed = isCollapsed(container);
 	parts.close.hidden = !context.navigation;
