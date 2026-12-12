@@ -725,7 +725,7 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		kind: "capability",
 		date: "2026-12-11",
 		title: "Closed-loop Surface wakes, live steering, and verification",
-		text: "You can now run closed-loop Surface work end to end. Pass notifyOnReady and an optional reviewPolicy (checks or critic) when starting a Surface session to wake automatically when a track or all exploration variants finish, with up to three bounded verification retries before escalating failures. You can also inspect staged changes, checks, artifacts, and siblings directly, steer running or ready tracks in queue or interrupt mode, and cancel an active turn without discarding staged changes.",
+		text: "Pass notifyOnReady and an optional reviewPolicy for automated checks or independent critique when starting a Surface session to wake automatically when a track or all exploration variants finish, with up to three verification retries before escalating failures. You can also inspect staged changes, checks, artifacts, and siblings directly, steer running or ready tracks in queue or interrupt mode, and cancel an active turn without discarding staged changes.",
 	},
 	{
 		id: "subagents-subworktrees-and-path-claims",
@@ -739,7 +739,7 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		kind: "capability",
 		date: "2026-12-11",
 		title: "Cross-Surface Missions, task DAGs, and shared blackboard",
-		text: "You can now orchestrate multi-Surface goals as Missions with task dependencies and claimed paths: Qorpera dispatches dependency-free tasks in parallel across Surfaces and automatically starts downstream tasks as upstream tracks become ready. Participating agents coordinate over each Mission's shared blackboard and contract folder, and you can hand off follow-up sessions across Surfaces directly. Founders review the Mission tree and atomically ship all ready tracks in dependency order from Mission Control.",
+		text: "You can now orchestrate multi-Surface goals as Missions with task dependencies and claimed paths. Qorpera dispatches dependency-free tasks in parallel across Surfaces and automatically starts downstream tasks as upstream tracks become ready. Participating agents coordinate over each Mission's shared blackboard and contract folder, and you can hand off follow-up sessions across Surfaces directly. Founders review the Mission tree and approve all ready tracks together in Mission Control. Each merge waits for its dependencies. If a merge fails, check what landed before retrying.",
 	},
 	{
 		id: "institutional-memory-and-swarm-diagnostics",
@@ -747,6 +747,13 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		date: "2026-12-11",
 		title: "Compounding lessons, cached reading, and swarm diagnostics",
 		text: "Every agent run now receives the company's live reading in its cached head, and every Surface and coding turn automatically receives distilled lessons from founder discards, verification retries, and shipped Missions alongside the company skills index. Founders can inspect live harness telemetry, token spend, subagent adoption, discard categories, and Surface reliability from the Swarm Runtime tab in Diagnostics.",
+	},
+	{
+		id: "gpt-6-3-astra-default",
+		kind: "model",
+		date: "2026-12-12",
+		title: "GPT-6.3 Astra is the new GPT default",
+		text: "Your agents, conversations and coding sessions now use GPT-6.3 Astra (gpt-6.3-astra) by default on OpenAI. Earlier Astra choices move to this model. Members can still choose GPT-6.2 Sol (gpt-6.2-sol) in a conversation or in Settings. Existing Sol choices stay in effect.",
 	},
 ]);
 

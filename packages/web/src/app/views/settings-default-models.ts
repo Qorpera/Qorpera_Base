@@ -8,7 +8,7 @@ import {
 	voiceModelName,
 	type WebDefaultModels,
 } from "../../cloud/default-models.ts";
-import { modelName, modelProvider, type SessionEffort } from "../../cloud/session-model.ts";
+import { DEFAULT_GPT_MODEL, modelName, modelProvider, type SessionEffort } from "../../cloud/session-model.ts";
 import { button, h, icon, notice, replace } from "../../ui/dom.ts";
 import { phrase, presentationLocale, t } from "../../ui/preferences.ts";
 import {
@@ -322,14 +322,14 @@ export class DefaultModelsView {
 		const shownConvModel = convUnavailable
 			? state.storedConversationModel!
 			: modelProvider(state.conversationModel) === "anthropic"
-				? (convModels[0] ?? "gpt-6.2-sol")
+				? (convModels[0] ?? DEFAULT_GPT_MODEL)
 				: state.conversationModel;
 		const shownCodingModel = codingUnavailable ? state.storedCodingModel! : state.codingModel;
 
 		const convEfforts = defaultModelEfforts(
 			state,
 			"conversation",
-			modelProvider(shownConvModel) === "anthropic" ? (convModels[0] ?? "gpt-6.2-sol") : shownConvModel,
+			modelProvider(shownConvModel) === "anthropic" ? (convModels[0] ?? DEFAULT_GPT_MODEL) : shownConvModel,
 		);
 		const codingEfforts = defaultModelEfforts(state, "coding", shownCodingModel);
 

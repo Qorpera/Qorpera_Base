@@ -126,7 +126,7 @@ import {
 	type MemoryCompactUsage,
 } from "./memory-tree/compact.ts";
 
-export const CLOUD_CODEX_BOUNDARY_VERSION = "0.170.0";
+export const CLOUD_CODEX_BOUNDARY_VERSION = "0.177.3";
 const CLIENT_NAME = "qorpera_cloud_boundary";
 const DIRECT_TOOLS_CAPABILITY = "qorpera.native-direct-tools/v1";
 const MESSAGE_COMPOSITION_CAPABILITY = "qorpera.native-message-composition/v1";
@@ -2880,7 +2880,6 @@ interface CloudCodexProcessInputs {
 	isolation?: NativeIsolationConfiguration;
 	home?: CloudCodexHome;
 	homeEnabled?: boolean;
-	homeProgram?: string;
 	chatGptPlanAuth?: CloudChatGptPlanAuth;
 }
 
@@ -2926,10 +2925,6 @@ function isHomeProcess(inputs: CloudCodexProcessInputs): boolean {
 	return inputs.home !== undefined || inputs.homeEnabled === true;
 }
 
-function homeProgramOf(inputs: CloudCodexProcessInputs): string | undefined {
-	return inputs.home?.program ?? inputs.homeProgram;
-}
-
 function cloudCodexProcessKey(inputs: CloudCodexProcessInputs): string {
 	return createHash("sha256")
 		.update(
@@ -2941,7 +2936,6 @@ function cloudCodexProcessKey(inputs: CloudCodexProcessInputs): string {
 				inputs.isolation ?? null,
 				inputs.chatGptPlanAuth ?? "command",
 				isHomeProcess(inputs),
-				homeProgramOf(inputs) ?? null,
 			]),
 		)
 		.digest("hex");
@@ -3059,7 +3053,8 @@ async function startCloudCodexProcess(
 			homeServer = server;
 			const socketTarget = inputs.isolation ? NATIVE_ISOLATION_HOME_SOCKET : hostHomeSocket;
 			environmentsFile = join(codexHome, "environments.toml");
-			await writeFile(environmentsFile, cloudHomeEnvironmentsToml(homeProgramOf(inputs) ?? command, socketTarget), {
+			const nodeBinary = inputs.isolation ? "/usr/bin/node" : process.execPath;
+			await writeFile(environmentsFile, cloudHomeEnvironmentsToml(nodeBinary, socketTarget), {
 				mode: 0o400,
 				flag: "wx",
 			});
@@ -3271,7 +3266,6 @@ export function prepareCloudCodexSpare(
 		identityRoot?: string;
 		isolation?: NativeIsolationConfiguration;
 		home?: boolean;
-		homeProgram?: string;
 		chatGptPlanAuth?: CloudChatGptPlanAuth;
 	},
 	idleMs: number,
@@ -3288,7 +3282,6 @@ export function prepareCloudCodexSpare(
 		...(inputs.identityRoot ? { identityRoot: inputs.identityRoot } : {}),
 		...(inputs.isolation ? { isolation: inputs.isolation } : {}),
 		...(inputs.home ? { homeEnabled: true } : {}),
-		...(inputs.homeProgram ? { homeProgram: inputs.homeProgram } : {}),
 		...(inputs.chatGptPlanAuth ? { chatGptPlanAuth: inputs.chatGptPlanAuth } : {}),
 	};
 	if (

@@ -24,7 +24,7 @@ afterEach(() => {
 
 function sampleDefaults(patch: Partial<MemberDefaultModels> = {}): MemberDefaultModels {
 	return {
-		conversationModel: "gpt-6.2-sol",
+		conversationModel: "gpt-6.3-astra",
 		conversationEffort: "low",
 		codingModel: "claude-opus-5-5",
 		codingEffort: "high",
@@ -36,18 +36,18 @@ function sampleDefaults(patch: Partial<MemberDefaultModels> = {}): MemberDefault
 		storedVoiceModel: null,
 		storedVoiceName: null,
 		storedImageModel: null,
-		conversationModels: ["gpt-6.2-sol", "gpt-6-astra", "gemini-4-neon"],
-		codingModels: ["claude-opus-5-5", "claude-fable-5-2", "gpt-6.2-sol", "gpt-6-astra"],
+		conversationModels: ["gpt-6.3-astra", "gpt-6.2-sol", "gemini-4-neon"],
+		codingModels: ["claude-opus-5-5", "claude-fable-5-2", "gpt-6.3-astra", "gpt-6.2-sol"],
 		voiceModels: ["gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts", "chatgpt-voice"],
 		imageModels: ["gemini-3-pro-image", "chatgpt-image"],
 		conversationEfforts: {
 			"gpt-6.2-sol": ["low", "medium", "high", "xhigh"],
-			"gpt-6-astra": ["low", "medium", "high", "xhigh"],
+			"gpt-6.3-astra": ["low", "medium", "high", "xhigh"],
 			"gemini-4-neon": ["low", "medium", "high", "xhigh"],
 		},
 		codingEfforts: {
 			"gpt-6.2-sol": ["low", "medium", "high"],
-			"gpt-6-astra": ["low", "medium", "high"],
+			"gpt-6.3-astra": ["low", "medium", "high"],
 			"claude-opus-5-5": ["low", "medium", "high", "xhigh", "max"],
 			"claude-fable-5-2": ["low", "medium", "high", "xhigh", "max"],
 		},
@@ -83,8 +83,8 @@ describe("default models transport", () => {
 							conversationModel: "gemini-4-neon",
 							storedConversationModel: "gemini-4-neon",
 							conversationEffort: "high",
-							codingModel: "gpt-6-astra",
-							storedCodingModel: "gpt-6-astra",
+							codingModel: "gpt-6.3-astra",
+							storedCodingModel: "gpt-6.3-astra",
 							codingEffort: "medium",
 							version: 2,
 						}),
@@ -129,13 +129,13 @@ describe("default models transport", () => {
 			fetchImpl,
 		);
 		const initial = await client.read();
-		expect(initial.conversationModel).toBe("gpt-6.2-sol");
+		expect(initial.conversationModel).toBe("gpt-6.3-astra");
 		expect(initial.codingModel).toBe("claude-opus-5-5");
 		expect(initial.voiceModel).toBe("gemini-3.8-flash-tts");
 		expect(initial.voiceName).toBe("Charon");
 		expect(initial.imageModel).toBe("gemini-3-pro-image");
 		expect(initial.imageModels).toEqual(["gemini-3-pro-image", "chatgpt-image"]);
-		expect(initial.codingEfforts["gpt-6-astra"]).toEqual(["low", "medium", "high"]);
+		expect(initial.codingEfforts["gpt-6.3-astra"]).toEqual(["low", "medium", "high"]);
 
 		const updated = await client.set({
 			conversationModel: "gemini-4-neon",
@@ -291,10 +291,10 @@ describe("default models transport", () => {
 describe("DefaultModelsView", () => {
 	it("excludes Claude from conversational options and unpreviewable Gemini models from voice options, clamps max coding effort off Claude, and sends only changed fields", async () => {
 		let state = sampleDefaults({
-			conversationModel: "gpt-6.2-sol",
+			conversationModel: "gpt-6.3-astra",
 			storedConversationModel: null,
 			conversationEffort: "high",
-			conversationModels: ["gpt-6.2-sol", "gpt-6-astra", "claude-opus-5-5", "claude-fable-5-2", "gemini-4-neon"],
+			conversationModels: ["gpt-6.3-astra", "gpt-6.2-sol", "claude-opus-5-5", "claude-fable-5-2", "gemini-4-neon"],
 			codingModel: "claude-opus-5-5",
 			storedCodingModel: "claude-opus-5-5",
 			codingEffort: "max",
@@ -349,16 +349,16 @@ describe("DefaultModelsView", () => {
 		const voiceModel = view.el.querySelector<HTMLSelectElement>('[data-role="voice-model"]')!;
 		const voiceName = view.el.querySelector<HTMLSelectElement>('[data-role="voice-name"]')!;
 		const imageModel = view.el.querySelector<HTMLSelectElement>('[data-role="image-model"]')!;
-		expect([...convModel.options].map((opt) => opt.value)).toEqual(["gpt-6.2-sol", "gpt-6-astra", "gemini-4-neon"]);
+		expect([...convModel.options].map((opt) => opt.value)).toEqual(["gpt-6.3-astra", "gpt-6.2-sol", "gemini-4-neon"]);
 		expect([...codingModel.options].map((opt) => opt.value)).toEqual([
 			"claude-opus-5-5",
 			"claude-fable-5-2",
+			"gpt-6.3-astra",
 			"gpt-6.2-sol",
-			"gpt-6-astra",
 		]);
 		expect([...voiceModel.options].map((opt) => opt.value)).toEqual(["chatgpt-voice"]);
 		expect([...imageModel.options].map((opt) => opt.value)).toEqual(["gemini-3-pro-image", "chatgpt-image"]);
-		expect(convModel.value).toBe("gpt-6.2-sol");
+		expect(convModel.value).toBe("gpt-6.3-astra");
 		expect(codingModel.value).toBe("claude-opus-5-5");
 		expect(voiceModel.value).toBe("chatgpt-voice");
 		expect(voiceName.value).toBe("cove");
@@ -378,12 +378,12 @@ describe("DefaultModelsView", () => {
 		expect(view.el.textContent).toContain("Default models saved.");
 
 		const codingModelAfter = view.el.querySelector<HTMLSelectElement>('[data-role="coding-model"]')!;
-		codingModelAfter.value = "gpt-6-astra";
+		codingModelAfter.value = "gpt-6.3-astra";
 		codingModelAfter.dispatchEvent(new Event("change"));
 		await settle();
 		expect(client.set).toHaveBeenLastCalledWith(
 			{
-				codingModel: "gpt-6-astra",
+				codingModel: "gpt-6.3-astra",
 				codingEffort: "high",
 				expectedVersion: 2,
 			},
@@ -448,7 +448,7 @@ describe("DefaultModelsView", () => {
 			conversationModel: "claude-opus-5-5",
 			storedConversationModel: "claude-opus-5-5",
 			conversationEffort: "max",
-			conversationModels: ["gpt-6.2-sol", "gpt-6-astra", "claude-opus-5-5", "gemini-4-neon"],
+			conversationModels: ["gpt-6.3-astra", "gpt-6.2-sol", "claude-opus-5-5", "gemini-4-neon"],
 		});
 		const client: WebDefaultModels = {
 			read: vi.fn(async () => state),
@@ -492,11 +492,11 @@ describe("DefaultModelsView", () => {
 			conversationModel: "gpt-6.2-sol",
 			storedConversationModel: "gemini-4-neon",
 			conversationEffort: "high",
-			conversationModels: ["gpt-6.2-sol", "gpt-6-astra"],
+			conversationModels: ["gpt-6.3-astra", "gpt-6.2-sol"],
 			codingModel: "gpt-6.2-sol",
 			storedCodingModel: null,
 			codingEffort: "high",
-			codingModels: ["gpt-6.2-sol", "gpt-6-astra"],
+			codingModels: ["gpt-6.3-astra", "gpt-6.2-sol"],
 			voiceModel: "chatgpt-voice",
 			voiceName: "cove",
 			storedVoiceModel: "gemini-3.8-flash-tts",

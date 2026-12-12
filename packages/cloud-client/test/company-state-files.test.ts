@@ -413,6 +413,14 @@ describe("names", () => {
 });
 
 describe("agent.md", () => {
+	it.each([
+		["gpt-6.3-astra", "gpt-6.3-astra"],
+		["gpt-6.2-sol", "gpt-6.2-sol"],
+		["gpt-6-astra", "gpt-6.3-astra"],
+	])("reads %s as %s", (model, expected) => {
+		expect(ok("QorperaOS/agents/a/agent.md", agentFields({ model }))).toMatchObject({ model: expected });
+	});
+
 	it("reads the settings and the instructions", () => {
 		expect(ok("QorperaOS/agents/anna-berg/agent.md", agentText)).toEqual({
 			kind: "agent",

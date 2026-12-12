@@ -5,7 +5,10 @@ import { parseScopedCloudOrigin, postScopedCloudRpc } from "./scoped-rpc.ts";
 export const SESSION_PROVIDERS = ["openai", "anthropic", "google"] as const;
 export type SessionProvider = (typeof SESSION_PROVIDERS)[number];
 
+export const DEFAULT_GPT_MODEL = "gpt-6.3-astra";
+
 export const SESSION_MODELS = [
+	{ id: DEFAULT_GPT_MODEL, name: "GPT-6.3 Astra", provider: "openai" },
 	{ id: "gpt-6.2-sol", name: "GPT-6.2 Sol", provider: "openai" },
 	{ id: "gpt-6-astra", name: "GPT-6 Astra", provider: "openai" },
 	// WHY: a cloud before 20260930816000 still offers GPT-6.1 Sol; the list shows only the models the cloud names.

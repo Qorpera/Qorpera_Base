@@ -1,6 +1,6 @@
 # Pinned native result fence, governed tools, images and composition
 
-This is a narrow downstream change to the official Codex 0.170.0 source, not
+This is a narrow downstream change to the official Codex 0.177.3 source, not
 an official upstream release. The user explicitly authorized this exception
 to the unmodified-harness requirement on 2026-08-28. Native GPT sign-in,
 refresh, credential storage, provider transport, model metadata and provider
@@ -77,6 +77,24 @@ so a SHA-256 in hex, 72 characters, is refused). Codex refuses any other form
 and keeps its own key when the answer sets none. The key travels on the
 composition's answer, so it needs that marker as well.
 
+## 0.177.3 (12 Dec 2026)
+
+Both the bundled and refreshed model catalogs list `gpt-6.3-astra` and
+`gpt-6.2-sol`. The 0.170.0 client did not receive Astra 6.3 in its refreshed
+catalog. Deploy this runner on all nodes before migration 20260930970000.
+The patch keeps the upstream sampling options and request country, composes
+and checks HTTP and WebSocket requests, and applies the same tool rules
+to the new deferred messaging handlers.
+
+The node02 build used Rust 1.99.1 with two Cargo jobs. Compilation finished in
+`20261212T031125-306425-0df6d78b`. After installing the missing llvm-tools
+component, packaging resumed from the matching unstripped executable with
+the repository's debug stripping and manifest steps. The release executable
+is 438,251,440 bytes. Its SHA-256 is recorded in `linux-x64-artifact.json`.
+Run `20261212T034327-347261-1c801ec9` verified the hash and passed all 46
+tests across seven files with a scripted loopback provider. A live provider
+turn remains unverified.
+
 ## 0.170.0 (18 Nov 2026)
 
 OpenAI offers `gpt-6.2-sol` only to Codex `client_version` 0.166.0 or newer (the model list read on 18 Nov:
@@ -116,11 +134,11 @@ company-run proofs (`20261119T221133-1116-5e2947ae`).
 
 ## Build
 
-Provision Rust 1.95.0, its `llvm-tools` component and the upstream platform
+Provision Rust 1.99.1, its `llvm-tools` component and the upstream platform
 build prerequisites, then run from the Qorpera repository:
 
 ```sh
-rustup component add --toolchain 1.95.0 llvm-tools
+rustup component add --toolchain 1.99.1 llvm-tools
 node scripts/build-native-codex.mjs --source /absolute/path/to/upstream-clone --out /absolute/path/to/new-build-directory
 ```
 
@@ -143,7 +161,7 @@ checks the source/patch/lock and records the final executable independently.
 The cache is trusted build input, never an acceptance result.
 
 The upstream tag updates workspace package versions without updating the
-174 path-package versions in Cargo.lock (152 at 0.155.1). The script normalizes only those
+180 path-package versions in Cargo.lock (174 at 0.170.0). The script normalizes only those
 release metadata fields, verifying both full-file hashes before compiling
 with `--locked`. No external dependency is changed. Upstream's Bazel lock
 refresh was run and produced no lock diff.
@@ -319,7 +337,7 @@ real-binary runs on the node02 test VM are recorded in PR #1530 (run `20261112T1
 312 passed, none skipped; and with the run log's parser fixed, `scripts/prove-run-log-full-result.mjs`, run
 `20261112T172355-61541-8f6e1a35`: 13 of 13).
 
-History (18 Nov 2026): the pinned executable is now the 0.170.0 build `9d6a86ec…`, whose proofs are the run IDs in the
+History (18 Nov 2026): the pinned executable was the 0.170.0 build `9d6a86ec…`, whose proofs are the run IDs in the
 "0.170.0" section above. The paragraph below describes the 0.155.1 pin.
 
 The [0.155.1 Linux proof](linux-x64-0.155.1-native-proof.json) records
