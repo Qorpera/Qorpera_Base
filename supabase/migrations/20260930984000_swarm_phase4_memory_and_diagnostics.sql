@@ -1,7 +1,7 @@
 do $$
 begin
 	if to_regclass('public.qorpera_swarm_lessons') is not null then
-		raise exception '20260930969000 is already applied';
+		raise exception '20260930984000 is already applied';
 	end if;
 	if to_regclass('public.qorpera_run_telemetry_summary') is null
 		or to_regclass('public.qorpera_missions') is null
@@ -9,7 +9,7 @@ begin
 		or to_regprocedure('public.qorpera_discard_surface_change(uuid,text,text)') is null
 		or to_regprocedure('public.qorpera_native_surface_request_verification_handback(uuid,uuid,text,text,uuid)') is null
 		or to_regprocedure('public.qorpera_native_surface_read_session_turn(uuid,uuid,uuid)') is null then
-		raise exception '20260930969000 requires Phase 1-3 swarm migrations';
+		raise exception '20260930984000 requires Phase 1-3 swarm migrations';
 	end if;
 end $$;
 
@@ -30,7 +30,7 @@ begin
 		v_new := p_pairs[v_idx + 1];
 		v_hits := (length(v_def) - length(replace(v_def, v_old, ''))) / nullif(length(v_old), 0);
 		if coalesce(v_hits, 0) <> 1 then
-			raise exception '20260930969000: anchor matched % time(s) in %: %', coalesce(v_hits, 0), p_fn, left(v_old, 120);
+			raise exception '20260930984000: anchor matched % time(s) in %: %', coalesce(v_hits, 0), p_fn, left(v_old, 120);
 		end if;
 		v_def := replace(v_def, v_old, v_new);
 		v_idx := v_idx + 2;

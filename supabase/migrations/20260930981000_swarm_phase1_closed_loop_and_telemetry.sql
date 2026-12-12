@@ -1,6 +1,6 @@
 do $$ begin
 	if to_regclass('public.qorpera_run_telemetry_summary') is not null then
-		raise exception '20260930966000_swarm_phase1_closed_loop_and_telemetry is already applied';
+		raise exception '20260930981000_swarm_phase1_closed_loop_and_telemetry is already applied';
 	end if;
 	if to_regprocedure('public.qorpera_get_my_claude_parallel_cap()') is null
 		or to_regprocedure('public.qorpera_service_start_surface_session(uuid,uuid,text,text,text,text,integer,text,text[],text)') is null
@@ -18,7 +18,7 @@ do $$ begin
 		or to_regprocedure('public.qorpera_discard_surface_option_group(uuid,text)') is null
 		or to_regprocedure('public.qorpera_record_runtime_observation(uuid,jsonb)') is null
 		or to_regprocedure('public.qorpera_native_tool_locked_run(jsonb)') is null then
-		raise exception '20260930966000 requires 20260930965000 and prior surface/coding/observability migrations';
+		raise exception '20260930981000 requires 20260930980000 and prior surface/coding/observability migrations';
 	end if;
 end $$;
 
@@ -45,7 +45,7 @@ begin
 	for i in 1..cardinality(p_pairs) / 2 loop
 		v_found := (length(v_def) - length(replace(v_def, p_pairs[2 * i - 1], ''))) / length(p_pairs[2 * i - 1]);
 		if v_found <> 1 then
-			raise exception '20260930966000 anchor found % time(s) in %, expected 1: %',
+			raise exception '20260930981000 anchor found % time(s) in %, expected 1: %',
 				v_found, p_label, left(p_pairs[2 * i - 1], 120);
 		end if;
 		v_def := replace(v_def, p_pairs[2 * i - 1], p_pairs[2 * i]);
@@ -361,7 +361,7 @@ declare
 	v_direct text := split_part(split_part(v_def, v_start, 2), v_end, 1);
 begin
 	if strpos(v_direct, 'public.qorpera_surface_is_direct_apply(') = 0 or right(rtrim(v_direct, E'\n\t '), 7) <> 'end if;' then
-		raise exception '20260930966000 direct apply block changed';
+		raise exception '20260930981000 direct apply block changed';
 	end if;
 	perform pg_temp.sp1_patch(
 		'public.qorpera_surface_finish_verified_session(public.qorpera_surface_sessions,text)'::regprocedure,
@@ -2031,7 +2031,7 @@ begin
 		])
 	loop
 		if v_owner in ('anon', 'authenticated', 'service_role', 'qorpera_secret_broker') then
-			raise exception '20260930966000 function has an API owner: %', v_owner;
+			raise exception '20260930981000 function has an API owner: %', v_owner;
 		end if;
 		execute format('grant select on public.qorpera_profile_staff, public.qorpera_surface_previews, public.qorpera_surface_session_artifacts, public.qorpera_surface_build_handbacks, public.qorpera_wake_occurrences, public.qorpera_surface_sessions, public.qorpera_surfaces, public.qorpera_surface_changes, public.qorpera_surface_session_messages to %I', v_owner);
 		execute format('grant select, insert, update on public.qorpera_run_telemetry_summary, public.qorpera_surface_build_handbacks, public.qorpera_surface_escalations to %I', v_owner);
@@ -2045,7 +2045,7 @@ begin
 	where p.pronamespace = 'public'::regnamespace
 		and b.fields is distinct from (to_jsonb(p) - 'prosrc');
 	if v_bad is not null then
-		raise exception '20260930966000 changed function metadata on: %', v_bad;
+		raise exception '20260930981000 changed function metadata on: %', v_bad;
 	end if;
 end $$;
 

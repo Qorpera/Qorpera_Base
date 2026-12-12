@@ -2,14 +2,14 @@ set local lock_timeout = '3s';
 
 do $$ begin
 	if to_regprocedure('public.qorpera_get_my_claude_parallel_cap()') is not null then
-		raise exception '20260930965000_swarm_phase0_observability_and_parallel_cap is already applied';
+		raise exception '20260930980000_swarm_phase0_observability_and_parallel_cap is already applied';
 	end if;
 	if to_regclass('public.qorpera_claude_parallel_runs') is null
 		or to_regclass('public.qorpera_claude_member_parallel_caps') is null
 		or to_regprocedure('public.qorpera_record_runtime_observation(uuid,jsonb)') is null
 		or to_regprocedure('public.qorpera_claude_worker_run_cap(uuid)') is null
 		or to_regprocedure('public.qorpera_claude_worker_lease_live(public.qorpera_claude_worker_leases)') is null then
-		raise exception '20260930965000 requires 20260930837000 and runtime observation migrations first';
+		raise exception '20260930980000 requires 20260930837000 and runtime observation migrations first';
 	end if;
 end $$;
 
@@ -30,7 +30,7 @@ begin
 	for i in 1..cardinality(p_pairs) / 2 loop
 		v_found := (length(v_def) - length(replace(v_def, p_pairs[2 * i - 1], ''))) / length(p_pairs[2 * i - 1]);
 		if v_found <> 1 then
-			raise exception '20260930965000 anchor found % time(s) in %, expected 1: %',
+			raise exception '20260930980000 anchor found % time(s) in %, expected 1: %',
 				v_found, p_target::text, left(p_pairs[2 * i - 1], 120);
 		end if;
 		v_def := replace(v_def, p_pairs[2 * i - 1], p_pairs[2 * i]);
@@ -141,7 +141,7 @@ begin
 		])
 	loop
 		if v_owner in ('anon', 'authenticated', 'service_role', 'qorpera_secret_broker') then
-			raise exception '20260930965000 function has an API owner: %', v_owner;
+			raise exception '20260930980000 function has an API owner: %', v_owner;
 		end if;
 		execute format(
 			'grant select on public.qorpera_claude_parallel_runs, public.qorpera_claude_worker_leases to %I',
@@ -164,7 +164,7 @@ begin
 	where p.pronamespace = 'public'::regnamespace
 		and b.fields is distinct from (to_jsonb(p) - 'prosrc');
 	if v_bad is not null then
-		raise exception '20260930965000 changed function metadata on: %', v_bad;
+		raise exception '20260930980000 changed function metadata on: %', v_bad;
 	end if;
 end $$;
 

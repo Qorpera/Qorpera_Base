@@ -1,13 +1,13 @@
 do $$
 begin
 	if to_regclass('public.qorpera_missions') is not null then
-		raise exception '20260930968000 is already applied';
+		raise exception '20260930983000 is already applied';
 	end if;
 	if to_regprocedure('public.qorpera_service_start_surface_session(uuid,uuid,text,text,text,text,integer,text,text[],text,boolean,uuid,uuid,uuid,text,text[])') is null
 		or to_regprocedure('public.qorpera_surface_complete_session_turn(uuid,text,text,jsonb,text[],text,uuid)') is null
 		or to_regprocedure('public.qorpera_approve_session_all(uuid)') is null
 		or to_regprocedure('public.qorpera_record_runtime_observation(uuid,jsonb)') is null then
-		raise exception '20260930968000 requires Phase 2 migration 20260930967000';
+		raise exception '20260930983000 requires Phase 2 migration 20260930982000';
 	end if;
 end $$;
 
@@ -28,7 +28,7 @@ begin
 		v_new := p_pairs[v_idx + 1];
 		v_hits := (length(v_def) - length(replace(v_def, v_old, ''))) / nullif(length(v_old), 0);
 		if coalesce(v_hits, 0) <> 1 then
-			raise exception '20260930968000: anchor matched % time(s) in %: %', coalesce(v_hits, 0), p_fn, left(v_old, 120);
+			raise exception '20260930983000: anchor matched % time(s) in %: %', coalesce(v_hits, 0), p_fn, left(v_old, 120);
 		end if;
 		v_def := replace(v_def, v_old, v_new);
 		v_idx := v_idx + 2;
@@ -1148,7 +1148,7 @@ declare
 begin
 	select prosrc into strict v_body from pg_proc where oid = 'public.qorpera_ship_surface_track(uuid,boolean)'::regprocedure;
 	if strpos(v_body, 'v_user_id := public.qorpera_assert_surface_member(v_session.profile_id, true);') = 0 then
-		raise exception '20260930968000 track ship authorization changed';
+		raise exception '20260930983000 track ship authorization changed';
 	end if;
 	v_body := replace(v_body, 'v_user_id := public.qorpera_assert_surface_member(v_session.profile_id, true);',
 		$guard$if p_approved_by is null then
