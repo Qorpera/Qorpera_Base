@@ -898,6 +898,8 @@ export class SurfaceSitePanel {
 						this.#confirmUndo = undefined;
 						this.#disarm();
 						this.#paint(true);
+						if (this.#mergedOpen)
+							this.#body.querySelector(".surface-site-merged-body")?.scrollIntoView?.({ block: "nearest" });
 					},
 				},
 				h("b", null, heading),

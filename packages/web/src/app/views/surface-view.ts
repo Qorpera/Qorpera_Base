@@ -1617,7 +1617,10 @@ export class SurfaceView {
 			this.#sitePanel.update(undefined);
 		}
 		this.el.classList.toggle("is-site-tall", shown && this.#sitePanel.tall);
-		this.el.classList.toggle("is-site-preview", shown && store.state.mode === "preview" && !this.#sitePanel.siteOpen);
+		this.el.classList.toggle(
+			"is-site-preview",
+			layered && store.state.mode === "preview" && !this.#sitePanel.siteOpen,
+		);
 		const trial = store.state.layerTrial;
 		if (layered && store.state.mode === "preview") {
 			const version =

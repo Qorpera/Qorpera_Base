@@ -511,6 +511,44 @@ describe("reviewing website proposals", () => {
 		done();
 	});
 
+	it("returns to the same trial on Escape and restores a failed teammate note only there", async () => {
+		const { sessions, exploration } = directions("home", "Homepage");
+		const { store, client, press, type, view, settle, done } = await sitePanel({
+			sessions,
+			explorations: [exploration],
+			teammates: true,
+		});
+		const note = deferred<SurfaceSession>();
+		vi.mocked(client.noteSurfaceSession!).mockReturnValueOnce(note.promise);
+		await press("exploration:home");
+		await press("try:home-1");
+		await press("review-version");
+		expect(view.el.classList.contains("is-site-preview")).toBe(true);
+		const drawer = view.el.querySelector<HTMLElement>(".surface-drawer")!;
+		const input = () => drawer.querySelector<HTMLInputElement>(".surface-drawer-input")!;
+		await type(input(), "@Alex Check this price");
+		drawer.querySelector<HTMLFormElement>("form")!.requestSubmit();
+		const pressEscape = async () => {
+			window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", cancelable: true }));
+			await settle();
+		};
+		await pressEscape();
+		expect(store.state.drawer).toBeUndefined();
+		expect(store.state.layerTrial?.versionId).toBe("home-1");
+		await press("try:home-0");
+		await press("review-version");
+		note.reject(new Error("offline"));
+		await settle();
+		expect(input().value).toBe("");
+		await pressEscape();
+		await press("try:home-1");
+		await press("review-version");
+		expect(input().value).toBe("@Alex Check this price");
+		expect(drawer.querySelector(".surface-note-recipient")?.textContent).toBe("Note to Alex");
+		expect(client.replySurfaceSession).not.toHaveBeenCalled();
+		done();
+	});
+
 	it("keeps a tagged note about a version with the team and out of the agent’s next turn", async () => {
 		const sessions = [optionsSession()];
 		const { client, press, type, view, settle, done } = await sitePanel({ sessions, teammates: true });

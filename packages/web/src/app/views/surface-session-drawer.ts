@@ -502,7 +502,20 @@ export class SurfaceSessionDrawer {
 		window.addEventListener(
 			"keydown",
 			(event) => {
-				if (event.key === "Escape" && this.#armedApprove) this.#disarm(true);
+				if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
+				if (this.#armedApprove) {
+					event.preventDefault();
+					this.#disarm(true);
+				} else if (
+					store.state.drawer?.surfaceId === this.#surfaceId &&
+					store.state.layered[this.#surfaceId] &&
+					this.el.isConnected &&
+					!this.el.hidden &&
+					!document.querySelector("dialog[open], .settings-overlay")
+				) {
+					event.preventDefault();
+					store.closePanel(this.#surfaceId);
+				}
 			},
 			{ signal },
 		);
@@ -529,6 +542,20 @@ export class SurfaceSessionDrawer {
 					store.state.drawer?.sessionId === sessionId &&
 					(store.state.drawer?.surfaceId ?? this.#surfaceId) === surfaceId;
 				const quoted = this.#quotedChange?.sessionId === sessionId ? this.#quotedChange : undefined;
+				const files = this.#images.files;
+				const restoreOnFailure = (ok: boolean) => {
+					if (ok || this.#signal.aborted) return;
+					if (!stillMatches()) {
+						if (draftKey && !this.#drafts.has(draftKey))
+							this.#drafts.set(draftKey, { text, files, quote: quoted });
+						return;
+					}
+					if (!this.#input.value) {
+						this.#input.value = text;
+						this.#setQuotedChange(quoted);
+					}
+					if (files.length && !this.#images.files.length) this.#images.set(files);
+				};
 				const to = this.#noteTo(quoted);
 				if (to.length) {
 					this.#input.value = "";
@@ -539,17 +566,11 @@ export class SurfaceSessionDrawer {
 							quoted ? `Re: [${quoted.title}]\n${text}` : text,
 							to.map((target) => target.id),
 						)
-						.then((ok) => {
-							if (!ok && stillMatches() && !this.#input.value) {
-								this.#input.value = text;
-								this.#syncNoteMode();
-							}
-						});
+						.then(restoreOnFailure);
 					return;
 				}
 				if (this.#images.problem) return;
 				const payload = quoted ? `Re: [${quoted.title}]\n${text}` : text;
-				const files = this.#images.files;
 				const open = layered ? session?.changes.filter(isOpenChange) : undefined;
 				const targetChangeId =
 					quoted?.changeId ??
@@ -559,19 +580,7 @@ export class SurfaceSessionDrawer {
 				this.#input.value = "";
 				this.#images.set([]);
 				this.#setQuotedChange(undefined);
-				void store.reply(sessionId, payload, files, targetChangeId).then((ok) => {
-					if (ok) return;
-					if (!stillMatches()) {
-						if (draftKey && !this.#signal.aborted && !this.#drafts.has(draftKey))
-							this.#drafts.set(draftKey, { text, files, quote: quoted });
-						return;
-					}
-					if (!this.#input.value) {
-						this.#input.value = text;
-						if (quoted) this.#setQuotedChange(quoted);
-					}
-					if (files.length && !this.#images.files.length) this.#images.set(files);
-				});
+				void store.reply(sessionId, payload, files, targetChangeId).then(restoreOnFailure);
 			},
 			{ signal },
 		);
