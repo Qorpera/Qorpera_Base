@@ -43,7 +43,11 @@ import { quietScroll } from "./quiet-scroll.ts";
 import { codingFailureReason, manageUsageLink } from "./run-failure.ts";
 import { uiScale } from "./scale.ts";
 
-export const HARNESS_NAMES: Record<CodingHarness, string> = { codex: "Codex", "claude-code": "Claude Code" };
+export const HARNESS_NAMES: Record<CodingHarness, string> = {
+	codex: "Codex",
+	"claude-code": "Claude Code",
+	gemini: "Gemini",
+};
 
 /** The names the captions are written with. `owner` is "you" for the owner's own view. */
 export interface CodingSessionNames {
@@ -304,6 +308,11 @@ const HARNESS_MARKS: Record<CodingHarness, { viewBox: string; markup: string }> 
 		viewBox: "3 3 18 18",
 		markup:
 			'<path d="M5.5 7.5 10 12l-4.5 4.5M12.5 17h6" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>',
+	},
+	gemini: {
+		viewBox: "0 0 24 24",
+		markup:
+			'<path fill="currentColor" d="M12 1C13.4 8.2 15.8 10.6 23 12 15.8 13.4 13.4 15.8 12 23 10.6 15.8 8.2 13.4 1 12 8.2 10.6 10.6 8.2 12 1Z"/>',
 	},
 	"claude-code": {
 		viewBox: "0 0 24 24",

@@ -1,7 +1,9 @@
 import { setTimeout } from "node:timers/promises";
 import {
+	type CloudCodingHarness,
 	type CloudCodingPullRequest,
 	type CloudCodingRepository,
+	isCloudCodingHarness,
 	isRecord,
 	parseCloudCodingPullRequest,
 	parseCloudCodingRepository,
@@ -391,7 +393,7 @@ export interface CodingSessionClaim {
 	environmentId: string;
 	agentId: string;
 	ownerUserId: string;
-	harness: "codex" | "claude-code";
+	harness: CloudCodingHarness;
 	model: string | null;
 	workspaceKind?: CodingWorkspaceKind;
 	repository: CloudCodingRepository | null;
@@ -602,7 +604,7 @@ export function parseCodingSessionClaim(value: unknown): CodingSessionClaim {
 		Date.parse(item.leaseUntil) <= Date.now() ||
 		!Number.isSafeInteger(item.sequence) ||
 		Number(item.sequence) < 1 ||
-		(item.harness !== "codex" && item.harness !== "claude-code") ||
+		!isCloudCodingHarness(item.harness) ||
 		typeof item.branch !== "string" ||
 		item.branch !== `qorpera/coding/${item.workerId}` ||
 		(item.baseSha !== null && item.baseSha !== undefined && !SHA40.test(String(item.baseSha))) ||

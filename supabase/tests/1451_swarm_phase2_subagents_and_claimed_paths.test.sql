@@ -134,3 +134,58 @@ begin
 
 	reset role;
 end $$;
+
+create or replace function public.qorpera_authorize_coding_turn(p_binding jsonb)
+returns jsonb language sql as $$ select jsonb_build_object('coding', p_binding) $$;
+
+create or replace function public.qorpera_begin_native_company_execution_v2(
+	p_binding jsonb, p_binary_sha256 text, p_runtime_bundle_sha256 text, p_reasoning_policy_sha256 text,
+	p_tool_catalog_text text, p_context_sha256 text, p_context_bytes integer
+) returns jsonb language sql as $$ select p_tool_catalog_text::jsonb $$;
+
+create function pg_temp.sp2_check_catalog(p_scope jsonb, p_names text[], p_allowed boolean)
+returns void language plpgsql as $$
+declare
+	v_catalog jsonb;
+	v_admitted jsonb;
+begin
+	select jsonb_build_object('tools', jsonb_agg(jsonb_build_object('name', name)))
+	into v_catalog from unnest(p_names) as name;
+	begin
+		v_admitted := public.qorpera_begin_native_coding_execution(
+			p_scope, repeat('a',64), repeat('b',64), repeat('c',64), v_catalog::text, repeat('d',64), 100
+		);
+	exception when insufficient_privilege then
+		if p_allowed then raise; end if;
+		return;
+	end;
+	perform pg_temp.sp2_assert(p_allowed and v_admitted = v_catalog, 'launch must preserve the admitted catalog: ' || v_catalog::text);
+end $$;
+
+do $$
+declare
+	v_agents text[] := array['subagent_spawn','subagent_wait','subagent_status','subagent_cancel'];
+	v_trees text[] := array['coding_subworktree_create','coding_subworktree_diff','coding_subworktree_merge','coding_subworktree_cleanup'];
+	v_commands text[] := array['coding_run_command','coding_read_command','coding_cancel_command'];
+	v_base text[] := array['coding_finish','coding_ask','make_picture','company_search'];
+	v_surface text[] := array['coding_record_change','coding_view_attachment','coding_publish_artifact','coding_report_progress','configure_surface_runtime'];
+	v_studio text[] := array['coding_finish','coding_ask','stage_surface_patch','company_read','company_list'];
+	v_ops text[] := array['coding_finish','coding_ask','stage_surface_ops_action','company_read','company_list'];
+	v_scope jsonb := jsonb_build_object('surfaceSessionId', extensions.gen_random_uuid(), 'harness', 'gemini');
+begin
+	perform pg_temp.sp2_check_catalog('{"harness":"codex"}', v_commands || v_base || v_agents || v_trees, true);
+	perform pg_temp.sp2_check_catalog('{"harness":"claude-code"}', v_base || v_trees, true);
+	perform pg_temp.sp2_check_catalog(v_scope, v_commands || v_base || v_surface || v_agents || v_trees, true);
+	perform pg_temp.sp2_check_catalog(v_scope, v_commands || v_base || v_agents || array['company_write'], false);
+	perform pg_temp.sp2_check_catalog(v_scope, v_commands || v_base || v_agents || array['coding_workspace'], false);
+	perform pg_temp.sp2_check_catalog(v_scope, v_commands || v_base || v_trees || v_trees, false);
+	perform pg_temp.sp2_check_catalog(v_scope, v_agents || v_trees, false);
+	v_scope := v_scope || '{"workspaceKind":"surface_folder"}';
+	perform pg_temp.sp2_check_catalog(v_scope, v_commands || v_studio || v_agents, true);
+	perform pg_temp.sp2_check_catalog(v_scope, v_commands || v_studio || v_trees, false);
+	v_scope := v_scope || '{"workspaceKind":"surface_ops"}';
+	perform pg_temp.sp2_check_catalog(v_scope, v_commands || v_ops || v_agents, true);
+	perform pg_temp.sp2_check_catalog(v_scope, v_commands || v_ops || v_trees, false);
+end $$;
+
+rollback;

@@ -1416,6 +1416,11 @@ describe("connections, rules, todos and worker files", () => {
 			expect(ok(PATH, text)).toEqual({ kind: "worker-brief", ...coding });
 			const followed = appendWorkerFollowUp(PATH, text, "Fix the test too.", "2026-10-03T09:00:00Z");
 			expect(ok(PATH, followed)).toMatchObject({ harness: "codex", repository: coding.repository, followUps: 1 });
+			expect(ok(PATH, writeWorkerBriefFile({ ...coding, harness: "gemini" }))).toMatchObject({
+				species: "coding",
+				harness: "gemini",
+				repository: coding.repository,
+			});
 			// An in-house brief's parse has no such keys.
 			expect(Object.keys(ok(PATH, writeWorkerBriefFile(brief)) as object)).not.toContain("harness");
 			const head = (lines: string) =>

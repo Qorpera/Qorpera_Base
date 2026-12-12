@@ -124,6 +124,8 @@ describe("the captions the kernel state produces", () => {
 		expect(claude.getAttribute("viewBox")).toBe("0 0 24 24");
 		expect(claude.querySelector("path")?.getAttribute("d")).toMatch(/^m4\.7144 15\.9555/);
 		expect(claude.classList.contains("coding-mark-claude-code")).toBe(true);
+		expect(harnessBadge("gemini").title).toBe("Gemini");
+		expect(harnessMark("gemini", 14).querySelector("path")).toBeTruthy();
 		const badge = harnessBadge("claude-code");
 		expect(badge.className).toBe("coding-badge coding-badge-claude-code");
 		expect(badge.querySelector(".coding-mark-claude-code")).not.toBeNull();
@@ -381,6 +383,10 @@ describe("the kernel's shapes", () => {
 		expect(read.isOwner).toBe(false);
 		expect(read.events[0]).toMatchObject({ id: 3, kind: "needs_input", body: { needs: "Keep?" } });
 		expect(() => parseCodingSession({ ...wire, phase: "sleeping" })).toThrow();
+		expect(parseCodingSession({ ...wire, harness: "gemini", model: "gemini-4-neon" })).toMatchObject({
+			harness: "gemini",
+			model: "gemini-4-neon",
+		});
 		expect(() => parseCodingSession({ ...wire, harness: "cursor" })).toThrow();
 		const withoutRepo = parseCodingSession({
 			...wire,

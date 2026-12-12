@@ -591,6 +591,21 @@ describe("agent todo and worker tools", () => {
 			const request = f.folderWorkers.change.mock.calls.at(-1)?.[0];
 			expect(request?.species).toBe("coding");
 			expect(request).not.toHaveProperty("owner");
+			const gemini = await f.boundary.invoke("cg", "qorpera", "manage_worker", {
+				...coding,
+				operationKey: "cg",
+				workerKey: "gemini-code",
+				harness: "gemini",
+			});
+			expect(body(gemini).status).toBe("ok");
+			expect(f.folderWorkers.change.mock.calls.at(-1)?.[0]).toMatchObject({ species: "coding", harness: "gemini" });
+			const plain = await f.boundary.invoke("cp", "qorpera", "manage_worker", {
+				...dispatch,
+				operationKey: "cp",
+				workerKey: "plain-gemini",
+				harness: "gemini",
+			});
+			expect(body(plain).status).toBe("denied");
 			const calls = f.writerCalls();
 			// The session runs for the member who asked (the run's requester); the model cannot pick a payer.
 			const refused = await f.boundary.invoke("c2", "qorpera", "manage_worker", {
@@ -618,7 +633,7 @@ describe("agent todo and worker tools", () => {
 			};
 			const { harness: _harness, ...noHarness } = coding;
 			const cases: [Record<string, unknown>, string][] = [
-				[noHarness, "a coding session needs harness codex or claude-code"],
+				[noHarness, "a coding session needs harness codex, claude-code or gemini"],
 				[{ ...coding, access: "write" }, "a coding session takes access read"],
 				[
 					{ ...coding, repository: { host: "qorpera", owner: "company", name: "shop" } },

@@ -12,7 +12,7 @@ import {
 	writeWorkerBriefFile,
 	writeWorkerResultsFile,
 } from "@qorpera/cloud-client/company-state-files";
-import type { CloudCodingRepository, JsonValue } from "@qorpera/contracts";
+import type { CloudCodingHarness, CloudCodingRepository, JsonValue } from "@qorpera/contracts";
 import {
 	type CloudCompanyFolderClient,
 	type CloudCompanyFolderCommitResult,
@@ -66,7 +66,7 @@ export interface CloudFolderWorkerChange {
 	readonly access?: "read" | "write";
 	readonly revival?: "batch" | "each";
 	readonly species?: "in-house" | "coding";
-	readonly harness?: "codex" | "claude-code";
+	readonly harness?: CloudCodingHarness;
 	readonly repository?: CloudCodingRepository;
 	readonly owner?: string;
 	readonly claimedPaths?: readonly string[];

@@ -101,6 +101,20 @@ $new$		'discardReason', p_session.discard_reason,
 );
 
 select pg_temp.sp2_patch(
+	'public.qorpera_begin_native_coding_execution(jsonb,text,text,text,text,text,integer)'::regprocedure,
+	array[
+$old$	if v_workspace_kind = 'surface_folder' then$old$,
+$new$	select jsonb_build_object('tools', coalesce(jsonb_agg(tool), '[]'::jsonb)) into v_catalog
+	from jsonb_array_elements(v_catalog -> 'tools') tool
+	where tool ->> 'name' not in ('subagent_spawn','subagent_wait','subagent_status','subagent_cancel')
+		and not (v_workspace_kind = 'git_repo' and tool ->> 'name' in (
+			'coding_subworktree_create','coding_subworktree_diff','coding_subworktree_merge','coding_subworktree_cleanup'
+		));
+	if v_workspace_kind = 'surface_folder' then$new$
+	]
+);
+
+select pg_temp.sp2_patch(
 	'public.qorpera_native_surface_read_session_turn(uuid,uuid,uuid)'::regprocedure,
 	array[
 $old$		'missionId', v_session.mission_id,$old$,

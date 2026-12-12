@@ -1,5 +1,12 @@
 import { UUID_PATTERN as UUID } from "./wire-values.ts";
 
+export const CLOUD_CODING_HARNESSES = ["codex", "claude-code", "gemini"] as const;
+export type CloudCodingHarness = (typeof CLOUD_CODING_HARNESSES)[number];
+
+export function isCloudCodingHarness(value: unknown): value is CloudCodingHarness {
+	return CLOUD_CODING_HARNESSES.some((harness) => harness === value);
+}
+
 export interface CloudCodingSessionLayout {
 	readonly workerId: string;
 	readonly configurationRoot: string;

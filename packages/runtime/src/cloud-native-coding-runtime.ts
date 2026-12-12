@@ -7,6 +7,7 @@ import {
 	type CloudCodingCommandScope,
 	type CloudCodingPullRequest,
 	type CloudCodingRepository,
+	isCloudCodingHarness,
 	isRecord,
 	type JsonValue,
 	parseCloudCodingPullRequest,
@@ -777,7 +778,7 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 				!Number.isSafeInteger(coding.sequence) ||
 				Number(coding.sequence) < 1 ||
 				coding.sequence !== wake.payload.sequence ||
-				(coding.harness !== "codex" && coding.harness !== "claude-code" && coding.harness !== "gemini") ||
+				!isCloudCodingHarness(coding.harness) ||
 				coding.branch !== `qorpera/coding/${coding.workerId}` ||
 				typeof coding.goal !== "string" ||
 				!coding.goal.trim() ||
@@ -837,6 +838,8 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 		// WHY: Fail closed before touching turn context or Codex when Claude Code coding is unconfigured.
 		if (isClaudeTurn && !this.#claude) throw new Error("CODING_CLAUDE_DRIVER_UNAVAILABLE");
 		if (isGeminiTurn && !context.gemini) throw new Error("CODING_GEMINI_DRIVER_UNAVAILABLE");
+		if (context.gemini && (!isGeminiTurn || initial.coding.model !== context.gemini.model))
+			throw new Error("CODING_TURN_SCOPE_DIFFERS");
 		const isSurfaceWorkspace = isSurfaceWorkspaceKind(initial.workspaceKind);
 		const surfaceSession = context.surfaceSession;
 		if (isSurfaceWorkspace && !surfaceSession) throw new Error("CODING_SURFACE_SESSION_REQUIRED");

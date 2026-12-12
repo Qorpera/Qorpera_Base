@@ -637,6 +637,15 @@ describe("worker dispatch and completion envelopes", () => {
 		};
 		const turn = { ...wake, payload: { ...wake.payload, species: "coding", coding } };
 		expect(parseCloudWakeEnvelope(turn, identity).payload.species).toBe("coding");
+		expect(
+			parseCloudWakeEnvelope(
+				{
+					...turn,
+					payload: { ...turn.payload, coding: { ...coding, harness: "gemini" } },
+				},
+				identity,
+			).payload.coding,
+		).toMatchObject({ harness: "gemini", sequence: 1 });
 		expect(() =>
 			parseCloudWakeEnvelope(
 				{ ...turn, source: { ...turn.source, occurrenceKey: `${turn.source.occurrenceKey}:codex` } },
@@ -729,7 +738,7 @@ describe("worker dispatch and completion envelopes", () => {
 		const claude = { ...wake, payload: { ...wake.payload, harness: "claude-code" } };
 		expect(parseCloudWakeEnvelope(claude, identity).payload.harness).toBe("claude-code");
 		// Codex is never named, nothing else is a plain worker's harness, and a coding turn's harness is in its scope.
-		for (const harness of ["codex", "claude", null, ""])
+		for (const harness of ["codex", "claude", "gemini", null, ""])
 			expect(() => parseCloudWakeEnvelope({ ...wake, payload: { ...wake.payload, harness } }, identity)).toThrow(
 				"Invalid worker dispatch wake",
 			);

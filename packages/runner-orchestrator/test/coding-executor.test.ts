@@ -1820,6 +1820,14 @@ describe("the coding executor over a session turn", () => {
 		expect(() => parseCodingSessionClaim(claimJson(workerId, randomUUID(), { branch: "main" }))).toThrow(
 			"Invalid coding claim",
 		);
+		expect(
+			parseCodingSessionClaim(
+				claimJson(workerId, randomUUID(), {
+					harness: "gemini",
+					model: "gemini-4-neon",
+				}),
+			),
+		).toMatchObject({ harness: "gemini", model: "gemini-4-neon" });
 		expect(() => parseCodingSessionClaim(claimJson(workerId, randomUUID(), { harness: "cursor" }))).toThrow(
 			"Invalid coding claim",
 		);

@@ -9,10 +9,10 @@ export interface RpcCatalogEntry {
 }
 
 export const RPC_CATALOG_META = {
-	migrationCount: 1000,
-	lastMigration: "20260930970000_gpt_6_3_astra.sql",
-	migrationsSha256: "770543a70d3fc3157d34bbbbb77ea9982274682a2fa496e1e7d99586b5ecde96",
-	rpcCount: 3144,
+	migrationCount: 1001,
+	lastMigration: "20260930971000_swarm_gemini_coding_admission.sql",
+	migrationsSha256: "7873b03d2b2429011defdcb68315f4d7adb4fe6426c4af90bf160db929139440",
+	rpcCount: 3147,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -1429,6 +1429,8 @@ export const RPC_CATALOG = {
 	qorpera_friend_pair: { overloads: [{ r: ["p_a","p_b"], o: [] }], roles: ["service_role"] },
 	qorpera_friends_leaderboard: { overloads: [{ r: [], o: [] }], roles: ["authenticated","service_role"] },
 	qorpera_gate_runtime_office_reset_phase: { overloads: [{ r: ["p_reset","p_phase"], o: [] }], roles: [] },
+	qorpera_gemini_coding_available: { overloads: [{ r: ["p_profile_id","p_user_id"], o: [] }], roles: [] },
+	qorpera_gemini_coding_selected: { overloads: [{ r: ["p_profile_id","p_user_id"], o: [] }], roles: [] },
 	qorpera_gemini_current_month: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_gemini_image_microdollars: { overloads: [{ r: ["p_model","p_input","p_cached","p_text_output","p_image_output"], o: [] }], roles: [] },
 	qorpera_gemini_key_cap_reached: { overloads: [{ r: ["p_key"], o: [] }], roles: [] },
@@ -2535,6 +2537,7 @@ export const RPC_CATALOG = {
 	qorpera_run_had_effect: { overloads: [{ r: ["p_run_id"], o: [] }], roles: [] },
 	qorpera_run_head_follows_session_pin: { overloads: [{ r: ["p_run","p_session_snapshot_id"], o: [] }], roles: [] },
 	qorpera_run_image_gemini_key: { overloads: [{ r: ["p_run"], o: [] }], roles: [] },
+	qorpera_run_is_gemini_coding: { overloads: [{ r: ["p_run"], o: [] }], roles: [] },
 	qorpera_run_is_gemini_conversation: { overloads: [{ r: ["p_run"], o: [] }], roles: [] },
 	qorpera_run_last_progress_at: { overloads: [{ r: ["p_run_id","p_started_at"], o: [] }], roles: [] },
 	qorpera_run_log_narrow: { overloads: [{ r: ["p_run_id"], o: [] }], roles: [] },

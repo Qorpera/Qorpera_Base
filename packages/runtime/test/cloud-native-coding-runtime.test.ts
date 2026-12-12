@@ -205,6 +205,66 @@ function fixture() {
 }
 
 describe("the coding composition of a native turn", () => {
+	it("requires a matching Gemini driver before admitting the coding tools and the durable finish", async () => {
+		const f = fixture();
+		f.coding.harness = "gemini";
+		(f.turn.wake.payload as Record<string, unknown>).coding = { harness: "gemini" };
+		await expect(f.runtime.execute(f.request, "/private", f.context.signal, f.turn)).rejects.toThrow(
+			"CODING_GEMINI_DRIVER_UNAVAILABLE",
+		);
+		f.turn.gemini = {
+			model: "gemini-4-neon",
+			effort: "medium",
+			apiKey: "test-key",
+			initialSpendMicrodollars: 0,
+			monthlyCapCents: 500,
+		};
+		await expect(f.runtime.execute(f.request, "/private", f.context.signal, f.turn)).rejects.toThrow(
+			"CODING_TURN_SCOPE_DIFFERS",
+		);
+		expect(runCloudNativeRunToolSession).not.toHaveBeenCalled();
+		f.coding.model = f.turn.gemini.model;
+		vi.mocked(runCloudNativeRunToolSession).mockImplementation(async (options) => {
+			expect(options.gemini).toMatchObject(f.turn.gemini!);
+			expect(options.prompt).not.toContain("test-key");
+			const run = await CloudNativeToolRun.open(f.binding, f.control, options.signal);
+			try {
+				const adapters = await options.tools(
+					f.authority.identity,
+					new CloudNativeToolOperations(run, f.control),
+					run,
+				);
+				expect(adapters.tools.map((tool) => tool.name)).toEqual(
+					expect.arrayContaining([
+						"coding_run_command",
+						"coding_ask",
+						"coding_subworktree_create",
+						"subagent_spawn",
+						"subagent_wait",
+						"subagent_status",
+						"subagent_cancel",
+					]),
+				);
+				const finish = adapters.tools.find((tool) => tool.name === "coding_finish")!;
+				await finish.execute(
+					finish.parseArguments({
+						operationKey: "complete",
+						headSha: f.coding.baseSha,
+						summary: "Inspected the checkout",
+					}),
+					f.context,
+				);
+				return { providerSessionId: "gemini-turn", toolCalls: 1, codexVersion: "gemini", fencedRequests: 2 };
+			} finally {
+				run.close();
+			}
+		});
+		await expect(f.runtime.execute(f.request, "/private", f.context.signal, f.turn)).resolves.toMatchObject({
+			providerSessionId: "gemini-turn",
+		});
+		expect(f.coding.submission).toMatchObject({ kind: "finish", state: "submitted" });
+	});
+
 	it("fails closed on claude-code coding turns instead of falling back to Codex", async () => {
 		const f = fixture();
 		f.coding.harness = "claude-code";

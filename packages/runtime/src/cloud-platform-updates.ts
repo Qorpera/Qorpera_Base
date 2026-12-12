@@ -749,6 +749,13 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		text: "Every agent run now receives the company's live reading in its cached head, and every Surface and coding turn automatically receives distilled lessons from founder discards, verification retries, and shipped Missions alongside the company skills index. Founders can inspect live harness telemetry, token spend, subagent adoption, discard categories, and Surface reliability from the Swarm Runtime tab in Diagnostics.",
 	},
 	{
+		id: "gemini-coding-choice",
+		kind: "model",
+		date: "2026-12-12",
+		title: "Gemini for coding sessions",
+		text: "Members with an active Gemini key and a compatible executor can select Gemini for coding in Settings. Use the gemini harness for their coding sessions only when they have made that choice. Coding and its subagents share the member's Gemini spending limit. If access ends, ask the member to check their key and coding preference.",
+	},
+	{
 		id: "gpt-6-3-astra-default",
 		kind: "model",
 		date: "2026-12-12",

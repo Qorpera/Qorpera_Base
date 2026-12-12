@@ -1,4 +1,6 @@
 import {
+	CLOUD_CODING_HARNESSES,
+	type CloudCodingHarness,
 	type CloudCodingRepository,
 	compileIdentityTokensCss,
 	IDENTITY_BRIEF_PATH,
@@ -455,7 +457,7 @@ export interface WorkerBriefFile {
 	readonly id: string;
 	readonly title: string;
 	readonly species: "in-house" | "coding";
-	readonly harness?: "codex" | "claude-code";
+	readonly harness?: CloudCodingHarness;
 	readonly repository?: CloudCodingRepository;
 	readonly access: "read" | "write";
 	readonly revival: "each" | "batch";
@@ -1629,14 +1631,14 @@ function workerCoding(
 	fields: StateFields,
 	species: "in-house" | "coding" | null,
 	problems: StateProblems,
-): { harness: "codex" | "claude-code"; repository: CloudCodingRepository } | null {
+): { harness: CloudCodingHarness; repository: CloudCodingRepository } | null {
 	if (species !== "coding") {
 		for (const key of ["repository", "base_branch"])
 			if (fields.has(key) && species === "in-house")
 				problems.add("value", fields.line(key), key, `${key} belongs to a coding session's brief`);
 		return null;
 	}
-	const harness = fields.choice("harness", true, ["codex", "claude-code"] as const);
+	const harness = fields.choice("harness", true, CLOUD_CODING_HARNESSES);
 	const repository = fields.text("repository", true, 240);
 	const baseBranch = fields.text("base_branch", true, 200);
 	let parsed: CloudCodingRepository | null = null;

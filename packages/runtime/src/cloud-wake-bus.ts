@@ -1,5 +1,5 @@
 import { osRelative } from "@qorpera/cloud-client/company-state-files";
-import { isUuidAnyCase } from "@qorpera/contracts";
+import { isCloudCodingHarness, isUuidAnyCase } from "@qorpera/contracts";
 import { CloudControlRpcRefused, cloudControlPause } from "./cloud-control-errors.ts";
 import {
 	type CloudNativeToolBinding,
@@ -115,7 +115,7 @@ function codingScope(value: unknown, sequence: unknown): boolean {
 				typeof repository.baseBranch === "string"
 			: repository === null;
 	return (
-		(scope.harness === "codex" || scope.harness === "claude-code") &&
+		isCloudCodingHarness(scope.harness) &&
 		validRepository &&
 		typeof scope.branch === "string" &&
 		/^qorpera\/coding\/[0-9a-f-]{36}$/.test(scope.branch) &&

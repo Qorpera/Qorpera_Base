@@ -1,4 +1,9 @@
-import { POSTGRES_UUID_PATTERN, parseCloudCodingRepository } from "@qorpera/contracts";
+import {
+	CLOUD_CODING_HARNESSES,
+	isCloudCodingHarness,
+	POSTGRES_UUID_PATTERN,
+	parseCloudCodingRepository,
+} from "@qorpera/contracts";
 import type { CloudCompanyPathControl } from "./cloud-company-path-gateway.ts";
 import type { CloudFolderTodoChange, CloudFolderTodoListing, CloudFolderTodos } from "./cloud-folder-todos.ts";
 import type {
@@ -456,9 +461,9 @@ function buildParentTools(
 				species: { type: "string", enum: ["in-house", "coding"], description: "coding for a coding session." },
 				harness: {
 					type: "string",
-					enum: ["codex", "claude-code"],
+					enum: [...CLOUD_CODING_HARNESSES],
 					description:
-						"A coding session's agent. On any other worker, claude-code: Claude Code does the work instead of a run of you, on your machine and on the asking member's own Claude sign-in, in parallel up to that member's configured parallel limit (extras wait in the queue); only when a member asks for Claude Code or picked Claude for the conversation. Give it access write: it works with your own rights on your machine and in the company's files, and saveTo is where its files go, not a limit.",
+						"Use gemini only for coding when set as the member’s coding default. For other workers, claude-code: Claude Code does the work instead of a run of you, on your machine and on the asking member's own Claude sign-in, up to the member's parallel limit (extras queue). Use it when the member requests Claude Code or picked Claude for this conversation. Give it write access. It has your rights on the machine and company files. saveTo sets an output folder without restricting access.",
 				},
 				repository: {
 					type: "object",
@@ -605,8 +610,8 @@ function buildParentTools(
 					throw new CloudToolArgumentRefusal("species must be in-house or coding");
 				if (a.species === "coding") {
 					// A coding session: one harness, one repository, read access; it runs for the member who asked.
-					if (a.harness !== "codex" && a.harness !== "claude-code")
-						throw new CloudToolArgumentRefusal("a coding session needs harness codex or claude-code");
+					if (!isCloudCodingHarness(a.harness))
+						throw new CloudToolArgumentRefusal("a coding session needs harness codex, claude-code or gemini");
 					if (a.access !== "read")
 						throw new CloudToolArgumentRefusal(
 							"a coding session takes access read; its changes land in its repository",
