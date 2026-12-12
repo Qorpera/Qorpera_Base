@@ -42,7 +42,7 @@ export async function renderCatalogSql() {
 	return [
 		BEGIN,
 		`-- Catalog version ${catalog.CLOUD_CONNECTOR_CATALOG_VERSION}: ${rows.length} operations.`,
-		"create temporary table qorpera_connector_catalog_release (like public.qorpera_cloud_connector_operations including defaults) on commit drop;",
+		"create temporary table qorpera_connector_catalog_release (like public.qorpera_cloud_connector_operations including defaults);",
 		"insert into pg_temp.qorpera_connector_catalog_release",
 		`\t(${columns})`,
 		"values",
@@ -58,6 +58,7 @@ export async function renderCatalogSql() {
 		`insert into public.qorpera_cloud_connector_operations (${columns})`,
 		`select ${columns} from pg_temp.qorpera_connector_catalog_release`,
 		"on conflict (connector_id,operation_id,version) do nothing;",
+		"drop table pg_temp.qorpera_connector_catalog_release;",
 		END,
 	].join("\n");
 }
