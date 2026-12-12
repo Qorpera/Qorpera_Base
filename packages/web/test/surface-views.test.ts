@@ -2241,9 +2241,11 @@ describe("the surface page", () => {
 		store.dispose();
 	});
 
-	it("restores the same GitHub placeholder after switching to an unavailable Edge site", async () => {
+	it("keeps publishing manual after switching to an unavailable Edge site or disconnecting", async () => {
 		const connected = summary({
 			activeSessionCount: 0,
+			hasUnpublishedChanges: true,
+			unpublishedChangeCount: 2,
 			pendingChangeCount: 0,
 			externalHostUrl: "https://shop.example.com",
 			publishTarget: "github_push",
@@ -2259,10 +2261,14 @@ describe("the surface page", () => {
 		);
 		await store.load();
 		const mount = vi.fn(() => undefined);
-		const view = new SurfaceView(
-			{ store, mount, sitePanel: true, isSiteLive: () => false, openMigration: vi.fn() },
-			"website",
-		);
+		const enable = vi.spyOn(store, "setAutoPublish");
+		const publish = vi.spyOn(store, "publish");
+		const open = () =>
+			new SurfaceView(
+				{ store, mount, sitePanel: true, isSiteLive: () => false, canWrite: () => true, openMigration: vi.fn() },
+				"website",
+			);
+		let view = open();
 		document.body.append(view.el);
 		await flush();
 		view.update();
@@ -2271,16 +2277,23 @@ describe("the surface page", () => {
 
 		for (const surface of [
 			summary({ ...connected, publishTarget: "qorpera_edge" }),
-			summary({ ...connected, externalHostUrl: null }),
+			summary({ ...connected, publishTarget: "qorpera_edge", externalHostUrl: null }),
 		]) {
 			current = workspace([], { surface });
 			await store.refreshWorkspace(SURFACE);
 			view.update();
-			expect(view.el.querySelector(".surface-site-header")).toBeNull();
+			expect(view.el.querySelector(".surface-site-header")).not.toBeNull();
 			expect(view.el.querySelector(".surface-mount")?.textContent).toContain("Nothing is live yet.");
-			expect(view.el.querySelector<HTMLTextAreaElement>(".surface-input")?.placeholder).toBe(
-				"Describe a change — it runs as its own session",
-			);
+			expect(view.el.querySelector<HTMLTextAreaElement>(".surface-input")?.placeholder).toBe("Ask for a change");
+			view.dispose();
+			view.el.remove();
+			view = open();
+			document.body.append(view.el);
+			await flush();
+			view.update();
+			expect(view.el.querySelector(".surface-site-header")).not.toBeNull();
+			expect(enable).not.toHaveBeenCalled();
+			expect(publish).not.toHaveBeenCalled();
 		}
 
 		current = workspace([], { surface: connected });

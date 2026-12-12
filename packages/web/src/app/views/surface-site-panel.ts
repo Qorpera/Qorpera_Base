@@ -1829,7 +1829,7 @@ export class SurfaceSitePanel {
 			repositoryKey: surface.repositoryKey ?? "",
 			repositorySubpath: surface.repositorySubpath ?? "",
 			provider: surface.externalHostProvider ?? "cloudflare",
-			url: address ?? surface.externalHostUrl ?? (this.#siteName() ? `https://${this.#siteName()}` : ""),
+			url: address ?? surface.externalHostUrl ?? "",
 			target: surface.externalHostUrl ? (surface.publishTarget ?? "github_pr") : "github_pr",
 		};
 		this.#repos = undefined;

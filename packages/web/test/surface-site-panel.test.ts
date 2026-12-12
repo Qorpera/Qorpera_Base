@@ -1340,6 +1340,7 @@ describe("the website site panel", () => {
 		expect(text(".surface-site-problem")).toBe("Use a relative subfolder like packages/web.");
 		await type(field("Subfolder (optional)")!, "landing/");
 		await press("wizard-next");
+		expect(field("Address visitors use today")!.value).toBe("");
 		await press("provider:vercel");
 		await type(field("Address visitors use today")!, "https://qorpera.com/");
 		await press("wizard-next");

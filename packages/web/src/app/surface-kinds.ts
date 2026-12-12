@@ -147,7 +147,9 @@ export function isLayeredWebsite(
 	looks: Readonly<Record<string, SurfaceLook>> = {},
 ): boolean {
 	if (surface.archetype !== "live_build" || surface.sourceKind !== "code_repo") return false;
-	if (edgeLive !== true && !isExternallyHostedWebsite(surface)) return false;
+	const boundRepository =
+		surface.repositoryKey && (surface.repositoryKey !== `surfaces/${surface.slug}` || surface.repositorySubpath);
+	if (edgeLive !== true && !boundRepository && !isSurfaceExternalHostUrl(surface.externalHostUrl)) return false;
 	const look = surfaceLookOf(surface, looks);
 	return look.kind === "website" && !isDirectApplySurface(surface, look);
 }
