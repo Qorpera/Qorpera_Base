@@ -1662,7 +1662,9 @@ export class SurfaceView {
 	#showPrimary(surface: SurfaceSummary, preview: SurfacePreviewCompositionState | undefined): boolean {
 		const store = this.#host.store;
 		if (store.state.mode === "live" || !preview || preview.primary.status === "live_baseline") return false;
-		return !this.#publicAddress(surface) || store.shownPreviewChangeCount(surface.id) > 0;
+		if (!this.#publicAddress(surface)) return true;
+		if (store.isPreviewSyncing(surface.id) || !store.shownPreviewChangeCount(surface.id)) return false;
+		return preview.primary.status !== "ready" || store.layerPreviewReady(surface.id);
 	}
 
 	#isMountLoading(surface: SurfaceSummary): boolean {

@@ -1027,6 +1027,35 @@ describe("the website site panel", () => {
 		done();
 	});
 
+	it("keeps a dismissed version out of Preview while its replacement is still loading", async () => {
+		const { press, view, store, client, settle, done } = await sitePanel({
+			shown: { externalHostUrl: "https://thetaband.dk", publishTarget: "github_pr" },
+			sessions: [layer(HERO, "Homepage", HERO_CHANGE), optionsSession()],
+		});
+		const frames = view.el.querySelector<HTMLElement>(".surface-frames")!;
+		const loading = view.el.querySelector<HTMLElement>(".surface-loading")!;
+		store.tryLayerVersion(SURFACE, "options:cards:layout", "card-3");
+		await settle();
+		expect(store.previewSelection(SURFACE).toggledChangeIds).toEqual([HERO_CHANGE, "card-0", "card-3"]);
+		expect(frames.hidden).toBe(false);
+		await press("show-live");
+		expect(store.state.layerTrial).toBeUndefined();
+		expect(view.el.querySelector("iframe.surface-public-site")).not.toBeNull();
+		const refreshed = deferred<SurfacePreviewCompositionState>();
+		vi.mocked(client.setPreviewSelection).mockReturnValueOnce(refreshed.promise);
+		await press("show-preview");
+		expect(store.previewSelection(SURFACE).toggledChangeIds).toEqual([HERO_CHANGE]);
+		expect(store.isPreviewSyncing(SURFACE)).toBe(true);
+		expect(frames.hidden).toBe(true);
+		expect(loading.hidden).toBe(false);
+		refreshed.resolve(readyPreview([HERO_CHANGE]));
+		await settle();
+		expect(loading.hidden).toBe(true);
+		expect(frames.hidden).toBe(false);
+		expect(store.layerPreviewReady(SURFACE)).toBe(true);
+		done();
+	});
+
 	it("restores selected layers after Live now and requires fresh confirmation to open the PR", async () => {
 		const { press, panel, text, client, view, store, done } = await sitePanel({
 			shown: { externalHostUrl: "https://thetaband.dk", publishTarget: "github_pr" },

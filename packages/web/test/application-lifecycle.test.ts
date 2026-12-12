@@ -2429,10 +2429,12 @@ describe("a new website's first publish in the app", () => {
 		await draw();
 		expect(document.querySelector("dialog.search-window[open]")).not.toBeNull();
 		document.dispatchEvent(new KeyboardEvent("keydown", { key: "k", ctrlKey: true, cancelable: true }));
+		toggle.focus();
 		toggle.click();
 		await draw();
 		expect(rail.inert).toBe(true);
 		expect(reopen.hidden).toBe(false);
+		expect(document.activeElement).toBe(reopen);
 		expect(getComputedStyle(reopen).left).toBe("22px");
 		expect(getComputedStyle(reopen).top).toBe("13px");
 		reopen.click();
@@ -2440,6 +2442,7 @@ describe("a new website's first publish in the app", () => {
 		expect(rail.inert).toBe(false);
 		expect(reopen.hidden).toBe(true);
 		expect(frame.classList.contains("rail-compact")).toBe(true);
+		expect(document.activeElement).toBe(toggle);
 		toggle.click();
 		location.hash = `#/c/${profileA.profileId}/team`;
 		await draw();
