@@ -389,8 +389,9 @@ test("the first in the quick lane's queue takes no slot while the machine is sho
 
 test("a rebuilt test machine must hold the pinned Codex", () => {
 	const setup = readFileSync(new URL("../deploy/test-machine/guest-setup.sh", import.meta.url), "utf8");
-	const manifest = JSON.parse(readFileSync(new URL("../deploy/first-node/native-codex/guest-package-manifest.json", import.meta.url), "utf8"));
-	assert.match(setup, new RegExp(`^CODEX_SHA256=${manifest.nativeCompany.binarySha256}$`, "m"));
+	// WHY: The guest manifest stays on the previous release until the release branch checks it against this artifact.
+	const pin = JSON.parse(readFileSync(new URL("../deploy/first-node/native-codex/linux-x64-artifact.json", import.meta.url), "utf8"));
+	assert.equal(setup.match(/^CODEX_SHA256=([a-f0-9]{64})$/m)?.[1], pin.artifact.sha256);
 	// The check stops the script before it writes the versions file, without which the machine counts as not set up.
 	assert.ok(setup.indexOf('echo "${CODEX_SHA256}  /opt/qorpera-codex-fence/codex" | sha256sum -c -') > 0);
 	assert.ok(setup.indexOf("sha256sum -c - || {") < setup.indexOf("| tee /etc/qorpera-test-machine-versions"));
