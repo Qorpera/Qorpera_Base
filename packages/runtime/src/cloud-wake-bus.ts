@@ -98,6 +98,24 @@ function closedWithOptional(
 
 /** The coding scope the executor admitted the turn with: harness, repository,
  * branch and the same sequence. Other keys (vm, session ref) pass through. */
+export function workerDelegationTodo(work?: Readonly<Record<string, unknown>>): string | undefined {
+	if (!work || !Object.hasOwn(work, "delegation")) return undefined;
+	const grant = closed(work.delegation, ["depth", "parentWorkerId", "allowed"]);
+	const todo = closed(work.todo, ["todoKey", "title", "path"]);
+	if (
+		work.species !== "in-house" ||
+		work.harness !== undefined ||
+		typeof grant.allowed !== "boolean" ||
+		(grant.depth !== 0 && grant.depth !== 1 && grant.depth !== 2) ||
+		(grant.depth === 0 ? grant.parentWorkerId !== null : wakeUuid(grant.parentWorkerId) === work.workerId) ||
+		(grant.allowed && (grant.depth >= 2 || work.access !== "write" || work.sequence !== 1)) ||
+		typeof todo.todoKey !== "string" ||
+		!WORK_KEY.test(todo.todoKey)
+	)
+		throw new Error("Invalid worker delegation");
+	return grant.allowed ? todo.todoKey : undefined;
+}
+
 function codingScope(value: unknown, sequence: unknown): boolean {
 	if (!value || typeof value !== "object" || Array.isArray(value)) return false;
 	const scope = value as Record<string, unknown>;
@@ -637,6 +655,9 @@ export function parseCloudWakeEnvelope(value: unknown, identity: CloudNativeTool
 			"dispatch",
 			...(coding ? ["coding"] : []),
 			...(harnessNamed ? ["harness"] : []),
+			...(payloadBody && typeof payloadBody === "object" && Object.hasOwn(payloadBody, "delegation")
+				? ["delegation"]
+				: []),
 			...(claudeNamed ? ["claude"] : []),
 			...(surfaceSessionNamed ? ["surfaceSession"] : []),
 		]);
@@ -652,6 +673,7 @@ export function parseCloudWakeEnvelope(value: unknown, identity: CloudNativeTool
 			"completion",
 		]);
 		closed(work.todo, ["todoKey", "title", "path"]);
+		workerDelegationTodo(work);
 		if (surfaceSessionNamed) {
 			if (!coding) throw new Error("Invalid worker dispatch wake");
 			const surfaceSession = closed(work.surfaceSession, ["sessionId", "surfaceId", "surfaceSlug", "leaseToken"]);

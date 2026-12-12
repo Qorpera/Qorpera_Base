@@ -623,6 +623,26 @@ describe("worker dispatch and completion envelopes", () => {
 		expect(parsed.policy.maxPublicSends).toBe(0);
 		expect(Object.isFrozen(parsed.payload.dispatch)).toBe(true);
 	});
+	it("checks an optional worker delegation grant against its depth, scope and assignment", () => {
+		const { identity, wake } = workerWakeFixture("worker-dispatch");
+		const delegation = { depth: 0, parentWorkerId: null, allowed: true };
+		const payload = { ...wake.payload, access: "write", delegation };
+		expect(parseCloudWakeEnvelope({ ...wake, payload }, identity).payload.delegation).toEqual(delegation);
+		const child = { ...delegation, depth: 1, parentWorkerId: randomUUID() };
+		expect(
+			parseCloudWakeEnvelope({ ...wake, payload: { ...payload, delegation: child } }, identity).payload.delegation,
+		).toEqual(child);
+		for (const invalid of [
+			{ access: "read" },
+			{ harness: "claude-code" },
+			{ delegation: { ...child, depth: 2 } },
+			{ delegation: { ...child, depth: -1 } },
+			{ delegation: { ...child, parentWorkerId: wake.source.id } },
+			{ delegation: { ...delegation, depth: 1 } },
+			{ delegation: { ...child, allowed: "true" } },
+		])
+			expect(() => parseCloudWakeEnvelope({ ...wake, payload: { ...payload, ...invalid } }, identity)).toThrow();
+	});
 	it("admits a coding session turn: species coding with the executor's scope, up to 64 turns, read access", () => {
 		const { identity, wake } = workerWakeFixture("worker-dispatch");
 		const workerId = wake.source.id;

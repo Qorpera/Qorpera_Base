@@ -705,6 +705,38 @@ describe("agent todo and worker tools", () => {
 		}
 	});
 
+	it("requires a write-enabled in-house Codex dispatch for delegated workers", async () => {
+		const f = await fixture();
+		try {
+			const root = { ...dispatch, access: "write", harness: "codex", allowSubworkers: true, operationKey: "root" };
+			expect(body(await f.boundary.invoke("root", "qorpera", "manage_worker", root)).status).toBe("ok");
+			expect(f.folderWorkers.change.mock.calls.at(-1)?.[0]).toMatchObject({
+				allowSubworkers: true,
+				harness: "codex",
+			});
+			for (const change of [
+				{ access: "read" },
+				{ species: "coding" },
+				{ harness: "claude-code" },
+				{ allowSubworkers: 1 },
+			]) {
+				const id = randomUUID();
+				expect(
+					body(
+						await f.boundary.invoke(id, "qorpera", "manage_worker", {
+							...root,
+							operationKey: id,
+							...change,
+						}),
+					).status,
+				).toBe("denied");
+			}
+			expect(f.folderWorkers.change).toHaveBeenCalledTimes(1);
+		} finally {
+			f.run.close();
+		}
+	});
+
 	it("names a plain worker's harness only when the model names it, claude-code or codex", async () => {
 		const f = await fixture();
 		try {

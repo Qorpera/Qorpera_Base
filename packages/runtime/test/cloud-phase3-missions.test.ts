@@ -231,19 +231,48 @@ describe("Phase 3 missions, blackboard, cross-surface tools, and sub-worker dept
 		const defaultWorkerTools = cloudWorkerTools(binding, identity, wake, opts);
 		expect(defaultWorkerTools.map((t) => t.name)).toEqual(["report_work"]);
 
-		const depth1Tools = cloudWorkerTools(binding, identity, wake, {
-			...opts,
-			allowSubworkers: true,
-			workerDepth: 1,
-		});
-		expect(depth1Tools.map((t) => t.name)).toEqual(["report_work", "manage_todo", "manage_worker"]);
+		const payload = {
+			species: "in-house",
+			access: "write",
+			sequence: 1,
+			todo: { todoKey: "launch", title: "Launch", path: "todos/launch.md" },
+			delegation: { depth: 1, parentWorkerId: randomUUID(), allowed: true },
+		};
+		const depth1Tools = cloudWorkerTools(binding, identity, { ...wake, payload }, opts);
+		expect(depth1Tools.map((t) => t.name)).toEqual(["report_work", "manage_worker"]);
+		const tool = depth1Tools[1];
+		const dispatch = {
+			action: "dispatch",
+			operationKey: "delegate",
+			todoKey: "launch",
+			workerKey: "copy",
+			title: "Proofread",
+			goal: "Check wording",
+			definitionOfDone: "List errors",
+			access: "read",
+		};
+		expect(tool.parseArguments(dispatch)).toMatchObject({ ...dispatch, harness: "codex", revival: "batch" });
+		const invalid: Record<string, string | boolean>[] = [
+			{ todoKey: "other" },
+			{ action: "cancel" },
+			{ action: "decide" },
+			{ action: "status" },
+			{ species: "coding" },
+			{ harness: "claude-code" },
+			{ allowSubworkers: true },
+		];
+		for (const change of invalid) expect(() => tool.parseArguments({ ...dispatch, ...change })).toThrow();
 
-		const depth2Tools = cloudWorkerTools(binding, identity, wake, {
-			...opts,
-			allowSubworkers: true,
-			workerDepth: 2,
-		});
-		expect(depth2Tools.map((t) => t.name)).toEqual(["report_work"]);
+		const leaf = cloudWorkerTools(
+			binding,
+			identity,
+			{
+				...wake,
+				payload: { ...payload, delegation: { ...payload.delegation, depth: 2, allowed: false } },
+			},
+			opts,
+		);
+		expect(leaf.map((t) => t.name)).toEqual(["report_work"]);
 	});
 
 	it("parses SwarmMission wire payloads strictly", () => {

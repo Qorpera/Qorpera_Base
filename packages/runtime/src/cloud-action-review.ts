@@ -1542,6 +1542,7 @@ export function describeCloudAction(
 				: args.species === "coding"
 					? "Start a coding job"
 					: "Start a background worker";
+		if (args.allowSubworkers === true) add("delegation", "Up to six workers per parent, two levels on this todo");
 		const worker = text(args.workerKey);
 		// A follow-up names its worker by its key.
 		target =

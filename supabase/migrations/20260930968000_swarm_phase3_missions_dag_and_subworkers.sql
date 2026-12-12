@@ -38,6 +38,8 @@ end $$;
 
 alter table public.qorpera_runtime_workers
 	add column if not exists parent_worker_id uuid references public.qorpera_runtime_workers(id) on delete set null,
+	add column if not exists delegated_by_run_id uuid references public.qorpera_execution_runs(id) on delete restrict,
+	add column if not exists allow_subworkers boolean not null default false,
 	add column if not exists depth integer not null default 0 check (depth between 0 and 2);
 
 create index if not exists qorpera_runtime_workers_parent_idx
@@ -67,6 +69,169 @@ end $$;
 revoke all on function public.qorpera_worker_validate_depth(uuid)
 	from public, anon, authenticated, qorpera_secret_broker;
 grant execute on function public.qorpera_worker_validate_depth(uuid) to service_role;
+
+create function public.qorpera_subworker_stopped(p_worker public.qorpera_runtime_workers)
+returns boolean language sql stable security definer set search_path = '' as $$
+	select case when p_worker.parent_worker_id is null then false else exists (
+		select 1 from public.qorpera_runtime_workers parent
+		left join public.qorpera_runtime_workers ancestor on ancestor.id = parent.parent_worker_id
+		where parent.id = p_worker.parent_worker_id and (
+			parent.state = 'cancelled' or ancestor.state = 'cancelled'
+			or exists (
+				select 1 from public.qorpera_runner_jobs job
+				where job.run_id in (p_worker.delegated_by_run_id, parent.delegated_by_run_id)
+					and job.status = 'cancelled'
+			)
+		)
+	) end
+$$;
+revoke all on function public.qorpera_subworker_stopped(public.qorpera_runtime_workers)
+	from public, anon, authenticated, service_role, qorpera_secret_broker;
+
+select pg_temp.sp3_patch(
+	'public.qorpera_folder_worker_commit(uuid,jsonb,text,jsonb,jsonb,uuid,uuid)'::regprocedure,
+	array[
+$old$				where (v_action <> 'dispatch' or k not in ('claimedPaths','harness','owner','repository','species'))$old$,
+$new$				where (v_action <> 'dispatch' or k not in ('allowSubworkers','claimedPaths','harness','owner','repository','species'))$new$,
+$old$			or jsonb_typeof(coalesce(p_request -> 'claimedPaths', '[]')) <> 'array'))$old$,
+$new$			or jsonb_typeof(coalesce(p_request -> 'claimedPaths', '[]')) <> 'array'
+			or jsonb_typeof(coalesce(p_request -> 'allowSubworkers', 'false')) <> 'boolean'))$new$
+	]
+);
+
+select pg_temp.sp3_patch(
+	'public.qorpera_company_state_worker_targets(uuid,jsonb)'::regprocedure,
+	array[
+$old$		v_folder := public.qorpera_folder_key(v_request ->> 'folder');$old$,
+$new$		v_folder := public.qorpera_folder_key(v_request ->> 'folder');
+		if v_request ->> 'action' = 'dispatch' and v_request ->> 'runId' ~ c_uuid then
+			for v_row in select w.id from public.qorpera_runtime_workers w
+				join public.qorpera_wake_occurrences wake on wake.source_id = w.id and wake.id = w.occurrence_id
+				where wake.source_kind = 'worker-dispatch' and wake.run_id = (v_request ->> 'runId')::uuid
+					and w.folder_environment_id = p_environment_id loop
+				rank := 5; tbl := 'qorpera_runtime_workers'; key := v_row.id::text; mode := 'nokeyupdate'; return next;
+			end loop;
+		end if;$new$
+	]
+);
+
+select pg_temp.sp3_patch(
+	'public.qorpera_company_state_worker_rules(uuid,uuid,jsonb,uuid,text,jsonb,jsonb)'::regprocedure,
+	array[
+$old$	v_folder text := public.qorpera_company_state_worker_folder(p_key); v_worker public.qorpera_runtime_workers%rowtype;$old$,
+$new$	v_folder text := public.qorpera_company_state_worker_folder(p_key); v_worker public.qorpera_runtime_workers%rowtype;
+	v_parent public.qorpera_runtime_workers%rowtype;$new$,
+$old$		select * into v_run from public.qorpera_execution_runs where id = (p_actor ->> 'runId')::uuid;$old$,
+$new$		select * into v_run from public.qorpera_execution_runs where id = (p_actor ->> 'runId')::uuid;
+		v_parent := public.qorpera_run_worker(v_run.id);$new$,
+$old$			or (public.qorpera_run_worker(v_run.id)).id is not null) then$old$,
+$new$			or (v_parent.id is not null and (
+				v_action <> 'dispatch' or not v_parent.allow_subworkers or v_parent.depth >= 2
+				or v_parent.access <> 'write' or v_parent.species <> 'in-house' or v_parent.state <> 'active'
+				or v_parent.folder_retired_at is not null or v_parent.todo_id is distinct from v_todo.id
+				or v_parent.staff_agent_id is distinct from v_staff or v_parent.profile_id is distinct from p_profile_id
+				or v_parent.environment_id is distinct from p_environment_id
+				or v_parent.requested_by_user_id is distinct from (p_actor ->> 'requesterUserId')::uuid
+				or v_species <> 'in-house' or v_request ->> 'harness' is distinct from 'codex'
+				or v_request ? 'allowSubworkers' or public.qorpera_subworker_stopped(v_parent)
+				or not exists (select 1 from public.qorpera_wake_occurrences w
+					where w.id = v_parent.occurrence_id and w.run_id = v_run.id and w.source_id = v_parent.id)
+			))) then$new$,
+$old$			v_problem := 'only the agent''s own run manages its workers';$old$,
+$new$			v_problem := 'only the agent''s own run manages its workers';
+		elsif v_action = 'dispatch' and v_request -> 'allowSubworkers' = 'true'::jsonb
+			and (v_species <> 'in-house' or v_request ->> 'access' is distinct from 'write'
+				or v_request ->> 'harness' is distinct from 'codex') then
+			v_problem := 'Only a write-enabled in-house Codex worker can delegate';
+		elsif v_action = 'dispatch' and v_parent.id is not null and exists (
+			select 1 from public.qorpera_runtime_workers w where w.parent_worker_id = v_parent.id offset 5
+		) then
+			v_problem := 'A worker can dispatch at most six subworkers';$new$
+	]
+);
+
+select pg_temp.sp3_patch(
+	'public.qorpera_company_state_index_worker(uuid,uuid,uuid,text,uuid,jsonb)'::regprocedure,
+	array[
+$old$	v_todo uuid; v_count bigint; v_report jsonb;$old$,
+$new$	v_todo uuid; v_count bigint; v_report jsonb;
+	v_parent public.qorpera_runtime_workers%rowtype;
+	v_depth integer;$new$,
+$old$		insert into public.qorpera_runtime_workers(id, profile_id, environment_id, staff_agent_id, todo_id, worker_key, species, title,$old$,
+$new$		v_parent := public.qorpera_run_worker(v_commit.run_id);
+		v_depth := public.qorpera_worker_validate_depth(v_parent.id);
+		insert into public.qorpera_runtime_workers(id, profile_id, environment_id, staff_agent_id, todo_id, worker_key, species, title,$new$,
+$old$			folder_brief_version, folder_commit_id, owner_user_id, owner_sponsor_binding_id, owner_sponsor_version)$old$,
+$new$			folder_brief_version, folder_commit_id, owner_user_id, owner_sponsor_binding_id, owner_sponsor_version,
+			parent_worker_id, delegated_by_run_id, depth, allow_subworkers)$new$,
+$old$			v_commit.run_id, p_environment_id, v_folder_path, v_folder, p_version, p_commit_id,$old$,
+$new$			coalesce(v_parent.steering_run_id, v_commit.run_id), p_environment_id, v_folder_path, v_folder, p_version, p_commit_id,$new$,
+$old$			case when p_parse ->> 'species' = 'coding' then v_commit.requester_id end, v_binding, v_version)$old$,
+$new$			case when p_parse ->> 'species' = 'coding' then v_commit.requester_id end, v_binding, v_version,
+			v_parent.id, case when v_parent.id is not null then v_commit.run_id end, v_depth,
+			case when v_parent.id is null then coalesce((v_request ->> 'allowSubworkers')::boolean, false)
+				else v_parent.allow_subworkers and v_depth < 2 and p_parse ->> 'access' = 'write' end)$new$,
+$old$			completion_occurrence_id = null, occurrence_id = null, dispatch = v_dispatch, steering_run_id = v_commit.run_id,$old$,
+$new$			completion_occurrence_id = null, occurrence_id = null, dispatch = v_dispatch, steering_run_id = v_commit.run_id,
+			allow_subworkers = false,$new$
+	]
+);
+
+select pg_temp.sp3_patch(
+	'public.qorpera_folder_worker_dispatch_payload(public.qorpera_runtime_workers,public.qorpera_runtime_agent_todos)'::regprocedure,
+	array[
+$old$		'dispatch',p_worker.dispatch)$old$,
+$new$		'dispatch',p_worker.dispatch)
+		|| case when p_worker.allow_subworkers or p_worker.depth > 0 then jsonb_build_object(
+			'delegation', jsonb_build_object('depth',p_worker.depth,'parentWorkerId',p_worker.parent_worker_id,
+				'allowed',p_worker.allow_subworkers)
+		) else '{}'::jsonb end$new$
+	]
+);
+
+select pg_temp.sp3_patch(
+	'public.qorpera_folder_worker_parent(uuid,jsonb)'::regprocedure,
+	array[
+$old$	select * into v_parent from public.qorpera_runtime_worker_parents$old$,
+$new$	if v_sequence = 1 and v_worker.delegated_by_run_id is not null then
+		v_wake.parent_run_id := v_worker.delegated_by_run_id;
+	end if;
+	select * into v_parent from public.qorpera_runtime_worker_parents$new$
+	]
+);
+
+select pg_temp.sp3_patch(
+	'public.qorpera_assert_wake_work_allowed(uuid)'::regprocedure,
+	array[
+$old$			and (worker.state = 'cancelled' or worker.occurrence_id is distinct from wake.id)) then$old$,
+$new$			and (worker.state = 'cancelled' or (worker.depth > 0 and public.qorpera_subworker_stopped(worker)) or worker.occurrence_id is distinct from wake.id)) then$new$
+	]
+);
+
+select pg_temp.sp3_patch(
+	'public.qorpera_folder_worker_due(public.qorpera_runtime_workers)'::regprocedure,
+	array[
+$old$	select case$old$,
+$new$	select case
+		when p_worker.depth > 0 and public.qorpera_subworker_stopped(p_worker) then p_worker.state = 'active' or p_worker.completion_state = 'waiting'$new$
+	]
+);
+
+select pg_temp.sp3_patch(
+	'public.qorpera_folder_workers_company(uuid,integer)'::regprocedure,
+	array[
+$old$					if v_status = 'cancelled' or public.qorpera_worker_revival_stopped(v_worker.steering_run_id)$old$,
+$new$					if v_status = 'cancelled' or public.qorpera_worker_revival_stopped(v_worker.steering_run_id)
+						or (v_worker.depth > 0 and public.qorpera_subworker_stopped(v_worker))$new$,
+$old$							or public.qorpera_worker_revival_stopped(v_worker.steering_run_id) then 'parent_stopped' else 'todo_cancelled' end);$old$,
+$new$							or (v_worker.depth > 0 and public.qorpera_subworker_stopped(v_worker)) or public.qorpera_worker_revival_stopped(v_worker.steering_run_id) then 'parent_stopped' else 'todo_cancelled' end);$new$,
+$old$				elsif v_worker.folder_erased_at is not null then$old$,
+$new$				elsif v_worker.folder_erased_at is not null or (v_worker.depth > 0 and public.qorpera_subworker_stopped(v_worker)) then$new$,
+$old$							and s.folder_erased_at is null$old$,
+$new$							and s.folder_erased_at is null
+							and (s.depth = 0 or not public.qorpera_subworker_stopped(s))$new$
+	]
+);
 
 create table public.qorpera_missions (
 	id uuid primary key default gen_random_uuid(),

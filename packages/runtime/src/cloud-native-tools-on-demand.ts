@@ -87,6 +87,7 @@ export const CLOUD_DIRECT_TOOLS: Readonly<Record<CloudToolKind, ReadonlySet<stri
 		"recall_memory",
 		"read_skill",
 		"report_work",
+		"manage_worker",
 		"machine_start",
 		"machine_run",
 		"machine_read",

@@ -1,6 +1,7 @@
 import {
 	CLOUD_CODING_HARNESSES,
 	isCloudCodingHarness,
+	type JsonValue,
 	POSTGRES_UUID_PATTERN,
 	parseCloudCodingRepository,
 } from "@qorpera/contracts";
@@ -27,7 +28,7 @@ import {
 	MAX_CLOUD_TOOL_RESULT_BYTES,
 } from "./cloud-native-tool-boundary.ts";
 import type { CloudRuntimeToolOperation } from "./cloud-runtime-observability.ts";
-import type { CloudWakeEnvelope } from "./cloud-wake-bus.ts";
+import { type CloudWakeEnvelope, workerDelegationTodo } from "./cloud-wake-bus.ts";
 
 const OPERATION_KEY = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,95}$/;
 const WORK_KEY = /^[a-z0-9][a-z0-9._-]{0,63}$/;
@@ -195,15 +196,13 @@ export const CLOUD_WORKER_REPORT_TOOL_DESCRIPTION = [
 export function cloudWorkerTools(
 	binding: CloudNativeToolBinding,
 	identity: CloudNativeToolIdentity,
-	wake: Pick<CloudWakeEnvelope, "kind" | "source">,
+	wake: Pick<CloudWakeEnvelope, "kind" | "source"> & Partial<Pick<CloudWakeEnvelope, "payload">>,
 	/** Whether this run's workers can use company machines (only when a node serves them); and the run's todos and
 	 * workers as files. */
 	options: {
 		machines?: boolean;
 		folderTodos: CloudFolderTodos;
 		folderWorkers: CloudFolderWorkers;
-		allowSubworkers?: boolean;
-		workerDepth?: number;
 	},
 ): readonly CloudNativeTool[] {
 	const admitted = parseCloudNativeToolBinding(binding),
@@ -295,10 +294,45 @@ export function cloudWorkerTools(
 				return reportSaved(content) ? { ...content, completesTurn: true } : content;
 			},
 		};
-		if (!(options.allowSubworkers === true && (options.workerDepth ?? 0) < 2)) {
-			return [report];
-		}
-		return [report, ...buildParentTools(options, assertContext, folderTodos, folderWorkers)];
+		const todoKey = workerDelegationTodo(wake.payload);
+		if (!todoKey || identity.audienceKind !== "company") return [report];
+		const [, worker] = buildParentTools(options, assertContext, folderTodos, folderWorkers);
+		const fields = (worker.inputSchema as { properties: Record<string, JsonValue> }).properties;
+		const required = [
+			"action",
+			"operationKey",
+			"todoKey",
+			"workerKey",
+			"title",
+			"goal",
+			"definitionOfDone",
+			"access",
+		];
+		const allowed = [...required, "context", "sources", "saveTo"];
+		return [
+			report,
+			{
+				...worker,
+				description:
+					"Dispatch up to six independent in-house workers on this same todo. Use read access unless a worker needs to save files. Their reports go directly to the original agent. Complete your own part and call report_work, naming what you delegated.",
+				inputSchema: {
+					type: "object",
+					additionalProperties: false,
+					required,
+					properties: {
+						...Object.fromEntries(allowed.map((name) => [name, fields[name]])),
+						action: { type: "string", enum: ["dispatch"] },
+						todoKey: { type: "string", enum: [todoKey] },
+					},
+				},
+				parseArguments(value) {
+					const input = object(value, allowed, required);
+					if (input.action !== "dispatch" || input.todoKey !== todoKey)
+						throw new CloudToolArgumentRefusal("A worker can only delegate on its assigned todo");
+					return worker.parseArguments({ ...input, harness: "codex", revival: "batch" });
+				},
+			},
+		];
 	}
 
 	return buildParentTools(options, assertContext, folderTodos, folderWorkers);
@@ -422,7 +456,7 @@ function buildParentTools(
 					type: "string",
 					pattern: WORK_KEY.source,
 					description:
-						"The short name you give the worker, such as competitor-prices (lowercase letters, digits and single hyphens): the name of its folder in the todo's folder, which holds brief.md (what it was asked) and results.md (its report and your decision).",
+						"Folder under the todo that holds brief.md and results.md. Use lowercase letters, digits and single hyphens.",
 				},
 				title: { type: "string", minLength: 1, maxLength: 200 },
 				goal: { type: "string", minLength: 1, maxLength: 4000, description: "What to produce, up to 4000 bytes." },
@@ -458,7 +492,12 @@ function buildParentTools(
 					description:
 						"batch (the default): you are woken once every worker you dispatched in this run has reported. each: as soon as this one reports.",
 				},
-				species: { type: "string", enum: ["in-house", "coding"], description: "coding for a coding session." },
+				species: { type: "string", enum: ["in-house", "coding"] },
+				allowSubworkers: {
+					type: "boolean",
+					description:
+						"Allow an in-house Codex worker with write access to delegate on its todo, up to two levels.",
+				},
 				harness: {
 					type: "string",
 					enum: [...CLOUD_CODING_HARNESSES],
@@ -556,6 +595,7 @@ function buildParentTools(
 							"saveTo",
 							"revival",
 							"species",
+							"allowSubworkers",
 							"harness",
 							"repository",
 							"claimedPaths",
@@ -581,6 +621,15 @@ function buildParentTools(
 				workerKey: key("workerKey", a.workerKey, WORK_KEY),
 			};
 			if (action === "dispatch") {
+				if (a.allowSubworkers !== undefined && typeof a.allowSubworkers !== "boolean")
+					throw new CloudToolArgumentRefusal("allowSubworkers must be a boolean");
+				if (a.allowSubworkers) {
+					if (a.access !== "write" || a.species === "coding" || a.harness !== "codex")
+						throw new CloudToolArgumentRefusal(
+							"allowSubworkers needs an in-house worker with harness codex and write access",
+						);
+					request.allowSubworkers = true;
+				}
 				if (a.access !== "read" && a.access !== "write")
 					throw new CloudToolArgumentRefusal("access must be read or write");
 				if (a.revival !== undefined && a.revival !== "batch" && a.revival !== "each")
@@ -871,10 +920,6 @@ export async function describeCloudAgentOpenWork(
 	};
 }
 
-/** What a worker may use: its parent's reading tools, writing only when the
- * dispatch grants it, its office tools, and its single report. It has no mouth,
- * no coworker channel, no hiring, no routines and no workers of its own.
- */
 export function cloudWorkerToolFilter(wake: Pick<CloudWakeEnvelope, "kind" | "source" | "payload">) {
 	const isWorker = wake.kind === "agent" && wake.source.kind === "worker-dispatch";
 	// A coding session runs the coding composition, never the in-house worker tools.

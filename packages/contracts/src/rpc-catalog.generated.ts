@@ -11,8 +11,8 @@ export interface RpcCatalogEntry {
 export const RPC_CATALOG_META = {
 	migrationCount: 1001,
 	lastMigration: "20260930971000_swarm_gemini_coding_admission.sql",
-	migrationsSha256: "7873b03d2b2429011defdcb68315f4d7adb4fe6426c4af90bf160db929139440",
-	rpcCount: 3147,
+	migrationsSha256: "af5bc3a00dfe77e85dca539619873a195cb746eae9dde433837b1e45ec6a9679",
+	rpcCount: 3148,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -2903,6 +2903,7 @@ export const RPC_CATALOG = {
 	qorpera_structured_path_kind: { overloads: [{ r: ["p_key"], o: [] }], roles: [] },
 	qorpera_submit_coding_turn: { overloads: [{ r: ["p_binding","p_submission"], o: [] }], roles: ["service_role"] },
 	qorpera_submit_product_feedback: { overloads: [{ r: ["p_client_feedback_id","p_category","p_details","p_include_diagnostics"], o: ["p_diagnostics"] }], roles: ["authenticated","service_role"] },
+	qorpera_subworker_stopped: { overloads: [{ r: ["p_worker"], o: [] }], roles: [] },
 	qorpera_supersede_member_provider_logins: { overloads: [{ r: [], o: [] }], roles: ["service_role"] },
 	qorpera_surface_active_lessons_json: { overloads: [{ r: ["p_profile_id","p_surface_id"], o: [] }], roles: [] },
 	qorpera_surface_active_siblings_json: { overloads: [{ r: ["p_surface_id","p_exclude_session_id"], o: ["p_claimed_paths"] }], roles: [] },

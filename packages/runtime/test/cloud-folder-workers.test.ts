@@ -123,6 +123,18 @@ const DISPATCH: CloudFolderWorkerChange = {
 	revival: "batch",
 };
 
+it("records explicit delegation in the reviewed worker commit and directs children to report", async () => {
+	const f = await fixture({ files: { [TODO]: todoText() } });
+	await f.workers().change({ ...DISPATCH, access: "write", harness: "codex", allowSubworkers: true }, f.context);
+	expect(f.workerRequests[0]).toMatchObject({ allowSubworkers: true, harness: "codex", access: "write" });
+	const child = await fixture({ files: { [TODO]: todoText() } }, { outputFolder: FOLDER });
+	const result = parse(
+		await child.workers().change({ ...DISPATCH, workerKey: "child", harness: "codex" }, child.context),
+	);
+	expect(child.workerRequests[0]).not.toHaveProperty("allowSubworkers");
+	expect(result.next).toContain("report_work");
+});
+
 it("dispatches a worker as its folder with brief.md, under the call's review and the worker tool's request", async () => {
 	const f = await fixture({ files: { [TODO]: todoText() } });
 	const result = parse(await f.workers().change(DISPATCH, f.context));

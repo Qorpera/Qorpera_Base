@@ -749,6 +749,13 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		text: "Every agent run now receives the company's live reading in its cached head, and every Surface and coding turn automatically receives distilled lessons from founder discards, verification retries, and shipped Missions alongside the company skills index. Founders can inspect live harness telemetry, token spend, subagent adoption, discard categories, and Surface reliability from the Swarm Runtime tab in Diagnostics.",
 	},
 	{
+		id: "scoped-worker-delegation",
+		kind: "capability",
+		date: "2026-12-12",
+		title: "Delegation on an assigned todo",
+		text: "For work that benefits from separate reports, set allowSubworkers to true when dispatching an in-house worker with the codex harness and write access. It can dispatch up to six workers on the same todo. A write-enabled child can delegate one level further. Reports return to you for review and stopping a worker stops its descendants.",
+	},
+	{
 		id: "gemini-coding-choice",
 		kind: "model",
 		date: "2026-12-12",
