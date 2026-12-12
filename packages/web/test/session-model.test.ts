@@ -9,7 +9,7 @@ afterEach(() => {
 	vi.useRealTimers();
 });
 
-const model = { session_id: session.sessionId, model_id: "gpt-6-astra", reasoning_effort: "low", version: 0 };
+const model = { session_id: session.sessionId, model_id: "gpt-6.3-astra", reasoning_effort: "low", version: 0 };
 
 function setup() {
 	const f = fixture();
@@ -33,7 +33,7 @@ describe("conversation model transport", () => {
 		const f = setup();
 		expect(await f.control.read(session.sessionId, f.view.signal)).toEqual({
 			sessionId: session.sessionId,
-			modelId: "gpt-6-astra",
+			modelId: "gpt-6.3-astra",
 			reasoningEffort: "low",
 			version: 0,
 		});
@@ -110,7 +110,7 @@ describe("conversation model transport", () => {
 		f.fetch.mockResolvedValueOnce(Response.json({ ...model, service_tier: "fast" }));
 		expect(await f.control.read(session.sessionId)).toEqual({
 			sessionId: session.sessionId,
-			modelId: "gpt-6-astra",
+			modelId: "gpt-6.3-astra",
 			reasoningEffort: "low",
 			serviceTier: "fast",
 			version: 0,
@@ -146,7 +146,7 @@ describe("conversation model transport", () => {
 		f.fetch.mockResolvedValueOnce(Response.json(older));
 		expect(await f.control.read(session.sessionId)).toEqual({
 			sessionId: session.sessionId,
-			modelId: "gpt-6-astra",
+			modelId: "gpt-6.3-astra",
 			version: 0,
 		});
 		f.fetch.mockResolvedValueOnce(Response.json({ ...older, model_id: "gpt-6.2-sol", version: 1 }));
@@ -181,7 +181,7 @@ describe("conversation model transport", () => {
 	it.each([
 		{ session_id: id(90) },
 		{ model_id: "" },
-		{ model_id: " gpt-6-astra" },
+		{ model_id: " gpt-6.3-astra" },
 		{ model_id: "x".repeat(257) },
 		{ reasoning_effort: "" },
 		{ reasoning_effort: " low" },
@@ -196,17 +196,17 @@ describe("conversation model transport", () => {
 		{ version: -1 },
 		{ version: 0.5 },
 		{ version: Number.MAX_SAFE_INTEGER + 1 },
-		{ models: "gpt-6-astra" },
+		{ models: "gpt-6.3-astra" },
 		{ models: [""] },
 		{ models: [7] },
 		{ models: ["x".repeat(257)] },
 		{ models: Array.from({ length: 33 }, (_, index) => `model-${index}`) },
 		{ efforts: null },
 		{ efforts: ["low"] },
-		{ efforts: { "gpt-6-astra": "low" } },
-		{ efforts: { "gpt-6-astra": [""] } },
-		{ efforts: { "gpt-6-astra": [7] } },
-		{ efforts: { "gpt-6-astra": ["x".repeat(65)] } },
+		{ efforts: { "gpt-6.3-astra": "low" } },
+		{ efforts: { "gpt-6.3-astra": [""] } },
+		{ efforts: { "gpt-6.3-astra": [7] } },
+		{ efforts: { "gpt-6.3-astra": ["x".repeat(65)] } },
 		{ efforts: { ["x".repeat(257)]: ["low"] } },
 		{ efforts: Object.fromEntries(Array.from({ length: 33 }, (_, index) => [`model-${index}`, ["low"]])) },
 	])("rejects an invalid response %j", async (invalid) => {
@@ -217,7 +217,7 @@ describe("conversation model transport", () => {
 
 	it.each([
 		{ model_id: "gpt-6.2-sol", reasoning_effort: "medium", version: 0 },
-		{ model_id: "gpt-6-astra", reasoning_effort: "medium", version: 1 },
+		{ model_id: "gpt-6.3-astra", reasoning_effort: "medium", version: 1 },
 		{ model_id: "gpt-6.2-sol", reasoning_effort: "medium", version: 2 },
 		{ model_id: "gpt-6.2-sol", reasoning_effort: "low", version: 1 },
 		{ model_id: "gpt-6.2-sol", reasoning_effort: undefined, version: 1 },
@@ -232,17 +232,17 @@ describe("conversation model transport", () => {
 	it("reads the models the cloud offers this member, keeping ones it does not list", async () => {
 		const f = setup();
 		f.fetch.mockResolvedValueOnce(
-			Response.json({ ...model, models: ["gpt-6-astra", "claude-fable-5-2", "gpt-6-astra", "gpt-7-terra"] }),
+			Response.json({ ...model, models: ["gpt-6.3-astra", "claude-fable-5-2", "gpt-6.3-astra", "gpt-7-terra"] }),
 		);
 		expect(await f.control.read(session.sessionId)).toMatchObject({
-			models: ["gpt-6-astra", "claude-fable-5-2", "gpt-7-terra"],
+			models: ["gpt-6.3-astra", "claude-fable-5-2", "gpt-7-terra"],
 		});
 	});
 
 	it.each([
 		{ modelId: "gpt-6-sol" },
 		{ modelId: "claude-opus-5-5", reasoningEffort: "ultra" },
-		{ modelId: "gpt-6-astra", reasoningEffort: "max" },
+		{ modelId: "gpt-6.3-astra", reasoningEffort: "max" },
 	])("refuses a selection the client does not offer %j", async (selection) => {
 		const f = setup();
 		await expect(f.control.set(session.sessionId, selection, 0)).rejects.toThrow();
@@ -252,13 +252,13 @@ describe("conversation model transport", () => {
 	it("reads the efforts the cloud offers with each model and saves extra high on GPT", async () => {
 		const f = setup();
 		const efforts = {
-			"gpt-6-astra": ["low", "medium", "high", "xhigh"],
+			"gpt-6.3-astra": ["low", "medium", "high", "xhigh"],
 			"gpt-6.2-sol": ["low", "medium", "high", "xhigh", "xhigh"],
 		};
-		f.fetch.mockResolvedValueOnce(Response.json({ ...model, models: ["gpt-6-astra", "gpt-6.2-sol"], efforts }));
+		f.fetch.mockResolvedValueOnce(Response.json({ ...model, models: ["gpt-6.3-astra", "gpt-6.2-sol"], efforts }));
 		expect(await f.control.read(session.sessionId)).toMatchObject({
 			efforts: {
-				"gpt-6-astra": ["low", "medium", "high", "xhigh"],
+				"gpt-6.3-astra": ["low", "medium", "high", "xhigh"],
 				"gpt-6.2-sol": ["low", "medium", "high", "xhigh"],
 			},
 		});

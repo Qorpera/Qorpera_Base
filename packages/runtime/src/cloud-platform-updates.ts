@@ -713,6 +713,13 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		title: "Direct live updates on Studio and internal dashboards",
 		text: "Studio interfaces (Identity, Strategy, Product, and folder studios) and code-backed internal dashboards or custom tools now apply agent changes directly in place with no preview toggle or approval queue, replacing the right sidepanel with Back and Forward version buttons and a compact Running Agents window. When creating a live server analytics page or internal tool, pick kind dashboard or custom so it opens in this clean single-canvas view, keeping web, mobile, and desktop app kinds for full multi-track product apps.",
 	},
+	{
+		id: "gpt-6-3-astra-default",
+		kind: "model",
+		date: "2026-12-12",
+		title: "GPT-6.3 Astra is the new GPT default",
+		text: "Your agents, conversations and coding sessions now use GPT-6.3 Astra (gpt-6.3-astra) by default on OpenAI. Earlier Astra choices move to this model. Members can still choose GPT-6.2 Sol (gpt-6.2-sol) in a conversation or in Settings. Existing Sol choices stay in effect.",
+	},
 ]);
 
 export const REFLECTION_DECISIONS = ["use", "later", "not", "reviewed"] as const;

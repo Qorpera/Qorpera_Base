@@ -2464,6 +2464,14 @@ since the provider refuses a model whose minimal Codex version is newer than
 the binary (as GPT-6 Astra was refused for 0.147.0 on 20 September), and the
 pinned 0.155.1 is not offered it.
 
+2026-12-12 amendment. GPT-6.3 Astra (`gpt-6.3-astra`) replaces GPT-6 Astra
+and becomes the GPT default for agents, conversations, coding sessions and
+ChatGPT plan image requests. GPT-6.2 Sol (`gpt-6.2-sol`) stays available.
+Migration 20260930970000 moves saved Astra selections and agents whose files
+omit a model. Explicit Sol choices, effort, speed and other providers keep
+their existing behavior. Deploy the Astra-capable native runner before the
+migration. Existing agent files naming `gpt-6-astra` resolve to GPT-6.3 Astra.
+
 2026-09-22 amendment: no turn caps. A turn is not capped by a number of tool
 calls, effectful operations, transcript events or wall-clock time. The agent
 works until the task is done or genuinely blocked. The remaining bounds are

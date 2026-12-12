@@ -107,13 +107,13 @@ begin
 	perform pg_temp.base_assert(public.qorpera_member_may_pick_claude('92400000-0000-4000-8000-000000000010', pg_temp.cm_owner()),
 		'1: fixture: the owner can run Claude Code here');
 	v_result := pg_temp.cm_get(pg_temp.cm_owner(), '92400000-0000-4000-8000-000000000031');
-	perform pg_temp.base_assert(pg_temp.cm_models(v_result) = 'gpt-6-astra,gpt-6.2-sol'
-		and v_result ->> 'model_id' = 'gpt-6.2-sol' and v_result ->> 'reasoning_effort' = 'low', '1: GPT only: ' || v_result::text);
+	perform pg_temp.base_assert(pg_temp.cm_models(v_result) = 'gpt-6.3-astra,gpt-6.2-sol'
+		and v_result ->> 'model_id' = 'gpt-6.3-astra' and v_result ->> 'reasoning_effort' = 'low', '1: GPT only: ' || v_result::text);
 	v_result := pg_temp.cm_set(pg_temp.cm_owner(), '92400000-0000-4000-8000-000000000031', 'claude-opus-5-5', 'high');
 	perform pg_temp.base_assert(pg_temp.cm_refused(v_result) = 'QRC02', '1: Claude refused: ' || v_result::text);
 	v_result := pg_temp.cm_set(pg_temp.cm_owner(), '92400000-0000-4000-8000-000000000031', 'gpt-6.2-sol', 'medium');
 	perform pg_temp.base_assert(v_result ->> 'model_id' = 'gpt-6.2-sol' and v_result ->> 'reasoning_effort' = 'medium'
-		and (v_result ->> 'version')::integer = 1 and pg_temp.cm_models(v_result) = 'gpt-6-astra,gpt-6.2-sol',
+		and (v_result ->> 'version')::integer = 1 and pg_temp.cm_models(v_result) = 'gpt-6.3-astra,gpt-6.2-sol',
 		'1: GPT-6.2 Sol for everyone: ' || v_result::text);
 	delete from public.qorpera_session_models where session_id = pg_temp.cm_session('92400000-0000-4000-8000-000000000031');
 end $$;
@@ -126,12 +126,12 @@ declare v_result jsonb; v_bob uuid := '92400000-0000-4000-8000-000000000031';
 	v_member uuid := '92400000-0000-4000-8000-000000000002';
 begin
 	v_result := pg_temp.cm_get(pg_temp.cm_owner(), v_bob);
-	perform pg_temp.base_assert(pg_temp.cm_models(v_result) = 'gpt-6-astra,gpt-6.2-sol,claude-fable-5-2,claude-opus-5-5',
+	perform pg_temp.base_assert(pg_temp.cm_models(v_result) = 'gpt-6.3-astra,gpt-6.2-sol,claude-fable-5-2,claude-opus-5-5',
 		'2: the owner may pick Claude: ' || v_result::text);
 	perform pg_temp.base_assert(not public.qorpera_member_may_pick_claude('92400000-0000-4000-8000-000000000010', v_member),
 		'2: a member off the Claude list may not pick Claude');
 	v_result := pg_temp.cm_get(v_member, v_bob);
-	perform pg_temp.base_assert(v_result ? 'error' or pg_temp.cm_models(v_result) = 'gpt-6-astra,gpt-6.2-sol',
+	perform pg_temp.base_assert(v_result ? 'error' or pg_temp.cm_models(v_result) = 'gpt-6.3-astra,gpt-6.2-sol',
 		'2: a member off the Claude list is offered GPT only: ' || v_result::text);
 	v_result := pg_temp.cm_set(v_member, v_bob, 'claude-fable-5-2', 'high');
 	perform pg_temp.base_assert(pg_temp.cm_refused(v_result) in ('QRC02', '42501'), '2: and may not pick it: ' || v_result::text);
@@ -145,10 +145,10 @@ begin
 	v_result := pg_temp.cm_set(pg_temp.cm_owner(), v_bob, null, 'max');
 	perform pg_temp.base_assert(v_result ->> 'model_id' = 'claude-fable-5-2' and v_result ->> 'reasoning_effort' = 'max',
 		'2: an effort alone on a Claude model: ' || v_result::text);
-	v_result := pg_temp.cm_set(pg_temp.cm_owner(), v_bob, 'gpt-6-astra');
+	v_result := pg_temp.cm_set(pg_temp.cm_owner(), v_bob, 'gpt-6.3-astra');
 	perform pg_temp.base_assert(pg_temp.cm_refused(v_result) = '22023', '2: GPT with max kept is refused: ' || v_result::text);
-	v_result := pg_temp.cm_set(pg_temp.cm_owner(), v_bob, 'gpt-6-astra', 'high');
-	perform pg_temp.base_assert(v_result ->> 'model_id' = 'gpt-6-astra' and v_result ->> 'reasoning_effort' = 'high',
+	v_result := pg_temp.cm_set(pg_temp.cm_owner(), v_bob, 'gpt-6.3-astra', 'high');
+	perform pg_temp.base_assert(v_result ->> 'model_id' = 'gpt-6.3-astra' and v_result ->> 'reasoning_effort' = 'high',
 		'2: Claude max to GPT comes with an allowed effort: ' || v_result::text);
 	v_result := pg_temp.cm_set(pg_temp.cm_owner(), v_bob, null, 'xhigh');
 	perform pg_temp.base_assert(pg_temp.cm_refused(v_result) = '22023', '2: xhigh on GPT is refused: ' || v_result::text);
@@ -156,14 +156,14 @@ begin
 	perform pg_temp.base_assert(pg_temp.cm_refused(v_result) = '22023', '2: max on GPT-6.2 Sol is refused: ' || v_result::text);
 	v_result := pg_temp.cm_set(pg_temp.cm_owner(), v_bob, 'claude-sonnet-5-5', 'high');
 	perform pg_temp.base_assert(pg_temp.cm_refused(v_result) = '22023', '2: an unknown model is refused: ' || v_result::text);
-	v_result := pg_temp.cm_set(pg_temp.cm_owner(), v_bob, 'gpt-6-astra', 'ultra');
+	v_result := pg_temp.cm_set(pg_temp.cm_owner(), v_bob, 'gpt-6.3-astra', 'ultra');
 	perform pg_temp.base_assert(pg_temp.cm_refused(v_result) = '22023', '2: an unknown effort is refused: ' || v_result::text);
 	v_result := pg_temp.cm_speed(pg_temp.cm_owner(), v_bob, 'standard');
-	perform pg_temp.base_assert(v_result ->> 'service_tier' = 'standard' and v_result ->> 'model_id' = 'gpt-6-astra'
-		and pg_temp.cm_models(v_result) = 'gpt-6-astra,gpt-6.2-sol,claude-fable-5-2,claude-opus-5-5',
+	perform pg_temp.base_assert(v_result ->> 'service_tier' = 'standard' and v_result ->> 'model_id' = 'gpt-6.3-astra'
+		and pg_temp.cm_models(v_result) = 'gpt-6.3-astra,gpt-6.2-sol,claude-fable-5-2,claude-opus-5-5',
 		'2: the speed answer names the models too: ' || v_result::text);
 	perform pg_temp.base_error(format('insert into public.qorpera_session_models(session_id, model_id, reasoning_effort, version,'
-		' updated_by_user_id) values (%L, %L, %L, 1, %L)', pg_temp.cm_session('92400000-0000-4000-8000-000000000032'), 'gpt-6-astra',
+		' updated_by_user_id) values (%L, %L, %L, 1, %L)', pg_temp.cm_session('92400000-0000-4000-8000-000000000032'), 'gpt-6.3-astra',
 		'max', pg_temp.cm_owner()), '23514');
 	perform pg_temp.base_error(format('insert into public.qorpera_session_models(session_id, reasoning_effort, version,'
 		' updated_by_user_id) values (%L, %L, 1, %L)', pg_temp.cm_session('92400000-0000-4000-8000-000000000032'), 'max',
@@ -182,11 +182,11 @@ begin
 		'2: a writer who may not pick Claude may not change a Claude conversation''s effort: ' || v_result::text);
 	perform pg_temp.base_assert((select reasoning_effort from public.qorpera_session_models
 		where session_id = pg_temp.cm_session(v_bob)) = 'high', '2: and the effort stays as it was');
-	v_result := pg_temp.cm_set(pg_temp.cm_owner(), v_bob, 'gpt-6-astra', 'medium');
-	perform pg_temp.base_assert(v_result ->> 'model_id' = 'gpt-6-astra' and v_result ->> 'reasoning_effort' = 'medium',
+	v_result := pg_temp.cm_set(pg_temp.cm_owner(), v_bob, 'gpt-6.3-astra', 'medium');
+	perform pg_temp.base_assert(v_result ->> 'model_id' = 'gpt-6.3-astra' and v_result ->> 'reasoning_effort' = 'medium',
 		'2: but may switch it to GPT: ' || v_result::text);
 	v_result := pg_temp.cm_get(pg_temp.cm_owner(), v_bob);
-	perform pg_temp.base_assert(pg_temp.cm_models(v_result) = 'gpt-6-astra,gpt-6.2-sol',
+	perform pg_temp.base_assert(pg_temp.cm_models(v_result) = 'gpt-6.3-astra,gpt-6.2-sol',
 		'2: signed out of Claude, the owner is offered GPT only: ' || v_result::text);
 	v_result := pg_temp.cm_set(pg_temp.cm_owner(), v_bob, 'claude-opus-5-5', 'high');
 	perform pg_temp.base_assert(pg_temp.cm_refused(v_result) = 'QRC02', '2: and may not pick Claude: ' || v_result::text);
@@ -301,7 +301,7 @@ begin
 	update public.qorpera_runner_jobs set status = 'failed', finished_at = clock_timestamp(),
 		last_error = 'Fixture: the member turn ends' where run_id = v_member.id;
 	perform pg_temp.cm_speed(pg_temp.cm_owner(), v_carol, 'standard');
-	perform pg_temp.cm_set(pg_temp.cm_owner(), v_carol, 'gpt-6-astra', 'low');
+	perform pg_temp.cm_set(pg_temp.cm_owner(), v_carol, 'gpt-6.3-astra', 'low');
 	v_bob := pg_temp.cm_bob('cm-carry');
 	v_message := public.qorpera_send_coworker_message(v_bob, v_carol, 'cm-carry-note', 'The worker reported.');
 	perform pg_temp.base_materialize();

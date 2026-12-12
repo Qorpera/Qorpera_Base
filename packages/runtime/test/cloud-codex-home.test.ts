@@ -1,6 +1,8 @@
+import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
-import { createConnection } from "node:net";
+import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -15,6 +17,7 @@ import {
 	CloudCodexHomeSteps,
 	type CloudCodexHomeStream,
 	cloudHomeCommandAction,
+	cloudHomeEnvironmentsToml,
 	cloudHomeFileAction,
 	cloudHomePatchAction,
 	cloudHomeStdinAction,
@@ -42,6 +45,34 @@ const patchItem = (id: string, changes: { path: string; diff: string; type?: str
 	status: "inProgress",
 	changes: changes.map((change) => ({ path: change.path, kind: { type: change.type ?? "add" }, diff: change.diff })),
 });
+
+it.skipIf(process.platform === "win32")(
+	"relays Codex stdio to the selected home socket without a local executor",
+	async () => {
+		const root = await mkdtemp(join(tmpdir(), "home-relay-"));
+		const socket = join(root, "exec.sock");
+		const server = createServer((client) => client.once("data", (chunk) => client.end(chunk)));
+		try {
+			server.listen(socket);
+			await once(server, "listening");
+			const config = cloudHomeEnvironmentsToml(process.execPath, socket);
+			expect(config).toContain("include_local = false");
+			expect(config).toContain(`program = "${process.execPath}"`);
+			expect(() => cloudHomeEnvironmentsToml(process.execPath, `${socket}"`)).toThrow();
+			const args = JSON.parse(config.match(/^args = (.+)$/m)?.[1] ?? "null");
+			const child = spawn(process.execPath, args, { timeout: 3000 });
+			const chunks: Buffer[] = [];
+			child.stdout.on("data", (chunk) => chunks.push(chunk));
+			const request = '{"method":"initialize","id":1}\n';
+			child.stdin.write(request);
+			expect(await once(child, "close")).toEqual([0, null]);
+			expect(Buffer.concat(chunks).toString()).toBe(request);
+		} finally {
+			server.close();
+			await rm(root, { recursive: true, force: true });
+		}
+	},
+);
 
 describe("what the review of a home action covers", () => {
 	it("approves what the model chose, so the same command made again after a card is the same action", () => {

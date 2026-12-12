@@ -1,5 +1,6 @@
 import { withAbortScopes } from "../../cloud/abort-scope.ts";
 import {
+	DEFAULT_GPT_MODEL,
 	MODELS_BEFORE_LIST,
 	modelEfforts,
 	modelName,
@@ -40,13 +41,19 @@ export function effortName(effort: string): string {
 }
 
 const FAST_SPEEDS: Record<string, number> = {
+	[DEFAULT_GPT_MODEL]: 2,
 	"gpt-6.2-sol": 2,
 	"gpt-6-astra": 2,
 	"gpt-6.1-sol": 2,
 	"gpt-6-sol": 1.5,
 	"gpt-6-luna": 1.5,
 };
-const FAST_USES_MORE_OF_PLAN: ReadonlySet<string> = new Set(["gpt-6.2-sol", "gpt-6-astra", "gpt-6.1-sol"]);
+const FAST_USES_MORE_OF_PLAN: ReadonlySet<string> = new Set([
+	DEFAULT_GPT_MODEL,
+	"gpt-6.2-sol",
+	"gpt-6-astra",
+	"gpt-6.1-sol",
+]);
 
 let cachedSpeedLocale: string | undefined;
 let cachedSpeedFormat: Intl.NumberFormat | undefined;

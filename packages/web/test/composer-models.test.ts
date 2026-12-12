@@ -19,7 +19,7 @@ afterEach(() => {
 	vi.unstubAllGlobals();
 });
 
-const GPT_OFFERED = ["gpt-6-astra", "gpt-6.2-sol"];
+const GPT_OFFERED = ["gpt-6.3-astra", "gpt-6.2-sol"];
 const ALL_OFFERED = [...GPT_OFFERED, "claude-fable-5-2", "claude-opus-5-5"];
 
 async function setup(groupChat = false) {
@@ -37,7 +37,7 @@ async function setup(groupChat = false) {
 	const read = vi.fn(
 		async (sessionId: string): Promise<SessionModel> => ({
 			models: GPT_OFFERED,
-			...(models.get(sessionId) ?? { sessionId, modelId: "gpt-6-astra", reasoningEffort: "low", version: 0 }),
+			...(models.get(sessionId) ?? { sessionId, modelId: "gpt-6.3-astra", reasoningEffort: "low", version: 0 }),
 		}),
 	);
 	const set = vi.fn(
@@ -51,7 +51,7 @@ async function setup(groupChat = false) {
 			const serviceTier = selection.serviceTier ?? previous?.serviceTier;
 			const value = {
 				sessionId,
-				modelId: selection.modelId ?? previous?.modelId ?? "gpt-6-astra",
+				modelId: selection.modelId ?? previous?.modelId ?? "gpt-6.3-astra",
 				reasoningEffort: selection.reasoningEffort ?? previous?.reasoningEffort ?? "low",
 				...(serviceTier ? { serviceTier } : {}),
 				models: previous?.models ?? GPT_OFFERED,
@@ -110,7 +110,7 @@ async function choose(panel: HTMLElement, name: string): Promise<void> {
 	choice(panel, name).click();
 	await settle();
 }
-async function open(view: ConversationView, label = "Model: GPT-6 Astra, Low effort"): Promise<HTMLElement> {
+async function open(view: ConversationView, label = "Model: GPT-6.3 Astra, Low effort"): Promise<HTMLElement> {
 	button(view.el, "Chat settings and more").click();
 	button(view.el, label).click();
 	await settle();
@@ -132,7 +132,7 @@ describe("composer model selector", () => {
 		expect(part(panel, "title").textContent).toBe("Low");
 		part(panel, "pick").click();
 		expect(panel.querySelectorAll('.composer-model-choice[aria-checked="true"]').length).toBe(0);
-		expect(listed(panel)).toEqual(["GPT-6.2 Sol", "GPT-6 Astra"]);
+		expect(listed(panel)).toEqual(["GPT-6.3 Astra", "GPT-6.2 Sol"]);
 	});
 	it("offers a group chat's speed with no model chosen, for every agent in it", async () => {
 		const f = await setup(true);
@@ -212,27 +212,27 @@ describe("composer model selector", () => {
 		const attach = button(f.view.el, "Attach files");
 		expect(document.activeElement).toBe(attach);
 		attach.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
-		expect(document.activeElement).toBe(button(f.view.el, "Model: GPT-6 Astra, Low effort"));
+		expect(document.activeElement).toBe(button(f.view.el, "Model: GPT-6.3 Astra, Low effort"));
 		document.activeElement?.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
 		await settle();
 		const panel = f.view.el.querySelector<HTMLElement>(".composer-models")!;
 		expect(panel.hidden).toBe(false);
 		expect(document.activeElement).toBe(slider(panel));
 		expect(part(panel, "title").textContent).toBe("Low");
-		expect(part(panel, "pick").textContent).toBe("GPT-6 Astra");
+		expect(part(panel, "pick").textContent).toBe("GPT-6.3 Astra");
 		expect(part(panel, "provider").hidden).toBe(true);
 		expect(slider(panel).getAttribute("aria-valuetext")).toBe("Low");
 		expect(slider(panel).getAttribute("aria-valuemax")).toBe("2");
 		expect(panel.textContent).not.toContain("Only this conversation");
 		part(panel, "pick").click();
-		expect(listed(panel)).toEqual(["GPT-6.2 Sol", "GPT-6 Astra"]);
-		expect(choice(panel, "GPT-6 Astra").getAttribute("aria-checked")).toBe("true");
+		expect(listed(panel)).toEqual(["GPT-6.3 Astra", "GPT-6.2 Sol"]);
+		expect(choice(panel, "GPT-6.3 Astra").getAttribute("aria-checked")).toBe("true");
 		panel.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
 		expect(part(panel, "pick").getAttribute("aria-expanded")).toBe("false");
 		expect(document.activeElement).toBe(part(panel, "pick"));
 		panel.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
 		expect(panel.hidden).toBe(true);
-		expect(document.activeElement).toBe(button(f.view.el, "Model: GPT-6 Astra, Low effort"));
+		expect(document.activeElement).toBe(button(f.view.el, "Model: GPT-6.3 Astra, Low effort"));
 		document.activeElement?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
 		expect(f.view.el.querySelector<HTMLElement>(".composer-menu")?.hidden).toBe(true);
 		expect(document.activeElement).toBe(button(f.view.el, "Chat settings and more"));
@@ -275,7 +275,7 @@ describe("composer model selector", () => {
 		const other = new ConversationView(f.company, otherSession.sessionId, f.actions);
 		cleanups.push(() => other.dispose());
 		await settle();
-		expect(button(other.el, "Model: GPT-6 Astra, Low effort")).toBeTruthy();
+		expect(button(other.el, "Model: GPT-6.3 Astra, Low effort")).toBeTruthy();
 		other.dispose();
 		const restored = new ConversationView(f.company, session.sessionId, f.actions);
 		cleanups.push(() => restored.dispose());
@@ -287,14 +287,14 @@ describe("composer model selector", () => {
 		const f = await setup();
 		f.models.set(session.sessionId, {
 			sessionId: session.sessionId,
-			modelId: "gpt-6-astra",
+			modelId: "gpt-6.3-astra",
 			reasoningEffort: "low",
 			serviceTier: "fast",
 			version: 0,
 		});
 		const panel = await open(f.view);
-		expect(button(f.view.el, "Model: GPT-6 Astra, Low effort, Fast").textContent).toContain(
-			"GPT-6 Astra · Low · Fast",
+		expect(button(f.view.el, "Model: GPT-6.3 Astra, Low effort, Fast").textContent).toContain(
+			"GPT-6.3 Astra · Low · Fast",
 		);
 		const fast = part(panel, "fast") as HTMLButtonElement;
 		expect(fast.hidden).toBe(false);
@@ -323,7 +323,7 @@ describe("composer model selector", () => {
 		const otherSession = { ...session, sessionId: id(80), staffAgentId: staff.id };
 		f.models.set(otherSession.sessionId, {
 			sessionId: otherSession.sessionId,
-			modelId: "gpt-6-astra",
+			modelId: "gpt-6.3-astra",
 			reasoningEffort: "low",
 			serviceTier: "standard",
 			version: 4,
@@ -332,14 +332,14 @@ describe("composer model selector", () => {
 		const other = new ConversationView(f.company, otherSession.sessionId, f.actions);
 		cleanups.push(() => other.dispose());
 		await settle();
-		expect(button(other.el, "Model: GPT-6 Astra, Low effort")).toBeTruthy();
+		expect(button(other.el, "Model: GPT-6.3 Astra, Low effort")).toBeTruthy();
 	});
 	it("recovers an uncertain write by reading, never replaying the mutation", async () => {
 		const f = await setup();
 		f.set.mockImplementationOnce(async (sessionId, selection) => {
 			f.models.set(sessionId, {
 				sessionId,
-				modelId: selection.modelId ?? "gpt-6-astra",
+				modelId: selection.modelId ?? "gpt-6.3-astra",
 				reasoningEffort: "low",
 				version: 1,
 			});
@@ -350,7 +350,7 @@ describe("composer model selector", () => {
 		await choose(panel, "GPT-6.2 Sol");
 		expect(panel.textContent).toContain("The change could not be confirmed");
 		expect(button(f.view.el, "Send message").disabled).toBe(true);
-		expect(part(panel, "pick").textContent).toBe("GPT-6 Astra");
+		expect(part(panel, "pick").textContent).toBe("GPT-6.3 Astra");
 		expect(document.activeElement).toBe(button(panel, "Refresh model"));
 		button(panel, "Refresh model").click();
 		await settle();
@@ -362,7 +362,7 @@ describe("composer model selector", () => {
 		const f = await setup();
 		f.company.store.set({ team: { ...team, capabilities: { ...team.capabilities, authorize: false } } });
 		await settle();
-		expect(button(f.view.el, "Model: GPT-6 Astra, Low effort").disabled).toBe(false);
+		expect(button(f.view.el, "Model: GPT-6.3 Astra, Low effort").disabled).toBe(false);
 		const saved = deferred<SessionModel>();
 		f.set.mockReturnValueOnce(saved.promise);
 		const panel = await open(f.view);
@@ -374,7 +374,7 @@ describe("composer model selector", () => {
 		expect(signal.aborted).toBe(true);
 		saved.resolve({ sessionId: session.sessionId, modelId: "gpt-6.2-sol", reasoningEffort: "low", version: 1 });
 		await settle();
-		expect(button(f.view.el, "Model: GPT-6 Astra, Low effort").disabled).toBe(true);
+		expect(button(f.view.el, "Model: GPT-6.3 Astra, Low effort").disabled).toBe(true);
 	});
 	it("preserves unlisted models and disables choices when loading fails", async () => {
 		const f = await setup();
@@ -390,7 +390,7 @@ describe("composer model selector", () => {
 		expect(part(panel, "title").textContent).toBe("Medium");
 		part(panel, "pick").click();
 		expect(panel.querySelectorAll('.composer-model-choice[aria-checked="true"]').length).toBe(0);
-		expect(choice(panel, "GPT-6 Astra").disabled).toBe(false);
+		expect(choice(panel, "GPT-6.3 Astra").disabled).toBe(false);
 		part(panel, "pick").click();
 		expect(f.set).not.toHaveBeenCalled();
 		await slide(panel, "ArrowRight");
@@ -407,7 +407,7 @@ describe("composer model selector", () => {
 		const f = await setup();
 		f.models.set(session.sessionId, {
 			sessionId: session.sessionId,
-			modelId: "gpt-6-astra",
+			modelId: "gpt-6.3-astra",
 			reasoningEffort: "high",
 			serviceTier: "fast",
 			models: ALL_OFFERED,
@@ -449,11 +449,11 @@ describe("composer model selector", () => {
 		await settle();
 		expect(f.set).toHaveBeenLastCalledWith(
 			session.sessionId,
-			{ modelId: "gpt-6.2-sol", reasoningEffort: "high" },
+			{ modelId: "gpt-6.3-astra", reasoningEffort: "high" },
 			3,
 			expect.any(AbortSignal),
 		);
-		expect(button(f.view.el, "Model: GPT-6.2 Sol, High effort, Fast")).toBeTruthy();
+		expect(button(f.view.el, "Model: GPT-6.3 Astra, High effort, Fast")).toBeTruthy();
 	});
 	it("offers Extra high on GPT where the cloud names it, and steps Claude's Max down to it", async () => {
 		const f = await setup();
@@ -461,10 +461,10 @@ describe("composer model selector", () => {
 		const claude = ["low", "medium", "high", "xhigh", "max"];
 		f.models.set(session.sessionId, {
 			sessionId: session.sessionId,
-			modelId: "gpt-6-astra",
+			modelId: "gpt-6.3-astra",
 			reasoningEffort: "high",
 			models: ALL_OFFERED,
-			efforts: { "gpt-6-astra": gpt, "gpt-6.2-sol": gpt, "claude-fable-5-2": claude, "claude-opus-5-5": claude },
+			efforts: { "gpt-6.3-astra": gpt, "gpt-6.2-sol": gpt, "claude-fable-5-2": claude, "claude-opus-5-5": claude },
 			version: 0,
 		});
 		const panel = await open(f.view);
@@ -479,8 +479,8 @@ describe("composer model selector", () => {
 			expect.any(AbortSignal),
 		);
 		expect(part(panel, "title").textContent).toBe("Extra high");
-		expect(button(f.view.el, "Model: GPT-6 Astra, Extra high effort").textContent).toContain(
-			"GPT-6 Astra · Extra high",
+		expect(button(f.view.el, "Model: GPT-6.3 Astra, Extra high effort").textContent).toContain(
+			"GPT-6.3 Astra · Extra high",
 		);
 		await choose(panel, "GPT-6.2 Sol");
 		expect(f.set).toHaveBeenLastCalledWith(session.sessionId, { modelId: "gpt-6.2-sol" }, 1, expect.any(AbortSignal));
@@ -500,7 +500,7 @@ describe("composer model selector", () => {
 		await settle();
 		expect(f.set).toHaveBeenLastCalledWith(
 			session.sessionId,
-			{ modelId: "gpt-6.2-sol", reasoningEffort: "xhigh" },
+			{ modelId: "gpt-6.3-astra", reasoningEffort: "xhigh" },
 			4,
 			expect.any(AbortSignal),
 		);
@@ -536,7 +536,7 @@ describe("composer model selector", () => {
 			expect(part(panel, "pick").textContent).toBe("GPT-6 Sol");
 			expect(part(panel, "fast").title).toBe("Hurtig: 1,5x hastighed");
 			part(panel, "pick").click();
-			expect(listed(panel)).toEqual(["GPT-6.2 Sol", "GPT-6 Astra"]);
+			expect(listed(panel)).toEqual(["GPT-6.3 Astra", "GPT-6.2 Sol"]);
 			expect(panel.querySelectorAll('.composer-model-choice[aria-checked="true"]').length).toBe(0);
 		} finally {
 			setLanguagePreference("system");
@@ -566,7 +566,7 @@ describe("composer model selector", () => {
 		await settle();
 		expect(f.set).toHaveBeenLastCalledWith(
 			session.sessionId,
-			{ modelId: "gpt-6.2-sol", reasoningEffort: "high" },
+			{ modelId: "gpt-6.3-astra", reasoningEffort: "high" },
 			0,
 			expect.any(AbortSignal),
 		);
@@ -698,7 +698,7 @@ describe("the composer menu with an animation engine", () => {
 		vi.advanceTimersByTime(700);
 		expect(menu.hidden).toBe(false);
 		expect(menu.inert).toBe(false);
-		button(view.el, "Model: GPT-6 Astra, Low effort").click();
+		button(view.el, "Model: GPT-6.3 Astra, Low effort").click();
 		const panel = view.el.querySelector<HTMLElement>(".composer-models")!;
 		expect(panel.hidden).toBe(false);
 		more.click();

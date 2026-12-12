@@ -795,7 +795,6 @@ async function scenario(binary, code, built, cluster, name, { home, calls, check
 							allowLoopback: true,
 						}),
 						sessionId: randomUUID(),
-						program: binary,
 						machine: { id: machine.id, name: machine.name },
 						review: {
 							check: async (action, signal) => {

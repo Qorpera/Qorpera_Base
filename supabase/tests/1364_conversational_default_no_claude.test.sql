@@ -84,17 +84,17 @@ begin
 	v_defaults := pg_temp.cn_call(pg_temp.cn_owner(),
 		format('select public.qorpera_get_member_default_models(%L)', pg_temp.cn_profile()));
 	perform pg_temp.base_assert(
-		v_defaults -> 'conversationModels' = '["gpt-6.2-sol","gpt-6-astra","gemini-4-neon"]'::jsonb
+		v_defaults -> 'conversationModels' = '["gpt-6.3-astra","gpt-6.2-sol","gemini-4-neon"]'::jsonb
 		and not (v_defaults -> 'conversationEfforts' ? 'claude-opus-5-5')
 		and not (v_defaults -> 'conversationEfforts' ? 'claude-fable-5-2')
-		and v_defaults -> 'codingModels' = '["claude-opus-5-5","claude-fable-5-2","gpt-6.2-sol","gpt-6-astra"]'::jsonb
+		and v_defaults -> 'codingModels' = '["claude-opus-5-5","claude-fable-5-2","gpt-6.3-astra","gpt-6.2-sol"]'::jsonb
 		and v_defaults ->> 'codingModel' = 'claude-opus-5-5',
 		'1: conversational defaults exclude Claude while coding defaults keep Claude: ' || v_defaults::text);
 
 	v_defaults := pg_temp.cn_call(pg_temp.cn_owner(), 'select public.qorpera_get_member_default_models(null)');
 	perform pg_temp.base_assert(
-		v_defaults -> 'conversationModels' = '["gpt-6.2-sol","gpt-6-astra","gemini-4-neon"]'::jsonb
-		and v_defaults -> 'codingModels' = '["claude-opus-5-5","claude-fable-5-2","gpt-6.2-sol","gpt-6-astra"]'::jsonb,
+		v_defaults -> 'conversationModels' = '["gpt-6.3-astra","gpt-6.2-sol","gemini-4-neon"]'::jsonb
+		and v_defaults -> 'codingModels' = '["claude-opus-5-5","claude-fable-5-2","gpt-6.3-astra","gpt-6.2-sol"]'::jsonb,
 		'1: account-wide defaults exclude Claude from conversational models: ' || v_defaults::text);
 
 	v_defaults := pg_temp.cn_call(pg_temp.cn_owner(),

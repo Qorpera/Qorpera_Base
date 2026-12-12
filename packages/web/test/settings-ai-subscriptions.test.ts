@@ -410,17 +410,17 @@ describe("a sign-in ChatGPT no longer accepts", () => {
 						storedVoiceModel: null,
 						storedVoiceName: null,
 						storedImageModel: null,
-						conversationModels: ["gpt-6.2-sol", "gpt-6-astra"],
-						codingModels: ["gpt-6.2-sol", "gpt-6-astra"],
+						conversationModels: ["gpt-6.3-astra", "gpt-6.2-sol"],
+						codingModels: ["gpt-6.3-astra", "gpt-6.2-sol"],
 						voiceModels: ["chatgpt-voice"],
 						imageModels: ["chatgpt-image"],
 						conversationEfforts: {
 							"gpt-6.2-sol": ["low", "medium", "high", "xhigh"] as const,
-							"gpt-6-astra": ["low", "medium", "high", "xhigh"] as const,
+							"gpt-6.3-astra": ["low", "medium", "high", "xhigh"] as const,
 						},
 						codingEfforts: {
 							"gpt-6.2-sol": ["low", "medium", "high"] as const,
-							"gpt-6-astra": ["low", "medium", "high"] as const,
+							"gpt-6.3-astra": ["low", "medium", "high"] as const,
 						},
 						voiceProfiles: {
 							"chatgpt-voice": ["cove", "juniper"] as const,
