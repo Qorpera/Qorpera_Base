@@ -875,6 +875,11 @@ it("installs a PreToolUse subagent terminal-tool guard compatible with tmpDir an
 	}
 
 	const blocked = new Set(guardTools);
+	for (const malformed of [{ agent_id: 23 }, { agent_type: [] }, { parent_tool_use_id: {} }]) {
+		expect(
+			cloudClaudeSubagentTerminalToolGuard(JSON.stringify({ tool_name: guardTools[0], ...malformed }), blocked),
+		).toEqual({ matched: true, refusal: CLAUDE_SUBAGENT_TERMINAL_TOOL_BLOCKED });
+	}
 	expect(
 		cloudClaudeSubagentTerminalToolGuard(JSON.stringify({ tool_name: "mcp__qorpera__coding_finish" }), blocked),
 	).toEqual({ matched: true });

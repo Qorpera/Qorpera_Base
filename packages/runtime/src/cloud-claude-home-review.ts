@@ -156,10 +156,9 @@ export function cloudClaudeSubagentTerminalToolGuard(
 	const hook = value as Record<string, unknown>;
 	const tool = hook.tool_name;
 	if (typeof tool !== "string" || !blockedTools.has(tool)) return { matched: false };
-	const fromSubagent =
-		(typeof hook.agent_id === "string" && hook.agent_id.trim().length > 0) ||
-		(typeof hook.agent_type === "string" && hook.agent_type.trim().length > 0) ||
-		(typeof hook.parent_tool_use_id === "string" && hook.parent_tool_use_id.trim().length > 0);
+	const fromSubagent = [hook.agent_id, hook.agent_type, hook.parent_tool_use_id].some(
+		(value) => value != null && (typeof value !== "string" || value.trim().length > 0),
+	);
 	return fromSubagent ? { matched: true, refusal: CLAUDE_SUBAGENT_TERMINAL_TOOL_BLOCKED } : { matched: true };
 }
 

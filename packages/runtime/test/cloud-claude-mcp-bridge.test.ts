@@ -326,7 +326,7 @@ describe("CloudClaudeMcpBridge", () => {
 		}
 	});
 
-	it("bounds concurrent in-flight tool calls per socket without blocking ping", async () => {
+	it("bounds in-flight calls across subagent sockets without blocking ping", async () => {
 		const dir = await mkdtemp(join(tmpdir(), "qorpera-mcp-cap-"));
 		tempDirs.push(dir);
 		const controller = new AbortController();
@@ -367,36 +367,16 @@ describe("CloudClaudeMcpBridge", () => {
 				}),
 			);
 			lines.push(JSON.stringify({ jsonrpc: "2.0", id: 999, method: "ping" }));
-			const immediate: Array<{ id: number; error?: { code: number }; result?: unknown }> = [];
-			await new Promise<void>((resolve, reject) => {
-				const socket = connect(bridge.socketPath);
-				let buf = "";
-				socket.on("error", reject);
-				socket.on("connect", () => {
-					for (const line of lines) socket.write(`${line}\n`);
-				});
-				socket.setEncoding("utf8");
-				socket.on("data", (chunk: string) => {
-					buf += chunk;
-					let idx = buf.indexOf("\n");
-					while (idx >= 0) {
-						const raw = buf.slice(0, idx);
-						buf = buf.slice(idx + 1);
-						if (raw) {
-							immediate.push(JSON.parse(raw));
-							if (immediate.length === 2) {
-								release();
-								socket.destroy();
-								resolve();
-								return;
-							}
-						}
-						idx = buf.indexOf("\n");
-					}
-				});
-			});
-			expect(immediate.find((r) => r.id === 65)?.error?.code).toBe(-32000);
-			expect(immediate.find((r) => r.id === 999)?.result).toEqual({});
+			const immediate = await rpcExchange(bridge.socketPath, lines, 2);
+			expect(immediate).toContainEqual(
+				expect.objectContaining({ id: 65, error: expect.objectContaining({ code: -32000 }) }),
+			);
+			expect(immediate).toContainEqual(expect.objectContaining({ id: 999, result: {} }));
+			const sibling = await rpcExchange(bridge.socketPath, [lines[0]!, lines[65]!], 2);
+			expect(sibling).toContainEqual(
+				expect.objectContaining({ id: 1, error: expect.objectContaining({ code: -32000 }) }),
+			);
+			expect(sibling).toContainEqual(expect.objectContaining({ id: 999, result: {} }));
 		} finally {
 			release();
 			await bridge.close();

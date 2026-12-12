@@ -10,6 +10,7 @@ import { CLOUD_ACTION_REVIEW_SPECIFICATION, type CloudActionReviewer } from "./c
 import {
 	CLAUDE_FILE_UNACCOUNTED,
 	CLAUDE_FILE_UNREADABLE,
+	CLAUDE_REVIEW_FAILED,
 	CLAUDE_REVIEW_HOOK_PATH,
 	CLAUDE_REVIEW_HOOK_TOOLS,
 	CLAUDE_SUBAGENT_GUARD_HOOK_SECONDS,
@@ -1597,7 +1598,7 @@ async function startBox(
 								const guard = cloudClaudeSubagentTerminalToolGuard(text, guardToolSet);
 								if (guard.matched) return guard.refusal;
 							}
-							if (!review) return undefined;
+							if (!review) return CLAUDE_REVIEW_FAILED;
 							const call = cloudClaudeFileCall(text, realPath);
 							if (!call) return CLAUDE_FILE_UNREADABLE;
 							return gate ? await gate.admit(call, hookSignal) : CLAUDE_FILE_UNACCOUNTED;
