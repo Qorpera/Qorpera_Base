@@ -1653,7 +1653,13 @@ export class SurfaceView {
 
 	#layerPreviewReady(surfaceId: string): boolean {
 		const store = this.#host.store;
-		if (!store.layerPreviewReady(surfaceId)) return false;
+		const trial = store.state.layerTrial;
+		if (
+			trial?.surfaceId === surfaceId && trial.versionId
+				? !store.layerFrameReady(surfaceId)
+				: !store.layerPreviewReady(surfaceId)
+		)
+			return false;
 		const preview = store.workspace(surfaceId)?.previewState;
 		const frame =
 			preview?.primary.status === "live_baseline" && preview.website ? preview.website.frame : preview?.primary;
@@ -1711,7 +1717,7 @@ export class SurfaceView {
 		if (selected && primary.status !== "live_baseline") {
 			if (primary.status === "failed" && primary.kept) {
 				if (store.keptPreviewMatchesLayers(surface.id)) return primary;
-			} else if (primary.status !== "ready" || store.layerPreviewReady(surface.id)) return primary;
+			} else if (primary.status !== "ready" || store.layerFrameReady(surface.id)) return primary;
 		}
 		if (!website) return;
 		if (website.frame) return website.frame;
@@ -1775,17 +1781,19 @@ export class SurfaceView {
 						? t("Needs a fix")
 						: !this.#layerPreviewReady(surface.id) || !version.session.changes.some(isOpenChange)
 							? t("Updating preview…")
-							: enabled.length === 1
-								? t("Trying {letter} · with {title}", {
-										letter: version.letter,
-										title: enabled[0]!.session.title,
-									})
-								: enabled.length > 1
-									? t("Trying {letter} · with {count} layers", {
+							: issue === "changed"
+								? t("Trying {letter} · Repository changed", { letter: version.letter })
+								: enabled.length === 1
+									? t("Trying {letter} · with {title}", {
 											letter: version.letter,
-											count: enabled.length,
+											title: enabled[0]!.session.title,
 										})
-									: t("Trying {letter}", { letter: version.letter });
+									: enabled.length > 1
+										? t("Trying {letter} · with {count} layers", {
+												letter: version.letter,
+												count: enabled.length,
+											})
+										: t("Trying {letter}", { letter: version.letter });
 			this.#trialLabel.hidden = !version;
 			if (this.#trialLabel.textContent !== label) this.#trialLabel.textContent = label;
 			this.#trialLabel.title = label;

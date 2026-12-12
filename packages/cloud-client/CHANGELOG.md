@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- Website approvals can include the reviewed repository commit so an upstream change stops a stale merge.
 - Agent files accept `gpt-6.3-astra` and `gpt-6.2-sol`. Existing `gpt-6-astra` entries resolve to `gpt-6.3-astra`.
 - `CloudSurfacesClient.setSurfaceExternalHost(surfaceId, {externalHostUrl, externalHostProvider, publishTarget})` (`surfaces.ts`, migration `20260930965000_external_host_cloudflare_proxy_and_site_access.sql`) calling `qorpera_set_surface_external_host`. Ported from #2600.
 - Added `CloudSurfacesClient.stepSurfaceHistory(surfaceId, direction, signal?)` calling `qorpera_step_surface_history` and re-exported `SurfaceHistoryDirection`, `SurfaceHistoryState`, and `StepSurfaceHistoryResult` (`surfaces.ts`, migration `20260930960000_surface_direct_apply_and_history.sql`).

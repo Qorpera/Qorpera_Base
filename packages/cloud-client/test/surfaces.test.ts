@@ -537,6 +537,14 @@ describe("cloud-client surface change option groups", () => {
 				p_review: review,
 			});
 		}
+		const websiteBaseSha = "b".repeat(40);
+		await client.approveSessionAll(sessionId, undefined, { ...chosen, websiteBaseSha });
+		expect(rpc).toHaveBeenLastCalledWith("qorpera_review_surface_session", {
+			p_action: "approve_all",
+			p_session_id: sessionId,
+			p_choice_id: null,
+			p_review: { ...review, websiteBaseSha },
+		});
 	});
 
 	it("calls isolated track preview, ship, combine, and non-destructive turn cancel RPCs", async () => {

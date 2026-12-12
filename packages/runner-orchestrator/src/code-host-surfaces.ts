@@ -825,7 +825,13 @@ export async function composePreviewTree(
 		const baseSha = input.baseSha ?? mainSha;
 		if (input.reconciledCommitSha && !input.exploration) {
 			const [hasBase, hasReconciled] = await run.areCommits(run.repo, [baseSha, input.reconciledCommitSha]);
-			if (hasBase && hasReconciled) {
+			if (
+				hasBase &&
+				hasReconciled &&
+				(baseSha === input.reconciledCommitSha ||
+					(await run.git(run.repo, ["merge-base", "--is-ancestor", baseSha, input.reconciledCommitSha])).status ===
+						0)
+			) {
 				const cursorCommit = input.reconciledCommitSha;
 				const cursorTree = await treeOfCommit(run, cursorCommit, "CODE_HOST_PREVIEW_FAILED");
 				let previewRef: string | null = null;

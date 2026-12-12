@@ -943,6 +943,7 @@ export class SurfaceSitePanel {
 			const action = (event.target as Element).closest<HTMLButtonElement>("button[data-act]");
 			if (!action || action.disabled || readOnly || this.#reviewBusy || this.#host.canWrite?.() === false) return;
 			const { act, change, user } = action.dataset;
+			if (this.#armed && (act === "ask-menu" || act === "rollback")) this.#reviewOpen = true;
 			this.#disarm();
 			this.#reviewProblem = undefined;
 			if (act === "ask-menu" || (act === "rollback" && change !== this.#confirmUndo)) {
@@ -1157,6 +1158,7 @@ export class SurfaceSitePanel {
 			clearTimeout(this.#armTimer);
 			this.#armTimer = setTimeout(() => this.#disarm(), SITE_PANEL_ARM_MS);
 			this.#paint(true);
+			if (store.hasPendingWebsiteChanges(surface)) this.#body.scrollTop = 0;
 			return;
 		}
 		this.#disarm();

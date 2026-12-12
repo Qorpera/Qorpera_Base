@@ -50,6 +50,9 @@ declare
 	v_version uuid;
 	v_session uuid;
 	v_change uuid;
+	v_lease uuid := extensions.gen_random_uuid();
+	v_old_builder uuid;
+	v_old_worker uuid;
 	v_json jsonb;
 	v_deploy jsonb;
 	v_role text;
@@ -89,6 +92,17 @@ begin
 	update public.qorpera_surfaces
 	set live_head_sha = repeat('a', 40), published_head_sha = repeat('a', 40), auto_publish = true
 	where id = v_surface;
+	insert into public.qorpera_surface_preview_builders(profile_id, surface_id, member_user_id)
+	values (v_profile, v_surface, v_owner) returning id into v_old_builder;
+	perform pg_temp.as_service();
+	perform public.qorpera_configure_coding_executor(v_env, 'exec-1456', true, array['codex']);
+	v_role := public.qorpera_surface_preview_builder_kick(v_old_builder);
+	if v_role <> 'ok' then raise exception 'Could not start initial website builder: %', v_role; end if;
+	select worker_id into strict v_old_worker from public.qorpera_surface_preview_builders where id = v_old_builder;
+	update public.qorpera_coding_sessions set phase = 'completed', finished_at = clock_timestamp() where worker_id = v_old_worker;
+	update public.qorpera_runtime_workers set state = 'succeeded', completion_state = 'suppressed',
+		result = '{}', reported_at = clock_timestamp() where id = v_old_worker;
+	perform pg_temp.website_as(v_owner);
 	select public.qorpera_surface_publish_snapshot(s) || jsonb_build_object(
 		'externalHostProvider', s.external_host_provider, 'autoPublish', s.auto_publish
 	) into strict v_review from public.qorpera_surfaces s where id = v_surface;
@@ -116,6 +130,28 @@ begin
 		if sqlerrm not like 'A website preview is building.%' then raise; end if;
 	end;
 	reset role;
+	if not exists (select 1 from public.qorpera_surface_preview_builders where id = v_old_builder and member_user_id is null) then
+		raise exception 'Rebinding must retire the worker pinned to the original repository';
+	end if;
+	begin
+		update public.qorpera_surface_preview_builders set member_user_id = v_owner where id = v_old_builder;
+		update public.qorpera_surface_previews set lease_token = v_lease where id = v_first_preview;
+		perform pg_temp.as_service();
+		set local role service_role;
+		v_json := public.qorpera_surface_request_build('preview', v_first_preview, v_lease, v_first, repeat('f', 40),
+			'{"run":"npm ci && npm run build","cwd":".","folder":"dist","timeoutSeconds":180}');
+		reset role;
+		if v_json ->> 'state' is distinct from 'waiting' or not exists (
+			select 1 from public.qorpera_surface_preview_builders b
+			join public.qorpera_coding_sessions cs on cs.worker_id = b.worker_id
+			where b.surface_id = v_surface and b.member_user_id = v_owner and b.worker_id <> v_old_worker
+				and cs.repository ->> 'owner' = 'qorpera' and cs.repository ->> 'name' = 'qorpera-website'
+		) then
+			raise exception 'A site switched before this migration needs a new worker on its next build: %', v_json;
+		end if;
+		raise sqlstate 'PT001' using message = 'Restore the leased preview for the remaining assertions';
+	exception when sqlstate 'PT001' then null;
+	end;
 	update public.qorpera_surface_previews set status = 'composing', lease_token = null, lease_expires_at = null where id = v_first_preview;
 	if not public.qorpera_surface_preview_selected(v_first_preview) then
 		raise exception 'Clean preview dropped before a member toggled a layer';
@@ -310,6 +346,38 @@ begin
 	) then
 		raise exception 'A revision outside the connected repository must never be built';
 	end if;
+	update public.qorpera_surface_sessions set state = 'running', lease_token = v_lease,
+		lease_expires_at = clock_timestamp() + interval '1 minute' where id = v_session;
+	v_json := public.qorpera_native_surface_read_session_turn(v_profile, v_session, v_lease);
+	if v_json ->> 'mainSha' is distinct from v_second then
+		raise exception 'An agent follow-up must start from the previewed website, not the last release';
+	end if;
+	update public.qorpera_surface_sessions set state = 'ready', lease_token = null, lease_expires_at = null where id = v_session;
+	v_review := jsonb_build_object(
+		'branchHeadSha', repeat('c', 40), 'websiteBaseSha', v_first,
+		'changes', jsonb_build_object(v_change, jsonb_build_array(v_second, repeat('c', 40), 'staged', null))
+	);
+	set local role authenticated;
+	begin
+		perform public.qorpera_review_surface_session(v_session, 'approve_all', null, v_review);
+		raise exception 'A stale website approval passed';
+	exception when sqlstate '55000' then
+		if sqlerrm not like 'The website repository changed.%' then raise; end if;
+	end;
+	perform public.qorpera_review_surface_session(v_session, 'approve_all', null,
+		jsonb_set(v_review, '{websiteBaseSha}', to_jsonb(v_second)));
+	reset role;
+	update public.qorpera_code_repositories set last_main = repeat('d', 40) where environment_id = v_env;
+	perform pg_temp.as_service();
+	v_json := public.qorpera_surface_claim_pending_jobs_for_lane(16, 'code_repo');
+	if not exists (
+		select 1 from jsonb_array_elements(v_json -> 'merges') m
+		where m ->> 'sessionId' = v_session::text and m ->> 'expectMainSha' = v_second
+	) then
+		raise exception 'The worker must check the reviewed website head even when another commit arrives: %', v_json -> 'merges';
+	end if;
+	update public.qorpera_code_repositories set last_main = v_second where environment_id = v_env;
+	perform pg_temp.website_as(v_owner);
 	update public.qorpera_surfaces set repository_subpath = 'other' where id = v_surface;
 	perform pg_temp.deployment(v_hook, jsonb_set(v_deploy, '{deployment_status,id}', '15'));
 	if exists (select 1 from public.qorpera_website_deployments where surface_id = v_surface) then

@@ -4433,7 +4433,7 @@ export class SurfacesStore {
 			...(mode !== "compare" ? { compareFocusSessionId: undefined } : {}),
 			...(mode !== "report" ? { activeReportSlug: undefined } : {}),
 		});
-		if (mode === "live" && this.#activeSurfaceId) {
+		if ((mode === "live" || mode === "preview") && this.#activeSurfaceId) {
 			const current = this.workspace(this.#activeSurfaceId);
 			if (current && this.websitePreview(current.surface)) void this.refreshWorkspace(current.surface.id);
 		}
@@ -5397,7 +5397,10 @@ export class SurfacesStore {
 
 	async approveAll(
 		sessionId: string,
-		options: { readonly offerUndo?: boolean; readonly review?: SurfaceSession } = {},
+		options: {
+			readonly offerUndo?: boolean;
+			readonly review?: SurfaceSession & { readonly websiteBaseSha?: string };
+		} = {},
 	): Promise<boolean> {
 		if (this.#approvalBlocked(sessionId)) return false;
 		const offerUndo = options.offerUndo !== false;
@@ -7164,7 +7167,20 @@ export class SurfacesStore {
 		);
 	}
 
+	#websiteHeadChanged(surfaceId: string): boolean {
+		const workspace = this.workspace(surfaceId);
+		return Boolean(
+			workspace?.previewState.website &&
+				this.hasPendingWebsiteChanges(workspace.surface) &&
+				workspace.previewState.website.commitSha !== workspace.surface.liveHeadSha,
+		);
+	}
+
 	layerPreviewReady(surfaceId: string): boolean {
+		return this.layerFrameReady(surfaceId) && !this.#websiteHeadChanged(surfaceId);
+	}
+
+	layerFrameReady(surfaceId: string): boolean {
 		if (isLocalSurfaceId(surfaceId)) return true;
 		const workspace = this.workspace(surfaceId);
 		if (
@@ -7174,12 +7190,6 @@ export class SurfacesStore {
 		)
 			return false;
 		const { primary, website } = workspace.previewState;
-		if (
-			website &&
-			this.hasPendingWebsiteChanges(workspace.surface) &&
-			website.commitSha !== workspace.surface.liveHeadSha
-		)
-			return false;
 		const info = this.#previewSelectionInfo(surfaceId);
 		if (!info.hasOpenChanges) {
 			if (primary.status !== "live_baseline") return false;
@@ -7195,16 +7205,10 @@ export class SurfacesStore {
 	}
 
 	layerPreviewIssue(surfaceId: string): "failed" | "conflicted" | "changed" | undefined {
-		if (this.isPreviewSyncing(surfaceId) || this.layerPreviewReady(surfaceId)) return undefined;
-		const workspace = this.workspace(surfaceId);
-		const state = workspace?.previewState;
-		if (
-			state?.website &&
-			workspace &&
-			this.hasPendingWebsiteChanges(workspace.surface) &&
-			state.website.commitSha !== workspace.surface.liveHeadSha
-		)
-			return "changed";
+		if (this.isPreviewSyncing(surfaceId)) return undefined;
+		if (this.#websiteHeadChanged(surfaceId)) return "changed";
+		if (this.layerFrameReady(surfaceId)) return undefined;
+		const state = this.workspace(surfaceId)?.previewState;
 		const primary = state?.primary.status === "live_baseline" && state.website ? state.website.frame : state?.primary;
 		if (primary?.status === "conflicted" || primary?.conflictReport) return "conflicted";
 		if (!primary || primary.status === "failed" || primary.status === "ready" || primary.status === "live_baseline")
@@ -7351,24 +7355,48 @@ export class SurfacesStore {
 		const confirmed = [...staged, ...unpublishedChanges(this.state, surfaceId).map(({ change }) => change)];
 		if (surface.autoPublish && selected.length && !(await this.setAutoPublish(surfaceId, false, { quiet: true })))
 			return fail(this.state.error);
-		for (const layer of selected) {
+		const changeStatus = (ids = changeIds) => {
+			const statuses: SurfaceChangeUnit["status"][] = [];
+			for (const session of this.workspace(surfaceId)?.activeSessions ?? []) {
+				for (const change of session.changes) if (ids.has(change.id)) statuses.push(change.status);
+			}
+			for (const session of this.workspace(surfaceId)?.recentHistory ?? []) {
+				for (const change of session.changes) if (ids.has(change.id)) statuses.push(change.status);
+			}
+			return statuses;
+		};
+		let websiteBaseSha = this.websitePreview(surface)?.commitSha;
+		for (const [index, layer] of selected.entries()) {
 			const current = this.state.surfaces.find((item) => item.id === surfaceId);
 			const active = this.layerSelection(surfaceId).find((item) => item.id === layer.id);
 			if (!current || current.autoPublish || !sameTarget(current) || !deepEqual(active, layer)) return fail(changed);
 			const review = this.session(layer.id);
 			if (!review || !isLayerReady(review)) return fail(changed);
-			if (!(await this.approveAll(layer.id, { offerUndo: false, review }))) return fail(this.state.error);
+			const approved = await this.approveAll(layer.id, {
+				offerUndo: false,
+				review: websiteBaseSha ? { ...review, websiteBaseSha } : review,
+			});
+			if (!approved) return fail(this.state.error);
+			if (websiteBaseSha && index + 1 < selected.length) {
+				const ids = new Set(layer.changes.map((change) => change.id));
+				const landed = await this.#waitForSurface(
+					surfaceId,
+					() => !changeStatus(ids).some((status) => status === "merging" || status === "staged"),
+				);
+				if (!landed) return fail(t("Building took too long. Try Publish again."));
+				const next = await this.refreshWorkspace(surfaceId);
+				const statuses = changeStatus(ids);
+				if (
+					!next ||
+					statuses.length !== ids.size ||
+					statuses.some((status) => status !== "merged") ||
+					!next.previewState.website ||
+					next.previewState.website.commitSha !== next.surface.liveHeadSha
+				)
+					return fail(changed);
+				websiteBaseSha = next.previewState.website.commitSha;
+			}
 		}
-		const changeStatus = () => {
-			const statuses: SurfaceChangeUnit["status"][] = [];
-			for (const session of this.workspace(surfaceId)?.activeSessions ?? []) {
-				for (const change of session.changes) if (changeIds.has(change.id)) statuses.push(change.status);
-			}
-			for (const session of this.workspace(surfaceId)?.recentHistory ?? []) {
-				for (const change of session.changes) if (changeIds.has(change.id)) statuses.push(change.status);
-			}
-			return statuses;
-		};
 		const landed = await this.#waitForSurface(
 			surfaceId,
 			() => !changeStatus().some((status) => status === "merging" || status === "staged"),

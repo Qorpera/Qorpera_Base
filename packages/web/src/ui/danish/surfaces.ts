@@ -118,6 +118,7 @@ export const SURFACES: Record<string, string> = {
 		"Ændringerne er i konflikt. Slå en ændring fra, eller bed om en rettelse.",
 	"The repository has changed since these edits were prepared. Check the included changes.":
 		"Kodelageret er ændret, siden rettelserne blev lavet. Tjek de ændringer, der kommer med.",
+	"Trying {letter} · Repository changed": "Prøver {letter} · Kodelageret er ændret",
 	"Publishing turns off auto-publish on approval.": "Udgivelse slår automatisk udgivelse ved godkendelse fra.",
 	"Building the website": "Bygger websitet",
 	"After merging on {repo}, check {host} for deployment status.":

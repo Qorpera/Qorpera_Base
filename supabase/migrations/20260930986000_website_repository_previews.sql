@@ -20,12 +20,6 @@ create constraint trigger qorpera_live_hint
 	after insert or update or delete on public.qorpera_website_deployments deferrable initially deferred
 	for each row execute function public.qorpera_live_hint_internal('surfaces');
 
-create constraint trigger qorpera_website_head_hint
-	after update of last_main, main_sha on public.qorpera_code_repositories deferrable initially deferred
-	for each row when (new.imported_from ->> 'kind' = 'github'
-		and (old.last_main is distinct from new.last_main or old.main_sha is distinct from new.main_sha))
-	execute function public.qorpera_live_hint_internal('surfaces');
-
 create function public.qorpera_website_surface(s public.qorpera_surfaces)
 returns boolean language sql immutable set search_path = '' as $$
 	select s.archetype = 'live_build' and (
@@ -405,6 +399,8 @@ select pg_temp.website_patch(
 		) then
 			raise exception 'A website preview is building. Try again when it finishes.' using errcode = '55000';
 		end if;
+		update public.qorpera_surface_preview_builders set member_user_id = null, updated_at = v_now
+		where surface_id = p_surface_id and member_user_id is not null;
 		update public.qorpera_surface_previews set status = 'failed', build_id = null, lease_token = null,
 			lease_expires_at = null, error_detail = 'The website repository changed', updated_at = v_now
 		where surface_id = p_surface_id and status in ('composing', 'building');
@@ -412,17 +408,32 @@ select pg_temp.website_patch(
 );
 
 select pg_temp.website_patch(
-	'public.qorpera_surface_preview_builder_kick(uuid)'::regprocedure,
-	$old$	set harness = v_harness, phase = 'input_ready', finished_at = null,$old$,
-	$new$	set repository = v_repo, base_sha = case when repository = v_repo then base_sha end,
-		harness = v_harness, phase = 'input_ready', finished_at = null,$new$
+	'public.qorpera_surface_request_build(text,uuid,uuid,text,text,jsonb,text,boolean)'::regprocedure,
+	$old$	insert into public.qorpera_surface_preview_builders(profile_id, surface_id, member_user_id)$old$,
+	$new$	if public.qorpera_website_surface(v_surface) and v_surface.repository_key is not null then
+		select b.* into v_builder from public.qorpera_surface_preview_builders b
+		join public.qorpera_coding_sessions cs on cs.worker_id = b.worker_id
+		where b.surface_id = v_surface.id and b.member_user_id = v_member
+			and (cs.repository ->> 'owner') || '/' || (cs.repository ->> 'name') is distinct from v_surface.repository_key
+		for update of b;
+		if found then
+			if exists (select 1 from public.qorpera_runtime_workers where id = v_builder.worker_id and state = 'active')
+				or exists (select 1 from public.qorpera_surface_preview_builds
+					where builder_id = v_builder.id and state in ('queued', 'running')) then
+				raise exception 'A preview of the previous website is still building. Try again when it finishes.' using errcode = '55000';
+			end if;
+			update public.qorpera_surface_preview_builders set member_user_id = null, updated_at = v_now where id = v_builder.id;
+		end if;
+	end if;
+
+	insert into public.qorpera_surface_preview_builders(profile_id, surface_id, member_user_id)$new$
 );
 
 select pg_temp.website_patch(
 	'public.qorpera_surface_request_build(text,uuid,uuid,text,text,jsonb,text,boolean)'::regprocedure,
 	$old$	v_recipe_sha := encode(extensions.digest(convert_to(p_recipe::text, 'utf8'), 'sha256'), 'hex');$old$,
 	$new$	v_recipe_sha := encode(extensions.digest(convert_to(case
-		when public.qorpera_website_preview_head(v_surface) is not null then
+		when public.qorpera_website_surface(v_surface) and v_surface.repository_key is not null then
 			jsonb_build_array(v_surface.repository_key, v_surface.repository_subpath, v_surface.default_branch,
 				extract(epoch from v_surface.website_bound_at), p_commit_sha, coalesce(p_defer_settle, false), p_recipe)::text
 		else p_recipe::text end, 'utf8'), 'sha256'), 'hex');$new$
@@ -526,6 +537,44 @@ begin
 		$new$'explorationVariantLabel', case when p_session.website_auto_title and p_session.exploration_id is not null
 			then public.qorpera_website_session_title(p_session, changes_agg.items) else p_session.exploration_variant_label end,$new$);
 end $$;
+
+select pg_temp.website_patch(
+	'public.qorpera_native_surface_read_session_turn(uuid,uuid,uuid)'::regprocedure,
+	$old$'mainSha', v_surface.live_head_sha,$old$,
+	$new$'mainSha', coalesce(public.qorpera_website_preview_head(v_surface), v_surface.live_head_sha),$new$
+);
+
+select pg_temp.website_patch(
+	'public.qorpera_review_surface_session(uuid,text,uuid,jsonb)'::regprocedure,
+	$old$	perform 1 from public.qorpera_surface_changes where session_id = p_session_id order by seq, id for update;$old$,
+	$new$	if p_action = 'approve_all' and public.qorpera_website_surface(v_surface)
+		and v_surface.publish_target in ('github_pr', 'github_push') then
+		perform 1 from public.qorpera_code_repositories r
+		join public.qorpera_company_cofounders cof on cof.profile_id = r.profile_id and cof.environment_id = r.environment_id
+		where r.profile_id = v_surface.profile_id and r.owner || '/' || r.name = v_surface.repository_key
+		for share of r;
+		if (p_review ->> 'websiteBaseSha') is distinct from public.qorpera_website_preview_head(v_surface) then
+			raise exception 'The website repository changed. Review the current preview before publishing.' using errcode = '55000';
+		end if;
+		p_review := p_review - 'websiteBaseSha';
+	end if;
+	perform 1 from public.qorpera_surface_changes where session_id = p_session_id order by seq, id for update;$new$
+);
+
+select pg_temp.website_patch(
+	'public.qorpera_approve_session_all(uuid)'::regprocedure,
+	$old$jsonb_build_object('changeIds', to_jsonb(v_change_ids), 'autoPublish', v_surface.auto_publish),$old$,
+	$new$jsonb_build_object('changeIds', to_jsonb(v_change_ids), 'autoPublish', v_surface.auto_publish)
+					|| jsonb_strip_nulls(jsonb_build_object('websiteBaseSha', public.qorpera_website_preview_head(v_surface))),$new$
+);
+
+select pg_temp.website_patch(
+	'public.qorpera_surface_claim_pending_jobs_for_lane(integer,text)'::regprocedure,
+	$old$'expectMainSha', surf.live_head_sha,$old$,
+	$new$'expectMainSha', case when j.kind = 'land_change' then
+					coalesce(j.payload ->> 'websiteBaseSha', public.qorpera_website_preview_head(surf), surf.live_head_sha)
+					else surf.live_head_sha end,$new$
+);
 
 drop function pg_temp.website_patch(regprocedure, text, text, int);
 

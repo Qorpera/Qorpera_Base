@@ -118,6 +118,7 @@ interface Setup {
 	readonly sessions?: SurfaceSession[];
 	readonly recentHistory?: SurfaceSession[];
 	readonly teammates?: boolean;
+	readonly multiplePublishers?: boolean;
 	readonly explorations?: SurfaceExplorationSet[];
 	readonly canWrite?: () => boolean;
 	readonly shownPreview?: () => string | undefined;
@@ -268,7 +269,10 @@ async function sitePanel(setup: Setup = {}) {
 	const store = storeWith(client, {
 		userId: "me",
 		memberName: (id) => (id === "alex" ? "Alex" : undefined),
-		publishers: () => [{ userId: "alex", name: "Alex" }],
+		publishers: () => [
+			{ userId: "alex", name: "Alex" },
+			...(setup.multiplePublishers ? [{ userId: "filip", name: "Filip" }] : []),
+		],
 		teammates: () => (setup.teammates ? [{ userId: "alex", name: "Alex" }] : []),
 	});
 	await store.load();
@@ -1093,6 +1097,40 @@ describe("the website site panel", () => {
 		done();
 	});
 
+	it("pins the first approval to Preview, then builds only on the previous approved result", async () => {
+		let metadata = websitePreview();
+		const { press, client, done } = await sitePanel({
+			sessions: [layer(HERO, "Quiet hero", HERO_CHANGE), layer(SUMMIT, "New rates", SUMMIT_CHANGE)],
+			shown: { ...externalWebsite, liveHeadSha: "a".repeat(40) },
+			website: () => metadata,
+		});
+		const approve = vi.mocked(client.approveSessionAll);
+		const merge = approve.getMockImplementation()!;
+		const read = vi.mocked(client.getSurfaceWorkspace);
+		const current = read.getMockImplementation()!;
+		read.mockImplementation(async (id) => {
+			const workspace = await current(id);
+			if (!approve.mock.calls.length) return workspace;
+			return {
+				...workspace,
+				surface: { ...workspace.surface, liveHeadSha: metadata.commitSha },
+				previewState: { ...workspace.previewState, website: metadata },
+			};
+		});
+		approve.mockImplementation(async (id) => {
+			metadata = { ...metadata, commitSha: (id === HERO ? "c" : "d").repeat(40) };
+			return merge(id);
+		});
+		await press("publish");
+		await press("publish");
+		expect(approve.mock.calls.map(([, , review]) => review?.websiteBaseSha)).toEqual([
+			"b".repeat(40),
+			"c".repeat(40),
+		]);
+		expect(client.publishSurface).toHaveBeenCalledOnce();
+		done();
+	});
+
 	it("requires the actual merged-only frame to be visible and drops confirmation when the repository moves", async () => {
 		let metadata = websitePreview();
 		let shown: string | undefined;
@@ -1121,6 +1159,31 @@ describe("the website site panel", () => {
 		await settle();
 		expect(publish().disabled).toBe(true);
 		expect(await store.publishLayers(SURFACE)).toBe(false);
+		expect(client.publishSurface).not.toHaveBeenCalled();
+		done();
+	});
+
+	it("keeps a trial visible after upstream edits without letting a diverged change ship", async () => {
+		const synced = vi.spyOn(SurfaceDoorStage.prototype, "sync");
+		const { client, store, view, press, done } = await sitePanel({
+			sessions: [optionsSession()],
+			recentHistory: [layer(HERO, "Quiet hero", HERO_CHANGE, "merged")],
+			shown: {
+				...externalWebsite,
+				liveHeadSha: "a".repeat(40),
+				hasUnpublishedChanges: true,
+				unpublishedChangeCount: 1,
+			},
+			website: websitePreview,
+		});
+		await press("options:cards:tone");
+		await press("try:card-1");
+		expect(store.layerFrameReady(SURFACE)).toBe(true);
+		expect(store.layerPreviewReady(SURFACE)).toBe(false);
+		expect(synced.mock.calls.at(-1)?.[0].toggledChangeIds).toContain("card-1");
+		expect(view.el.querySelector(".surface-trial-label")?.textContent).toBe("Trying A · Repository changed");
+		expect(await store.publishLayers(SURFACE)).toBe(false);
+		expect(client.approveSessionAll).not.toHaveBeenCalled();
 		expect(client.publishSurface).not.toHaveBeenCalled();
 		done();
 	});
@@ -1476,6 +1539,26 @@ describe("the website site panel", () => {
 		expect(store.layers(SURFACE).filter((item) => item.ready)).toHaveLength(2);
 		expect(store.layerPublish(SURFACE)).toBeUndefined();
 		expect(panel().querySelector('[data-key="review-changes"]')).toBeNull();
+		done();
+	});
+
+	it.each(["rollback", "ask-menu"])("keeps %s open when leaving publish confirmation", async (action) => {
+		const { press, panel, text, client, settle, done } = await sitePanel({
+			sessions: [],
+			recentHistory: [layer(HERO, "Quiet hero", HERO_CHANGE, "merged")],
+			shown: { hasUnpublishedChanges: true, unpublishedChangeCount: 1 },
+			multiplePublishers: true,
+		});
+		expect(panel().querySelector(".surface-publish-change-top")).toBeNull();
+		await press("publish");
+		panel().querySelector<HTMLButtonElement>(`[data-act="${action}"]`)!.click();
+		await settle();
+		expect(text('[data-key="publish"]')).toBe("Publish");
+		if (action === "rollback") expect(text('[data-act="rollback"]')).toContain("Confirm undo");
+		else expect(panel().querySelector(".surface-publish-ask-person")).not.toBeNull();
+		expect(client.publishSurface).not.toHaveBeenCalled();
+		expect(client.undoSurfaceChange).not.toHaveBeenCalled();
+		expect(client.askSurfacePublish).not.toHaveBeenCalled();
 		done();
 	});
 
