@@ -2535,6 +2535,9 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			briefMarkdown:
 				briefMarkdown ?? (typeof sessionTurnRaw.briefSummary === "string" ? sessionTurnRaw.briefSummary : null),
 			fullPrompt: sessionTurnRaw.prompt,
+			...(sessionTurnRaw.reviewPolicy === "checks_only" || sessionTurnRaw.reviewPolicy === "critic"
+				? { reviewPolicy: sessionTurnRaw.reviewPolicy }
+				: {}),
 			wholeTurnInput: parseSurfaceWholeTurnInput(sessionTurnRaw.turnInput),
 			repositoryKey: typeof sessionTurnRaw.repositoryKey === "string" ? sessionTurnRaw.repositoryKey : null,
 			...(typeof sessionTurnRaw.repositorySubpath === "string"

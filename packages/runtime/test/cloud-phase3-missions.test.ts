@@ -278,11 +278,29 @@ describe("Phase 3 missions, blackboard, cross-surface tools, and sub-worker dept
 			folderRoot: null,
 			briefMarkdown: null,
 			missionId,
+			surfaceKind: "dashboard",
+			reviewPolicy: "critic",
 		});
+		expect(brief).toContain("coding_report_progress");
+		expect(brief).toContain("independent reviewer");
+		expect(brief).toContain("approve with the mission");
+		expect(brief).not.toContain("apply automatically");
 		expect(brief).toContain("## Mission Coordination");
 		expect(brief).toContain(`QorperaOS/missions/${missionId}/contracts/`);
 		expect(brief).toContain("swarm_read_board");
 		expect(brief).toContain("swarm_post_note");
+		const folderBrief = buildSurfaceTurnBrief({
+			sessionId: randomUUID(),
+			surfaceSlug: "brand",
+			surfaceTitle: "Brand",
+			folderRoot: "Brand",
+			briefMarkdown: null,
+			missionId,
+			reviewPolicy: "checks_only",
+		});
+		expect(folderBrief).toContain("approve with the mission");
+		expect(folderBrief).not.toContain("apply automatically");
+		expect(folderBrief).not.toContain("coding_report_progress");
 	});
 
 	it("allows Tier 2 sub-worker dispatch up to depth 2 and blocks depth >= 2", () => {

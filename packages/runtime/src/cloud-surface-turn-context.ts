@@ -17,6 +17,7 @@ import {
 	SURFACE_SHARED_DIR,
 	type SurfaceArchetype,
 	type SurfaceKind,
+	type SurfaceReviewPolicy,
 	type SurfaceSourceKind,
 	surfaceLookKind,
 	surfaceStarterKind,
@@ -599,6 +600,7 @@ export interface SurfaceTurnBriefInput {
 	readonly claimedPaths?: readonly string[] | null;
 	readonly siblingSessions?: readonly SurfaceSiblingSession[] | null;
 	readonly missionId?: string | null;
+	readonly reviewPolicy?: SurfaceReviewPolicy;
 	readonly surfaceLessons?: readonly string[] | null;
 	readonly surfacePlaybookMarkdown?: string | null;
 	readonly companySkills?:
@@ -724,19 +726,23 @@ export function buildSurfaceTurnBrief(binding: SurfaceTurnBriefInput): string {
 		binding.surfaceKind && (SURFACE_KINDS as readonly string[]).includes(binding.surfaceKind)
 			? (binding.surfaceKind as SurfaceKind)
 			: undefined;
-	const isDirectApply = isDirectApplySurface({
-		archetype: effectiveArchetype,
-		sourceKind: effectiveSourceKind,
-		kind: resolvedKind,
-		slug: binding.surfaceSlug,
-		icon: binding.surfaceIcon ?? (resolvedKind === "custom" ? "star" : ""),
-	});
+	const isDirectApply =
+		!binding.missionId &&
+		isDirectApplySurface({
+			archetype: effectiveArchetype,
+			sourceKind: effectiveSourceKind,
+			kind: resolvedKind,
+			slug: binding.surfaceSlug,
+			icon: binding.surfaceIcon ?? (resolvedKind === "custom" ? "star" : ""),
+		});
 	const sections: string[] = [
 		headerLines.join("\n"),
 		isFolderOnly
-			? "## Surface Projection & Direct Apply\n" +
-				"This Surface projects its Company Files folder directly into the live interface. " +
-				"Changes you stage with `stage_surface_patch` apply automatically when your turn finishes (no preview switch or manual approval step; members can step Back and Forward across versions at any time). " +
+			? (binding.missionId
+					? "## Surface Projection & Mission Review\nStage changes to Company Files with `stage_surface_patch` for the member to approve with the mission. "
+					: "## Surface Projection & Direct Apply\n" +
+						"This Surface projects its Company Files folder directly into the live interface. " +
+						"Changes you stage with `stage_surface_patch` apply automatically when your turn finishes (no preview switch or manual approval step; members can step Back and Forward across versions at any time). ") +
 				(binding.isInternalReconciliation
 					? "This is an internal reconciliation turn: submit one `stage_surface_patch` call covering every overlapping file listed below."
 					: "Keep each staged change atomic, self-contained, and conflict-minimizing: stage one `stage_surface_patch` call per independent deliverable (for example, one change per report, article, blog post, or layout/section update) rather than bundling unrelated deliverables into a single change, and avoid option groups unless the member explicitly asks to compare choices.")
@@ -744,9 +750,11 @@ export function buildSurfaceTurnBrief(binding: SurfaceTurnBriefInput): string {
 				'This Surface projects its underlying codebase or Company Files folder directly into the live hosted interface (up to 10,000 files / 512 MiB). For bundled static apps, configure `"preview": { "run": "...", "folder": "dist" }` in `.qorpera/checks.json` instead of committing `dist/` into git (Qorpera runs warm incremental builds with lockfile-cached dependencies). For full-stack server or hybrid apps, set `"site": { "kind": "server" | "hybrid", "folder": "dist", "port": 3000, "healthPath": "/health", "dockerfile": "Dockerfile" }` (valid `site` keys are strictly `kind`, `folder`, `port`, `healthPath`, `dockerfile`, `idleTimeoutSec`, `memoryMb`, `vcpuLimit`, `spaFallback`, `name`, `title`; listen on `process.env.PORT`; granted secrets and linked company `DATABASE_URL` are injected at runtime, where `DATABASE_URL` is read-only in Preview and read-write once published). Simple static sites without a bundler resolve `site.folder`, root `index.html`, `dist`/`build`/`out`/`public`, or `apps/<repo>*/index.html`. ' +
 				(binding.sourceKind === "native_ops"
 					? ""
-					: isDirectApply
-						? "Changes you commit and record apply automatically to the live interface when your turn finishes (rebuilding and health-checking before promoting live, with no manual approval ceremony; members can step Back and Forward across versions at any time). Avoid option groups unless the member explicitly asks to compare choices. "
-						: `${SURFACE_SESSION_REVIEW} `) +
+					: binding.missionId
+						? "Leave your work staged for the member to approve with the mission. "
+						: isDirectApply
+							? "Changes you commit and record apply automatically to the live interface when your turn finishes (rebuilding and health-checking before promoting live, with no manual approval ceremony; members can step Back and Forward across versions at any time). Avoid option groups unless the member explicitly asks to compare choices. "
+							: `${SURFACE_SESSION_REVIEW} `) +
 				'Whenever you create or edit `.qorpera/checks.json` (and for multi-file codebases), run `coding_run_command` (`runChecks: true`) before `coding_finish` so schema and build checks are verified pre-flight (opt into `"surfaceGate": "stage"` to enforce checks automatically on `coding_finish`, or leave default `"none"` for instant staging). ' +
 				(binding.configureSurfaceRuntime
 					? 'When this hosted app needs company Vault secrets, runtime environment variables, or a linked company database, call `configure_surface_runtime` with `action: "inspect"` to see available company Vault secret names (never values) and `action: "configure"` (`grantSecrets`, `runtimeEnvConfig`, `linkedDatabaseName`) to wire them directly before finishing — do not stop at a setup banner asking the member to grant saved secrets in Settings. '
@@ -754,6 +762,19 @@ export function buildSurfaceTurnBrief(binding: SurfaceTurnBriefInput): string {
 				"Keep each staged change atomic, self-contained, and conflict-minimizing — touch only the files required for your deliverable and avoid unnecessary edits to unrelated shared files.",
 	];
 
+	if (
+		effectiveSourceKind === "code_repo" &&
+		!binding.isInternalReconciliation &&
+		binding.reviewPolicy &&
+		binding.reviewPolicy !== "none"
+	) {
+		sections.push(
+			"## Verification\nBefore `coding_finish` on a track with staged code, verify the current revision. Call `coding_report_progress` with `checksSummary`, the result and the commands you ran or a summary of what you checked. Only report `passed` after the checks succeed. Missing or failed results return the work to you for another turn." +
+				(binding.reviewPolicy === "critic"
+					? " An independent reviewer will also check the work against the request."
+					: ""),
+		);
+	}
 	const isAppWorkbenchTrack =
 		!isFolderOnly &&
 		!binding.isInternalReconciliation &&

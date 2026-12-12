@@ -33,6 +33,7 @@ where p.oid = any(array[
 	'public.qorpera_surface_session_json(public.qorpera_surface_sessions)'::regprocedure,
 	'public.qorpera_native_surface_read_session_turn(uuid,uuid,uuid)'::regprocedure,
 	'public.qorpera_surface_build_handbacks_deliver(timestamptz)'::regprocedure,
+	'public.qorpera_surface_enqueue_session_run(uuid,uuid)'::regprocedure,
 	'public.qorpera_surface_build_fix_take(public.qorpera_surface_sessions,uuid,integer)'::regprocedure,
 	'public.qorpera_record_runtime_observation(uuid,jsonb)'::regprocedure
 ]);
@@ -216,6 +217,15 @@ begin
 	end if;
 	if exists (select 1 from public.qorpera_surface_changes where session_id = p_session.id and status = 'conflicted') then
 		return 'Resolve conflicts in the staged changes before finishing.';
+	end if;
+
+	if exists (
+		select 1 from public.qorpera_surface_changes
+		where session_id = p_session.id and kind = 'git_range' and status = 'staged'
+	) and (p_session.checks_summary ->> 'status' is distinct from 'passed'
+		or (nullif(btrim(p_session.checks_summary ->> 'summary'), '') is null
+			and not coalesce(p_session.checks_summary -> 'commands' @> '[{"status":"passed"}]'::jsonb, false))) then
+		return 'Verify the staged code and use coding_report_progress to report checksSummary with the result and the commands or a summary of what you checked before finishing.';
 	end if;
 
 	select * into v_preview
@@ -437,7 +447,15 @@ $old$		'defaultBranch', v_surface.default_branch,$old$,
 $new$		'defaultBranch', v_surface.default_branch,
 		'reviewPolicy', v_session.review_policy,
 		'notifyOnReady', v_session.notify_on_ready,
-		'missionId', v_session.mission_id,$new$
+		'missionId', v_session.mission_id,$new$,
+		$old$					or (
+						m.author_kind = 'system'
+						and (m.change_id is not null or m.author_user_id is not null)$old$,
+		$new$					or (v_session.worker_id is null and m.author_kind = 'system'
+						and (m.body like 'Automated verify review (attempt %' or m.body like 'Automated critic review (attempt %'))
+					or (
+						m.author_kind = 'system'
+						and (m.change_id is not null or m.author_user_id is not null)$new$
 	]
 );
 
@@ -1268,6 +1286,19 @@ $new$	if v_handback.queued_at <= v_now - interval '1 day'
 	]
 );
 
+select pg_temp.sp1_patch(
+	'public.qorpera_surface_enqueue_session_run(uuid,uuid)'::regprocedure,
+	array[
+		$old$			if v_workspace_kind = 'git_repo' then
+				v_build_fix := public.qorpera_surface_build_fix_take(v_session, v_worker.id, v_worker.sequence + 1);$old$,
+		$new$			if v_workspace_kind = 'git_repo' or exists (
+				select 1 from public.qorpera_surface_build_handbacks
+				where session_id = v_session.id and kind in ('verify','critic') and state = 'queued'
+			) then
+				v_build_fix := public.qorpera_surface_build_fix_take(v_session, v_worker.id, v_worker.sequence + 1);$new$
+	]
+);
+
 create function public.qorpera_native_surface_request_verification_handback(
 	p_profile_id uuid,
 	p_session_id uuid,
@@ -1364,16 +1395,16 @@ begin
 	)
 	values (
 		v_session.profile_id, v_session.surface_id, null, v_session.id, p_change_id,
-		v_kind, 'delivered', v_fix,
+		v_kind, case when v_session.worker_id is null then 'delivered' else 'queued' end, v_fix,
 		public.qorpera_surface_utf8_left(
 			'Automated ' || v_kind || ' check found issues to fix before finishing (attempt ' || v_fix::text || ' of 3):'
 			|| E'\n\n' || v_feedback,
 			3900
 		),
 		v_now,
-		v_now,
-		case when v_session.state in ('ready', 'failed', 'completed') then v_session.state else 'ready' end,
-		v_session.closed_at
+		case when v_session.worker_id is null then v_now end,
+		'failed',
+		null
 	)
 	returning id into v_handback_id;
 
