@@ -39,6 +39,13 @@
   X-Frame-Options: SAMEORIGIN
   Referrer-Policy: strict-origin
   Cache-Control: public, max-age=300, stale-while-revalidate=86400
+/site-live/*
+  ! Content-Security-Policy
+  ! X-Frame-Options
+  ! Permissions-Policy
+  Content-Security-Policy: default-src 'none'; frame-src https:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'
+  X-Frame-Options: SAMEORIGIN
+  Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=(), display-capture=(), clipboard-read=(), clipboard-write=()
 # Inline PDF preview (src/app/views/surface-blocks/pdf.ts): keeps the app's own policy at default-src 'self'
 # with no blob: frames anywhere else. Only this page frames blob: URLs, created from bytes handed by the
 # parent app over postMessage with the Blob MIME type pinned to application/pdf.

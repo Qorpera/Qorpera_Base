@@ -966,13 +966,79 @@ describe("the website site panel", () => {
 		done();
 	});
 
-	it("links to the external live site and reports the real PR number", async () => {
-		const { press, panel, text, client, done } = await sitePanel({
+	it.each(["github_pr", "github_push"] as const)(
+		"keeps %s Live now and empty Preview on the same public page, with a separate link under Domains",
+		async (publishTarget) => {
+			const { press, panel, store, view, client, hosting, done } = await sitePanel({
+				shown: { externalHostUrl: "https://thetaband.dk/SummerSale", publishTarget, liveHeadSha: null },
+				sessions: [],
+				world: { entry: { isPublic: false, domains: [] } },
+			});
+			const viewer = view.el.querySelector("iframe.surface-public-site");
+			expect(viewer?.getAttribute("src")).toBe("./site-live/");
+			expect(panel().querySelector("a[data-key=show-live]")).toBeNull();
+			expect(panel().querySelector("button[data-key=show-preview]")?.getAttribute("aria-pressed")).toBe("true");
+			await press("show-live");
+			expect(store.state.mode).toBe("live");
+			expect(panel().classList.contains("is-tall")).toBe(false);
+			expect(panel().querySelector("button[data-key=show-live]")?.getAttribute("aria-pressed")).toBe("true");
+			expect(panel().querySelector("button[data-key=show-preview]")?.getAttribute("aria-pressed")).toBe("false");
+			expect(view.el.querySelector("iframe")).toBe(viewer);
+			await press("address");
+			const link = panel().querySelector<HTMLAnchorElement>("a[data-key=open-site]")!;
+			expect(link.href).toBe("https://thetaband.dk/SummerSale");
+			expect(link.target).toBe("_blank");
+			expect(link.rel).toBe("noopener noreferrer");
+			expect(hosting.client.password).not.toHaveBeenCalled();
+			expect(view.el.querySelector<HTMLElement>(".surface-site-gate")?.hidden).toBe(true);
+			await press("site-done");
+			expect(store.state.mode).toBe("live");
+			await press("show-preview");
+			expect(store.state.mode).toBe("preview");
+			expect(panel().classList.contains("is-tall")).toBe(true);
+			expect(view.el.querySelector("iframe")).toBe(viewer);
+			expect(client.publishSurface).not.toHaveBeenCalled();
+			done();
+		},
+	);
+
+	it("reads the private password only for Edge and cancels that read on switching back", async () => {
+		const { press, panel, hosting, done } = await sitePanel({
+			shown: { externalHostUrl: "https://thetaband.dk", publishTarget: "github_pr" },
+			world: { entry: { isPublic: false, domains: [] } },
+			sessions: [],
+		});
+		const pending = deferred<string>();
+		hosting.client.password.mockReturnValueOnce(pending.promise);
+		await press("address");
+		expect(hosting.client.password).not.toHaveBeenCalled();
+		await press("target:qorpera_edge");
+		expect(hosting.client.password).toHaveBeenCalledOnce();
+		const read = hosting.client.password.mock.calls[0]![1]!;
+		expect(read.aborted).toBe(false);
+		await press("target:github_pr");
+		expect(read.aborted).toBe(true);
+		pending.resolve("previous password");
+		await press("target:qorpera_edge");
+		expect(hosting.client.password).toHaveBeenCalledTimes(2);
+		expect(panel().querySelector(".surface-site-secret")).not.toBeNull();
+		await press("target:github_push");
+		expect(panel().querySelector(".surface-site-secret")).toBeNull();
+		done();
+	});
+
+	it("restores selected layers after Live now and requires fresh confirmation to open the PR", async () => {
+		const { press, panel, text, client, view, store, done } = await sitePanel({
 			shown: { externalHostUrl: "https://thetaband.dk", publishTarget: "github_pr" },
 		});
-		const live = panel().querySelector<HTMLAnchorElement>('a[data-key="show-live"]')!;
-		expect(live.href).toBe("https://thetaband.dk/");
-		expect(live.rel).toBe("noopener noreferrer");
+		expect(view.el.querySelector("iframe.surface-public-site")).toBeNull();
+		const selection = store.previewSelection(SURFACE);
+		await press("publish");
+		await press("show-live");
+		expect(view.el.querySelector("iframe.surface-public-site")).not.toBeNull();
+		await press("show-preview");
+		expect(view.el.querySelector("iframe.surface-public-site")).toBeNull();
+		expect(store.previewSelection(SURFACE)).toEqual(selection);
 		await press("publish");
 		expect(panel().querySelector('[data-key="publish"]')?.textContent).toBe("Confirm: open a PR with 2 layers");
 		expect(client.publishSurface).not.toHaveBeenCalled();

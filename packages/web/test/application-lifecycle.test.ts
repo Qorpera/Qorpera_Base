@@ -2418,6 +2418,10 @@ describe("a new website's first publish in the app", () => {
 		expect(getComputedStyle(search).display).toBe("none");
 		const add = rail.querySelector<HTMLAnchorElement>(".rail-add")!;
 		expect(add.hidden).toBe(false);
+		const toggle = rail.querySelector<HTMLButtonElement>(".rail-sidebar-toggle")!;
+		expect(frame.classList.contains("rail-website")).toBe(true);
+		expect(toggle.nextElementSibling).toBe(rail.querySelector(".rail-company"));
+		expect(toggle.compareDocumentPosition(add) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 		add.click();
 		expect(document.querySelector(".surface-create-sheet[open]")).not.toBeNull();
 		document.querySelector<HTMLButtonElement>(".surface-create-sheet .surface-close")!.click();
@@ -2425,25 +2429,26 @@ describe("a new website's first publish in the app", () => {
 		await draw();
 		expect(document.querySelector("dialog.search-window[open]")).not.toBeNull();
 		document.dispatchEvent(new KeyboardEvent("keydown", { key: "k", ctrlKey: true, cancelable: true }));
-		const hide = rail.querySelector<HTMLButtonElement>(".rail-sidebar-toggle")!;
-		hide.click();
+		toggle.click();
 		await draw();
 		expect(rail.inert).toBe(true);
 		expect(reopen.hidden).toBe(false);
-		expect(getComputedStyle(reopen).left).toBe("8px");
-		expect(getComputedStyle(reopen).top).toBe("14px");
+		expect(getComputedStyle(reopen).left).toBe("22px");
+		expect(getComputedStyle(reopen).top).toBe("13px");
 		reopen.click();
 		await draw();
 		expect(rail.inert).toBe(false);
 		expect(reopen.hidden).toBe(true);
 		expect(frame.classList.contains("rail-compact")).toBe(true);
-		hide.click();
+		toggle.click();
 		location.hash = `#/c/${profileA.profileId}/team`;
 		await draw();
 		expect(rail.inert).toBe(false);
 		expect(frame.classList.contains("rail-compact")).toBe(false);
 		expect(rail.style.getPropertyValue("--rail-width")).toBe(before);
 		expect(getComputedStyle(search).display).not.toBe("none");
+		expect(frame.classList.contains("rail-website")).toBe(false);
+		expect(add.nextElementSibling).toBe(toggle);
 	});
 
 	it.each(["github_pr", "github_push"] as const)(
@@ -2487,10 +2492,10 @@ describe("a new website's first publish in the app", () => {
 				expect(f.root.querySelector(".frame.rail-compact")).not.toBeNull();
 				expect(f.root.querySelector(".is-website .surface-site-header:not([hidden])")).toBe(header);
 				expect(f.root.querySelector(".surface-site-panel:not([hidden])")).not.toBeNull();
-				const empty = f.root.querySelector(".surface-mount:not([hidden]) .surface-empty");
-				expect(empty?.textContent).toContain("studio/storefront");
-				expect(empty?.querySelector("a")?.href).toBe(website.externalHostUrl);
-				expect(f.root.querySelector(".surface-site.is-alone, iframe.site-frame")).toBeNull();
+				const viewer = f.root.querySelector(".surface-mount:not([hidden]) iframe.surface-public-site");
+				expect(viewer?.getAttribute("src")).toBe("./site-live/");
+				expect(viewer?.getAttribute("title")).toBe("shop.example.com");
+				expect(f.root.querySelector(".site-view, iframe.site-frame, .surface-mount .surface-empty")).toBeNull();
 			}
 			expect(vi.mocked(f.cloud.rpc).mock.calls.some(([name]) => name === "qorpera_site_member_pass")).toBe(false);
 		},

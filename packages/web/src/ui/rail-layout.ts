@@ -185,6 +185,7 @@ export class RailLayout {
 
 	#apply(): void {
 		const drawer = isPhoneLayout();
+		this.#frame.classList.toggle("rail-website", Boolean(this.#website) && !drawer);
 		const scale = uiScale();
 		const preferences = drawer ? this.#saved : this.#preferences;
 		let max = cap();
@@ -230,7 +231,7 @@ export class RailLayout {
 	dispose(): void {
 		this.#lifetime.abort();
 		this.el.remove();
-		this.#frame.classList.remove("rail-resizing", "rail-hidden-desktop");
+		this.#frame.classList.remove("rail-resizing", "rail-hidden-desktop", "rail-website");
 		this.#rail.inert = false;
 	}
 }

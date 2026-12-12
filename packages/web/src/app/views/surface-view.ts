@@ -5,6 +5,7 @@ import {
 	SURFACE_INSPECTOR_MODE_MESSAGE,
 	SURFACE_INSPECTOR_PICK_MESSAGE,
 	type SurfaceHistoryDirection,
+	type SurfacePreviewCompositionState,
 	type SurfaceSummary,
 	surfacePageKind,
 } from "@qorpera/contracts";
@@ -64,6 +65,7 @@ import {
 	previewSlotOriginFromSiteUrl,
 	SurfaceDoorStage,
 } from "./surface-door.ts";
+import { publicSiteMount } from "./surface-public-site.ts";
 import { firstName, openPublishSheet } from "./surface-publish-sheet.ts";
 import { surfaceTile } from "./surface-rail.ts";
 import { SurfaceReportView } from "./surface-report-view.ts";
@@ -1258,16 +1260,13 @@ export class SurfaceView {
 					? (explorations.find((item) => item.id === state.compareTargetId) ?? explorations[0])
 					: undefined;
 			const remoteCompare = Boolean(!directApply && !reportMode && targetExploration && preview && workspace);
-			const showPrimary = Boolean(
+			const showPrimary =
 				!directApply &&
-					!reportMode &&
-					liveBuild &&
-					!localLive &&
-					!remoteCompare &&
-					state.mode !== "live" &&
-					preview !== undefined &&
-					preview.primary.status !== "live_baseline",
-			);
+				!reportMode &&
+				liveBuild &&
+				!localLive &&
+				!remoteCompare &&
+				this.#showPrimary(surface, preview);
 			const waitingForWorkspace = Boolean(
 				!directApply &&
 					!reportMode &&
@@ -1325,7 +1324,7 @@ export class SurfaceView {
 				for (const entry of this.#compareDoors.values()) entry.stage.setIdentityTokens(identityTokens);
 			} else if (waitingForWorkspace || waitingForPreview || waitingForMount) {
 				this.#disposeAttachedReport();
-				if (this.#mount && isExternallyHostedWebsite(surface) && this.#isLayered(surface)) this.#disposeMount();
+				if (this.#mount && this.#publicAddress(surface)) this.#disposeMount();
 				this.#clearFrames();
 				this.#showLoading(skeletonKind, t("Opening surface…"));
 			} else {
@@ -1652,11 +1651,22 @@ export class SurfaceView {
 		return isLayeredWebsite(surface, edgeLive, this.#host.store.state.surfaceLooks);
 	}
 
+	#publicAddress(surface: SurfaceSummary): string | undefined {
+		const { source, mode } = this.#host.store.state;
+		if (source !== "cloud" || !surface.externalHostUrl || !this.#isLayered(surface)) return undefined;
+		if (isExternallyHostedWebsite(surface) || (mode !== "live" && !surface.liveHeadSha))
+			return surface.externalHostUrl;
+		return undefined;
+	}
+
+	#showPrimary(surface: SurfaceSummary, preview: SurfacePreviewCompositionState | undefined): boolean {
+		const store = this.#host.store;
+		if (store.state.mode === "live" || !preview || preview.primary.status === "live_baseline") return false;
+		return !this.#publicAddress(surface) || store.shownPreviewChangeCount(surface.id) > 0;
+	}
+
 	#isMountLoading(surface: SurfaceSummary): boolean {
-		return (
-			this.#host.isMountLoading?.(surface) === true &&
-			!(isExternallyHostedWebsite(surface) && this.#isLayered(surface))
-		);
+		return this.#host.isMountLoading?.(surface) === true && !this.#publicAddress(surface);
 	}
 
 	#drawSitePanel(surface: SurfaceSummary): void {
@@ -2315,60 +2325,10 @@ export class SurfaceView {
 	#drawMount(surface: SurfaceSummary): void {
 		const store = this.#host.store;
 		const look = store.lookOf(surface);
-		if (
-			surface.externalHostUrl &&
-			(isExternallyHostedWebsite(surface) || (store.state.mode !== "live" && !surface.liveHeadSha)) &&
-			store.state.source === "cloud" &&
-			this.#isLayered(surface)
-		) {
-			const repo = surface.repositoryKey ?? surface.title;
-			const branch = surface.defaultBranch ?? "main";
-			const layers = store.layers(surface.id);
-			const hint =
-				layers.some((layer) => layer.ready) && !layers.some((layer) => layer.on)
-					? t("Turn on a layer to preview it here.")
-					: t("Preview appears here when a change is ready.");
-			const key = JSON.stringify([
-				surface.id,
-				repo,
-				branch,
-				surface.repositorySubpath,
-				surface.externalHostUrl,
-				hint,
-			]);
-			if (this.#mountedFor === key) return;
-			this.#disposeMount();
-			this.#mountedFor = key;
-			this.#mountSlot.replaceChildren(
-				h(
-					"div",
-					{ class: "surface-empty" },
-					h(
-						"div",
-						{ class: "surface-site-gate-card" },
-						h("h2", null, repo),
-						h("p", null, t("Branch {branch}", { branch })),
-						surface.repositorySubpath
-							? h("p", null, t("Folder {folder}", { folder: surface.repositorySubpath }))
-							: null,
-						h("p", { role: "status" }, hint),
-						h(
-							"a",
-							{
-								class: "surface-site-btn",
-								href: surface.externalHostUrl,
-								target: "_blank",
-								rel: "noopener noreferrer",
-							},
-							t("Open {host}", { host: hostOf(surface.externalHostUrl) }),
-							icon("external"),
-						),
-					),
-				),
-			);
-			return;
-		}
-		const key = `${surface.id}:${surface.siteSlug ?? ""}:${surface.archetype}:${look.kind}`;
+		const address = this.#publicAddress(surface);
+		const key = address
+			? JSON.stringify([surface.id, address])
+			: `${surface.id}:${surface.siteSlug ?? ""}:${surface.archetype}:${look.kind}`;
 		if (key !== this.#mountedFor) {
 			this.#mount?.dispose();
 			this.#mountParked = false;
@@ -2379,7 +2339,7 @@ export class SurfaceView {
 			this.#localSiteShown = "";
 			const page = surfacePageKind({ archetype: surface.archetype, lookKind: look.kind });
 			this.#mount =
-				this.#host.mount(surface, this.#lifetime.signal) ??
+				(address ? publicSiteMount(address) : this.#host.mount(surface, this.#lifetime.signal)) ??
 				(page === "report"
 					? new SurfaceReportView({
 							store,
@@ -2570,12 +2530,7 @@ export class SurfaceView {
 				? (explorations.find((item) => item.id === state.compareTargetId) ?? explorations[0])
 				: undefined;
 		const remoteCompare = Boolean(targetExploration && preview && workspace);
-		const showPrimary =
-			liveBuild &&
-			!remoteCompare &&
-			state.mode !== "live" &&
-			preview !== undefined &&
-			preview.primary.status !== "live_baseline";
+		const showPrimary = liveBuild && !remoteCompare && this.#showPrimary(surface, preview);
 
 		const key = JSON.stringify([state.mode, remoteCompare, targetExploration?.id, showPrimary, preview, surface.id]);
 		if (key === this.#framesShown) return;
