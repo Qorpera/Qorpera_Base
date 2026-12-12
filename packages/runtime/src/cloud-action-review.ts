@@ -547,6 +547,8 @@ export function cloudActionEffect(
 		case "narrate_app":
 		case "narrate_explainer":
 			return "internal";
+		case "coding_workspace":
+			return args.action === "read" ? "read" : "internal";
 		case "manage_mission":
 			return args.action === "list" || args.action === "inspect" ? "read" : "internal";
 		case "verify_surface_session":

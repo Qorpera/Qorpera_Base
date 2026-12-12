@@ -151,6 +151,7 @@ export const CLOUD_RUNTIME_TOOL_OPERATIONS = [
 	"subagent_wait",
 	"subagent_status",
 	"subagent_cancel",
+	"coding_workspace",
 	"coding_subworktree_create",
 	"coding_subworktree_diff",
 	"coding_subworktree_merge",

@@ -3,6 +3,7 @@ import { performance } from "node:perf_hooks";
 import type { JsonValue } from "@qorpera/contracts";
 import { withAbortScopes } from "./abort-scope.ts";
 import {
+	type GeminiRunMeter,
 	type GeminiToolSessionUsage,
 	type GeminiUsageReceipt,
 	runCloudGeminiToolSession,
@@ -45,7 +46,7 @@ export interface CloudSubagentExecutionInput {
 	readonly depth: number;
 	readonly task: CloudSubagentTaskSpec;
 	readonly signal: AbortSignal;
-	readonly manager?: CloudSubagentManager;
+	readonly manager?: CloudSubagentScope;
 }
 
 export interface CloudSubagentExecutionResult {
@@ -78,7 +79,30 @@ export interface CloudSubagentSnapshot {
 	readonly durationMs: number | null;
 }
 
+interface SpawnOptions {
+	readonly wait?: boolean;
+	readonly waitTimeoutMs?: number;
+	readonly signal?: AbortSignal;
+}
+
+export interface CloudSubagentScope {
+	readonly depth: number;
+	spawn(tasks: readonly CloudSubagentTaskSpec[], options?: SpawnOptions): Promise<readonly CloudSubagentSnapshot[]>;
+	wait(
+		subagentIds?: readonly string[],
+		timeoutMs?: number,
+		signal?: AbortSignal,
+	): Promise<readonly CloudSubagentSnapshot[]>;
+	status(subagentId?: string): readonly CloudSubagentSnapshot[];
+	cancel(subagentId: string): CloudSubagentSnapshot;
+}
+
 interface SubagentRecord {
+	readonly parent: SubagentRecord | undefined;
+	readonly signal: AbortSignal;
+	hasSlot: boolean;
+	settled: boolean;
+	resuming?: Promise<void>;
 	readonly subagentId: string;
 	readonly title: string;
 	readonly role: CloudSubagentRole;
@@ -97,15 +121,15 @@ interface SubagentRecord {
 }
 
 function normalizeClaimPath(raw: string): string {
-	return raw.trim().replace(/^\/+|\/+$/g, "");
+	return raw.trim().replace(/\/+$/g, "").normalize("NFC");
 }
 
 export function subagentPathsOverlap(left: readonly string[], right: readonly string[]): boolean {
 	for (const aRaw of left) {
-		const a = normalizeClaimPath(aRaw);
+		const a = normalizeClaimPath(aRaw).toLowerCase();
 		if (!a) continue;
 		for (const bRaw of right) {
-			const b = normalizeClaimPath(bRaw);
+			const b = normalizeClaimPath(bRaw).toLowerCase();
 			if (!b) continue;
 			if (a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`)) return true;
 		}
@@ -134,7 +158,8 @@ function isTerminal(status: CloudSubagentStatus): boolean {
 	return status === "succeeded" || status === "failed" || status === "cancelled" || status === "timed_out";
 }
 
-export class CloudSubagentManager {
+export class CloudSubagentManager implements CloudSubagentScope {
+	readonly depth = 0;
 	readonly #executor: CloudSubagentExecutor;
 	readonly #parentSignal: AbortSignal;
 	readonly #observability?: CloudRuntimeObservability;
@@ -163,7 +188,7 @@ export class CloudSubagentManager {
 			1,
 			Math.min(MAX_CONCURRENT_SUBAGENTS, options.maxConcurrent ?? MAX_CONCURRENT_SUBAGENTS),
 		);
-		this.#maxPerRun = Math.max(1, Math.min(64, options.maxPerRun ?? MAX_SUBAGENTS_PER_RUN));
+		this.#maxPerRun = Math.max(1, Math.min(MAX_SUBAGENTS_PER_RUN, options.maxPerRun ?? MAX_SUBAGENTS_PER_RUN));
 		this.#maxDepth = Math.max(1, Math.min(MAX_SUBAGENT_DEPTH, options.maxDepth ?? MAX_SUBAGENT_DEPTH));
 	}
 
@@ -174,19 +199,36 @@ export class CloudSubagentManager {
 		};
 	}
 
+	isEditing(worktreePath?: string): boolean {
+		return [...this.#records.values()].some(
+			(record) =>
+				record.role === "editor" &&
+				!record.settled &&
+				(worktreePath === undefined || record.worktreePath === worktreePath),
+		);
+	}
+
+	#owned(id: string, parent?: SubagentRecord): SubagentRecord {
+		const record = this.#records.get(id.toLowerCase());
+		if (!record || record.parent !== parent) throw new CloudToolArgumentRefusal(`Unknown subagentId: ${id}`);
+		return record;
+	}
+
 	async spawn(
 		tasks: readonly CloudSubagentTaskSpec[],
-		options: {
-			readonly depth?: number;
-			readonly wait?: boolean;
-			readonly waitTimeoutMs?: number;
-			readonly signal?: AbortSignal;
-		} = {},
+		options: SpawnOptions = {},
+		parent?: SubagentRecord,
 	): Promise<readonly CloudSubagentSnapshot[]> {
-		if (this.#disposed || this.#parentSignal.aborted) {
+		options.signal?.throwIfAborted();
+		if (
+			this.#disposed ||
+			this.#parentSignal.aborted ||
+			parent?.signal.aborted ||
+			(parent && parent.status !== "running")
+		) {
 			throw new CloudToolRefusal("Subagent execution is closed because the parent run ended.");
 		}
-		const depth = (options.depth ?? 0) + 1;
+		const depth = (parent?.depth ?? 0) + 1;
 		if (depth > this.#maxDepth) {
 			throw new CloudToolRefusal(
 				`Maximum subagent nesting depth (${this.#maxDepth}) reached; complete the task directly.`,
@@ -200,7 +242,7 @@ export class CloudSubagentManager {
 				`Subagent budget exceeded (${this.#totalSpawned}/${this.#maxPerRun} already used in this run).`,
 			);
 		}
-		if (depth >= this.#maxDepth && tasks.some((task) => task.role === "editor")) {
+		if (depth > 1 && tasks.some((task) => task.role === "editor")) {
 			throw new CloudToolRefusal("Depth-2 subagents must be read-only (scout, verifier, or analyst).");
 		}
 		const activeEditorClaims: Array<{
@@ -209,7 +251,7 @@ export class CloudSubagentManager {
 			readonly worktreePath: string | null;
 		}> = [];
 		for (const record of this.#records.values()) {
-			if (record.role === "editor" && !isTerminal(record.status)) {
+			if (record.role === "editor" && !record.settled) {
 				activeEditorClaims.push({
 					title: record.title,
 					claimedPaths: record.claimedPaths,
@@ -227,10 +269,10 @@ export class CloudSubagentManager {
 				);
 			}
 			for (const existing of activeEditorClaims) {
-				if (wt && existing.worktreePath && wt !== existing.worktreePath) continue;
+				if (wt !== existing.worktreePath) continue;
 				if (
-					claims.length > 0 &&
-					existing.claimedPaths.length > 0 &&
+					claims.length === 0 ||
+					existing.claimedPaths.length === 0 ||
 					subagentPathsOverlap(claims, existing.claimedPaths)
 				) {
 					throw new CloudToolRefusal(
@@ -246,6 +288,10 @@ export class CloudSubagentManager {
 			const subagentId = randomUUID();
 			const controller = new AbortController();
 			const record: SubagentRecord = {
+				parent,
+				signal: AbortSignal.any([parent?.signal ?? this.#parentSignal, controller.signal]),
+				hasSlot: false,
+				settled: false,
 				subagentId,
 				title: task.title,
 				role: task.role,
@@ -265,7 +311,9 @@ export class CloudSubagentManager {
 			this.#totalSpawned += 1;
 			if (depth > this.#maxDepthObserved) this.#maxDepthObserved = depth;
 			this.#records.set(subagentId, record);
-			record.done = this.#runRecord(record, task);
+			record.done = this.#runRecord(record, task).finally(() => {
+				record.settled = true;
+			});
 			spawned.push(record);
 		}
 		if (options.wait === false) {
@@ -275,6 +323,7 @@ export class CloudSubagentManager {
 			spawned.map((record) => record.subagentId),
 			options.waitTimeoutMs,
 			options.signal,
+			parent,
 		);
 	}
 
@@ -282,58 +331,60 @@ export class CloudSubagentManager {
 		subagentIds?: readonly string[],
 		timeoutMs?: number,
 		signal?: AbortSignal,
+		parent?: SubagentRecord,
 	): Promise<readonly CloudSubagentSnapshot[]> {
-		const targets =
-			subagentIds && subagentIds.length > 0
-				? subagentIds.map((id) => {
-						const record = this.#records.get(id);
-						if (!record) throw new CloudToolArgumentRefusal(`Unknown subagentId: ${id}`);
-						return record;
-					})
-				: [...this.#records.values()].filter((record) => !isTerminal(record.status));
-		if (targets.length === 0) return [];
+		const targets = subagentIds?.length
+			? subagentIds.map((id) => this.#owned(id, parent))
+			: [...this.#records.values()].filter((record) => record.parent === parent);
+		if (targets.every((record) => isTerminal(record.status))) return targets.map(snapshotOf);
+		if (parent?.hasSlot) {
+			parent.hasSlot = false;
+			this.#releaseSlot();
+		}
+		const caller = parent?.signal ?? this.#parentSignal;
+		const waitSignal = signal ? AbortSignal.any([caller, signal]) : caller;
 		const waitMs = Math.max(
 			MIN_SUBAGENT_TIMEOUT_MS,
 			Math.min(MAX_SUBAGENT_TIMEOUT_MS, timeoutMs ?? DEFAULT_SUBAGENT_TIMEOUT_MS),
 		);
 		let timer: ReturnType<typeof setTimeout> | undefined;
-		const waitAbort = new AbortController();
-		const onCallerAbort = (): void => waitAbort.abort(signal?.reason);
-		if (signal) {
-			if (signal.aborted) onCallerAbort();
-			else signal.addEventListener("abort", onCallerAbort, { once: true });
-		}
+		let wake: () => void = () => undefined;
 		try {
 			await Promise.race([
 				Promise.all(targets.map((record) => record.done)),
 				new Promise<void>((resolve) => {
-					timer = setTimeout(resolve, waitMs);
-					timer.unref?.();
-				}),
-				new Promise<void>((resolve) => {
-					if (waitAbort.signal.aborted) resolve();
-					else waitAbort.signal.addEventListener("abort", () => resolve(), { once: true });
+					wake = resolve;
+					if (waitSignal.aborted) resolve();
+					else {
+						timer = setTimeout(resolve, waitMs);
+						timer.unref?.();
+						waitSignal.addEventListener("abort", wake, { once: true });
+					}
 				}),
 			]);
 		} finally {
 			clearTimeout(timer);
-			if (signal) signal.removeEventListener("abort", onCallerAbort);
+			waitSignal.removeEventListener("abort", wake);
+			if (parent && !parent.hasSlot && !parent.signal.aborted) {
+				parent.resuming ??= this.#acquireSlot(parent.signal).then((acquired) => {
+					parent.resuming = undefined;
+					if (acquired && isTerminal(parent.status)) this.#releaseSlot();
+					else parent.hasSlot = acquired;
+				});
+				await parent.resuming;
+			}
 		}
+		waitSignal.throwIfAborted();
 		return targets.map(snapshotOf);
 	}
 
-	status(subagentId?: string): readonly CloudSubagentSnapshot[] {
-		if (subagentId) {
-			const record = this.#records.get(subagentId);
-			if (!record) throw new CloudToolArgumentRefusal(`Unknown subagentId: ${subagentId}`);
-			return [snapshotOf(record)];
-		}
-		return [...this.#records.values()].map(snapshotOf);
+	status(subagentId?: string, parent?: SubagentRecord): readonly CloudSubagentSnapshot[] {
+		if (subagentId) return [snapshotOf(this.#owned(subagentId, parent))];
+		return [...this.#records.values()].filter((record) => record.parent === parent).map(snapshotOf);
 	}
 
-	cancel(subagentId: string): CloudSubagentSnapshot {
-		const record = this.#records.get(subagentId);
-		if (!record) throw new CloudToolArgumentRefusal(`Unknown subagentId: ${subagentId}`);
+	cancel(subagentId: string, parent?: SubagentRecord): CloudSubagentSnapshot {
+		const record = this.#owned(subagentId, parent);
 		if (!isTerminal(record.status)) {
 			record.status = "cancelled";
 			record.error = "Cancelled by parent agent";
@@ -351,9 +402,6 @@ export class CloudSubagentManager {
 				record.durationMs = Math.max(0, Math.round(performance.now() - record.startedAt));
 				record.controller.abort(new Error("Parent run disposed"));
 			}
-		}
-		while (this.#slotWaiters.length > 0) {
-			this.#slotWaiters.shift()?.();
 		}
 	}
 
@@ -406,9 +454,7 @@ export class CloudSubagentManager {
 			MIN_SUBAGENT_TIMEOUT_MS,
 			Math.min(MAX_SUBAGENT_TIMEOUT_MS, task.timeoutMs ?? DEFAULT_SUBAGENT_TIMEOUT_MS),
 		);
-		const timeoutController = new AbortController();
-		const runSignal = AbortSignal.any([this.#parentSignal, record.controller.signal, timeoutController.signal]);
-		const acquired = await this.#acquireSlot(runSignal);
+		const acquired = await this.#acquireSlot(record.signal);
 		if (!acquired) {
 			if (!isTerminal(record.status)) {
 				record.status = "cancelled";
@@ -417,19 +463,31 @@ export class CloudSubagentManager {
 			span?.finish("cancelled");
 			return;
 		}
+		record.hasSlot = true;
+		let timedOut = false;
 		const timer = setTimeout(() => {
-			timeoutController.abort(new Error("Subagent timed out"));
+			timedOut = true;
+			record.controller.abort(new Error("Subagent timed out"));
 		}, timeoutMs);
 		timer.unref?.();
 		try {
-			if (!isTerminal(record.status)) record.status = "running";
+			record.signal.throwIfAborted();
+			record.status = "running";
+			const scope: CloudSubagentScope = {
+				depth: record.depth,
+				spawn: (tasks, options) => this.spawn(tasks, options, record),
+				wait: (ids, timeout, signal) => this.wait(ids, timeout, signal, record),
+				status: (id) => this.status(id, record),
+				cancel: (id) => this.cancel(id, record),
+			};
 			const outcome = await this.#executor({
 				subagentId: record.subagentId,
 				depth: record.depth,
 				task,
-				signal: runSignal,
-				...(record.depth < this.#maxDepth ? { manager: this } : {}),
+				signal: record.signal,
+				...(record.depth < this.#maxDepth ? { manager: scope } : {}),
 			});
+			record.signal.throwIfAborted();
 			record.durationMs = Math.max(0, Math.round(performance.now() - record.startedAt));
 			if (!isTerminal(record.status)) {
 				record.status = outcome.status === "failed" ? "failed" : "succeeded";
@@ -450,10 +508,10 @@ export class CloudSubagentManager {
 		} catch (error) {
 			record.durationMs = Math.max(0, Math.round(performance.now() - record.startedAt));
 			if (!isTerminal(record.status)) {
-				if (timeoutController.signal.aborted && !record.controller.signal.aborted && !this.#parentSignal.aborted) {
+				if (timedOut) {
 					record.status = "timed_out";
 					record.error = `Subagent timed out after ${timeoutMs}ms`;
-				} else if (record.controller.signal.aborted || this.#parentSignal.aborted) {
+				} else if (record.signal.aborted) {
 					record.status = "cancelled";
 					record.error = "Subagent cancelled";
 				} else {
@@ -464,7 +522,13 @@ export class CloudSubagentManager {
 			span?.finish(record.status === "cancelled" ? "cancelled" : "failed");
 		} finally {
 			clearTimeout(timer);
-			this.#releaseSlot();
+			for (const child of this.#records.values()) {
+				if (child.parent === record && !isTerminal(child.status)) this.cancel(child.subagentId, record);
+			}
+			if (record.hasSlot) {
+				record.hasSlot = false;
+				this.#releaseSlot();
+			}
 		}
 	}
 }
@@ -493,6 +557,8 @@ export interface GeminiSubagentExecutorOptions {
 	readonly apiBaseUrl?: string;
 	readonly allowLoopback?: boolean;
 	readonly fetch?: typeof fetch;
+	readonly meter?: GeminiRunMeter;
+	readonly recordContextView: NonNullable<Parameters<typeof runCloudGeminiToolSession>[0]["recordContextView"]>;
 	readonly initialSpendMicrodollars: number;
 	readonly monthlyCapCents: number | null;
 	readonly onUsage?: (usage: GeminiToolSessionUsage, signal: AbortSignal) => Promise<GeminiUsageReceipt | undefined>;
@@ -587,20 +653,24 @@ export function createGeminiSubagentExecutor(options: GeminiSubagentExecutorOpti
 					...(options.apiBaseUrl ? { apiBaseUrl: options.apiBaseUrl } : {}),
 					...(options.allowLoopback ? { allowLoopback: true } : {}),
 					...(options.fetch ? { fetch: options.fetch } : {}),
+					subagentId: input.subagentId,
+					meter: options.meter,
 					initialSpendMicrodollars: options.initialSpendMicrodollars,
 					monthlyCapCents: options.monthlyCapCents,
-					onUsage: async (usage, usageSignal) => {
+					onUsage: options.onUsage,
+					onSessionUsage: (usage) => {
 						usageTotal = {
 							inputTokens: usageTotal.inputTokens + usage.inputTokens,
 							outputTokens: usageTotal.outputTokens + usage.outputTokens,
 							totalTokens: usageTotal.totalTokens + usage.inputTokens + usage.outputTokens,
 						};
-						return options.onUsage ? options.onUsage(usage, usageSignal) : undefined;
 					},
 					prompt: contextLines,
 					runtimeInstructions: `${roleGuidance[input.task.role]} Always finish by calling report_work with your final summary.`,
-					beforeModelStart: async () => undefined,
-					recordContextView: async () => undefined,
+					beforeModelStart: options.assertActive,
+					recordContextView: options.recordContextView,
+					turnCorrection: async () =>
+						reported ? undefined : "Call report_work now with your findings and any unfinished steps.",
 					observability: options.observability,
 					signal: sessionSignal,
 				});

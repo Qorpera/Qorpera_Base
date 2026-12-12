@@ -412,6 +412,52 @@ export interface GeminiUsageReceipt {
 	readonly capReached: boolean;
 }
 
+export class GeminiRunMeter {
+	readonly #usage = { inputTokens: 0, cachedTokens: 0, outputTokens: 0 };
+	#spendBeforeRun: number;
+	#capCents: number | null;
+	#reached = false;
+
+	constructor(spendBeforeRun: number, capCents: number | null) {
+		this.#spendBeforeRun = spendBeforeRun;
+		this.#capCents = capCents;
+	}
+
+	get monthlyCapCents(): number | null {
+		return this.#capCents;
+	}
+
+	get usage(): GeminiToolSessionUsage {
+		return { ...this.#usage };
+	}
+
+	add(delta: GeminiToolSessionUsage): void {
+		this.#usage.inputTokens += delta.inputTokens;
+		this.#usage.cachedTokens += delta.cachedTokens;
+		this.#usage.outputTokens += delta.outputTokens;
+	}
+
+	confirm(receipt: GeminiUsageReceipt, snapshot: GeminiToolSessionUsage): void {
+		this.#spendBeforeRun = Math.max(
+			this.#spendBeforeRun,
+			receipt.monthSpendMicrodollars - geminiNeonSpendMicrodollars(snapshot),
+		);
+		if (!this.#reached) this.#capCents = receipt.monthlyCapCents;
+		this.#reached ||= receipt.capReached;
+	}
+
+	assertWithinCap(): void {
+		const spend = this.#spendBeforeRun + geminiNeonSpendMicrodollars(this.#usage);
+		if (this.#reached || (this.#capCents !== null && spend >= this.#capCents * 10_000)) {
+			throw tagNativeRuntimeFailure(
+				new GeminiCapReachedError(this.#capCents ?? 0, spend),
+				"native-tools",
+				"budget_exhausted",
+			);
+		}
+	}
+}
+
 interface GeminiSchema {
 	type?: "OBJECT" | "STRING" | "INTEGER" | "NUMBER" | "BOOLEAN" | "ARRAY";
 	description?: string;
@@ -593,9 +639,6 @@ async function readGeminiSseResponse(options: {
 				typeof frame.error.code === "number" && Number.isSafeInteger(frame.error.code) ? frame.error.code : 500;
 			throw new GeminiStreamError(code, trimmed);
 		}
-		if (!sawFrame && options.startedAt !== undefined) {
-			ttftMs = Math.max(0, Math.round(performance.now() - options.startedAt));
-		}
 		sawFrame = true;
 		const candidates = Array.isArray(frame.candidates) ? frame.candidates : [];
 		const first = isPlainObject(candidates[0]) ? candidates[0] : undefined;
@@ -603,6 +646,13 @@ async function readGeminiSseResponse(options: {
 		const rawParts = content && Array.isArray(content.parts) ? content.parts : [];
 		for (const part of rawParts) {
 			if (!isPlainObject(part)) continue;
+			if (
+				ttftMs === undefined &&
+				options.startedAt !== undefined &&
+				((typeof part.text === "string" && part.text.length > 0) || isPlainObject(part.functionCall))
+			) {
+				ttftMs = Math.max(0, Math.round(performance.now() - options.startedAt));
+			}
 			appendStreamPart(parts, part);
 			if (part.thought !== true && typeof part.text === "string" && part.text.length > 0) {
 				options.onVisibleText?.();
@@ -1400,6 +1450,9 @@ export async function runCloudGeminiToolSession(options: {
 	fetch?: typeof fetch;
 	initialSpendMicrodollars: number;
 	monthlyCapCents: number | null;
+	meter?: GeminiRunMeter;
+	onSessionUsage?: (delta: GeminiToolSessionUsage) => void;
+	subagentId?: string;
 	onUsage?: (usage: GeminiToolSessionUsage, signal: AbortSignal) => Promise<GeminiUsageReceipt | undefined>;
 	beforeModelStart?: (signal: AbortSignal) => Promise<void>;
 	opening?: (signal: AbortSignal) => Promise<CloudCodexOpening>;
@@ -1427,38 +1480,19 @@ export async function runCloudGeminiToolSession(options: {
 	const fetcher = options.fetch ?? fetch;
 	const runWithSession = async (sessionSignal: AbortSignal): Promise<CloudCodexToolSessionResult> => {
 		const threadId = `gemini-${randomUUID()}`;
-		let monthSpendMicrodollars = options.initialSpendMicrodollars;
-		let monthlyCapCents = options.monthlyCapCents;
-		let capReached = false;
-		let lastCapCents = options.monthlyCapCents ?? 0;
-		let totalInputTokens = 0;
-		let totalCachedTokens = 0;
-		let totalOutputTokens = 0;
-		let localRunSpendMicrodollars = 0;
+		const meter = options.meter ?? new GeminiRunMeter(options.initialSpendMicrodollars, options.monthlyCapCents);
+		let usageVersion = 0;
 		let usageDirty = false;
 		let usageFlushQueue: Promise<boolean> = Promise.resolve(true);
 		const seenCallIds = new Set<string>();
 		let toolCalls = 0;
 		let fencedRequests = 0;
 
-		const assertWithinCap = (): void => {
-			if (capReached || (monthlyCapCents !== null && monthSpendMicrodollars >= monthlyCapCents * 10_000)) {
-				throw tagNativeRuntimeFailure(
-					new GeminiCapReachedError(monthlyCapCents ?? lastCapCents, monthSpendMicrodollars),
-					"native-tools",
-					"budget_exhausted",
-				);
-			}
-		};
-
 		const flushUsageNow = async (flushSignal?: AbortSignal): Promise<boolean> => {
 			if (!options.onUsage || !usageDirty) return true;
 			const onUsage = options.onUsage;
-			const snapshot: GeminiToolSessionUsage = {
-				inputTokens: totalInputTokens,
-				cachedTokens: totalCachedTokens,
-				outputTokens: totalOutputTokens,
-			};
+			const version = usageVersion;
+			const snapshot = meter.usage;
 			try {
 				const receipt = await withAbortScopes(
 					flushSignal ? [flushSignal] : [],
@@ -1466,17 +1500,8 @@ export async function runCloudGeminiToolSession(options: {
 					10_000,
 				);
 				if (!receipt) return false;
-				monthSpendMicrodollars = Math.max(monthSpendMicrodollars, receipt.monthSpendMicrodollars);
-				monthlyCapCents = receipt.monthlyCapCents;
-				if (receipt.monthlyCapCents !== null) lastCapCents = receipt.monthlyCapCents;
-				if (receipt.capReached) capReached = true;
-				if (
-					totalInputTokens === snapshot.inputTokens &&
-					totalCachedTokens === snapshot.cachedTokens &&
-					totalOutputTokens === snapshot.outputTokens
-				) {
-					usageDirty = false;
-				}
+				meter.confirm(receipt, snapshot);
+				if (usageVersion === version) usageDirty = false;
 				return true;
 			} catch {
 				return false;
@@ -1493,6 +1518,7 @@ export async function runCloudGeminiToolSession(options: {
 		};
 
 		const allocateCallId = (rawId: string | undefined, index: number): string => {
+			if (options.subagentId) return `sub-${options.subagentId}-${fencedRequests}-${index + 1}`;
 			if (rawId !== undefined && CALL_ID.test(rawId) && !seenCallIds.has(rawId)) {
 				seenCallIds.add(rawId);
 				return rawId;
@@ -1511,22 +1537,14 @@ export async function runCloudGeminiToolSession(options: {
 
 		const recordUsage = async (usage: GeminiToolSessionUsage): Promise<void> => {
 			if (usage.inputTokens === 0 && usage.cachedTokens === 0 && usage.outputTokens === 0) return;
-			totalInputTokens += usage.inputTokens;
-			totalCachedTokens += usage.cachedTokens;
-			totalOutputTokens += usage.outputTokens;
-			const nextRunSpend = geminiNeonSpendMicrodollars({
-				inputTokens: totalInputTokens,
-				cachedTokens: totalCachedTokens,
-				outputTokens: totalOutputTokens,
-			});
-			const delta = Math.max(0, nextRunSpend - localRunSpendMicrodollars);
-			localRunSpendMicrodollars = Math.max(localRunSpendMicrodollars, nextRunSpend);
-			monthSpendMicrodollars += delta;
+			meter.add(usage);
+			options.onSessionUsage?.(usage);
+			usageVersion++;
 			usageDirty = true;
 			await flushUsage(sessionSignal);
 		};
 
-		assertWithinCap();
+		meter.assertWithinCap();
 		await options.beforeModelStart?.(sessionSignal);
 		const opened: CloudCodexOpening = options.opening
 			? await options.opening(sessionSignal)
@@ -1540,20 +1558,22 @@ export async function runCloudGeminiToolSession(options: {
 			? rawInstructions
 			: [CLOUD_TOOL_RESULT_INSTRUCTIONS, rawInstructions].filter(Boolean).join("\n\n");
 		const systemText = redactCloudWebhookSecrets(
-			[baseInstructions, CLOUD_GEMINI_SEARCH_CITATION_INSTRUCTIONS].filter(Boolean).join("\n\n"),
+			[baseInstructions, ...(options.subagentId ? [] : [CLOUD_GEMINI_SEARCH_CITATION_INSTRUCTIONS])]
+				.filter(Boolean)
+				.join("\n\n"),
 		);
 		const initialPrompt = redactCloudWebhookSecrets(opened.prompt);
 		const declarations = geminiFunctionDeclarations(options.boundary.specification);
 		const tools: Record<string, unknown>[] = [
 			...(declarations.length > 0 ? [{ functionDeclarations: declarations }] : []),
-			{ google_search: {} },
+			...(options.subagentId ? [] : [{ google_search: {} }]),
 		];
 		const reviewDeclarations = geminiFunctionDeclarations(CLOUD_ACTION_REVIEW_SPECIFICATION);
 
 		if (options.reviewer) {
 			options.reviewer.attach({
 				review: async (input, reviewSignal) => {
-					assertWithinCap();
+					meter.assertWithinCap();
 					const reviewModel = GEMINI_REVIEW_MODEL.test(input.model) ? input.model : options.model;
 					const reviewEffort = (CLOUD_RUNTIME_GEMINI_EFFORTS as readonly string[]).includes(input.effort)
 						? input.effort
@@ -1624,11 +1644,11 @@ export async function runCloudGeminiToolSession(options: {
 
 			while (true) {
 				sessionSignal.throwIfAborted();
-				assertWithinCap();
+				meter.assertWithinCap();
 				const effectiveMaxTurns =
 					explicitMaxTurns !== undefined
 						? explicitMaxTurns
-						: options.timeoutMs === undefined && monthlyCapCents === null
+						: options.timeoutMs === undefined && meter.monthlyCapCents === null
 							? MAX_GEMINI_TURNS
 							: null;
 				if (effectiveMaxTurns !== null && !isCorrectionTurn && countedTurns >= effectiveMaxTurns)
@@ -1662,6 +1682,7 @@ export async function runCloudGeminiToolSession(options: {
 					{ requestId: frame.requestId, threadId, turnId, model: options.model },
 					sessionSignal,
 				);
+				meter.assertWithinCap();
 				const response = await generateGeminiContent({
 					baseUrl,
 					model: options.model,

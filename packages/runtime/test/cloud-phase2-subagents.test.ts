@@ -111,6 +111,133 @@ describe("Phase 2 parallelIsolated boundary lane", () => {
 });
 
 describe("Phase 2 unified Tier 1 subagents", () => {
+	it.each([1, 6])(
+		"lets saturated parents wait on their own children with %i slots",
+		async (maxConcurrent) => {
+			let active = 0;
+			let peak = 0;
+			const manager = new CloudSubagentManager({
+				maxConcurrent,
+				signal: new AbortController().signal,
+				executor: async ({ manager: children, subagentId, task, depth }) => {
+					if (children) {
+						expect(depth).toBe(1);
+						expect(children.status()).toEqual([]);
+						expect(() => children.cancel(subagentId)).toThrow(/Unknown/);
+						const [child] = await children.spawn([{ ...task, role: "verifier" }], { wait: false });
+						expect(children.status()).toHaveLength(1);
+						await expect(children.wait([subagentId])).rejects.toThrow(/Unknown/);
+						await expect(children.spawn([{ ...task, role: "editor", claimedPaths: ["src"] }])).rejects.toThrow(
+							/read-only/,
+						);
+						const [first, second] = await Promise.all([children.wait(), children.wait([child!.subagentId])]);
+						expect(first).toEqual(second);
+						expect(first).toMatchObject([{ title: task.title, depth: 2, status: "succeeded" }]);
+						return { summary: first[0]!.summary! };
+					}
+					expect(depth).toBe(2);
+					active++;
+					peak = Math.max(peak, active);
+					await new Promise((resolve) => setTimeout(resolve, 5));
+					active--;
+					return { summary: task.title };
+				},
+			});
+			try {
+				const batch = Array.from({ length: 6 }, (_, i) => ({
+					title: `Task ${i}`,
+					prompt: "Review",
+					role: "scout" as const,
+				}));
+				const parents = await manager.spawn(batch);
+				expect(parents.map((parent) => parent.summary)).toEqual(batch.map((task) => task.title));
+				expect(manager.status()).toHaveLength(6);
+				expect(await manager.wait()).toEqual(parents);
+				expect(manager.telemetry).toEqual({ subagentCalls: 12, maxSubagentDepth: 2 });
+				expect(peak).toBeLessThanOrEqual(maxConcurrent);
+				expect((await manager.spawn([batch[0]!]))[0]?.status).toBe("succeeded");
+			} finally {
+				manager.dispose();
+			}
+		},
+		2500,
+	);
+
+	it("propagates cancellation and ignores a late report, even when the child resolves on abort", async () => {
+		let childStarted!: () => void;
+		const started = new Promise<void>((resolve) => {
+			childStarted = resolve;
+		});
+		const childAbort = vi.fn();
+		const manager = new CloudSubagentManager({
+			maxConcurrent: 1,
+			signal: new AbortController().signal,
+			executor: async ({ manager: children, signal, task }) => {
+				if (task.prompt === "next") return { summary: "ok" };
+				if (children) {
+					await children.spawn([task]);
+					return { summary: "should not happen" };
+				}
+				childStarted();
+				await new Promise<void>((resolve) =>
+					signal.addEventListener(
+						"abort",
+						() => {
+							childAbort();
+							resolve();
+						},
+						{ once: true },
+					),
+				);
+				return { summary: "late success" };
+			},
+		});
+		const [parent] = await manager.spawn([{ title: "Parent", role: "analyst", prompt: "start" }], { wait: false });
+		await started;
+		manager.cancel(parent!.subagentId);
+		expect(childAbort).toHaveBeenCalledOnce();
+		expect(await manager.spawn([{ title: "Next", role: "scout", prompt: "next" }])).toMatchObject([
+			{ status: "succeeded" },
+		]);
+		expect(manager.status(parent!.subagentId)).toMatchObject([{ status: "cancelled", summary: null }]);
+		manager.dispose();
+	});
+
+	it("rejects ambiguous editor paths, including two unscoped writers in the same worktree", async () => {
+		const executor = vi.fn().mockResolvedValue({ summary: "ok" });
+		const manager = new CloudSubagentManager({ signal: new AbortController().signal, executor });
+		const [spawn] = createCloudSubagentTools(manager);
+		const [readOnly] = createCloudSubagentTools(manager, { allowEditor: false });
+		expect(JSON.stringify(readOnly!.inputSchema)).not.toContain('"editor"');
+		const task = { title: "Edit", prompt: "edit", role: "editor" as const };
+		for (const path of [
+			"/src",
+			"../folder",
+			"src/../file",
+			"./src",
+			".git/config",
+			"C:/root",
+			"src/*",
+			"src\nunsafe",
+		]) {
+			expect(() => spawn!.parseArguments({ ...task, claimedPaths: [path] })).toThrow(/safe relative/);
+		}
+		expect(() => spawn!.parseArguments({ ...task, worktreePath: "/tmp/other" })).toThrow(/coding_subworktree_create/);
+		const workerId = randomUUID();
+		const wt = { ...task, worktreePath: codingSubworktreePath(workerId, "one") };
+		await expect(manager.spawn([wt, wt])).rejects.toThrow(/overlaps/);
+		await expect(
+			manager.spawn([
+				{ ...task, claimedPaths: ["src/Lib"] },
+				{ ...task, claimedPaths: ["src/lib/file"] },
+			]),
+		).rejects.toThrow(/overlaps/);
+		expect(executor).not.toHaveBeenCalled();
+		const results = await manager.spawn([wt, { ...wt, worktreePath: codingSubworktreePath(workerId, "two") }]);
+		expect(results.every((r) => r.status === "succeeded")).toBe(true);
+		manager.dispose();
+	});
+
 	it("fans out parallel scouts, supports depth-2 nesting, enforces disjoint editor claims, and cancels cleanly", async () => {
 		const observed: CloudRuntimeObservation[] = [];
 		const observability = new CloudRuntimeObservability({
@@ -139,7 +266,7 @@ describe("Phase 2 unified Tier 1 subagents", () => {
 					if (input.task.prompt === "SPAWN_NESTED" && input.manager) {
 						const nested = await input.manager.spawn(
 							[{ title: "Depth-2 scout", prompt: "Inspect helper", role: "scout" }],
-							{ depth: input.depth, wait: true, signal: input.signal },
+							{ wait: true, signal: input.signal },
 						);
 						return {
 							summary: `Parent saw nested: ${nested[0]?.summary}`,

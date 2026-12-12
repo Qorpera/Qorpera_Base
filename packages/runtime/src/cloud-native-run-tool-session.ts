@@ -11,6 +11,7 @@ import {
 	runCloudCodexToolSession,
 } from "./cloud-codex-tool-session.ts";
 import {
+	type GeminiRunMeter,
 	type GeminiToolSessionUsage,
 	type GeminiUsageReceipt,
 	runCloudGeminiToolSession,
@@ -190,6 +191,7 @@ export async function runCloudNativeRunToolSession(options: {
 		readonly fetch?: typeof fetch;
 		readonly initialSpendMicrodollars: number;
 		readonly monthlyCapCents: number | null;
+		readonly meter?: GeminiRunMeter;
 		readonly onUsage?: (
 			usage: GeminiToolSessionUsage,
 			signal: AbortSignal,
@@ -397,6 +399,7 @@ export async function runCloudNativeRunToolSession(options: {
 				...(options.gemini.fetch ? { fetch: options.gemini.fetch } : {}),
 				initialSpendMicrodollars: options.gemini.initialSpendMicrodollars,
 				monthlyCapCents: options.gemini.monthlyCapCents,
+				meter: options.gemini.meter,
 				...(options.gemini.onUsage ? { onUsage: options.gemini.onUsage } : {}),
 				prompt: options.prompt,
 				runtimeInstructions: options.runtimeInstructions,

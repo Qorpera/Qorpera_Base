@@ -1,33 +1,10 @@
-do $$
-declare
-	v_con record;
-begin
-	for v_con in
-		select conname
-		from pg_constraint
-		where conrelid = 'public.qorpera_coding_executors'::regclass
-			and contype = 'c'
-			and pg_get_constraintdef(oid) like '%harnesses%'
-	loop
-		execute format('alter table public.qorpera_coding_executors drop constraint %I', v_con.conname);
-	end loop;
-
-	for v_con in
-		select conname
-		from pg_constraint
-		where conrelid = 'public.qorpera_coding_sessions'::regclass
-			and contype = 'c'
-			and pg_get_constraintdef(oid) like '%harness%'
-	loop
-		execute format('alter table public.qorpera_coding_sessions drop constraint %I', v_con.conname);
-	end loop;
-end $$;
-
 alter table public.qorpera_coding_executors
+	drop constraint qorpera_coding_executors_harnesses_check,
 	add constraint qorpera_coding_executors_harnesses_check
 		check (harnesses <@ array['codex', 'claude-code', 'gemini'] and cardinality(harnesses) >= 1);
 
 alter table public.qorpera_coding_sessions
+	drop constraint qorpera_coding_sessions_harness_check,
 	add constraint qorpera_coding_sessions_harness_check
 		check (harness in ('codex', 'claude-code', 'gemini'));
 
@@ -355,6 +332,6 @@ select pg_temp.sp2_patch(
 	'public.qorpera_record_runtime_observation(uuid,jsonb)'::regprocedure,
 	array[
 		$old$'verify_surface_session',$old$,
-		$new$'verify_surface_session','subagent_spawn','subagent_wait','subagent_status','subagent_cancel','coding_subworktree_create','coding_subworktree_diff','coding_subworktree_merge','coding_subworktree_cleanup',$new$
+		$new$'verify_surface_session','subagent_spawn','subagent_wait','subagent_status','subagent_cancel','coding_workspace','coding_subworktree_create','coding_subworktree_diff','coding_subworktree_merge','coding_subworktree_cleanup',$new$
 	]
 );

@@ -118,6 +118,7 @@ import {
 	GeminiKeyRevokedError,
 	GeminiProviderError,
 	type GeminiProviderErrorCode,
+	GeminiRunMeter,
 	type GeminiUsageReceipt,
 	geminiProviderErrorCode,
 } from "./cloud-gemini-tool-session.ts";
@@ -336,6 +337,7 @@ type GeminiSessionOptions = {
 	readonly apiBaseUrl?: string;
 	readonly allowLoopback?: boolean;
 	readonly fetch?: typeof fetch;
+	readonly meter: GeminiRunMeter;
 	readonly initialSpendMicrodollars: number;
 	readonly monthlyCapCents: number | null;
 	readonly onUsage: (
@@ -729,6 +731,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			...(this.#geminiApiBaseUrl ? { apiBaseUrl: this.#geminiApiBaseUrl } : {}),
 			...(this.#geminiAllowLoopback ? { allowLoopback: true } : {}),
 			...(this.#geminiFetch ? { fetch: this.#geminiFetch } : {}),
+			meter: new GeminiRunMeter(openedKey.monthSpendMicrodollars, openedKey.monthlyCapCents),
 			initialSpendMicrodollars: openedKey.monthSpendMicrodollars,
 			monthlyCapCents: openedKey.monthlyCapCents,
 			onUsage: async (usage, requestSignal) => {
@@ -2084,6 +2087,8 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 										runId: binding.runId,
 										identity,
 										assertActive: (checkSignal) => gateway.assertReadableContext(checkSignal),
+										recordContextView: (frame, outputs, requestSignal) =>
+											gateway.recordContextView(frame, outputs, requestSignal),
 										toolsForSubagent: (subInput) => [
 											...readOnlyTools,
 											...(subInput.manager
@@ -3208,6 +3213,8 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 											runId: binding.runId,
 											identity: runIdentity,
 											assertActive: (checkSignal) => gateway.assertReadableContext(checkSignal),
+											recordContextView: (frame, outputs, requestSignal) =>
+												gateway.recordContextView(frame, outputs, requestSignal),
 											toolsForSubagent: (subInput) => [
 												...subReadOnly,
 												...(subInput.manager

@@ -2,8 +2,8 @@ import { type JsonValue, UUID_ANY_CASE_PATTERN as UUID } from "@qorpera/contract
 import { type CloudNativeTool, CloudToolArgumentRefusal } from "./cloud-native-tool-boundary.ts";
 import type { CloudRuntimeToolOperation } from "./cloud-runtime-observability.ts";
 import {
-	type CloudSubagentManager,
 	type CloudSubagentRole,
+	type CloudSubagentScope,
 	type CloudSubagentTaskSpec,
 	MAX_SPAWN_BATCH,
 	MAX_SUBAGENT_DEPTH,
@@ -27,13 +27,14 @@ function parseSafeRelativePaths(value: unknown, field: string, maxItems: number)
 		if (typeof item !== "string") {
 			throw new CloudToolArgumentRefusal(`${field} entries must be non-empty relative paths`);
 		}
-		const trimmed = item.trim().replace(/^\/+|\/+$/g, "");
+		const trimmed = item.trim().replace(/\/+$/g, "").normalize("NFC");
 		if (
 			!trimmed ||
 			Buffer.byteLength(trimmed) > 300 ||
 			trimmed.includes("\\") ||
 			trimmed.includes("\0") ||
-			trimmed.split("/").some((part) => !part || part === "." || part === "..")
+			/[\r\n*?[\]{}:]/.test(trimmed) ||
+			trimmed.split("/").some((part) => !part || part === "." || part === ".." || part.toLowerCase() === ".git")
 		) {
 			throw new CloudToolArgumentRefusal(`${field} entries must be safe relative paths`);
 		}
@@ -73,14 +74,11 @@ function parseTaskSpec(raw: unknown, allowEditor: boolean): CloudSubagentTaskSpe
 	if (raw.worktreePath !== undefined) {
 		if (
 			typeof raw.worktreePath !== "string" ||
-			!raw.worktreePath.trim() ||
-			raw.worktreePath.length > 400 ||
-			raw.worktreePath.includes("\0") ||
-			raw.worktreePath.includes("..")
+			!/^\/tmp\/qc-[a-f0-9]{12}\/subworktrees\/[a-z0-9][a-z0-9_-]{0,31}$/.test(raw.worktreePath)
 		) {
-			throw new CloudToolArgumentRefusal("worktreePath must be a clean path");
+			throw new CloudToolArgumentRefusal("worktreePath must come from coding_subworktree_create");
 		}
-		worktreePath = raw.worktreePath.trim();
+		worktreePath = raw.worktreePath;
 	}
 	let timeoutMs: number | undefined;
 	if (raw.timeoutMs !== undefined) {
@@ -107,47 +105,50 @@ function parseTaskSpec(raw: unknown, allowEditor: boolean): CloudSubagentTaskSpe
 	};
 }
 
-const SUBAGENT_TASK_SCHEMA: { [key: string]: JsonValue } = {
-	type: "object",
-	additionalProperties: false,
-	required: ["title", "prompt"],
-	properties: {
+export function createCloudSubagentTools(
+	manager: CloudSubagentScope,
+	options: { readonly depth?: number; readonly allowEditor?: boolean } = {},
+): CloudNativeTool[] {
+	const depth = Math.max(manager.depth, options.depth ?? 0);
+	if (depth >= MAX_SUBAGENT_DEPTH) return [];
+	const allowEditor = options.allowEditor !== false && depth + 1 < MAX_SUBAGENT_DEPTH;
+
+	const taskFields = {
 		title: { type: "string", minLength: 1, maxLength: 120 },
 		prompt: { type: "string", minLength: 1, maxLength: 8000 },
-		role: { type: "string", enum: [...SUBAGENT_ROLES] },
+		role: { type: "string", enum: SUBAGENT_ROLES.filter((role) => allowEditor || role !== "editor") },
 		claimedPaths: { type: "array", items: { type: "string", minLength: 1, maxLength: 300 }, maxItems: 32 },
 		contextFiles: { type: "array", items: { type: "string", minLength: 1, maxLength: 300 }, maxItems: 16 },
 		worktreePath: { type: "string", minLength: 1, maxLength: 400 },
 		timeoutMs: { type: "integer", minimum: MIN_SUBAGENT_TIMEOUT_MS, maximum: MAX_SUBAGENT_TIMEOUT_MS },
-	},
-};
-
-export function createCloudSubagentTools(
-	manager: CloudSubagentManager,
-	options: { readonly depth?: number; readonly allowEditor?: boolean } = {},
-): CloudNativeTool[] {
-	const depth = options.depth ?? 0;
-	if (depth >= MAX_SUBAGENT_DEPTH) return [];
-	const allowEditor = options.allowEditor !== false && depth + 1 < MAX_SUBAGENT_DEPTH;
-
+	};
 	const spawnTool: CloudNativeTool = {
 		name: "subagent_spawn" satisfies CloudRuntimeToolOperation,
 		source: "runtime",
 		parallelIsolated: true,
-		description:
-			"Spawn 1 to 6 parallel ephemeral subagents sharing this run's authority (zero extra worker slots, depth <= 2). Use role 'scout' for parallel codebase/company exploration, 'verifier' for independent audit/QA, 'analyst' for parallel synthesis, or 'editor' with disjoint claimedPaths/worktreePath. Set wait:true (default) to fan out and return all results in one call, or wait:false to continue working and collect later with subagent_wait.",
+		description: [
+			"Spawn up to six parallel subagents sharing this run's authority. Use a scout to explore, a verifier to audit, or an analyst to synthesize evidence.",
+			...(allowEditor
+				? ["Editors may write only in disjoint claimedPaths or a worktreePath from coding_subworktree_create."]
+				: []),
+			"Set wait:false to continue and collect results later with subagent_wait. Otherwise this call waits for reports.",
+		].join(" "),
 		inputSchema: {
 			type: "object",
 			additionalProperties: false,
 			properties: {
-				tasks: { type: "array", minItems: 1, maxItems: MAX_SPAWN_BATCH, items: SUBAGENT_TASK_SCHEMA },
-				title: { type: "string", minLength: 1, maxLength: 120 },
-				prompt: { type: "string", minLength: 1, maxLength: 8000 },
-				role: { type: "string", enum: [...SUBAGENT_ROLES] },
-				claimedPaths: { type: "array", items: { type: "string", minLength: 1, maxLength: 300 }, maxItems: 32 },
-				contextFiles: { type: "array", items: { type: "string", minLength: 1, maxLength: 300 }, maxItems: 16 },
-				worktreePath: { type: "string", minLength: 1, maxLength: 400 },
-				timeoutMs: { type: "integer", minimum: MIN_SUBAGENT_TIMEOUT_MS, maximum: MAX_SUBAGENT_TIMEOUT_MS },
+				tasks: {
+					type: "array",
+					minItems: 1,
+					maxItems: MAX_SPAWN_BATCH,
+					items: {
+						type: "object",
+						additionalProperties: false,
+						required: ["title", "prompt"],
+						properties: taskFields,
+					},
+				},
+				...taskFields,
 				wait: { type: "boolean" },
 			},
 		},
@@ -199,7 +200,6 @@ export function createCloudSubagentTools(
 				timeoutMs?: number;
 			};
 			const subagents = await manager.spawn(parsed.tasks, {
-				depth,
 				wait: parsed.wait,
 				...(parsed.timeoutMs !== undefined ? { waitTimeoutMs: parsed.timeoutMs } : {}),
 				signal: context.signal,
@@ -288,8 +288,7 @@ export function createCloudSubagentTools(
 		name: "subagent_status" satisfies CloudRuntimeToolOperation,
 		source: "runtime",
 		parallelRead: true,
-		description:
-			"List the live status and results of all subagents spawned in this run (or one specific subagentId).",
+		description: "List your direct subagents and their reports, or pass one subagentId for a specific report.",
 		inputSchema: {
 			type: "object",
 			additionalProperties: false,

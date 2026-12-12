@@ -155,7 +155,7 @@ export function decodeSubworktreeOutput(rawOutput: string): Record<string, JsonV
 	}
 }
 
-async function runSubworktreeCommand(options: {
+export async function runSubworktreeCommand(options: {
 	readonly scope: CloudCodingCommandScope;
 	readonly identity: CloudNativeToolIdentity;
 	readonly operations: Pick<CloudNativeToolOperations, "execute">;
@@ -170,6 +170,8 @@ async function runSubworktreeCommand(options: {
 	const { scope, operations, gateway, checkAuthority, operationKey, action, script, context } = options;
 	const target = { schema: "qorpera.coding-command-target/v1", ...scope };
 	const command = wrapNodeVmCommand(script);
+	if (Buffer.byteLength(command) > 16_384 || Buffer.byteLength(JSON.stringify(command)) > 60_000)
+		throw new CloudToolArgumentRefusal("The workspace operation is too large. Split it into smaller changes.");
 	const subKeyHash = createHash("sha256").update(`${action}:${operationKey}`, "utf8").digest("hex").slice(0, 32);
 	const subOperationKey = `subwt:${subKeyHash}:${action}`;
 	const argsPayload: Record<string, JsonValue> = {
@@ -314,6 +316,7 @@ function parseOpKey(raw: unknown): string {
 }
 
 export function cloudCodingSubworktreeTools(options: {
+	readonly isEditing?: (worktreePath: string) => boolean;
 	readonly scope: CloudCodingCommandScope;
 	readonly identity: CloudNativeToolIdentity;
 	readonly operations: Pick<CloudNativeToolOperations, "execute">;
@@ -481,6 +484,8 @@ export function cloudCodingSubworktreeTools(options: {
 				commitMessage: string;
 				commit: boolean;
 			};
+			if (options.isEditing?.(codingSubworktreePath(scope.workerId, args.name)))
+				throw new CloudToolRefusal("Wait for active editors before merging this worktree.");
 			const result = await runSubworktreeCommand({
 				scope,
 				identity,
@@ -522,6 +527,8 @@ export function cloudCodingSubworktreeTools(options: {
 		},
 		async execute(value, context): Promise<CloudToolContent> {
 			const args = cleanupTool.parseArguments(value) as { operationKey: string; name: string };
+			if (options.isEditing?.(codingSubworktreePath(scope.workerId, args.name)))
+				throw new CloudToolRefusal("Wait for active editors before removing this worktree.");
 			const result = await runSubworktreeCommand({
 				scope,
 				identity,
