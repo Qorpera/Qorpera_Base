@@ -111,4 +111,5 @@
 .decision-surface-actions .btn { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 .surface-handoff-wrap { min-width: 0; padding-block: 6px; }
 .surface-handoff-form { margin-top: 8px; }
+.surface-handoff-form[hidden], .surface-handoff-wrap[hidden] { display: none; }
 .surface-handoff-target, .surface-handoff-prompt { flex: 1 1 150px; min-width: 0; max-width: 100%; padding: 6px 9px; color: var(--text); background: var(--bg); border: 1px solid var(--border-strong); border-radius: var(--radius); font: inherit; }

@@ -3716,7 +3716,9 @@ describe("removing a session from the Sessions list", () => {
 			state: "running",
 			title: "Refresh palette",
 		});
-		const spawnCrossSurfaceSession = vi.fn(async () => spawned);
+		const spawnCrossSurfaceSession = vi
+			.fn(async () => spawned)
+			.mockRejectedValueOnce(new Error("Connection interrupted"));
 		const client = fakeClient({
 			listSurfaces: vi.fn(async () => [site, brand]),
 			getSurfaceWorkspace: vi.fn(async () => workspace([active], { surface: site })),
@@ -3741,8 +3743,24 @@ describe("removing a session from the Sessions list", () => {
 		expect(select.value).toBe(brand.slug);
 		const input = view.el.querySelector<HTMLInputElement>(".surface-handoff-prompt")!;
 		input.value = "Sync hero palette with new landing page";
-		view.el.querySelector<HTMLButtonElement>('[data-act="submit-handoff"]')!.click();
+		const submit = view.el.querySelector<HTMLButtonElement>('[data-act="submit-handoff"]')!;
+		submit.click();
+		submit.click();
+		expect(submit.disabled).toBe(true);
 		await flush();
+		view.update();
+		expect(spawnCrossSurfaceSession).toHaveBeenCalledTimes(1);
+		expect(view.el.querySelector(".surface-handoff-prompt")).toBe(input);
+		expect(input.value).toBe("Sync hero palette with new landing page");
+		expect(select.value).toBe(brand.slug);
+		expect(view.el.querySelector(".surface-handoff-form [role=alert]")?.textContent).toContain(
+			"Connection interrupted",
+		);
+		expect(submit.disabled).toBe(false);
+		submit.click();
+		await flush();
+		expect(spawnCrossSurfaceSession).toHaveBeenCalledTimes(2);
+		expect(input.value).toBe("");
 
 		expect(spawnCrossSurfaceSession).toHaveBeenCalledWith({
 			sourceSurfaceId: site.id,

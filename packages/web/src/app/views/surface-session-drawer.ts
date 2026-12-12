@@ -36,6 +36,7 @@ import {
 import { SurfaceComposerImages } from "./surface-composer-images.ts";
 import { CrewFigures } from "./surface-crew.ts";
 import { decorateSurfaceFigures } from "./surface-figure-row.ts";
+import { SurfaceHandoff } from "./surface-handoff.ts";
 import { openPublishSheet } from "./surface-publish-sheet.ts";
 import { isActionChange } from "./surface-rail.ts";
 import {
@@ -385,6 +386,7 @@ export class SurfaceSessionDrawer {
 	readonly #head = h("div", { class: "surface-drawer-head" });
 	readonly #body = h("div", { class: "surface-drawer-body" });
 	readonly #tail = h("div", { class: "surface-drawer-tail", hidden: true });
+	readonly #handoff = new SurfaceHandoff();
 	readonly #scroll = h("div", { class: "surface-drawer-scroll" }, this.#body, this.#tail);
 	readonly #replyTitle = h("span", { class: "surface-drawer-reply-title" });
 	readonly #replyStrip = h(
@@ -447,7 +449,6 @@ export class SurfaceSessionDrawer {
 	#sessionId = "";
 	#messages = 0;
 	#quotedChange: QuotedChangeRef | undefined;
-	#handoffSessionId: string | null = null;
 	#armedApprove: string | undefined;
 	#armTimer: ReturnType<typeof setTimeout> | undefined;
 	#openedByPress = false;
@@ -1187,6 +1188,9 @@ export class SurfaceSessionDrawer {
 		const overviewOpen = Boolean(
 			!focusedExploration && !focusedSession && targetSurface && store.isPreviewPanelOpen(targetSurface.id),
 		);
+		this.#handoff.update(store, focusedSession, this.#canWrite());
+		if (this.#handoff.el.hidden) this.#handoff.el.remove();
+		else if (!this.#handoff.el.parentNode) this.#scroll.append(this.#handoff.el);
 		const open = Boolean(focusedExploration || focusedSession) || overviewOpen;
 		this.el.classList.toggle("is-open", open);
 		this.el.classList.toggle("is-overview", overviewOpen);
@@ -1218,7 +1222,7 @@ export class SurfaceSessionDrawer {
 		}
 		if (focusedSession) {
 			if (this.#quotedChange && this.#quotedChange.sessionId !== focusedSession.id) this.#setQuotedChange(undefined);
-			this.#form.hidden = Boolean(layered && (!this.#canWrite() || focusedSession.state === "discarded"));
+			this.#form.hidden = !this.#canWrite() || Boolean(layered && focusedSession.state === "discarded");
 			this.#input.disabled = Boolean(layered && isLayerUpdating(focusedSession));
 			this.#send.disabled = this.#input.disabled || Boolean(layered && state.busy[`reply:${focusedSession.id}`]);
 			this.#renderFocused(focusedSession, targetSurface);
@@ -1607,8 +1611,6 @@ export class SurfaceSessionDrawer {
 			look?.kind,
 			look?.accent,
 			this.#armedApprove,
-			this.#handoffSessionId === session.id,
-			state.surfaces.filter((item) => item.status === "active" && item.id !== resolvedSurface?.id).length,
 			ownedNotes,
 		];
 		if (state.unseenNotes[session.id]) store.seeNotes(session.id);
@@ -1664,6 +1666,7 @@ export class SurfaceSessionDrawer {
 			this.#canWrite(),
 			session.id,
 			session.state,
+			session.approvalBlock,
 			session.changes,
 			[...lastStagedNotes(session).keys()].join(" "),
 			session.state === "failed" ? session.messages[session.messages.length - 1]?.text : undefined,
@@ -1681,8 +1684,6 @@ export class SurfaceSessionDrawer {
 			look?.kind,
 			look?.accent,
 			this.#armedApprove,
-			this.#handoffSessionId === session.id,
-			state.surfaces.filter((item) => item.status === "active" && item.id !== resolvedSurface?.id).length,
 			ownedNotes,
 		];
 		if (!sameDeps(this.#focusedTailDeps, tailDeps)) {
@@ -1791,8 +1792,7 @@ export class SurfaceSessionDrawer {
 						{
 							type: "button",
 							class: "btn btn-small",
-							disabled:
-								Boolean(store.state.busy[`reply:${session.id}`]) || Boolean(layered && !this.#canWrite()),
+							disabled: Boolean(store.state.busy[`reply:${session.id}`]) || !this.#canWrite(),
 							"data-act": "retry-session",
 							"data-session": session.id,
 						},
@@ -1817,7 +1817,7 @@ export class SurfaceSessionDrawer {
 									type: "button",
 									class: `surface-answer${index === 0 ? " is-first" : ""}`,
 									"data-act": "answer",
-									disabled: Boolean(layered && !this.#canWrite()),
+									disabled: !this.#canWrite(),
 									"data-answer": option,
 								},
 								option,
@@ -1826,6 +1826,12 @@ export class SurfaceSessionDrawer {
 					),
 				),
 			);
+		if (session.approvalBlock === "mission" && !sessionHeld(session))
+			parts.push(
+				h("a", { href: `#/c/${store.companyId}/missions`, class: "btn btn-small" }, t("Review in Mission Control")),
+			);
+		if (session.state === "needs_input" && !session.question && session.approvalBlock === "verification")
+			parts.push(h("p", { class: "surface-drawer-working", role: "status" }, t("Verifying")));
 		if (layered && !actionSession && !sessionHeld(session)) {
 			parts.push(...this.#layerReview(session));
 			return parts;
@@ -1840,11 +1846,11 @@ export class SurfaceSessionDrawer {
 						look,
 						openActions.length <= 1,
 						Boolean(store.state.busy[`change:${change.id}`]),
-						isRunningSession(session),
+						isRunningSession(session) || Boolean(session.approvalBlock) || !this.#canWrite(),
 						this.#armedApprove === `approve:${session.id}:${change.id}`,
 					),
 				);
-			if (openActions.length > 1 && !isRunningSession(session))
+			if (openActions.length > 1 && !isRunningSession(session) && !session.approvalBlock && this.#canWrite())
 				parts.push(
 					h(
 						"div",
@@ -1990,7 +1996,7 @@ export class SurfaceSessionDrawer {
 				);
 			}
 			const waiting = regularChanges.some((change) => isOpenChange(change) && !this.#isApplying(change));
-			if (waiting && !running && !hasOpenOptionGroup) {
+			if (waiting && !running && !hasOpenOptionGroup && !session.approvalBlock && this.#canWrite()) {
 				const busy = Boolean(
 					store.state.busy[`session:${session.id}`] || store.state.busy[`discard-session:${session.id}`],
 				);
@@ -2024,69 +2030,6 @@ export class SurfaceSessionDrawer {
 							},
 							approveLabel(t("Discard"), armedDiscard),
 						),
-					),
-				);
-			}
-		}
-		if (surface) {
-			const otherSurfaces = store.state.surfaces.filter(
-				(item) => item.status === "active" && item.id !== surface.id,
-			);
-			if (otherSurfaces.length > 0) {
-				const open = this.#handoffSessionId === session.id;
-				const busyHandoff = Boolean(store.state.busy[`handoff:${surface.id}`]);
-				parts.push(
-					h(
-						"div",
-						{ class: "surface-handoff-wrap" },
-						h(
-							"button",
-							{
-								type: "button",
-								class: "btn btn-small",
-								disabled: busyHandoff,
-								"aria-expanded": String(open),
-								"data-act": "toggle-handoff",
-								"data-session": session.id,
-							},
-							open ? t("Cancel handoff") : t("Handoff to another surface"),
-						),
-						open
-							? h(
-									"div",
-									{
-										class: "surface-handoff-form",
-										role: "group",
-										"aria-label": t("Handoff to another surface"),
-									},
-									h(
-										"select",
-										{
-											class: "surface-handoff-target",
-											"aria-label": t("Target surface"),
-											disabled: busyHandoff,
-										},
-										...otherSurfaces.map((target) => h("option", { value: target.slug }, target.title)),
-									),
-									h("input", {
-										type: "text",
-										class: "surface-handoff-prompt",
-										placeholder: t("What should the target surface do?"),
-										disabled: busyHandoff,
-									}),
-									h(
-										"button",
-										{
-											type: "button",
-											class: "btn btn-small btn-primary",
-											disabled: busyHandoff,
-											"data-act": "submit-handoff",
-											"data-session": session.id,
-										},
-										t("Send handoff"),
-									),
-								)
-							: null,
 					),
 				);
 			}
@@ -2404,34 +2347,6 @@ export class SurfaceSessionDrawer {
 			case "open-publish": {
 				const targetSurface = store.state.surfaces.find((item) => item.id === surfaceId);
 				if (targetSurface) openPublishSheet(store, targetSurface);
-				return;
-			}
-			case "toggle-handoff": {
-				if (!sessionId) return;
-				this.#handoffSessionId = this.#handoffSessionId === sessionId ? null : sessionId;
-				this.update();
-				return;
-			}
-			case "submit-handoff": {
-				if (!sessionId) return;
-				const wrap = target.closest(".surface-handoff-form");
-				const select = wrap?.querySelector<HTMLSelectElement>(".surface-handoff-target");
-				const input = wrap?.querySelector<HTMLInputElement>(".surface-handoff-prompt");
-				const targetSurfaceSlug = select?.value?.trim() ?? "";
-				const prompt = input?.value?.trim() ?? "";
-				if (!targetSurfaceSlug || !prompt) return;
-				this.#handoffSessionId = null;
-				void store
-					.spawnCrossSurfaceSession({
-						sourceSurfaceId: surfaceId,
-						targetSurfaceSlug,
-						prompt,
-						sourceRef: { sessionId },
-					})
-					.then(() => {
-						if (!this.#signal.aborted) this.update();
-					});
-				this.update();
 				return;
 			}
 			case "retry-session":

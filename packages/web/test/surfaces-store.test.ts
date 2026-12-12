@@ -942,6 +942,31 @@ describe("SurfacesStore", () => {
 		store.dispose();
 	});
 
+	it("reports a missing cloud handoff without navigating to a simulated track", async () => {
+		const brand = summary({ id: "22222222-2222-4222-8222-222222222229", slug: "brand", title: "Brand" });
+		const onNavigateSurface = vi.fn();
+		const store = storeWith(
+			fakeClient({
+				listSurfaces: vi.fn(async () => [summary(), brand]),
+				spawnCrossSurfaceSession: vi.fn(async () => {
+					throw new CloudSurfacesError("missing", "PGRST202");
+				}),
+			}),
+			{ onNavigateSurface },
+		);
+		await store.load();
+		const result = await store.spawnCrossSurfaceSession({
+			sourceSurfaceId: brand.id,
+			targetSurfaceSlug: "website",
+			prompt: "Copy palette",
+		});
+		expect(result).toBeUndefined();
+		expect(onNavigateSurface).not.toHaveBeenCalled();
+		expect(store.state.error).toContain("enabled");
+		expect(store.state.highlight).toBeUndefined();
+		store.dispose();
+	});
+
 	it("falls back cleanly to creating a local cross-surface session and navigating when offline", async () => {
 		const navigated: string[] = [];
 		const store = storeWith(undefined, { onNavigateSurface: (slug) => navigated.push(slug) });

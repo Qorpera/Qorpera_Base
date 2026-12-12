@@ -998,6 +998,12 @@ export const SURFACES: Record<string, string> = {
 	"Reason (optional)": "Årsag (valgfrit)",
 	"Surface updates ready ({count})": "Klar på overflader ({count})",
 	"Mission Control": "Missionskontrol",
+	"Approve this work in Mission Control.": "Godkend arbejdet i Missionskontrol.",
+	"Finish verification before approving this work.": "Afslut kontrollen, før du godkender arbejdet.",
+	"Approve mission layers together or switch them off to publish the rest.":
+		"Godkend missionens lag samlet, eller slå dem fra for at udgive resten.",
+	"Review in Mission Control": "Gennemgå i Missionskontrol",
+	"Could not send handoff. Try again.": "Kunne ikke sende overdragelsen. Prøv igen.",
 	Planning: "Planlægger",
 	Verifying: "Verificerer",
 	"Ready to ship": "Klar til udgivelse",

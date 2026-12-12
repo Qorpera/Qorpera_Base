@@ -1352,22 +1352,56 @@ begin
 	return public.qorpera_apply_surface_track(p_session_id, p_publish, null);
 end $$;
 
+create function public.qorpera_surface_approval_block(p_session public.qorpera_surface_sessions, p_change_id uuid)
+returns text language plpgsql stable security definer set search_path = '' as $$
+begin
+	if p_session.review_policy <> 'none' and not p_session.is_internal
+		and (not p_session.verification_passed or p_session.state not in ('ready','completed')
+			or public.qorpera_surface_checks_failure(p_session) is not null) then
+		return 'verification';
+	end if;
+	if p_session.mission_id is not null and exists (
+		select 1 from public.qorpera_swarm_tasks t join public.qorpera_missions m on m.id = t.mission_id
+		where t.surface_session_id = p_session.id and m.status not in ('completed', 'cancelled')
+			and (m.status <> 'shipping' or t.status <> 'running' or not coalesce(p_change_id = any(t.approved_change_ids), false))
+	) then
+		return 'mission';
+	end if;
+	return null;
+end $$;
+revoke all on function public.qorpera_surface_approval_block(public.qorpera_surface_sessions,uuid)
+	from public, anon, authenticated, service_role, qorpera_secret_broker;
+
+do $$
+declare
+	v_owner name := (select pg_get_userbyid(proowner) from pg_proc
+		where oid = 'public.qorpera_surface_session_json(public.qorpera_surface_sessions)'::regprocedure);
+begin
+	if v_owner in ('anon','authenticated','service_role','qorpera_secret_broker') then
+		raise exception 'Session projection has an API owner';
+	end if;
+	execute format('grant execute on function public.qorpera_surface_approval_block(public.qorpera_surface_sessions,uuid) to %I', v_owner);
+end $$;
+
+select pg_temp.sp3_patch(
+	'public.qorpera_surface_session_json(public.qorpera_surface_sessions)'::regprocedure,
+	array[
+		$old$		'missionId', p_session.mission_id,$old$,
+		$new$		'missionId', p_session.mission_id,
+		'approvalBlock', public.qorpera_surface_approval_block(p_session, null),$new$
+	]
+);
+
 create function public.qorpera_surface_guard_track_approval()
 returns trigger language plpgsql security definer set search_path = '' as $$
 declare
-	v_session public.qorpera_surface_sessions%rowtype;
+	v_block text;
 begin
-	select * into v_session from public.qorpera_surface_sessions where id = new.session_id;
-	if v_session.review_policy <> 'none' and not v_session.is_internal
-		and (not v_session.verification_passed or v_session.state not in ('ready','completed')
-			or public.qorpera_surface_checks_failure(v_session) is not null) then
+	select public.qorpera_surface_approval_block(s, new.id) into v_block
+	from public.qorpera_surface_sessions s where s.id = new.session_id;
+	if v_block = 'verification' then
 		raise exception 'Finish verification before shipping this track' using errcode = '55000';
-	end if;
-	if v_session.mission_id is not null and exists (
-		select 1 from public.qorpera_swarm_tasks t join public.qorpera_missions m on m.id = t.mission_id
-		where t.surface_session_id = new.session_id and m.status not in ('completed', 'cancelled')
-			and (m.status <> 'shipping' or t.status <> 'running' or not coalesce(new.id = any(t.approved_change_ids), false))
-	) then
+	elsif v_block = 'mission' then
 		raise exception 'Ship this track with its mission' using errcode = '55000';
 	end if;
 	return new;

@@ -103,7 +103,22 @@ describe("DecisionDock Surface decisions strip", () => {
 		const ws: SurfaceWorkspace = {
 			surface,
 			briefSummary: null,
-			activeSessions: [questionSession, readySession, expS1, expS2],
+			activeSessions: [
+				questionSession,
+				readySession,
+				expS1,
+				expS2,
+				baseSession({
+					id: "00000000-0000-4000-8000-000000000035",
+					title: "Mission only",
+					approvalBlock: "mission",
+				}),
+				baseSession({
+					id: "00000000-0000-4000-8000-000000000036",
+					title: "Waiting for review",
+					approvalBlock: "verification",
+				}),
+			],
 			recentHistory: [],
 			explorations: [exploration],
 			previewState: {
@@ -182,6 +197,8 @@ describe("DecisionDock Surface decisions strip", () => {
 		expect(dock.el.textContent).toContain("Use Stripe Tax or manual VAT?");
 		expect(dock.el.textContent).toContain("Homepage Hero");
 		expect(dock.el.textContent).toContain("Checkout Flow");
+		expect(dock.el.textContent).not.toContain("Mission only");
+		expect(dock.el.textContent).not.toContain("Waiting for review");
 
 		const answerButtons = [...dock.el.querySelectorAll<HTMLButtonElement>('[data-act="surface-answer"]')];
 		expect(answerButtons.map((b) => b.textContent)).toEqual(["Stripe Tax", "Manual VAT"]);
@@ -191,7 +208,7 @@ describe("DecisionDock Surface decisions strip", () => {
 
 		dock.el.querySelector<HTMLButtonElement>('[data-act="surface-approve"]')!.click();
 		await new Promise((r) => setTimeout(r, 0));
-		expect(approveSessionAll).toHaveBeenCalledWith(SESS_R);
+		expect(approveSessionAll).toHaveBeenCalledWith(SESS_R, undefined, readySession);
 
 		dock.el.querySelector<HTMLButtonElement>('[data-act="surface-compare"]')!.click();
 		expect(openSurface).toHaveBeenCalledWith("portal");

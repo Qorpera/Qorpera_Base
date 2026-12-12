@@ -1,3 +1,4 @@
+import type { SurfaceSession } from "@qorpera/contracts";
 import type { EmailDraftAction, EmailDraftContent, EmailDraftState } from "../../cloud/email-drafts.ts";
 import { type InteractionOutcome, questionInput, questionOptions, typedNote } from "../../cloud/interactions.ts";
 import {
@@ -560,6 +561,7 @@ export class DecisionDock {
 			readonly explorationId?: string;
 			readonly missionId?: string;
 			readonly reviewToken?: string;
+			readonly review?: SurfaceSession;
 			readonly busy?: boolean;
 			readonly error?: string;
 			readonly questionText?: string;
@@ -634,10 +636,32 @@ export class DecisionDock {
 					session.state === "ready" &&
 					session.openChangeCount > 0 &&
 					!session.explorationId &&
-					!session.missionId
+					!session.question &&
+					!session.pendingSteer &&
+					!session.approvalBlock &&
+					!(session.approvalBlock === undefined && session.missionId)
 				) {
 					items.push({
-						key: `r:${session.id}:${session.openChangeCount}:${session.updatedAt}`,
+						key: JSON.stringify([
+							"ready",
+							session.id,
+							session.updatedAt,
+							session.branchHeadSha,
+							workspace.surface.autoPublish,
+							session.changes.map((c) => [c.id, c.status, c.parentSha, c.headSha, c.optionGroupKey]),
+							surfaces?.state.busy[`session:${session.id}`],
+						]),
+						busy: Boolean(surfaces?.state.busy[`session:${session.id}`]),
+						review:
+							workspace.surface.autoPublish ||
+							session.changes.some(
+								(c) =>
+									c.status === "merging" ||
+									c.status === "conflicted" ||
+									(c.optionGroupKey && c.status === "staged"),
+							)
+								? undefined
+								: session,
 						surfaceTitle,
 						surfaceSlug,
 						surfaceId,
@@ -649,7 +673,7 @@ export class DecisionDock {
 			}
 		}
 		const limited = items.slice(0, 6);
-		const nextKey = `${presentationLocale()}|${items.length}|${limited.map((item) => item.key).join(",")}`;
+		const nextKey = `${presentationLocale()}|${writable}|${items.length}|${limited.map((item) => item.key).join(",")}`;
 		this.#surfaceStrip.hidden = limited.length === 0;
 		if (nextKey === this.#surfaceKey) return limited.length;
 		this.#surfaceKey = nextKey;
@@ -680,7 +704,11 @@ export class DecisionDock {
 					h(
 						"div",
 						{ class: "decision-surface-actions" },
-						...(item.kind === "question" && surfaces && item.sessionId && item.options?.length
+						...(item.kind === "question" &&
+						surfaces &&
+						writable !== false &&
+						item.sessionId &&
+						item.options?.length
 							? item.options.slice(0, 4).map((option) =>
 									h(
 										"button",
@@ -722,14 +750,15 @@ export class DecisionDock {
 									t("Compare"),
 								)
 							: null,
-						item.kind === "ready" && surfaces && item.sessionId
+						item.kind === "ready" && surfaces && writable !== false && item.review
 							? h(
 									"button",
 									{
 										type: "button",
 										class: "btn btn-small btn-primary",
 										"data-act": "surface-approve",
-										onclick: () => void surfaces.approveAll(item.sessionId!),
+										disabled: item.busy === true,
+										onclick: () => void surfaces.approveAll(item.review!.id, { review: item.review! }),
 									},
 									t("Approve"),
 								)

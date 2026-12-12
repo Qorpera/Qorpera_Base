@@ -980,6 +980,30 @@ export class SurfaceSitePanel {
 		if (run && (run.step === "build" || run.step === "review" || run.step === "ship"))
 			return this.#runView(surface, run);
 		if (run?.step === "done") return this.#doneView(surface, run);
+		const block = store.layerApprovalBlock(surface.id);
+		if (block)
+			return h(
+				"div",
+				{ class: "surface-site-publish-idle" },
+				block === "mission"
+					? h(
+							"a",
+							{
+								class: "surface-site-publish",
+								href: `#/c/${store.companyId}/missions`,
+								"data-key": "open-missions",
+							},
+							t("Mission Control"),
+						)
+					: null,
+				h(
+					"span",
+					{ class: "surface-site-note", role: "status" },
+					block === "mission"
+						? t("Approve mission layers together or switch them off to publish the rest.")
+						: t("Finish verification before approving this work."),
+				),
+			);
 		const on = store.layers(surface.id).filter((layer) => layer.on).length;
 		const target = surface.publishTarget ?? "qorpera_edge";
 		const word = wordOf(target);
@@ -1089,6 +1113,7 @@ export class SurfaceSitePanel {
 		if (store.layerPublish(surface.id)?.step === "failed") store.clearLayerPublish(surface.id);
 		if (
 			this.#reviewBusy ||
+			store.layerApprovalBlock(surface.id) ||
 			store.state.layerTrial ||
 			!this.#host.previewReady(surface.id) ||
 			this.#host.canWrite?.() === false
@@ -1401,6 +1426,7 @@ export class SurfaceSitePanel {
 		const run = store.layerPublish(surface.id);
 		const offerPublish =
 			pending === "live" &&
+			!store.layerApprovalBlock(surface.id) &&
 			this.#host.previewReady(surface.id) &&
 			this.#host.canWrite?.() !== false &&
 			on > 0 &&
@@ -1550,6 +1576,7 @@ export class SurfaceSitePanel {
 		}
 		const publishKey =
 			pending === "live" &&
+			!this.#host.store.layerApprovalBlock(surface.id) &&
 			this.#alsoPublish &&
 			this.#host.previewReady(surface.id) &&
 			this.#host.canWrite?.() !== false &&

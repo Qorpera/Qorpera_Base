@@ -11,8 +11,8 @@ export interface RpcCatalogEntry {
 export const RPC_CATALOG_META = {
 	migrationCount: 1003,
 	lastMigration: "20260930985000_swarm_gemini_coding_admission.sql",
-	migrationsSha256: "5844c19e2373e72f42bb04a1428cab9153ac7070040ffae57b6731e5d3df60d1",
-	rpcCount: 3154,
+	migrationsSha256: "b15eab9549428548a0febd08ba9b2a6ce88fbd497c8be301cae6212578192fe4",
+	rpcCount: 3155,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -2913,6 +2913,7 @@ export const RPC_CATALOG = {
 	qorpera_surface_active_siblings_json: { overloads: [{ r: ["p_surface_id","p_exclude_session_id"], o: ["p_claimed_paths"] }], roles: [] },
 	qorpera_surface_app_deployment_mark_stopped: { overloads: [{ r: ["p_deployment_id"], o: ["p_expected_upstream_addr","p_force","p_stop_failed","p_claim_only"] }], roles: ["service_role"] },
 	qorpera_surface_apply_github_webhook_delivery: { overloads: [{ r: ["p_delivery"], o: [] }], roles: [] },
+	qorpera_surface_approval_block: { overloads: [{ r: ["p_session","p_change_id"], o: [] }], roles: [] },
 	qorpera_surface_archive_coding_workers: { overloads: [{ r: ["p_session_ids"], o: ["p_reason"] }], roles: [] },
 	qorpera_surface_archive_locked_coding_workers: { overloads: [{ r: ["p_worker_ids"], o: ["p_reason"] }], roles: [] },
 	qorpera_surface_assert_no_active_coding_sessions: { overloads: [{ r: ["p_profile_id","p_repository_key"], o: [] }], roles: [] },

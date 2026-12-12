@@ -30,6 +30,7 @@ import {
 import { SurfaceAddress, surfaceAddressBindings } from "./surface-address-sheet.ts";
 import { SurfaceComposerImages } from "./surface-composer-images.ts";
 import { buildFailureCode, publishFailureDetail, publishFailureText, SurfaceDoorStage } from "./surface-door.ts";
+import { SurfaceHandoff } from "./surface-handoff.ts";
 import { openPublishSheet } from "./surface-publish-sheet.ts";
 import { APPROVE_ARM_MS, approveLabel } from "./surface-session-drawer.ts";
 import {
@@ -111,6 +112,8 @@ function isClosedSession(session: Pick<SurfaceSession, "state">): boolean {
 
 function trackStateMeta(session: SurfaceSession): { readonly label: string; readonly tone: string } {
 	if (isWorkingSession(session)) return { label: t("Working"), tone: "running" };
+	if (session.state === "needs_input" && !session.question && session.approvalBlock === "verification")
+		return { label: t("Verifying"), tone: "running" };
 	if (session.state === "needs_input") return { label: t("Needs you"), tone: "attention" };
 	if (session.state === "failed") return { label: t("Failed"), tone: "danger" };
 	if (session.state === "completed") return { label: t("Approved"), tone: "done" };
@@ -179,7 +182,7 @@ function formatDurationMs(durationMs: number | null | undefined): string {
 }
 
 function canApproveSession(session: SurfaceSession): boolean {
-	if (isRunningSession(session) || isClosedSession(session)) return false;
+	if (isRunningSession(session) || isClosedSession(session) || session.approvalBlock) return false;
 	const open = session.changes.filter(isOpenChange);
 	if (open.length === 0) return false;
 	const optionGroups = new Map<string, number>();
@@ -217,6 +220,7 @@ export class AppWorkbenchView {
 	readonly #sheetHead = h("header", { class: "workbench-sheet-head" });
 	readonly #sheetBody = h("div", { class: "workbench-sheet-body" });
 	readonly #thread = h("main", { class: "workbench-thread" });
+	readonly #handoff = new SurfaceHandoff();
 	readonly #threadScroll = h("div", { class: "workbench-thread-scroll" });
 	readonly #progressSlot = h("div", { class: "workbench-progress-slot", hidden: true });
 	readonly #messagesSlot = h("div", { class: "workbench-messages" });
@@ -373,7 +377,7 @@ export class AppWorkbenchView {
 			this.#pageComposerSlot,
 		);
 		this.#page.append(this.#pageColumn);
-		this.#threadScroll.append(this.#messagesSlot, this.#progressSlot);
+		this.#threadScroll.append(this.#messagesSlot, this.#progressSlot, this.#handoff.el);
 		this.#thread.append(this.#threadScroll);
 		this.#sheetBody.append(this.#thread, this.#panel);
 		this.#sheet.append(this.#sheetHead, this.#sheetBody);
@@ -1113,7 +1117,14 @@ export class AppWorkbenchView {
 		const history = workspace?.recentHistory ?? [];
 		this.#page.inert = openId !== null;
 		const combinableIds = new Set(
-			active.filter((session) => sessionSection(session) === "ready" && canApproveSession(session)).map((s) => s.id),
+			active
+				.filter(
+					(session) =>
+						this.#host.canWrite?.() !== false &&
+						sessionSection(session) === "ready" &&
+						canApproveSession(session),
+				)
+				.map((s) => s.id),
 		);
 		for (const id of [...this.#combineSelected]) {
 			if (!combinableIds.has(id)) this.#combineSelected.delete(id);
@@ -1143,6 +1154,7 @@ export class AppWorkbenchView {
 				s.id,
 				formatTrackTitle(s),
 				trackStateMeta(s).label,
+				s.approvalBlock,
 				s.checksSummary?.status ?? null,
 				fmtTime(s.updatedAt),
 			]),
@@ -1297,6 +1309,7 @@ export class AppWorkbenchView {
 	}
 
 	#drawSheet(surface: SurfaceSummary, selected: SurfaceSession | undefined): void {
+		this.#handoff.update(this.#host.store, selected, this.#host.canWrite?.() !== false);
 		if (!selected) {
 			this.#sheet.hidden = true;
 			this.#panelOpen = false;
@@ -1320,7 +1333,8 @@ export class AppWorkbenchView {
 
 	#drawSheetHead(surface: SurfaceSummary, selected: SurfaceSession): void {
 		const store = this.#host.store;
-		const approvable = canApproveSession(selected);
+		const writable = this.#host.canWrite?.() !== false;
+		const approvable = writable && canApproveSession(selected);
 		const approveBusy = Boolean(store.state.busy[`ship-track:${selected.id}`]);
 		const discardBusy = Boolean(store.state.busy[`discard-session:${selected.id}`]);
 		const closed = isClosedSession(selected);
@@ -1335,6 +1349,8 @@ export class AppWorkbenchView {
 			meta.tone,
 			prUrl,
 			selected.externalPr?.number ?? null,
+			writable,
+			selected.approvalBlock,
 			approvable,
 			approveBusy,
 			discardBusy,
@@ -1422,7 +1438,7 @@ export class AppWorkbenchView {
 						h("span", null, t("Try it")),
 					)
 				: null,
-			selected.state === "failed"
+			writable && selected.state === "failed"
 				? h(
 						"button",
 						{
@@ -1434,7 +1450,7 @@ export class AppWorkbenchView {
 						t("Retry"),
 					)
 				: null,
-			!closed
+			!closed && writable
 				? h(
 						"button",
 						{
@@ -1445,6 +1461,13 @@ export class AppWorkbenchView {
 							"data-session": selected.id,
 						},
 						t("Discard"),
+					)
+				: null,
+			selected.approvalBlock === "mission" && !closed
+				? h(
+						"a",
+						{ class: "btn btn-small", href: `#/c/${store.companyId}/missions` },
+						t("Review in Mission Control"),
 					)
 				: null,
 			approvable

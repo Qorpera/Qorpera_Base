@@ -5095,7 +5095,7 @@ export class SurfacesStore {
 			return created;
 		} catch (error) {
 			if (this.#options.signal.aborted) return undefined;
-			if (isMissingSurfaceRpcError(error) && targetSurface) return createLocal();
+			if (this.isLocalInteractive && targetSurface && isMissingSurfaceRpcError(error)) return createLocal();
 			this.store.set({
 				error: isMissingSurfaceRpcError(error) ? this.#options.unavailableMessage : describe(error),
 			});
@@ -5313,7 +5313,20 @@ export class SurfacesStore {
 		return this.state.drawer?.sessionId === sessionId;
 	}
 
+	#approvalBlocked(sessionId: string): boolean {
+		const block = this.session(sessionId)?.approvalBlock;
+		if (!block) return false;
+		this.store.set({
+			error:
+				block === "mission"
+					? t("Approve this work in Mission Control.")
+					: t("Finish verification before approving this work."),
+		});
+		return true;
+	}
+
 	async approveChange(sessionId: string, changeId: string): Promise<ApprovalOutcome | undefined> {
+		if (this.#approvalBlocked(sessionId)) return undefined;
 		const found = this.#sessionAt(sessionId);
 		if (this.isLocalInteractive && found && isLocalSurfaceId(found.workspace.surface.id)) {
 			const drawerOpen = this.drawerOpenOn(sessionId);
@@ -5376,6 +5389,7 @@ export class SurfacesStore {
 		sessionId: string,
 		options: { readonly offerUndo?: boolean; readonly review?: SurfaceSession } = {},
 	): Promise<boolean> {
+		if (this.#approvalBlocked(sessionId)) return false;
 		const offerUndo = options.offerUndo !== false;
 		const before = this.session(sessionId);
 		const found = this.#sessionAt(sessionId);
@@ -6763,6 +6777,7 @@ export class SurfacesStore {
 	}
 
 	async shipTrack(sessionId: string, publish = false): Promise<SurfaceSession | undefined> {
+		if (this.#approvalBlocked(sessionId)) return undefined;
 		const existing = this.session(sessionId);
 		const updated = await this.#run(`ship-track:${sessionId}`, async (client) => {
 			if (!client.shipSurfaceTrack) throw new Error(this.#options.unavailableMessage);
@@ -6794,7 +6809,8 @@ export class SurfacesStore {
 		land = false,
 	): Promise<SurfaceCombineTracksResult | undefined> {
 		const ids = [...new Set(sessionIds.filter(Boolean))];
-		if (ids.length < 2 || isLocalSurfaceId(surfaceId)) return undefined;
+		if (ids.length < 2 || isLocalSurfaceId(surfaceId) || (land && ids.some((id) => this.#approvalBlocked(id))))
+			return undefined;
 		const result = await this.#run(`combine-tracks:${surfaceId}`, async (client) => {
 			if (!client.combineSurfaceTracks) throw new Error(this.#options.unavailableMessage);
 			return await client.combineSurfaceTracks(surfaceId, ids, land);
@@ -7154,11 +7170,16 @@ export class SurfacesStore {
 		});
 	}
 
+	layerApprovalBlock(surfaceId: string): SurfaceSession["approvalBlock"] {
+		return this.layers(surfaceId).find(({ on, session }) => on && session.approvalBlock)?.session.approvalBlock;
+	}
+
 	layerSelection(surfaceId: string) {
 		return this.layers(surfaceId)
 			.filter((layer) => layer.on)
 			.map(({ session }) => ({
 				id: session.id,
+				approvalBlock: session.approvalBlock ?? null,
 				changes: session.changes
 					.filter((change) => change.status === "staged")
 					.map(({ id, headSha, parentSha }) => ({ id, headSha, parentSha })),
@@ -7195,6 +7216,7 @@ export class SurfacesStore {
 		if (!surface || (running && running.step !== "done" && running.step !== "failed")) return false;
 		const selected = this.layerSelection(surfaceId);
 		const sessionIds = selected.map((session) => session.id);
+		if (sessionIds.some((sessionId) => this.#approvalBlocked(sessionId))) return false;
 		if (surface.publishStatus === "publishing" || this.isSurfaceMerging(surfaceId)) return false;
 		if (sessionIds.length === 0 && !surface.hasUnpublishedChanges && surface.unpublishedChangeCount === 0)
 			return false;

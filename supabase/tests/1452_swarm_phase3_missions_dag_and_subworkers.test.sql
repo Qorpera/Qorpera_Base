@@ -246,6 +246,8 @@ begin
 	v_mission := public.qorpera_native_mission_inspect(v_company, v_mission_id) -> 'mission';
 	perform pg_temp.sp3_assert(v_mission ->> 'status' = 'ready', 'mission transitions to ready once all tasks are ready');
 	reset role;
+	perform pg_temp.sp3_assert((select public.qorpera_surface_session_json(s) ->> 'approvalBlock' = 'mission'
+		from public.qorpera_surface_sessions s where s.id = v_api_sess), 'the ready session routes its approval to Mission Control');
 
 	perform pg_temp.sp3_as(v_owner);
 	set local role authenticated;

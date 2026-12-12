@@ -889,6 +889,23 @@ describe("the website site panel", () => {
 		done();
 	});
 
+	it("blocks individual mission approval before changing site publishing settings", async () => {
+		const { store, client, panel, done } = await sitePanel({
+			sessions: [{ ...layer(HERO, "Hero", HERO_CHANGE), approvalBlock: "mission" }],
+			shown: { autoPublish: true },
+		});
+		expect(panel().querySelector('[data-key="open-missions"]')?.getAttribute("data-href")).toBe(
+			`#/c/${store.companyId}/missions`,
+		);
+		expect(panel().querySelector('[data-key="publish"]')).toBeNull();
+		expect(await store.publishLayers(SURFACE)).toBe(false);
+		expect(await store.approveAll(HERO)).toBe(false);
+		expect(client.setSurfaceAutoPublish).not.toHaveBeenCalled();
+		expect(client.approveSessionAll).not.toHaveBeenCalled();
+		expect(client.publishSurface).not.toHaveBeenCalled();
+		done();
+	});
+
 	it("keeps all layers together when the old site had auto-publish on approval", async () => {
 		const { press, panel, client, done } = await sitePanel({ shown: { autoPublish: true } });
 		await press("publish");

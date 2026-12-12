@@ -325,7 +325,7 @@ declare
 	v_da_now timestamptz;
 begin
 	if v_session.review_policy <> 'none' then
-		update public.qorpera_surface_sessions set verification_passed = true where id = p_session_id;
+		update public.qorpera_surface_sessions set verification_passed = true where id = p_session_id returning * into v_session;
 	end if;
 	if v_session.state = 'ready' and v_session.mission_id is null then
 		raise exception 'Direct apply block missing';
@@ -918,6 +918,35 @@ revoke all on function public.qorpera_reply_surface_session(uuid, text, boolean,
 	from public, anon, qorpera_secret_broker;
 grant execute on function public.qorpera_reply_surface_session(uuid, text, boolean, uuid, text)
 	to authenticated, service_role;
+
+do $$
+declare
+	v_target regprocedure;
+begin
+	if exists (
+		select 1 from pg_attribute
+		where attrelid = 'public.qorpera_surface_sessions'::regclass
+			and attname = 'waiting_on_usage_user_id' and not attisdropped
+	) then
+		foreach v_target in array array[
+			'public.qorpera_reply_surface_session(uuid,text,boolean,uuid,text)'::regprocedure,
+			'public.qorpera_native_surface_steer_session(uuid,uuid,text,text,uuid,text)'::regprocedure
+		] loop
+			perform pg_temp.sp1_patch(v_target, array[
+				$old$if v_mode = 'queue' and v_session.state in ('queued', 'running') then$old$,
+				$new$if v_mode = 'queue' and v_session.state in ('queued', 'running')
+		and (v_session.state = 'running' or v_session.waiting_on_usage_user_id is null) then$new$,
+				$old$		pending_steer = false,
+		question = null,$old$,
+				$new$		pending_steer = false,
+		waiting_on_usage_user_id = null,
+		waiting_on_usage_until = null,
+		waiting_on_usage_grace = false,
+		question = null,$new$
+			]);
+		end loop;
+	end if;
+end $$;
 
 drop function public.qorpera_reply_surface_session_with_images(uuid,text,boolean,uuid,jsonb,uuid);
 create function public.qorpera_reply_surface_session_with_images(

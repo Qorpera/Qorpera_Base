@@ -1967,6 +1967,37 @@ describe("AppWorkbenchView", () => {
 		store.dispose();
 	});
 
+	it("keeps mission approvals out of track actions and exposes handoffs only to writers", async () => {
+		const webApp = appSummary();
+		const destination = summary({ id: HOSTED_SITE, title: "Brand", slug: "brand" });
+		const mission = session(["staged"], { id: SESSION, surfaceId: webApp.id, approvalBlock: "mission" });
+		const standalone = session(["staged"], {
+			id: SESSION_2,
+			surfaceId: webApp.id,
+			changes: [change(CHANGES[1], 1, "staged", { sessionId: SESSION_2 })],
+		});
+		const client = fakeClient({
+			listSurfaces: vi.fn(async () => [webApp, destination]),
+			getSurfaceWorkspace: vi.fn(async () => workspace([mission, standalone], { surface: webApp })),
+		});
+		const store = storeWith(client);
+		await store.load();
+		let canWrite = true;
+		const view = await mountApp(store, { canWrite: () => canWrite });
+		expect(view.el.querySelector('[data-act="toggle-combine-track"]')).toBeNull();
+		await openSession(view, SESSION);
+		expect(view.el.querySelector('[data-act="approve-session"]')).toBeNull();
+		expect(q(view, 'a[data-href$="/missions"]').textContent).toBe("Review in Mission Control");
+		press(view, '[data-act="toggle-handoff"]');
+		expect(q<HTMLSelectElement>(view, ".surface-handoff-target").value).toBe("brand");
+		canWrite = false;
+		view.update();
+		expect(view.el.querySelector('[data-act="toggle-handoff"]')).toBeNull();
+		expect(view.el.querySelector('[data-act="discard-track"]')).toBeNull();
+		view.dispose();
+		store.dispose();
+	});
+
 	it("shows checks badges on ready tracks and combines selected tracks for preview or armed approval", async () => {
 		const webApp = appSummary();
 		const trackA = session(["staged"], {

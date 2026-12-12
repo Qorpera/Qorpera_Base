@@ -137,6 +137,28 @@ begin
 		'exploration start returns all variant sessionIds: ' || v_exp::text
 	);
 
+	if to_regprocedure('public.qorpera_surface_hold_for_usage(uuid,jsonb,boolean)') is not null then
+		reset role;
+		perform public.qorpera_surface_hold_for_usage(v_sess, jsonb_build_object('userId', v_owner), true);
+		perform pg_temp.sp1_as(v_owner);
+		set local role authenticated;
+		v_steered := public.qorpera_reply_surface_session(v_sess, 'Check the new total', true, null, 'queue');
+		perform pg_temp.sp1_assert(
+			v_steered ->> 'state' = 'queued' and v_steered -> 'waitingOnUsage' = 'null'::jsonb
+				and not (v_steered ->> 'pendingSteer')::boolean,
+			'a new member turn rechecks the sponsor without inheriting a usage wait'
+		);
+		reset role;
+		perform public.qorpera_surface_hold_for_usage(v_sess, jsonb_build_object('userId', v_owner), true);
+		perform set_config('request.jwt.claims', '{"role":"service_role"}', true);
+		set local role service_role;
+		v_steered := public.qorpera_native_surface_steer_session(v_company, v_sess, 'Check the tax', 'Co-Founder', null, 'interrupt');
+		perform pg_temp.sp1_assert(
+			v_steered -> 'waitingOnUsage' = 'null'::jsonb,
+			'a replacement turn clears the old usage wait'
+		);
+	end if;
+
 	v_claimed := public.qorpera_surface_claim_pending_jobs_for_lane(16, 'sessions');
 	select (elem ->> 'leaseToken')::uuid into strict v_lease
 	from jsonb_array_elements(v_claimed -> 'sessions') elem
@@ -203,7 +225,7 @@ begin
 	v_completed := public.qorpera_surface_complete_session_turn(
 		v_sess, 'ready', 'Final polish complete', null, '{}'::text[], null, v_lease
 	);
-	perform pg_temp.sp1_assert(v_completed ->> 'state' = 'needs_input', 'critic holds work before release');
+	perform pg_temp.sp1_assert(v_completed ->> 'state' = 'needs_input' and v_completed ->> 'approvalBlock' = 'verification', 'critic holds work before release');
 	v_errcode := null;
 	begin
 		perform public.qorpera_native_surface_review_turn(v_binding, v_sess, 'approve', 'Wrong reviewer');
@@ -224,7 +246,7 @@ begin
 	v_review_binding := pg_temp.base_start(v_review_run);
 	set local role service_role;
 	v_completed := public.qorpera_native_surface_review_turn(v_review_binding, v_sess, 'approve', 'Checked the invoice export and checkout.');
-	perform pg_temp.sp1_assert(v_completed ->> 'state' = 'ready', 'bound review releases work');
+	perform pg_temp.sp1_assert(v_completed ->> 'state' = 'ready' and v_completed ->> 'approvalBlock' = 'mission', 'bound review releases work for mission approval');
 	v_errcode := null;
 	begin
 		perform public.qorpera_native_surface_review_turn(v_review_binding, v_sess, 'revise', 'Late review');
