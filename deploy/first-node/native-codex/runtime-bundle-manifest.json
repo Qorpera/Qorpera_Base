@@ -25,7 +25,7 @@
     "wakeAndSilence": "2abbe34868d0cd4935cbb947b9a75632206dd2a559411e2056f8fb149676e4a8",
     "contextComposer": "0887424fa299091daf54a20141bda63131c40da6c3249e65c0400e3eea129d5c",
     "providerBootstrap": "ff235a8d38ce01be29b62fe07665472debf006895a18fe6e9542f047c0559385",
-    "authorization": "c50f31e5ab9eb3785c4aa8203958b2c0444126cffd758d5c9fa08bf45c249722",
+    "authorization": "d57af6a1a36e958a67f857a0dc502d2b88f018c82919db3083b27f12d6e48ea5",
     "inboundSafety": "c9885917f94dc262ce5662de20ef037909627822444e2d3d2ceceb9982ee4c67",
     "outboundSafety": "ad734caa80dec1d81e5e57ecdd45745e7728121ff95a9f4b07c77b93c868b1b9",
     "interactionSurfaces": "119c5d9f7aaf4db79e86d03a08e78f4b717340039616803e09b2e3844c0a6caf",
@@ -134,7 +134,7 @@
     "packages/contracts/src/idle-rule.ts": "b5f4647f6ec1e96ccf38184db45025691118b035733bb095c4a4339af2386f57",
     "packages/contracts/src/index.ts": "53a7435df600cc664385e5fd8b52fa7158668a282006bc46b807493a85b5040b",
     "packages/contracts/src/phone-calls.ts": "eb28a81163c4c984b310d2d4f22fabfa685693a5080d7e5d1ab1794064e45878",
-    "packages/contracts/src/rpc-catalog.generated.ts": "8fb68fd8d3b37ee6504afce5a31dacc7389fddebb9d2f5875bcd6487dae85736",
+    "packages/contracts/src/rpc-catalog.generated.ts": "7f2bd14a8121dd7257cb6a3bb71b14f176c3434656b8bfb6ca2fa37a41bdf892",
     "packages/contracts/src/schema.ts": "e1dd6106e9995485c76a0c9e64ae09a6d1ff8a9704b8cac932c841921b7797fe",
     "packages/contracts/src/surface-chart.ts": "baa2265690a4d5ac4f3b65f6b3b978d7a023d073ce0234baeb88dc81d7cd1b87",
     "packages/contracts/src/surface-colors.ts": "c37717b77a34d3b55986acc35ea791762ee21ea7ace7f9659804e183a92707cd",
@@ -167,7 +167,7 @@
     "packages/runner-orchestrator/src/code-host-requests.ts": "2726e849d108b0852c942e07fd7272b73a51fb45a6d0b8590d216feb4a621da5",
     "packages/runner-orchestrator/src/code-host-restore.ts": "7d2d1dee7109a2a60cdb3e42404d6e448f25f828c61e761938171149bf01fb77",
     "packages/runner-orchestrator/src/code-host-seed.ts": "a94a5fa30ef8b2ffea341774203b82f973881d4963572a8b6858a22f2e1c0469",
-    "packages/runner-orchestrator/src/code-host-sites.ts": "f13523ef95acb217261b52fbbf5d465e6ea2389c4e6d82be7a8a4eb929fb7f32",
+    "packages/runner-orchestrator/src/code-host-sites.ts": "fa62ff5481575a86d63aa4dba33fcdfdb6ee64fc93d3a84a5116b437bbe6f0a7",
     "packages/runner-orchestrator/src/code-host-surfaces.ts": "6a97b13189bd871035d53b8128f77bc912af9edae90e6a74b1988bf0088fb06d",
     "packages/runner-orchestrator/src/code-host-views.ts": "117e0de6dcef50c35d1daf90471170b8f69cd27a320d6103430554a29ded9262",
     "packages/runner-orchestrator/src/code-host.ts": "bcf83a39a9c16bfe640785cd85af15f4da2b89d38da2f75f0c741ddcc6080156",
@@ -255,7 +255,7 @@
     "packages/runner-orchestrator/src/site-blob-upload.ts": "7f1ea7f9d15fb330ce578f784d987514ae035d0f2a0e99c4741afe45cba72c2d",
     "packages/runner-orchestrator/src/surface-change-dispatcher.ts": "a252c05b4276cbfcf8e55039424b5ae1df0a80e4d7cc677853c8695f2b887c06",
     "packages/runner-orchestrator/src/surface-code-host-worker.ts": "d9f13460ddfd9a9802d5f768b4526aff410d00d9f771ae8968678ee3df1d1de1",
-    "packages/runner-orchestrator/src/surface-execution-bridge.ts": "d75d16a58bd69e6c5a299ab7a9d2ff99a888ffb71cf3e1e2d0ae84892282503a",
+    "packages/runner-orchestrator/src/surface-execution-bridge.ts": "8c57b8790f2f9c597e9d3899bd605a64e465e398ab79ef66f57f8ffa537dcd9d",
     "packages/runner-orchestrator/src/surface-preview-build-upload.ts": "777646492508730b081036ee7721583ab0fbd482a6a445dd2c320e5009dd6e15",
     "packages/runner-orchestrator/src/surface-preview-runner.ts": "43a06904a1c3e96eafd0a54a20b85a7913fc4d14f19f689a67ed81594790027a",
     "packages/runner-orchestrator/src/surface-preview-workspace.ts": "5a7d01d7c50fb32fa1ff783706af636c7d8ba9036a3dbbd10f02ccb3ae9fedc8",
@@ -560,7 +560,7 @@
     "packages/runtime/src/native-provider-account.ts": "1bab05c1f06759927ed4696d4310eb17319570d567446043582cd150e94f60d2",
     "packages/runtime/src/native-provider-usage.ts": "25a89a2499aa9a0886534f22c1c4316ac47070e1088e51c2ccdcf57eecc8ceec",
     "packages/runtime/src/systemd-credential.ts": "1d3eb8038a369c58418cbd8248aecf457662cbb3430cc84847235c2222a82478",
-    "scripts/generate-cloud-runtime-bundle.mjs": "e7a5dc14e89c1932a711aac2d5b820557d4c09db1ea1f4e373b0636ecee2b99a",
+    "scripts/generate-cloud-runtime-bundle.mjs": "cbcc47035298aa66ea9db79901b3d8d065533b98f03be9fb8783a169aa631a6c",
     "scripts/native-company-artifact.mjs": "e394bc799104f188769de07cd3be14e6c732a1a672113ea45d349a29d8e0ca63",
     "scripts/package-coding-executor.mjs": "30e89beb2952a28f975c395e34f6306163145dffaceca88161599867d4ed4765",
     "scripts/package-coding-guest-agent.mjs": "246b70a83818d90818e4b8be7410453da67c66093196d455393ed06a8536a19f",
@@ -571,6 +571,6 @@
     "scripts/package-lxd-runner-guest.mjs": "1f8d6b729000a3f41b36702d8997c9a05d6b0a15df68d1ed1c25018389eb45d3",
     "scripts/package-service.mjs": "7918b02ddbabd49b47775518703f0520382572117b27659e399730deeefbe8f8",
     "scripts/runtime-assets-plugin.mjs": "a96ee312ac8a0527dfabef8de39f8b4ab99d20a26f1a9c1beaf519e2fe0ca710",
-    "supabase/migrations": "c50f31e5ab9eb3785c4aa8203958b2c0444126cffd758d5c9fa08bf45c249722"
+    "supabase/migrations": "d57af6a1a36e958a67f857a0dc502d2b88f018c82919db3083b27f12d6e48ea5"
   }
 }
