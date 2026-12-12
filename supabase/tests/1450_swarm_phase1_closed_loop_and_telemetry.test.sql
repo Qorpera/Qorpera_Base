@@ -52,7 +52,9 @@ declare
 	v_owner uuid := '92400000-0000-4000-8000-000000000001';
 	v_binding jsonb := current_setting('qorpera_test.base_binding')::jsonb;
 	v_run_id uuid := (v_binding ->> 'runId')::uuid;
-	v_mission uuid := '14500000-0000-4000-8000-000000000099';
+	v_mission uuid;
+	v_review_run uuid;
+	v_review_binding jsonb;
 	v_surface uuid;
 	v_started jsonb;
 	v_exp jsonb;
@@ -106,6 +108,7 @@ begin
 
 	perform set_config('request.jwt.claims', '{"role":"service_role"}', true);
 	set local role service_role;
+	v_mission := (public.qorpera_native_mission_create(v_company, 'Checkout mission', 'Launch checkout') ->> 'id')::uuid;
 	v_started := public.qorpera_native_surface_start_session(
 		v_company, v_surface, 'Build checkout flow', 'Checkout', 'cofounder', 'Co-Founder',
 		null, null, null, null, true, null, v_mission, v_run_id, 'critic'
@@ -184,7 +187,8 @@ begin
 	);
 	reset role;
 	perform pg_temp.sp1_assert(
-		not exists (select 1 from public.qorpera_surface_escalations where session_id = v_sess and reason = 'verified_ready'),
+		v_completed ->> 'state' = 'failed'
+		and not exists (select 1 from public.qorpera_surface_escalations where session_id = v_sess and reason = 'verified_ready'),
 		'verified_ready wake is gated off before completion-wake bundle activation'
 	);
 
@@ -199,6 +203,35 @@ begin
 	v_completed := public.qorpera_surface_complete_session_turn(
 		v_sess, 'ready', 'Final polish complete', null, '{}'::text[], null, v_lease
 	);
+	perform pg_temp.sp1_assert(v_completed ->> 'state' = 'needs_input', 'critic holds work before release');
+	v_errcode := null;
+	begin
+		perform public.qorpera_native_surface_review_turn(v_binding, v_sess, 'approve', 'Wrong reviewer');
+	exception when others then
+		v_errcode := sqlstate;
+	end;
+	perform pg_temp.sp1_assert(v_errcode = '42501', 'unrelated run cannot approve a pending critique');
+	reset role;
+	perform pg_temp.sp1_assert(
+		not exists (select 1 from public.qorpera_surface_escalations where session_id = v_sess and reason = 'verified_ready'),
+		'verified_ready is held until the critic approves'
+	);
+	perform pg_temp.base_materialize();
+	select w.run_id into strict v_review_run from public.qorpera_surface_escalations e
+	join public.qorpera_wake_occurrences w on e.wake_id = w.id
+	where e.session_id = v_sess and e.reason = 'verification_requested' and e.resolved_at is null;
+	perform pg_temp.sp1_assert(v_review_run is not null, 'review wake materializes as a company run');
+	v_review_binding := pg_temp.base_start(v_review_run);
+	set local role service_role;
+	v_completed := public.qorpera_native_surface_review_turn(v_review_binding, v_sess, 'approve', 'Checked the invoice export and checkout.');
+	perform pg_temp.sp1_assert(v_completed ->> 'state' = 'ready', 'bound review releases work');
+	v_errcode := null;
+	begin
+		perform public.qorpera_native_surface_review_turn(v_review_binding, v_sess, 'revise', 'Late review');
+	exception when others then
+		v_errcode := sqlstate;
+	end;
+	perform pg_temp.sp1_assert(v_errcode = '42501', 'stale review cannot reopen the track');
 	reset role;
 	perform pg_temp.sp1_assert(
 		exists (
@@ -251,6 +284,12 @@ begin
 			v_hb ->> 'state' = 'queued' and (v_hb ->> 'fixNumber')::integer = i,
 			'verification handback attempt ' || i::text || ' queued: ' || v_hb::text
 		);
+		v_claimed := public.qorpera_surface_claim_pending_jobs_for_lane(16, 'sessions');
+		select (elem ->> 'leaseToken')::uuid into strict v_lease
+		from jsonb_array_elements(v_claimed -> 'sessions') elem
+		where (elem ->> 'sessionId')::uuid = v_sess;
+		v_completed := public.qorpera_surface_complete_session_turn(v_sess, 'ready', 'Spacing retry', null, null, null, v_lease);
+		perform pg_temp.sp1_assert(v_completed ->> 'state' = 'needs_input', 'every retry has its own review');
 	end loop;
 	v_hb := public.qorpera_native_surface_request_verification_handback(
 		v_company, v_sess, 'critic', 'Still failing spacing check', null
@@ -264,7 +303,7 @@ begin
 		exists (
 			select 1 from public.qorpera_surface_escalations e
 			where e.session_id = v_sess and e.reason = 'verification_failed'
-		),
+		) and (select state = 'failed' from public.qorpera_surface_sessions where id = v_sess),
 		'capped verification handback escalates verification_failed'
 	);
 

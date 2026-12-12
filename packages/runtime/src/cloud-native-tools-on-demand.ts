@@ -106,7 +106,14 @@ export const CLOUD_DIRECT_TOOLS: Readonly<Record<CloudToolKind, ReadonlySet<stri
 /** Tools a run has only in the situation that needs them, so they are always carried in full: a dynamic routine's owed
  * decision, the node's folder search, the summary tree's zoom, the changes waiting for review, and a Company Computer's
  * tools. */
-const SITUATIONAL = new Set(["decide_routine", "company_search", "zoom", "apply_proposal", "discard_proposal"]);
+const SITUATIONAL = new Set([
+	"decide_routine",
+	"company_search",
+	"zoom",
+	"apply_proposal",
+	"discard_proposal",
+	"verify_surface_session",
+]);
 
 /** Whether a run of this kind carries the tool in full. A connector's tools are a company's own choice (a member
  * connected that app), so they are too. */

@@ -167,6 +167,34 @@ describe("Phase 3 missions, blackboard, cross-surface tools, and sub-worker dept
 		>;
 		expect(parsedDefault.missionId).toBe(missionId);
 		expect(parsedDefault.surfaceSlug).toBe("customer-web");
+		expect(boardTools[0]!.parseArguments({ topic: "handoff", body: "Ready.", surfaceSlug: "other" })).toMatchObject({
+			surfaceSlug: "customer-web",
+		});
+		for (const tool of boardTools) {
+			expect(() => tool.parseArguments({ missionId: randomUUID(), topic: "handoff" })).toThrow("own mission board");
+		}
+
+		const planning = await boundary.invoke("m-5", "qorpera", "manage_mission", {
+			action: "create",
+			title: "Plan",
+			goal: "Map dependencies first",
+		});
+		expect(planning.success).toBe(true);
+		expect(calls.at(-1)?.args.p_tasks).toEqual([]);
+		for (const claimedPaths of [
+			["api", "API"],
+			["ø".repeat(129)],
+			["src/\na"],
+			Array.from({ length: 33 }, (_, i) => String(i)),
+		]) {
+			expect(() =>
+				tools[0]!.parseArguments({
+					action: "add_tasks",
+					missionId,
+					tasks: [{ taskKey: "api", title: "API", prompt: "Build", surfaceSlug: "backend-api", claimedPaths }],
+				}),
+			).toThrow(/claimedPath/);
+		}
 
 		boundary.close();
 	});

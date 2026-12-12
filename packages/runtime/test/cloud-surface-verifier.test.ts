@@ -1,9 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
+import { cloudActionEffect } from "../src/cloud-action-review.ts";
 import type { CloudToolContext } from "../src/cloud-native-tool-boundary.ts";
 import { CloudRuntimeObservability } from "../src/cloud-runtime-observability.ts";
 import {
 	buildSurfaceCriticPrompt,
+	cloudSurfaceReviewTools,
 	createGeminiSurfaceCriticEvaluator,
 	evaluateDeterministicSurfaceChecks,
 	parseSurfaceCriticOutput,
@@ -162,7 +164,7 @@ describe("cloud-surface-verifier", () => {
 		);
 	});
 
-	it("approves cleanly without handback when critic approves or throws", async () => {
+	it("only approves when the critic returns a valid approval", async () => {
 		const inspection = sampleInspection({ reviewPolicy: "critic" });
 		const inspectSurfaceSession = vi.fn().mockResolvedValue(inspection);
 		const requestVerificationHandback = vi.fn();
@@ -178,7 +180,7 @@ describe("cloud-surface-verifier", () => {
 		expect(approved.verdict?.verdict).toBe("approve");
 		expect(requestVerificationHandback).not.toHaveBeenCalled();
 
-		const failOpen = await verifySurfaceSessionCompletion({
+		const unavailable = await verifySurfaceSessionCompletion({
 			sessionId: inspection.sessionId as string,
 			prompt: "Build checkout",
 			reviewPolicy: "critic",
@@ -186,7 +188,15 @@ describe("cloud-surface-verifier", () => {
 			context: toolContext(),
 			critic: vi.fn().mockRejectedValue(new Error("upstream 503")),
 		});
-		expect(failOpen.verdict?.verdict).toBe("approve");
+		expect(unavailable.verdict).toBeNull();
+		const missing = await verifySurfaceSessionCompletion({
+			sessionId: inspection.sessionId,
+			prompt: "Build checkout",
+			reviewPolicy: "critic",
+			port: { inspectSurfaceSession, requestVerificationHandback },
+			context: toolContext(),
+		});
+		expect(missing.verdict).toBeNull();
 		expect(requestVerificationHandback).not.toHaveBeenCalled();
 	});
 
@@ -195,7 +205,14 @@ describe("cloud-surface-verifier", () => {
 			verdict: "revise",
 			feedback: "Missing mobile nav",
 		});
-		expect(parseSurfaceCriticOutput("not json at all").verdict).toBe("approve");
+		for (const invalid of [
+			"not json at all",
+			"{}",
+			'{"verdict":"approve"}',
+			'{"verdict":"maybe","feedback":"fine"}',
+		]) {
+			expect(() => parseSurfaceCriticOutput(invalid)).toThrow();
+		}
 
 		const deterministic = evaluateDeterministicSurfaceChecks({
 			sessionId: randomUUID(),
@@ -232,6 +249,80 @@ describe("cloud-surface-verifier", () => {
 		});
 		expect(prompt).toContain("Add pricing table");
 		expect(prompt).toContain("Staged pricing table");
+	});
+
+	it("scopes independent review to the assigned wake, requires inspection and sends one bound verdict", async () => {
+		const context = toolContext();
+		const inspection = sampleInspection({
+			state: "needs_input",
+			prompt: "Build checkout with invoice export",
+			verificationPending: true,
+		});
+		const call = vi.fn().mockResolvedValueOnce(inspection).mockResolvedValueOnce({ state: "queued", fixNumber: 2 });
+		const onHandback = vi.fn();
+		const source = { kind: "surface-escalation" as const, id: randomUUID(), occurrenceKey: "review" };
+		const binding = {
+			runId: context.runId,
+			jobId: randomUUID(),
+			leaseId: randomUUID(),
+			runnerId: randomUUID(),
+			assignmentId: randomUUID(),
+			credentialCapsuleId: randomUUID(),
+			computeIdentityId: randomUUID(),
+			provider: "openai" as const,
+			nativeHarness: "codex-cli" as const,
+			model: "gpt-6.2-sol",
+		};
+		const options = { binding, control: { call }, onHandback };
+		expect(
+			cloudSurfaceReviewTools({
+				...options,
+				wake: { source, payload: { reason: "verified_ready", surfaceSessionId: inspection.sessionId } },
+			}),
+		).toHaveLength(0);
+		const [tool] = cloudSurfaceReviewTools({
+			...options,
+			wake: { source, payload: { reason: "verification_requested", surfaceSessionId: inspection.sessionId } },
+		});
+		const verdict = tool!.parseArguments({ action: "revise", feedback: "Invoice link missing" });
+		expect(cloudActionEffect(tool!, verdict)).toBe("internal");
+		expect(cloudActionEffect(tool!, tool!.parseArguments({ action: "inspect" }))).toBe("read");
+		expect(() => tool!.parseArguments({ action: "approve", feedback: "ok", sessionId: randomUUID() })).toThrow();
+		expect(() => tool!.parseArguments({ action: "revise", feedback: "€".repeat(1400) })).toThrow();
+		await expect(tool!.execute(verdict, context)).rejects.toThrow(/inspect/);
+		expect((await tool!.execute(tool!.parseArguments({ action: "inspect" }), context)).value).toContain(
+			"Build checkout with invoice export",
+		);
+		await tool!.execute(verdict, context);
+		expect(call).toHaveBeenLastCalledWith(
+			"qorpera_native_surface_review_turn",
+			{
+				p_binding: binding,
+				p_session_id: inspection.sessionId,
+				p_verdict: "revise",
+				p_feedback: "Invoice link missing",
+			},
+			context.signal,
+		);
+		expect(onHandback).toHaveBeenCalledWith(
+			expect.objectContaining({ fixNumber: 2, feedback: "Invoice link missing" }),
+		);
+		await expect(tool!.execute(verdict, context)).rejects.toThrow(/no longer active/);
+		expect(call).toHaveBeenCalledTimes(2);
+	});
+
+	it("does not convert an HTTP failure into approval", async () => {
+		const evaluator = createGeminiSurfaceCriticEvaluator({
+			apiKey: "test-key",
+			fetch: vi.fn().mockResolvedValue({ ok: false, status: 503 }),
+		});
+		await expect(
+			evaluator({
+				prompt: "Fix the link",
+				inspection: { ...sampleInspection(), reviewPolicy: "critic" },
+				signal: toolContext().signal,
+			}),
+		).rejects.toThrow("HTTP 503");
 	});
 
 	it("calls Gemini generateContent for critic evaluation", async () => {

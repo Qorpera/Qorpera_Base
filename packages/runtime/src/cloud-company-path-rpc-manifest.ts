@@ -136,6 +136,7 @@ export const CLOUD_COMPANY_PATH_RPC_MANIFEST = {
 	qorpera_native_surface_inspect_session: STANDARD,
 	qorpera_native_surface_cancel_session_turn: STANDARD,
 	qorpera_native_surface_request_verification_handback: STANDARD,
+	qorpera_native_surface_review_turn: STANDARD,
 	qorpera_native_surface_manage_automation: STANDARD,
 	qorpera_native_surface_record_change: STANDARD,
 	qorpera_native_surface_upsert_artifact: STANDARD,

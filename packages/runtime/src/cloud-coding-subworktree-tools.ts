@@ -25,7 +25,7 @@ export const CODING_SUBWORKTREE_SCHEMA = "qorpera.coding-subworktree/v1";
 
 const OPERATION_KEY = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,191}$/;
 const SLOT_NAME = /^[a-z0-9][a-z0-9_-]{0,31}$/;
-const GIT_REF = /^[A-Za-z0-9._/@^~-]{1,128}$/;
+const GIT_REF = /^(?!-)[A-Za-z0-9._/@^~-]{1,128}$/;
 const PAYLOAD_PREFIX = "QORPERA_SUBWORKTREE:";
 const DEFAULT_TIMEOUT_MS = 30_000;
 const DEFAULT_POLL_MS = 100;
@@ -55,14 +55,14 @@ export function buildSubworktreeCreateScript(workerId: string, name: string, bas
 		'const cp=require("node:child_process"),fs=require("node:fs");',
 		'const git=(args,cwd)=>cp.spawnSync("git",args,{cwd,maxBuffer:16*1024*1024,encoding:"utf8"});',
 		`const root=${JSON.stringify(root)},dir=${JSON.stringify(dir)},meta=${JSON.stringify(metaFile)},ref=${JSON.stringify(ref)},name=${JSON.stringify(name)};`,
-		'const r=git(["rev-parse","--verify",ref+"^{commit}"]);',
+		'const r=git(["rev-parse","--verify","--end-of-options",ref+"^{commit}"]);',
 		'if(r.status!==0){process.stdout.write("QORPERA_SUBWORKTREE:"+JSON.stringify({ok:false,error:"INVALID_BASE_REF",detail:(r.stderr||"").trim().slice(0,300)})+"\\n");process.exit(0);}',
 		"const baseSha=r.stdout.trim();",
 		"fs.mkdirSync(root,{recursive:true});",
-		'if(fs.existsSync(dir)){git(["worktree","remove","--force",dir]);fs.rmSync(dir,{recursive:true,force:true});git(["worktree","prune"]);}',
+		'if(fs.existsSync(dir)||fs.existsSync(meta)){process.stdout.write("QORPERA_SUBWORKTREE:"+JSON.stringify({ok:false,error:"SUBWORKTREE_EXISTS",detail:"Choose a new name or inspect and clean up this worktree first."})+"\\n");process.exit(0);}',
 		'const add=git(["worktree","add","--detach",dir,baseSha]);',
 		'if(add.status!==0){process.stdout.write("QORPERA_SUBWORKTREE:"+JSON.stringify({ok:false,error:"WORKTREE_ADD_FAILED",detail:(add.stderr||"").trim().slice(0,400)})+"\\n");process.exit(0);}',
-		'fs.writeFileSync(meta,baseSha+"\\n","utf8");',
+		'fs.writeFileSync(meta,baseSha+"\\n",{flag:"wx"});',
 		'process.stdout.write("QORPERA_SUBWORKTREE:"+JSON.stringify({ok:true,action:"create",name,path:dir,baseSha})+"\\n");',
 	].join("");
 }
@@ -76,7 +76,8 @@ export function buildSubworktreeDiffScript(workerId: string, name: string, inclu
 		'const git=(args,cwd)=>cp.spawnSync("git",args,{cwd,maxBuffer:16*1024*1024,encoding:"utf8"});',
 		`const dir=${JSON.stringify(dir)},meta=${JSON.stringify(metaFile)},name=${JSON.stringify(name)},inc=${includePatch ? "true" : "false"},maxP=${MAX_PATCH_BYTES};`,
 		'if(!fs.existsSync(dir)){process.stdout.write("QORPERA_SUBWORKTREE:"+JSON.stringify({ok:false,error:"SUBWORKTREE_NOT_FOUND"})+"\\n");process.exit(0);}',
-		'const baseSha=fs.existsSync(meta)?fs.readFileSync(meta,"utf8").trim():git(["rev-parse","HEAD"]).stdout.trim();',
+		'const baseSha=fs.existsSync(meta)?fs.readFileSync(meta,"utf8").trim():"";',
+		'if(!/^[a-f0-9]{40,64}$/.test(baseSha)){process.stdout.write("QORPERA_SUBWORKTREE:"+JSON.stringify({ok:false,error:"SUBWORKTREE_BASE_MISSING"})+"\\n");process.exit(0);}',
 		'const headSha=git(["rev-parse","HEAD"],dir).stdout.trim();',
 		'const st=git(["status","--porcelain"],dir).stdout.split(/\\r?\\n/).filter(Boolean).slice(0,100);',
 		'const df=git(["diff","--name-status",baseSha],dir).stdout.split(/\\r?\\n/).filter(Boolean).slice(0,200);',
@@ -100,18 +101,25 @@ export function buildSubworktreeMergeScript(
 		'const git=(args,cwd)=>cp.spawnSync("git",args,{cwd,maxBuffer:16*1024*1024,encoding:"utf8"});',
 		`const dir=${JSON.stringify(dir)},meta=${JSON.stringify(metaFile)},name=${JSON.stringify(name)},msg=${JSON.stringify(commitMessage)},doCommit=${commitParent ? "true" : "false"};`,
 		'if(!fs.existsSync(dir)){process.stdout.write("QORPERA_SUBWORKTREE:"+JSON.stringify({ok:false,error:"SUBWORKTREE_NOT_FOUND"})+"\\n");process.exit(0);}',
-		'const baseSha=fs.existsSync(meta)?fs.readFileSync(meta,"utf8").trim():git(["rev-parse","HEAD"]).stdout.trim();',
-		'const dirty=git(["status","--porcelain"],dir).stdout.trim();',
-		'if(dirty){git(["add","-A"],dir);const c=git(["commit","--no-gpg-sign","-m",msg],dir);if(c.status!==0){process.stdout.write("QORPERA_SUBWORKTREE:"+JSON.stringify({ok:false,error:"SUBWORKTREE_COMMIT_FAILED",detail:(c.stderr||c.stdout||"").trim().slice(0,400)})+"\\n");process.exit(0);}}',
-		'const subHead=git(["rev-parse","HEAD"],dir).stdout.trim();',
+		'const fail=(error,r)=>{process.stdout.write("QORPERA_SUBWORKTREE:"+JSON.stringify({ok:false,error,detail:(r?.stderr||r?.stdout||"").trim().slice(0,400)})+"\\n");process.exit(0);};',
+		'const checked=(args,cwd,code="SUBWORKTREE_GIT_FAILED")=>{const r=git(args,cwd);if(r.status!==0)fail(code,r);return r.stdout;};',
+		'const baseSha=fs.existsSync(meta)?fs.readFileSync(meta,"utf8").trim():"";',
+		'if(!/^[a-f0-9]{40,64}$/.test(baseSha))fail("SUBWORKTREE_BASE_MISSING");',
+		'if(checked(["status","--porcelain","--untracked-files=no"]).trim())fail("PARENT_HAS_CHANGES");',
+		'const parent=checked(["rev-parse","HEAD"]).trim();',
+		'if(checked(["status","--porcelain"],dir).trim()){checked(["add","--all","--",":/"],dir);checked(["commit","--no-gpg-sign","-m",msg],dir,"SUBWORKTREE_COMMIT_FAILED");}',
+		'const subHead=checked(["rev-parse","HEAD"],dir).trim();',
 		'if(subHead===baseSha){process.stdout.write("QORPERA_SUBWORKTREE:"+JSON.stringify({ok:true,action:"merge",status:"no_changes",name,baseSha,subHeadSha:subHead,mergedFiles:[],conflictedPaths:[]})+"\\n");process.exit(0);}',
-		'const m=git(["merge","--squash",subHead]);',
-		"if(m.status!==0){",
-		'const cf=git(["diff","--name-only","--diff-filter=U"]).stdout.split(/\\r?\\n/).filter(Boolean).slice(0,50);',
-		'git(["reset","--merge"]);',
+		'const m=git(["merge-tree","--write-tree","-z","--name-only","--no-messages",parent,subHead]);',
+		"if(m.status===1){",
+		'const cf=m.stdout.split("\\0").slice(1).filter(Boolean).slice(0,50);',
 		'process.stdout.write("QORPERA_SUBWORKTREE:"+JSON.stringify({ok:true,action:"merge",status:"conflicted",name,baseSha,subHeadSha:subHead,mergedFiles:[],conflictedPaths:cf,detail:(m.stderr||m.stdout||"").trim().slice(0,400)})+"\\n");process.exit(0);}',
-		'const staged=git(["diff","--cached","--name-only"]).stdout.split(/\\r?\\n/).filter(Boolean).slice(0,200);',
-		'let committedSha=null;if(doCommit&&staged.length>0){const pc=git(["commit","--no-gpg-sign","-m",msg]);if(pc.status===0){committedSha=git(["rev-parse","HEAD"]).stdout.trim();}}',
+		'if(m.status!==0)fail("SUBWORKTREE_MERGE_FAILED",m);',
+		'const tree=m.stdout.split("\\0")[0].trim();',
+		'if(checked(["rev-parse","HEAD"]).trim()!==parent||checked(["status","--porcelain","--untracked-files=no"]).trim())fail("PARENT_HAS_CHANGES");',
+		'const staged=checked(["diff","--name-only","-z",parent,tree]).split("\\0").filter(Boolean).slice(0,200);',
+		'checked(["read-tree","-m","-u",parent,tree],undefined,"PARENT_UPDATE_FAILED");',
+		'let committedSha=null;if(doCommit&&staged.length>0){checked(["commit","--no-gpg-sign","-m",msg],undefined,"PARENT_COMMIT_FAILED");committedSha=checked(["rev-parse","HEAD"]).trim();}',
 		'process.stdout.write("QORPERA_SUBWORKTREE:"+JSON.stringify({ok:true,action:"merge",status:"merged",name,baseSha,subHeadSha:subHead,mergedFiles:staged,conflictedPaths:[],committedSha})+"\\n");',
 	].join("");
 }
@@ -124,8 +132,8 @@ export function buildSubworktreeCleanupScript(workerId: string, name: string): s
 		'const cp=require("node:child_process"),fs=require("node:fs");',
 		'const git=(args)=>cp.spawnSync("git",args,{maxBuffer:8*1024*1024,encoding:"utf8"});',
 		`const dir=${JSON.stringify(dir)},meta=${JSON.stringify(metaFile)},name=${JSON.stringify(name)};`,
-		'const existed=fs.existsSync(dir);if(existed){git(["worktree","remove","--force",dir]);fs.rmSync(dir,{recursive:true,force:true});}',
-		'git(["worktree","prune"]);fs.rmSync(meta,{force:true});',
+		'const existed=fs.existsSync(dir);if(existed&&(!fs.existsSync(meta)||git(["worktree","remove","--force",dir]).status!==0)){process.stdout.write("QORPERA_SUBWORKTREE:"+JSON.stringify({ok:false,error:"SUBWORKTREE_REMOVE_FAILED"})+"\\n");process.exit(0);}',
+		"fs.rmSync(meta,{force:true});",
 		'process.stdout.write("QORPERA_SUBWORKTREE:"+JSON.stringify({ok:true,action:"cleanup",name,path:dir,removed:existed})+"\\n");',
 	].join("");
 }
@@ -192,7 +200,11 @@ async function runSubworktreeCommand(options: {
 				opReceipt.signal,
 			);
 			const parsed = parseCloudCodingCommandReceipt(raw);
-			if (parsed.workerId !== scope.workerId || parsed.commandId !== opReceipt.receiptId) {
+			if (
+				parsed.workerId !== scope.workerId ||
+				parsed.commandId !== opReceipt.receiptId ||
+				parsed.inputSha256 !== opReceipt.inputSha256
+			) {
 				throw new Error("Coding subworktree command result differs");
 			}
 			return { content: { kind: "text", value: cloudToolJsonText(parsed) } };
@@ -204,6 +216,14 @@ async function runSubworktreeCommand(options: {
 		throw new Error("Coding subworktree command did not return text receipt");
 	}
 	let receipt: CloudCodingCommandReceipt = parseCloudCodingCommandReceipt(JSON.parse(started.value));
+	const { commandId, inputSha256 } = receipt;
+	function readReceipt(raw: unknown): CloudCodingCommandReceipt {
+		const page = parseCloudCodingCommandReceipt(raw);
+		if (page.workerId !== scope.workerId || page.commandId !== commandId || page.inputSha256 !== inputSha256) {
+			throw new Error("Coding subworktree command result differs");
+		}
+		return page;
+	}
 	let collected = receipt.output ?? "";
 	let nextOffset = receipt.log.nextOffset;
 	let pollDelay = options.pollMs ?? DEFAULT_POLL_MS;
@@ -226,13 +246,17 @@ async function runSubworktreeCommand(options: {
 					),
 				context.signal,
 			);
-			receipt = parseCloudCodingCommandReceipt(raw);
+			receipt = readReceipt(raw);
 			if (receipt.output && Buffer.byteLength(collected) < MAX_OUTPUT_BYTES) {
 				collected += receipt.output;
 			}
 			nextOffset = receipt.log.nextOffset;
 		}
+		if (receipt.state !== "succeeded") {
+			throw new CloudToolRefusal(`Sub-worktree command did not finish successfully: ${receipt.state}`);
+		}
 		while (nextOffset < receipt.log.totalBytes && Buffer.byteLength(collected) < MAX_OUTPUT_BYTES) {
+			await checkAuthority(context);
 			const raw = await cloudToolRequest(
 				(reqSignal) =>
 					gateway.read(
@@ -246,13 +270,13 @@ async function runSubworktreeCommand(options: {
 					),
 				context.signal,
 			);
-			receipt = parseCloudCodingCommandReceipt(raw);
+			receipt = readReceipt(raw);
 			if (receipt.output) collected += receipt.output;
 			if (receipt.log.nextOffset <= nextOffset) break;
 			nextOffset = receipt.log.nextOffset;
 		}
 	} catch (error) {
-		if (context.signal.aborted && receipt.state === "running") {
+		if (receipt.state === "running") {
 			const ac = new AbortController();
 			const timer = setTimeout(() => ac.abort(), CANCEL_ON_ABORT_MS);
 			timer.unref?.();
@@ -265,7 +289,7 @@ async function runSubworktreeCommand(options: {
 	if (!decoded) {
 		throw new CloudToolRefusal(`Sub-worktree ${action} did not produce a structured result.`);
 	}
-	if (decoded.ok === false) {
+	if (decoded.ok !== true) {
 		const code = typeof decoded.error === "string" ? decoded.error : "SUBWORKTREE_FAILED";
 		const detail = typeof decoded.detail === "string" && decoded.detail ? `: ${decoded.detail}` : "";
 		throw new CloudToolRefusal(`${code}${detail}`);

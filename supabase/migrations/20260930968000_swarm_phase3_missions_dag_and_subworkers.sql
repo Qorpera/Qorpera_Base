@@ -82,8 +82,19 @@ create table public.qorpera_missions (
 	ship_summary jsonb,
 	created_at timestamptz not null default clock_timestamp(),
 	updated_at timestamptz not null default clock_timestamp(),
-	completed_at timestamptz
+	completed_at timestamptz,
+	ship_requested_by uuid,
+	ship_error text,
+	unique (profile_id, id),
+	foreign key (profile_id, owner_agent_id) references public.qorpera_profile_staff(profile_id, staff_agent_id)
+		on delete set null (owner_agent_id)
 );
+alter table public.qorpera_surface_sessions
+	add constraint qorpera_surface_session_mission_fk foreign key (profile_id, mission_id)
+		references public.qorpera_missions(profile_id, id) on delete set null (mission_id);
+
+create constraint trigger qorpera_live_hint after insert or update or delete on public.qorpera_missions
+	deferrable initially deferred for each row execute function public.qorpera_live_hint_internal('surfaces');
 alter table public.qorpera_missions enable row level security;
 revoke all on public.qorpera_missions from public, anon, authenticated, service_role, qorpera_secret_broker;
 
@@ -92,7 +103,8 @@ create index qorpera_missions_profile_status_idx
 
 create table public.qorpera_swarm_tasks (
 	id uuid primary key default gen_random_uuid(),
-	mission_id uuid not null references public.qorpera_missions(id) on delete cascade,
+	mission_id uuid not null,
+	foreign key (profile_id, mission_id) references public.qorpera_missions(profile_id, id) on delete cascade,
 	profile_id uuid not null references public.qorpera_profiles(id) on delete cascade,
 	task_key text not null check (task_key ~ '^[a-z0-9][a-z0-9._-]{0,63}$'),
 	surface_id uuid not null references public.qorpera_surfaces(id) on delete cascade,
@@ -103,10 +115,13 @@ create table public.qorpera_swarm_tasks (
 		check (public.qorpera_code_claimed_paths_valid(claimed_paths)),
 	depends_on text[] not null default '{}'::text[],
 	review_policy text not null default 'checks_only'
-		check (review_policy in ('none', 'checks_only', 'critic', 'visual_qa')),
+		check (review_policy in ('none', 'checks_only', 'critic')),
 	status text not null default 'pending'
 		check (status in ('pending', 'queued', 'running', 'ready', 'blocked', 'completed', 'failed', 'cancelled')),
 	output_summary text,
+	ship_order integer,
+	approved_change_ids uuid[],
+	approval_fingerprint text,
 	created_at timestamptz not null default clock_timestamp(),
 	updated_at timestamptz not null default clock_timestamp(),
 	unique (mission_id, task_key)
@@ -117,27 +132,22 @@ revoke all on public.qorpera_swarm_tasks from public, anon, authenticated, servi
 create index qorpera_swarm_tasks_mission_idx
 	on public.qorpera_swarm_tasks(mission_id, created_at asc);
 
-create index qorpera_swarm_tasks_session_idx
+create unique index qorpera_swarm_tasks_session_idx
 	on public.qorpera_swarm_tasks(surface_session_id)
 	where surface_session_id is not null;
 
 create function public.qorpera_mission_has_cycle(p_mission_id uuid)
 returns boolean
 language sql stable security definer set search_path = '' as $$
-	with recursive walk(task_key, path, is_cycle) as (
-		select t.task_key, array[t.task_key], false
-		from public.qorpera_swarm_tasks t
-		where t.mission_id = p_mission_id
-		union all
-		select dep.dep_key, w.path || dep.dep_key, dep.dep_key = any(w.path)
-		from walk w
-		join public.qorpera_swarm_tasks t
-			on t.mission_id = p_mission_id and t.task_key = w.task_key
-		cross join lateral unnest(t.depends_on) as dep(dep_key)
-		where not w.is_cycle
-			and array_length(w.path, 1) < 65
+	with recursive edges as (
+		select task_key, unnest(depends_on) as dep_key
+		from public.qorpera_swarm_tasks where mission_id = p_mission_id
+	), reachable(src, dst) as (
+		select * from edges
+		union
+		select r.src, e.dep_key from reachable r join edges e on e.task_key = r.dst
 	)
-	select exists (select 1 from walk where is_cycle)
+	select exists (select 1 from reachable where src = dst)
 $$;
 revoke all on function public.qorpera_mission_has_cycle(uuid)
 	from public, anon, authenticated, service_role, qorpera_secret_broker;
@@ -156,6 +166,7 @@ language sql stable security definer set search_path = '' as $$
 		'contractsPath', p_mission.contracts_path,
 		'boardNotes', coalesce(p_mission.board_notes, '[]'::jsonb),
 		'shipSummary', p_mission.ship_summary,
+		'shipError', p_mission.ship_error,
 		'createdAt', p_mission.created_at,
 		'updatedAt', p_mission.updated_at,
 		'completedAt', p_mission.completed_at,
@@ -213,9 +224,9 @@ declare
 	v_dispatched integer := 0;
 	v_total integer := 0;
 	v_ready_or_done integer := 0;
-	v_completed integer := 0;
+	v_reviewing boolean;
 	v_failed integer := 0;
-	v_active integer := 0;
+
 	v_next_status text;
 begin
 	select * into v_mission from public.qorpera_missions where id = p_mission_id for update;
@@ -251,7 +262,8 @@ begin
 			null,
 			null,
 			true,
-			v_mission.owner_agent_id,
+			(select staff_agent_id from public.qorpera_profile_staff where profile_id = v_mission.profile_id
+				and staff_agent_id = v_mission.owner_agent_id and employment_status = 'active'),
 			v_mission.id,
 			null,
 			v_task.review_policy,
@@ -267,35 +279,25 @@ begin
 		v_dispatched := v_dispatched + 1;
 	end loop;
 
-	select
-		count(*) filter (where status <> 'cancelled'),
-		count(*) filter (where status in ('ready', 'completed')),
-		count(*) filter (where status = 'completed'),
-		count(*) filter (where status = 'failed'),
-		count(*) filter (where status in ('pending', 'queued', 'running', 'blocked'))
-	into v_total, v_ready_or_done, v_completed, v_failed, v_active
-	from public.qorpera_swarm_tasks
-	where mission_id = p_mission_id;
+	select count(*),
+		count(*) filter (where t.status in ('ready', 'completed')),
+		count(*) filter (where t.status in ('failed', 'cancelled')),
+		bool_or(s.verification_request_id is not null)
+	into v_total, v_ready_or_done, v_failed, v_reviewing
+	from public.qorpera_swarm_tasks t
+	left join public.qorpera_surface_sessions s on s.id = t.surface_session_id
+	where t.mission_id = p_mission_id;
 
-	if v_total > 0 then
-		if v_completed = v_total then
-			v_next_status := 'completed';
-		elsif v_ready_or_done = v_total then
-			v_next_status := 'ready';
-		elsif v_failed > 0 and v_active = 0 then
-			v_next_status := 'failed';
-		else
-			v_next_status := 'active';
-		end if;
-		if v_mission.status is distinct from v_next_status then
-			update public.qorpera_missions
-			set
-				status = v_next_status,
-				completed_at = case when v_next_status = 'completed' then coalesce(completed_at, clock_timestamp()) else completed_at end,
-				updated_at = clock_timestamp()
-			where id = p_mission_id;
-		end if;
-	end if;
+	v_next_status := case
+		when v_total = 0 then 'planning'
+		when v_failed > 0 then 'failed'
+		when v_ready_or_done = v_total then 'ready'
+		when v_reviewing then 'verifying'
+		else 'active'
+	end;
+	update public.qorpera_missions
+	set status = v_next_status, ship_error = null, updated_at = clock_timestamp()
+	where id = p_mission_id;
 
 	return v_dispatched;
 end $$;
@@ -312,58 +314,68 @@ declare
 	v_task public.qorpera_swarm_tasks%rowtype;
 	v_task_status text;
 begin
-	if p_session.id is null then
+	if p_session.mission_id is null or not exists (
+		select 1 from public.qorpera_swarm_tasks where surface_session_id = p_session.id
+	) then
 		return;
 	end if;
-	select * into v_task
-	from public.qorpera_swarm_tasks
-	where surface_session_id = p_session.id
-	for update;
-	if v_task.id is null or v_task.status = 'cancelled' then
-		return;
-	end if;
-
+	perform 1 from public.qorpera_missions
+	where id = p_session.mission_id and status not in ('shipping', 'cancelled', 'completed') for update;
+	if not found then return; end if;
+	select * into strict v_task from public.qorpera_swarm_tasks
+	where surface_session_id = p_session.id for update;
 	v_task_status := case p_session.state
 		when 'ready' then 'ready'
-		when 'completed' then 'completed'
+		when 'completed' then 'ready'
 		when 'needs_input' then 'blocked'
 		when 'failed' then 'failed'
 		when 'discarded' then 'cancelled'
 		when 'running' then 'running'
 		when 'queued' then 'queued'
-		else v_task.status
+		else 'blocked'
 	end;
-
 	update public.qorpera_swarm_tasks
-	set
-		status = v_task_status,
-		output_summary = coalesce(nullif(left(btrim(coalesce(p_summary, '')), 4000), ''), output_summary),
+	set status = v_task_status,
+		output_summary = case when v_task_status = 'ready' then nullif(left(btrim(p_summary), 4000), '') end,
 		updated_at = clock_timestamp()
 	where id = v_task.id;
-
 	perform public.qorpera_mission_dispatch_ready_tasks(v_task.mission_id);
 end $$;
 revoke all on function public.qorpera_mission_sync_session_turn(public.qorpera_surface_sessions, text)
 	from public, anon, authenticated, service_role, qorpera_secret_broker;
 
+create function public.qorpera_mission_track_session()
+returns trigger language plpgsql security definer set search_path = '' as $$
+begin
+	if new.state in ('queued','running','discarded') and exists (
+		select 1 from public.qorpera_missions m join public.qorpera_swarm_tasks t on t.mission_id = m.id
+		where m.id = new.mission_id and t.surface_session_id = new.id and m.status = 'shipping'
+	) then
+		raise exception 'Wait for mission shipping before changing this track' using errcode = '55000';
+	end if;
+	if new.state not in ('ready', 'completed') then
+		perform public.qorpera_mission_sync_session_turn(new);
+	elsif old.state in ('queued', 'running') and new.state = 'ready' and new.lease_token is null then
+		perform 1 from public.qorpera_missions where id = new.mission_id
+			and status not in ('shipping', 'cancelled', 'completed') for update;
+		if found then
+			update public.qorpera_swarm_tasks set status = 'blocked', updated_at = clock_timestamp()
+			where surface_session_id = new.id and status in ('queued', 'running');
+		end if;
+	end if;
+	return new;
+end $$;
+revoke all on function public.qorpera_mission_track_session()
+	from public, anon, authenticated, service_role, qorpera_secret_broker;
+create trigger qorpera_mission_track_session after update of state on public.qorpera_surface_sessions
+	for each row when (new.mission_id is not null and old.state is distinct from new.state)
+	execute function public.qorpera_mission_track_session();
+
 select pg_temp.sp3_patch(
-	'public.qorpera_surface_complete_session_turn(uuid,text,text,jsonb,text[],text,uuid)'::regprocedure,
+	'public.qorpera_surface_finish_verified_session(public.qorpera_surface_sessions,text)'::regprocedure,
 	array[
-$old$				),
-				null
-			);
-		end if;
-	end if;
-
-	return public.qorpera_surface_session_json(v_session);$old$,
-$new$				),
-				null
-			);
-		end if;
-	end if;
-
-	perform public.qorpera_mission_sync_session_turn(v_session, p_reply_text);
-
+$old$	return public.qorpera_surface_session_json(v_session);$old$,
+$new$	perform public.qorpera_mission_sync_session_turn(v_session, p_reply_text);
 	return public.qorpera_surface_session_json(v_session);$new$
 	]
 );
@@ -393,8 +405,8 @@ begin
 	if jsonb_typeof(p_tasks) <> 'array' then
 		raise exception 'Mission tasks must be a JSON array' using errcode = '22023';
 	end if;
-	if jsonb_array_length(p_tasks) > 32 then
-		raise exception 'A mission accepts at most 32 tasks per call' using errcode = '22023';
+	if jsonb_array_length(p_tasks) + (select count(*) from public.qorpera_swarm_tasks where mission_id = p_mission_id) > 32 then
+		raise exception 'A mission accepts at most 32 tasks' using errcode = '22023';
 	end if;
 
 	for v_item in select value from jsonb_array_elements(p_tasks)
@@ -434,7 +446,16 @@ begin
 			raise exception 'Active target surface not found for task %', v_key using errcode = 'P0002';
 		end if;
 
-		if v_item ? 'claimedPaths' and jsonb_typeof(v_item -> 'claimedPaths') = 'array' then
+		if jsonb_typeof(v_item -> 'claimedPaths') <> 'array' or jsonb_typeof(v_item -> 'dependsOn') <> 'array' then
+			raise exception 'claimedPaths and dependsOn must be arrays' using errcode = '22023';
+		end if;
+		if exists (
+			select 1 from jsonb_array_elements(coalesce(v_item -> 'claimedPaths', '[]') || coalesce(v_item -> 'dependsOn', '[]')) value
+			where jsonb_typeof(value) <> 'string' or btrim(value #>> '{}') = ''
+		) then
+			raise exception 'Paths and dependencies must be nonempty strings' using errcode = '22023';
+		end if;
+		if v_item ? 'claimedPaths' then
 			select coalesce(array_agg(value), '{}'::text[]) into v_claimed
 			from jsonb_array_elements_text(v_item -> 'claimedPaths');
 		else
@@ -444,7 +465,7 @@ begin
 			raise exception 'Invalid claimedPaths on task %', v_key using errcode = '22023';
 		end if;
 
-		if v_item ? 'dependsOn' and jsonb_typeof(v_item -> 'dependsOn') = 'array' then
+		if v_item ? 'dependsOn' then
 			select coalesce(array_agg(distinct lower(btrim(value))), '{}'::text[]) into v_deps
 			from jsonb_array_elements_text(v_item -> 'dependsOn')
 			where btrim(value) <> '';
@@ -456,7 +477,7 @@ begin
 		end if;
 
 		v_policy := coalesce(nullif(lower(btrim(coalesce(v_item ->> 'reviewPolicy', ''))), ''), 'checks_only');
-		if v_policy not in ('none', 'checks_only', 'critic', 'visual_qa') then
+		if v_policy not in ('none', 'checks_only', 'critic') then
 			raise exception 'Invalid reviewPolicy on task %', v_key using errcode = '22023';
 		end if;
 
@@ -740,6 +761,15 @@ begin
 		raise exception 'Mission not found' using errcode = 'P0002';
 	end if;
 
+	if v_mission.status in ('cancelled', 'completed') then
+		return public.qorpera_mission_json(v_mission);
+	end if;
+	if v_mission.status = 'shipping' then
+		raise exception 'Cannot cancel a mission while shipping' using errcode = '55000';
+	end if;
+	update public.qorpera_missions set status = 'cancelled' where id = p_mission_id;
+	update public.qorpera_surface_sessions set state = 'failed', current_activity = null, updated_at = clock_timestamp()
+	where mission_id = p_mission_id and verification_request_id is not null;
 	for v_session_id in
 		select t.surface_session_id
 		from public.qorpera_swarm_tasks t
@@ -801,7 +831,13 @@ begin
 		raise exception 'Target surface not found' using errcode = 'P0002';
 	end if;
 
-	v_title := coalesce(nullif(btrim(coalesce(p_title, '')), ''), 'From ' || v_source.title || ': ' || left(btrim(coalesce(p_prompt, '')), 64));
+	v_title := left(coalesce(nullif(btrim(p_title), ''), 'From ' || v_source.title || ': ' || left(btrim(p_prompt), 64)), 160);
+	if p_mission_id is not null and not exists (
+		select 1 from public.qorpera_missions where id = p_mission_id and profile_id = p_profile_id
+			and status not in ('completed', 'shipping', 'cancelled')
+	) then
+		raise exception 'Open mission not found' using errcode = 'P0002';
+	end if;
 
 	v_result := public.qorpera_service_start_surface_session(
 		p_profile_id,
@@ -809,7 +845,7 @@ begin
 		p_prompt,
 		v_title,
 		'cross_surface',
-		'From ' || v_source.title,
+		left('From ' || v_source.title, 160),
 		null,
 		null,
 		null,
@@ -941,97 +977,252 @@ revoke all on function public.qorpera_cancel_mission(uuid)
 	from public, anon, service_role, qorpera_secret_broker;
 grant execute on function public.qorpera_cancel_mission(uuid) to authenticated;
 
+do $$
+declare
+	v_body text;
+begin
+	select prosrc into strict v_body from pg_proc where oid = 'public.qorpera_ship_surface_track(uuid,boolean)'::regprocedure;
+	if strpos(v_body, 'v_user_id := public.qorpera_assert_surface_member(v_session.profile_id, true);') = 0 then
+		raise exception '20260930968000 track ship authorization changed';
+	end if;
+	v_body := replace(v_body, 'v_user_id := public.qorpera_assert_surface_member(v_session.profile_id, true);',
+		$guard$if p_approved_by is null then
+		v_user_id := public.qorpera_assert_surface_member(v_session.profile_id, true);
+	else
+		perform public.qorpera_assert_surfaces_enabled();
+		select user_id into v_user_id from public.qorpera_profile_members
+		where user_id = p_approved_by and profile_id = v_session.profile_id and role <> 'viewer';
+		if v_user_id is null then
+			raise exception 'Approver is no longer an editor' using errcode = '42501';
+		end if;
+	end if;$guard$);
+	execute format('create function public.qorpera_apply_surface_track(p_session_id uuid, p_publish boolean, p_approved_by uuid)
+		returns jsonb language plpgsql security definer set search_path = '''' as %L', v_body);
+end $$;
+revoke all on function public.qorpera_apply_surface_track(uuid, boolean, uuid)
+	from public, anon, authenticated, service_role, qorpera_secret_broker;
+
+create or replace function public.qorpera_ship_surface_track(p_session_id uuid, p_publish boolean default false)
+returns jsonb language plpgsql security definer set search_path = '' as $$
+begin
+	return public.qorpera_apply_surface_track(p_session_id, p_publish, null);
+end $$;
+
+create function public.qorpera_surface_guard_track_approval()
+returns trigger language plpgsql security definer set search_path = '' as $$
+declare
+	v_session public.qorpera_surface_sessions%rowtype;
+begin
+	select * into v_session from public.qorpera_surface_sessions where id = new.session_id;
+	if v_session.review_policy <> 'none' and not v_session.is_internal
+		and (not v_session.verification_passed or v_session.state not in ('ready','completed')
+			or public.qorpera_surface_checks_failure(v_session) is not null) then
+		raise exception 'Finish verification before shipping this track' using errcode = '55000';
+	end if;
+	if v_session.mission_id is not null and exists (
+		select 1 from public.qorpera_swarm_tasks t join public.qorpera_missions m on m.id = t.mission_id
+		where t.surface_session_id = new.session_id and m.status not in ('completed', 'cancelled')
+			and (m.status <> 'shipping' or t.status <> 'running' or not coalesce(new.id = any(t.approved_change_ids), false))
+	) then
+		raise exception 'Ship this track with its mission' using errcode = '55000';
+	end if;
+	return new;
+end $$;
+revoke all on function public.qorpera_surface_guard_track_approval()
+	from public, anon, authenticated, service_role, qorpera_secret_broker;
+create trigger qorpera_surface_guard_track_approval before update of status on public.qorpera_surface_changes
+	for each row when (old.status in ('staged','conflicted') and new.status in ('merging','merged'))
+	execute function public.qorpera_surface_guard_track_approval();
+
+create function public.qorpera_mission_track_fingerprint(p_session_id uuid)
+returns text language sql stable security definer set search_path = '' as $$
+	select encode(extensions.digest(convert_to(coalesce(jsonb_agg(jsonb_build_array(
+		c.id, c.seq, c.kind, c.parent_sha, c.head_sha, c.patch_manifest, c.depends_on_change_ids, c.preview_base_change_ids
+	) order by c.seq, c.id), '[]'::jsonb)::text, 'utf8'), 'sha256'), 'hex')
+	from public.qorpera_surface_changes c where c.session_id = p_session_id and c.status = 'staged'
+$$;
+revoke all on function public.qorpera_mission_track_fingerprint(uuid)
+	from public, anon, authenticated, service_role, qorpera_secret_broker;
+
+create function public.qorpera_mission_advance_shipping(p_mission_id uuid, p_initial boolean)
+returns void language plpgsql security definer set search_path = '' as $$
+declare
+	v_mission public.qorpera_missions%rowtype;
+	v_task public.qorpera_swarm_tasks%rowtype;
+	v_session public.qorpera_surface_sessions%rowtype;
+	v_error text;
+	v_shipped jsonb;
+begin
+	select * into v_mission from public.qorpera_missions where id = p_mission_id and status = 'shipping' for update;
+	if not found then return; end if;
+	for v_task in
+		select * from public.qorpera_swarm_tasks where mission_id = p_mission_id
+			and status <> 'completed' order by ship_order for update
+	loop
+		begin
+			select * into strict v_session from public.qorpera_surface_sessions where id = v_task.surface_session_id for update nowait;
+			if v_task.status = 'ready' then
+				perform 1 from public.qorpera_surfaces where id = v_task.surface_id and status = 'active' for update nowait;
+				if not found or v_session.state not in ('ready','completed') or v_session.pending_steer
+					or v_session.verification_request_id is not null or v_session.question is not null
+					or public.qorpera_surface_checks_failure(v_session) is not null
+					or public.qorpera_mission_track_fingerprint(v_session.id) is distinct from v_task.approval_fingerprint then
+					raise exception 'Track changed after approval. Review it again.' using errcode = '55000';
+				end if;
+				if cardinality(v_task.approved_change_ids) > 0 then
+					update public.qorpera_swarm_tasks set status = 'running', updated_at = clock_timestamp() where id = v_task.id;
+					perform public.qorpera_apply_surface_track(v_session.id, false, v_mission.ship_requested_by);
+				end if;
+			end if;
+
+			if exists (
+				select 1 from public.qorpera_surface_changes c
+				where c.id = any(v_task.approved_change_ids) and c.status = 'merging'
+			) or exists (
+				select 1 from public.qorpera_surface_reconciliations r
+				where r.surface_id = v_task.surface_id and r.selected_change_ids && v_task.approved_change_ids
+					and r.status in ('queued', 'running') and r.auto_approve_after
+			) then
+				return;
+			end if;
+
+			if exists (
+				select 1 from unnest(v_task.approved_change_ids) id
+				where not exists (
+					select 1 from public.qorpera_surface_changes c
+					where c.session_id = v_task.surface_session_id and c.id = id.id and c.status = 'merged'
+				)
+			) then
+				raise exception 'The merge did not land. Review the track and retry.' using errcode = '55000';
+			end if;
+			update public.qorpera_swarm_tasks set status = 'completed', updated_at = clock_timestamp() where id = v_task.id;
+		exception when others then
+			if p_initial then raise; end if;
+			v_error := case when sqlstate in ('55000', '42501') then sqlerrm
+				else 'Could not continue shipping. Review the track and retry.' end;
+			update public.qorpera_swarm_tasks
+			set status = case when v_session.state in ('ready', 'completed') then 'ready' else 'failed' end,
+				updated_at = clock_timestamp()
+			where id = v_task.id;
+			update public.qorpera_missions set
+				status = case when v_session.state in ('ready', 'completed') then 'ready' else 'failed' end,
+				ship_error = v_task.title || ' — ' || v_error, updated_at = clock_timestamp()
+			where id = p_mission_id;
+			return;
+		end;
+	end loop;
+	select jsonb_agg(jsonb_build_object(
+		'taskKey', t.task_key, 'sessionId', t.surface_session_id, 'surfaceSlug', sf.slug
+	) order by t.ship_order) into v_shipped
+	from public.qorpera_swarm_tasks t join public.qorpera_surfaces sf on sf.id = t.surface_id
+	where t.mission_id = p_mission_id;
+	update public.qorpera_missions set
+		status = 'completed', completed_at = clock_timestamp(), updated_at = clock_timestamp(),
+		ship_summary = jsonb_build_object(
+			'shippedByUserId', v_mission.ship_requested_by, 'shippedAt', clock_timestamp(), 'orderedTasks', v_shipped
+		)
+	where id = p_mission_id;
+end $$;
+revoke all on function public.qorpera_mission_advance_shipping(uuid, boolean)
+	from public, anon, authenticated, service_role, qorpera_secret_broker;
+
+create function public.qorpera_mission_on_land()
+returns trigger language plpgsql security definer set search_path = '' as $$
+declare
+	v_ids uuid[];
+	v_mission_id uuid;
+begin
+	if tg_table_name = 'qorpera_surface_jobs' then
+		select array_agg(value::uuid) into v_ids from jsonb_array_elements_text(new.payload -> 'changeIds');
+	else
+		v_ids := new.selected_change_ids;
+	end if;
+	for v_mission_id in
+		select distinct t.mission_id
+		from public.qorpera_surface_changes c
+		join public.qorpera_swarm_tasks t on t.surface_session_id = c.session_id
+		where c.id = any(v_ids) and t.status = 'running' and t.approved_change_ids && v_ids
+	loop
+		perform public.qorpera_mission_advance_shipping(v_mission_id, false);
+	end loop;
+	return new;
+end $$;
+revoke all on function public.qorpera_mission_on_land()
+	from public, anon, authenticated, service_role, qorpera_secret_broker;
+create trigger qorpera_mission_on_land after update of status on public.qorpera_surface_jobs
+	for each row when (new.kind = 'land_change' and old.status <> new.status and new.status in ('completed', 'failed'))
+	execute function public.qorpera_mission_on_land();
+create constraint trigger qorpera_mission_on_reconcile after update of status on public.qorpera_surface_reconciliations
+	deferrable initially deferred for each row when (old.auto_approve_after and old.status <> new.status and new.status in ('failed','ready'))
+	execute function public.qorpera_mission_on_land();
+
 create function public.qorpera_ship_mission(p_mission_id uuid)
 returns jsonb
 language plpgsql security definer set search_path = '' as $$
 declare
 	v_mission public.qorpera_missions%rowtype;
 	v_user_id uuid;
-	v_unready_count integer;
-	v_shipped jsonb := '[]'::jsonb;
 	v_task record;
-	v_shipped_keys text[] := '{}'::text[];
-	v_progress boolean := true;
+	v_ordered text[] := '{}';
+	v_count integer;
 begin
-	select * into v_mission from public.qorpera_missions where id = p_mission_id for update;
+	select * into v_mission from public.qorpera_missions where id = p_mission_id;
 	if v_mission.id is null then
 		raise exception 'Mission not found' using errcode = 'P0002';
 	end if;
 	v_user_id := public.qorpera_assert_surface_member(v_mission.profile_id, true);
-	if v_mission.status in ('cancelled', 'completed') then
+	select * into strict v_mission from public.qorpera_missions where id = p_mission_id for update;
+	if v_mission.status in ('shipping', 'completed') then
 		return public.qorpera_mission_json(v_mission);
 	end if;
-
-	select count(*) into v_unready_count
-	from public.qorpera_swarm_tasks
-	where mission_id = p_mission_id
-		and status not in ('ready', 'completed', 'cancelled');
-	if v_unready_count > 0 then
-		raise exception 'Cannot ship mission while % task(s) are not ready', v_unready_count using errcode = '22023';
+	select count(*) into v_count from public.qorpera_swarm_tasks where mission_id = p_mission_id;
+	if v_mission.status <> 'ready' or v_count = 0 then
+		raise exception 'Mission is not ready to ship' using errcode = '22023';
 	end if;
+	perform 1 from public.qorpera_surface_sessions s join public.qorpera_swarm_tasks t on t.surface_session_id = s.id
+	where t.mission_id = p_mission_id order by s.id for update of s nowait;
+	perform 1 from public.qorpera_surfaces sf join public.qorpera_swarm_tasks t on t.surface_id = sf.id
+	where t.mission_id = p_mission_id order by sf.id for update of sf nowait;
+	perform 1 from public.qorpera_surface_changes c join public.qorpera_swarm_tasks t on t.surface_session_id = c.session_id
+	where t.mission_id = p_mission_id order by c.session_id, c.seq, c.id for update of c nowait;
 
-	update public.qorpera_missions
-	set status = 'shipping', updated_at = clock_timestamp()
-	where id = p_mission_id;
-
-	while v_progress loop
-		v_progress := false;
-		for v_task in
-			select t.*, sf.slug as surface_slug
-			from public.qorpera_swarm_tasks t
-			join public.qorpera_surfaces sf on sf.id = t.surface_id
-			where t.mission_id = p_mission_id
-				and t.status in ('ready', 'completed')
-				and not (t.task_key = any(v_shipped_keys))
-				and not exists (
-					select 1 from unnest(t.depends_on) as dep_key
-					where not (dep_key = any(v_shipped_keys))
-						and exists (
-							select 1 from public.qorpera_swarm_tasks up
-							where up.mission_id = p_mission_id
-								and up.task_key = dep_key
-								and up.status <> 'cancelled'
-						)
-				)
-			order by t.created_at asc, t.task_key asc
-		loop
-			if v_task.status = 'ready' and v_task.surface_session_id is not null then
-				if exists (
-					select 1 from public.qorpera_surface_changes
-					where session_id = v_task.surface_session_id
-						and status in ('staged', 'conflicted')
-				) then
-					perform public.qorpera_approve_session_all(v_task.surface_session_id);
-				end if;
-				update public.qorpera_swarm_tasks
-				set status = 'completed', updated_at = clock_timestamp()
-				where id = v_task.id;
-			end if;
-			v_shipped_keys := array_append(v_shipped_keys, v_task.task_key);
-			v_shipped := v_shipped || jsonb_build_array(
-				jsonb_build_object(
-					'taskKey', v_task.task_key,
-					'surfaceSlug', v_task.surface_slug,
-					'sessionId', v_task.surface_session_id
-				)
-			);
-			v_progress := true;
-		end loop;
+	if exists (
+		select 1 from public.qorpera_swarm_tasks t
+		left join public.qorpera_surface_sessions s on s.id = t.surface_session_id
+		left join public.qorpera_surfaces sf on sf.id = t.surface_id
+		where t.mission_id = p_mission_id and (
+			t.status not in ('ready', 'completed') or s.id is null or s.mission_id is distinct from p_mission_id
+			or s.surface_id <> t.surface_id or sf.status is distinct from 'active'
+			or s.state not in ('ready', 'completed') or s.question is not null or s.pending_steer
+			or s.verification_request_id is not null or (s.review_policy <> 'none' and not s.verification_passed)
+			or public.qorpera_surface_checks_failure(s) is not null
+			or exists (select 1 from public.qorpera_surface_changes c where c.session_id = s.id and c.status in ('merging', 'conflicted'))
+			or exists (select 1 from public.qorpera_surface_changes c where c.session_id = s.id
+				and c.status = 'staged' and c.option_group_key is not null group by c.option_group_key having count(*) > 1)
+			or (exists (select 1 from public.qorpera_surface_changes c where c.session_id = s.id)
+				and not exists (select 1 from public.qorpera_surface_changes c where c.session_id = s.id and c.status in ('merged','staged')))
+		)
+	) then
+		raise exception 'Review outstanding tracks before shipping' using errcode = '22023';
+	end if;
+	while cardinality(v_ordered) < v_count loop
+		select * into v_task from public.qorpera_swarm_tasks t
+		where t.mission_id = p_mission_id and not t.task_key = any(v_ordered) and t.depends_on <@ v_ordered
+		order by t.created_at, t.task_key limit 1;
+		if not found then raise exception 'Unresolved mission dependencies' using errcode = '22023'; end if;
+		v_ordered := array_append(v_ordered, v_task.task_key);
+		update public.qorpera_swarm_tasks
+		set ship_order = cardinality(v_ordered), approved_change_ids = array(
+				select id from public.qorpera_surface_changes where session_id = v_task.surface_session_id and status = 'staged' order by seq, id
+			),
+			approval_fingerprint = public.qorpera_mission_track_fingerprint(v_task.surface_session_id)
+		where id = v_task.id;
 	end loop;
-
-	update public.qorpera_missions
-	set
-		status = 'completed',
-		ship_summary = jsonb_build_object(
-			'shippedByUserId', v_user_id,
-			'shippedAt', clock_timestamp(),
-			'orderedTasks', v_shipped
-		),
-		completed_at = clock_timestamp(),
-		updated_at = clock_timestamp()
-	where id = p_mission_id
-	returning * into v_mission;
-
+	update public.qorpera_missions set
+		status = 'shipping', ship_requested_by = v_user_id, ship_error = null, updated_at = clock_timestamp()
+	where id = p_mission_id;
+	perform public.qorpera_mission_advance_shipping(p_mission_id, true);
+	select * into strict v_mission from public.qorpera_missions where id = p_mission_id;
 	return public.qorpera_mission_json(v_mission);
 end $$;
 revoke all on function public.qorpera_ship_mission(uuid)

@@ -250,6 +250,19 @@ describe("Phase 2 coding sub-worktree scripts", () => {
 			expect(created.path).toBe(subPath);
 
 			writeFileSync(join(subPath, "feature-a.txt"), "hello from subworktree\n", "utf8");
+			expect(runScript(buildSubworktreeCreateScript(workerId, "feat-a"))).toMatchObject({
+				ok: false,
+				error: "SUBWORKTREE_EXISTS",
+			});
+			expect(readFileSync(join(subPath, "feature-a.txt"), "utf8")).toContain("hello from subworktree");
+			writeFileSync(join(repoDir, "local.txt"), "parent work\n", "utf8");
+			runGit(["add", "local.txt"]);
+			expect(runScript(buildSubworktreeMergeScript(workerId, "feat-a", "Merge", true))).toMatchObject({
+				ok: false,
+				error: "PARENT_HAS_CHANGES",
+			});
+			expect(runGit(["diff", "--cached", "--name-only"]).trim()).toBe("local.txt");
+			runGit(["commit", "-q", "-m", "parent work"]);
 			const diff = runScript(buildSubworktreeDiffScript(workerId, "feat-a", true));
 			expect(diff.ok).toBe(true);
 			expect(diff.dirtyFiles).toContain("?? feature-a.txt");
@@ -272,6 +285,7 @@ describe("Phase 2 coding sub-worktree scripts", () => {
 			expect(conflicted.status).toBe("conflicted");
 			expect(conflicted.conflictedPaths).toEqual(["shared.txt"]);
 			expect(readFileSync(join(repoDir, "shared.txt"), "utf8")).toBe("parent-change\n");
+			expect(runGit(["status", "--porcelain"])).toBe("");
 
 			const cleanedA = runScript(buildSubworktreeCleanupScript(workerId, "feat-a"));
 			const cleanedB = runScript(buildSubworktreeCleanupScript(workerId, "conflict-b"));
@@ -280,7 +294,7 @@ describe("Phase 2 coding sub-worktree scripts", () => {
 		} finally {
 			rmSync(repoDir, { recursive: true, force: true });
 		}
-	});
+	}, 30_000);
 });
 
 describe("Phase 2 claimedPaths, sibling visibility, and action review classification", () => {

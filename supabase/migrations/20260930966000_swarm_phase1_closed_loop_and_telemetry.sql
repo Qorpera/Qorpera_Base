@@ -67,6 +67,8 @@ alter table public.qorpera_surface_sessions
 	add column review_policy text not null default 'none'
 		check (review_policy in ('none', 'checks_only', 'critic')),
 	add column pending_steer boolean not null default false,
+	add column verification_request_id uuid,
+	add column verification_passed boolean not null default false,
 	add column discard_category text
 		check (discard_category is null or discard_category in ('wrong_direction', 'visual_quality', 'broken_build', 'conflict', 'superseded', 'other')),
 	add column discard_reason text
@@ -100,7 +102,7 @@ alter table public.qorpera_surface_escalations
 		on delete set null (target_agent_id),
 	drop constraint qorpera_surface_escalations_reason_check,
 	add constraint qorpera_surface_escalations_reason_check
-		check (reason in ('needs_input', 'failed', 'conflict', 'verified_ready', 'verification_failed', 'exploration_complete'));
+		check (reason in ('needs_input', 'failed', 'conflict', 'verified_ready', 'verification_requested', 'verification_failed', 'exploration_complete'));
 
 -- WHY: Gate new completion/verification wake reasons on active runtime bundle support so older runners never reject an unknown escalation reason.
 create function public.qorpera_surface_completion_wake_ready()
@@ -130,10 +132,10 @@ $old$	if p_reason not in ('needs_input', 'failed', 'conflict') then
 	if not public.qorpera_surface_escalation_ready() then
 		return null;
 	end if;$old$,
-$new$	if p_reason not in ('needs_input', 'failed', 'conflict', 'verified_ready', 'verification_failed', 'exploration_complete') then
+$new$	if p_reason not in ('needs_input', 'failed', 'conflict', 'verified_ready', 'verification_requested', 'verification_failed', 'exploration_complete') then
 		return null;
 	end if;
-	if p_reason in ('verified_ready', 'verification_failed', 'exploration_complete') then
+	if p_reason in ('verified_ready', 'verification_requested', 'verification_failed', 'exploration_complete') then
 		if not public.qorpera_surface_completion_wake_ready() then
 			return null;
 		end if;
@@ -171,7 +173,7 @@ $old$			'memberInitiated', v_surf_member_initiated
 		v_surf_sponsor := public.qorpera_surface_resolve_sponsor(new.profile_id, new.requested_by_user_id);$old$,
 $new$			'memberInitiated', v_surf_member_initiated
 		) || case
-			when v_surf_esc.reason in ('verified_ready', 'verification_failed', 'exploration_complete') then
+			when v_surf_esc.reason in ('verified_ready', 'verification_requested', 'verification_failed', 'exploration_complete') then
 				jsonb_strip_nulls(jsonb_build_object(
 					'explorationId', v_surf_session.exploration_id,
 					'missionId', v_surf_session.mission_id,
@@ -191,83 +193,140 @@ $new$			'memberInitiated', v_surf_member_initiated
 	]
 );
 
-select pg_temp.sp1_patch(
-	'public.qorpera_surface_complete_session_turn(uuid,text,text,jsonb,text[],text,uuid)'::regprocedure,
-	array[
-$old$	if v_next_state in ('needs_input', 'failed') and not coalesce(v_session.is_internal, false) then
-		-- WHY: 20260930922000 routes genuine Surface session blockers and terminal failures to the Co-Founder.
+create function public.qorpera_surface_checks_failure(p_session public.qorpera_surface_sessions)
+returns text
+language plpgsql stable security definer set search_path = '' as $$
+declare
+	v_preview public.qorpera_surface_previews%rowtype;
+begin
+	if p_session.review_policy = 'none' or p_session.is_internal then
+		return null;
+	end if;
+	if p_session.checks_summary ->> 'status' in ('failed', 'pending', 'running')
+		or exists (
+			select 1 from jsonb_array_elements(case when jsonb_typeof(p_session.checks_summary -> 'commands') = 'array'
+				then p_session.checks_summary -> 'commands' else '[]'::jsonb end) c
+			where c ->> 'status' in ('failed', 'pending', 'running')
+		) then
+		return public.qorpera_surface_utf8_left(coalesce(
+			nullif(btrim(p_session.checks_summary ->> 'summary'), ''),
+			'Automated checks did not pass. Fix the failures and finish running the checks.'
+		), 3800);
+	end if;
+	if exists (select 1 from public.qorpera_surface_changes where session_id = p_session.id and status = 'conflicted') then
+		return 'Resolve conflicts in the staged changes before finishing.';
+	end if;
+
+	select * into v_preview
+	from public.qorpera_surface_previews p
+	where p.surface_id = p_session.surface_id and p.updated_at >= (
+		select coalesce(max(m.created_at), p_session.created_at) from public.qorpera_surface_session_messages m
+		where m.session_id = p_session.id and m.author_kind in ('member', 'agent', 'system')
+	) and (p.exploration_session_id = p_session.id or exists (
+		select 1 from public.qorpera_surface_changes ch
+		where ch.session_id = p_session.id and ch.status = 'staged' and ch.id = any(p.selected_change_ids)
+			and ch.created_at <= p.updated_at
+	))
+	order by p.updated_at desc, p.id desc limit 1;
+	if v_preview.status in ('failed', 'conflicted') then
+		return public.qorpera_surface_utf8_left('Fix the preview before finishing. ' || coalesce(v_preview.error_detail, ''), 3800);
+	end if;
+	return null;
+end $$;
+revoke all on function public.qorpera_surface_checks_failure(public.qorpera_surface_sessions)
+	from public, anon, authenticated, service_role, qorpera_secret_broker;
+
+create function public.qorpera_surface_resolve_wake()
+returns trigger language plpgsql security definer set search_path = '' as $$
+begin
+	update public.qorpera_wake_occurrences
+	set status = 'cancelled', finished_at = clock_timestamp(), blocked_reason = 'Surface issue resolved'
+	where id = new.wake_id and status = 'queued' and source_kind = 'surface-escalation' and source_id = new.id;
+	return new;
+end $$;
+revoke all on function public.qorpera_surface_resolve_wake() from public, anon, authenticated, service_role, qorpera_secret_broker;
+create trigger qorpera_surface_resolve_wake after update of resolved_at on public.qorpera_surface_escalations
+	for each row when (old.resolved_at is null and new.resolved_at is not null and new.wake_id is not null)
+	execute function public.qorpera_surface_resolve_wake();
+
+create function public.qorpera_surface_review_ended()
+returns trigger language plpgsql security definer set search_path = '' as $$
+declare
+	v_session_id uuid;
+begin
+	update public.qorpera_surface_sessions s
+	set state = 'failed', current_activity = null, updated_at = clock_timestamp()
+	from public.qorpera_surface_escalations e
+	where e.id = new.source_id and e.wake_id = new.id and e.resolved_at is null
+		and s.id = e.session_id and s.verification_request_id = e.id and s.state = 'needs_input'
+	returning s.id into v_session_id;
+	if found then
+		insert into public.qorpera_surface_session_messages(profile_id, session_id, author_kind, body)
+		values (new.profile_id, v_session_id, 'system', 'Review ended without a verdict. Retry the turn before shipping.');
 		perform public.qorpera_surface_emit_cofounder_escalation(
-			v_session.id,
-			v_next_state,
-			coalesce(
-				nullif(btrim(coalesce(p_reply_text, '')), ''),
-				v_session.question ->> 'text',
-				case when v_next_state = 'failed' then 'Surface session failed after retry.' else 'Surface session paused for guidance.' end
-			),
-			v_session.question
+			v_session_id, 'verification_failed', 'Review ended without a verdict. Retry the turn before shipping.', null
 		);
 	end if;
+	return new;
+end $$;
+revoke all on function public.qorpera_surface_review_ended() from public, anon, authenticated, service_role, qorpera_secret_broker;
+create trigger qorpera_surface_review_ended after update of status on public.qorpera_wake_occurrences
+	for each row when (new.source_kind = 'surface-escalation' and new.payload ->> 'reason' = 'verification_requested'
+		and old.status <> new.status and new.status in ('completed','failed','cancelled','requires_review'))
+	execute function public.qorpera_surface_review_ended();
 
-	return public.qorpera_surface_session_json(v_session);$old$,
-$new$	if v_session.state in ('ready', 'completed')
-		and coalesce(v_session.pending_steer, false)
-		and not coalesce(v_session.is_internal, false)
-		and p_question is null then
-		update public.qorpera_surface_sessions
-		set
-			state = 'queued',
-			pending_steer = false,
-			closed_at = null,
-			lease_expires_at = null,
-			lease_token = null,
-			wake_id = case when worker_id is not null then null else wake_id end,
-			retry_count = 0,
-			updated_at = clock_timestamp()
-		where id = v_session.id
-		returning * into v_session;
-		return public.qorpera_surface_session_json(v_session);
+create function public.qorpera_surface_reset_verification()
+returns trigger language plpgsql security definer set search_path = '' as $$
+begin
+	if old.state = 'queued' and new.state = 'running' and old.wake_id is null then
+		new.pending_steer := false;
+	end if;
+	if new.state = 'queued' and new.review_policy <> 'none' then
+		new.checks_summary := null;
+		new.verification_passed := false;
+	end if;
+	if old.verification_request_id is not null and new.state <> 'needs_input' then
+		update public.qorpera_surface_escalations set resolved_at = clock_timestamp()
+		where id = old.verification_request_id and resolved_at is null;
+		new.verification_request_id := null;
+		new.current_activity := null;
+	end if;
+	return new;
+end $$;
+revoke all on function public.qorpera_surface_reset_verification()
+	from public, anon, authenticated, service_role, qorpera_secret_broker;
+create trigger qorpera_surface_reset_verification before update of state on public.qorpera_surface_sessions
+	for each row when (old.state is distinct from new.state and (old.verification_request_id is not null or new.state in ('queued','running')))
+	execute function public.qorpera_surface_reset_verification();
+
+create function public.qorpera_surface_finish_verified_session(v_session public.qorpera_surface_sessions, p_reply_text text)
+returns jsonb
+language plpgsql security definer set search_path = '' as $$
+declare
+	p_session_id uuid := v_session.id;
+	v_surface public.qorpera_surfaces%rowtype;
+	v_da_change_ids uuid[] := '{}'::uuid[];
+	v_da_needs_worker boolean := false;
+	v_da_last_sha text;
+	v_da_merged_count integer := 0;
+	v_da_rev_title text;
+	v_da_next_seq integer;
+	v_da_now timestamptz;
+begin
+	if v_session.review_policy <> 'none' then
+		update public.qorpera_surface_sessions set verification_passed = true where id = p_session_id;
+	end if;
+	if v_session.state = 'ready' and v_session.mission_id is null then
+		raise exception 'Direct apply block missing';
 	end if;
 
-	if v_session.state in ('ready', 'completed')
-		and v_session.review_policy in ('checks_only', 'critic')
-		and not coalesce(v_session.is_internal, false)
-		and p_question is null
-		and v_session.checks_summary ->> 'status' = 'failed' then
-		perform public.qorpera_native_surface_request_verification_handback(
-			v_session.profile_id,
-			v_session.id,
-			'verify',
-			coalesce(
-				nullif(btrim(v_session.checks_summary ->> 'summary'), ''),
-				'Automated checks reported failure. Fix the failing checks and re-run them before finishing.'
-			),
-			null
-		);
-		select * into v_session from public.qorpera_surface_sessions where id = v_session.id;
-		return public.qorpera_surface_session_json(v_session);
-	end if;
-
-	if v_next_state in ('needs_input', 'failed') and not coalesce(v_session.is_internal, false) then
-		-- WHY: 20260930922000 routes genuine Surface session blockers and terminal failures to the Co-Founder.
-		perform public.qorpera_surface_emit_cofounder_escalation(
-			v_session.id,
-			v_next_state,
-			coalesce(
-				nullif(btrim(coalesce(p_reply_text, '')), ''),
-				v_session.question ->> 'text',
-				case when v_next_state = 'failed' then 'Surface session failed after retry.' else 'Surface session paused for guidance.' end
-			),
-			v_session.question
-		);
-	elsif v_session.state in ('ready', 'completed')
-		and coalesce(v_session.notify_on_ready, false)
-		and not coalesce(v_session.is_internal, false)
-		and p_question is null then
+	if v_session.notify_on_ready then
 		if v_session.exploration_id is not null then
+			perform 1 from public.qorpera_surface_explorations where id = v_session.exploration_id for update;
 			if not exists (
 				select 1 from public.qorpera_surface_sessions sib
 				where sib.exploration_id = v_session.exploration_id
-					and sib.state in ('queued', 'running', 'reconciling', 'reconciling_running')
+					and (sib.state in ('queued', 'running', 'reconciling', 'reconciling_running') or sib.verification_request_id is not null)
 			) and not exists (
 				select 1 from public.qorpera_surface_escalations e
 				join public.qorpera_surface_sessions sib on sib.id = e.session_id
@@ -276,31 +335,99 @@ $new$	if v_session.state in ('ready', 'completed')
 					and e.resolved_at is null
 			) then
 				perform public.qorpera_surface_emit_cofounder_escalation(
-					v_session.id,
-					'exploration_complete',
-					coalesce(
-						nullif(btrim(coalesce(p_reply_text, '')), ''),
-						'All exploration variants finished for ' || coalesce(nullif(btrim(v_session.title), ''), 'Surface session') || '.'
-					),
-					null
+					v_session.id, 'exploration_complete',
+					'All exploration variants finished for ' || v_session.title || '.', null
 				);
 			end if;
 		else
 			perform public.qorpera_surface_emit_cofounder_escalation(
-				v_session.id,
-				'verified_ready',
-				coalesce(
-					nullif(btrim(coalesce(p_reply_text, '')), ''),
-					'Surface session "' || coalesce(nullif(btrim(v_session.title), ''), 'Update') || '" is ready for review.'
-				),
-				null
+				v_session.id, 'verified_ready',
+				coalesce(nullif(btrim(p_reply_text), ''), 'Surface session "' || v_session.title || '" is ready for review.'), null
 			);
 		end if;
 	end if;
 
-	return public.qorpera_surface_session_json(v_session);$new$
-	]
-);
+	return public.qorpera_surface_session_json(v_session);
+end $$;
+revoke all on function public.qorpera_surface_finish_verified_session(public.qorpera_surface_sessions, text)
+	from public, anon, authenticated, service_role, qorpera_secret_broker;
+
+do $$
+declare
+	v_target regprocedure := 'public.qorpera_surface_complete_session_turn(uuid,text,text,jsonb,text[],text,uuid)'::regprocedure;
+	v_def text := pg_get_functiondef(v_target);
+	v_start text := $anchor$	if v_next_state = 'ready' and not coalesce(v_session.is_internal, false) and p_question is null then$anchor$;
+	v_end text := $anchor$	if v_next_state in ('needs_input', 'failed') and not coalesce(v_session.is_internal, false) then$anchor$;
+	v_direct text := split_part(split_part(v_def, v_start, 2), v_end, 1);
+begin
+	if strpos(v_direct, 'public.qorpera_surface_is_direct_apply(') = 0 or right(rtrim(v_direct, E'\n\t '), 7) <> 'end if;' then
+		raise exception '20260930966000 direct apply block changed';
+	end if;
+	perform pg_temp.sp1_patch(
+		'public.qorpera_surface_finish_verified_session(public.qorpera_surface_sessions,text)'::regprocedure,
+		array[$anchor$		raise exception 'Direct apply block missing';
+	end if;$anchor$, btrim(v_direct, E'\n')]
+	);
+	perform pg_temp.sp1_patch(v_target, array[
+		$old$	v_surface public.qorpera_surfaces%rowtype;
+	v_da_change_ids uuid[] := '{}'::uuid[];
+	v_da_needs_worker boolean := false;
+	v_da_last_sha text;
+	v_da_merged_count integer := 0;
+	v_da_rev_title text;
+	v_da_next_seq integer;
+	v_da_now timestamptz;$old$,
+		$new$	v_failure text;
+	v_request_id uuid;$new$,
+		v_start || v_direct || v_end,
+$new$	if v_session.pending_steer and not v_session.is_internal then
+		update public.qorpera_surface_sessions
+		set state = 'queued', pending_steer = false, question = null, closed_at = null,
+			wake_id = case when worker_id is not null then null else wake_id end,
+			retry_count = 0, updated_at = clock_timestamp()
+		where id = v_session.id returning * into v_session;
+		return public.qorpera_surface_session_json(v_session);
+	end if;
+
+	if v_session.state in ('ready', 'completed') and not v_session.is_internal and p_question is null then
+		v_failure := public.qorpera_surface_checks_failure(v_session);
+		if v_failure is not null then
+			perform public.qorpera_native_surface_request_verification_handback(
+				v_session.profile_id, v_session.id, 'verify', v_failure, null
+			);
+			select * into strict v_session from public.qorpera_surface_sessions where id = p_session_id;
+			return public.qorpera_surface_session_json(v_session);
+		end if;
+
+		if v_session.review_policy = 'critic' then
+			v_request_id := public.qorpera_surface_emit_cofounder_escalation(
+				v_session.id, 'verification_requested',
+				coalesce(nullif(btrim(p_reply_text), ''), 'Review the work against the original request.'), null
+			);
+			if not exists (select 1 from public.qorpera_surface_escalations where id = v_request_id and wake_id is not null) then
+				update public.qorpera_surface_sessions
+				set state = 'failed', closed_at = null, updated_at = clock_timestamp()
+				where id = v_session.id returning * into v_session;
+				insert into public.qorpera_surface_session_messages(profile_id, session_id, author_kind, body)
+				values (v_session.profile_id, v_session.id, 'system', 'Review could not start. Retry this turn before shipping.');
+				perform public.qorpera_surface_emit_cofounder_escalation(
+					v_session.id, 'failed', 'Review could not start. Retry this turn before shipping.', null
+				);
+			else
+				update public.qorpera_surface_sessions
+				set state = 'needs_input', verification_request_id = v_request_id, closed_at = null,
+					current_activity = 'Awaiting independent review', updated_at = clock_timestamp()
+				where id = v_session.id returning * into v_session;
+			end if;
+			return public.qorpera_surface_session_json(v_session);
+		end if;
+
+		return public.qorpera_surface_finish_verified_session(v_session, p_reply_text);
+	end if;
+
+$new$ || v_end
+	]);
+end $$;
 
 select pg_temp.sp1_patch(
 	'public.qorpera_native_surface_read_session_turn(uuid,uuid,uuid)'::regprocedure,
@@ -669,6 +796,10 @@ begin
 		raise exception 'Session workspace is being cleaned up; try again in a moment' using errcode = '55000';
 	end if;
 
+	if v_mode = 'interrupt' and v_peek.worker_id is null and v_peek.wake_id is not null
+		and v_peek.state in ('queued', 'running') then
+		perform public.qorpera_native_surface_cancel_session_turn(v_peek.profile_id, p_session_id, 'Superseded by member reply');
+	end if;
 	select * into v_session from public.qorpera_surface_sessions where id = p_session_id for update;
 	if v_session.id is null then raise exception 'Surface session not found' using errcode = 'P0002'; end if;
 	-- WHY: after the session lock, so the sponsor binding is locked in the same order as the enqueue takes it.
@@ -995,6 +1126,8 @@ begin
 		'title', v_session.title,
 		'state', v_session.state,
 		'pendingSteer', v_session.pending_steer,
+		'prompt', v_session.prompt,
+		'verificationPending', v_session.verification_request_id is not null,
 		'notifyOnReady', v_session.notify_on_ready,
 		'reviewPolicy', v_session.review_policy,
 		'missionId', v_session.mission_id,
@@ -1113,8 +1246,8 @@ begin
 	if v_session.id is null then
 		raise exception 'Surface session not found' using errcode = 'P0002';
 	end if;
-	if v_session.state = 'discarded' or coalesce(v_session.is_internal, false) then
-		raise exception 'Cannot request verification handback for discarded or internal session' using errcode = '55000';
+	if (v_session.state not in ('ready', 'completed') and v_session.verification_request_id is null) or v_session.is_internal then
+		raise exception 'Verification handback requires a finished turn' using errcode = '55000';
 	end if;
 	if p_change_id is not null and not exists (
 		select 1 from public.qorpera_surface_changes ch
@@ -1146,6 +1279,11 @@ begin
 		)
 		returning id into v_handback_id;
 
+		update public.qorpera_surface_sessions
+		set state = 'failed', current_activity = null, closed_at = null, updated_at = v_now
+		where id = p_session_id;
+		insert into public.qorpera_surface_session_messages(profile_id, session_id, author_kind, body)
+		values (v_session.profile_id, p_session_id, 'system', 'Verification failed after 3 attempts. ' || v_feedback);
 		perform public.qorpera_surface_emit_cofounder_escalation(
 			v_session.id,
 			'verification_failed',
@@ -1198,9 +1336,7 @@ begin
 		closed_at = null,
 		lease_expires_at = null,
 		lease_token = null,
-		wake_id = null,
-		turn_requested_by_user_id = null,
-		turn_member_initiated = false,
+		wake_id = case when worker_id is not null then null else wake_id end,
 		retry_count = 0,
 		updated_at = v_now
 	where id = p_session_id;
@@ -1217,6 +1353,54 @@ revoke all on function public.qorpera_native_surface_request_verification_handba
 	from public, anon, authenticated, qorpera_secret_broker;
 grant execute on function public.qorpera_native_surface_request_verification_handback(uuid, uuid, text, text, uuid)
 	to service_role;
+
+create function public.qorpera_native_surface_review_turn(
+	p_binding jsonb, p_session_id uuid, p_verdict text, p_feedback text
+)
+returns jsonb
+language plpgsql security definer set search_path = '' as $$
+declare
+	v_run public.qorpera_execution_runs%rowtype;
+	v_session public.qorpera_surface_sessions%rowtype;
+	v_summary text;
+	v_failure text;
+begin
+	if p_verdict is null or p_verdict not in ('approve', 'revise')
+		or nullif(btrim(p_feedback), '') is null or octet_length(p_feedback) > 3800 then
+		raise exception 'Review requires a verdict and 1..3800 bytes of feedback' using errcode = '22023';
+	end if;
+	v_run := public.qorpera_native_tool_locked_run(p_binding);
+	select * into v_session from public.qorpera_surface_sessions
+	where profile_id = v_run.profile_id and id = p_session_id for update;
+	select e.summary into v_summary
+	from public.qorpera_surface_escalations e
+	join public.qorpera_wake_occurrences w on w.id = e.wake_id and w.run_id = v_run.id
+	where e.id = v_session.verification_request_id and e.reason = 'verification_requested'
+		and e.profile_id = v_run.profile_id and e.session_id = p_session_id and e.resolved_at is null
+		and w.source_kind = 'surface-escalation' and w.source_id = e.id and w.staff_agent_id = v_run.staff_agent_id
+		and v_session.state = 'needs_input' and v_session.review_policy = 'critic'
+		for update of e;
+	if not found then
+		raise exception 'This run has no pending review for the session' using errcode = '42501';
+	end if;
+
+	v_failure := public.qorpera_surface_checks_failure(v_session);
+	if v_failure is not null or p_verdict = 'revise' then
+		return public.qorpera_native_surface_request_verification_handback(
+			v_run.profile_id, p_session_id, case when v_failure is null then 'critic' else 'verify' end,
+			coalesce(v_failure, btrim(p_feedback)), null
+		);
+	end if;
+	update public.qorpera_surface_sessions
+	set state = 'ready', current_activity = null, updated_at = clock_timestamp()
+	where id = p_session_id returning * into strict v_session;
+	insert into public.qorpera_surface_session_messages(profile_id, session_id, author_kind, body)
+	values (v_run.profile_id, p_session_id, 'system', 'Review passed. ' || btrim(p_feedback));
+	return public.qorpera_surface_finish_verified_session(v_session, v_summary);
+end $$;
+revoke all on function public.qorpera_native_surface_review_turn(jsonb, uuid, text, text)
+	from public, anon, authenticated, qorpera_secret_broker;
+grant execute on function public.qorpera_native_surface_review_turn(jsonb, uuid, text, text) to service_role;
 
 drop function public.qorpera_discard_surface_session(uuid);
 create function public.qorpera_discard_surface_session(
@@ -1821,6 +2005,7 @@ insert into public.qorpera_native_host_calls(name, scope) values
 	('qorpera_native_surface_cancel_session_turn', 'profile'),
 	('qorpera_native_surface_inspect_session', 'profile'),
 	('qorpera_native_surface_request_verification_handback', 'profile'),
+	('qorpera_native_surface_review_turn', 'binding'),
 	('qorpera_record_run_telemetry_summary', 'binding')
 on conflict (name) do nothing;
 
@@ -1850,7 +2035,7 @@ begin
 		end if;
 		execute format('grant select on public.qorpera_profile_staff, public.qorpera_surface_previews, public.qorpera_surface_session_artifacts, public.qorpera_surface_build_handbacks, public.qorpera_wake_occurrences, public.qorpera_surface_sessions, public.qorpera_surfaces, public.qorpera_surface_changes, public.qorpera_surface_session_messages to %I', v_owner);
 		execute format('grant select, insert, update on public.qorpera_run_telemetry_summary, public.qorpera_surface_build_handbacks, public.qorpera_surface_escalations to %I', v_owner);
-		execute format('grant execute on function public.qorpera_surface_completion_wake_ready(), public.qorpera_service_start_surface_session(uuid,uuid,text,text,text,text,integer,text,text[],text,boolean,uuid,uuid,uuid,text), public.qorpera_reply_surface_session(uuid,text,boolean,uuid,text), public.qorpera_surface_emit_cofounder_escalation(uuid,text,text,jsonb), public.qorpera_native_surface_request_verification_handback(uuid,uuid,text,text,uuid) to %I', v_owner);
+		execute format('grant execute on function public.qorpera_surface_checks_failure(public.qorpera_surface_sessions), public.qorpera_surface_finish_verified_session(public.qorpera_surface_sessions,text), public.qorpera_surface_completion_wake_ready(), public.qorpera_service_start_surface_session(uuid,uuid,text,text,text,text,integer,text,text[],text,boolean,uuid,uuid,uuid,text), public.qorpera_reply_surface_session(uuid,text,boolean,uuid,text), public.qorpera_surface_emit_cofounder_escalation(uuid,text,text,jsonb), public.qorpera_native_surface_request_verification_handback(uuid,uuid,text,text,uuid) to %I', v_owner);
 	end loop;
 
 	select string_agg(p.oid::regprocedure::text, ', ')

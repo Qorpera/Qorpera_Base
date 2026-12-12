@@ -275,6 +275,46 @@ describe("Phase 1 telemetry, closed-loop Surface tools, and completion wakes", (
 			totalTokens: 600,
 		});
 		expect(webSearchFinish?.status).toBe("succeeded");
+		expect(observability.telemetry.summary()).toMatchObject({
+			turns: 1,
+			inputTokens: 500,
+			cachedInputTokens: 200,
+			outputTokens: 30,
+			reasoningOutputTokens: 70,
+			totalTokens: 600,
+		});
+	});
+
+	it("keeps telemetry when export fails and counts each model turn just once", async () => {
+		const obs = new CloudRuntimeObservability({
+			assignmentId: randomUUID(),
+			publish: async () => {
+				throw new Error("offline");
+			},
+			flushMs: 1,
+		});
+		obs.telemetry.update({ runKind: "coding", harness: "codex" });
+		const turn = obs.start("model_turn");
+		turn
+			.child("model_request")
+			.finish("succeeded", { inputTokens: 20, outputTokens: 5, totalTokens: 25, durationMs: 71 });
+		turn.child("coding_run_command").finish("succeeded", { durationMs: 12 });
+		turn.child("turn_correction").finish("succeeded");
+		turn.finish("succeeded", { inputTokens: 20, outputTokens: 5, totalTokens: 25 });
+		obs.start("model_turn").finish("failed", { inputTokens: 5, outputTokens: 1, totalTokens: 6 });
+		await obs.close();
+		expect(obs.telemetry.summary()).toMatchObject({
+			harness: "codex",
+			runKind: "coding",
+			inputTokens: 25,
+			outputTokens: 6,
+			totalTokens: 31,
+			turns: 2,
+			toolCalls: 1,
+			turnCorrections: 1,
+			apiDurationMs: 71,
+			stepHighlights: [{ tool: "coding_run_command", ok: true, ms: 12 }],
+		});
 	});
 
 	it("sanitizes and records run telemetry summaries without throwing on transport error", async () => {
@@ -313,6 +353,14 @@ describe("Phase 1 telemetry, closed-loop Surface tools, and completion wakes", (
 			summary: { harness: "codex", runKind: "company", outcome: "succeeded" },
 		});
 		expect(ok).toBe(false);
+		for (const runId of [binding.runId, randomUUID()]) {
+			const recorded = await recordCloudRunTelemetrySummary({
+				call: vi.fn().mockResolvedValue({ schema: "qorpera.run-telemetry-summary/v1", runId, recorded: true }),
+				binding: binding as never,
+				summary: { harness: "codex", runKind: "company", outcome: "succeeded" },
+			});
+			expect(recorded).toBe(runId === binding.runId);
+		}
 	});
 
 	it("validates Phase 1 completion wake payloads and closed-loop Surface tools", async () => {

@@ -279,7 +279,7 @@ import {
 	parseSurfaceWholeTurnInput,
 	type SurfaceCodingTurnBinding,
 } from "./cloud-surface-turn-context.ts";
-import { createGeminiSurfaceCriticEvaluator, verifySurfaceSessionCompletion } from "./cloud-surface-verifier.ts";
+import { cloudSurfaceReviewTools } from "./cloud-surface-verifier.ts";
 import {
 	CLOUD_ASK_MEMBER_INPUT_SCHEMA,
 	cloudAskMemberFinalKey,
@@ -851,6 +851,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 		let stage: NativeRuntimeFailureStage = "company-context";
 		let presence: CloudCompanyPathPresence | undefined;
 		let isGeminiRun = false;
+		let telemetryReady = false;
 		let prefetchAbort: AbortController | undefined;
 		let prefetchedRunHandle: CloudNativeToolRun | undefined;
 		let prefetchedRunAdopted = false;
@@ -888,10 +889,19 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 				throw new Error("Admitted runtime bundle is not supported by this host");
 			stage = "wake-envelope";
 			const wake = parseCloudWakeEnvelope(await wakeRequest, context.identity);
+			telemetryReady = true;
+			observability.telemetry.update({
+				harness: isGeminiRun ? "gemini" : "codex",
+				model: context.gemini?.model ?? binding.model,
+			});
 			if (wake.kind === "agent" && wake.source.kind === "worker-dispatch" && wake.payload.species === "coding") {
 				if (!this.#coding)
 					throw new Error("Coding sessions run in the coding composition, which this node does not carry");
 				stage = "coding-session";
+				observability.telemetry.update({
+					runKind: "coding",
+					...(wake.payload.harness === "claude-code" ? { harness: "claude-code", model: null } : {}),
+				});
 				let folder: CloudCompanyFolderClient | undefined;
 				const getFolder = (): CloudCompanyFolderClient => {
 					folder ??= new CloudCompanyFolderClient({
@@ -914,6 +924,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 					this.#loadSurfaceCodingBinding(binding, context, wake.payload, getFolder, signal, codingStudioVoice),
 					this.#createGeminiSessionOptions(binding, context.gemini, codingGeminiKeyRequest),
 				]);
+				if (rawSurfaceSession) observability.telemetry.update({ surfaceSessionId: rawSurfaceSession.sessionId });
 				const surfaceSession = rawSurfaceSession
 					? {
 							...rawSurfaceSession,
@@ -1003,7 +1014,9 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 				wake.payload.harness === "claude-code"
 			) {
 				stage = "claude-worker";
+				observability.telemetry.update({ runKind: "claude-worker", harness: "claude-code", model: null });
 				if (!this.#claudeWorker || !this.#homeChannel) {
+					observability.telemetry.update({ outcome: "blocked", errorCode: "could_not_start" });
 					if (!(await this.#claudeWorkerFellBack(binding, "could_not_start", [], signal)))
 						throw new Error(CLAUDE_WORKER_NOT_CARRIED);
 					composition.finish("succeeded", { outputBytes: 0 });
@@ -1030,6 +1043,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			if (wake.kind === "agent" && wake.source.kind === "light-ask") {
 				stage = "native-tools";
 				composition.finish("succeeded", { outputBytes: 0 });
+				observability.telemetry.update({ runKind: "light-ask", harness: "codex", model: binding.model });
 				return await this.#lightAsk(identityRoot, signal, {
 					binding,
 					identity: context.identity,
@@ -1041,6 +1055,10 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			if (wake.kind === "agent" && wake.source.kind === "surface-session") {
 				stage = "native-tools";
 				composition.finish("succeeded", { outputBytes: 0 });
+				observability.telemetry.update({
+					runKind: "surface",
+					surfaceSessionId: String(wake.payload.surfaceSessionId),
+				});
 				return await this.#surfaceSessionTurn(identityRoot, signal, {
 					binding,
 					context,
@@ -1049,8 +1067,12 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 					serviceTier,
 				});
 			}
-			const machinesRequest = this.#queryMachinesAvailable(signal);
-			const homeRequest = isGeminiRun ? Promise.resolve(undefined) : this.#queryCompanyHome(binding, signal);
+			const reviewing =
+				wake.source.kind === "surface-escalation" && wake.payload.reason === "verification_requested";
+			let reviewSettled = false;
+			const machinesRequest = reviewing ? Promise.resolve(false) : this.#queryMachinesAvailable(signal);
+			const homeRequest =
+				isGeminiRun || reviewing ? Promise.resolve(undefined) : this.#queryCompanyHome(binding, signal);
 			const roomRequest = composeCloudRoomRequest(context, wake, this.#paths, binding, signal);
 			roomRequest.catch(() => undefined);
 			const continuationShown = composeCloudContinuation(context, this.#paths, binding, signal);
@@ -1059,9 +1081,10 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			const wakeControl: CloudWakeControl = {
 				call: (method, argumentsValue, requestSignal) => this.#paths.call(method, argumentsValue, requestSignal),
 			};
-			const connectorRequest = this.#secretBroker
-				? describeCloudSecretTools(this.#paths, binding, signal)
-				: Promise.resolve([]);
+			const connectorRequest =
+				this.#secretBroker && !reviewing
+					? describeCloudSecretTools(this.#paths, binding, signal)
+					: Promise.resolve([]);
 			connectorRequest.catch(() => undefined);
 			const connectorTools = async () => {
 				stage = "connector-tools";
@@ -1494,6 +1517,10 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 					...(pictures && pictureLane.attachToCodex ? { pictures } : {}),
 					...(voice ? { voice } : {}),
 					turnCorrection: async () => {
+						if (reviewing)
+							return reviewSettled
+								? undefined
+								: "Inspect the assigned turn with verify_surface_session, then submit an approve or revise verdict using that tool.";
 						const sent = await mouth.settled();
 						const worker = cloudWorkerToolFilter(wake).isWorker;
 						const canSend = context.identity.sessionId !== null && wake.policy.final !== "forbidden";
@@ -1977,7 +2004,70 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 									: []),
 								...(proposals ? proposals.tools(operations) : []),
 							];
-							if (geminiSession) {
+							if (reviewing) {
+								const readOnly = new Set([
+									"company_read",
+									"company_list",
+									"company_search",
+									"read_skill",
+									"read_context",
+									"swarm_read_board",
+								]);
+								const evidence = runTools.filter((tool) => readOnly.has(tool.name));
+								runTools.splice(
+									0,
+									runTools.length,
+									...evidence,
+									...cloudSurfaceReviewTools({
+										wake,
+										binding,
+										control: this.#paths,
+										onVerdict: () => {
+											reviewSettled = true;
+										},
+										onHandback: async ({
+											sessionId,
+											surfaceSlug,
+											feedback,
+											fixNumber,
+											signal: reviewSignal,
+										}) => {
+											const opKey = `surface-lesson:${sessionId}:${binding.runId}:${fixNumber}`;
+											const path = `QorperaOS/surfaces/${surfaceSlug}/lessons.md`;
+											await operations.execute({
+												operation: {
+													tool: "write_file",
+													toolVersion: "1",
+													logicalOperationKey: opKey,
+													arguments: { path },
+													target: { path },
+													requiresCompanyRevision: true,
+												},
+												authorize: async () => {
+													await gateway.assertReadableContext(reviewSignal);
+												},
+												perform: async (_operation, { receiptId, signal: performSignal }) => {
+													await persistSurfacePlaybookLesson({
+														folder: folder.client,
+														surfaceSlug,
+														lesson: {
+															sourceKind: "verification_failure",
+															category: "critic",
+															summary: feedback,
+														},
+														operationKey: opKey,
+														receiptId,
+														signal: performSignal,
+													});
+													return { content: { kind: "text", value: "ok" } };
+												},
+												signal: reviewSignal,
+											});
+										},
+									}),
+								);
+							}
+							if (geminiSession && !reviewing) {
 								const readOnlyNames = new Set([
 									"company_read",
 									"company_list",
@@ -2041,6 +2131,8 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 						}
 					},
 				});
+				observability.telemetry.update({ toolCalls: result.toolCalls, ttftMs: result.ttftMs ?? null });
+				if (reviewing && !reviewSettled) throw new Error("Independent review ended without a verdict");
 				if (result.usageSignal && !isGeminiRun) await this.#recordUsageSignalKind(binding, result.usageSignal);
 				stage = "public-completion";
 				const delivery = await mouth.finish(wake.policy.final === "required");
@@ -2052,11 +2144,16 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 					});
 				return { providerSessionId: result.providerSessionId, delivery };
 			} finally {
+				if (runSubagentManager) observability.telemetry.update(runSubagentManager.telemetry);
 				runSubagentManager?.dispose();
 				await pictureLane?.close();
 				await mouth.close();
 			}
 		} catch (error) {
+			observability.telemetry.update({
+				outcome: signal.aborted ? "cancelled" : "failed",
+				errorCode: cloudRuntimeErrorCategory(error, signal),
+			});
 			composition.finish("failed", { errorCategory: cloudRuntimeErrorCategory(error, signal) });
 			if (isGeminiRun) {
 				if (error instanceof GeminiCapReachedError) {
@@ -2075,7 +2172,16 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 				prefetchedRunHandle?.close();
 			}
 			await presence?.close().catch(() => undefined);
-			await observability.close();
+			await Promise.all([
+				observability.close(),
+				telemetryReady
+					? recordCloudRunTelemetrySummary({
+							call: (method, args, reqSignal) => this.#paths.call(method, args, reqSignal),
+							binding,
+							summary: observability.telemetry.summary(),
+						})
+					: undefined,
+			]);
 		}
 	}
 
@@ -2951,8 +3057,8 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 							...(mergedNotes.length > 0 ? { notePaths: mergedNotes } : {}),
 						}
 					: {
-							state: "ready",
-							replyText: "Surface turn completed.",
+							state: "failed",
+							replyText: "The turn ended without a completion report.",
 							...(mergedNotes.length > 0 ? { notePaths: mergedNotes } : {}),
 						};
 				return finalOutcome;
@@ -3142,115 +3248,30 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 		}
 
 		const subagentStats = surfaceSubagentManager?.telemetry;
-		await recordCloudRunTelemetrySummary({
-			call: (method, args, reqSignal) => this.#paths.call(method, args, reqSignal),
-			binding,
-			summary: {
-				harness: isGeminiRun ? "gemini" : "codex",
-				model: isGeminiRun ? (context.gemini?.model ?? null) : binding.model,
-				runKind: "surface",
-				surfaceSessionId: sessionId,
-				durationMs: Math.max(0, Math.round(performance.now() - turnStartedAt)),
-				ttftMs: lastTtftMs ?? null,
-				turns: 1,
-				toolCalls: lastToolCalls,
-				subagentCalls: subagentStats?.subagentCalls ?? 0,
-				maxSubagentDepth: subagentStats?.maxSubagentDepth ?? 0,
-				outcome:
-					turnResult.cause !== undefined
-						? signal.aborted
-							? "cancelled"
-							: "failed"
-						: turnResult.state === "needs_input"
-							? "needs_input"
-							: turnResult.state === "failed"
-								? "failed"
-								: "succeeded",
-			},
+		observability.telemetry.update({
+			harness: isGeminiRun ? "gemini" : "codex",
+			model: isGeminiRun ? (context.gemini?.model ?? null) : binding.model,
+			runKind: "surface",
+			surfaceSessionId: sessionId,
+			durationMs: Math.max(0, Math.round(performance.now() - turnStartedAt)),
+			ttftMs: lastTtftMs ?? null,
+			turns: 1,
+			toolCalls: lastToolCalls,
+			subagentCalls: subagentStats?.subagentCalls ?? 0,
+			maxSubagentDepth: subagentStats?.maxSubagentDepth ?? 0,
+			outcome:
+				turnResult.cause !== undefined
+					? signal.aborted
+						? "cancelled"
+						: "failed"
+					: turnResult.state === "needs_input"
+						? "needs_input"
+						: turnResult.state === "failed"
+							? "failed"
+							: "succeeded",
 		});
 		if (turnResult.cause !== undefined) {
 			throw turnResult.cause;
-		}
-		const reviewPolicy =
-			sessionTurnRaw.reviewPolicy === "checks_only" || sessionTurnRaw.reviewPolicy === "critic"
-				? sessionTurnRaw.reviewPolicy
-				: "none";
-		if (reviewPolicy !== "none" && turnResult.state === "ready" && turnInput.isInternal !== true && !signal.aborted) {
-			const verification = await verifySurfaceSessionCompletion({
-				sessionId,
-				prompt: turnInput.prompt,
-				reviewPolicy,
-				port: surfaceTools,
-				context: {
-					companyId: identity.companyId,
-					runId: binding.runId,
-					callId: `verify:${sessionId}`,
-					argumentSha256: createHash("sha256").update(sessionId).digest("hex"),
-					signal,
-				},
-				observability,
-				...(geminiSession?.apiKey
-					? {
-							critic: createGeminiSurfaceCriticEvaluator({
-								apiKey: geminiSession.apiKey,
-								...(geminiSession.apiBaseUrl ? { baseUrl: geminiSession.apiBaseUrl } : {}),
-							}),
-						}
-					: {}),
-			});
-			if (
-				surfaceSlug &&
-				!verification.skipped &&
-				verification.verdict?.verdict === "revise" &&
-				verification.handback &&
-				(verification.handback.fixNumber >= 2 || verification.handback.state === "capped") &&
-				!signal.aborted
-			) {
-				try {
-					const lessonRun = await CloudNativeToolRun.open(
-						binding,
-						this.#control,
-						signal,
-						NATIVE_AUTHORITY_LEASE_SECONDS * 1000,
-					);
-					try {
-						const lessonOps = new CloudNativeToolOperations(lessonRun, this.#control);
-						const opKey = `surface-lesson:${sessionId}:${verification.handback.fixNumber}`;
-						const lessonPath = `QorperaOS/surfaces/${surfaceSlug}/lessons.md`;
-						await lessonOps.execute({
-							operation: {
-								tool: "write_file",
-								toolVersion: "1",
-								logicalOperationKey: opKey,
-								arguments: { path: lessonPath },
-								target: { path: lessonPath },
-								requiresCompanyRevision: true,
-							},
-							authorize: async () => {},
-							perform: async (_operation, { receiptId, signal: performSignal }) => {
-								await persistSurfacePlaybookLesson({
-									folder: folderClient,
-									surfaceSlug,
-									lesson: {
-										sourceKind: "verification_failure",
-										category: verification.verdict!.kind,
-										summary: verification.verdict!.feedback,
-									},
-									operationKey: opKey,
-									receiptId,
-									signal: performSignal,
-								});
-								return { content: { kind: "text", value: "ok" } };
-							},
-							signal: lessonRun.signal,
-						});
-					} finally {
-						await lessonRun.close();
-					}
-				} catch {
-					signal.throwIfAborted();
-				}
-			}
 		}
 		return { providerSessionId: lastProviderSessionId, delivery: { messageCount: 0, finalMessageId: null } };
 	}
@@ -3499,31 +3520,26 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 						signal: runSignal,
 					});
 				if (usageMark.owed) await recordUsage(usageMark.owed);
-				await recordCloudRunTelemetrySummary({
-					call: (method, args, reqSignal) => this.#paths.call(method, args, reqSignal),
-					binding,
-					summary: {
-						harness: "claude-code",
-						model: workerTelemetry?.model ?? outcome.model ?? null,
-						runKind: "claude-worker",
-						inputTokens: workerTelemetry?.tokens.inputTokens ?? 0,
-						outputTokens: workerTelemetry?.tokens.outputTokens ?? 0,
-						cachedInputTokens: workerTelemetry?.tokens.cachedInputTokens ?? 0,
-						cacheWriteInputTokens: workerTelemetry?.tokens.cacheWriteInputTokens ?? 0,
-						totalTokens: workerTelemetry?.tokens.totalTokens ?? 0,
-						totalCostUsd: workerTelemetry?.totalCostUsd ?? null,
-						durationMs:
-							workerTelemetry?.durationMs ?? Math.max(0, Math.round(performance.now() - workerStartedAt)),
-						apiDurationMs: workerTelemetry?.durationApiMs ?? null,
-						turns: workerTelemetry?.turns ?? 0,
-						toolCalls: workerTelemetry?.toolCalls ?? outcome.steps,
-						subagentCalls: workerTelemetry?.subagentCalls ?? 0,
-						maxSubagentDepth: workerTelemetry?.maxSubagentDepth ?? 0,
-						permissionDenials: workerTelemetry?.permissionDenials ?? 0,
-						outcome: outcome.outcome === "succeeded" ? "succeeded" : "blocked",
-						errorCode: outcome.boxFailure ?? outcome.claudeSide ?? null,
-						stepHighlights: workerTelemetry?.stepHighlights ?? [],
-					},
+				input.observability.telemetry.update({
+					harness: "claude-code",
+					model: workerTelemetry?.model ?? outcome.model ?? null,
+					runKind: "claude-worker",
+					inputTokens: workerTelemetry?.tokens.inputTokens ?? 0,
+					outputTokens: workerTelemetry?.tokens.outputTokens ?? 0,
+					cachedInputTokens: workerTelemetry?.tokens.cachedInputTokens ?? 0,
+					cacheWriteInputTokens: workerTelemetry?.tokens.cacheWriteInputTokens ?? 0,
+					totalTokens: workerTelemetry?.tokens.totalTokens ?? 0,
+					totalCostUsd: workerTelemetry?.totalCostUsd ?? null,
+					durationMs: workerTelemetry?.durationMs ?? Math.max(0, Math.round(performance.now() - workerStartedAt)),
+					apiDurationMs: workerTelemetry?.durationApiMs ?? null,
+					turns: workerTelemetry?.turns ?? 0,
+					toolCalls: workerTelemetry?.toolCalls ?? outcome.steps,
+					subagentCalls: workerTelemetry?.subagentCalls ?? 0,
+					maxSubagentDepth: workerTelemetry?.maxSubagentDepth ?? 0,
+					permissionDenials: workerTelemetry?.permissionDenials ?? 0,
+					outcome: outcome.outcome === "succeeded" ? "succeeded" : "blocked",
+					errorCode: outcome.boxFailure ?? outcome.claudeSide ?? null,
+					stepHighlights: workerTelemetry?.stepHighlights ?? [],
 				});
 				runSignal.throwIfAborted();
 				if (log) await withAbortScopes([], (closeSignal) => log.close(closeSignal), 10_000).catch(() => undefined);

@@ -33,6 +33,8 @@ declare
 	v_cancel_m jsonb;
 	v_errcode text;
 	v_ordered jsonb;
+	v_job jsonb;
+	v_change_session uuid;
 begin
 	update public.qorpera_surface_settings set enabled = true, updated_at = clock_timestamp() where singleton = true;
 
@@ -45,6 +47,8 @@ begin
 		v_company, 'Customer Web', 'customer-web', 'live_build', 'web_app', 'browser', '#10b981', null, null, false
 	) ->> 'id')::uuid;
 	reset role;
+	update public.qorpera_surfaces set repository_key = 'test/' || slug, live_head_sha = repeat('a', 40)
+	where id in (v_api_surface, v_web_surface);
 
 	perform set_config('request.jwt.claims', '{"role":"service_role"}', true);
 	set local role service_role;
@@ -145,6 +149,10 @@ begin
 	select (elem ->> 'leaseToken')::uuid into strict v_lease
 	from jsonb_array_elements(v_claimed -> 'sessions') elem
 	where (elem ->> 'sessionId')::uuid = v_api_sess;
+	perform public.qorpera_record_surface_change(
+		v_api_sess, 'api checkout', 'Implement checkout', 'git_range', repeat('a', 40), repeat('b', 40),
+		'{}'::uuid[], array['src/api/checkout.ts']
+	);
 	perform public.qorpera_surface_complete_session_turn(
 		v_api_sess, 'ready', 'API ready for downstream web.', null, array['src/api/checkout.ts'], null, v_lease
 	);
@@ -178,6 +186,10 @@ begin
 	select (elem ->> 'leaseToken')::uuid into strict v_lease
 	from jsonb_array_elements(v_claimed -> 'sessions') elem
 	where (elem ->> 'sessionId')::uuid = v_web_sess;
+	perform public.qorpera_record_surface_change(
+		v_web_sess, 'web checkout', 'Implement checkout', 'git_range', repeat('a', 40), repeat('b', 40),
+		'{}'::uuid[], array['src/pages/checkout.tsx']
+	);
 	perform public.qorpera_surface_complete_session_turn(
 		v_web_sess, 'ready', 'Web UI ready.', null, array['src/pages/checkout.tsx'], null, v_lease
 	);
@@ -194,6 +206,65 @@ begin
 	perform pg_temp.sp3_as(v_owner);
 	set local role authenticated;
 	v_shipped := public.qorpera_ship_mission(v_mission_id);
+	perform pg_temp.sp3_assert(
+		v_shipped ->> 'status' = 'shipping' and v_shipped ->> 'shipSummary' is null
+		and v_shipped ->> 'completedAt' is null and public.qorpera_ship_mission(v_mission_id) = v_shipped,
+		'approval waits for the worker and retrying a shipping request is idempotent'
+	);
+	v_errcode := null;
+	begin
+		perform public.qorpera_cancel_mission(v_mission_id);
+	exception when others then
+		v_errcode := sqlstate;
+	end;
+	perform pg_temp.sp3_assert(v_errcode = '55000', 'mission cannot be cancelled mid-merge');
+	reset role;
+
+	perform set_config('request.jwt.claims', '{"role":"service_role"}', true);
+	set local role service_role;
+	v_claimed := public.qorpera_surface_claim_pending_jobs_for_lane(16, 'code_repo');
+	v_job := v_claimed -> 'merges' -> 0;
+	perform pg_temp.sp3_assert(
+		jsonb_array_length(v_claimed -> 'merges') = 1 and (v_job ->> 'sessionId')::uuid = v_api_sess,
+		'only the upstream merge can start'
+	);
+	perform public.qorpera_surface_complete_merge(
+		(v_job ->> 'jobId')::uuid, 'failed', p_error_detail => 'Temporary failure', p_lease_token => (v_job ->> 'leaseToken')::uuid
+	);
+	v_mission := public.qorpera_native_mission_inspect(v_company, v_mission_id) -> 'mission';
+	perform pg_temp.sp3_assert(
+		v_mission ->> 'status' = 'ready' and v_mission ->> 'shipError' is not null
+		and v_mission ->> 'shipSummary' is null
+		and jsonb_array_length(public.qorpera_surface_claim_pending_jobs_for_lane(16, 'code_repo') -> 'merges') = 0,
+		'failed merge leaves downstream changes staged and the mission retryable'
+	);
+	reset role;
+
+	perform pg_temp.sp3_as(v_owner);
+	set local role authenticated;
+	perform public.qorpera_ship_mission(v_mission_id);
+	reset role;
+	perform set_config('request.jwt.claims', '{"role":"service_role"}', true);
+	set local role service_role;
+	foreach v_change_session in array array[v_api_sess, v_web_sess] loop
+		v_claimed := public.qorpera_surface_claim_pending_jobs_for_lane(16, 'code_repo');
+		v_job := v_claimed -> 'merges' -> 0;
+		perform pg_temp.sp3_assert(
+			jsonb_array_length(v_claimed -> 'merges') = 1 and (v_job ->> 'sessionId')::uuid = v_change_session,
+			'approved tasks merge in dependency order'
+		);
+		perform public.qorpera_surface_complete_merge(
+			(v_job ->> 'jobId')::uuid, 'landed', repeat('a', 40), repeat('b', 40), p_lease_token => (v_job ->> 'leaseToken')::uuid
+		);
+	end loop;
+	reset role;
+	perform pg_temp.sp3_as(v_owner);
+	set local role authenticated;
+	v_shipped := public.qorpera_get_mission(v_mission_id);
+	perform pg_temp.sp3_assert(
+		public.qorpera_ship_mission(v_mission_id) = v_shipped and public.qorpera_cancel_mission(v_mission_id) = v_shipped,
+		'completed mission cannot be shipped twice or relabelled cancelled'
+	);
 	v_ordered := v_shipped -> 'shipSummary' -> 'orderedTasks';
 	perform pg_temp.sp3_assert(
 		v_shipped ->> 'status' = 'completed'

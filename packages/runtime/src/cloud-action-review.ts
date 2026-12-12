@@ -547,6 +547,9 @@ export function cloudActionEffect(
 		case "narrate_app":
 		case "narrate_explainer":
 			return "internal";
+		case "manage_mission":
+			return args.action === "list" || args.action === "inspect" ? "read" : "internal";
+		case "verify_surface_session":
 		case "configure_surface_runtime":
 			return args.action === "inspect" ? "read" : "internal";
 		case "propose_surface":
@@ -561,7 +564,6 @@ export function cloudActionEffect(
 		case "coding_subworktree_create":
 		case "coding_subworktree_merge":
 		case "coding_subworktree_cleanup":
-		case "manage_mission":
 		case "swarm_post_note":
 		case "spawn_cross_surface_session":
 		case "coding_record_change":

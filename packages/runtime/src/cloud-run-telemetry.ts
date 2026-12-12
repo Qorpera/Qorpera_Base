@@ -1,5 +1,6 @@
 import { withAbortScopes } from "./abort-scope.ts";
 import type { CloudNativeToolBinding } from "./cloud-native-tool-authority.ts";
+import type { CloudRuntimeObservation } from "./cloud-runtime-observability.ts";
 
 export interface CloudRunTelemetryStepHighlight {
 	readonly tool: string;
@@ -39,6 +40,97 @@ export interface CloudRunTelemetrySummary {
 
 const MAX_STEP_HIGHLIGHTS = 64;
 const ERROR_CODE_RE = /^[A-Za-z0-9_.:-]{1,100}$/;
+
+export class CloudRunTelemetry {
+	readonly #startedAt = performance.now();
+	readonly #highlights: CloudRunTelemetryStepHighlight[] = [];
+	readonly #tokens = {
+		inputTokens: 0,
+		outputTokens: 0,
+		cachedInputTokens: 0,
+		cacheWriteInputTokens: 0,
+		reasoningOutputTokens: 0,
+		totalTokens: 0,
+	};
+	#details: Partial<CloudRunTelemetrySummary> = {};
+	#turns = 0;
+	#toolCalls = 0;
+	#apiDurationMs: number | null = null;
+	#subagents = 0;
+	#denials = 0;
+	#corrections = 0;
+	#recoveries = 0;
+
+	update(details: Partial<CloudRunTelemetrySummary>): void {
+		this.#details = { ...this.#details, ...details };
+	}
+
+	observe(row: CloudRuntimeObservation, isTool: boolean): void {
+		if (row.phase !== "finish") return;
+		switch (row.operation) {
+			case "model_turn":
+				this.#turns++;
+				for (const key of [
+					"inputTokens",
+					"outputTokens",
+					"cachedInputTokens",
+					"cacheWriteInputTokens",
+					"reasoningOutputTokens",
+					"totalTokens",
+				] as const) {
+					this.#tokens[key] += row[key] ?? 0;
+				}
+				break;
+			case "model_request":
+				if (row.durationMs !== null) this.#apiDurationMs = (this.#apiDurationMs ?? 0) + row.durationMs;
+				break;
+			case "subagent_run":
+				this.#subagents++;
+				break;
+			case "turn_correction":
+				this.#corrections++;
+				break;
+			case "recovery_attempt":
+				this.#recoveries++;
+				break;
+		}
+		if (
+			isTool ||
+			row.operation === "connector" ||
+			row.operation === "claude_code_tool" ||
+			row.operation === "home_command"
+		) {
+			this.#toolCalls++;
+			if (row.status === "denied") this.#denials++;
+			if (this.#highlights.length < MAX_STEP_HIGHLIGHTS) {
+				this.#highlights.push({
+					tool: row.operation,
+					ok: row.status === "succeeded" || row.status === "replayed",
+					ms: row.durationMs ?? 0,
+				});
+			}
+		}
+	}
+
+	summary(): CloudRunTelemetrySummary {
+		return {
+			harness: "codex",
+			runKind: "company",
+			outcome: "succeeded",
+			...this.#tokens,
+			durationMs: Math.max(0, Math.round(performance.now() - this.#startedAt)),
+			apiDurationMs: this.#apiDurationMs,
+			stepHighlights: this.#highlights,
+			turnCorrections: this.#corrections,
+			recoveryAttempts: this.#recoveries,
+			...this.#details,
+			turns: Math.max(this.#turns, this.#details.turns ?? 0),
+			toolCalls: Math.max(this.#toolCalls, this.#details.toolCalls ?? 0),
+			subagentCalls: Math.max(this.#subagents, this.#details.subagentCalls ?? 0),
+			permissionDenials: Math.max(this.#denials, this.#details.permissionDenials ?? 0),
+		};
+	}
+}
 
 function nonNegInt(value: number | undefined): number {
 	return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.round(value) : 0;
@@ -116,7 +208,7 @@ export async function recordCloudRunTelemetrySummary(options: {
 	readonly timeoutMs?: number;
 }): Promise<boolean> {
 	try {
-		await withAbortScopes(
+		const receipt = await withAbortScopes(
 			[],
 			(signal) =>
 				options.call(
@@ -129,7 +221,13 @@ export async function recordCloudRunTelemetrySummary(options: {
 				),
 			options.timeoutMs ?? 3_000,
 		);
-		return true;
+		if (!receipt || typeof receipt !== "object") return false;
+		const row = receipt as Record<string, unknown>;
+		return (
+			row.schema === "qorpera.run-telemetry-summary/v1" &&
+			row.runId === options.binding.runId &&
+			row.recorded === true
+		);
 	} catch {
 		return false;
 	}

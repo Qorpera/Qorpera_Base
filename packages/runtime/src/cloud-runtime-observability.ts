@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { UUID_ANY_CASE_PATTERN as UUID } from "@qorpera/contracts";
+import { CloudRunTelemetry } from "./cloud-run-telemetry.ts";
 
 export const CLOUD_RUNTIME_OBSERVATION_SCHEMA = "qorpera.runtime-observation/v1";
 /** Runtime-owned tools observed under their own registered name. Connector tools
@@ -135,6 +136,7 @@ export const CLOUD_RUNTIME_TOOL_OPERATIONS = [
 	"start_surface_session",
 	"steer_surface_session",
 	"inspect_surface_session",
+	"verify_surface_session",
 	"cancel_surface_session_turn",
 	"configure_surface_runtime",
 	"stage_surface_patch",
@@ -179,7 +181,6 @@ export const CLOUD_RUNTIME_OPERATIONS = [
 	"turn_correction",
 	"recovery_attempt",
 	"subagent_run",
-	"verify_surface_session",
 ] as const;
 export const CLOUD_RUNTIME_OUTCOMES = [
 	"succeeded",
@@ -473,6 +474,7 @@ const LIVE_OPERATIONS: readonly CloudRuntimeOperation[] = ["message_composition"
  * accumulates promises, delays tool calls or changes a product result.
  */
 export class CloudRuntimeObservability {
+	readonly telemetry = new CloudRunTelemetry();
 	readonly #assignmentId: string | null;
 	readonly #publish: CloudRuntimeObservationPublisher;
 	readonly #clock: () => number;
@@ -638,6 +640,7 @@ export class CloudRuntimeObservability {
 	}
 
 	#emit(row: CloudRuntimeObservation): void {
+		this.telemetry.observe(row, (CLOUD_RUNTIME_TOOL_OPERATIONS as readonly string[]).includes(row.operation));
 		if (this.#closed || this.#queue.length >= QUEUE_ROWS) {
 			this.#dropped++;
 			return;

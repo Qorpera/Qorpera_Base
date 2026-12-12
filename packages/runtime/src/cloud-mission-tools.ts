@@ -53,22 +53,26 @@ function asArgumentRefusal(error: unknown): never {
 
 function parseClaimedPaths(raw: unknown): string[] {
 	if (raw === undefined) return [];
-	if (!Array.isArray(raw) || raw.length > 64) {
-		throw new CloudToolArgumentRefusal("claimedPaths must be an array of at most 64 relative paths");
+	if (!Array.isArray(raw) || raw.length > 32) {
+		throw new CloudToolArgumentRefusal("claimedPaths must be an array of at most 32 relative paths");
 	}
 	const out: string[] = [];
+	const seen = new Set<string>();
 	for (const entry of raw) {
 		if (typeof entry !== "string") throw new CloudToolArgumentRefusal("Each claimedPath must be a string");
 		const trimmed = entry.trim();
 		if (
 			!trimmed ||
-			trimmed.length > 512 ||
+			Buffer.byteLength(trimmed) > 256 ||
+			/\p{Cc}/u.test(trimmed) ||
+			seen.has(trimmed.toLowerCase()) ||
 			trimmed.startsWith("/") ||
 			trimmed.includes("\\") ||
 			trimmed.split("/").some((part) => !part || part === "." || part === "..")
 		) {
 			throw new CloudToolArgumentRefusal(`Invalid claimedPath: ${entry}`);
 		}
+		seen.add(trimmed.toLowerCase());
 		out.push(trimmed);
 	}
 	return out;
@@ -168,6 +172,15 @@ function buildBoardTools(options: CloudMissionToolsOptions): CloudNativeTool[] {
 		options.defaultMissionId && isUuid(options.defaultMissionId) ? options.defaultMissionId : null;
 	const defaultSurfaceSlug = options.defaultSurfaceSlug?.trim().toLowerCase() || null;
 	const authorLabel = options.agentLabel?.trim() || "Agent";
+	function resolveMissionId(value: unknown): string {
+		const id =
+			value === undefined || value === null || value === "" ? defaultMissionId : parseUuid(value, "missionId");
+		if (!id) throw new CloudToolArgumentRefusal("missionId is required");
+		if (defaultMissionId && id !== defaultMissionId) {
+			throw new CloudToolArgumentRefusal("This session can only access its own mission board");
+		}
+		return id;
+	}
 
 	const postNoteTool: CloudNativeTool = {
 		name: "swarm_post_note" satisfies CloudRuntimeToolOperation,
@@ -193,11 +206,7 @@ function buildBoardTools(options: CloudMissionToolsOptions): CloudNativeTool[] {
 				if (Object.keys(rec).some((k) => !allowed.includes(k))) {
 					throw new CloudToolArgumentRefusal("swarm_post_note received unsupported fields");
 				}
-				const missionId =
-					rec.missionId !== undefined && rec.missionId !== null && rec.missionId !== ""
-						? parseUuid(rec.missionId, "missionId")
-						: defaultMissionId;
-				if (!missionId) throw new CloudToolArgumentRefusal("missionId is required");
+				const missionId = resolveMissionId(rec.missionId);
 				const topic = typeof rec.topic === "string" ? rec.topic.trim().toLowerCase() : "";
 				if (!TOPIC_PATTERN.test(topic)) {
 					throw new CloudToolArgumentRefusal("topic must be 1..64 slug characters");
@@ -211,9 +220,10 @@ function buildBoardTools(options: CloudMissionToolsOptions): CloudNativeTool[] {
 					throw new CloudToolArgumentRefusal("taskKey is invalid");
 				}
 				const surfaceSlug =
-					rec.surfaceSlug !== undefined && rec.surfaceSlug !== null && rec.surfaceSlug !== ""
-						? String(rec.surfaceSlug).trim().toLowerCase()
-						: (defaultSurfaceSlug ?? undefined);
+					defaultSurfaceSlug ??
+					(typeof rec.surfaceSlug === "string" ? rec.surfaceSlug.trim().toLowerCase() : undefined);
+				if (surfaceSlug && !isSurfaceSlug(surfaceSlug))
+					throw new CloudToolArgumentRefusal("surfaceSlug is invalid");
 				return {
 					missionId,
 					topic,
@@ -269,11 +279,7 @@ function buildBoardTools(options: CloudMissionToolsOptions): CloudNativeTool[] {
 				if (Object.keys(rec).some((k) => !allowed.includes(k))) {
 					throw new CloudToolArgumentRefusal("swarm_read_board received unsupported fields");
 				}
-				const missionId =
-					rec.missionId !== undefined && rec.missionId !== null && rec.missionId !== ""
-						? parseUuid(rec.missionId, "missionId")
-						: defaultMissionId;
-				if (!missionId) throw new CloudToolArgumentRefusal("missionId is required");
+				const missionId = resolveMissionId(rec.missionId);
 				const topic =
 					rec.topic !== undefined && rec.topic !== null && rec.topic !== ""
 						? String(rec.topic).trim().toLowerCase()
@@ -350,7 +356,7 @@ export function cloudMissionTools(options: CloudMissionToolsOptions): CloudNativ
 							prompt: { type: "string", minLength: 1, maxLength: 16000 },
 							surfaceId: { type: "string" },
 							surfaceSlug: { type: "string" },
-							claimedPaths: { type: "array", items: { type: "string" } },
+							claimedPaths: { type: "array", maxItems: 32, items: { type: "string", maxLength: 256 } },
 							dependsOn: { type: "array", items: { type: "string" } },
 							reviewPolicy: { type: "string", enum: [...SURFACE_REVIEW_POLICIES] },
 						},
@@ -372,8 +378,7 @@ export function cloudMissionTools(options: CloudMissionToolsOptions): CloudNativ
 				if (action === "create") {
 					const title = parseBoundedText(rec.title, "title", 160);
 					const goal = parseBoundedText(rec.goal, "goal", 8000);
-					const tasks = rec.tasks !== undefined ? parseTaskList(rec.tasks) : [];
-					return { action, title, goal, tasks };
+					return { action, title, goal, ...(rec.tasks !== undefined ? { tasks: parseTaskList(rec.tasks) } : {}) };
 				}
 				if (action === "add_tasks") {
 					const missionId = parseUuid(rec.missionId, "missionId");
@@ -486,7 +491,7 @@ export function cloudMissionTools(options: CloudMissionToolsOptions): CloudNativ
 				prompt: { type: "string", minLength: 1, maxLength: 16000 },
 				title: { type: "string", minLength: 1, maxLength: 160 },
 				missionId: { type: "string" },
-				claimedPaths: { type: "array", items: { type: "string" } },
+				claimedPaths: { type: "array", maxItems: 32, items: { type: "string", maxLength: 256 } },
 				reviewPolicy: { type: "string", enum: [...SURFACE_REVIEW_POLICIES] },
 			},
 		},
