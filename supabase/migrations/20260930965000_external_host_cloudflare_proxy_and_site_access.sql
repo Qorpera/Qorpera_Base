@@ -227,6 +227,11 @@ select oid, to_jsonb(p) - 'prosrc' as fields
 from pg_proc as p
 where p.pronamespace = 'public'::regnamespace
 	and p.oid = any(array[
+		'public.qorpera_approve_surface_change(uuid,boolean)'::regprocedure,
+		'public.qorpera_approve_session_all(uuid)'::regprocedure,
+		'public.qorpera_ship_surface_track(uuid,boolean)'::regprocedure,
+		'public.qorpera_combine_surface_tracks(uuid,uuid[],boolean)'::regprocedure,
+		'public.qorpera_reply_surface_session(uuid,text,boolean,uuid)'::regprocedure,
 		'public.qorpera_surface_trigger_runtime_refresh(uuid,uuid)'::regprocedure,
 		'public.qorpera_set_company_site_public(uuid,boolean)'::regprocedure,
 		'public.qorpera_authorize_github_sync_credential(uuid,text,uuid,uuid,text,jsonb)'::regprocedure,
@@ -259,6 +264,67 @@ returns void language plpgsql as $$
 begin
 	execute pg_temp.ehcp_apply(pg_get_functiondef(p_target), p_target::text, p_pairs);
 end $$;
+
+do $$
+declare
+	v_target regprocedure;
+begin
+	foreach v_target in array array[
+		'public.qorpera_approve_surface_change(uuid,boolean)'::regprocedure,
+		'public.qorpera_approve_session_all(uuid)'::regprocedure,
+		'public.qorpera_ship_surface_track(uuid,boolean)'::regprocedure
+	] loop
+		perform pg_temp.ehcp_patch(v_target, array[
+			$old$	select * into v_surface from public.qorpera_surfaces where id = v_session.surface_id for update;$old$,
+			$new$	select * into v_surface from public.qorpera_surfaces where id = v_session.surface_id for update;
+	if v_session.exploration_id is not null and not exists (
+		select 1 from public.qorpera_surface_explorations e
+		where e.id = v_session.exploration_id and e.surface_id = v_session.surface_id
+			and e.status = 'chosen' and e.chosen_session_id = v_session.id
+	) then
+		raise exception 'Choose a version before approving its changes' using errcode = '55000';
+	end if;$new$
+		]);
+	end loop;
+end $$;
+
+select pg_temp.ehcp_patch(
+	'public.qorpera_combine_surface_tracks(uuid,uuid[],boolean)'::regprocedure,
+	array[
+		$old$		raise exception 'Track session does not belong to surface' using errcode = '42501';
+	end if;$old$,
+		$new$		raise exception 'Track session does not belong to surface' using errcode = '42501';
+	end if;
+
+	if exists (
+		select 1 from public.qorpera_surface_sessions s
+		where s.id = any(v_session_ids) and s.exploration_id is not null and not exists (
+			select 1 from public.qorpera_surface_explorations e
+			where e.id = s.exploration_id and e.surface_id = s.surface_id
+				and e.status = 'chosen' and e.chosen_session_id = s.id
+		)
+	) then
+		raise exception 'Choose a version before approving its changes' using errcode = '55000';
+	end if;$new$
+	]
+);
+
+select pg_temp.ehcp_patch(
+	'public.qorpera_reply_surface_session(uuid,text,boolean,uuid)'::regprocedure,
+	array[
+		$old$	if p_change_id is not null and not exists (
+		select 1 from public.qorpera_surface_changes ch$old$,
+		$new$	if (v_session.exploration_id is not null and v_session.state = 'discarded') or exists (
+		select 1 from public.qorpera_surface_changes ch
+		where ch.id = p_change_id and ch.session_id = p_session_id and ch.status = 'discarded'
+			and (ch.discarded_by_exploration or ch.option_group_key is not null)
+	) then
+		raise exception 'This version is no longer open' using errcode = '55000';
+	end if;
+	if p_change_id is not null and not exists (
+		select 1 from public.qorpera_surface_changes ch$new$
+	]
+);
 
 select pg_temp.ehcp_patch(
 	'public.qorpera_set_company_site_public(uuid,boolean)'::regprocedure,

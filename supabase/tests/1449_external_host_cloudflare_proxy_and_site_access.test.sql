@@ -21,6 +21,11 @@ declare
 	v_company uuid := (v_claim ->> 'profileId')::uuid;
 	v_env_id uuid;
 	v_site_id uuid;
+	v_set uuid;
+	v_first uuid;
+	v_second uuid;
+	v_choice uuid;
+	v_alternative uuid;
 	v_surface_id uuid;
 	v_studio_id uuid;
 	v_role text;
@@ -336,4 +341,66 @@ begin
 	perform pg_temp.ehcp_assert(v_res ->> 'lastPublishPrNumber' = '42', 'PR number reaches the panel');
 	v_res := public.qorpera_surface_trigger_runtime_refresh(v_surface_id, v_owner);
 	perform pg_temp.ehcp_assert(v_res ->> 'redeployQueued' = 'false', 'runtime config must not trigger GitHub publication');
+
+	perform pg_temp.ehcp_as(v_owner);
+	set local role authenticated;
+	v_set := (public.qorpera_start_surface_session(v_surface_id, 'Explore two headers', null, 'member', null, null,
+		2, 'Headers', array['Bright', 'Quiet']) ->> 'explorationId')::uuid;
+	reset role;
+	select id into strict v_first from public.qorpera_surface_sessions where exploration_id = v_set order by id limit 1;
+	select id into strict v_second from public.qorpera_surface_sessions where exploration_id = v_set and id <> v_first;
+	update public.qorpera_surface_sessions set state = 'ready', base_sha = repeat('a', 40) where exploration_id = v_set;
+	insert into public.qorpera_surface_changes(profile_id, surface_id, session_id, seq, title, kind, parent_sha, head_sha)
+	values (v_company, v_surface_id, v_first, 1, 'Bright', 'git_range', repeat('a', 40), repeat('b', 40))
+	returning id into v_choice;
+	insert into public.qorpera_surface_changes(profile_id, surface_id, session_id, seq, title, kind, parent_sha, head_sha)
+	values (v_company, v_surface_id, v_second, 1, 'Quiet', 'git_range', repeat('a', 40), repeat('c', 40))
+	returning id into v_alternative;
+
+	set local role authenticated;
+	begin
+		perform public.qorpera_approve_surface_change(v_choice);
+		raise exception 'An unchosen version must not be approved';
+	exception when sqlstate '55000' then
+		perform pg_temp.ehcp_assert(sqlerrm = 'Choose a version before approving its changes', sqlerrm);
+	end;
+	begin
+		perform public.qorpera_approve_session_all(v_first);
+		raise exception 'An unchosen session must not be approved';
+	exception when sqlstate '55000' then
+		perform pg_temp.ehcp_assert(sqlerrm = 'Choose a version before approving its changes', sqlerrm);
+	end;
+	begin
+		perform public.qorpera_ship_surface_track(v_first, true);
+		raise exception 'An unchosen track must not be shipped';
+	exception when sqlstate '55000' then
+		perform pg_temp.ehcp_assert(sqlerrm = 'Choose a version before approving its changes', sqlerrm);
+	end;
+	begin
+		perform public.qorpera_combine_surface_tracks(v_surface_id, array[v_first, v_second], true);
+		raise exception 'Combining must not land competing versions';
+	exception when sqlstate '55000' then
+		perform pg_temp.ehcp_assert(sqlerrm = 'Choose a version before approving its changes', sqlerrm);
+	end;
+
+	perform public.qorpera_choose_exploration(v_set, v_first);
+	begin
+		perform public.qorpera_reply_surface_session(v_second, 'Change the font', false, v_alternative);
+		raise exception 'A stale reply must not reopen an eliminated version';
+	exception when sqlstate '55000' then
+		perform pg_temp.ehcp_assert(sqlerrm = 'This version is no longer open', sqlerrm);
+	end;
+	reset role;
+	perform pg_temp.ehcp_assert(
+		(select status = 'staged' from public.qorpera_surface_changes where id = v_choice)
+		and (select state = 'discarded' from public.qorpera_surface_sessions where id = v_second),
+		'Choosing keeps the winner staged and closes the other version'
+	);
+	set local role authenticated;
+	perform public.qorpera_approve_session_all(v_first);
+	reset role;
+	perform pg_temp.ehcp_assert(
+		(select status in ('merging', 'merged') from public.qorpera_surface_changes where id = v_choice),
+		'The chosen layer can be approved'
+	);
 end $$;
