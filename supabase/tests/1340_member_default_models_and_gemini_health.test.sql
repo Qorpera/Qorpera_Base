@@ -121,13 +121,13 @@ begin
 	v_defaults := pg_temp.md_call(pg_temp.md_owner(),
 		format('select public.qorpera_get_member_default_models(%L)', pg_temp.md_profile()));
 	perform pg_temp.base_assert(v_defaults ->> 'schema' = 'qorpera.member-default-models/v1'
-		and v_defaults ->> 'conversationModel' = 'gpt-6.2-sol'
+		and v_defaults ->> 'conversationModel' = 'gpt-6.3-astra'
 		and v_defaults ->> 'conversationEffort' = 'low'
 		and v_defaults ->> 'codingModel' = 'claude-opus-5-5'
 		and v_defaults ->> 'codingEffort' = 'high'
 		and v_defaults -> 'storedConversationModel' = 'null'::jsonb
 		and v_defaults -> 'storedCodingModel' = 'null'::jsonb
-		and v_defaults -> 'codingEfforts' -> 'gpt-6-astra' = '["low","medium","high"]'::jsonb
+		and v_defaults -> 'codingEfforts' -> 'gpt-6.3-astra' = '["low","medium","high"]'::jsonb
 		and (v_defaults ->> 'version')::bigint = 0,
 		'2: initial defaults: ' || v_defaults::text);
 
@@ -149,7 +149,7 @@ begin
 	perform pg_temp.base_assert(pg_temp.md_refused(v_defaults) = '22023', '2: max effort on OpenAI refused: ' || v_defaults::text);
 
 	v_defaults := pg_temp.md_call(pg_temp.md_owner(),
-		format('select public.qorpera_set_member_default_models(%L, null, null, ''gpt-6-astra'', ''xhigh'', 0)', pg_temp.md_profile()));
+		format('select public.qorpera_set_member_default_models(%L, null, null, ''gpt-6.3-astra'', ''xhigh'', 0)', pg_temp.md_profile()));
 	perform pg_temp.base_assert(pg_temp.md_refused(v_defaults) = '22023', '2: xhigh coding effort on OpenAI refused: ' || v_defaults::text);
 
 	v_defaults := pg_temp.md_call(pg_temp.md_owner(),
@@ -167,10 +167,10 @@ begin
 	update public.qorpera_runner_jobs set status = 'failed', last_error = 'Fixture end', finished_at = clock_timestamp() where run_id = v_run.id;
 
 	v_defaults := pg_temp.md_call(pg_temp.md_owner(),
-		format('select public.qorpera_set_member_default_models(%L, ''gpt-6.2-sol'', ''medium'', ''gpt-6-astra'', ''medium'', 1)', pg_temp.md_profile()));
+		format('select public.qorpera_set_member_default_models(%L, ''gpt-6.2-sol'', ''medium'', ''gpt-6.3-astra'', ''medium'', 1)', pg_temp.md_profile()));
 	perform pg_temp.base_assert(v_defaults ->> 'conversationModel' = 'gpt-6.2-sol'
 		and v_defaults ->> 'conversationEffort' = 'medium'
-		and v_defaults ->> 'codingModel' = 'gpt-6-astra'
+		and v_defaults ->> 'codingModel' = 'gpt-6.3-astra'
 		and v_defaults ->> 'codingEffort' = 'medium'
 		and (v_defaults ->> 'version')::bigint = 2,
 		'3: split defaults saved: ' || v_defaults::text);
@@ -208,7 +208,7 @@ begin
 	select run.* into strict v_worker_run from public.qorpera_execution_runs as run
 	join public.qorpera_wake_occurrences as wake on wake.run_id = run.id
 	where wake.id = v_wake.id;
-	perform pg_temp.base_assert(v_worker_run.model_id = 'gpt-6-astra'
+	perform pg_temp.base_assert(v_worker_run.model_id = 'gpt-6.3-astra'
 		and v_worker_run.model_selection = 'member_default'
 		and v_worker_run.reasoning_effort = 'medium',
 		'4: Codex worker-dispatch run uses member coding default model and effort: model='
@@ -217,8 +217,8 @@ begin
 	update public.qorpera_runner_jobs set status = 'failed', last_error = 'Fixture end', finished_at = clock_timestamp() where run_id = v_worker_run.id;
 
 	v_defaults := pg_temp.md_call(pg_temp.md_owner(),
-		format('select public.qorpera_set_member_default_models(%L, ''gpt-6-astra'', ''high'', ''claude-fable-5-2'', ''max'', 2)', pg_temp.md_profile()));
-	perform pg_temp.base_assert(v_defaults ->> 'conversationModel' = 'gpt-6-astra'
+		format('select public.qorpera_set_member_default_models(%L, ''gpt-6.3-astra'', ''high'', ''claude-fable-5-2'', ''max'', 2)', pg_temp.md_profile()));
+	perform pg_temp.base_assert(v_defaults ->> 'conversationModel' = 'gpt-6.3-astra'
 		and v_defaults ->> 'codingModel' = 'claude-fable-5-2'
 		and v_defaults ->> 'codingEffort' = 'max'
 		and (v_defaults ->> 'version')::bigint = 3,
@@ -233,7 +233,7 @@ begin
 		'4: Claude coding default resolves worker to claude-fable-5-2 at max even when chat is OpenAI: ' || to_jsonb(v_worker)::text);
 
 	v_run := pg_temp.md_turn(v_carol, 'Hello on OpenAI default');
-	perform pg_temp.base_assert(v_run.model_id = 'gpt-6-astra' and v_run.model_selection = 'member_default'
+	perform pg_temp.base_assert(v_run.model_id = 'gpt-6.3-astra' and v_run.model_selection = 'member_default'
 		and v_run.reasoning_effort = 'high' and v_run.claude_model is null and v_run.gemini_model is null,
 		'4: OpenAI conversational default pinned on run: model=' || coalesce(v_run.model_id, 'null')
 			|| ' sel=' || coalesce(v_run.model_selection, 'null') || ' effort=' || coalesce(v_run.reasoning_effort, 'null'));
@@ -267,7 +267,7 @@ begin
 
 	v_defaults := pg_temp.md_call(pg_temp.md_owner(),
 		format('select public.qorpera_get_member_default_models(%L)', v_profile_b));
-	perform pg_temp.base_assert(v_defaults ->> 'conversationModel' = 'gpt-6.2-sol'
+	perform pg_temp.base_assert(v_defaults ->> 'conversationModel' = 'gpt-6.3-astra'
 		and v_defaults ->> 'storedConversationModel' = 'gemini-4-neon',
 		'5: Company B reports effective fallback alongside stored Gemini default: ' || v_defaults::text);
 
@@ -309,8 +309,8 @@ begin
 		'5: successful Gemini usage clears last error: ' || v_key_state::text);
 
 	v_defaults := pg_temp.md_call(pg_temp.md_owner(),
-		format('select public.qorpera_set_member_default_models(%L, ''gpt-6-astra'', null, null, null, 5)', pg_temp.md_profile()));
-	perform pg_temp.base_assert(v_defaults ->> 'conversationModel' = 'gpt-6-astra'
+		format('select public.qorpera_set_member_default_models(%L, ''gpt-6.3-astra'', null, null, null, 5)', pg_temp.md_profile()));
+	perform pg_temp.base_assert(v_defaults ->> 'conversationModel' = 'gpt-6.3-astra'
 		and (v_defaults ->> 'version')::bigint = 6,
 		'5: switched conversational default from Gemini to GPT: ' || v_defaults::text);
 
@@ -321,7 +321,7 @@ begin
 		'5: saving cap with null defaultForChats updates cap without reverting default model: ' || v_key_state::text);
 	v_defaults := pg_temp.md_call(pg_temp.md_owner(),
 		format('select public.qorpera_get_member_default_models(%L)', pg_temp.md_profile()));
-	perform pg_temp.base_assert(v_defaults ->> 'conversationModel' = 'gpt-6-astra',
+	perform pg_temp.base_assert(v_defaults ->> 'conversationModel' = 'gpt-6.3-astra',
 		'5: cap save preserved GPT conversational default: ' || v_defaults::text);
 
 	v_defaults := pg_temp.md_call(pg_temp.md_owner(),
@@ -394,7 +394,7 @@ begin
 		format('select public.qorpera_revoke_gemini_key(%L)', pg_temp.md_profile()));
 	v_defaults := pg_temp.md_call(pg_temp.md_owner(),
 		format('select public.qorpera_get_member_default_models(%L)', pg_temp.md_profile()));
-	perform pg_temp.base_assert(v_defaults ->> 'conversationModel' = 'gpt-6.2-sol'
+	perform pg_temp.base_assert(v_defaults ->> 'conversationModel' = 'gpt-6.3-astra'
 		and v_defaults ->> 'codingModel' = 'claude-fable-5-2',
 		'5: revoking Gemini key resets conversational default without touching coding default: ' || v_defaults::text);
 

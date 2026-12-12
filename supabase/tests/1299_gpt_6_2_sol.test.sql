@@ -78,21 +78,21 @@ savepoint sx_menu;
 do $$
 declare v_result jsonb; v_bob uuid := '92400000-0000-4000-8000-000000000031';
 begin
-	perform pg_temp.base_assert(pg_temp.sx_staff(v_bob) = 'gpt-6.2-sol/gpt-6.2-sol'
-		and pg_temp.sx_staff('92400000-0000-4000-8000-000000000032') = 'gpt-6.2-sol/gpt-6.2-sol',
-		'1: an agent whose agent.md names no model is on GPT-6.2 Sol, its mapping too: ' || pg_temp.sx_staff(v_bob));
+	perform pg_temp.base_assert(pg_temp.sx_staff(v_bob) = 'gpt-6.3-astra/gpt-6.3-astra'
+		and pg_temp.sx_staff('92400000-0000-4000-8000-000000000032') = 'gpt-6.3-astra/gpt-6.3-astra',
+		'1: an agent whose agent.md names no model is on GPT-6.3 Astra, its mapping too: ' || pg_temp.sx_staff(v_bob));
 	v_result := pg_temp.sx_get(v_bob);
-	perform pg_temp.base_assert(pg_temp.sx_list(v_result, 'models') = 'gpt-6-astra,gpt-6.2-sol'
-		and v_result ->> 'model_id' = 'gpt-6.2-sol' and (v_result ->> 'version')::integer = 0
+	perform pg_temp.base_assert(pg_temp.sx_list(v_result, 'models') = 'gpt-6.3-astra,gpt-6.2-sol'
+		and v_result ->> 'model_id' = 'gpt-6.3-astra' and (v_result ->> 'version')::integer = 0
 		and pg_temp.sx_list(v_result, 'gpt-6.2-sol') = 'low,medium,high'
-		and pg_temp.sx_list(v_result, 'gpt-6-astra') = 'low,medium,high'
+		and pg_temp.sx_list(v_result, 'gpt-6.3-astra') = 'low,medium,high'
 		and (select count(*) from jsonb_object_keys(v_result -> 'efforts')) = 2,
-		'1: the menu offers GPT-6 Astra and GPT-6.2 Sol, and a conversation with no pick reads GPT-6.2 Sol: '
+		'1: the menu offers GPT-6.3 Astra and GPT-6.2 Sol, and a conversation with no pick reads GPT-6.3 Astra: '
 		|| v_result::text);
 	delete from public.qorpera_staff_provider_models where profile_id = pg_temp.sx_profile() and staff_agent_id = v_bob;
 	v_result := pg_temp.sx_get(v_bob);
-	perform pg_temp.base_assert(v_result ->> 'model_id' = 'gpt-6.2-sol',
-		'1: with no agent model either, the default is GPT-6.2 Sol: ' || v_result::text);
+	perform pg_temp.base_assert(v_result ->> 'model_id' = 'gpt-6.3-astra',
+		'1: with no agent model either, the default is GPT-6.3 Astra: ' || v_result::text);
 end $$;
 rollback to savepoint sx_menu;
 
@@ -104,11 +104,11 @@ declare v_result jsonb; v_bob uuid := '92400000-0000-4000-8000-000000000031';
 	v_carol uuid := '92400000-0000-4000-8000-000000000032';
 begin
 	v_result := pg_temp.sx_get(v_bob);
-	perform pg_temp.base_assert(pg_temp.sx_list(v_result, 'models') = 'gpt-6-astra,gpt-6.2-sol,claude-fable-5-2,claude-opus-5-5'
+	perform pg_temp.base_assert(pg_temp.sx_list(v_result, 'models') = 'gpt-6.3-astra,gpt-6.2-sol,claude-fable-5-2,claude-opus-5-5'
 		and pg_temp.sx_list(v_result, 'gpt-6.2-sol') = 'low,medium,high,xhigh'
 		and pg_temp.sx_list(v_result, 'claude-opus-5-5') = 'low,medium,high,xhigh,max'
 		and not (v_result -> 'efforts') ? 'gpt-6.1-sol',
-		'2: a member who may pick Claude gets GPT-6 Astra, GPT-6.2 Sol and Claude; GPT-6.2 Sol takes extra high: '
+		'2: a member who may pick Claude gets GPT-6.3 Astra, GPT-6.2 Sol and Claude; GPT-6.2 Sol takes extra high: '
 		|| v_result::text);
 	v_result := pg_temp.sx_set(v_bob, 'gpt-6.2-sol', 'xhigh');
 	perform pg_temp.base_assert(v_result ->> 'model_id' = 'gpt-6.2-sol' and v_result ->> 'reasoning_effort' = 'xhigh'
@@ -120,6 +120,8 @@ begin
 	perform pg_temp.base_assert(pg_temp.sx_refused(v_result) = '22023', '2: GPT-6.1 Sol is refused: ' || v_result::text);
 	v_result := pg_temp.sx_set(v_bob, 'gpt-6.1-sol', 'low');
 	perform pg_temp.base_assert(pg_temp.sx_refused(v_result) = '22023', '2: with an effort too: ' || v_result::text);
+	v_result := pg_temp.sx_set(v_bob, 'gpt-6-astra');
+	perform pg_temp.base_assert(pg_temp.sx_refused(v_result) = '22023', '2: the old Astra is refused: ' || v_result::text);
 	v_result := pg_temp.sx_set(v_bob, 'gpt-6.2-astra');
 	perform pg_temp.base_assert(pg_temp.sx_refused(v_result) = '22023', '2: GPT-6.2 Astra is not offered: ' || v_result::text);
 	v_result := pg_temp.sx_set(v_bob, 'claude-opus-5-5', 'max');
@@ -138,12 +140,12 @@ do $$
 declare v_run public.qorpera_execution_runs; v_binding jsonb; v_bob uuid := '92400000-0000-4000-8000-000000000031';
 begin
 	v_run := pg_temp.sx_turn(v_bob, 'What is next?');
-	perform pg_temp.base_assert(v_run.model_provider = 'openai' and v_run.model_id = 'gpt-6.2-sol'
+	perform pg_temp.base_assert(v_run.model_provider = 'openai' and v_run.model_id = 'gpt-6.3-astra'
 		and v_run.model_selection = 'provider_mapping' and v_run.claude_model is null,
-		'3: a member''s turn with no pick runs GPT-6.2 Sol, the agent''s model: ' || to_jsonb(v_run)::text);
+		'3: a member''s turn with no pick runs GPT-6.3 Astra, the agent''s model: ' || to_jsonb(v_run)::text);
 	v_binding := pg_temp.base_start(v_run.id);
-	perform pg_temp.base_assert(public.qorpera_describe_native_tool_authority(v_binding) #>> '{identity,model}' = 'gpt-6.2-sol',
-		'3: and the tool authority names GPT-6.2 Sol: ' || public.qorpera_describe_native_tool_authority(v_binding)::text);
+	perform pg_temp.base_assert(public.qorpera_describe_native_tool_authority(v_binding) #>> '{identity,model}' = 'gpt-6.3-astra',
+		'3: and the tool authority names GPT-6.3 Astra: ' || public.qorpera_describe_native_tool_authority(v_binding)::text);
 end $$;
 rollback to savepoint sx_turn;
 
@@ -151,11 +153,11 @@ savepoint sx_turn_astra;
 do $$
 declare v_run public.qorpera_execution_runs; v_bob uuid := '92400000-0000-4000-8000-000000000031';
 begin
-	perform pg_temp.sx_set(v_bob, 'gpt-6-astra', 'high');
+	perform pg_temp.sx_set(v_bob, 'gpt-6.3-astra', 'high');
 	v_run := pg_temp.sx_turn(v_bob, 'What is next?');
-	perform pg_temp.base_assert(v_run.model_id = 'gpt-6-astra' and v_run.model_selection = 'session_override'
+	perform pg_temp.base_assert(v_run.model_id = 'gpt-6.3-astra' and v_run.model_selection = 'session_override'
 		and v_run.reasoning_effort = 'high',
-		'3: a conversation where the member picked GPT-6 Astra keeps it: ' || to_jsonb(v_run)::text);
+		'3: a conversation where the member picked GPT-6.3 Astra keeps it: ' || to_jsonb(v_run)::text);
 end $$;
 rollback to savepoint sx_turn_astra;
 
@@ -218,7 +220,7 @@ begin
 		'4: a conversation on GPT-6.1 Sol moves to GPT-6.2 Sol with its effort, its version moved on; a GPT-6 Astra pick stays: '
 		|| to_jsonb(v_moved)::text || to_jsonb(v_kept)::text);
 	perform pg_temp.base_assert(pg_temp.sx_staff(v_bob) = 'gpt-6.2-sol/gpt-6.2-sol'
-		and pg_temp.sx_staff(v_carol) = 'gpt-6-astra/gpt-6-astra' and pg_temp.sx_staff(v_alice) = 'gpt-6.2-sol/gpt-6.2-sol',
+		and pg_temp.sx_staff(v_carol) = 'gpt-6-astra/gpt-6-astra' and pg_temp.sx_staff(v_alice) = 'gpt-6.3-astra/gpt-6.3-astra',
 		'4: an agent with no model in its agent.md moves to GPT-6.2 Sol with its mapping; one that names GPT-6 Astra keeps it: '
 		|| pg_temp.sx_staff(v_bob) || ' ' || pg_temp.sx_staff(v_carol));
 end $$;
@@ -230,11 +232,11 @@ begin
 	foreach v_function in array array['public.qorpera_get_session_model(uuid)',
 		'public.qorpera_set_session_model(uuid,text,bigint,text)',
 		'public.qorpera_company_state_index_agent(uuid,uuid,uuid,uuid,text,uuid,jsonb,jsonb)'] loop
-		perform pg_temp.base_assert(strpos(pg_get_functiondef(v_function::regprocedure), 'gpt-6.2-sol') > 0
-			and strpos(pg_get_functiondef(v_function::regprocedure), 'gpt-6.1-sol') = 0, '5: ' || v_function || ' names GPT-6.2 Sol only');
+		perform pg_temp.base_assert(strpos(pg_get_functiondef(v_function::regprocedure), 'gpt-6.3-astra') > 0
+			and strpos(pg_get_functiondef(v_function::regprocedure), 'gpt-6.1-sol') = 0, '5: ' || v_function || ' names GPT-6.3 Astra');
 	end loop;
 	perform pg_temp.base_assert(strpos(pg_get_functiondef('public.qorpera_company_state_index_agent(uuid,uuid,uuid,uuid,text,uuid,jsonb,jsonb)'::regprocedure),
-		'gpt-6-astra') = 0, '5: the agent index has no GPT-6 Astra default left');
+		'gpt-6.2-sol') = 0, '5: the agent index defaults to Astra instead of Sol');
 	perform pg_temp.base_assert(has_function_privilege('authenticated', 'public.qorpera_get_session_model(uuid)', 'execute')
 		and has_function_privilege('authenticated', 'public.qorpera_set_session_model(uuid,text,bigint,text)', 'execute')
 		and not has_function_privilege('anon', 'public.qorpera_set_session_model(uuid,text,bigint,text)', 'execute')

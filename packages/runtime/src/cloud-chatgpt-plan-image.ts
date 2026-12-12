@@ -21,7 +21,7 @@ import {
 } from "./cloud-picture-channel.ts";
 
 export const CHATGPT_PLAN_DEFAULT_API_BASE = CHATGPT_PLAN_RESOURCE;
-export const DEFAULT_CHATGPT_PLAN_IMAGE_MODEL = "gpt-6.2-sol";
+export const DEFAULT_CHATGPT_PLAN_IMAGE_MODEL = "gpt-6.3-astra";
 
 const MAX_PLAN_TOKEN_BYTES = 16 * 1024;
 const MAX_PLAN_IMAGE_RESPONSE_BYTES = 24 * 1024 * 1024;

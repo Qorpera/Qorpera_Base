@@ -155,7 +155,7 @@ const NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const EVENT_TYPE = /^[\x21-\x7e]{1,128}$/;
 const encoder = new TextEncoder();
 
-export const AGENT_MODELS = Object.freeze(["gpt-6-astra", "gpt-6-sol", "gpt-6-luna"] as const);
+export const AGENT_MODELS = Object.freeze(["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6-sol", "gpt-6-luna"] as const);
 export const COMPANY_STATE_EFFORTS = Object.freeze(["low", "medium", "high"] as const);
 export const ROUTINE_WHEN = Object.freeze([
 	"every",
@@ -901,7 +901,8 @@ function agent(split: FrontMatterSplit, fields: StateFields, problems: StateProb
 		STAFF_CHARACTER_IDS,
 		Object.keys(RETIRED_STAFF_CHARACTERS) as RetiredStaffCharacterId[],
 	);
-	const model = fields.choice("model", false, AGENT_MODELS);
+	const selected = fields.choice("model", false, AGENT_MODELS, ["gpt-6-astra"] as const);
+	const model = selected === "gpt-6-astra" ? "gpt-6.3-astra" : selected;
 	const effort = fields.choice("effort", false, COMPANY_STATE_EFFORTS);
 	const instructions = bodyText(split, problems, "the agent's instructions", true, 32768);
 	if (instructions !== null && /[\u0001-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(instructions))

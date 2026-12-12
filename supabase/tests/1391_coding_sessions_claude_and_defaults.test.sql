@@ -238,7 +238,7 @@ begin
 	);
 	v_sponsor := public.qorpera_surface_resolve_coding_sponsor(v_company_a, v_env_a, v_owner, true, null, false);
 	perform pg_temp.ccd_assert(
-		v_sponsor ->> 'status' = 'ok' and v_sponsor ->> 'harness' = 'codex' and v_sponsor ->> 'model' = 'gpt-6.2-sol',
+		v_sponsor ->> 'status' = 'ok' and v_sponsor ->> 'harness' = 'codex' and v_sponsor ->> 'model' = 'gpt-6.3-astra',
 		'before Claude coding bundle activates, implicit member with Claude login stays on codex: ' || v_sponsor::text
 	);
 
@@ -605,7 +605,7 @@ begin
 	);
 
 	update public.qorpera_member_default_models
-	set coding_model = 'gpt-6-astra', coding_effort = 'medium', version = version + 1
+	set coding_model = 'gpt-6.3-astra', coding_effort = 'medium', version = version + 1
 	where user_id = v_owner;
 
 	perform pg_temp.ccd_as(v_owner);
@@ -628,7 +628,7 @@ begin
 		v_worker_gpt.harness is null
 			and v_worker_gpt.claude_login_id is null
 			and v_cs_gpt.harness = 'codex'
-			and v_cs_gpt.model = 'gpt-6-astra',
+			and v_cs_gpt.model = 'gpt-6.3-astra',
 		'explicit OpenAI Coding & working routes to codex even while Claude login is active: ' || to_jsonb(v_cs_gpt)::text
 	);
 
