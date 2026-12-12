@@ -1246,6 +1246,21 @@ describe("the collect's rules on the machine, as the tree's", { timeout: 180_000
 		agree(files(500), taken.answer);
 		expect(refused.run).toEqual({ code: 3, signal: null, output: "SITE_TOO_MANY_FILES\n" });
 		agree(files(501), refused.answer);
+		const nativeAllowed = await pool.run(async (m, name) => {
+			await m.site(name, files(520), "dist");
+			const run = await m.collected(name, {
+				QORPERA_SITE_FOLDER: "dist",
+				QORPERA_SITE_MAX_FILES: "10000",
+				QORPERA_SITE_MAX_BYTES: String(512 * 1024 * 1024),
+				QORPERA_SITE_MAX_FILE_BYTES: String(100 * 1024 * 1024),
+				QORPERA_SITE_MAX_FOLDERS: "10000",
+			});
+			return { run, answer: codeSiteCollectAnswer(run.output, run.code, { native: true }) };
+		});
+		expect(nativeAllowed.run.code).toBe(0);
+		expect(nativeAllowed.answer).toEqual({
+			made: { tree: expect.any(String), files: 520, bytes: expect.any(Number) },
+		});
 	});
 
 	it("takes 100 folders, counted on every file's way, and refuses 101", async () => {

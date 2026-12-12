@@ -1,7 +1,10 @@
 // @vitest-environment jsdom
 import type { SwarmMission } from "@qorpera/contracts";
 import { describe, expect, it, vi } from "vitest";
+import { parseRoute, routeHash } from "../src/app/router.ts";
 import { MissionControlView } from "../src/app/views/mission-control-view.ts";
+import type { Cloud } from "../src/cloud/client.ts";
+import { createWebMissions } from "../src/cloud/missions.ts";
 import { canShipMission, extractMissionIds, renderMissionBriefCard } from "../src/ui/mission-brief-card.ts";
 
 function makeMission(overrides: Partial<SwarmMission> = {}): SwarmMission {
@@ -168,5 +171,28 @@ describe("Mission Brief Card & Mission Control View", () => {
 		view.el.querySelector<HTMLButtonElement>('[data-act="mission-ship"]')!.click();
 		await vi.waitFor(() => expect(client.shipMission).toHaveBeenCalledWith(ready.id));
 		view.dispose();
+	});
+
+	it("parses and hashes the missions route and wraps mission RPCs", async () => {
+		const companyId = "11111111-1111-4111-8111-111111111111";
+		const route = parseRoute(`#/c/${companyId}/missions`);
+		expect(route).toEqual({ name: "company", profileId: companyId, section: "missions" });
+		expect(routeHash(route)).toBe(`#/c/${companyId}/missions`);
+
+		const ready = makeMission();
+		const rpc = vi.fn(async (name: string) => {
+			if (name === "qorpera_list_missions") return [ready];
+			if (name === "qorpera_get_mission") return ready;
+			if (name === "qorpera_ship_mission") return { ...ready, status: "completed" };
+			throw new Error(`unexpected ${name}`);
+		});
+		const client = createWebMissions({ rpc } as unknown as Cloud);
+		const listed = await client.listMissions(companyId);
+		expect(listed).toHaveLength(1);
+		expect(listed[0]?.id).toBe(ready.id);
+		const loaded = await client.getMission(ready.id);
+		expect(loaded.title).toBe("Checkout v2 launch");
+		const shipped = await client.shipMission(ready.id);
+		expect(shipped.status).toBe("completed");
 	});
 });

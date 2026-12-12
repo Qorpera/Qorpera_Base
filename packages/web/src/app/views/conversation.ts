@@ -1,5 +1,5 @@
 import { companyPathKey } from "@qorpera/cloud-client/company-state-shared";
-import type { PhoneCallRecord } from "@qorpera/contracts";
+import type { PhoneCallRecord, SwarmMission } from "@qorpera/contracts";
 import type { EmailDraftAction, EmailDraftContent } from "../../cloud/email-drafts.ts";
 import { isGmailDraft, questionInput } from "../../cloud/interactions.ts";
 import type { InterfaceChangeSubject } from "../../cloud/interface-changes.ts";
@@ -58,6 +58,7 @@ import { interfaceEmblem } from "../../ui/interface-emblem.ts";
 import { matchesKey } from "../../ui/keys.ts";
 import { appCard, type LinkedSite, markdown, markdownBubbles } from "../../ui/markdown.ts";
 import { findMentions, type MentionTarget, matchTargets, mentionParts, mentionQuery } from "../../ui/mentions.ts";
+import { extractMissionIds, renderMissionBriefCard } from "../../ui/mission-brief-card.ts";
 import { easing, foldFrom, leave, playOnce, reducedMotion } from "../../ui/motion.ts";
 import { PhoneCallCardController } from "../../ui/phone-call-card.ts";
 import { presentationDay, presentationLocale, presentationTimeZone, t, timeZoneOption } from "../../ui/preferences.ts";
@@ -233,6 +234,7 @@ interface TimestampRow {
 interface MessageParts {
 	author?: { text: string; node: HTMLElement };
 	body: { key: string; nodes: HTMLElement[] };
+	missions?: { key: string; node: HTMLElement };
 	/** Received files: disposed with their part (it may hold an open preview). */
 	files?: { key: string; view: ReceivedAttachments };
 	caption?: HTMLElement;
@@ -513,6 +515,11 @@ export class ConversationView {
 	#renderedMetaKey = "";
 	#renderedItems: readonly TranscriptItem[] | undefined;
 	readonly #phoneCallControllers = new Map<string, PhoneCallCardController>();
+	readonly #missionState = new Map<
+		string,
+		{ mission?: SwarmMission; failed?: boolean; busy?: boolean; pending?: boolean }
+	>();
+	readonly #missionSlots = new Map<string, Set<HTMLElement>>();
 	#memberPhoneNumber: string | null | undefined;
 	#memberPhoneRequested = false;
 	#messagesSnap:
@@ -1170,6 +1177,8 @@ export class ConversationView {
 			controller.dispose();
 		}
 		this.#phoneCallControllers.clear();
+		this.#missionSlots.clear();
+		this.#missionState.clear();
 		this.#foldPreviews.clear();
 		this.#messagesSnap = undefined;
 		this.#skillsCheckedProjection = undefined;
@@ -4336,6 +4345,28 @@ export class ConversationView {
 			this.#markSkills(nodes);
 			body = { key: keys.body, nodes };
 		}
+		const missionIds =
+			item.kind === "agent" && !item.erased && this.#actions.missions ? extractMissionIds(item.text) : [];
+		const missionsKey = missionIds.join(",");
+		let missionsPart = before?.missions;
+		if (!missionsKey) {
+			missionsPart = undefined;
+		} else if (missionsPart?.key !== missionsKey) {
+			const container = h("div", { class: "message-mission-cards" });
+			for (const missionId of missionIds) {
+				const slot = h("div", { class: "message-mission-card-slot", "data-mission-slot": missionId });
+				let slots = this.#missionSlots.get(missionId);
+				if (!slots) {
+					slots = new Set();
+					this.#missionSlots.set(missionId, slots);
+				}
+				slots.add(slot);
+				this.#paintMissionSlot(missionId, slot);
+				this.#ensureMissionLoaded(missionId);
+				container.append(slot);
+			}
+			missionsPart = { key: missionsKey, node: container };
+		}
 		let files = before?.files;
 		if (!item.attachmentCount) {
 			files?.view.dispose();
@@ -4360,19 +4391,97 @@ export class ConversationView {
 		else if (captionText && !caption) caption = h("div", { class: "message-caption" }, captionText);
 		placeChildren(
 			element,
-			[authorPart?.node, ...body.nodes, files?.view.el, caption].filter((node): node is HTMLElement =>
-				Boolean(node),
+			[authorPart?.node, ...body.nodes, missionsPart?.node, files?.view.el, caption].filter(
+				(node): node is HTMLElement => Boolean(node),
 			),
 		);
 		const message: MessageParts = {
 			body,
 			...(authorPart ? { author: authorPart } : {}),
+			...(missionsPart ? { missions: missionsPart } : {}),
 			...(files ? { files } : {}),
 			...(caption ? { caption } : {}),
 		};
 		if (!base) return { key: "", time: "", element, message };
 		base.message = message;
 		return base;
+	}
+
+	#paintMissionSlot(missionId: string, slot: HTMLElement): void {
+		const entry = this.#missionState.get(missionId);
+		const adapter = this.#actions.missions;
+		if (!adapter) {
+			replace(slot);
+			return;
+		}
+		if (!entry?.mission) {
+			replace(slot, entry?.failed ? null : h("p", { class: "mission-brief-loading" }, t("Loading missions…")));
+			return;
+		}
+		replace(
+			slot,
+			renderMissionBriefCard(entry.mission, {
+				busy: entry.busy === true,
+				onShip: (id) => this.#runMissionAction(id, () => adapter.client.shipMission(id, this.#lifetime.signal)),
+				onCancel: (id) => this.#runMissionAction(id, () => adapter.client.cancelMission(id, this.#lifetime.signal)),
+				onPostNote: async (id, body) => {
+					await this.#runMissionAction(id, async () => {
+						await adapter.client.postMissionNote(id, "review", body, this.#lifetime.signal);
+						return await adapter.client.getMission(id, this.#lifetime.signal);
+					});
+				},
+				...(adapter.onOpenSurface ? { onOpenSurface: adapter.onOpenSurface } : {}),
+			}),
+		);
+	}
+
+	#repaintMission(missionId: string): void {
+		const slots = this.#missionSlots.get(missionId);
+		if (!slots) return;
+		for (const slot of [...slots]) {
+			if (!slot.isConnected) {
+				slots.delete(slot);
+				continue;
+			}
+			this.#paintMissionSlot(missionId, slot);
+		}
+	}
+
+	#ensureMissionLoaded(missionId: string): void {
+		const adapter = this.#actions.missions;
+		if (!adapter || this.#disposed) return;
+		const existing = this.#missionState.get(missionId);
+		if (existing?.mission || existing?.pending) return;
+		const next = { ...existing, pending: true, failed: false };
+		this.#missionState.set(missionId, next);
+		void adapter.client
+			.getMission(missionId, this.#lifetime.signal)
+			.then((mission) => {
+				if (this.#disposed) return;
+				this.#missionState.set(missionId, { mission, pending: false, failed: false, busy: false });
+				this.#repaintMission(missionId);
+			})
+			.catch(() => {
+				if (this.#disposed) return;
+				this.#missionState.set(missionId, { pending: false, failed: true, busy: false });
+				this.#repaintMission(missionId);
+			});
+	}
+
+	async #runMissionAction(missionId: string, action: () => Promise<SwarmMission>): Promise<void> {
+		if (this.#disposed) return;
+		const current = this.#missionState.get(missionId);
+		this.#missionState.set(missionId, { ...current, busy: true });
+		this.#repaintMission(missionId);
+		try {
+			const updated = await action();
+			if (this.#disposed) return;
+			this.#missionState.set(missionId, { mission: updated, pending: false, failed: false, busy: false });
+		} catch {
+			if (this.#disposed) return;
+			this.#missionState.set(missionId, { ...current, busy: false });
+		}
+		this.#repaintMission(missionId);
 	}
 
 	#renderStatus(conversation: ConversationState, canWrite: boolean, session: HostedSession | undefined): void {

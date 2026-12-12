@@ -1,4 +1,5 @@
 import type { CloudCompanyFolderClient } from "./cloud-company-folder-client.ts";
+import type { CloudCompanyFolderUnit } from "./cloud-folder-client-schema.ts";
 
 export const SURFACE_LESSONS_MAX_BYTES = 8 * 1024;
 export const SURFACE_LESSONS_FILE_MAX_BYTES = 16 * 1024;
@@ -186,4 +187,51 @@ export async function loadSurfaceInstitutionalMemory(
 	}
 
 	return { playbookMarkdown, companySkills };
+}
+
+export async function persistSurfacePlaybookLesson(options: {
+	readonly folder: Pick<CloudCompanyFolderClient, "readText" | "commit">;
+	readonly surfaceSlug: string;
+	readonly lesson: DistillLessonInput;
+	readonly operationKey: string;
+	readonly receiptId: string;
+	readonly signal: AbortSignal;
+}): Promise<{ readonly written: boolean; readonly path: string; readonly count: number }> {
+	const slug = options.surfaceSlug.trim().toLowerCase();
+	const path = surfaceLessonsPath(slug);
+	const bullet = distillLessonBullet(options.lesson);
+	if (!slug || !bullet) return { written: false, path, count: 0 };
+
+	let existingText: string | null = null;
+	let existingVersion: string | undefined;
+	try {
+		const read = await options.folder.readText(path, SURFACE_LESSONS_FILE_MAX_BYTES, options.signal);
+		if (read) {
+			existingText = read.text;
+			existingVersion = read.entry.version;
+		}
+	} catch {
+		options.signal.throwIfAborted();
+	}
+
+	const merged = mergeLessonMarkdown(existingText, bullet);
+	if (!merged.added) return { written: false, path, count: merged.count };
+
+	const units: CloudCompanyFolderUnit[] = [];
+	if (existingText === null) {
+		units.push(
+			{ op: "mkdir", path: "QorperaOS" },
+			{ op: "mkdir", path: "QorperaOS/surfaces" },
+			{ op: "mkdir", path: `QorperaOS/surfaces/${slug}` },
+		);
+	}
+	units.push({
+		op: "write",
+		path,
+		content: { text: merged.text, mediaType: "text/markdown" },
+		...(existingVersion ? { expectedVersion: existingVersion } : {}),
+	});
+
+	await options.folder.commit(options.operationKey, units, { receiptId: options.receiptId }, options.signal);
+	return { written: true, path, count: merged.count };
 }

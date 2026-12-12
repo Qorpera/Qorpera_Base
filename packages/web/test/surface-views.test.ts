@@ -3700,4 +3700,58 @@ describe("removing a session from the Sessions list", () => {
 		view.dispose();
 		store.dispose();
 	});
+
+	it("hands off work to another surface from the session drawer", async () => {
+		const site = summary();
+		const brand = summary({
+			id: "99999999-9999-4999-8999-999999999902",
+			slug: "identity",
+			title: "Identity",
+			archetype: "studio",
+		});
+		const active = session(["staged"], { id: SESSION, surfaceId: site.id, state: "ready" });
+		const spawned = session(["staged"], {
+			id: "33333333-3333-4333-8333-333333333399",
+			surfaceId: brand.id,
+			state: "running",
+			title: "Refresh palette",
+		});
+		const spawnCrossSurfaceSession = vi.fn(async () => spawned);
+		const client = fakeClient({
+			listSurfaces: vi.fn(async () => [site, brand]),
+			getSurfaceWorkspace: vi.fn(async () => workspace([active], { surface: site })),
+			spawnCrossSurfaceSession,
+		});
+		const store = storeWith(client);
+		await store.load();
+		const view = new SurfaceView({ store, mount: () => undefined, openMigration: () => undefined }, "website");
+		document.body.append(view.el);
+		await flush();
+		store.openDrawer(site.id, active.id);
+		await flush();
+		view.update();
+
+		const toggle = view.el.querySelector<HTMLButtonElement>('[data-act="toggle-handoff"]')!;
+		expect(toggle).not.toBeNull();
+		toggle.click();
+		await flush();
+		view.update();
+
+		const select = view.el.querySelector<HTMLSelectElement>(".surface-handoff-target")!;
+		expect(select.value).toBe(brand.slug);
+		const input = view.el.querySelector<HTMLInputElement>(".surface-handoff-prompt")!;
+		input.value = "Sync hero palette with new landing page";
+		view.el.querySelector<HTMLButtonElement>('[data-act="submit-handoff"]')!.click();
+		await flush();
+
+		expect(spawnCrossSurfaceSession).toHaveBeenCalledWith({
+			sourceSurfaceId: site.id,
+			targetSurfaceSlug: brand.slug,
+			prompt: "Sync hero palette with new landing page",
+			sourceRef: { sessionId: active.id },
+		});
+
+		view.dispose();
+		store.dispose();
+	});
 });

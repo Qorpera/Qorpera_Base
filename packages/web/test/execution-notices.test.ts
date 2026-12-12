@@ -289,7 +289,7 @@ describe("company notices", () => {
 		);
 	});
 
-	it("silences operational run_no_progress and machine-capacity notices", async () => {
+	it("surfaces operational run_no_progress and machine-capacity notices", async () => {
 		const stalled: MemberNotification = {
 			...item(78),
 			kind: "run_no_progress",
@@ -325,17 +325,25 @@ describe("company notices", () => {
 			lifetime.signal,
 			undefined,
 			undefined,
-			undefined,
+			(agentId) => (agentId === id(83) ? "Soren" : undefined),
 			undefined,
 			onCountChange,
 		);
 		document.body.append(view.el);
 		cleanup.push(() => view.dispose());
 		await settle();
-		expect(view.el.hidden).toBe(true);
-		expect(view.count).toBe(0);
-		expect(onCountChange).not.toHaveBeenCalled();
-		expect(client.acknowledgeNotification).not.toHaveBeenCalled();
+		expect(view.el.hidden).toBe(false);
+		expect(view.count).toBe(2);
+		expect(view.el.querySelector("p")?.textContent).toBe(
+			"Soren has made no progress for 15 minutes. Open the thread to steer or stop it.",
+		);
+		expect(onCountChange).toHaveBeenCalledWith(2);
+		view.el.querySelector<HTMLButtonElement>("button[data-action='dismiss-notification']")?.click();
+		await settle();
+		expect(client.acknowledgeNotification).toHaveBeenCalledWith(stalled.notificationId, expect.any(AbortSignal));
+		expect(view.el.querySelector("p")?.textContent).toBe(
+			"All 2 company machines are in use (2/2). New parallel runs wait until a slot frees up.",
+		);
 	});
 
 	it("says who moved a routine off the member's login, and dismisses it like any line (20260930095000)", async () => {

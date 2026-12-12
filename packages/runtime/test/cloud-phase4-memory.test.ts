@@ -6,6 +6,7 @@ import {
 	distillLessonBullet,
 	loadSurfaceInstitutionalMemory,
 	mergeLessonMarkdown,
+	persistSurfacePlaybookLesson,
 	surfaceLessonsPath,
 } from "../src/cloud-lesson-distiller.ts";
 import { buildSurfaceTurnBrief } from "../src/cloud-surface-turn-context.ts";
@@ -183,5 +184,88 @@ describe("Phase 4 institutional memory, lesson distiller, and swarm diagnostics 
 		expect(report.summary.subagentAdoptionPct).toBe(41.7);
 		expect(report.recentRuns[0]?.maxSubagentDepth).toBe(2);
 		expect(report.lessons[0]?.lesson).toBe("Keep pricing visible");
+	});
+
+	it("persists deduplicated lessons to QorperaOS/surfaces/<slug>/lessons.md", async () => {
+		let stored: { text: string; version: string } | null = null;
+		const commits: unknown[] = [];
+		const folder = {
+			readText: async () =>
+				stored
+					? {
+							text: stored.text,
+							entry: {
+								path: "QorperaOS/surfaces/website/lessons.md",
+								kind: "file" as const,
+								version: stored.version,
+								bytes: Buffer.byteLength(stored.text),
+								updatedAt: "2026-12-11T00:00:00Z",
+								mediaType: "text/markdown",
+							},
+						}
+					: null,
+			commit: async (_opKey: string, units: readonly unknown[]) => {
+				commits.push(units);
+				const writeUnit = units.find(
+					(unit): unit is { op: "write"; content: { text: string } } =>
+						typeof unit === "object" && unit !== null && (unit as { op?: unknown }).op === "write",
+				);
+				if (writeUnit) {
+					stored = { text: writeUnit.content.text, version: `v${commits.length}` };
+				}
+				return { commitId: `c-${commits.length}`, companyRevision: commits.length, units: [] };
+			},
+		};
+		const controller = new AbortController();
+		const first = await persistSurfacePlaybookLesson({
+			folder: folder as unknown as Parameters<typeof persistSurfacePlaybookLesson>[0]["folder"],
+			surfaceSlug: "website",
+			lesson: {
+				sourceKind: "verification_failure",
+				category: "verify",
+				summary: "Run typecheck before marking ready",
+				date: "2026-12-11",
+			},
+			operationKey: "op-1",
+			receiptId: "rcpt-1",
+			signal: controller.signal,
+		});
+		expect(first).toEqual({ written: true, path: "QorperaOS/surfaces/website/lessons.md", count: 1 });
+		expect(commits).toHaveLength(1);
+
+		const dup = await persistSurfacePlaybookLesson({
+			folder: folder as unknown as Parameters<typeof persistSurfacePlaybookLesson>[0]["folder"],
+			surfaceSlug: "website",
+			lesson: {
+				sourceKind: "verification_failure",
+				category: "verify",
+				summary: "Run typecheck before marking ready",
+				date: "2026-12-12",
+			},
+			operationKey: "op-2",
+			receiptId: "rcpt-2",
+			signal: controller.signal,
+		});
+		expect(dup.written).toBe(false);
+		expect(commits).toHaveLength(1);
+
+		const second = await persistSurfacePlaybookLesson({
+			folder: folder as unknown as Parameters<typeof persistSurfacePlaybookLesson>[0]["folder"],
+			surfaceSlug: "website",
+			lesson: {
+				sourceKind: "verification_failure",
+				category: "critic",
+				summary: "Preserve mobile nav menu toggle",
+				date: "2026-12-12",
+			},
+			operationKey: "op-3",
+			receiptId: "rcpt-3",
+			signal: controller.signal,
+		});
+		expect(second).toEqual({ written: true, path: "QorperaOS/surfaces/website/lessons.md", count: 2 });
+		expect(commits).toHaveLength(2);
+		expect(commits[1]).toEqual([
+			expect.objectContaining({ op: "write", path: "QorperaOS/surfaces/website/lessons.md", expectedVersion: "v1" }),
+		]);
 	});
 });

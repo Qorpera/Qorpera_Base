@@ -505,6 +505,10 @@ export const CONVERSATION: Record<string, string> = {
 		"Dit login {account} har nået sin forbrugsgrænse, og det arbejde, det betalte for, er stoppet. Det fortsætter ikke af sig selv.",
 	"Your login reached its usage limit, and the work it paid for stopped. It does not go on by itself.":
 		"Dit login har nået sin forbrugsgrænse, og det arbejde, det betalte for, er stoppet. Det fortsætter ikke af sig selv.",
+	"{agent} has made no progress for {minutes} minutes. Open the thread to steer or stop it.":
+		"{agent} har ikke gjort fremskridt i {minutes} minutter. Åbn tråden for at styre eller stoppe den.",
+	"All {ceiling} company machines are in use ({used}/{ceiling}). New parallel runs wait until a slot frees up.":
+		"Alle {ceiling} virksomhedsmaskiner er i brug ({used}/{ceiling}). Nye parallelle kørsler venter, til en plads bliver ledig.",
 	"Use {account}": "Brug {account}",
 	"Use {account} for all {count} chats waiting on this login":
 		"Brug {account} til alle {count} chats, der venter på dette login",

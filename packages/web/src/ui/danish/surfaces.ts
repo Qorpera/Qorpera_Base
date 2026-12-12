@@ -1022,4 +1022,10 @@ export const SURFACES: Record<string, string> = {
 	"No missions in this view.": "Ingen missioner i denne visning.",
 	"Could not load missions.": "Kunne ikke hente missioner.",
 	"Mission action failed.": "Missionshandling fejlede.",
+	Missions: "Missioner",
+	"Reconcile ({count})": "Sammenflet ({count})",
+	"Handoff to another surface": "Overdrag til en anden surface",
+	"Cancel handoff": "Annuller overdragelse",
+	"What should the target surface do?": "Hvad skal mål-surfacen gøre?",
+	"Send handoff": "Send overdragelse",
 };

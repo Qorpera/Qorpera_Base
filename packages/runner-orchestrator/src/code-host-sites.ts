@@ -93,11 +93,23 @@ async function readObjects(
 
 export async function readCodeSiteTree(
 	job: CodeHostJob,
-	value: { repository: CloudCodingRepository; tree: string },
+	value: { repository: CloudCodingRepository; tree: string; native?: boolean },
 ): Promise<{ files: CodeSiteTreeFile[]; manifestSha256: string }> {
-	const input = closed(value, ["repository", "tree"]);
-	const repository = keptRepositoryOf(input.repository),
+	const hasNative = typeof value === "object" && value !== null && "native" in value;
+	let repository: ReturnType<typeof keptRepositoryOf>;
+	let tree: unknown;
+	let native = false;
+	if (hasNative) {
+		const input = closed(value, ["repository", "tree", "native"]);
+		repository = keptRepositoryOf(input.repository);
 		tree = input.tree;
+		if (typeof input.native !== "boolean") throw new Error("INVALID_CODE_HOST_JOB");
+		native = input.native;
+	} else {
+		const input = closed(value, ["repository", "tree"]);
+		repository = keptRepositoryOf(input.repository);
+		tree = input.tree;
+	}
 	if (typeof tree !== "string" || !SHA.test(tree)) throw new Error("INVALID_CODE_HOST_JOB");
 	return withJob(job, repository, async (run) => {
 		if (job.preparedKeptArea !== run.area) {
@@ -143,7 +155,7 @@ export async function readCodeSiteTree(
 				}
 			}
 			folders += next.length;
-			if (folders > CODE_SITE_MAX_FOLDERS)
+			if (folders > (native ? MAX_SURFACE_WALK_FOLDERS : CODE_SITE_MAX_FOLDERS))
 				throw new CodeSiteTreeInvalid({ code: "SITE_TOO_MANY_FOLDERS", path: null, variable: null });
 			level = next;
 		}
@@ -153,7 +165,7 @@ export async function readCodeSiteTree(
 			const sized = (
 				await run.gitOk(run.repo, ["cat-file", "--batch-check"], READ_FAILED, {
 					stdin: Buffer.from(blobs.map((entry) => `${entry.name}\n`).join("")),
-					maximumOutputBytes: MAX_LISTING,
+					maximumOutputBytes: native ? Math.max(MAX_LISTING, blobs.length * 80) : MAX_LISTING,
 				})
 			)
 				.toString("latin1")
@@ -169,7 +181,7 @@ export async function readCodeSiteTree(
 				entry.bytes = Number(size);
 			});
 		}
-		const problem = codeSiteTreeProblem(entries);
+		const problem = native ? nativeSiteTreeProblem(entries) : codeSiteTreeProblem(entries);
 		if (problem) throw new CodeSiteTreeInvalid(problem);
 		const versions = [...new Map(entries.map((entry) => [entry.name, entry.bytes])).entries()],
 			length = versions.reduce((sum, [name, bytes]) => sum + `${name} blob ${bytes}\n`.length + bytes + 1, 0);

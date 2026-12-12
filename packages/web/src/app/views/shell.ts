@@ -2130,12 +2130,14 @@ export function renderRail(container: HTMLElement, company: CompanyController, c
 	].filter((element) => element !== null);
 	const reattachedSurfaceRail = surfaceRail !== undefined && surfaceRail.el.parentElement !== parts.list;
 	const reattachedAgentsHub = agentsHub !== null && agentsHub.parentElement !== parts.dock;
+	const missionsLink = surfaceRail ? syncMissionsLink(company, profileId, context.route) : null;
 	reconcile(
 		parts.list,
 		[
 			...listNotices,
 			cofounderElement ? parts.cofounderGroup : null,
 			surfaceRail ? surfaceRail.el : null,
+			missionsLink,
 			parts.loading ?? null,
 			...(agentsHub || surfaceRail ? [] : legacyNodes),
 			hiddenCount ? hiddenGroup.el : null,
@@ -2239,6 +2241,33 @@ interface AgentsHubInput {
 	readonly workingStaff: readonly HostedStaffAgent[];
 	readonly scheduledStaff: readonly HostedStaffAgent[];
 	readonly idleStaff: readonly HostedStaffAgent[];
+}
+
+const missionsLinks = new WeakMap<CompanyController, HTMLAnchorElement>();
+function syncMissionsLink(company: CompanyController, profileId: string, route: Route): HTMLAnchorElement {
+	let link = missionsLinks.get(company);
+	if (!link) {
+		link = h(
+			"a",
+			{
+				class: "rail-item rail-missions-link",
+				href: `#/c/${profileId}/missions`,
+			},
+			icon("grid"),
+			h("span", { class: "rail-label" }, t("Missions")),
+		);
+		missionsLinks.set(company, link);
+	}
+	const href = `#/c/${profileId}/missions`;
+	if (link.getAttribute("href") !== href) link.setAttribute("href", href);
+	const label = link.querySelector<HTMLElement>(".rail-label");
+	const text = t("Missions");
+	if (label && label.textContent !== text) label.textContent = text;
+	const active = route.name === "company" && route.section === "missions";
+	link.classList.toggle("active", active);
+	if (active) link.setAttribute("aria-current", "page");
+	else link.removeAttribute("aria-current");
+	return link;
 }
 
 const agentsHubs = new WeakMap<CompanyController, AgentsHubParts>();

@@ -124,7 +124,7 @@ import {
 import { synthesizeGeminiSpeech } from "./cloud-gemini-tts.ts";
 import { cloudGoodWillTools } from "./cloud-good-will-tools.ts";
 import { cloudHiringTools } from "./cloud-hiring-tools.ts";
-import { loadSurfaceInstitutionalMemory } from "./cloud-lesson-distiller.ts";
+import { loadSurfaceInstitutionalMemory, persistSurfacePlaybookLesson } from "./cloud-lesson-distiller.ts";
 import { composeCloudLightAsk } from "./cloud-light-ask.ts";
 import type { CloudMachineCommandGateway } from "./cloud-machine-command-http.ts";
 import { type CloudMachineCodingValues, cloudMachineTools } from "./cloud-machine-tools.ts";
@@ -3176,7 +3176,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 				? sessionTurnRaw.reviewPolicy
 				: "none";
 		if (reviewPolicy !== "none" && turnResult.state === "ready" && turnInput.isInternal !== true && !signal.aborted) {
-			await verifySurfaceSessionCompletion({
+			const verification = await verifySurfaceSessionCompletion({
 				sessionId,
 				prompt: turnInput.prompt,
 				reviewPolicy,
@@ -3198,6 +3198,59 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 						}
 					: {}),
 			});
+			if (
+				surfaceSlug &&
+				!verification.skipped &&
+				verification.verdict?.verdict === "revise" &&
+				verification.handback &&
+				(verification.handback.fixNumber >= 2 || verification.handback.state === "capped") &&
+				!signal.aborted
+			) {
+				try {
+					const lessonRun = await CloudNativeToolRun.open(
+						binding,
+						this.#control,
+						signal,
+						NATIVE_AUTHORITY_LEASE_SECONDS * 1000,
+					);
+					try {
+						const lessonOps = new CloudNativeToolOperations(lessonRun, this.#control);
+						const opKey = `surface-lesson:${sessionId}:${verification.handback.fixNumber}`;
+						const lessonPath = `QorperaOS/surfaces/${surfaceSlug}/lessons.md`;
+						await lessonOps.execute({
+							operation: {
+								tool: "write_file",
+								toolVersion: "1",
+								logicalOperationKey: opKey,
+								arguments: { path: lessonPath },
+								target: { path: lessonPath },
+								requiresCompanyRevision: true,
+							},
+							authorize: async () => {},
+							perform: async (_operation, { receiptId, signal: performSignal }) => {
+								await persistSurfacePlaybookLesson({
+									folder: folderClient,
+									surfaceSlug,
+									lesson: {
+										sourceKind: "verification_failure",
+										category: verification.verdict!.kind,
+										summary: verification.verdict!.feedback,
+									},
+									operationKey: opKey,
+									receiptId,
+									signal: performSignal,
+								});
+								return { content: { kind: "text", value: "ok" } };
+							},
+							signal: lessonRun.signal,
+						});
+					} finally {
+						await lessonRun.close();
+					}
+				} catch {
+					signal.throwIfAborted();
+				}
+			}
 		}
 		return { providerSessionId: lastProviderSessionId, delivery: { messageCount: 0, finalMessageId: null } };
 	}

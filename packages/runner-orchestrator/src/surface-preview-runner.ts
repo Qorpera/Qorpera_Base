@@ -97,7 +97,7 @@ export function previewSiteProblemDetail(
 			what = `has more than ${native ? NATIVE_SITE_MAX_FILES : CODE_SITE_MAX_FILES} web files`;
 			break;
 		case "SITE_TOO_MANY_FOLDERS":
-			what = `has web files in more than ${CODE_SITE_MAX_FOLDERS} folders`;
+			what = `has web files in more than ${native ? NATIVE_SITE_MAX_FILES : CODE_SITE_MAX_FOLDERS} folders`;
 			break;
 		case "SITE_FILE_TOO_LARGE":
 			what = named(native ? "has a file over 100 MB" : "has a file over 10 MB");
@@ -157,7 +157,11 @@ function withTail(head: string, tail: string): string {
 	return kept.length === 0 ? head : `${head}\n${kept.join("\n")}`;
 }
 
-export function previewBuildOutcome(run: CodeChecksRun, recipe: SurfacePreviewRecipe): SurfacePreviewBuildOutcome {
+export function previewBuildOutcome(
+	run: CodeChecksRun,
+	recipe: SurfacePreviewRecipe,
+	options?: { readonly native?: boolean },
+): SurfacePreviewBuildOutcome {
 	const command = [...recipe.run.replace(/\s+/g, " ").trim()];
 	const shownRun =
 		command.length <= PREVIEW_BUILD_RUN_SHOWN
@@ -174,7 +178,7 @@ export function previewBuildOutcome(run: CodeChecksRun, recipe: SurfacePreviewRe
 		};
 	}
 	if (run.state === "site_refused")
-		return { outcome: "failed", errorDetail: previewSiteProblemDetail(run.problem, recipe.folder) };
+		return { outcome: "failed", errorDetail: previewSiteProblemDetail(run.problem, recipe.folder, options) };
 	if (run.state === "not_run") {
 		return {
 			outcome: "failed",

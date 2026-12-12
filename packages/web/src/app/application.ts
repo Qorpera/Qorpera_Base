@@ -9,6 +9,7 @@ import {
 	isSurfaceLinkedDatabaseName,
 	type StudioBinaryRef,
 	type SurfaceSummary,
+	type SwarmMission,
 } from "@qorpera/contracts";
 import type { User } from "@supabase/supabase-js";
 import { withAbortScopes } from "../cloud/abort-scope.ts";
@@ -25,6 +26,7 @@ import { createWebEventHooks } from "../cloud/event-hooks.ts";
 import { interfacePageCalls } from "../cloud/interface-pages.ts";
 import { connectExistingGoogleMailbox, pauseGoogleMailbox, reusableGoogleMailAccounts } from "../cloud/mail.ts";
 import { createWebMemberNotifications } from "../cloud/member-notifications.ts";
+import { createWebMissions } from "../cloud/missions.ts";
 import { createWebNativeSubscription } from "../cloud/native-subscription.ts";
 import { UUID_PATTERN } from "../cloud/parse.ts";
 import { type CodeReleases, codeReleaseCalls } from "../cloud/releases.ts";
@@ -122,6 +124,7 @@ import type { GroupDetails } from "./views/group-details.ts";
 import { HubController, renderHub } from "./views/hub.ts";
 import { _bootHub } from "./views/lazy-boot-hub.ts";
 import type { MemberChatView } from "./views/member-chat.ts";
+import type { MissionControlView } from "./views/mission-control-view.ts";
 import {
 	hasWebsiteIdea,
 	keepWebsiteIdea,
@@ -231,6 +234,7 @@ const teamViewModule = lazyModule(() => lazySettingsModule.load().then((mod) => 
 const memberChatModule = lazyModule(() => lazyQuickModule.load().then((mod) => mod.memberChat));
 const newConversationModule = lazyModule(() => lazyQuickModule.load().then((mod) => mod.newConversation));
 const whatsNewModule = lazyModule(() => lazyOpsModule.load().then((mod) => mod.whatsNew));
+const missionControlModule = lazyModule(() => lazyOpsModule.load().then((mod) => mod.missionControl));
 const agentDetailsModule = lazyModule(() => lazyOpsModule.load().then((mod) => mod.agentDetails));
 const groupDetailsModule = lazyModule(() => lazyQuickModule.load().then((mod) => mod.groupDetails));
 
@@ -260,6 +264,7 @@ export function registerLazyApplicationModules(modules: {
 	readonly memberChat?: typeof import("./views/member-chat.ts");
 	readonly newConversation?: typeof import("./views/new-conversation.ts");
 	readonly whatsNew?: typeof import("./views/whats-new.ts");
+	readonly missionControl?: typeof import("./views/mission-control-view.ts");
 	readonly agentDetails?: typeof import("./views/agent-details.ts");
 	readonly groupDetails?: typeof import("./views/group-details.ts");
 }): void {
@@ -279,6 +284,7 @@ export function registerLazyApplicationModules(modules: {
 		newProgramModule.set(mod.newProgram);
 		siteViewModule.set(mod.siteView);
 		whatsNewModule.set(mod.whatsNew);
+		missionControlModule.set(mod.missionControl);
 		agentDetailsModule.set(mod.agentDetails);
 	}
 	if (modules.lazySettings) {
@@ -316,6 +322,7 @@ export function registerLazyApplicationModules(modules: {
 	if (modules.memberChat) memberChatModule.set(modules.memberChat);
 	if (modules.newConversation) newConversationModule.set(modules.newConversation);
 	if (modules.whatsNew) whatsNewModule.set(modules.whatsNew);
+	if (modules.missionControl) missionControlModule.set(modules.missionControl);
 	if (modules.agentDetails) agentDetailsModule.set(modules.agentDetails);
 	if (modules.groupDetails) groupDetailsModule.set(modules.groupDetails);
 }
@@ -905,6 +912,25 @@ export function mountApplication(
 	let whatsNewPage:
 		| { readonly company: CompanyController; readonly view: WhatsNewView; readonly el: HTMLElement }
 		| undefined;
+	let missionsPage:
+		| { readonly company: CompanyController; readonly view: MissionControlView; readonly el: HTMLElement }
+		| undefined;
+	const missionsClient = createWebMissions(cloud);
+	const companyMissionsCache = new WeakMap<
+		CompanyController,
+		{ missions: readonly SwarmMission[]; fetched: boolean }
+	>();
+	const openMissionSurface = (controller: CompanyController, surfaceSlug: string, sessionId?: string): void => {
+		const store = surfacesOf(controller);
+		const target = store?.state.surfaces.find((item) => item.slug === surfaceSlug);
+		if (target && sessionId) store?.openDrawer(target.id, sessionId);
+		navigate({
+			name: "company",
+			profileId: controller.profile.profileId,
+			section: "surface",
+			id: surfaceSlug,
+		});
+	};
 	let newProgramPage: { readonly company: CompanyController; readonly view: NewProgramPage } | undefined;
 	let surfaceView: { readonly company: CompanyController; readonly view: SurfaceView } | undefined;
 	const pendingSurfaceDisposals = new Set<() => void>();
@@ -1177,6 +1203,8 @@ export function mountApplication(
 		siteView = undefined;
 		whatsNewPage?.view.dispose();
 		whatsNewPage = undefined;
+		missionsPage?.view.dispose();
+		missionsPage = undefined;
 		newProgramPage?.view.dispose();
 		newProgramPage = undefined;
 		surfaceView?.view.dispose();
@@ -1214,6 +1242,7 @@ export function mountApplication(
 			appPage?.el,
 			siteView?.el,
 			whatsNewPage?.el,
+			missionsPage?.el,
 			newProgramPage?.view.el,
 			surfaceView?.view.el,
 			conceptsView?.el,
@@ -1229,6 +1258,8 @@ export function mountApplication(
 		siteView = undefined;
 		whatsNewPage?.view.dispose();
 		whatsNewPage = undefined;
+		missionsPage?.view.dispose();
+		missionsPage = undefined;
 		newProgramPage?.view.dispose();
 		newProgramPage = undefined;
 		surfaceView?.view.dispose();
@@ -2244,6 +2275,23 @@ export function mountApplication(
 				appQuestions.set(controller, questions);
 				controller.signal.addEventListener("abort", questions.watch(), { once: true });
 			}
+			let cachedMissions = companyMissionsCache.get(controller);
+			if (!cachedMissions) {
+				cachedMissions = { missions: [], fetched: false };
+				companyMissionsCache.set(controller, cachedMissions);
+			}
+			const loadedSurfaces = surfacesOf(controller);
+			if (!cachedMissions.fetched && loadedSurfaces && loadedSurfaces.state.surfaces.length > 0) {
+				cachedMissions.fetched = true;
+				void missionsClient
+					.listMissions(controller.profile.profileId, 20, controller.signal)
+					.then((list) => {
+						if (disposed || controller.signal.aborted) return;
+						cachedMissions!.missions = list;
+						if (company === controller) render();
+					})
+					.catch(() => undefined);
+			}
 			return {
 				questions,
 				agent: (agentId) => controller.staffById(agentId),
@@ -2254,6 +2302,14 @@ export function mountApplication(
 				surfaces: surfacesStoreOf(controller),
 				openSurface: (surfaceSlug) => {
 					location.hash = `#/c/${controller.profile.profileId}/s/${encodeURIComponent(surfaceSlug)}`;
+				},
+				readyMissions: () => cachedMissions!.missions,
+				shipMission: async (missionId) => {
+					const updated = await missionsClient.shipMission(missionId, controller.signal);
+					cachedMissions!.missions = cachedMissions!.missions.map((item) =>
+						item.id === missionId ? updated : item,
+					);
+					if (company === controller) render();
 				},
 			};
 		};
@@ -3026,6 +3082,10 @@ export function mountApplication(
 			whatsNewPage?.view.dispose();
 			whatsNewPage = undefined;
 		}
+		if (route.section !== "missions" || missionsPage?.company !== controller) {
+			missionsPage?.view.dispose();
+			missionsPage = undefined;
+		}
 		if (route.section !== "new-program" || newProgramPage?.company !== controller) {
 			newProgramPage?.view.dispose();
 			newProgramPage = undefined;
@@ -3535,6 +3595,11 @@ export function mountApplication(
 							decisions: questionsHost(),
 							codeReleases: releaseDesk(true),
 							companySites: { client: createWebSites(cloud, controller.profile), canManage: managesSites },
+							missions: {
+								client: missionsClient,
+								onOpenSurface: (surfaceSlug, sessionId) =>
+									openMissionSurface(controller, surfaceSlug, sessionId),
+							},
 							messageErases: {
 								request: (sessionId, eventId, signal) =>
 									messageErases(() => checkConversationAccess(sessionId)).request(sessionId, eventId, signal),
@@ -3929,6 +3994,31 @@ export function mountApplication(
 				const shown = newProgramPage.view.el.parentElement;
 				if (shown?.parentElement !== main)
 					replace(main, h("section", { class: "page program-new-page" }, newProgramPage.view.el));
+				return;
+			}
+			case "missions": {
+				if (!missionsPage) {
+					const loadedMissions = missionControlModule.get();
+					if (!loadedMissions) {
+						if (!main.querySelector(":scope > .page > .skeleton-page"))
+							replace(main, h("section", { class: "page" }, pageSkeleton(t("Missions"))));
+						void missionControlModule.load().then(() => {
+							if (!disposed) render();
+						});
+						return;
+					}
+					const view = new loadedMissions.MissionControlView({
+						companyId: controller.profile.profileId,
+						client: missionsClient,
+						onOpenSurface: (surfaceSlug, sessionId) => openMissionSurface(controller, surfaceSlug, sessionId),
+					});
+					missionsPage = {
+						company: controller,
+						view,
+						el: h("section", { class: "page missions-page" }, view.el),
+					};
+				}
+				if (missionsPage.el.parentElement !== main) replace(main, missionsPage.el);
 				return;
 			}
 			case "whats-new": {

@@ -360,6 +360,19 @@ while todo:
 					paths.append(p)
 paths.sort()
 RULE=re.compile(rb"${PART}(/${PART}){0,15}")
+def env_limit(name,default):
+	raw=E.get(name)
+	if not raw:
+		return default
+	try:
+		value=int(raw)
+		return value if value>0 else default
+	except ValueError:
+		return default
+MAX_FILES=env_limit(b"QORPERA_SITE_MAX_FILES",${CODE_SITE_MAX_FILES})
+MAX_BYTES=env_limit(b"QORPERA_SITE_MAX_BYTES",${CODE_SITE_MAX_BYTES})
+MAX_FILE_BYTES=env_limit(b"QORPERA_SITE_MAX_FILE_BYTES",${CODE_SITE_MAX_FILE_BYTES})
+MAX_FOLDERS=env_limit(b"QORPERA_SITE_MAX_FOLDERS",${CODE_SITE_MAX_FOLDERS})
 files=[]
 total=0
 folders=set()
@@ -370,20 +383,20 @@ for p in paths:
 	with os.fdopen(fd,"rb") as f:
 		if not stat.S_ISREG(os.fstat(fd).st_mode):
 			sys.exit(4)
-		content=f.read(${CODE_SITE_MAX_FILE_BYTES}+1)
-	if len(content)>${CODE_SITE_MAX_FILE_BYTES}:
+		content=f.read(MAX_FILE_BYTES+1)
+	if len(content)>MAX_FILE_BYTES:
 		named(b"SITE_FILE_TOO_LARGE",p)
 	files.append((p,content))
 	total+=len(content)
-	if len(files)>${CODE_SITE_MAX_FILES}:
+	if len(files)>MAX_FILES:
 		say(b"SITE_TOO_MANY_FILES")
-	if total>${CODE_SITE_MAX_BYTES}:
+	if total>MAX_BYTES:
 		say(b"SITE_TOO_LARGE")
 	slash=p.find(b"/")
 	while slash>=0:
 		folders.add(p[:slash])
 		slash=p.find(b"/",slash+1)
-	if len(folders)>${CODE_SITE_MAX_FOLDERS}:
+	if len(folders)>MAX_FOLDERS:
 		say(b"SITE_TOO_MANY_FOLDERS")
 if b"index.html" not in paths:
 	say(b"SITE_NO_INDEX")
@@ -823,6 +836,7 @@ export const CODE_SITE_DROP = [
 // The answers ---------------------------------------------------------------------------------------------------------
 
 const MADE = /^tree ([0-9a-f]{40})\nfiles ([1-9][0-9]{0,2})\nbytes (0|[1-9][0-9]{0,7})\n$/;
+const MADE_NATIVE = /^tree ([0-9a-f]{40})\nfiles ([1-9][0-9]{0,4})\nbytes (0|[1-9][0-9]{0,9})\n$/;
 const MADE_APP = /^tree ([0-9a-f]{40})\nfiles (0|[1-9][0-9]{0,4})\nbytes (0|[1-9][0-9]{0,9})\n$/;
 const REFUSED = /^(SITE_[A-Z_]+)(?: ([^\n]+))?\n$/;
 const VARIABLE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
@@ -859,11 +873,20 @@ function unescaped(detail: string): string {
 export function codeSiteCollectAnswer(
 	output: string,
 	exitCode: number | null,
-	options?: { readonly allowEmpty?: boolean },
+	options?: { readonly allowEmpty?: boolean; readonly native?: boolean },
 ): { made: { tree: string; files: number; bytes: number } } | { problem: CodeSiteProblem } | null {
 	if (exitCode === 0) {
 		if (options?.allowEmpty) {
 			const made = MADE_APP.exec(output);
+			if (!made) return null;
+			const files = Number(made[2]);
+			const total = Number(made[3]);
+			return files <= 10_000 && total <= 512 * 1024 * 1024
+				? { made: { tree: made[1] as string, files, bytes: total } }
+				: null;
+		}
+		if (options?.native) {
+			const made = MADE_NATIVE.exec(output);
 			if (!made) return null;
 			const files = Number(made[2]);
 			const total = Number(made[3]);

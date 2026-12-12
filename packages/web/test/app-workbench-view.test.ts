@@ -2103,4 +2103,47 @@ describe("AppWorkbenchView", () => {
 		view.dispose();
 		store.dispose();
 	});
+
+	it("reconciles selected ready tracks from the combine bar", async () => {
+		const webApp = appSummary();
+		const trackA = session(["staged"], {
+			id: SESSION,
+			surfaceId: webApp.id,
+			state: "ready",
+			title: "Pricing cards",
+		});
+		const trackB = session(["staged"], {
+			id: SESSION_2,
+			surfaceId: webApp.id,
+			state: "ready",
+			title: "Billing toggle",
+			changes: [change(CHANGES[1], 1, "staged", { sessionId: SESSION_2 })],
+		});
+		const reconcileChanges = vi.fn(async () => trackA);
+		const client = fakeClient({
+			listSurfaces: vi.fn(async () => [webApp]),
+			getSurfaceWorkspace: vi.fn(async () => workspace([trackA, trackB], { surface: webApp })),
+			reconcileChanges,
+		});
+		const store = storeWith(client);
+		await store.load();
+		const view = await mountApp(store);
+
+		q<HTMLInputElement>(view, `[data-act="toggle-combine-track"][data-session="${SESSION}"]`).click();
+		await flush();
+		view.update();
+		q<HTMLInputElement>(view, `[data-act="toggle-combine-track"][data-session="${SESSION_2}"]`).click();
+		await flush();
+		view.update();
+
+		const reconcileBtn = q<HTMLButtonElement>(view, '[data-act="combine-reconcile"]');
+		expect(reconcileBtn.textContent).toBe("Reconcile (2)");
+		reconcileBtn.click();
+		await flush();
+
+		expect(reconcileChanges).toHaveBeenCalledWith(webApp.id, [CHANGES[0], CHANGES[1]]);
+
+		view.dispose();
+		store.dispose();
+	});
 });

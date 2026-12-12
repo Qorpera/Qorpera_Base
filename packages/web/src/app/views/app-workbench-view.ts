@@ -1120,13 +1120,23 @@ export class AppWorkbenchView {
 		}
 		const canCombine = combinableIds.size >= 2;
 		const combineSelected = [...this.#combineSelected].sort();
-		const combineBusy = Boolean(store.state.busy[`combine-tracks:${surface.id}`]);
+		const combineChangeIds = active
+			.filter((session) => this.#combineSelected.has(session.id))
+			.flatMap((session) =>
+				session.changes
+					.filter((change) => change.status === "staged" || change.status === "conflicted")
+					.map((change) => change.id),
+			);
+		const combineBusy = Boolean(
+			store.state.busy[`combine-tracks:${surface.id}`] || store.state.busy[`reconcile:${surface.id}`],
+		);
 		const combineArmed = this.#armedKey === "combine-ship";
 		const key = JSON.stringify([
 			surface.id,
 			this.#historyOpen,
 			canCombine,
 			combineSelected,
+			combineChangeIds,
 			combineBusy,
 			combineArmed,
 			active.map((s) => [
@@ -1222,6 +1232,18 @@ export class AppWorkbenchView {
 										combineArmed,
 									),
 								),
+								combineChangeIds.length >= 2
+									? h(
+											"button",
+											{
+												type: "button",
+												class: "btn btn-small",
+												disabled: combineBusy,
+												"data-act": "combine-reconcile",
+											},
+											t("Reconcile ({count})", { count: combineChangeIds.length }),
+										)
+									: null,
 								h(
 									"button",
 									{
@@ -2668,6 +2690,22 @@ export class AppWorkbenchView {
 				if (!result || !this.#isActiveSurface(surface.id)) return;
 				store.setMode("preview");
 				this.#options.onFullPreview?.();
+				return;
+			}
+			case "combine-reconcile": {
+				const workspace = store.workspace(surface.id);
+				const changeIds = (workspace?.activeSessions ?? [])
+					.filter((session) => this.#combineSelected.has(session.id))
+					.flatMap((session) =>
+						session.changes
+							.filter((change) => change.status === "staged" || change.status === "conflicted")
+							.map((change) => change.id),
+					);
+				if (changeIds.length < 2) return;
+				const reconciled = await store.reconcileChanges(surface.id, changeIds);
+				if (!this.#isActiveSurface(surface.id)) return;
+				if (reconciled) this.#combineSelected.clear();
+				this.update(this.#surface!);
 				return;
 			}
 			case "combine-ship": {
