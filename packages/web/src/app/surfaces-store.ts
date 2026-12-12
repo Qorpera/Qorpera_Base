@@ -772,6 +772,7 @@ export interface LayerPublishRun {
 	readonly sessionIds: readonly string[];
 	readonly count: number;
 	readonly target: SurfacePublishTarget;
+	readonly prNumber?: number;
 	readonly error?: string;
 }
 
@@ -785,7 +786,12 @@ const LAYER_PUBLISH_POLL_MS = 3_000;
 const LAYER_PUBLISH_WAIT_MS = 10 * 60_000;
 
 export function isLayerReady(session: SurfaceSession): boolean {
-	return !isRunningSession(session) && session.changes.some((change) => change.status === "staged");
+	return (
+		(session.state === "ready" || session.state === "completed") &&
+		!session.question &&
+		session.changes.some((change) => change.status === "staged") &&
+		!session.changes.some((change) => change.status === "conflicted" || change.status === "merging")
+	);
 }
 
 export function surfaceLayers(
@@ -6908,32 +6914,60 @@ export class SurfacesStore {
 		});
 	}
 
+	layerSelection(surfaceId: string) {
+		return this.layers(surfaceId)
+			.filter((layer) => layer.on)
+			.map(({ session }) => ({
+				id: session.id,
+				changes: session.changes
+					.filter((change) => change.status === "staged")
+					.map(({ id, headSha, parentSha }) => ({ id, headSha, parentSha })),
+			}));
+	}
+
 	async publishLayers(surfaceId: string): Promise<boolean> {
 		const surface = this.state.surfaces.find((item) => item.id === surfaceId);
 		const running = this.state.layerPublish[surfaceId];
 		if (!surface || (running && running.step !== "done" && running.step !== "failed")) return false;
-		const sessionIds = this.layers(surfaceId)
-			.filter((layer) => layer.on)
-			.map((layer) => layer.session.id);
-		if (sessionIds.length === 0) return false;
+		const selected = this.layerSelection(surfaceId);
+		const sessionIds = selected.map((session) => session.id);
+		if (surface.publishStatus === "publishing" || this.isSurfaceMerging(surfaceId)) return false;
+		if (sessionIds.length === 0 && !surface.hasUnpublishedChanges && surface.unpublishedChangeCount === 0)
+			return false;
 		const target = surface.publishTarget ?? "qorpera_edge";
-		const put = (step: LayerPublishStep, error?: string) =>
+		const put = (step: LayerPublishStep, error?: string, prNumber?: number) =>
 			this.store.set((state) => ({
 				layerPublish: {
 					...state.layerPublish,
-					[surfaceId]: { step, sessionIds, count: sessionIds.length, target, ...(error ? { error } : {}) },
+					[surfaceId]: {
+						step,
+						sessionIds,
+						count: sessionIds.length,
+						target,
+						...(prNumber ? { prNumber } : {}),
+						...(error ? { error } : {}),
+					},
 				},
 			}));
 		const fail = (error: string | undefined) => {
-			put("failed", error || t("Publishing stopped. Nothing went live."));
+			put("failed", error || t("Publishing stopped. Check the site before retrying."));
 			return false;
 		};
 		put("build");
-		const changeIds = new Set<string>();
-		for (const sessionId of sessionIds) {
-			for (const change of this.session(sessionId)?.changes ?? [])
-				if (change.status === "staged") changeIds.add(change.id);
-			if (!(await this.approveAll(sessionId, { offerUndo: false }))) return fail(this.state.error);
+		const changed = t("The layers or publishing settings changed. Review them and try again.");
+		const sameTarget = (current: SurfaceSummary) =>
+			current.repositoryKey === surface.repositoryKey &&
+			current.defaultBranch === surface.defaultBranch &&
+			current.externalHostUrl === surface.externalHostUrl &&
+			(current.publishTarget ?? "qorpera_edge") === target;
+		const changeIds = new Set(selected.flatMap((session) => session.changes.map((change) => change.id)));
+		if (surface.autoPublish && selected.length && !(await this.setAutoPublish(surfaceId, false, { quiet: true })))
+			return fail(this.state.error);
+		for (const layer of selected) {
+			const current = this.state.surfaces.find((item) => item.id === surfaceId);
+			const active = this.layerSelection(surfaceId).find((item) => item.id === layer.id);
+			if (!current || current.autoPublish || !sameTarget(current) || !deepEqual(active, layer)) return fail(changed);
+			if (!(await this.approveAll(layer.id, { offerUndo: false }))) return fail(this.state.error);
 		}
 		const changeStatus = () => {
 			const statuses: SurfaceChangeUnit["status"][] = [];
@@ -6953,25 +6987,43 @@ export class SurfacesStore {
 		if (changeStatus().some((status) => status === "conflicted"))
 			return fail(t("A layer clashed with the live site. Ask for a fix, then publish again."));
 		put("review");
-		await Promise.all([this.refreshWorkspace(surfaceId), this.refreshSurfaces()]);
+		const [review] = await Promise.all([this.refreshWorkspace(surfaceId), this.refreshSurfaces()]);
+		if (!review || this.#options.signal.aborted) return fail(this.state.error);
+		const merged = new Set(
+			[...review.activeSessions, ...review.recentHistory].flatMap((session) =>
+				session.changes.filter((change) => change.status === "merged").map((change) => change.id),
+			),
+		);
+		const before = review.surface;
+		if (
+			[...changeIds].some((id) => !merged.has(id)) ||
+			!sameTarget(before) ||
+			(selected.length > 0 && before.autoPublish) ||
+			before.unpublishedChangeCount > surface.unpublishedChangeCount + changeIds.size ||
+			this.isSurfaceMerging(surfaceId)
+		)
+			return fail(changed);
 		put("ship");
-		const before = this.state.surfaces.find((item) => item.id === surfaceId);
-		const alreadyShipping = before?.publishStatus === "publishing";
-		const nothingLeft = Boolean(before && before.unpublishedChangeCount === 0 && !before.hasUnpublishedChanges);
-		if (!alreadyShipping && !nothingLeft && !(await this.publish(surfaceId, { quiet: true })))
-			return fail(this.state.error);
+		if (before.publishStatus !== "publishing") {
+			if (before.unpublishedChangeCount === 0 && !before.hasUnpublishedChanges)
+				return fail(before.lastPublishError ?? changed);
+			if (!(await this.publish(surfaceId, { quiet: true }))) return fail(this.state.error);
+		}
 		const shipped = await this.#waitForSurface(
 			surfaceId,
 			() => this.state.surfaces.find((item) => item.id === surfaceId)?.publishStatus !== "publishing",
 		);
 		if (!shipped) return fail(t("Publishing took too long. Check back in a moment."));
 		const after = this.state.surfaces.find((item) => item.id === surfaceId);
-		if (after?.publishStatus === "failed") return fail(after.lastPublishError?.split("\n")[0]);
-		put("done");
+		if (!after || !sameTarget(after)) return fail(changed);
+		if (after.publishStatus === "failed") return fail(after.lastPublishError?.split("\n")[0]);
+		if (after.hasUnpublishedChanges || after.unpublishedChangeCount > 0) return fail(changed);
+		put("done", undefined, target === "github_pr" ? after.lastPublishPrNumber : undefined);
 		return true;
 	}
 
 	#waitForSurface(surfaceId: string, done: () => boolean): Promise<boolean> {
+		if (this.#options.signal.aborted) return Promise.resolve(false);
 		if (done()) return Promise.resolve(true);
 		return new Promise((resolve) => {
 			const signal = this.#options.signal;

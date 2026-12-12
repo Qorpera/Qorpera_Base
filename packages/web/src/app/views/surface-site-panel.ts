@@ -38,6 +38,7 @@ export interface SurfaceSitePanelHost {
 	readonly store: SurfacesStore;
 	readonly siteHosting?: (surface: SurfaceSummary) => SurfaceSiteHosting | undefined;
 	readonly managesSites?: () => boolean;
+	readonly canWrite?: () => boolean;
 	readonly cloudflare?: () => SurfaceCloudflareAccess | undefined;
 	readonly moreSettings?: (anchor: HTMLElement) => void;
 	readonly changed: () => void;
@@ -107,7 +108,7 @@ export function normalizeExternalHostUrl(raw: string): string | null {
 	const trimmed = raw.trim();
 	if (!trimmed) return null;
 	const withScheme = /^[a-z]+:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
-	const cleaned = withScheme.replace(/\/+$/, "").toLowerCase();
+	const cleaned = withScheme.replace(/^https:\/\/[^/]+/i, (origin) => origin.toLowerCase()).replace(/\/+$/, "");
 	return isSurfaceExternalHostUrl(cleaned) ? cleaned : null;
 }
 
@@ -166,8 +167,9 @@ export class SurfaceSitePanel {
 	readonly #publishSlot = h("div", { class: "surface-site-publish-slot" });
 	readonly #passwordInput = h("input", {
 		class: "surface-site-input",
-		type: "text",
-		autocomplete: "off",
+		type: "password",
+		autocomplete: "new-password",
+		maxlength: 128,
 		spellcheck: "false",
 		placeholder: t("Choose a password"),
 	});
@@ -179,6 +181,7 @@ export class SurfaceSitePanel {
 		spellcheck: "false",
 		placeholder: t("shop.example.com"),
 	});
+	readonly #agentConsent = h("input", { type: "checkbox", "data-key": "cf-grant" });
 	readonly #tokenInput = h("input", {
 		class: "surface-site-input",
 		type: "password",
@@ -207,6 +210,7 @@ export class SurfaceSitePanel {
 	#accessTimer: ReturnType<typeof setTimeout> | undefined;
 	#alsoPublish = false;
 	#armed = false;
+	#armedFor = "";
 	#armTimer: ReturnType<typeof setTimeout> | undefined;
 	#doneTimer: ReturnType<typeof setTimeout> | undefined;
 	#doneFor: LayerPublishRun | undefined;
@@ -246,11 +250,12 @@ export class SurfaceSitePanel {
 				this.#paint(true);
 			}
 		});
+		this.#agentConsent.addEventListener("change", () => this.#syncTokenButton());
 		this.#tokenInput.addEventListener("input", () => this.#syncTokenButton());
 		this.#messageInput.addEventListener("input", () => {
 			if (this.#pending === "offline") this.#host.changed();
 		});
-		host.signal.addEventListener("abort", () => this.#stopTimers());
+		host.signal.addEventListener("abort", () => this.#reset());
 	}
 
 	get siteOpen(): boolean {
@@ -291,8 +296,10 @@ export class SurfaceSitePanel {
 	}
 
 	close(): void {
-		if (!this.#siteOpen) return;
+		if (!this.#siteOpen || this.#hostSaving || this.#addBusy) return;
 		this.#siteOpen = false;
+		this.#clearSecrets();
+		if (this.#add === "cf") this.#add = "idle";
 		this.#pending = this.#accessStep === "applying" ? this.#pending : null;
 		this.#wizard = 0;
 		this.#paint(true);
@@ -306,11 +313,17 @@ export class SurfaceSitePanel {
 			this.#shownKey = "";
 			return;
 		}
+		if (this.#served() && this.#host.store.state.mode === "live") {
+			queueMicrotask(() => {
+				if (this.#served() && this.#host.store.state.mode === "live") this.#host.store.setMode("preview");
+			});
+		}
 		const target = this.#host.siteHosting?.(surface);
 		if (target?.siteId !== this.#target?.siteId || target?.client !== this.#target?.client) {
 			this.#target = target;
 			this.#loaded = undefined;
 			this.#readFailed = false;
+			this.#clearSecrets();
 			if (target) void this.#read();
 		}
 		const run = this.#host.store.layerPublish(surface.id);
@@ -322,14 +335,25 @@ export class SurfaceSitePanel {
 		this.#paint(false);
 	}
 
+	#clearSecrets(): void {
+		this.#password = undefined;
+		this.#passwordFor = "";
+		this.#tokenInput.value = "";
+		this.#agentConsent.checked = false;
+		this.#passwordInput.value = "";
+	}
+
 	#reset(): void {
 		this.#stopTimers();
 		this.#reading?.abort();
 		this.#reading = undefined;
 		this.#target = undefined;
 		this.#loaded = undefined;
-		this.#password = undefined;
-		this.#passwordFor = "";
+		this.#clearSecrets();
+		this.#cfConnected = undefined;
+		this.#repos = undefined;
+		this.#hostSaving = false;
+		this.#addBusy = false;
 		this.#siteOpen = false;
 		this.#pending = null;
 		this.#accessStep = "idle";
@@ -362,7 +386,7 @@ export class SurfaceSitePanel {
 		const surface = this.#surface;
 		if (this.#served()) return hostOfUrl(surface?.externalHostUrl);
 		const domain = liveDomain(this.#loaded?.entry);
-		return domain?.hostname ?? hostOfUrl(surface?.liveUrl) ?? surface?.title ?? "";
+		return domain?.hostname || hostOfUrl(surface?.liveUrl) || surface?.title || "";
 	}
 
 	#canManage(): boolean {
@@ -404,11 +428,12 @@ export class SurfaceSitePanel {
 
 	async #loadPassword(): Promise<void> {
 		const target = this.#target;
-		if (!target || !this.#canManage() || this.#passwordFor === target.siteId) return;
+		if (!this.#siteOpen || !target || !this.#canManage() || this.#passwordFor === target.siteId) return;
 		this.#passwordFor = target.siteId;
 		try {
 			const password = await target.client.password(target.siteId, this.#host.signal);
-			if (target !== this.#target) return;
+			if (target !== this.#target || !this.#siteOpen || !this.#canManage() || this.#passwordFor !== target.siteId)
+				return;
 			this.#password = password;
 			this.#paint(true);
 		} catch {
@@ -432,7 +457,7 @@ export class SurfaceSitePanel {
 			this.#loaded?.entry ?? null,
 			this.#loaded?.state.edgeCnameTarget ?? null,
 			this.#readFailed,
-			this.#password ?? null,
+			Boolean(this.#password),
 			this.#siteOpen,
 			this.#pending,
 			this.#accessStep,
@@ -456,6 +481,8 @@ export class SurfaceSitePanel {
 			this.#cfSessionId ?? null,
 			this.#checking,
 			this.#canManage(),
+			this.#host.canWrite?.(),
+			store.isSurfaceMerging(surface.id),
 			Boolean(state.busy[`surface:external-host:${surface.id}`]),
 		]);
 	}
@@ -463,10 +490,19 @@ export class SurfaceSitePanel {
 	#paint(force: boolean): void {
 		const surface = this.#surface;
 		if (!surface) return;
+		if (!this.#canManage()) this.#clearSecrets();
+		if (
+			this.#armed &&
+			(this.#siteOpen || this.#host.store.state.mode === "live" || this.#armedFor !== this.#publishKey(surface))
+		) {
+			this.#armed = false;
+			clearTimeout(this.#armTimer);
+		}
 		const key = this.#paintKey();
 		if (!force && key === this.#shownKey) return;
 		this.#shownKey = key;
 		const focused = document.activeElement;
+		const field = focused instanceof HTMLInputElement || focused instanceof HTMLTextAreaElement ? focused : undefined;
 		const focusKey =
 			focused instanceof HTMLElement && this.el.contains(focused) && !(focused instanceof HTMLInputElement)
 				? focused.dataset.key
@@ -484,6 +520,7 @@ export class SurfaceSitePanel {
 		else this.#body.replaceChildren();
 		if (showLayers) this.#publishSlot.replaceChildren(this.#publishView(surface));
 		if (this.#composer && this.#composer.parentElement !== this.#askSlot) this.#askSlot.append(this.#composer);
+		if (field && this.el.contains(field)) field.focus({ preventScroll: true });
 		if (focusKey)
 			this.el.querySelector<HTMLElement>(`[data-key="${CSS.escape(focusKey)}"]`)?.focus({ preventScroll: true });
 		this.#syncTokenButton();
@@ -511,6 +548,7 @@ export class SurfaceSitePanel {
 			{
 				type: "button",
 				class: "surface-site-address",
+				title: `${name} · ${status.short}`,
 				"aria-expanded": String(this.#siteOpen),
 				"aria-label": t("Domain and hosting for {site}", { site: name }),
 				"data-key": "address",
@@ -557,18 +595,32 @@ export class SurfaceSitePanel {
 			h(
 				"div",
 				{ class: "surface-site-seg", role: "group", "aria-label": t("Show on the page") },
-				h(
-					"button",
-					{
-						type: "button",
-						class: "surface-site-seg-btn",
-						"aria-pressed": String(!preview),
-						"data-key": "show-live",
-						onClick: () => store.setMode("live"),
-					},
-					h("span", { class: "surface-site-live-dot", "aria-hidden": "true" }),
-					t("Live now"),
-				),
+				this.#served() && surface.externalHostUrl
+					? h(
+							"a",
+							{
+								href: surface.externalHostUrl,
+								target: "_blank",
+								rel: "noopener noreferrer",
+								class: "surface-site-seg-btn",
+								"data-key": "show-live",
+								onClick: () => this.#disarm(),
+							},
+							t("Live now"),
+							icon("external"),
+						)
+					: h(
+							"button",
+							{
+								type: "button",
+								class: "surface-site-seg-btn",
+								"aria-pressed": String(!preview),
+								"data-key": "show-live",
+								onClick: () => store.setMode("live"),
+							},
+							h("span", { class: "surface-site-live-dot", "aria-hidden": "true" }),
+							t("Live now"),
+						),
 				h(
 					"button",
 					{
@@ -591,10 +643,12 @@ export class SurfaceSitePanel {
 			return;
 		}
 		this.#siteOpen = true;
+		this.#accessProblem = undefined;
+		if (this.#loaded && siteAccessOf(this.#loaded.entry) === "password") void this.#loadPassword();
 		this.#wizard = 0;
 		this.#copied = "";
 		this.#hostProblem = undefined;
-		if (this.#target && !this.#loaded) void this.#read();
+		if (this.#target) void this.#read();
 		this.#paint(true);
 		this.#host.changed();
 	}
@@ -711,38 +765,50 @@ export class SurfaceSitePanel {
 		const on = store.layers(surface.id).filter((layer) => layer.on).length;
 		const target = surface.publishTarget ?? "qorpera_edge";
 		const word = wordOf(target);
-		const armed = this.#armed && on > 0;
+		const pending = surface.hasUnpublishedChanges || surface.unpublishedChangeCount > 0;
+		const armed = this.#armed && (on > 0 || pending);
+		const layers = on ? layerCount(on) : t("merged changes");
 		const label =
-			on === 0
+			on === 0 && !pending
 				? t("Turn on a layer to publish")
 				: armed
 					? word === "pr"
-						? t("Confirm: open a PR with {layers}", { layers: layerCount(on) })
+						? t("Confirm: open a PR with {layers}", { layers })
 						: word === "push"
-							? t("Confirm: push {layers}", { layers: layerCount(on) })
-							: t("Confirm: publish {layers}", { layers: layerCount(on) })
+							? t("Confirm: push {layers}", { layers })
+							: t("Confirm: publish {layers}", { layers })
 					: word === "pr"
-						? t("Open a PR with {layers}", { layers: layerCount(on) })
+						? t("Open a PR with {layers}", { layers })
 						: word === "push"
-							? t("Push {layers}", { layers: layerCount(on) })
-							: t("Publish {layers}", { layers: layerCount(on) });
+							? t("Push {layers}", { layers })
+							: t("Publish {layers}", { layers });
 		const note =
 			run?.step === "failed"
-				? (run.error ?? t("Publishing stopped. Nothing went live."))
-				: on === 0
+				? (run.error ?? t("Publishing stopped. Check the site before retrying."))
+				: on === 0 && !pending
 					? t("Only you can see layers until you publish.")
 					: armed
 						? this.#armedNote(surface, word)
-						: "";
+						: pending && on > 0
+							? t("Previously merged changes will also be included.")
+							: "";
 		return h(
 			"div",
 			{ class: "surface-site-publish-idle" },
+			surface.autoPublish && on > 0
+				? h("span", { class: "surface-site-note" }, t("Publishing layers turns off auto-publish on approval."))
+				: null,
 			h(
 				"button",
 				{
 					type: "button",
 					class: `surface-site-publish${armed ? " is-armed" : ""}`,
-					disabled: on === 0 || !store.canStartSessions(surface),
+					disabled:
+						(!on && !pending) ||
+						!store.canStartSessions(surface) ||
+						this.#host.canWrite?.() === false ||
+						store.isSurfaceMerging(surface.id) ||
+						surface.publishStatus === "publishing",
 					"data-key": "publish",
 					onClick: () => this.#publishClick(surface),
 				},
@@ -763,7 +829,8 @@ export class SurfaceSitePanel {
 		const repo = surface.repositoryKey ?? "GitHub";
 		if (word === "pr") return t("Click again to open a pull request on {repo}.", { repo });
 		if (word === "push")
-			return t("Click again to push to main. {host} deploys it.", {
+			return t("Click again to push to {branch}. {host} deploys it.", {
+				branch: surface.defaultBranch ?? "main",
 				host: hostNameCap(surface.externalHostProvider),
 			});
 		const access = this.#loaded ? siteAccessOf(this.#loaded.entry) : "live";
@@ -772,10 +839,26 @@ export class SurfaceSitePanel {
 			: t("Click again. Visitors see them once the site is live again.");
 	}
 
+	#publishKey(surface: SurfaceSummary): string {
+		return JSON.stringify([
+			surface.publishTarget,
+			surface.externalHostUrl,
+			surface.repositoryKey,
+			surface.defaultBranch,
+			surface.liveHeadSha,
+			surface.unpublishedChangeCount,
+			surface.hasUnpublishedChanges,
+			surface.autoPublish,
+			this.#host.store.layerSelection(surface.id),
+		]);
+	}
+
 	#publishClick(surface: SurfaceSummary): void {
 		const store = this.#host.store;
 		if (store.layerPublish(surface.id)?.step === "failed") store.clearLayerPublish(surface.id);
-		if (!this.#armed) {
+		const key = this.#publishKey(surface);
+		if (!this.#armed || this.#armedFor !== key) {
+			this.#armedFor = key;
 			this.#armed = true;
 			clearTimeout(this.#armTimer);
 			this.#armTimer = setTimeout(() => this.#disarm(), SITE_PANEL_ARM_MS);
@@ -800,13 +883,13 @@ export class SurfaceSitePanel {
 		const at = order.indexOf(run.step as (typeof order)[number]);
 		const note =
 			run.step === "build"
-				? t("Building {layers} into the site", { layers: layerCount(run.count) })
+				? t("Building {layers} into the site", { layers: run.count ? layerCount(run.count) : t("merged changes") })
 				: run.step === "review"
 					? t("Checking the merged result")
 					: word === "pr"
 						? t("Opening a pull request on {repo}", { repo })
 						: word === "push"
-							? t("Pushing to main on {repo}", { repo })
+							? t("Pushing to {branch} on {repo}", { branch: surface.defaultBranch ?? "main", repo })
 							: t("Shipping to {site}", { site: this.#siteName() });
 		const shipLabel = word === "pr" ? t("Open PR") : word === "push" ? t("Push") : t("Ship");
 		return h(
@@ -845,9 +928,11 @@ export class SurfaceSitePanel {
 		const access = this.#loaded ? siteAccessOf(this.#loaded.entry) : "live";
 		const title =
 			word === "pr"
-				? t("Pull request opened")
+				? run.prNumber
+					? t("Pull request #{number} opened", { number: run.prNumber })
+					: t("Pull request opened")
 				: word === "push"
-					? t("Pushed to main")
+					? t("Pushed to {branch}", { branch: surface.defaultBranch ?? "main" })
 					: access === "live"
 						? t("Live on {site}", { site: this.#siteName() })
 						: access === "password"
@@ -855,10 +940,17 @@ export class SurfaceSitePanel {
 							: t("Published, site still offline");
 		const note =
 			word === "pr"
-				? t("{layers} on {repo}. {host} deploys after you merge.", { layers: layerCount(run.count), repo, host })
+				? t("{layers} on {repo}. {host} deploys after you merge.", {
+						layers: run.count ? layerCount(run.count) : t("merged changes"),
+						repo,
+						host,
+					})
 				: word === "push"
-					? t("{layers} sent. {host} is deploying now.", { layers: layerCount(run.count), host })
-					: t("Shipped {layers} just now", { layers: layerCount(run.count) });
+					? t("{layers} sent. {host} is deploying now.", {
+							layers: run.count ? layerCount(run.count) : t("merged changes"),
+							host,
+						})
+					: t("Shipped {layers} just now", { layers: run.count ? layerCount(run.count) : t("merged changes") });
 		return h(
 			"div",
 			{ class: "surface-site-done-card", role: "status" },
@@ -877,7 +969,7 @@ export class SurfaceSitePanel {
 			this.#publishingCard(surface),
 			h("h2", null, t("Domains")),
 			this.#domainsView(surface),
-			this.#host.moreSettings
+			this.#host.moreSettings && !this.#served()
 				? h(
 						"button",
 						{
@@ -977,7 +1069,9 @@ export class SurfaceSitePanel {
 		);
 		const card = h("div", { class: "surface-site-card" }, segment);
 		if (!this.#pending) {
-			if (this.#accessStep === "done")
+			if (this.#accessProblem)
+				card.append(h("span", { class: "surface-site-problem", role: "alert" }, this.#accessProblem));
+			else if (this.#accessStep === "done")
 				card.append(
 					h(
 						"span",
@@ -1003,7 +1097,7 @@ export class SurfaceSitePanel {
 							: t("Visitors get your back-soon message. Domains, HTTPS and your layers are untouched."),
 				),
 			);
-			if (status === "password" && this.#password) card.append(this.#passwordRow(this.#password));
+			if (manage && status === "password" && this.#password) card.append(this.#passwordRow(this.#password));
 			if (!manage)
 				card.append(h("span", { class: "surface-site-note" }, t("Only founders and admins can change this.")));
 			return card;
@@ -1017,7 +1111,7 @@ export class SurfaceSitePanel {
 			"div",
 			{ class: "surface-site-secret" },
 			h("span", null, t("Password")),
-			h("b", null, password),
+			h("b", null, "••••••••"),
 			this.#copyButton("password", password),
 		);
 	}
@@ -1053,7 +1147,7 @@ export class SurfaceSitePanel {
 		this.#accessProblem = undefined;
 		this.#accessStep = "idle";
 		this.#pending = access === siteAccessOf(entry) ? null : access;
-		if (this.#pending === "password") this.#passwordInput.value = this.#password ?? "";
+		this.#passwordInput.value = "";
 		if (this.#pending === "offline") this.#messageInput.value = entry.offlineMessage ?? t(DEFAULT_OFFLINE_MESSAGE);
 		this.#paint(true);
 		this.#host.changed();
@@ -1067,7 +1161,11 @@ export class SurfaceSitePanel {
 		const busy = this.#accessStep === "applying";
 		const on = store.layers(surface.id).filter((layer) => layer.on).length;
 		const run = store.layerPublish(surface.id);
-		const offerPublish = pending === "live" && on > 0 && (!run || run.step === "done" || run.step === "failed");
+		const offerPublish =
+			pending === "live" &&
+			this.#host.canWrite?.() !== false &&
+			on > 0 &&
+			(!run || run.step === "done" || run.step === "failed");
 		const copy: Readonly<Record<SiteAccess, { title: string; body: string; action: string; busy: string }>> = {
 			live: {
 				title: t("Put {site} live", { site }),
@@ -1138,6 +1236,9 @@ export class SurfaceSitePanel {
 						}),
 					)
 				: null,
+			offerPublish && surface.autoPublish && this.#alsoPublish
+				? h("span", { class: "surface-site-note" }, t("Publishing layers turns off auto-publish on approval."))
+				: null,
 			pending === "live"
 				? null
 				: h(
@@ -1159,6 +1260,7 @@ export class SurfaceSitePanel {
 						"data-key": "access-cancel",
 						onClick: () => {
 							this.#pending = null;
+							this.#passwordInput.value = "";
 							this.#alsoPublish = false;
 							this.#accessProblem = undefined;
 							this.#paint(true);
@@ -1187,15 +1289,19 @@ export class SurfaceSitePanel {
 		const target = this.#target;
 		const pending = this.#pending;
 		const loaded = this.#loaded;
-		if (!target || !pending || !loaded || this.#accessStep === "applying") return;
-		const typed = this.#passwordInput.value.trim();
+		if (!this.#canManage() || !target || !pending || !loaded || this.#accessStep === "applying") return;
+		const typed = this.#passwordInput.value;
+		if (pending === "password" && !typed.trim()) {
+			this.#accessProblem = t("Use at least 10 characters for the password.");
+			this.#paint(true);
+			this.#passwordInput.focus();
+			return;
+		}
 		const change: SiteAccessChange =
 			pending === "live"
 				? { access: "live" }
 				: pending === "password"
-					? typed && typed !== this.#password
-						? { access: "password", password: typed }
-						: { access: "password" }
+					? { access: "password", password: typed }
 					: { access: "offline", message: this.#messageInput.value.trim() };
 		const problem = validateSiteAccessChange(change);
 		if (problem) {
@@ -1203,7 +1309,13 @@ export class SurfaceSitePanel {
 			this.#paint(true);
 			return;
 		}
-		const publishToo = pending === "live" && this.#alsoPublish;
+		const publishKey =
+			pending === "live" &&
+			this.#alsoPublish &&
+			this.#host.canWrite?.() !== false &&
+			this.#host.store.layers(surface.id).some((layer) => layer.on)
+				? this.#publishKey(surface)
+				: undefined;
 		this.#accessStep = "applying";
 		this.#accessProblem = undefined;
 		this.#paint(true);
@@ -1214,7 +1326,7 @@ export class SurfaceSitePanel {
 			const entry = { ...loaded.entry, isPublic: result.isPublic, offlineMessage: result.offlineMessage };
 			const sites = new Map(loaded.state.sites).set(target.siteId, entry);
 			this.#loaded = { state: { ...loaded.state, sites }, entry };
-			if (change.access === "password" && change.password) this.#password = change.password;
+			this.#clearSecrets();
 			this.#pending = null;
 			this.#alsoPublish = false;
 			this.#accessStep = "done";
@@ -1225,7 +1337,15 @@ export class SurfaceSitePanel {
 				this.#paint(true);
 			}, SITE_PANEL_DONE_MS);
 			if (result.access === "password") void this.#loadPassword();
-			if (publishToo) void this.#host.store.publishLayers(surface.id);
+			if (publishKey && this.#surface) {
+				if (publishKey !== this.#publishKey(this.#surface) || this.#host.canWrite?.() === false) {
+					this.#accessProblem = t("The site is live. Layers changed, so review them before publishing.");
+				} else {
+					this.#siteOpen = false;
+					this.#host.store.setMode("preview");
+					void this.#host.store.publishLayers(surface.id);
+				}
+			}
 		} catch (error) {
 			if (target !== this.#target) return;
 			this.#accessStep = "idle";
@@ -1277,7 +1397,11 @@ export class SurfaceSitePanel {
 				: surface.externalHostProvider === "custom"
 					? t("Hosted elsewhere · {site}", { site: extHost })
 					: t("Hosted on {host} · {site}", { host: hostNameCap(surface.externalHostProvider), site: extHost });
-		const saving = Boolean(store.state.busy[`surface:external-host:${surface.id}`]);
+		const run = store.layerPublish(surface.id);
+		const saving =
+			Boolean(store.state.busy[`surface:external-host:${surface.id}`]) ||
+			surface.publishStatus === "publishing" ||
+			Boolean(run && run.step !== "done" && run.step !== "failed");
 		const shortLabels: Readonly<Record<SurfacePublishTarget, string>> = {
 			qorpera_edge: t("Qorpera Edge"),
 			github_pr: t("Pull request"),
@@ -1311,6 +1435,9 @@ export class SurfaceSitePanel {
 			h(
 				"div",
 				{ class: "surface-site-target" },
+				surface.autoPublish
+					? h("span", { class: "surface-site-note" }, t("GitHub publishing turns off auto-publish on approval."))
+					: null,
 				h("span", null, t("Publish to")),
 				h(
 					"div",
@@ -1334,7 +1461,12 @@ export class SurfaceSitePanel {
 			h(
 				"span",
 				{ class: "surface-site-note" },
-				this.#targetNote(surface.externalHostProvider ?? "custom", surface.repositoryKey ?? "GitHub", target),
+				this.#targetNote(
+					surface.externalHostProvider ?? "custom",
+					surface.repositoryKey ?? "GitHub",
+					target,
+					surface.defaultBranch ?? "main",
+				),
 			),
 			h(
 				"button",
@@ -1352,12 +1484,17 @@ export class SurfaceSitePanel {
 						});
 					},
 				},
-				t("Disconnect repository"),
+				t("Disconnect host and keep repository"),
 			),
 		);
 	}
 
-	#targetNote(provider: SurfaceExternalHostProvider, repo: string, target: SurfacePublishTarget): string {
+	#targetNote(
+		provider: SurfaceExternalHostProvider,
+		repo: string,
+		target: SurfacePublishTarget,
+		branch: string,
+	): string {
 		const host = hostName(provider);
 		const hostCap = hostNameCap(provider);
 		if (target === "github_pr")
@@ -1366,7 +1503,11 @@ export class SurfaceSitePanel {
 				host: hostCap,
 			});
 		if (target === "github_push")
-			return t("Changes go straight to main on {repo}. {host} deploys them right away.", { repo, host: hostCap });
+			return t("Changes go straight to {branch} on {repo}. {host} deploys them right away.", {
+				branch,
+				repo,
+				host: hostCap,
+			});
 		return t("Qorpera serves {site} from {repo}. Point the domain at Qorpera and {host} is no longer used.", {
 			site: this.#siteName(),
 			repo,
@@ -1403,7 +1544,9 @@ export class SurfaceSitePanel {
 	async #loadRepos(): Promise<void> {
 		this.#reposFailed = false;
 		try {
-			this.#repos = await this.#host.store.listCodeRepositories(this.#host.signal);
+			this.#repos = (await this.#host.store.listCodeRepositories(this.#host.signal)).filter((repo) =>
+				repo.sourceUrl?.startsWith("https://github.com/"),
+			);
 		} catch {
 			this.#reposFailed = true;
 		}
@@ -1430,7 +1573,8 @@ export class SurfaceSitePanel {
 		};
 		const shown = titles[step === 0 ? 1 : step];
 		const body = step === 1 ? this.#repoStep(draft) : step === 2 ? this.#hostStep(draft) : this.#targetStep(draft);
-		const nextDisabled = this.#hostSaving || (step === 1 && !draft.repositoryKey);
+		const nextDisabled =
+			this.#hostSaving || (step === 1 && !this.#repos?.some((repo) => repo.repositoryKey === draft.repositoryKey));
 		return h(
 			"div",
 			{ class: "surface-site-wizard" },
@@ -1443,6 +1587,7 @@ export class SurfaceSitePanel {
 						type: "button",
 						class: "surface-site-icon-btn",
 						"aria-label": t("Back"),
+						disabled: this.#hostSaving,
 						"data-key": "wizard-back",
 						onClick: () => {
 							this.#wizard = (step > 1 ? step - 1 : 0) as Wizard;
@@ -1467,6 +1612,9 @@ export class SurfaceSitePanel {
 			h("h3", null, shown.title),
 			h("p", { class: "surface-site-note" }, shown.sub),
 			body,
+			step === 3 && this.#hostProblem
+				? h("span", { class: "surface-site-problem", role: "alert" }, this.#hostProblem)
+				: null,
 			h(
 				"div",
 				{ class: "surface-site-actions" },
@@ -1475,6 +1623,7 @@ export class SurfaceSitePanel {
 					{
 						type: "button",
 						class: "surface-site-btn",
+						disabled: this.#hostSaving,
 						"data-key": "wizard-cancel",
 						onClick: () => {
 							this.#wizard = 0;
@@ -1514,6 +1663,7 @@ export class SurfaceSitePanel {
 			{
 				type: "button",
 				class: "surface-site-choice",
+				disabled: this.#hostSaving,
 				"aria-pressed": String(pressed),
 				"data-key": key,
 				onClick: press,
@@ -1607,10 +1757,15 @@ export class SurfaceSitePanel {
 	}
 
 	#targetStep(draft: HostDraft): HTMLElement {
-		const repo = draft.repositoryKey || "GitHub";
+		const selected = this.#repos?.find((item) => item.repositoryKey === draft.repositoryKey);
+		const repo = selected?.sourceUrl?.replace(/^https:\/\/github\.com\//, "") ?? draft.repositoryKey;
+		const branch =
+			draft.repositoryKey === this.#surface?.repositoryKey
+				? (this.#surface.defaultBranch ?? "main")
+				: (selected?.sourceBranch ?? "main");
 		const labels: Readonly<Record<SurfacePublishTarget, string>> = {
 			github_pr: t("Open a pull request"),
-			github_push: t("Push to main"),
+			github_push: t("Push to {branch}", { branch }),
 			qorpera_edge: t("Qorpera Edge"),
 		};
 		const hostCap = hostNameCap(draft.provider);
@@ -1623,7 +1778,7 @@ export class SurfaceSitePanel {
 					]
 				: draft.target === "github_pr"
 					? [t("Pull request"), t("You merge"), t("{host} deploys", { host: hostCap })]
-					: [t("Push to main"), t("{host} deploys", { host: hostCap })];
+					: [t("Push to {branch}", { branch }), t("{host} deploys", { host: hostCap })];
 		return h(
 			"div",
 			{ class: "surface-site-choices" },
@@ -1632,7 +1787,7 @@ export class SurfaceSitePanel {
 					`wizard-target:${target}`,
 					draft.target === target,
 					labels[target],
-					this.#targetNote(draft.provider, repo, target),
+					this.#targetNote(draft.provider, repo, target, branch),
 					() => {
 						draft.target = target;
 						this.#paint(true);
@@ -1644,6 +1799,9 @@ export class SurfaceSitePanel {
 			h(
 				"div",
 				{ class: "surface-site-flow" },
+				this.#surface?.autoPublish && draft.target !== "qorpera_edge"
+					? h("span", { class: "surface-site-note" }, t("GitHub publishing turns off auto-publish on approval."))
+					: null,
 				h("span", null, t("When you click Publish")),
 				h(
 					"div",
@@ -1735,7 +1893,14 @@ export class SurfaceSitePanel {
 				),
 			);
 			if (native)
-				rows.push(this.#domainRow(native, t("Preview address, only you can see layers"), t("Connected"), "is-ok"));
+				rows.push(
+					this.#domainRow(
+						native,
+						t("Qorpera Edge address. Its access settings still apply."),
+						t("Connected"),
+						"is-ok",
+					),
+				);
 			return h("div", { class: "surface-site-domains" }, ...rows);
 		}
 		const main = liveDomain(loaded?.entry);
@@ -1871,11 +2036,14 @@ export class SurfaceSitePanel {
 						type: "button",
 						class: "surface-site-choice is-next",
 						"data-key": "dns-cloudflare",
+						disabled: this.#addBusy,
 						onClick: () => {
 							this.#dnsAt = "cf";
 							this.#proxied = true;
 							this.#add = "cf";
+							this.#cfConnected = undefined;
 							this.#tokenInput.value = "";
+							this.#agentConsent.checked = false;
 							void this.#checkCloudflare();
 							this.#paint(true);
 						},
@@ -1922,7 +2090,9 @@ export class SurfaceSitePanel {
 
 	#cloudflareView(surface: SurfaceSummary, cancel: HTMLElement, problem: HTMLElement | null): HTMLElement {
 		const connected = this.#cfConnected === true;
-		const canAuto = Boolean(this.#host.cloudflare?.());
+		this.#agentConsent.disabled = this.#addBusy;
+		this.#tokenInput.disabled = this.#addBusy;
+		const canAuto = this.#canManage() && Boolean(this.#host.cloudflare?.());
 		return h(
 			"div",
 			{ class: "surface-site-pending" },
@@ -1960,6 +2130,7 @@ export class SurfaceSitePanel {
 					"aria-checked": String(this.#proxied),
 					"aria-label": t("Keep Cloudflare proxy on"),
 					"data-key": "proxy",
+					disabled: this.#addBusy,
 					onClick: () => {
 						this.#proxied = !this.#proxied;
 						this.#paint(true);
@@ -1971,9 +2142,10 @@ export class SurfaceSitePanel {
 				: null,
 			canAuto && !connected
 				? h(
-						"span",
-						{ class: "surface-site-note" },
-						t("Saved in Company connections, so agents can keep DNS in order later."),
+						"label",
+						{ class: "surface-site-note surface-site-consent" },
+						this.#agentConsent,
+						t("Save this zone’s token in Company connections and allow all company agents to use it."),
 					)
 				: null,
 			canAuto && connected
@@ -2007,7 +2179,9 @@ export class SurfaceSitePanel {
 							{
 								type: "button",
 								class: "surface-site-btn is-primary",
-								disabled: this.#addBusy || (!connected && !this.#tokenInput.value.trim()),
+								disabled:
+									this.#addBusy ||
+									(!connected && (!this.#tokenInput.value.trim() || !this.#agentConsent.checked)),
 								"data-key": "cf-auto",
 								onClick: () => void this.#autoCloudflare(surface),
 							},
@@ -2020,7 +2194,10 @@ export class SurfaceSitePanel {
 
 	#syncTokenButton(): void {
 		const button = this.el.querySelector<HTMLButtonElement>('[data-key="cf-auto"]');
-		if (button) button.disabled = this.#addBusy || (this.#cfConnected !== true && !this.#tokenInput.value.trim());
+		if (button)
+			button.disabled =
+				this.#addBusy ||
+				(this.#cfConnected !== true && (!this.#tokenInput.value.trim() || !this.#agentConsent.checked));
 	}
 
 	async #checkCloudflare(): Promise<void> {
@@ -2202,6 +2379,9 @@ export class SurfaceSitePanel {
 	}
 
 	#cancelAdd(): void {
+		this.#tokenInput.value = "";
+		this.#agentConsent.checked = false;
+		this.#cfSessionId = undefined;
 		this.#add = "idle";
 		this.#addHost = "";
 		this.#addProblem = undefined;
@@ -2231,9 +2411,16 @@ export class SurfaceSitePanel {
 	async #addDomain(surface: SurfaceSummary, proxied: boolean, next: AddStep): Promise<boolean> {
 		const target = this.#target;
 		const loaded = this.#loaded;
-		if (!target || !loaded || this.#addBusy) return false;
+		this.#tokenInput.value = "";
+		this.#agentConsent.checked = false;
+		if (!target || !loaded || this.#addBusy || !this.#canManage()) return false;
 		const existing = this.#pendingDomain();
 		if (existing) {
+			if (existing.proxied !== proxied || !domainWaiting(existing.status)) {
+				this.#addProblem = t("This domain is already listed. Check its current settings above.");
+				this.#paint(true);
+				return false;
+			}
 			this.#add = next;
 			this.#paint(true);
 			return true;
@@ -2283,8 +2470,11 @@ export class SurfaceSitePanel {
 
 	async #autoCloudflare(surface: SurfaceSummary): Promise<void> {
 		const access = this.#host.cloudflare?.();
-		if (!access || this.#addBusy) return;
+		if (!access || this.#addBusy || !this.#canManage()) return;
+		if (!this.#cfConnected && !this.#agentConsent.checked) return;
 		const token = this.#tokenInput.value.trim();
+		this.#tokenInput.value = "";
+		this.#agentConsent.checked = false;
 		if (this.#cfConnected !== true) {
 			if (!token) return;
 			this.#addBusy = true;
@@ -2292,10 +2482,12 @@ export class SurfaceSitePanel {
 			this.#paint(true);
 			try {
 				await access.connect(token, this.#host.signal);
+				if (this.#surface?.id !== surface.id || this.#host.signal.aborted) return;
 				this.#cfConnected = true;
-				this.#tokenInput.value = "";
 			} catch {
-				this.#addProblem = t("Cloudflare did not accept that token. Check that it can edit DNS for the zone.");
+				this.#addProblem = t(
+					"Could not connect Cloudflare. Check Company connections and the token’s DNS edit permission.",
+				);
 				return;
 			} finally {
 				this.#addBusy = false;
@@ -2314,10 +2506,15 @@ export class SurfaceSitePanel {
 			.join("\n");
 		const session = await this.#host.store.startSession(
 			surface.id,
-			`Use the Cloudflare connector to add these DNS records for ${domain.hostname}, then confirm they exist. Do not change any other records or any site files.\n${records}`,
+			`Use the Cloudflare connector to add these DNS records for ${domain.hostname}, then confirm they exist. If a conflicting record exists, stop and ask before replacing it. Do not change any other records or any site files.\n${records}`,
 			{ originKind: "member", originLabel: t("Cloudflare DNS for {domain}", { domain: domain.hostname }) },
 		);
+		if (this.#surface?.id !== surface.id || this.#add !== "cfrun" || this.#addHost !== domain.hostname) return;
 		this.#cfSessionId = session?.id;
+		if (!session) {
+			this.#add = "dns";
+			this.#addProblem = t("The records could not be added on Cloudflare. Add them yourself instead.");
+		}
 		this.#paint(true);
 	}
 

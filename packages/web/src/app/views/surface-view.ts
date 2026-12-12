@@ -570,6 +570,7 @@ export class SurfaceView {
 			store: host.store,
 			...(host.siteHosting ? { siteHosting: host.siteHosting } : {}),
 			...(host.managesSites ? { managesSites: host.managesSites } : {}),
+			...(host.canWrite ? { canWrite: host.canWrite } : {}),
 			...(host.cloudflare ? { cloudflare: host.cloudflare } : {}),
 			moreSettings: (anchor) => this.#address.open(false, anchor),
 			changed: () => {
@@ -1563,7 +1564,7 @@ export class SurfaceView {
 	#hideSitePanel(): void {
 		this.#sitePanel.el.hidden = true;
 		this.#sitePanel.update(undefined);
-		this.el.classList.remove("has-site-panel", "is-site-tall");
+		this.el.classList.remove("has-site-panel", "is-site-tall", "is-site-preview");
 		this.#siteGate.hidden = true;
 		this.#siteGate.replaceChildren();
 		this.#siteGateShown = "";
@@ -1599,6 +1600,7 @@ export class SurfaceView {
 			this.#sitePanel.update(undefined);
 		}
 		this.el.classList.toggle("is-site-tall", shown && this.#sitePanel.tall);
+		this.el.classList.toggle("is-site-preview", shown && store.state.mode === "preview" && !this.#sitePanel.siteOpen);
 		const gate = shown ? this.#sitePanel.gate() : undefined;
 		const gateKey = gate ? JSON.stringify(gate) : "";
 		if (gateKey === this.#siteGateShown) return;

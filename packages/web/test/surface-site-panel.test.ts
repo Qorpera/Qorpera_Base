@@ -48,6 +48,7 @@ interface Setup {
 
 async function sitePanel(setup: Setup = {}) {
 	let current = summary(setup.shown);
+	const recentHistory: SurfaceSession[] = [];
 	let sessions: SurfaceSession[] = [
 		layer(HERO, "New hero headline", HERO_CHANGE),
 		layer(SUMMIT, "Summit plan stands out", SUMMIT_CHANGE),
@@ -68,17 +69,29 @@ async function sitePanel(setup: Setup = {}) {
 	];
 	const client = fakeClient({
 		listSurfaces: vi.fn(async () => [current]),
-		getSurfaceWorkspace: vi.fn(async () => workspace(sessions, { surface: current })),
+		getSurfaceWorkspace: vi.fn(async () =>
+			workspace(sessions, { surface: current, recentHistory: [...recentHistory] }),
+		),
 		setPreviewSelection: vi.fn(async () => workspace([]).previewState),
 		approveSessionAll: vi.fn(async (id: string) => {
 			const before = sessions.find((item) => item.id === id)!;
 			const merged = layer(id, before.title, before.changes[0]!.id, "merged");
+			recentHistory.push(merged);
 			sessions = sessions.filter((item) => item.id !== id);
 			current = { ...current, unpublishedChangeCount: current.unpublishedChangeCount + 1 };
 			return merged;
 		}),
+		setSurfaceAutoPublish: vi.fn(async (_id: string, enabled: boolean) => {
+			current = { ...current, autoPublish: enabled };
+			return current;
+		}),
 		publishSurface: vi.fn(async () => {
-			current = { ...current, unpublishedChangeCount: 0, hasUnpublishedChanges: false };
+			current = {
+				...current,
+				unpublishedChangeCount: 0,
+				hasUnpublishedChanges: false,
+				...(current.publishTarget === "github_pr" ? { lastPublishPrNumber: 42 } : {}),
+			};
 			return current;
 		}),
 		setSurfaceExternalHost: vi.fn(async (_id: string, input) => {
@@ -250,6 +263,68 @@ describe("the website site panel", () => {
 		done();
 	});
 
+	it("keeps all layers together when the old site had auto-publish on approval", async () => {
+		const { press, panel, client, done } = await sitePanel({ shown: { autoPublish: true } });
+		await press("publish");
+		expect(panel().textContent).toContain("Publishing layers turns off auto-publish on approval.");
+		expect(client.setSurfaceAutoPublish).not.toHaveBeenCalled();
+		await press("publish");
+		expect(client.setSurfaceAutoPublish).toHaveBeenCalledWith(SURFACE, false);
+		expect(client.setSurfaceAutoPublish).toHaveBeenCalledBefore(vi.mocked(client.approveSessionAll));
+		expect(client.publishSurface).toHaveBeenCalledTimes(1);
+		done();
+	});
+
+	it("requires a fresh confirmation after switching views", async () => {
+		const { press, panel, client, done } = await sitePanel();
+		await press("publish");
+		await press("show-live");
+		await press("show-preview");
+		await press("publish");
+		expect(panel().querySelector('[data-key="publish"]')?.textContent).toBe("Confirm: publish 2 layers");
+		expect(client.publishSurface).not.toHaveBeenCalled();
+		done();
+	});
+
+	it("links to the external live site and reports the real PR number", async () => {
+		const { press, panel, text, client, done } = await sitePanel({
+			shown: { externalHostUrl: "https://thetaband.dk", publishTarget: "github_pr" },
+		});
+		const live = panel().querySelector<HTMLAnchorElement>('a[data-key="show-live"]')!;
+		expect(live.href).toBe("https://thetaband.dk/");
+		expect(live.rel).toBe("noopener noreferrer");
+		await press("publish");
+		expect(panel().querySelector('[data-key="publish"]')?.textContent).toBe("Confirm: open a PR with 2 layers");
+		expect(client.publishSurface).not.toHaveBeenCalled();
+		await press("publish");
+		expect(text(".surface-site-done-card b")).toBe("Pull request #42 opened");
+		done();
+	});
+
+	it("stops when review cannot verify the selected changes and lets the user retry the merged changes", async () => {
+		const { press, panel, text, client, done, current } = await sitePanel();
+		vi.mocked(client.getSurfaceWorkspace).mockImplementation(async () => workspace([], { surface: current() }));
+		await press("publish");
+		await press("publish");
+		expect(client.publishSurface).not.toHaveBeenCalled();
+		expect(text(".surface-site-note.is-problem")).toContain("Review them");
+		expect(panel().querySelector('[data-key="publish"]')?.textContent).toBe("Publish merged changes");
+		await press("publish");
+		await press("publish");
+		expect(client.publishSurface).toHaveBeenCalledTimes(1);
+		expect(client.approveSessionAll).toHaveBeenCalledTimes(2);
+		done();
+	});
+
+	it("shows the configured branch before a direct push", async () => {
+		const { press, text, done } = await sitePanel({
+			shown: { externalHostUrl: "https://thetaband.dk", defaultBranch: "production", publishTarget: "github_push" },
+		});
+		await press("publish");
+		expect(text(".surface-site-publish-idle > .surface-site-note")).toContain("push to production");
+		done();
+	});
+
 	it("stops at a layer that clashes with the live site and says so under Publish", async () => {
 		const { panel, press, text, client, current, done } = await sitePanel();
 		const clashed = session([], {
@@ -297,7 +372,7 @@ describe("the website site panel", () => {
 
 	it("stages a password, shows visitors' gate on the page, and applies it", async () => {
 		const answer = deferred<unknown>();
-		const { view, panel, press, text, hosting, store, settle, done } = await sitePanel({
+		const { view, panel, press, text, hosting, store, settle, field, type, done } = await sitePanel({
 			setAccess: async (siteId, change) => {
 				await answer.promise;
 				return { siteId, access: change.access, isPublic: change.access === "live", offlineMessage: null };
@@ -314,13 +389,24 @@ describe("the website site panel", () => {
 			"Preview: what visitors get once you confirm",
 		);
 		await press("access-apply");
+		expect(hosting.client.setAccess).not.toHaveBeenCalled();
+		const password = field("Password for visitors")!;
+		expect(password.type).toBe("password");
+		await type(password, "different-password");
+		await press("access-apply");
 		expect(text(".surface-site-status")).toBe("Updating…");
-		expect(hosting.client.setAccess).toHaveBeenCalledWith(HOSTED_SITE, { access: "password" }, expect.anything());
+		expect(hosting.client.setAccess).toHaveBeenCalledWith(
+			HOSTED_SITE,
+			{ access: "password", password: "different-password" },
+			expect.anything(),
+		);
 		answer.resolve(undefined);
 		await settle();
 		expect(text(".surface-site-status")).toBe("Password protected");
 		expect(text(".surface-site-ok")).toBe("thetaband.dk is behind a password");
-		expect(text(".surface-site-secret b")).toBe("trail-gate-2026");
+		expect(password.value).toBe("");
+		expect(text(".surface-site-secret b")).toBe("••••••••");
+		expect(panel().textContent).not.toContain("different-password");
 		expect(gate.hidden).toBe(true);
 		await press("site-done");
 		store.setMode("live");
@@ -375,7 +461,7 @@ describe("the website site panel", () => {
 		await type(field("Address visitors use today")!, "thetaband");
 		await press("wizard-next");
 		expect(text(".surface-site-problem")).toBe("Enter a valid https:// address such as https://example.com.");
-		await type(field("Address visitors use today")!, "Thetaband.dk/");
+		await type(field("Address visitors use today")!, "Thetaband.dk/SummerSale/");
 		await press("wizard-next");
 		expect(text(".surface-site-wizard-head span span")).toBe("Step 3 of 3");
 		expect(panel().querySelector('[data-key="wizard-target:github_pr"]')?.getAttribute("aria-pressed")).toBe("true");
@@ -386,7 +472,7 @@ describe("the website site panel", () => {
 		]);
 		await press("wizard-next");
 		expect(client.setSurfaceExternalHost).toHaveBeenCalledWith(SURFACE, {
-			externalHostUrl: "https://thetaband.dk",
+			externalHostUrl: "https://thetaband.dk/SummerSale",
 			externalHostProvider: "cloudflare",
 			publishTarget: "github_pr",
 		});
@@ -470,6 +556,8 @@ describe("the website site panel", () => {
 		const token = panel().querySelector<HTMLInputElement>('input[type="password"]')!;
 		token.value = "cf-token-123";
 		token.dispatchEvent(new Event("input", { bubbles: true }));
+		expect(auto().disabled).toBe(true);
+		await press("cf-grant");
 		expect(auto().disabled).toBe(false);
 		await press("cf-auto");
 		expect(connect).toHaveBeenCalledWith("cf-token-123", expect.anything());
@@ -483,6 +571,8 @@ describe("the website site panel", () => {
 			},
 		);
 		const prompt = vi.mocked(client.startSurfaceSession).mock.calls[0]?.[1] ?? "";
+		expect(token.value).toBe("");
+		expect(prompt).not.toContain("cf-token-123");
 		expect(prompt).toContain("CNAME shop.thetaband.dk -> edge.qorpera.com (proxied)");
 		expect(prompt).toContain("TXT _qorpera.shop.thetaband.dk -> qorpera-verify=9f3a1c");
 		expect([...panel().querySelectorAll(".surface-site-step")].map((step) => step.textContent)).toEqual([
@@ -490,6 +580,23 @@ describe("the website site panel", () => {
 			"Add TXT _qorpera.shop to prove it is yours",
 			"Issue HTTPS for shop.thetaband.dk",
 		]);
+		done();
+	});
+
+	it("keeps the DNS instructions available if the Cloudflare agent cannot start", async () => {
+		const { panel, press, type, client, done } = await sitePanel({
+			cloudflare: { connected: async () => true, connect: vi.fn() },
+		});
+		vi.mocked(client.startSurfaceSession).mockRejectedValueOnce(new Error("Unavailable"));
+		await press("address");
+		await press("add-domain");
+		await type(panel().querySelector<HTMLInputElement>(".surface-site-pending input")!, "shop.thetaband.dk");
+		await press("add-continue");
+		await press("dns-cloudflare");
+		expect(panel().querySelector('[data-key="cf-grant"]')).toBeNull();
+		await press("cf-auto");
+		expect(panel().querySelectorAll(".surface-site-record")).toHaveLength(2);
+		expect(panel().textContent).toContain("Add them yourself instead.");
 		done();
 	});
 

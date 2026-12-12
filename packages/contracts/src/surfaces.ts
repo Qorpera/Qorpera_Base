@@ -331,6 +331,7 @@ export interface SurfaceSummary {
 	readonly externalHostUrl?: string | null;
 	readonly externalHostProvider?: SurfaceExternalHostProvider | null;
 	readonly publishTarget?: SurfacePublishTarget;
+	readonly lastPublishPrNumber?: number;
 	readonly folderRoot: string | null;
 	readonly siteSlug: string | null;
 	readonly previewMode: SurfacePreviewMode;
@@ -1079,6 +1080,16 @@ export function parseSurfaceSummary(value: unknown, label = "surface"): SurfaceS
 		...(externalHostUrl !== undefined ? { externalHostUrl } : {}),
 		...(externalHostProvider !== undefined ? { externalHostProvider } : {}),
 		...(publishTarget !== undefined ? { publishTarget } : {}),
+		...(raw.lastPublishPrNumber == null
+			? {}
+			: {
+					lastPublishPrNumber: parseInteger(
+						raw.lastPublishPrNumber,
+						`${label}.lastPublishPrNumber`,
+						1,
+						2_147_483_647,
+					),
+				}),
 		folderRoot: parseOptionalText(raw.folderRoot, `${label}.folderRoot`, 256),
 		siteSlug: parseOptionalText(raw.siteSlug, `${label}.siteSlug`, 64),
 		previewMode: parseEnum(raw.previewMode, SURFACE_PREVIEW_MODES, `${label}.previewMode`),

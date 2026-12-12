@@ -31,6 +31,11 @@ declare
 	v_claimed jsonb;
 	v_err text;
 	v_cf_ops integer;
+	v_broker uuid := extensions.gen_random_uuid();
+	v_secret uuid := extensions.gen_random_uuid();
+	v_envelope bytea := decode(repeat('ab', 64), 'hex');
+	v_token uuid;
+	v_repo jsonb := jsonb_build_object('host', 'github.com', 'owner', 'Qorpera', 'name', 'Qorpera_Website', 'baseBranch', 'main');
 begin
 	foreach v_role in array array['public', 'anon', 'authenticated', 'service_role', 'qorpera_secret_broker', 'qorpera_site_relay'] loop
 		perform pg_temp.ehcp_assert(
@@ -46,6 +51,11 @@ begin
 			'qorpera_set_company_site_access execute privilege mismatch for ' || v_role
 		);
 	end loop;
+
+	perform pg_temp.ehcp_assert(
+		not has_function_privilege('authenticated', 'public.qorpera_surface_external_host_url_valid(text)', 'EXECUTE'),
+		'URL validation helper must stay internal'
+	);
 
 	select count(*) into v_cf_ops
 	from public.qorpera_cloud_connector_operations
@@ -139,6 +149,10 @@ begin
 		perform pg_temp.ehcp_assert(v_err = 'SITE_OFFLINE_MESSAGE_INVALID', 'expected SITE_OFFLINE_MESSAGE_INVALID, got ' || v_err);
 	end;
 
+	perform public.qorpera_set_company_site_public(v_site_id, true);
+	v_hosting := public.qorpera_company_site_hosting(v_company);
+	perform pg_temp.ehcp_assert(v_hosting #> '{sites,0,offlineMessage}' = 'null'::jsonb,
+		'visibility changes in the address sheet clear the offline page');
 	v_res := public.qorpera_set_company_site_access(v_site_id, 'password', 'trail-walk-2026', null);
 	perform pg_temp.ehcp_assert(v_res ->> 'access' = 'password', 'password access returned');
 	perform pg_temp.ehcp_assert(v_res -> 'offlineMessage' = 'null'::jsonb, 'password clears the offline message');
@@ -198,10 +212,23 @@ begin
 		v_company, 'Notes', 'notes', 'studio', 'strategy', 'sparkle', '#111111', null, null, false
 	) ->> 'id')::uuid;
 
+	begin
+		perform public.qorpera_set_surface_external_host(v_surface_id, null, null, 'github_push');
+		raise exception 'GitHub publishing without a connected host must be rejected';
+	exception when sqlstate '22023' then null;
+	end;
+	perform public.qorpera_bind_surface_repository(v_surface_id, 'company/qorpera-website', null, 'main');
+	perform public.qorpera_set_surface_auto_publish(v_surface_id, true);
 	v_res := public.qorpera_set_surface_external_host(v_surface_id, 'https://Fjordfield.dk/', 'cloudflare', 'github_pr');
 	perform pg_temp.ehcp_assert(v_res ->> 'externalHostUrl' = 'https://fjordfield.dk', 'normalized externalHostUrl');
 	perform pg_temp.ehcp_assert(v_res ->> 'externalHostProvider' = 'cloudflare', 'externalHostProvider stored');
 	perform pg_temp.ehcp_assert(v_res ->> 'publishTarget' = 'github_pr', 'publishTarget stored');
+	perform pg_temp.ehcp_assert(v_res ->> 'autoPublish' = 'false', 'GitHub publishing must be explicit');
+	begin
+		perform public.qorpera_set_surface_auto_publish(v_surface_id, true);
+		raise exception 'GitHub target must reject auto-publishing on approval';
+	exception when check_violation then null;
+	end;
 
 	begin
 		perform public.qorpera_set_surface_external_host(v_surface_id, 'http://fjordfield.dk', 'cloudflare', 'github_pr');
@@ -228,13 +255,18 @@ begin
 
 	reset role;
 
-	update public.qorpera_surfaces
-	set repository_key = 'company/qorpera-website'
-	where id = v_surface_id;
-
-	insert into public.qorpera_surface_jobs (profile_id, surface_id, kind, status, payload)
-	values (v_company, v_surface_id, 'publish_surface', 'queued', jsonb_build_object('pinnedHeadSha', repeat('a', 40)))
-	returning id into v_job_id;
+	update public.qorpera_surfaces set live_head_sha = repeat('a', 40) where id = v_surface_id;
+	perform pg_temp.ehcp_as(v_owner);
+	set local role authenticated;
+	perform public.qorpera_publish_surface(v_surface_id);
+	begin
+		perform public.qorpera_set_surface_external_host(v_surface_id, 'https://fjordfield.dk', 'cloudflare', 'github_push');
+		raise exception 'A queued PR must not turn into a push';
+	exception when sqlstate '55000' then null;
+	end;
+	reset role;
+	select id into strict v_job_id from public.qorpera_surface_jobs
+	where surface_id = v_surface_id and kind = 'publish_surface';
 
 	set local role service_role;
 	v_claimed := public.qorpera_surface_claim_pending_jobs_for_lane(10, 'code_repo');
@@ -252,4 +284,56 @@ begin
 		),
 		'claimed publish job must include surfaceSlug, surfaceTitle, publishTarget, externalHostUrl, and githubRepository'
 	);
+
+	v_token := (v_claimed #>> '{publishes,0,leaseToken}')::uuid;
+	perform set_config('request.jwt.claims', '{"role":"service_role"}', true);
+	perform public.qorpera_configure_coding_executor(v_env_id, 'exec-1449', true);
+	insert into public.qorpera_cloud_secret_broker_authorities(id, profile_id, service_origin, key_id, capability_sha256)
+	values (v_broker, v_company, 'https://secrets.qorpera.test', 'company-kek-1', repeat('d', 64));
+	insert into public.qorpera_cloud_secrets(id, profile_id, environment_id, broker_authority_id, owner_kind,
+		owner_user_id, connector_id, secret_name, purpose, current_version, created_by_user_id)
+	values (v_secret, v_company, v_env_id, v_broker, 'company', null, 'github', 'primary', 'Company GitHub', 1, v_owner);
+	insert into public.qorpera_cloud_secret_versions(secret_id, version, broker_authority_id, key_id, encrypted_envelope,
+		envelope_sha256, created_by_user_id)
+	values (v_secret, 1, v_broker, 'company-kek-1', v_envelope, encode(extensions.digest(v_envelope, 'sha256'), 'hex'), v_owner);
+
+	set local session authorization qorpera_secret_broker;
+	v_res := public.qorpera_authorize_coding_repository_credential(
+		v_broker, repeat('d', 64), v_job_id, v_token, 'exec-1449', v_repo || '{"baseBranch":"qorpera/website-aaaaaaaa"}');
+	perform pg_temp.ehcp_assert(v_res ->> 'workerId' = v_job_id::text, 'release branch uses the publish lease');
+	v_res := public.qorpera_authorize_coding_repository_credential(
+		v_broker, repeat('d', 64), v_job_id, v_token, 'exec-1449', v_repo);
+	perform pg_temp.ehcp_assert(v_res ->> 'secretId' = v_secret::text, 'PR uses the same lease');
+	begin
+		perform public.qorpera_authorize_coding_repository_credential(
+			v_broker, repeat('d', 64), v_job_id, v_owner, 'exec-1449', v_repo);
+		raise exception 'wrong lease accepted';
+	exception when insufficient_privilege then null;
+	end;
+	begin
+		perform public.qorpera_authorize_coding_repository_credential(
+			v_broker, repeat('d', 64), v_job_id, v_token, 'exec-1449', v_repo || '{"name":"different"}');
+		raise exception 'wrong repository accepted';
+	exception when insufficient_privilege then null;
+	end;
+	reset session authorization;
+	update public.qorpera_surface_jobs set lease_expires_at = now() - interval '1 minute' where id = v_job_id;
+	set local session authorization qorpera_secret_broker;
+	begin
+		perform public.qorpera_authorize_coding_repository_credential(
+			v_broker, repeat('d', 64), v_job_id, v_token, 'exec-1449', v_repo);
+		raise exception 'expired lease accepted';
+	exception when insufficient_privilege then null;
+	end;
+	reset session authorization;
+	update public.qorpera_surface_jobs set lease_expires_at = clock_timestamp() + interval '1 minute' where id = v_job_id;
+	perform pg_temp.ehcp_assert(not has_function_privilege('authenticated',
+		'public.qorpera_surface_complete_publish(uuid,text,text,text,uuid,integer)', 'EXECUTE'), 'PR completion is internal');
+	set local role service_role;
+	perform public.qorpera_surface_complete_publish(v_job_id, 'published', repeat('a', 40), null, v_token, 42);
+	reset role;
+	select public.qorpera_surface_summary_json(s) into v_res from public.qorpera_surfaces s where s.id = v_surface_id;
+	perform pg_temp.ehcp_assert(v_res ->> 'lastPublishPrNumber' = '42', 'PR number reaches the panel');
+	v_res := public.qorpera_surface_trigger_runtime_refresh(v_surface_id, v_owner);
+	perform pg_temp.ehcp_assert(v_res ->> 'redeployQueued' = 'false', 'runtime config must not trigger GitHub publication');
 end $$;

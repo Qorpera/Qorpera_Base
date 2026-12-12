@@ -1006,24 +1006,37 @@ export const SURFACES: Record<string, string> = {
 	"Open a PR with {layers}": "Åbn en PR med {layers}",
 	"Push {layers}": "Push {layers}",
 	"Publish {layers}": "Udgiv {layers}",
-	"Publishing stopped. Nothing went live.": "Udgivelsen stoppede. Intet gik live.",
+	"Publishing stopped. Check the site before retrying.": "Udgivelsen stoppede. Tjek siden, før du prøver igen.",
+	"merged changes": "flettede ændringer",
+	"Publishing layers turns off auto-publish on approval.":
+		"Når du udgiver lag, slås automatisk udgivelse ved godkendelse fra.",
+	"GitHub publishing turns off auto-publish on approval.":
+		"Når du vælger GitHub, slås automatisk udgivelse ved godkendelse fra.",
+	"The site is live. Layers changed, so review them before publishing.":
+		"Siden er live. Lagene er ændret, så gennemgå dem før udgivelse.",
+	"Previously merged changes will also be included.": "Tidligere flettede ændringer kommer også med.",
+	"The layers or publishing settings changed. Review them and try again.":
+		"Lagene eller udgivelsesindstillingerne er ændret. Tjek dem, og prøv igen.",
+	"This domain is already listed. Check its current settings above.":
+		"Domænet er allerede på listen. Tjek indstillingerne ovenfor.",
+	"Pull request #{number} opened": "Pull request #{number} åbnet",
 	"Only you can see layers until you publish.": "Kun du kan se lag, indtil du udgiver.",
 	"Click again to open a pull request on {repo}.": "Klik igen for at åbne en pull request på {repo}.",
-	"Click again to push to main. {host} deploys it.": "Klik igen for at pushe til main. {host} udruller det.",
+	"Click again to push to {branch}. {host} deploys it.": "Klik igen for at pushe til {branch}. {host} udruller det.",
 	"Click again to put them live on {site}.": "Klik igen for at sætte dem live på {site}.",
 	"Click again. Visitors see them once the site is live again.":
 		"Klik igen. Besøgende ser dem, når siden er live igen.",
 	"Building {layers} into the site": "Bygger {layers} ind i siden",
 	"Checking the merged result": "Tjekker det samlede resultat",
 	"Opening a pull request on {repo}": "Åbner en pull request på {repo}",
-	"Pushing to main on {repo}": "Pusher til main på {repo}",
+	"Pushing to {branch} on {repo}": "Pusher til {branch} på {repo}",
 	"Shipping to {site}": "Sender til {site}",
 	"Open PR": "Åbn PR",
 	Push: "Push",
 	Ship: "Send",
 	Publishing: "Udgiver",
 	"Pull request opened": "Pull request åbnet",
-	"Pushed to main": "Pushet til main",
+	"Pushed to {branch}": "Pushet til {branch}",
 	"Live on {site}": "Live på {site}",
 	"Published behind the password": "Udgivet bag adgangskoden",
 	"Published, site still offline": "Udgivet, siden er stadig offline",
@@ -1078,11 +1091,11 @@ export const SURFACES: Record<string, string> = {
 	"Qorpera Edge": "Qorpera Edge",
 	"No repository": "Intet repository",
 	"Publish to": "Udgiv til",
-	"Disconnect repository": "Afbryd repository",
+	"Disconnect host and keep repository": "Afbryd hosting, og behold repository",
 	"Changes arrive as a pull request on {repo}. {host} deploys them when you merge.":
 		"Ændringer kommer som en pull request på {repo}. {host} udruller dem, når du merger.",
-	"Changes go straight to main on {repo}. {host} deploys them right away.":
-		"Ændringer går direkte til main på {repo}. {host} udruller dem med det samme.",
+	"Changes go straight to {branch} on {repo}. {host} deploys them right away.":
+		"Ændringer går direkte til {branch} på {repo}. {host} udruller dem med det samme.",
 	"Qorpera serves {site} from {repo}. Point the domain at Qorpera and {host} is no longer used.":
 		"Qorpera leverer {site} fra {repo}. Peg domænet på Qorpera, så bruges {host} ikke længere.",
 	"Which repository is the site?": "Hvilket repository er siden?",
@@ -1107,7 +1120,7 @@ export const SURFACES: Record<string, string> = {
 	"Somewhere else": "Et andet sted",
 	"Address visitors use today": "Adresse, besøgende bruger i dag",
 	"Open a pull request": "Åbn en pull request",
-	"Push to main": "Push til main",
+	"Push to {branch}": "Push til {branch}",
 	"Qorpera builds": "Qorpera bygger",
 	"You merge": "Du merger",
 	"{host} deploys": "{host} udruller",
@@ -1117,7 +1130,8 @@ export const SURFACES: Record<string, string> = {
 	"The site could not be connected. Try again.": "Siden kunne ikke forbindes. Prøv igen.",
 	"Pointed at {host}, managed there": "Peger på {host} og styres dér",
 	"On {host}": "På {host}",
-	"Preview address, only you can see layers": "Forhåndsvisningsadresse, kun du kan se lag",
+	"Qorpera Edge address. Its access settings still apply.":
+		"Adressen på Qorpera Edge har stadig sine egne adgangsindstillinger.",
 	"Waiting for the DNS records": "Venter på DNS-posterne",
 	"HTTPS ready in a few minutes": "HTTPS er klar om få minutter",
 	"Proxied through Cloudflare": "Går gennem Cloudflares proxy",
@@ -1140,8 +1154,8 @@ export const SURFACES: Record<string, string> = {
 	"Orange cloud stays. We check a TXT record instead.": "Den orange sky bliver. Vi tjekker en TXT-post i stedet.",
 	"DNS only. Traffic comes straight to Qorpera.": "Kun DNS. Trafikken går direkte til Qorpera.",
 	"Cloudflare API token": "Cloudflare API-token",
-	"Saved in Company connections, so agents can keep DNS in order later.":
-		"Gemmes under Virksomhedens forbindelser, så agenter kan holde DNS i orden senere.",
+	"Save this zone’s token in Company connections and allow all company agents to use it.":
+		"Gem zonens token under Virksomhedens forbindelser, og lad alle virksomhedens agenter bruge det.",
 	"Cloudflare is connected.": "Cloudflare er forbundet.",
 	"Add them myself": "Jeg tilføjer dem selv",
 	"Add records": "Tilføj poster",
@@ -1168,8 +1182,8 @@ export const SURFACES: Record<string, string> = {
 	"Checking now…": "Tjekker nu…",
 	"Not found yet. We keep checking.": "Ikke fundet endnu. Vi bliver ved med at tjekke.",
 	"Check now": "Tjek nu",
-	"Cloudflare did not accept that token. Check that it can edit DNS for the zone.":
-		"Cloudflare godtog ikke det token. Tjek, at det kan redigere DNS for zonen.",
+	"Could not connect Cloudflare. Check Company connections and the token’s DNS edit permission.":
+		"Kunne ikke forbinde Cloudflare. Tjek Virksomhedens forbindelser, og om tokenet kan redigere DNS.",
 	"Cloudflare DNS for {domain}": "Cloudflare-DNS for {domain}",
 	"This site is password protected": "Denne side er beskyttet med adgangskode",
 	"Back soon": "Tilbage snart",

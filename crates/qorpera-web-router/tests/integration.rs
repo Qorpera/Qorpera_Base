@@ -460,6 +460,37 @@ async fn static_sites_custom_domains_tls_ask_privacy_and_takedown() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(body, index_html);
 
+    snapshot.sites[0].is_public = false;
+    snapshot.sites[0].offline_message = Some("Closed <today> & tomorrow".to_string());
+    let (st, _, _) = http_call(
+        int_addr,
+        Request::builder()
+            .method("POST")
+            .uri("/_internal/routes/snapshot")
+            .header("authorization", "Bearer secret-control-token")
+            .body(Full::new(Bytes::from(serde_json::to_vec(&snapshot).unwrap())))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    for host in ["min-butik.qorpera.site", "minbutik.dk", "www.minbutik.dk"] {
+        let (st, headers, body) = http_call(
+            pub_addr,
+            Request::builder()
+                .uri("/clip.mp4")
+                .header("host", host)
+                .header("accept-language", "da")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{host}");
+        assert_eq!(headers.get("retry-after").unwrap(), "3600");
+        let page = std::str::from_utf8(&body).unwrap();
+        assert!(page.contains("Tilbage snart"));
+        assert!(page.contains("Closed &lt;today&gt; &amp; tomorrow"));
+    }
+
     snapshot.sites[0].taken_down = true;
     let (st, _, _) = http_call(
         int_addr,

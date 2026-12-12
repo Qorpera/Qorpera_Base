@@ -147,7 +147,6 @@ create function public.qorpera_set_company_site_access(
 returns jsonb language plpgsql volatile security definer set search_path = '' set lock_timeout = '3s' as $$
 declare v_site public.qorpera_company_sites%rowtype;
 	v_role public.qorpera_profile_role;
-	v_dep public.qorpera_company_site_deployments%rowtype;
 	v_access text := lower(btrim(coalesce(p_access, '')));
 	v_message text := nullif(btrim(coalesce(p_offline_message, '')), '');
 begin
@@ -168,35 +167,26 @@ begin
 	if v_site.taken_down_at is not null then
 		raise exception 'SITE_TAKEN_DOWN' using errcode = '42501';
 	end if;
-	if v_access = 'live' then
-		if not coalesce((select settings.enabled and settings.public_enabled from public.qorpera_site_settings as settings limit 1), false) then
-			raise exception 'PUBLIC_SITES_DISABLED' using errcode = '42501';
-		end if;
-		if v_site.live_deployment_id is not null then
-			select dep.* into v_dep from public.qorpera_company_site_deployments as dep where dep.id = v_site.live_deployment_id;
-			if coalesce(v_dep.has_credential_inputs, false) then
-				raise exception 'SITE_CONTAINS_CREDENTIAL_INPUTS' using errcode = '22023';
-			end if;
-		end if;
-	elsif v_access = 'offline' then
+	if v_site.kind = 'app' then
+		raise exception 'Use app authentication settings for apps' using errcode = '22023';
+	end if;
+	if v_access = 'offline' then
 		if v_message is null or char_length(v_message) > 280 or v_message ~ '[[:cntrl:]]' then
 			raise exception 'SITE_OFFLINE_MESSAGE_INVALID' using errcode = '22023';
 		end if;
-	elsif p_password is not null then
+	elsif v_access = 'password' and p_password is not null then
 		perform public.qorpera_set_company_site_password(v_site.id, p_password);
 	end if;
-	update public.qorpera_company_sites
-	set is_public = v_access = 'live',
-		offline_message = case when v_access = 'offline' then v_message end,
-		updated_at = clock_timestamp()
-	where id = v_site.id
-	returning * into v_site;
+	perform public.qorpera_set_company_site_public(v_site.id, v_access = 'live');
+	if v_access = 'offline' then
+		update public.qorpera_company_sites set offline_message = v_message where id = v_site.id;
+	end if;
 	return jsonb_build_object(
 		'schema', 'qorpera.company-site-access/v1',
 		'siteId', v_site.id,
 		'access', v_access,
-		'isPublic', v_site.is_public,
-		'offlineMessage', v_site.offline_message
+		'isPublic', v_access = 'live',
+		'offlineMessage', case when v_access = 'offline' then v_message end
 	);
 end $$;
 
@@ -223,18 +213,24 @@ revoke all on function public.qorpera_surface_external_host_url_valid(text)
 	from public, anon, authenticated, service_role, qorpera_secret_broker, qorpera_site_relay;
 
 alter table public.qorpera_surfaces
+	add column last_publish_pr_number integer check (last_publish_pr_number > 0),
 	add column external_host_url text
 		check (external_host_url is null or public.qorpera_surface_external_host_url_valid(external_host_url)),
 	add column external_host_provider text
 		check (external_host_provider is null or external_host_provider in ('cloudflare', 'vercel', 'custom')),
 	add column publish_target text not null default 'qorpera_edge'
-		check (publish_target in ('qorpera_edge', 'github_pr', 'github_push'));
+		check (publish_target in ('qorpera_edge', 'github_pr', 'github_push')),
+	add constraint github_publish_requires_confirmation check (publish_target = 'qorpera_edge' or not auto_publish);
 
 create temp table ehcp_before as
 select oid, to_jsonb(p) - 'prosrc' as fields
 from pg_proc as p
 where p.pronamespace = 'public'::regnamespace
 	and p.oid = any(array[
+		'public.qorpera_surface_trigger_runtime_refresh(uuid,uuid)'::regprocedure,
+		'public.qorpera_set_company_site_public(uuid,boolean)'::regprocedure,
+		'public.qorpera_authorize_github_sync_credential(uuid,text,uuid,uuid,text,jsonb)'::regprocedure,
+		'public.qorpera_bind_surface_repository(uuid,text,text,text)'::regprocedure,
 		'public.qorpera_company_site_hosting(uuid)'::regprocedure,
 		'public.qorpera_web_edge_snapshot()'::regprocedure,
 		'public.qorpera_surface_summary_json(public.qorpera_surfaces)'::regprocedure,
@@ -263,6 +259,72 @@ returns void language plpgsql as $$
 begin
 	execute pg_temp.ehcp_apply(pg_get_functiondef(p_target), p_target::text, p_pairs);
 end $$;
+
+select pg_temp.ehcp_patch(
+	'public.qorpera_set_company_site_public(uuid,boolean)'::regprocedure,
+	array[
+		$old$set is_public = p_public, updated_at$old$,
+		$new$set is_public = p_public, offline_message = null, updated_at$new$
+	]
+);
+
+select pg_temp.ehcp_patch(
+	'public.qorpera_surface_trigger_runtime_refresh(uuid,uuid)'::regprocedure,
+	array[
+		$old$	if v_has_live then$old$,
+		$new$	if v_has_live and v_surface.publish_target = 'qorpera_edge' then$new$
+	]
+);
+
+select pg_temp.ehcp_patch(
+	'public.qorpera_bind_surface_repository(uuid,text,text,text)'::regprocedure,
+	array[
+		$old$		repository_key = v_repo_key,$old$,
+		$new$		repository_key = v_repo_key,
+		last_publish_pr_number = case when not v_repo_changed then last_publish_pr_number end,
+		external_host_url = case when not v_repo_changed then external_host_url end,
+		external_host_provider = case when not v_repo_changed then external_host_provider end,
+		publish_target = case when v_repo_changed then 'qorpera_edge' else publish_target end,$new$
+	]
+);
+
+select pg_temp.ehcp_patch(
+	'public.qorpera_authorize_github_sync_credential(uuid,text,uuid,uuid,text,jsonb)'::regprocedure,
+	array[
+		$old$	if v_request.id is null or v_request.kind <> 'github_sync' or v_request.profile_id <> v_authority.profile_id then$old$,
+		$new$	if v_request.id is null then
+		select j.id, j.profile_id, r.environment_id, r.owner, r.name, j.requested_by_user_id,
+			jsonb_build_object('op', case when s.publish_target = 'github_push' then 'push' else 'create_pr' end,
+				'githubRepo', r.imported_from ->> 'repository')
+		into v_request.id, v_request.profile_id, v_request.environment_id, v_request.owner, v_request.name,
+			v_request.by_user_id, v_request.input
+		from public.qorpera_surface_jobs j
+		join public.qorpera_surfaces s on s.id = j.surface_id and s.profile_id = j.profile_id
+		join public.qorpera_code_repositories r on r.profile_id = s.profile_id
+			and lower(r.owner || '/' || r.name) = lower(s.repository_key)
+		where j.id = p_request_id and j.profile_id = v_authority.profile_id
+			and j.kind = 'publish_surface' and j.status = 'running'
+			and j.payload ->> 'pinnedHeadSha' is null and j.payload ->> 'liveHeadSha' is not null
+			and j.lease_token = p_lease_token and j.lease_expires_at > clock_timestamp()
+			and s.status = 'active' and s.source_kind = 'code_repo'
+			and s.publish_target in ('github_pr', 'github_push') and s.external_host_url is not null
+			and r.imported_from ->> 'kind' = 'github'
+			and lower(r.imported_from ->> 'repository') = lower((p_repository ->> 'owner') || '/' || (p_repository ->> 'name'))
+			and (p_repository ->> 'baseBranch' = s.default_branch or (
+				s.publish_target = 'github_pr'
+				and p_repository ->> 'baseBranch' = 'qorpera/' || left(s.slug, 32) || '-' || left(j.payload ->> 'liveHeadSha', 8)
+			))
+		for share of j, s, r;
+		if not found then
+			raise exception 'coding session is unavailable to this broker' using errcode = '42501';
+		end if;
+		v_request.by_kind := 'member';
+	elsif v_request.kind <> 'github_sync' or v_request.profile_id <> v_authority.profile_id then$new$,
+		$old$	end if;
+	if v_request.state <> 'running'$old$,
+		$new$	elsif v_request.state <> 'running'$new$
+	]
+);
 
 select pg_temp.ehcp_patch(
 	'public.qorpera_company_site_hosting(uuid)'::regprocedure,
@@ -301,7 +363,8 @@ select pg_temp.ehcp_patch(
 		$new$		'defaultBranch', p_surface.default_branch,
 		'externalHostUrl', p_surface.external_host_url,
 		'externalHostProvider', p_surface.external_host_provider,
-		'publishTarget', p_surface.publish_target,$new$
+		'publishTarget', p_surface.publish_target,
+		'lastPublishPrNumber', p_surface.last_publish_pr_number,$new$
 	]
 );
 
@@ -328,6 +391,40 @@ select pg_temp.ehcp_patch(
 				'payload', j.payload$new$
 	]
 );
+
+create function public.qorpera_surface_complete_publish(
+	p_job_id uuid,
+	p_status text,
+	p_published_head_sha text,
+	p_error_detail text,
+	p_lease_token uuid,
+	p_pr_number integer
+)
+returns jsonb language plpgsql volatile security definer set search_path = '' set lock_timeout = '3s' as $$
+declare
+	v_result jsonb;
+begin
+	if p_status is distinct from 'published' or p_pr_number is null or p_pr_number < 1
+		or p_lease_token is null or p_published_head_sha is null then
+		raise exception 'Invalid pull request completion' using errcode = '22023';
+	end if;
+	v_result := public.qorpera_surface_complete_publish(
+		p_job_id, p_status, p_published_head_sha, p_error_detail, p_lease_token
+	);
+	update public.qorpera_surfaces s
+	set last_publish_pr_number = p_pr_number
+	from public.qorpera_surface_jobs j
+	where j.id = p_job_id and j.surface_id = s.id and s.publish_target = 'github_pr'
+		and j.payload ->> 'liveHeadSha' = p_published_head_sha;
+	if not found then
+		raise exception 'Pull request does not match the publish job' using errcode = '22023';
+	end if;
+	return v_result;
+end $$;
+
+revoke all on function public.qorpera_surface_complete_publish(uuid,text,text,text,uuid,integer)
+	from public, anon, authenticated, service_role, qorpera_secret_broker, qorpera_site_relay;
+grant execute on function public.qorpera_surface_complete_publish(uuid,text,text,text,uuid,integer) to service_role;
 
 create function public.qorpera_set_surface_external_host(
 	p_surface_id uuid,
@@ -359,7 +456,7 @@ begin
 	if v_role is null or v_role not in ('owner', 'admin') then
 		raise exception 'Only founders and admins manage surface hosting' using errcode = '42501';
 	end if;
-	if v_surface.source_kind <> 'code_repo' then
+	if v_surface.source_kind <> 'code_repo' or v_surface.archetype <> 'live_build' then
 		raise exception 'External host applies to code-backed surfaces only' using errcode = '22023';
 	end if;
 	if v_url is not null then
@@ -388,10 +485,28 @@ begin
 	if v_target not in ('qorpera_edge', 'github_pr', 'github_push') then
 		raise exception 'PUBLISH_TARGET_INVALID' using errcode = '22023';
 	end if;
+	if exists (
+		select 1 from public.qorpera_surface_jobs j
+		where j.surface_id = v_surface.id and j.status in ('queued', 'running')
+			and j.kind in ('land_change', 'undo_change', 'publish_surface')
+	) then
+		raise exception 'Wait for pending merge or publish jobs to finish before changing hosting' using errcode = '55000';
+	end if;
+	if v_target <> 'qorpera_edge' and (v_url is null or not exists (
+		select 1 from public.qorpera_code_repositories r
+		where r.profile_id = v_surface.profile_id
+			and lower(r.owner || '/' || r.name) = lower(v_surface.repository_key)
+			and r.imported_from ->> 'kind' = 'github'
+			and nullif(btrim(r.imported_from ->> 'repository'), '') is not null
+	)) then
+		raise exception 'Connect a host and an imported GitHub repository before publishing to GitHub' using errcode = '22023';
+	end if;
 	update public.qorpera_surfaces
 	set external_host_url = v_url,
 		external_host_provider = v_provider,
 		publish_target = v_target,
+		auto_publish = v_target = 'qorpera_edge' and auto_publish,
+		last_publish_pr_number = null,
 		updated_at = clock_timestamp()
 	where id = v_surface.id
 	returning * into v_surface;
@@ -417,26 +532,13 @@ begin
 				or proname in (
 					'qorpera_add_company_site_domain',
 					'qorpera_set_company_site_access',
-					'qorpera_set_surface_external_host',
-					'qorpera_create_surface',
-					'qorpera_propose_surface',
-					'qorpera_native_surface_propose',
-					'qorpera_bind_surface_repository'
+					'qorpera_set_surface_external_host'
 				)
 			)
 	loop
 		if v_owner in ('anon', 'authenticated', 'service_role', 'qorpera_secret_broker', 'qorpera_site_relay') then
 			raise exception '20260930965000 function has an API owner: %', v_owner;
 		end if;
-		execute format('grant select on public.qorpera_code_repositories, public.qorpera_site_settings, public.qorpera_company_site_deployments to %I', v_owner);
-		execute format('grant select, insert, update on public.qorpera_company_site_domains, public.qorpera_surfaces, public.qorpera_company_sites to %I', v_owner);
-		execute format(
-			'grant execute on function public.qorpera_member_role(uuid), '
-			|| 'public.qorpera_surface_external_host_url_valid(text), '
-			|| 'public.qorpera_set_company_site_password(uuid, text), '
-			|| 'public.qorpera_surface_summary_json(public.qorpera_surfaces) to %I',
-			v_owner
-		);
 	end loop;
 
 	select string_agg(p.oid::regprocedure::text, ', ')

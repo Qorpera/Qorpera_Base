@@ -154,6 +154,8 @@ describe("surface GitHub publish targets", () => {
 			allowDefaultBranch: false,
 		});
 		expect(syncCalls[1]).toMatchObject({
+			requestId: JOB_ID,
+			token: LEASE_TOKEN,
 			githubRepo: "Qorpera/Qorpera_Website",
 			headBranch: `qorpera/website-${headSha.slice(0, 8)}`,
 			baseBranch: "main",
@@ -163,6 +165,7 @@ describe("surface GitHub publish targets", () => {
 			p_job_id: JOB_ID,
 			p_status: "published",
 			p_published_head_sha: headSha,
+			p_pr_number: 42,
 		});
 	});
 
