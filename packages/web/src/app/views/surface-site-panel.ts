@@ -1766,17 +1766,11 @@ export class SurfaceSitePanel {
 					class: "surface-site-link is-quiet",
 					disabled: !manage || saving,
 					"data-key": "disconnect-host",
-					onClick: () => {
-						this.#disarm();
-						void store.setSurfaceExternalHost(surface.id, {
-							externalHostUrl: null,
-							externalHostProvider: null,
-							publishTarget: "qorpera_edge",
-						});
-					},
+					onClick: () => void this.#setTarget(surface, null),
 				},
 				t("Disconnect host and keep repository"),
 			),
+			this.#hostProblem ? h("span", { class: "surface-site-problem", role: "alert" }, this.#hostProblem) : null,
 		);
 	}
 
@@ -1805,15 +1799,25 @@ export class SurfaceSitePanel {
 		});
 	}
 
-	async #setTarget(surface: SurfaceSummary, target: SurfacePublishTarget): Promise<void> {
-		if ((surface.publishTarget ?? "qorpera_edge") === target) return;
+	async #setTarget(surface: SurfaceSummary, target: SurfacePublishTarget | null): Promise<void> {
+		if ((surface.publishTarget ?? "qorpera_edge") === target || this.#hostSaving) return;
 		this.#disarm();
 		this.#pending = null;
-		await this.#host.store.setSurfaceExternalHost(surface.id, {
-			externalHostUrl: surface.externalHostUrl ?? null,
-			externalHostProvider: surface.externalHostProvider ?? null,
-			publishTarget: target,
+		this.#hostProblem = undefined;
+		const problem = await this.#host.store.connectSurfaceWebsite({
+			previous: surface,
+			source: null,
+			externalHostUrl: target ? (surface.externalHostUrl ?? null) : null,
+			externalHostProvider: target ? (surface.externalHostProvider ?? null) : null,
+			publishTarget: target ?? "qorpera_edge",
 		});
+		if (surface.id !== this.#surface?.id || this.#host.signal.aborted || this.#wizard || !this.#siteOpen) return;
+		if (problem) {
+			this.#hostProblem = CONNECTION_PROBLEMS.has(problem)
+				? t(problem)
+				: t("Publishing settings could not be saved. Try again.");
+		}
+		this.#paint(true);
 		this.#host.changed();
 	}
 
@@ -2169,10 +2173,12 @@ export class SurfaceSitePanel {
 		this.#paint(true);
 		const problem = await this.#host.store.connectSurfaceWebsite({
 			previous: draft.previous,
-			repositoryKey: repo.repositoryKey,
-			repositorySubpath: draft.repositorySubpath || null,
-			githubRepository: repoLabel(repo),
-			defaultBranch: websiteBranch(draft.previous, repo),
+			source: {
+				repositoryKey: repo.repositoryKey,
+				repositorySubpath: draft.repositorySubpath || null,
+				githubRepository: repoLabel(repo),
+				defaultBranch: websiteBranch(draft.previous, repo),
+			},
 			externalHostUrl: url,
 			externalHostProvider: draft.provider,
 			publishTarget: draft.target,

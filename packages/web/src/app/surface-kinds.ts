@@ -1,5 +1,6 @@
 import {
 	isDirectApplySurface as isDirectApplyContractSurface,
+	isSurfaceExternalHostUrl,
 	SURFACE_KINDS as STORED_KINDS,
 	type SurfaceLookKind,
 	type SurfaceSummary,
@@ -133,14 +134,20 @@ export function isAppWorkbenchSurface(
 	);
 }
 
+export function isExternallyHostedWebsite(surface: Pick<SurfaceSummary, "externalHostUrl" | "publishTarget">): boolean {
+	return (
+		(surface.publishTarget === "github_pr" || surface.publishTarget === "github_push") &&
+		isSurfaceExternalHostUrl(surface.externalHostUrl)
+	);
+}
+
 export function isLayeredWebsite(
-	surface: Pick<
-		SurfaceSummary,
-		"id" | "slug" | "icon" | "archetype" | "kind" | "accentHex" | "sourceKind" | "directApply"
-	>,
+	surface: SurfaceSummary,
+	edgeLive: boolean | undefined,
 	looks: Readonly<Record<string, SurfaceLook>> = {},
 ): boolean {
 	if (surface.archetype !== "live_build" || surface.sourceKind !== "code_repo") return false;
+	if (edgeLive !== true && !isExternallyHostedWebsite(surface)) return false;
 	const look = surfaceLookOf(surface, looks);
 	return look.kind === "website" && !isDirectApplySurface(surface, look);
 }

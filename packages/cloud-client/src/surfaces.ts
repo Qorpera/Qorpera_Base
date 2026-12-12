@@ -95,10 +95,12 @@ export interface SetSurfaceExternalHostInput {
 
 export interface ConnectSurfaceWebsiteInput extends SetSurfaceExternalHostInput {
 	readonly previous: SurfaceSummary;
-	readonly repositoryKey: string;
-	readonly repositorySubpath: string | null;
-	readonly githubRepository: string;
-	readonly defaultBranch: string;
+	readonly source: {
+		readonly repositoryKey: string;
+		readonly repositorySubpath: string | null;
+		readonly githubRepository: string;
+		readonly defaultBranch: string;
+	} | null;
 }
 
 export interface SetSurfaceAppRuntimeConfigInput {
@@ -794,19 +796,20 @@ export class CloudSurfacesClient {
 	}
 
 	async connectSurfaceWebsite(input: ConnectSurfaceWebsiteInput, signal?: AbortSignal): Promise<SurfaceSummary> {
+		const { previous, source } = input;
 		const data = await this.#rpc(
 			"qorpera_connect_surface_website",
 			{
-				p_surface_id: input.previous.id,
+				p_surface_id: previous.id,
 				p_previous: {
-					...publishingSnapshot(input.previous),
-					externalHostProvider: input.previous.externalHostProvider ?? null,
-					autoPublish: input.previous.autoPublish,
+					...publishingSnapshot(previous),
+					externalHostProvider: previous.externalHostProvider ?? null,
+					autoPublish: previous.autoPublish,
 				},
-				p_repository_key: input.repositoryKey,
-				p_repository_subpath: input.repositorySubpath,
-				p_github_repository: input.githubRepository,
-				p_default_branch: input.defaultBranch,
+				p_repository_key: source?.repositoryKey ?? null,
+				p_repository_subpath: source?.repositorySubpath ?? null,
+				p_github_repository: source?.githubRepository ?? null,
+				p_default_branch: source?.defaultBranch ?? null,
 				p_external_host_url: input.externalHostUrl,
 				p_external_host_provider: input.externalHostProvider,
 				p_publish_target: input.publishTarget,

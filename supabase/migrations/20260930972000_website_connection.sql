@@ -41,12 +41,22 @@ begin
 	where id = p_surface_id and profile_id = v_profile for update;
 
 	if v_surface.status is distinct from 'active' or v_surface.source_kind is distinct from 'code_repo'
-		or v_surface.archetype is distinct from 'live_build' or v_surface.surface_kind is distinct from 'website' then
+		or v_surface.archetype is distinct from 'live_build' or not (
+			v_surface.surface_kind is not distinct from 'website' or (
+				coalesce(v_surface.surface_kind, 'custom') in ('custom', 'members')
+				and coalesce(v_surface.icon, '') in ('', 'globe', 'page')
+				and coalesce(v_surface.slug, '') !~ '(mobile|ios|android|desktop|dashboard|finance|kpi|metrics|(^|-)(app|portal)(-|$))'
+			)
+		) then
 		raise exception 'Choose an active website before connecting a repository' using errcode = '22023';
 	end if;
 	if p_previous is distinct from (public.qorpera_surface_publish_snapshot(v_surface)
 		|| jsonb_build_object('externalHostProvider', v_surface.external_host_provider, 'autoPublish', v_surface.auto_publish)) then
 		raise exception 'Publishing settings changed. Reopen the guide to review them.' using errcode = '55000';
+	end if;
+	if p_repository_key is null and p_repository_subpath is null
+		and p_github_repository is null and p_default_branch is null then
+		return public.qorpera_set_surface_external_host(p_surface_id, p_external_host_url, p_external_host_provider, p_publish_target);
 	end if;
 	if nullif(btrim(p_external_host_url), '') is null or p_publish_target is null
 		or not coalesce(public.qorpera_surface_repository_key_valid(p_repository_key), false)
@@ -152,7 +162,13 @@ select pg_temp.website_connection_patch(
 	$old$	v_repo_changed := lower(coalesce(v_surface.repository_key, '')) is distinct from v_repo_key;$old$,
 	$new$	v_repo_changed := lower(coalesce(v_surface.repository_key, '')) is distinct from v_repo_key;
 
-	if v_surface.surface_kind = 'website' and (
+	if v_surface.archetype = 'live_build' and v_surface.source_kind = 'code_repo' and (
+		v_surface.surface_kind is not distinct from 'website' or (
+			coalesce(v_surface.surface_kind, 'custom') in ('custom', 'members')
+			and coalesce(v_surface.icon, '') in ('', 'globe', 'page')
+			and coalesce(v_surface.slug, '') !~ '(mobile|ios|android|desktop|dashboard|finance|kpi|metrics|(^|-)(app|portal)(-|$))'
+		)
+	) and (
 		v_repo_changed or v_surface.repository_subpath is distinct from v_repo_subpath
 		or v_surface.default_branch is distinct from v_default_branch
 	) then

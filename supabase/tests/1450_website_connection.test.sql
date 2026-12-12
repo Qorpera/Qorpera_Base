@@ -216,6 +216,12 @@ begin
 	exception when sqlstate '55000' then
 		if sqlerrm <> 'This conversation belongs to the previous repository. Start a new change.' then raise; end if;
 	end;
+	begin
+		perform pg_temp.connect_site(v_surface, v_next || '{"publishTarget":"github_push"}', 'qorpera_edge');
+		raise exception 'Target-only changes must check the previous publishing settings';
+	exception when sqlstate '55000' then
+		if sqlerrm <> 'Publishing settings changed. Reopen the guide to review them.' then raise; end if;
+	end;
 	perform pg_temp.connect_site(v_surface, v_next, 'qorpera_edge');
 	foreach v_host in array array['qorpera.com', 'QORPERA.COM.', 'api.qorpera.com', 'app.qorpera.com', 'qorpera.site', 'foo.qorpera.site'] loop
 		begin
@@ -247,4 +253,75 @@ begin
 	if not exists (select 1 from public.qorpera_surface_sessions where id = v_blocker and closed_for_repository_switch) then
 		raise exception 'Older bind path must fence previous folder conversations too';
 	end if;
+
+	set local role authenticated;
+	v_surface := (public.qorpera_create_surface(v_profile, 'Marketing', 'marketing') ->> 'id')::uuid;
+	reset role;
+	select public.qorpera_surface_publish_snapshot(s) || jsonb_build_object(
+		'externalHostProvider', s.external_host_provider, 'autoPublish', s.auto_publish
+	) into strict v_review from public.qorpera_surfaces s
+	where id = v_surface and surface_kind = 'custom' and icon = 'globe';
+	insert into public.qorpera_surface_sessions(profile_id, surface_id, title, prompt, origin_kind, state)
+	values (v_profile, v_surface, 'Previous marketing work', 'Finished', 'member', 'completed')
+	returning id into v_earlier;
+	set local role authenticated;
+	v_response := pg_temp.connect_site(v_surface, v_review);
+	reset role;
+	if v_response ->> 'publishTarget' is distinct from 'github_pr'
+		or not exists (select 1 from public.qorpera_surface_sessions where id = v_earlier and closed_for_repository_switch) then
+		raise exception 'Default marketing websites must connect and fence previous conversations';
+	end if;
+	insert into public.qorpera_surface_sessions(
+		profile_id, surface_id, title, prompt, origin_kind, state, base_sha, branch_head_sha
+	) values (v_profile, v_surface, 'New marketing work', 'Read only', 'member', 'ready', repeat('c', 40), repeat('c', 40))
+	returning id into v_idle;
+	select public.qorpera_surface_publish_snapshot(s) || jsonb_build_object(
+		'externalHostProvider', s.external_host_provider, 'autoPublish', s.auto_publish
+	) into strict v_review from public.qorpera_surfaces s where id = v_surface;
+	set local role authenticated;
+	begin
+		perform public.qorpera_connect_surface_website(
+			v_surface, v_review, null, null, null, 'https://qorpera.com', 'vercel', 'qorpera_edge', ''
+		);
+		raise exception 'A partial repository selection must not enter the host-only path';
+	exception when sqlstate '22023' then
+		if sqlerrm <> 'Choose a repository, branch and site address' then raise; end if;
+	end;
+	v_response := public.qorpera_connect_surface_website(
+		v_surface, v_review, null, null, null, 'https://qorpera.com', 'vercel', 'qorpera_edge', null
+	);
+	if v_response ->> 'publishTarget' is distinct from 'qorpera_edge'
+		or v_response ->> 'externalHostUrl' is distinct from 'https://qorpera.com' then
+		raise exception 'Host-only target change lost the connected address';
+	end if;
+	begin
+		perform public.qorpera_connect_surface_website(v_surface, v_review, null, null, null, null, null, 'qorpera_edge', null);
+		raise exception 'A stale disconnect overwrote a newer target';
+	exception when sqlstate '55000' then
+		if sqlerrm <> 'Publishing settings changed. Reopen the guide to review them.' then raise; end if;
+	end;
+	v_next := v_review || '{"publishTarget":"qorpera_edge"}';
+	v_response := public.qorpera_connect_surface_website(v_surface, v_next, null, null, null, null, null, 'qorpera_edge', null);
+	reset role;
+	if v_response ->> 'externalHostUrl' is not null or v_response ->> 'externalHostProvider' is not null
+		or v_response ->> 'repositoryKey' is distinct from 'qorpera/qorpera-website'
+		or v_response ->> 'repositorySubpath' is distinct from 'landing'
+		or v_response ->> 'defaultBranch' is distinct from 'master'
+		or not exists (select 1 from public.qorpera_surface_sessions where id = v_idle and state = 'ready' and not closed_for_repository_switch) then
+		raise exception 'Disconnect must retain the repository, branch, folder and open conversations';
+	end if;
+
+	set local role authenticated;
+	foreach v_surface in array array[
+		(public.qorpera_create_surface(v_profile, 'Product', 'product', 'live_build', 'web_app', 'globe') ->> 'id')::uuid,
+		(public.qorpera_create_surface(v_profile, 'Marketing portal', 'marketing-portal') ->> 'id')::uuid
+	] loop
+		begin
+			perform pg_temp.connect_site(v_surface, null);
+			raise exception 'A globe icon must not qualify an explicit or inferred app as a website';
+		exception when sqlstate '22023' then
+			if sqlerrm <> 'Choose an active website before connecting a repository' then raise; end if;
+		end;
+	end loop;
+	reset role;
 end $$;

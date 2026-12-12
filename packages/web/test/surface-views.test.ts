@@ -2177,8 +2177,19 @@ describe("the surface page", () => {
 		await store.load();
 		const oldSite = document.createElement("div");
 		const dispose = vi.fn();
+		let edgeLive: boolean | undefined = true;
 		const mount = vi.fn(() => ({ el: oldSite, update: vi.fn(), dispose }));
-		const view = new SurfaceView({ store, mount, sitePanel: true, openMigration: vi.fn() }, "website");
+		const view = new SurfaceView(
+			{
+				store,
+				mount,
+				sitePanel: true,
+				isSiteLive: () => edgeLive,
+				isMountLoading: () => edgeLive === undefined,
+				openMigration: vi.fn(),
+			},
+			"website",
+		);
 		document.body.append(view.el);
 		await flush();
 		view.update();
@@ -2187,9 +2198,14 @@ describe("the surface page", () => {
 
 		current = workspace([], { surface: connected });
 		await store.refreshWorkspace(SURFACE);
+		const syncing = vi.spyOn(store, "isPreviewSyncing").mockReturnValue(true);
+		const selected = vi.spyOn(store, "shownPreviewChangeCount").mockReturnValue(1);
 		view.update();
 		expect(oldSite.isConnected).toBe(false);
 		expect(dispose).toHaveBeenCalledOnce();
+		syncing.mockRestore();
+		selected.mockRestore();
+		view.update();
 		const empty = view.el.querySelector(".surface-mount .surface-empty")!;
 		expect(empty.textContent).toContain("studio/storefront");
 		expect(empty.textContent).toContain("Branch production");
@@ -2199,6 +2215,16 @@ describe("the surface page", () => {
 		expect(link.target).toBe("_blank");
 		expect(link.rel).toBe("noopener noreferrer");
 		expect(view.el.querySelector("iframe")).toBeNull();
+		for (const served of [undefined, false, true]) {
+			edgeLive = served;
+			view.update();
+			await flush();
+			expect(view.el.classList.contains("is-website")).toBe(true);
+			expect(view.el.querySelector(".surface-site-header:not([hidden])")).not.toBeNull();
+			expect(view.el.querySelector(".surface-mount:not([hidden]) .surface-empty")).toBe(empty);
+			expect(store.state.layered[SURFACE]).toBe(true);
+			expect(mount).toHaveBeenCalledOnce();
+		}
 
 		current = workspace([session(["staged"])], { surface: { ...connected, liveHeadSha: "b".repeat(40) } });
 		await store.refreshWorkspace(SURFACE);
@@ -2211,6 +2237,57 @@ describe("the surface page", () => {
 		expect(view.el.querySelector("iframe.surface-frame")).toBeNull();
 		expect(view.el.querySelector(".surface-mount")?.textContent).toContain("Turn on a layer to preview it here.");
 		expect(mount).toHaveBeenCalledOnce();
+		view.dispose();
+		store.dispose();
+	});
+
+	it("restores the same GitHub placeholder after switching to an unavailable Edge site", async () => {
+		const connected = summary({
+			activeSessionCount: 0,
+			pendingChangeCount: 0,
+			externalHostUrl: "https://shop.example.com",
+			publishTarget: "github_push",
+			liveHeadSha: "a".repeat(40),
+		});
+		let current = workspace([], { surface: connected });
+		const store = storeWith(
+			fakeClient({
+				listSurfaces: vi.fn(async () => [current.surface]),
+				getSurfaceWorkspace: vi.fn(async () => current),
+				setPreviewSelection: vi.fn(async () => current.previewState),
+			}),
+		);
+		await store.load();
+		const mount = vi.fn(() => undefined);
+		const view = new SurfaceView(
+			{ store, mount, sitePanel: true, isSiteLive: () => false, openMigration: vi.fn() },
+			"website",
+		);
+		document.body.append(view.el);
+		await flush();
+		view.update();
+		expect(view.el.querySelector(".surface-mount a")?.getAttribute("href")).toBe(connected.externalHostUrl);
+		expect(mount).not.toHaveBeenCalled();
+
+		for (const surface of [
+			summary({ ...connected, publishTarget: "qorpera_edge" }),
+			summary({ ...connected, externalHostUrl: null }),
+		]) {
+			current = workspace([], { surface });
+			await store.refreshWorkspace(SURFACE);
+			view.update();
+			expect(view.el.querySelector(".surface-site-header")).toBeNull();
+			expect(view.el.querySelector(".surface-mount")?.textContent).toContain("Nothing is live yet.");
+			expect(view.el.querySelector<HTMLTextAreaElement>(".surface-input")?.placeholder).toBe(
+				"Describe a change — it runs as its own session",
+			);
+		}
+
+		current = workspace([], { surface: connected });
+		await store.refreshWorkspace(SURFACE);
+		view.update();
+		expect(view.el.querySelector(".surface-mount a")?.getAttribute("href")).toBe(connected.externalHostUrl);
+		expect(view.el.querySelector<HTMLTextAreaElement>(".surface-input")?.placeholder).toBe("Ask for a change");
 		view.dispose();
 		store.dispose();
 	});

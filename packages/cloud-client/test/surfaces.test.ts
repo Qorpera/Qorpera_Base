@@ -207,10 +207,12 @@ describe("cloud-client surface publish asks", () => {
 		const previous = await client.askSurfacePublish(surfaceId, userId);
 		await client.connectSurfaceWebsite({
 			previous,
-			repositoryKey: "qorpera/qorpera-website",
-			repositorySubpath: "landing",
-			githubRepository: "Qorpera/Qorpera_Website",
-			defaultBranch: "master",
+			source: {
+				repositoryKey: "qorpera/qorpera-website",
+				repositorySubpath: "landing",
+				githubRepository: "Qorpera/Qorpera_Website",
+				defaultBranch: "master",
+			},
 			externalHostUrl: "https://qorpera.com",
 			externalHostProvider: "cloudflare",
 			publishTarget: "github_pr",
@@ -235,6 +237,24 @@ describe("cloud-client surface publish asks", () => {
 			p_external_host_url: "https://qorpera.com",
 			p_external_host_provider: "cloudflare",
 			p_publish_target: "github_pr",
+		});
+		await client.connectSurfaceWebsite({
+			previous,
+			source: null,
+			externalHostUrl: null,
+			externalHostProvider: null,
+			publishTarget: "qorpera_edge",
+		});
+		expect(rpc).toHaveBeenLastCalledWith("qorpera_connect_surface_website", {
+			p_surface_id: surfaceId,
+			p_previous: expect.objectContaining({ repositoryKey: "surfaces/website", defaultBranch: "main" }),
+			p_repository_key: null,
+			p_repository_subpath: null,
+			p_github_repository: null,
+			p_default_branch: null,
+			p_external_host_url: null,
+			p_external_host_provider: null,
+			p_publish_target: "qorpera_edge",
 		});
 	});
 

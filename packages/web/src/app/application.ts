@@ -2451,8 +2451,11 @@ export function mountApplication(
 				: undefined;
 		railLayout.setWebsiteMode(
 			activeSurface !== undefined &&
-				isLayeredWebsite(activeSurface, surfaces?.state.surfaceLooks) &&
-				siteServed(controller.store.get(), activeSurface) === true,
+				isLayeredWebsite(
+					activeSurface,
+					siteServed(controller.store.get(), activeSurface),
+					surfaces?.state.surfaceLooks,
+				),
 		);
 		syncRailReopen();
 		const context = shellContext(authState.user, route);

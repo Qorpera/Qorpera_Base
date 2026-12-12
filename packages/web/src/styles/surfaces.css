@@ -3991,7 +3991,7 @@ button.workbench-repo-chip:hover { background: var(--hover); border-color: var(-
 .surface-site-panel.is-tall { bottom: 8px; border-radius: 24px; }
 .surface-site-header {
 	position: absolute; inset: 8px 388px auto 0; height: 46px; min-width: 0;
-	display: flex; align-items: center; gap: 4px; container: website-header / inline-size;
+	display: flex; align-items: center; gap: 4px; font-size: 14px; container: website-header / inline-size;
 }
 .surface-site-header[hidden], .surface-trial-label[hidden] { display: none; }
 .surface-page.has-drawer .surface-site-header { right: calc(var(--surface-drawer-shown, 0px) + 8px); }
@@ -4028,11 +4028,11 @@ button.workbench-repo-chip:hover { background: var(--hover); border-color: var(-
 .frame.rail-hidden-desktop .surface-page.is-website .surface-canvas { margin-left: 8px; }
 .surface-page.is-website .surface-top-slot { padding: 8px 12px; }
 .surface-page.is-website .surface-viewport[data-device="mobile"]:not(.is-compare-mobile) > .surface-viewport-body { padding: 20px 12px; }
-@container website-header (max-width: 625px) {
+@container website-header (max-width: 45em) {
 	.surface-site-tools .surface-pill-presence { display: none; }
 	.surface-site-tools .surface-phone-corner.is-start { max-width: 100px; }
 }
-@container website-header (max-width: 445px) {
+@container website-header (max-width: 32em) {
 	.surface-site-header h1 { margin: 0 6px 0 2px; }
 	.surface-site-tools { gap: 3px; }
 	.surface-site-tools .surface-phone-corner.is-start { max-width: 32px; }
@@ -4041,13 +4041,13 @@ button.workbench-repo-chip:hover { background: var(--hover); border-color: var(-
 	.surface-site-tools .surface-zoom-value { min-width: 32px; }
 	.surface-site-tools .surface-zoom-step { width: 23px; }
 }
-@container website-header (max-width: 330px) {
+@container website-header (max-width: 24em) {
 	.surface-site-arrow { width: 24px; }
 	.surface-site-header h1 { margin: 0; font-size: 14px; }
 	.surface-site-tools .surface-toggle > button { width: 28px; }
 	.surface-site-tools .surface-zoom-step { width: 20px; }
 }
-@container website-header (max-width: 275px) {
+@container website-header (max-width: 20em) {
 	.surface-site-arrow:disabled { display: none; }
 	.surface-site-tools .surface-zoom-step { display: none; }
 }

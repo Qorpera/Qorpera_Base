@@ -6,7 +6,7 @@ import { CloudSurfacesClient } from "@qorpera/cloud-client/surfaces";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { linkedCompanyDatabaseNames, mountApplication } from "../src/app/application.ts";
 import { AuthController } from "../src/app/auth.ts";
-import { CompanyController } from "../src/app/company.ts";
+import { CompanyController, siteServed } from "../src/app/company.ts";
 import { takeWantedDataList } from "../src/app/data-page.ts";
 import { tellAgent } from "../src/app/tell-agent.ts";
 import { HubController, renderHub } from "../src/app/views/hub.ts";
@@ -2445,6 +2445,56 @@ describe("a new website's first publish in the app", () => {
 		expect(rail.style.getPropertyValue("--rail-width")).toBe(before);
 		expect(getComputedStyle(search).display).not.toBe("none");
 	});
+
+	it.each(["github_pr", "github_push"] as const)(
+		"keeps the %s website and compact rail when the Edge site read fails, disappears and recovers",
+		async (publishTarget) => {
+			vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
+			const start = vi.spyOn(CompanyController.prototype, "start");
+			const website = surfaceSummary({
+				publishTarget,
+				externalHostUrl: "https://shop.example.com/SummerSale",
+				repositoryKey: "studio/storefront",
+				activeSessionCount: 0,
+				pendingChangeCount: 0,
+			});
+			surfacesOn();
+			vi.spyOn(CloudSurfacesClient.prototype, "listSurfaces").mockResolvedValue([website]);
+			vi.spyOn(CloudSurfacesClient.prototype, "getSurfaceWorkspace").mockResolvedValue(
+				surfaceWorkspace([], { surface: website }),
+			);
+			let edgeLive: boolean | undefined = true;
+			const f = mounted(`#/c/${profileA.profileId}/s/website`);
+			vi.mocked(f.cloud.rpc).mockImplementation(async (name: string) => {
+				if (name === "qorpera_list_company_sites") {
+					if (edgeLive === undefined) throw new Error("offline");
+					return edgeLive ? [siteRow] : [];
+				}
+				if (name === "qorpera_company_site_access") return { schema: "qorpera.company-site-access/v1", sites: [] };
+				throw new Error(`Unexpected RPC: ${name}`);
+			});
+			await draw();
+			await draw();
+			const controller = start.mock.contexts[0] as CompanyController;
+			const header = f.root.querySelector(".surface-site-header");
+			expect(header).not.toBeNull();
+			for (const served of [true, undefined, false, true]) {
+				edgeLive = served;
+				window.dispatchEvent(new Event("focus"));
+				await draw();
+				await draw();
+				expect(siteServed(controller.store.get(), website)).toBe(served);
+				expect(f.root.querySelector(".frame.rail-compact")).not.toBeNull();
+				expect(f.root.querySelector(".is-website .surface-site-header:not([hidden])")).toBe(header);
+				expect(f.root.querySelector(".surface-site-panel:not([hidden])")).not.toBeNull();
+				const empty = f.root.querySelector(".surface-mount:not([hidden]) .surface-empty");
+				expect(empty?.textContent).toContain("studio/storefront");
+				expect(empty?.querySelector("a")?.href).toBe(website.externalHostUrl);
+				expect(f.root.querySelector(".surface-site.is-alone, iframe.site-frame")).toBeNull();
+			}
+			expect(vi.mocked(f.cloud.rpc).mock.calls.some(([name]) => name === "qorpera_site_member_pass")).toBe(false);
+		},
+	);
 
 	it("reads the site list and whether the site is public once more when the first publish ends, and the rail says Not live yet", async () => {
 		const { count, line } = await firstPublish();

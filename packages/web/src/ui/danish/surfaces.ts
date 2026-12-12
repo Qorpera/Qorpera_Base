@@ -1291,4 +1291,5 @@ export const SURFACES: Record<string, string> = {
 	"Folder {folder}": "Mappe {folder}",
 	"Preview uses this folder. GitHub receives the full commit.":
 		"Forhåndsvisning bruger denne mappe. GitHub modtager hele committet.",
+	"Publishing settings could not be saved. Try again.": "Udgivelsesindstillingerne kunne ikke gemmes. Prøv igen.",
 };

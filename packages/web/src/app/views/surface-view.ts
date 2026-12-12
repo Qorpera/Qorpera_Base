@@ -21,6 +21,7 @@ import { afterPaint } from "../../ui/time-slice.ts";
 import {
 	isAppWorkbenchSurface,
 	isDirectApplySurface,
+	isExternallyHostedWebsite,
 	isLayeredWebsite,
 	opsComposerPlaceholder,
 	supportsViewportSplit,
@@ -745,7 +746,7 @@ export class SurfaceView {
 		// WHY: Skip the deferred skeleton flash when returning to a surface whose workspace is already warm in SurfacesStore.
 		const warmSurface = surfaceBySlug(host.store.state, slug);
 		const warmReady = Boolean(
-			warmSurface && host.store.state.workspaces[warmSurface.id] && host.isMountLoading?.(warmSurface) !== true,
+			warmSurface && host.store.state.workspaces[warmSurface.id] && !this.#isMountLoading(warmSurface),
 		);
 		void host.store.openSurface(slug);
 		if (warmReady) this.#contentReady = true;
@@ -1292,7 +1293,7 @@ export class SurfaceView {
 					store.shownPreviewChangeCount(surface.id) > 0,
 			);
 			const waitingForMount = Boolean(
-				!reportMode && !remoteCompare && !showPrimary && this.#host.isMountLoading?.(surface),
+				!reportMode && !remoteCompare && !showPrimary && this.#isMountLoading(surface),
 			);
 			if (reportMode) {
 				this.#clearFrames();
@@ -1324,6 +1325,7 @@ export class SurfaceView {
 				for (const entry of this.#compareDoors.values()) entry.stage.setIdentityTokens(identityTokens);
 			} else if (waitingForWorkspace || waitingForPreview || waitingForMount) {
 				this.#disposeAttachedReport();
+				if (this.#mount && isExternallyHostedWebsite(surface) && this.#isLayered(surface)) this.#disposeMount();
 				this.#clearFrames();
 				this.#showLoading(skeletonKind, t("Opening surface…"));
 			} else {
@@ -1645,10 +1647,16 @@ export class SurfaceView {
 	}
 
 	#isLayered(surface: SurfaceSummary): boolean {
-		const store = this.#host.store;
-		if (this.#host.sitePanel !== true || !isLayeredWebsite(surface, store.state.surfaceLooks)) return false;
-		if (!this.#host.isSiteLive) return true;
-		return this.#host.isSiteLive(surface) === true;
+		if (this.#host.sitePanel !== true) return false;
+		const edgeLive = this.#host.isSiteLive ? this.#host.isSiteLive(surface) : true;
+		return isLayeredWebsite(surface, edgeLive, this.#host.store.state.surfaceLooks);
+	}
+
+	#isMountLoading(surface: SurfaceSummary): boolean {
+		return (
+			this.#host.isMountLoading?.(surface) === true &&
+			!(isExternallyHostedWebsite(surface) && this.#isLayered(surface))
+		);
 	}
 
 	#drawSitePanel(surface: SurfaceSummary): void {
@@ -2307,10 +2315,9 @@ export class SurfaceView {
 	#drawMount(surface: SurfaceSummary): void {
 		const store = this.#host.store;
 		const look = store.lookOf(surface);
-		const external = surface.publishTarget === "github_pr" || surface.publishTarget === "github_push";
 		if (
 			surface.externalHostUrl &&
-			(external || (store.state.mode !== "live" && !surface.liveHeadSha)) &&
+			(isExternallyHostedWebsite(surface) || (store.state.mode !== "live" && !surface.liveHeadSha)) &&
 			store.state.source === "cloud" &&
 			this.#isLayered(surface)
 		) {
@@ -2400,7 +2407,7 @@ export class SurfaceView {
 				this.#mountSlot.replaceChildren(this.#localHost);
 			} else {
 				// WHY: Retry mount on next update when an ops view (e.g. Files) waits for company team permissions to load.
-				if (this.#mount) this.#mountedFor = key;
+				this.#mountedFor = this.#mount ? key : "";
 				const directApply = isDirectApplySurface(surface, look);
 				const workspace = store.state.workspaces[surface.id];
 				const settingUp =
@@ -2686,6 +2693,7 @@ export class SurfaceView {
 		const state = store.state;
 		const look = store.lookOf(surface);
 		const directApply = isDirectApplySurface(surface, look);
+		const layered = this.#isLayered(surface);
 		const canStart = store.canStartSessions(surface);
 		const pointVisible = !directApply && surface.archetype === "live_build";
 		const pointEnabled = pointVisible && canStart && (this.#primaryDoor.hasShown || Boolean(this.#localFrame));
@@ -2700,6 +2708,7 @@ export class SurfaceView {
 		const key = JSON.stringify([
 			surface.id,
 			directApply,
+			layered,
 			canStart,
 			pointVisible,
 			pointEnabled,
@@ -2724,7 +2733,7 @@ export class SurfaceView {
 					? opsComposerPlaceholder(look.kind)
 					: directApply
 						? t("Describe a change — it applies live")
-						: this.#isLayered(surface)
+						: layered
 							? t("Ask for a change")
 							: t("Describe a change — it runs as its own session");
 		if (instead?.id !== this.#insteadShown) {

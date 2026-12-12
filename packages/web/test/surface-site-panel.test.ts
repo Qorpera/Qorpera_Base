@@ -200,12 +200,17 @@ async function sitePanel(setup: Setup = {}) {
 			};
 			return current;
 		}),
-		connectSurfaceWebsite: vi.fn(async ({ previous, githubRepository, ...input }) => {
-			current = { ...previous, ...input, autoPublish: false };
-			return current;
-		}),
-		setSurfaceExternalHost: vi.fn(async (_id: string, input) => {
-			current = { ...current, ...input };
+		connectSurfaceWebsite: vi.fn(async ({ previous, source, ...input }) => {
+			current = {
+				...previous,
+				...input,
+				...(source && {
+					repositoryKey: source.repositoryKey,
+					repositorySubpath: source.repositorySubpath,
+					defaultBranch: source.defaultBranch,
+				}),
+				autoPublish: false,
+			};
 			return current;
 		}),
 		listCompanyCodeRepositories: vi.fn(async () => repos),
@@ -1151,7 +1156,7 @@ describe("the website site panel", () => {
 	});
 
 	it("opens a pull request instead when the site is served by its own host, and hands who can see it to that host", async () => {
-		const { panel, press, text, done } = await sitePanel({
+		const { panel, press, text, client, store, done } = await sitePanel({
 			shown: {
 				externalHostUrl: "https://thetaband.dk",
 				externalHostProvider: "cloudflare",
@@ -1166,7 +1171,21 @@ describe("the website site panel", () => {
 		expect(panel().querySelector('[data-key="target:github_pr"]')?.getAttribute("aria-pressed")).toBe("true");
 		const domains = [...panel().querySelectorAll(".surface-site-domain")].map((row) => row.textContent);
 		expect(domains[0]).toBe("thetaband.dkPointed at Cloudflare, managed thereOn Cloudflare");
+		const stale = "Publishing settings changed. Reopen the guide to review them.";
+		vi.mocked(client.connectSurfaceWebsite!).mockRejectedValueOnce(new Error(stale));
 		await press("target:github_push");
+		expect(text(".surface-site-problem")).toBe(stale);
+		expect(store.state.error).toBeUndefined();
+		expect(panel().querySelector('[data-key="target:github_pr"]')?.getAttribute("aria-pressed")).toBe("true");
+		await press("target:github_push");
+		expect(client.connectSurfaceWebsite).toHaveBeenLastCalledWith({
+			previous: expect.objectContaining({ publishTarget: "github_pr" }),
+			source: null,
+			externalHostUrl: "https://thetaband.dk",
+			externalHostProvider: "cloudflare",
+			publishTarget: "github_push",
+		});
+		expect(panel().querySelector(".surface-site-problem")).toBeNull();
 		await press("site-done");
 		expect(panel().querySelector('[data-key="publish"]')?.textContent).toBe("Push 2 layers");
 		done();
@@ -1275,10 +1294,12 @@ describe("the website site panel", () => {
 		await press("wizard-next");
 		expect(client.connectSurfaceWebsite).toHaveBeenCalledWith({
 			previous: expect.objectContaining({ repositoryKey: "thetaband/site" }),
-			repositoryKey: "thetaband/site",
-			repositorySubpath: null,
-			githubRepository: "thetaband/site",
-			defaultBranch: "main",
+			source: {
+				repositoryKey: "thetaband/site",
+				repositorySubpath: null,
+				githubRepository: "thetaband/site",
+				defaultBranch: "main",
+			},
 			externalHostUrl: "https://thetaband.dk/SummerSale",
 			externalHostProvider: "cloudflare",
 			publishTarget: "github_pr",
@@ -1287,7 +1308,9 @@ describe("the website site panel", () => {
 		expect(text(".surface-site-repo b")).toBe("thetaband/site");
 		expect(text(".surface-site-repo .surface-site-card-copy span")).toBe("Hosted on Cloudflare · thetaband.dk");
 		await press("disconnect-host");
-		expect(client.setSurfaceExternalHost).toHaveBeenLastCalledWith(SURFACE, {
+		expect(client.connectSurfaceWebsite).toHaveBeenLastCalledWith({
+			previous: expect.objectContaining({ repositoryKey: "thetaband/site", publishTarget: "github_pr" }),
+			source: null,
 			externalHostUrl: null,
 			externalHostProvider: null,
 			publishTarget: "qorpera_edge",
@@ -1332,15 +1355,17 @@ describe("the website site panel", () => {
 		).toHaveLength(1);
 		expect(store.state.error).toBeUndefined();
 		expect(current().repositoryKey).toBe("surfaces/website");
-		expect(client.setSurfaceExternalHost).not.toHaveBeenCalled();
+		expect(client.connectSurfaceWebsite).toHaveBeenCalledTimes(1);
 		expect(client.bindSurfaceRepository).toBeUndefined();
 		await press("wizard-next");
 		expect(client.connectSurfaceWebsite).toHaveBeenLastCalledWith({
 			previous: expect.objectContaining({ repositoryKey: "surfaces/website", defaultBranch: "main" }),
-			repositoryKey: "qorpera/qorpera-website",
-			repositorySubpath: "landing",
-			githubRepository: "Qorpera/Qorpera_Website",
-			defaultBranch: "master",
+			source: {
+				repositoryKey: "qorpera/qorpera-website",
+				repositorySubpath: "landing",
+				githubRepository: "Qorpera/Qorpera_Website",
+				defaultBranch: "master",
+			},
 			publishTarget: "github_pr",
 			externalHostUrl: "https://qorpera.com",
 			externalHostProvider: "vercel",
