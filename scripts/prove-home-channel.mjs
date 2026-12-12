@@ -1310,7 +1310,12 @@ async function main() {
 						assert(both.includes("root 644"), `and the file is still root's: ${both}`);
 						const kept = readFileSync(join(machine.company, "root-owned.txt"), "utf8");
 						assert(kept.includes("from the agent, as root") && !kept.includes("plainly"), kept);
-						assert.equal(state.reviews.length, 2, `both went through the review: ${JSON.stringify(state.reviews)}`);
+						const commands = state.reviews.filter((review) => review.tool === "home_command");
+						assert.deepEqual(
+							commands.map((review) => review.callId),
+							state.calls.map((call) => call.callId),
+							"each shell command must be reviewed exactly once in order",
+						);
 						pass(`the two identities on one machine: Codex's own shell is ${CLOUD_AGENT_ACCOUNT} and reaches root through the image's own sudo rule (it installed a file under /etc as root); a file a machine_run command wrote as root refuses its plain write (plain-rc=1) and takes the same write through sudo (sudo-rc=0), staying root's own`);
 					},
 				});

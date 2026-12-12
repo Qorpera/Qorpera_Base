@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { closeSync, mkdtempSync, openSync, rmSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { cloudClaudeHomeArgument, cloudClaudeRipgrepCommand } from "@qorpera/runtime/cloud-claude-home-shell-client";
@@ -50,6 +50,18 @@ it("maps a descriptor of Claude Code's to the home's file only inside the home's
 			cloudClaudeHomeArgument(arg, pointing("/proc/1/environ")),
 		),
 	).toBe("exec rg '-n' '/dev/fd/7'");
+});
+
+it("blocks empty and oversized pre-tool hooks before allowing the tool call", () => {
+	for (const input of ["", "x".repeat(4 * 1024 * 1024)]) {
+		const answer = spawnSync(
+			process.execPath,
+			[join(import.meta.dirname, "../src/cloud-claude-home-shell-client.ts"), "--hook"],
+			{ input, encoding: "utf8", timeout: 5000 },
+		);
+		expect(answer.status).toBe(2);
+		expect(answer.stderr).toContain("REVIEW_UNAVAILABLE");
+	}
 });
 
 describe.skipIf(process.platform !== "linux")("with real descriptors", () => {

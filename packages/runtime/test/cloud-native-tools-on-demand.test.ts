@@ -470,6 +470,11 @@ describe("tools on demand", () => {
 			expect(Buffer.byteLength(more.description)).toBeLessThanOrEqual(3600);
 			expect(more.description).toMatch(/^- company_delete: .+\(.+\)$/m);
 			expect(more.description).toMatch(/^- company_move: .+\(.+\)$/m);
+			if (kind === "employee") {
+				expect(more.description).toMatch(/^- manage_mission: .+\(action.*\)$/m);
+				expect(more.description).toMatch(/^- start_surface_session: .+\(surfaceId,prompt.*\)$/m);
+				expect(more.description).toMatch(/^- swarm_read_board: .+\(.+\)$/m);
+			}
 		}
 		const { tool: hook } = recorded("manage_hook");
 		const more = cloudToolsOnDemand([hook], "employee").tools.find((tool) => tool.name === CLOUD_MORE_TOOLS)!;

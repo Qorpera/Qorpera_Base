@@ -67,7 +67,7 @@ rm -rf $B
 install -d -o 65534 -g 65534 -m 0700 $B
 install -d -m 0755 /run/c2-gw
 
-bash "$HERE/home-up.sh" | tail -3
+bash "$HERE/home-up.sh" | tail -3 || exit 1
 [[ -n $PREPARE ]] && { say "PREPARED"; exit 0; }
 bash "$HERE/plant.sh" "$MODE"
 X rm -rf /company/c2-stop /company/c2-alias-link /company/c2-alias-dir

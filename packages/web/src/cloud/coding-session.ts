@@ -2,10 +2,11 @@
  * a harness runs it. The thread renders each session from the kernel's own view
  * and event stream (qorpera_list_coding_sessions, qorpera_read_coding_session),
  * never from the agent's prose. Shapes follow qorpera.coding-session/v1. */
+import { CLOUD_CODING_HARNESSES } from "@qorpera/contracts";
 import { array, boundedInteger, cloudRecord, cloudUuid, jsonValue, nonEmptyString, oneOf, timestamp } from "./parse.ts";
 import type { JsonValue } from "./types.ts";
 
-export const CODING_HARNESSES = ["codex", "claude-code"] as const;
+export const CODING_HARNESSES = CLOUD_CODING_HARNESSES;
 export type CodingHarness = (typeof CODING_HARNESSES)[number];
 
 export const CODING_SESSION_PHASES = [

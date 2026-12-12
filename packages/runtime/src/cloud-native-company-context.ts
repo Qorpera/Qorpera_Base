@@ -49,6 +49,7 @@ import {
 	isCloudRuntimeServiceTier,
 } from "./cloud-runtime-policy.ts";
 import { type CloudAgentSkillsBlock, unavailableCloudAgentSkills } from "./cloud-skill-tools.ts";
+import { isSurfaceCompletionWakeReason, SURFACE_COMPLETION_WAKE_PROTOCOL } from "./cloud-surface-completion-wake.ts";
 import { SURFACE_ESCALATION_WAKE_PROTOCOL } from "./cloud-surface-escalation-wake.ts";
 import { type CloudWakeEnvelope, cloudWakeIsOwnThread } from "./cloud-wake-bus.ts";
 import type { CloudAgentOpenWork } from "./cloud-worker-tools.ts";
@@ -506,6 +507,7 @@ const WAKE_PROTOCOL = {
 		"\n# This run: a human task\nA human task you follow changed or passed its due date. wake.payload.reason says what happened: done or declined by the person; accepted, returned, or cancelled by a member; person (reassigned); handoff or assigned (now yours); or overdue. wake.payload.task gives its current state and path — read the file and folder first in case it changed again. Follow the human-task skill: verify proof on a done task and accept it, or return it with a reason and new due date; find another route if declined; if overdue, remind, adjust the due date, hand it on, or tell the Co-Founder. Update the waiting todo. When delivery allows, tell the member in your own thread only what they need to know; otherwise finish silently.",
 	],
 	surfaceEscalation: [SURFACE_ESCALATION_WAKE_PROTOCOL],
+	surfaceCompletion: [SURFACE_COMPLETION_WAKE_PROTOCOL],
 } as const;
 
 const CONTINUATION_PROTOCOL =
@@ -568,7 +570,15 @@ function wakeProtocol(wake: CloudWakeEnvelope | null): readonly string[] {
 	if (wake.source.kind === "machine-event") return WAKE_PROTOCOL.machineEvent;
 	if (wake.source.kind === "machine-checkin") return WAKE_PROTOCOL.machineCheckin;
 	if (wake.source.kind === "human-task") return WAKE_PROTOCOL.humanTask;
-	if (wake.source.kind === "surface-escalation") return WAKE_PROTOCOL.surfaceEscalation;
+	if (wake.source.kind === "surface-escalation") {
+		const payload =
+			wake.payload && typeof wake.payload === "object" && !Array.isArray(wake.payload)
+				? (wake.payload as Record<string, unknown>)
+				: null;
+		return isSurfaceCompletionWakeReason(payload?.reason)
+			? WAKE_PROTOCOL.surfaceCompletion
+			: WAKE_PROTOCOL.surfaceEscalation;
+	}
 	return wake.source.kind === "office-activation" ? WAKE_PROTOCOL.officeActivation : WAKE_PROTOCOL.coworker;
 }
 

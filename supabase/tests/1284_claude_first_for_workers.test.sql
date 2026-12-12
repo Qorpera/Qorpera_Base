@@ -109,6 +109,7 @@ end $$;
 do $$
 declare v_alice jsonb := pg_temp.c4_alice(); v_binding jsonb; w public.qorpera_runtime_workers%rowtype;
 begin
+	perform public.qorpera_set_claude_parallel_cap(1::smallint);
 	perform pg_temp.cf_saved(pg_temp.c4_dispatch(v_alice, 'claude-first-asked', 'QorperaOS/agents/alice/todos/onboarding/asked',
 		pg_temp.c4_brief('12840000-0000-4000-8000-0000000000e1', p_title => 'Make the asked PDF')), '2: the asked dispatch');
 	perform pg_temp.cf_saved(pg_temp.c4_dispatch(v_alice, 'claude-first-made', 'QorperaOS/agents/alice/todos/onboarding/made',

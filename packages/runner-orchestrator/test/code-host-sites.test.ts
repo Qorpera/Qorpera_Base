@@ -373,6 +373,15 @@ describe("code host: a repository's site tree (own code storage, step 4, part B)
 			[{ files: { "index.html": index, [long]: index } }, long],
 		];
 		for (const [site, path] of names) await refused(site, { code: "SITE_FILE_NAME", path });
+		for (const [site, path] of names.slice(0, 2)) {
+			const tree = await p.site(site);
+			const start = p.log.length;
+			await expect(readCodeSiteTree(p.job, { repository: kept, tree, native: true })).rejects.toMatchObject({
+				code: "CODE_HOST_SITE_TREE_INVALID",
+				problem: { code: "SITE_FILE_NAME", path },
+			});
+			expect(await p.askedWhole(start)).not.toContain("blob");
+		}
 		await readCodeSiteTree(p.job, {
 			repository: kept,
 			tree: await p.site({ files: { "index.html": index, [long.slice(1)]: index } }),
@@ -402,6 +411,9 @@ describe("code host: a repository's site tree (own code storage, step 4, part B)
 				problem: { code, path: null },
 			});
 		await tooMany({ files: { ...files, "f00/one-more.js": "x\n" } }, "SITE_TOO_MANY_FILES");
+		const nativeTree = await p.site({ files: { ...files, "f00/one-more.js": "x\n" } });
+		const nativeRead = await readCodeSiteTree(p.job, { repository: kept, tree: nativeTree, native: true });
+		expect(nativeRead.files).toHaveLength(501);
 		// The same 500 files with deep.js one folder further down: n, n/m and n/m/k, 101 folders.
 		const { "n/m/deep.js": deep, ...rest } = files;
 		await tooMany({ files: { ...rest, "n/m/k/deep.js": deep as string } }, "SITE_TOO_MANY_FOLDERS");
@@ -423,6 +435,21 @@ describe("code host: a repository's site tree (own code storage, step 4, part B)
 			problem: { code: "SITE_TOO_MANY_FOLDERS" },
 		});
 	}, 120_000);
+
+	it("reads a native site across batches and shares repeated objects without changing the manifest", async () => {
+		const p = await place();
+		const media = Buffer.alloc(33 * MiB, 0x41);
+		const tree = await p.site({ files: { "index.html": "ok", "a.mp4": media, "b.mp4": media, "z.js": "last" } });
+		const start = p.log.length;
+		const read = await readCodeSiteTree(p.job, { repository: kept, tree, native: true });
+		expect(read.files).toHaveLength(4);
+		expect(read.files[0]?.content.buffer).toBe(read.files[1]?.content.buffer);
+		expect(read.files[0]?.content.byteLength).toBe(33 * MiB);
+		expect(Buffer.from(read.files[3]!.content).toString()).toBe("last");
+		expect(read.manifestSha256).toBe(manifestOf(read.files));
+		expect(await p.askedWhole(start)).toEqual(["tree", "blob", "blob", "blob"]);
+		expect(p.log.slice(start).filter((command) => command.argv.at(-1) === "--batch")).toHaveLength(3);
+	}, 60_000);
 
 	it("takes a file of 10 MiB and a site of 25 MiB, read whole, and refuses one byte more of each", async () => {
 		const p = await place();

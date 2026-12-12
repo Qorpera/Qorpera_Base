@@ -343,6 +343,10 @@ export function cloudActionEffect(
 		case "app_guide":
 		case "coding_view_attachment":
 		case "inspect_surface":
+		case "inspect_surface_session":
+		case "subagent_status":
+		case "coding_subworktree_diff":
+		case "swarm_read_board":
 		// more_tools' describe shows tools' descriptions and forms (T3-6). Its use is never classified as more_tools: the
 		// boundary runs it as the call of the tool it names.
 		case "more_tools":
@@ -545,13 +549,27 @@ export function cloudActionEffect(
 		case "narrate_app":
 		case "narrate_explainer":
 			return "internal";
+		case "coding_workspace":
+			return args.action === "read" ? "read" : "internal";
+		case "manage_mission":
+			return args.action === "list" || args.action === "inspect" ? "read" : "internal";
+		case "verify_surface_session":
 		case "configure_surface_runtime":
 			return args.action === "inspect" ? "read" : "internal";
 		case "propose_surface":
 		case "create_surface":
 		case "start_surface_session":
 		case "steer_surface_session":
+		case "cancel_surface_session_turn":
 		case "manage_surface_automation":
+		case "subagent_spawn":
+		case "subagent_wait":
+		case "subagent_cancel":
+		case "coding_subworktree_create":
+		case "coding_subworktree_merge":
+		case "coding_subworktree_cleanup":
+		case "swarm_post_note":
+		case "spawn_cross_surface_session":
 		case "coding_record_change":
 		case "coding_publish_artifact":
 		case "coding_report_progress":
@@ -1526,6 +1544,7 @@ export function describeCloudAction(
 				: args.species === "coding"
 					? "Start a coding job"
 					: "Start a background worker";
+		if (args.allowSubworkers === true) add("delegation", "Up to six workers per parent, two levels on this todo");
 		const worker = text(args.workerKey);
 		// A follow-up names its worker by its key.
 		target =

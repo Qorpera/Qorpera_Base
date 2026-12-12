@@ -107,8 +107,8 @@ begin
 	perform public.qorpera_configure_coding_executor(v_env_b, 'exec-1366', true, array['codex', 'claude-code']);
 
 	perform pg_temp.sds_assert(
-		has_function_privilege('authenticated', 'public.qorpera_discard_surface_session(uuid)', 'EXECUTE')
-			and not has_function_privilege('anon', 'public.qorpera_discard_surface_session(uuid)', 'EXECUTE'),
+		has_function_privilege('authenticated', 'public.qorpera_discard_surface_session(uuid,text,text)', 'EXECUTE')
+			and not has_function_privilege('anon', 'public.qorpera_discard_surface_session(uuid,text,text)', 'EXECUTE'),
 		'only a signed-in member reaches the call'
 	);
 

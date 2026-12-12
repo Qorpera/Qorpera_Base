@@ -58,6 +58,8 @@ afterEach(() => {
 	vi.useRealTimers();
 });
 
+const subagentTools = ["subagent_spawn", "subagent_wait", "subagent_status", "subagent_cancel"];
+
 function fixture() {
 	const { binding, authority: base } = nativeToolAuthorityFixture();
 	const authority = { ...base, identity: { ...base.identity, sessionId: null as string | null } };
@@ -205,6 +207,66 @@ function fixture() {
 }
 
 describe("the coding composition of a native turn", () => {
+	it("requires a matching Gemini driver before admitting the coding tools and the durable finish", async () => {
+		const f = fixture();
+		f.coding.harness = "gemini";
+		(f.turn.wake.payload as Record<string, unknown>).coding = { harness: "gemini" };
+		await expect(f.runtime.execute(f.request, "/private", f.context.signal, f.turn)).rejects.toThrow(
+			"CODING_GEMINI_DRIVER_UNAVAILABLE",
+		);
+		f.turn.gemini = {
+			model: "gemini-4-neon",
+			effort: "medium",
+			apiKey: "test-key",
+			initialSpendMicrodollars: 0,
+			monthlyCapCents: 500,
+		};
+		await expect(f.runtime.execute(f.request, "/private", f.context.signal, f.turn)).rejects.toThrow(
+			"CODING_TURN_SCOPE_DIFFERS",
+		);
+		expect(runCloudNativeRunToolSession).not.toHaveBeenCalled();
+		f.coding.model = f.turn.gemini.model;
+		vi.mocked(runCloudNativeRunToolSession).mockImplementation(async (options) => {
+			expect(options.gemini).toMatchObject(f.turn.gemini!);
+			expect(options.prompt).not.toContain("test-key");
+			const run = await CloudNativeToolRun.open(f.binding, f.control, options.signal);
+			try {
+				const adapters = await options.tools(
+					f.authority.identity,
+					new CloudNativeToolOperations(run, f.control),
+					run,
+				);
+				expect(adapters.tools.map((tool) => tool.name)).toEqual(
+					expect.arrayContaining([
+						"coding_run_command",
+						"coding_ask",
+						"coding_subworktree_create",
+						"subagent_spawn",
+						"subagent_wait",
+						"subagent_status",
+						"subagent_cancel",
+					]),
+				);
+				const finish = adapters.tools.find((tool) => tool.name === "coding_finish")!;
+				await finish.execute(
+					finish.parseArguments({
+						operationKey: "complete",
+						headSha: f.coding.baseSha,
+						summary: "Inspected the checkout",
+					}),
+					f.context,
+				);
+				return { providerSessionId: "gemini-turn", toolCalls: 1, codexVersion: "gemini", fencedRequests: 2 };
+			} finally {
+				run.close();
+			}
+		});
+		await expect(f.runtime.execute(f.request, "/private", f.context.signal, f.turn)).resolves.toMatchObject({
+			providerSessionId: "gemini-turn",
+		});
+		expect(f.coding.submission).toMatchObject({ kind: "finish", state: "submitted" });
+	});
+
 	it("fails closed on claude-code coding turns instead of falling back to Codex", async () => {
 		const f = fixture();
 		f.coding.harness = "claude-code";
@@ -289,6 +351,11 @@ describe("the coding composition of a native turn", () => {
 					"coding_cancel_command",
 					"coding_finish",
 					"coding_ask",
+					"coding_subworktree_create",
+					"coding_subworktree_diff",
+					"coding_subworktree_merge",
+					"coding_subworktree_cleanup",
+					...subagentTools,
 				]);
 				expect(options.prompt).toContain("Bounded parent context");
 				expect(options.prompt).toContain("Fix the delay after send");
@@ -318,7 +385,7 @@ describe("the coding composition of a native turn", () => {
 					// Own code storage, step 4 (20260930729000): a website's built folder, named in the checks file, is the
 					// change's site for What's new, within a site's limits and with none of the session's secret values.
 					'When the project is a website, add "site": {"folder": "dist"} to the checks file, with the folder your build writes:',
-					"once every check passed, Qorpera takes the web files in that folder (index.html at its top, at most 500 files and 25 MB in at most 100 folders, none hidden) as the site of this change, and nothing goes in when they are missing or hold one of this session's secret values.",
+					"once every check passed, Qorpera takes the web files in that folder (index.html at its top, on native hosting up to 10,000 files and 512 MiB in total, 100 MiB per file, in up to 10,000 folders, none hidden) as the site of this change, and nothing goes in when they are missing or hold one of this session's secret values.",
 					// Step 4's live proof (11 November 2026): What's new showed the site's address; a site's title is its name there.
 					// Step 5.1 (v247): the name makes the site's own host, and follows the kernel's name rule in its own words.
 					'It may also give "name", the name in the site\'s address, used once, when the site is first made, and "title", the name members see for the site (1 to 120 characters on one line, no space at either end).',
@@ -1866,6 +1933,11 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 			"coding_record_change",
 			"coding_finish",
 			"coding_ask",
+			"coding_subworktree_create",
+			"coding_subworktree_diff",
+			"coding_subworktree_merge",
+			"coding_subworktree_cleanup",
+			...subagentTools,
 		]);
 		expect(finishDescription).toContain("staged on the session branch for founder Preview and approval");
 		expect(finishDescription).not.toContain("lands into");
@@ -2144,6 +2216,11 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 			"coding_view_attachment",
 			"coding_finish",
 			"coding_ask",
+			"coding_subworktree_create",
+			"coding_subworktree_diff",
+			"coding_subworktree_merge",
+			"coding_subworktree_cleanup",
+			...subagentTools,
 		]);
 		expect(prompt).toContain("Images the member attached (open each with coding_view_attachment");
 		expect(prompt).toContain(`- clientInputId ${clientInputId}, sha256 ${sha} (image/png)`);
@@ -2505,6 +2582,11 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 				"make_picture",
 				"coding_finish",
 				"coding_ask",
+				"coding_subworktree_create",
+				"coding_subworktree_diff",
+				"coding_subworktree_merge",
+				"coding_subworktree_cleanup",
+				...subagentTools,
 			]);
 			expect(fw.files.has(`${worktree}/assets/hero.png`)).toBe(true);
 			expect(capturedInstructions).toContain("Use make_picture to generate bespoke PNG imagery");
@@ -3041,6 +3123,10 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 							"coding_record_change",
 							"coding_finish",
 							"coding_ask",
+							"coding_subworktree_create",
+							"coding_subworktree_diff",
+							"coding_subworktree_merge",
+							"coding_subworktree_cleanup",
 						]);
 						expect((mcpAnswers[2]?.result as { isError: boolean }).isError).toBe(false);
 						expect((mcpAnswers[3]?.result as { isError: boolean }).isError).toBe(false);
@@ -3080,6 +3166,10 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 				"coding_record_change",
 				"coding_finish",
 				"coding_ask",
+				"coding_subworktree_create",
+				"coding_subworktree_diff",
+				"coding_subworktree_merge",
+				"coding_subworktree_cleanup",
 			]);
 			expect(existsSync(observedLoginFolder)).toBe(false);
 			expect(existsSync(observedScratchRoot)).toBe(false);
@@ -3924,7 +4014,11 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 			const stageSurfaceOpsAction = vi
 				.fn()
 				.mockResolvedValue({ changeId: randomUUID(), seq: 1, openChangeCount: 1 });
+			const missionId = randomUUID();
+			const pathControl = { call: vi.fn().mockResolvedValue({ notes: [] }) };
+			f.turn.pathControl = pathControl;
 			f.turn.surfaceSession = {
+				missionId,
 				sessionId: surfaceSessionId,
 				surfaceSlug: "ops",
 				surfaceTitle: "Operations",
@@ -3973,9 +4067,19 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 						"coding_read_command",
 						"coding_cancel_command",
 						"stage_surface_ops_action",
+						"swarm_post_note",
+						"swarm_read_board",
 						"coding_finish",
 						"coding_ask",
+						...subagentTools,
 					]);
+					const boardTool = adapters.tools.find((tool) => tool.name === "swarm_read_board")!;
+					await boardTool.execute(boardTool.parseArguments({}), f.context);
+					expect(pathControl.call).toHaveBeenCalledWith(
+						"qorpera_native_mission_read_board",
+						expect.objectContaining({ p_mission_id: missionId, p_profile_id: f.authority.identity.companyId }),
+						expect.any(AbortSignal),
+					);
 					const opsTool = adapters.tools.find((tool) => tool.name === "stage_surface_ops_action")!;
 					await opsTool.execute(
 						opsTool.parseArguments({

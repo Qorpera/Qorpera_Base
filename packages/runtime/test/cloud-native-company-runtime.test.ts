@@ -65,6 +65,7 @@ import { COMPACT_EFFORT, COMPACT_MODEL } from "@qorpera/runtime/memory-tree/comp
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "vitest";
 import { nativeCompanyContextFixture } from "./fixtures/native-company-context-fixture.ts";
 
+const subagentTools = ["subagent_spawn", "subagent_wait", "subagent_status", "subagent_cancel"];
 const rpcFixture = fileURLToPath(new URL("./fixtures/codex-boundary-rpc-fixture.cjs", import.meta.url));
 const binarySha256 = createHash("sha256")
 	.update(await readFile(process.execPath))
@@ -1186,6 +1187,7 @@ it.each([
 				"send_coworker_message",
 				"send_message",
 				"update_memory",
+				...subagentTools,
 				"update_skill",
 				// The Co-Founder deals the team out between the members (20260930702000).
 				// The Co-Founder keeps the company's reading of itself (20260930766000).
@@ -1215,6 +1217,7 @@ it.each([
 				"send_message",
 				"ask_member",
 				"update_memory",
+				...subagentTools,
 				"more_tools",
 				...(agentKind === "cofounder" ? ["hire_agent", "hire_team", "update_reading"] : []),
 			].sort(),
@@ -3509,6 +3512,7 @@ it("lists a company run's tool catalog, and the tools more_tools opens, in their
 		"manage_worker",
 		"send_message",
 		"ask_member",
+		...subagentTools,
 		"more_tools",
 	]);
 	// more_tools lists every other tool the run has, in the order the run has them.

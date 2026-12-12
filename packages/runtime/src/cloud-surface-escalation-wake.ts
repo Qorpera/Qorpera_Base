@@ -1,4 +1,5 @@
 import { isUuidAnyCase } from "@qorpera/contracts";
+import { isSurfaceCompletionWakeReason, isValidSurfaceCompletionWakeExtras } from "./cloud-surface-completion-wake.ts";
 
 export const CLOUD_SURFACE_ESCALATION_WAKE_SCHEMA = "qorpera.surface-escalation-wake/v1";
 
@@ -10,6 +11,7 @@ export function isValidSurfaceEscalationWakePayload(
 	sourceId: string,
 	occurrenceKey: string,
 ): boolean {
+	const completionReason = isSurfaceCompletionWakeReason(payloadBody.reason) ? payloadBody.reason : null;
 	const allowedKeys = new Set([
 		"schema",
 		"escalationId",
@@ -22,6 +24,7 @@ export function isValidSurfaceEscalationWakePayload(
 		"summary",
 		"question",
 		"memberInitiated",
+		...(completionReason ? ["explorationId", "missionId", "sessionIds"] : []),
 	]);
 	for (const key of Object.keys(payloadBody)) {
 		if (!allowedKeys.has(key)) return false;
@@ -34,7 +37,15 @@ export function isValidSurfaceEscalationWakePayload(
 	if (occurrenceKey.toLowerCase() !== `surface-escalation:${sourceId.toLowerCase()}`) return false;
 	if (typeof payloadBody.surfaceSlug !== "string" || !payloadBody.surfaceSlug.trim()) return false;
 	if (typeof payloadBody.surfaceTitle !== "string" || typeof payloadBody.sessionTitle !== "string") return false;
-	if (payloadBody.reason !== "needs_input" && payloadBody.reason !== "failed" && payloadBody.reason !== "conflict") {
+	if (
+		!completionReason &&
+		payloadBody.reason !== "needs_input" &&
+		payloadBody.reason !== "failed" &&
+		payloadBody.reason !== "conflict"
+	) {
+		return false;
+	}
+	if (completionReason && !isValidSurfaceCompletionWakeExtras(payloadBody, completionReason)) {
 		return false;
 	}
 	if (

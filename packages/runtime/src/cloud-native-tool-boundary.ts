@@ -64,6 +64,7 @@ const CALL_ID = /^[A-Za-z0-9_:.-]{1,160}$/;
 const MAX_ARGUMENT_BYTES = DEFAULT_TOOL_JSON_MAX_BYTES;
 export const MAX_TOOL_ARGUMENT_BYTES = 960 * 1024;
 const MAX_PARALLEL_READS = 16;
+const MAX_PARALLEL_ISOLATED = 8;
 const MAX_CONTENT_BYTES = 32 * 1024;
 const MAX_SOURCE_BYTES = 1024 * 1024;
 const WEBHOOK_SECRET =
@@ -208,6 +209,7 @@ export interface CloudNativeTool {
 	readonly inputSchema: { [key: string]: JsonValue };
 	readonly images?: true;
 	readonly parallelRead?: true | ((argumentsValue: JsonValue) => boolean);
+	readonly parallelIsolated?: true | ((argumentsValue: JsonValue) => boolean);
 	readonly maxArgumentBytes?: number;
 	parseArguments(value: JsonValue): JsonValue;
 	reviewContents?(parsed: JsonValue): JsonValue | undefined;
@@ -226,6 +228,19 @@ export function isCloudParallelReadCall(
 	if (typeof tool.parallelRead !== "function") return false;
 	try {
 		return tool.parallelRead(argumentsValue) === true;
+	} catch {
+		return false;
+	}
+}
+
+export function isCloudParallelIsolatedCall(
+	tool: Pick<CloudNativeTool, "parallelIsolated">,
+	argumentsValue: JsonValue,
+): boolean {
+	if (tool.parallelIsolated === true) return true;
+	if (typeof tool.parallelIsolated !== "function") return false;
+	try {
+		return tool.parallelIsolated(argumentsValue) === true;
 	} catch {
 		return false;
 	}
@@ -438,6 +453,9 @@ export class CloudNativeToolBoundary {
 	readonly #activeReads = new Set<Promise<void>>();
 	#runningReads = 0;
 	readonly #readSlotWaiters: Array<() => void> = [];
+	readonly #activeIsolated = new Set<Promise<void>>();
+	#runningIsolated = 0;
+	readonly #isolatedSlotWaiters: Array<() => void> = [];
 	readonly #answers = new Set<string>();
 	readonly #folderReports?: CloudNativeFolderReports;
 	readonly #deferred: ReadonlySet<string>;
@@ -867,6 +885,7 @@ export class CloudNativeToolBoundary {
 			return executed;
 		};
 		let canParallelRead = false;
+		let canParallelIsolated = false;
 		let rawArguments: { ok: true; value: JsonValue } | { ok: false } = { ok: false };
 		if (!tool.prepare && !this.#folderReports) {
 			if (tool.parallelRead === true) canParallelRead = true;
@@ -877,6 +896,18 @@ export class CloudNativeToolBoundary {
 					canParallelRead = tool.parallelRead(parsedJson) === true;
 				} catch {
 					canParallelRead = false;
+				}
+			}
+			if (!canParallelRead) {
+				if (tool.parallelIsolated === true) canParallelIsolated = true;
+				else if (typeof tool.parallelIsolated === "function") {
+					try {
+						const parsedJson = rawArguments.ok ? rawArguments.value : (JSON.parse(argumentsText) as JsonValue);
+						if (!rawArguments.ok) rawArguments = { ok: true, value: parsedJson };
+						canParallelIsolated = tool.parallelIsolated(parsedJson) === true;
+					} catch {
+						canParallelIsolated = false;
+					}
 				}
 			}
 		}
@@ -903,10 +934,30 @@ export class CloudNativeToolBoundary {
 			void done.finally(() => this.#activeReads.delete(done));
 			this.#calls.set(callId, { digest, result, observation });
 			remember(this.#calls, CLOUD_NATIVE_RESULT_RETENTION_LIMIT);
+		} else if (canParallelIsolated) {
+			const barrier = this.#writerTail;
+			result = barrier.then(async () => {
+				const acquired = await this.#acquireIsolatedSlot();
+				if (!acquired)
+					return this.#result(callId, tool, digest, "denied", { kind: "text", value: "AUTHORITY_UNAVAILABLE" });
+				try {
+					return await runCall();
+				} finally {
+					this.#releaseIsolatedSlot();
+				}
+			});
+			const done = result.then(
+				() => undefined,
+				() => undefined,
+			);
+			this.#activeIsolated.add(done);
+			void done.finally(() => this.#activeIsolated.delete(done));
+			this.#calls.set(callId, { digest, result, observation });
+			remember(this.#calls, CLOUD_NATIVE_RESULT_RETENTION_LIMIT);
 		} else {
 			const waitFor =
-				this.#activeReads.size > 0
-					? Promise.all([this.#writerTail, ...this.#activeReads]).then(() => undefined)
+				this.#activeReads.size > 0 || this.#activeIsolated.size > 0
+					? Promise.all([this.#writerTail, ...this.#activeReads, ...this.#activeIsolated]).then(() => undefined)
 					: this.#writerTail;
 			result = waitFor.then(runCall);
 			this.#calls.set(callId, { digest, result, observation });
@@ -992,6 +1043,45 @@ export class CloudNativeToolBoundary {
 			return;
 		}
 		this.#runningReads -= 1;
+	}
+
+	async #acquireIsolatedSlot(): Promise<boolean> {
+		if (this.#signal.aborted) return false;
+		if (this.#runningIsolated < MAX_PARALLEL_ISOLATED) {
+			this.#runningIsolated += 1;
+			return true;
+		}
+		return new Promise<boolean>((resolve) => {
+			let settled = false;
+			const waiter = (): void => {
+				if (settled) {
+					this.#releaseIsolatedSlot();
+					return;
+				}
+				settled = true;
+				this.#signal.removeEventListener("abort", onAbort);
+				resolve(true);
+			};
+			const onAbort = (): void => {
+				if (settled) return;
+				settled = true;
+				const index = this.#isolatedSlotWaiters.indexOf(waiter);
+				if (index !== -1) this.#isolatedSlotWaiters.splice(index, 1);
+				resolve(false);
+			};
+			this.#isolatedSlotWaiters.push(waiter);
+			this.#signal.addEventListener("abort", onAbort, { once: true });
+		});
+	}
+
+	#releaseIsolatedSlot(): void {
+		const next = this.#isolatedSlotWaiters.shift();
+		if (next) {
+			// WHY: Transfer the released slot directly to the queued waiter without decrementing #runningIsolated so arriving calls cannot steal it.
+			next();
+			return;
+		}
+		this.#runningIsolated -= 1;
 	}
 
 	async #execute(

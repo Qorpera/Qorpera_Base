@@ -152,19 +152,19 @@ export class CodingSiteCollector {
 			signal,
 		);
 		if (!useNativeEdge || !nativeEdge || !execPipeClient) {
-			return previewBuildOutcome(run, build.recipe);
+			return previewBuildOutcome(run, build.recipe, { native: Boolean(nativeEdge) });
 		}
 		if (run.state !== "passed") {
-			return previewBuildOutcome(run, build.recipe);
+			return previewBuildOutcome(run, build.recipe, { native: true });
 		}
 		const ready = this.#context.active(claim);
 		if (!ready.folder) {
-			return previewBuildOutcome(run, build.recipe);
+			return previewBuildOutcome(run, build.recipe, { native: true });
 		}
 		const uid = ready.folder.uid;
 		const runName = codeChecksRunName(claim.sequence, build.attempt);
 		if (runName === null) {
-			return previewBuildOutcome(run, build.recipe);
+			return previewBuildOutcome(run, build.recipe, { native: true });
 		}
 		const srcDir =
 			warmKey !== null
@@ -200,12 +200,14 @@ export class CodingSiteCollector {
 		const { recipe, budget } = run;
 		const missed = (code: string): CodeSiteCollected => ({ state: "missed", code });
 		const isServerOnly = recipe.kind === "server";
+		const useNativeLimits = Boolean(this.#context.nativeEdge);
 		const own: Record<string, string> = {
 			...run.base,
 			QORPERA_CHECKS_REPOSITORY: run.repository,
 			QORPERA_SITE_FOLDER: recipe.folder,
 			QORPERA_SITE_ROOT_LINKS: run.rootLinks ? "allowed" : "refused",
 			...(recipe.dockerfile ? { QORPERA_SITE_DOCKERFILE: recipe.dockerfile } : {}),
+			QORPERA_SITE_NATIVE: useNativeLimits ? "1" : "0",
 		};
 		let names: string[];
 		try {
@@ -250,18 +252,26 @@ export class CodingSiteCollector {
 			site = missed(`CODE_SITE_COLLECT_${collected.receipt.state.toUpperCase()}`);
 		else {
 			const { receipt } = collected;
-			const ending = codeSiteCollectAnswer(receipt.output, receipt.exitCode, { allowEmpty: isServerOnly });
+			const ending = codeSiteCollectAnswer(receipt.output, receipt.exitCode, {
+				allowEmpty: isServerOnly,
+				native: useNativeLimits,
+			});
 			if (ending === null)
 				site = missed(
 					receipt.exitCode === 0 || receipt.exitCode === 3
 						? "CODE_SITE_COLLECT_ANSWER_INVALID"
 						: `CODE_SITE_COLLECT_EXIT_${receipt.exitCode}`,
 				);
-			else if ("problem" in ending)
-				site = { problem: await this.#siteProblemMasked(ready, run, ending.problem, signal) };
-			else {
+			else if ("problem" in ending) {
+				const problem = await this.#siteProblemMasked(ready, run, ending.problem, signal);
+				site = { problem: useNativeLimits ? { ...problem, native: true } : problem };
+			} else {
 				const extra = {
-					...(recipe.kind !== undefined ? { kind: recipe.kind } : {}),
+					...(recipe.kind !== undefined
+						? { kind: recipe.kind }
+						: useNativeLimits
+							? { kind: "static" as const }
+							: {}),
 					...(recipe.dockerfile !== undefined ? { dockerfile: recipe.dockerfile } : {}),
 					...(recipe.port !== undefined ? { port: recipe.port } : {}),
 					...(recipe.healthPath !== undefined ? { healthPath: recipe.healthPath } : {}),
@@ -418,6 +428,7 @@ export class CodingSiteCollector {
 						inputSha256: digest(
 							JSON.stringify({
 								schema: "qorpera.code-site-command/v1",
+								...(this.#context.nativeEdge ? { native: true } : {}),
 								commit: run.commit,
 								folder: run.recipe.folder,
 								...(run.rootLinks ? { rootLinks: true } : {}),

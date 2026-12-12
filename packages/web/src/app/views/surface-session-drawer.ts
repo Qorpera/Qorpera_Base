@@ -36,6 +36,7 @@ import {
 import { SurfaceComposerImages } from "./surface-composer-images.ts";
 import { CrewFigures } from "./surface-crew.ts";
 import { decorateSurfaceFigures } from "./surface-figure-row.ts";
+import { SurfaceHandoff } from "./surface-handoff.ts";
 import { openPublishSheet } from "./surface-publish-sheet.ts";
 import { isActionChange } from "./surface-rail.ts";
 import {
@@ -385,6 +386,7 @@ export class SurfaceSessionDrawer {
 	readonly #head = h("div", { class: "surface-drawer-head" });
 	readonly #body = h("div", { class: "surface-drawer-body" });
 	readonly #tail = h("div", { class: "surface-drawer-tail", hidden: true });
+	readonly #handoff = new SurfaceHandoff();
 	readonly #scroll = h("div", { class: "surface-drawer-scroll" }, this.#body, this.#tail);
 	readonly #replyTitle = h("span", { class: "surface-drawer-reply-title" });
 	readonly #replyStrip = h(
@@ -1186,6 +1188,9 @@ export class SurfaceSessionDrawer {
 		const overviewOpen = Boolean(
 			!focusedExploration && !focusedSession && targetSurface && store.isPreviewPanelOpen(targetSurface.id),
 		);
+		this.#handoff.update(store, focusedSession, this.#canWrite());
+		if (this.#handoff.el.hidden) this.#handoff.el.remove();
+		else if (!this.#handoff.el.parentNode) this.#scroll.append(this.#handoff.el);
 		const open = Boolean(focusedExploration || focusedSession) || overviewOpen;
 		this.el.classList.toggle("is-open", open);
 		this.el.classList.toggle("is-overview", overviewOpen);
@@ -1217,7 +1222,7 @@ export class SurfaceSessionDrawer {
 		}
 		if (focusedSession) {
 			if (this.#quotedChange && this.#quotedChange.sessionId !== focusedSession.id) this.#setQuotedChange(undefined);
-			this.#form.hidden = Boolean(layered && (!this.#canWrite() || focusedSession.state === "discarded"));
+			this.#form.hidden = !this.#canWrite() || Boolean(layered && focusedSession.state === "discarded");
 			this.#input.disabled = Boolean(layered && isLayerUpdating(focusedSession));
 			this.#send.disabled = this.#input.disabled || Boolean(layered && state.busy[`reply:${focusedSession.id}`]);
 			this.#renderFocused(focusedSession, targetSurface);
@@ -1296,6 +1301,7 @@ export class SurfaceSessionDrawer {
 		const picked = variants.find((item) => item.id === pickedId) ?? variants[0];
 		const busy = Boolean(state.busy[`exploration:${exploration.id}`]);
 		const running = variants.some(isRunningSession);
+		const comparing = state.mode === "compare" && state.compareTargetId === exploration.id;
 		const ownedNotes = reportsOwnedBy(state, surface.id, { kind: "exploration", id: exploration.id });
 		const noteNodes = this.#noteButtons(ownedNotes);
 		return h(
@@ -1368,6 +1374,20 @@ export class SurfaceSessionDrawer {
 							},
 							t("Use this one"),
 						),
+						variants.length >= 2
+							? h(
+									"button",
+									{
+										type: "button",
+										class: `surface-overview-act${comparing ? " is-primary" : " is-quiet"}`,
+										disabled: busy,
+										"aria-pressed": String(comparing),
+										"data-act": "compare-exploration",
+										"data-exploration": exploration.id,
+									},
+									comparing ? t("Exit compare") : t("Compare"),
+								)
+							: null,
 						h(
 							"button",
 							{
@@ -1646,6 +1666,7 @@ export class SurfaceSessionDrawer {
 			this.#canWrite(),
 			session.id,
 			session.state,
+			session.approvalBlock,
 			session.changes,
 			[...lastStagedNotes(session).keys()].join(" "),
 			session.state === "failed" ? session.messages[session.messages.length - 1]?.text : undefined,
@@ -1771,8 +1792,7 @@ export class SurfaceSessionDrawer {
 						{
 							type: "button",
 							class: "btn btn-small",
-							disabled:
-								Boolean(store.state.busy[`reply:${session.id}`]) || Boolean(layered && !this.#canWrite()),
+							disabled: Boolean(store.state.busy[`reply:${session.id}`]) || !this.#canWrite(),
 							"data-act": "retry-session",
 							"data-session": session.id,
 						},
@@ -1797,7 +1817,7 @@ export class SurfaceSessionDrawer {
 									type: "button",
 									class: `surface-answer${index === 0 ? " is-first" : ""}`,
 									"data-act": "answer",
-									disabled: Boolean(layered && !this.#canWrite()),
+									disabled: !this.#canWrite(),
 									"data-answer": option,
 								},
 								option,
@@ -1806,6 +1826,12 @@ export class SurfaceSessionDrawer {
 					),
 				),
 			);
+		if (session.approvalBlock === "mission" && !sessionHeld(session))
+			parts.push(
+				h("a", { href: `#/c/${store.companyId}/missions`, class: "btn btn-small" }, t("Review in Mission Control")),
+			);
+		if (session.state === "needs_input" && !session.question && session.approvalBlock === "verification")
+			parts.push(h("p", { class: "surface-drawer-working", role: "status" }, t("Verifying")));
 		if (layered && !actionSession && !sessionHeld(session)) {
 			parts.push(...this.#layerReview(session));
 			return parts;
@@ -1820,11 +1846,11 @@ export class SurfaceSessionDrawer {
 						look,
 						openActions.length <= 1,
 						Boolean(store.state.busy[`change:${change.id}`]),
-						isRunningSession(session),
+						isRunningSession(session) || Boolean(session.approvalBlock) || !this.#canWrite(),
 						this.#armedApprove === `approve:${session.id}:${change.id}`,
 					),
 				);
-			if (openActions.length > 1 && !isRunningSession(session))
+			if (openActions.length > 1 && !isRunningSession(session) && !session.approvalBlock && this.#canWrite())
 				parts.push(
 					h(
 						"div",
@@ -1970,7 +1996,7 @@ export class SurfaceSessionDrawer {
 				);
 			}
 			const waiting = regularChanges.some((change) => isOpenChange(change) && !this.#isApplying(change));
-			if (waiting && !running && !hasOpenOptionGroup) {
+			if (waiting && !running && !hasOpenOptionGroup && !session.approvalBlock && this.#canWrite()) {
 				const busy = Boolean(
 					store.state.busy[`session:${session.id}`] || store.state.busy[`discard-session:${session.id}`],
 				);
@@ -2282,6 +2308,15 @@ export class SurfaceSessionDrawer {
 				if (set && session) void store.chooseVariant(set, session);
 				return;
 			}
+			case "compare-exploration":
+				if (exploration) {
+					if (store.state.mode === "compare" && store.state.compareTargetId === exploration) {
+						store.setMode("preview");
+					} else {
+						store.compareExploration(exploration);
+					}
+				}
+				return;
 			case "instead-of":
 				if (exploration) store.askInstead(surfaceId, exploration);
 				return;

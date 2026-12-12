@@ -192,6 +192,7 @@ export type CloudCompanyFolderWorkerRequest =
 			readonly repository?: CloudCodingRepository;
 			readonly owner?: string;
 			readonly claimedPaths?: readonly string[];
+			readonly allowSubworkers?: boolean;
 	  }
 	| {
 			readonly action: "followup";

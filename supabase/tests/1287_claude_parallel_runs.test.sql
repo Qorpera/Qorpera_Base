@@ -35,7 +35,9 @@ $$;
 do $$
 declare v_drain jsonb; v_i integer;
 begin
-	perform pg_temp.base_assert(public.qorpera_claude_worker_run_cap() = 1, '1: the migration keeps one');
+	perform pg_temp.base_assert(public.qorpera_claude_worker_run_cap() = 16, '1: the default parallel cap is sixteen');
+	update public.qorpera_claude_parallel_runs set cap = 1;
+	perform pg_temp.base_assert(public.qorpera_claude_worker_run_cap() = 1, '1: lowering to one takes effect');
 	perform pg_temp.p_dispatch(1);
 	perform pg_temp.p_dispatch(2);
 	v_drain := pg_temp.c4_drain();

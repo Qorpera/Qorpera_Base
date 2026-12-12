@@ -192,7 +192,11 @@ declare
 	extra jsonb := pg_temp.upload(pg_temp.u(1), s, pg_temp.cid(5), 'reply unlisted');
 	v_messages bigint;
 begin
-	perform pg_temp.reply(pg_temp.u(1), v_session, pg_temp.cid(5), jsonb_build_array(a));
+	perform pg_temp.as_user(pg_temp.u(1));
+	perform public.qorpera_reply_surface_session_with_images(v_session, 'And this one', true, pg_temp.cid(5), jsonb_build_array(a), null, 'queue');
+	perform pg_temp.as_service();
+	perform pg_temp.base_assert((select pending_steer and state = 'queued' from public.qorpera_surface_sessions where id = v_session),
+		'image guidance queues without replacing the active turn');
 	perform pg_temp.base_assert((select m.body from public.qorpera_surface_message_images i
 		join public.qorpera_surface_session_messages m on m.id = i.message_id
 		where i.session_id = v_session and i.client_input_id = pg_temp.cid(5)) = 'And this one', 'the reply''s message holds the images');
@@ -323,7 +327,7 @@ begin
 		('public.qorpera_surface_image_begin(uuid,uuid,text,bigint,text)', true, false),
 		('public.qorpera_surface_image_download(uuid,uuid,text)', true, false),
 		('public.qorpera_start_surface_session_with_images(uuid,text,text,text,text,jsonb,integer,text,text[],uuid,jsonb)', true, false),
-		('public.qorpera_reply_surface_session_with_images(uuid,text,boolean,uuid,jsonb,uuid)', true, false),
+		('public.qorpera_reply_surface_session_with_images(uuid,text,boolean,uuid,jsonb,uuid,text)', true, false),
 		('public.qorpera_surface_session_images(uuid)', true, false),
 		('public.qorpera_surface_image_commit(uuid,uuid,uuid,jsonb)', false, true),
 		('public.qorpera_native_surface_session_images(uuid,uuid,uuid)', false, true),

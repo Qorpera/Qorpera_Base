@@ -7,10 +7,12 @@ import {
 	type CloudCodexContextComposer,
 	type CloudCodexLightAsk,
 	type CloudCodexOpening,
+	type CloudCodexSubagentChannel,
 	type CloudCodexToolSessionResult,
 	runCloudCodexToolSession,
 } from "./cloud-codex-tool-session.ts";
 import {
+	type GeminiRunMeter,
 	type GeminiToolSessionUsage,
 	type GeminiUsageReceipt,
 	runCloudGeminiToolSession,
@@ -150,6 +152,7 @@ export async function runCloudNativeRunToolSession(options: {
 	opening?: (signal: AbortSignal) => Promise<CloudCodexOpening>;
 	/** The memory compactor and closing (§7.1), as runCloudCodexToolSession takes them. */
 	compactor?: MemoryCompactChannel;
+	subagents?: CloudCodexSubagentChannel;
 	/** A voice call's lane, as runCloudCodexToolSession takes it. */
 	voice?: CloudVoiceChannel;
 	/** The picture lane, as runCloudCodexToolSession takes it. */
@@ -190,6 +193,7 @@ export async function runCloudNativeRunToolSession(options: {
 		readonly fetch?: typeof fetch;
 		readonly initialSpendMicrodollars: number;
 		readonly monthlyCapCents: number | null;
+		readonly meter?: GeminiRunMeter;
 		readonly onUsage?: (
 			usage: GeminiToolSessionUsage,
 			signal: AbortSignal,
@@ -397,6 +401,7 @@ export async function runCloudNativeRunToolSession(options: {
 				...(options.gemini.fetch ? { fetch: options.gemini.fetch } : {}),
 				initialSpendMicrodollars: options.gemini.initialSpendMicrodollars,
 				monthlyCapCents: options.gemini.monthlyCapCents,
+				meter: options.gemini.meter,
 				...(options.gemini.onUsage ? { onUsage: options.gemini.onUsage } : {}),
 				prompt: options.prompt,
 				runtimeInstructions: options.runtimeInstructions,
@@ -426,6 +431,7 @@ export async function runCloudNativeRunToolSession(options: {
 				...(options.composeContext ? { composeContext: options.composeContext } : {}),
 				...(options.opening ? { opening: options.opening } : {}),
 				...(options.compactor ? { compactor: options.compactor } : {}),
+				...(options.subagents ? { subagents: options.subagents } : {}),
 				...(options.voice ? { voice: options.voice } : {}),
 				...(options.pictures ? { pictures: options.pictures } : {}),
 				...(options.turnCorrection ? { turnCorrection: options.turnCorrection } : {}),

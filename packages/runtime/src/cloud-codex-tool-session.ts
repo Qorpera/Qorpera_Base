@@ -18,6 +18,7 @@ import {
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
+import { performance } from "node:perf_hooks";
 import { StringDecoder } from "node:string_decoder";
 import type { JsonValue } from "@qorpera/contracts";
 import { withAbortScopes } from "./abort-scope.ts";
@@ -232,7 +233,31 @@ interface ReviewThread {
 	retire?: boolean;
 }
 
-type SideThreadKind = "review" | "compact" | "voice" | "picture";
+export interface CloudCodexSubagentChannel {
+	execute?: (input: {
+		boundary: CloudNativeToolBoundary;
+		prompt: string;
+		runtimeInstructions: string;
+		signal: AbortSignal;
+	}) => Promise<{ inputTokens: number; outputTokens: number; totalTokens: number }>;
+}
+
+interface SubagentThread {
+	readonly boundary: CloudNativeToolBoundary;
+	readonly calls: Set<string>;
+	readonly signal: AbortSignal;
+	readonly observation?: CloudRuntimeObservationSpan;
+	turnId?: string;
+	usage?: Record<string, unknown>;
+	active: number;
+	fenced: boolean;
+	reported: boolean;
+	completed: boolean;
+	resolve(): void;
+	reject(error: Error): void;
+}
+
+type SideThreadKind = "review" | "compact" | "voice" | "picture" | "subagent";
 type ControlStart = "handshake" | "agent-thread" | "agent-turn" | "side-thread" | `side-turn:${string}`;
 
 interface StartingSide {
@@ -709,6 +734,8 @@ class CodexBoundaryRpc {
 		{ span?: CloudRuntimeObservationSpan; contextRecorded: boolean; finished: boolean }
 	>();
 	#turnObservation?: CloudRuntimeObservationSpan;
+	#modelRequestStartedAt?: number;
+	readonly #webSearchSpans = new Map<string, CloudRuntimeObservationSpan>();
 	#usageTotal?: Record<string, unknown>;
 	#earlierTurns = 0;
 	#turnUsageBase?: Record<string, unknown>;
@@ -758,6 +785,8 @@ class CodexBoundaryRpc {
 	readonly #endedReviews = new Map<string, ReviewThread>();
 	#reusableReview?: ReviewThread;
 	#reviewQueue: Promise<void> = Promise.resolve();
+	readonly #subagents = new Map<string, SubagentThread>();
+	readonly #endedSubagents = new Set<string>();
 	readonly #compactions = new Map<string, CompactThread>();
 	readonly #endedCompactions = new Set<string>();
 	#voice?: VoiceThread;
@@ -887,6 +916,15 @@ class CodexBoundaryRpc {
 		if (this.#closed || !this.#threadId || !this.#finished || this.#startingTurn || this.#activeCalls > 0)
 			throw new Error("Native boundary turn binding failed");
 		for (const callId of this.#compositions.keys()) this.#finishComposition(callId, "unconfirmed");
+		this.#modelRequestStartedAt = undefined;
+		for (const span of this.#webSearchSpans.values()) {
+			try {
+				span.finish("unconfirmed");
+			} catch {
+				void 0;
+			}
+		}
+		this.#webSearchSpans.clear();
 		try {
 			this.#turnObservation?.finish("succeeded");
 		} catch {
@@ -927,8 +965,10 @@ class CodexBoundaryRpc {
 		}
 	}
 
-	contextRecorded(requestId: string): void {
-		const observation = this.#fenceObservations.get(requestId);
+	contextRecorded(request: CloudNativeFenceRequest): void {
+		const subagent = this.#subagents.get(request.threadId);
+		if (subagent && request.purpose === "turn") subagent.fenced = true;
+		const observation = this.#fenceObservations.get(request.requestId);
 		if (observation) observation.contextRecorded = true;
 	}
 
@@ -937,6 +977,15 @@ class CodexBoundaryRpc {
 		const failureStatus = category === "cancelled" ? "cancelled" : "failed";
 		for (const callId of this.#compositions.keys())
 			this.#finishComposition(callId, succeeded ? "unconfirmed" : failureStatus);
+		this.#modelRequestStartedAt = undefined;
+		for (const span of this.#webSearchSpans.values()) {
+			try {
+				span.finish(succeeded ? "unconfirmed" : failureStatus, { errorCategory: succeeded ? null : category });
+			} catch {
+				void 0;
+			}
+		}
+		this.#webSearchSpans.clear();
 		for (const observation of this.#fenceObservations.values()) {
 			if (observation.finished) continue;
 			observation.finished = true;
@@ -986,6 +1035,7 @@ class CodexBoundaryRpc {
 
 	sideLaneOf(request: Pick<CloudNativeFenceRequest, "threadId" | "purpose">): SideThreadKind | undefined {
 		if (request.threadId === this.#threadId || request.threadId === this.#prewarmThreadId) return undefined;
+		if (this.#subagents.has(request.threadId) || this.#endedSubagents.has(request.threadId)) return "subagent";
 		if (this.#compactions.has(request.threadId) || this.#endedCompactions.has(request.threadId)) return "compact";
 		if (this.#voice?.threadId === request.threadId || this.#endedVoices.has(request.threadId)) return "voice";
 		if (this.#picture?.threadId === request.threadId || this.#endedPictures.has(request.threadId)) return "picture";
@@ -1007,6 +1057,12 @@ class CodexBoundaryRpc {
 	releaseSideOutputs(request: CloudNativeFenceRequest): CloudNativeFencedResult[] | undefined {
 		const lane = this.sideLaneOf(request);
 		if (lane === undefined) return undefined;
+		if (
+			lane === "subagent" &&
+			request.purpose !== "prewarm" &&
+			this.#subagents.get(request.threadId)?.signal.aborted === false
+		)
+			return undefined;
 		if (lane === "review") return this.releaseReviewOutputs(request);
 		return this.releaseCompactOutputs(request);
 	}
@@ -1015,6 +1071,8 @@ class CodexBoundaryRpc {
 		return (
 			this.#reviews.has(threadId) ||
 			this.#endedReviews.has(threadId) ||
+			this.#subagents.has(threadId) ||
+			this.#endedSubagents.has(threadId) ||
 			this.#compactions.has(threadId) ||
 			this.#endedCompactions.has(threadId) ||
 			this.#voice?.threadId === threadId ||
@@ -1022,6 +1080,214 @@ class CodexBoundaryRpc {
 			this.#picture?.threadId === threadId ||
 			this.#endedPictures.has(threadId)
 		);
+	}
+
+	#assertSubagentRequest(request: ModelRequestIdentity): void {
+		if (request.purpose === "prewarm") {
+			if (request.outputs.length !== 0) throw new Error("Native subagent binding failed");
+			if (this.#startingSide?.kind === "subagent" && !this.#sideThread(request.threadId))
+				this.#startingSide.prewarmThreadId = request.threadId;
+			return;
+		}
+		if (this.#endedSubagents.has(request.threadId)) return;
+		const thread = this.#subagents.get(request.threadId);
+		if (!thread || !request.turnId || (thread.turnId !== undefined && thread.turnId !== request.turnId))
+			throw new Error("Native subagent binding failed");
+		thread.turnId = request.turnId;
+	}
+
+	fenceSubagentOutputs(request: CloudNativeFenceRequest): Promise<CloudNativeFencedResult[]> | undefined {
+		const thread = this.#subagents.get(request.threadId);
+		if (!thread) return undefined;
+		if (request.outputs.some((output) => !thread.calls.has(output.callId)))
+			throw new Error("Native subagent output binding failed");
+		return thread.boundary.fenceNativeResults(request.outputs).catch((error) => {
+			if (thread.signal.aborted || this.#endedSubagents.has(request.threadId))
+				return this.releaseCompactOutputs(request);
+			throw error;
+		});
+	}
+
+	async subagent(
+		input: Parameters<NonNullable<CloudCodexSubagentChannel["execute"]>>[0] & {
+			cwd: string;
+			model: string;
+			effort: CloudRuntimeReasoningEffort;
+		},
+	): Promise<{ inputTokens: number; outputTokens: number; totalTokens: number }> {
+		const { signal, boundary } = input;
+		signal.throwIfAborted();
+		if (this.#failure || this.#closed || this.#finished || !this.#turnId)
+			throw new Error("Native subagent unavailable");
+		const started = this.#startSide("subagent", signal, {
+			...(input.model === "provider-default" ? {} : { model: input.model }),
+			cwd: input.cwd,
+			runtimeWorkspaceRoots: [],
+			environments: [],
+			ephemeral: true,
+			approvalPolicy: "never",
+			approvalsReviewer: "user",
+			sandbox: "read-only",
+			config: { "features.shell_tool": false, "features.unified_exec": false, web_search: "disabled" },
+			developerInstructions: `${CLOUD_TOOL_RESULT_INSTRUCTIONS}\n${input.runtimeInstructions}`,
+			dynamicTools: [boundary.specification],
+		});
+		let threadId: string;
+		try {
+			threadId = await untilAborted(started, signal, "Native subagent cancelled");
+		} catch (error) {
+			void started.then(
+				(id) => addBounded(this.#endedSubagents, id),
+				() => undefined,
+			);
+			throw error;
+		}
+		let settle: Pick<SubagentThread, "resolve" | "reject"> = { resolve: () => undefined, reject: () => undefined };
+		const done = new Promise<void>((resolve, reject) => {
+			settle = { resolve, reject };
+		});
+		void done.catch(() => undefined);
+		const thread: SubagentThread = {
+			...settle,
+			boundary,
+			signal,
+			calls: new Set(),
+			active: 0,
+			fenced: false,
+			reported: false,
+			completed: false,
+			observation: this.#observability?.start("model_turn", {
+				parentAttemptId: this.#turnObservation?.attemptId,
+				inputBytes: Buffer.byteLength(input.prompt),
+			}),
+		};
+		this.#subagents.set(threadId, thread);
+		const stop = (turnId: string): void => {
+			void this.#send("turn/interrupt", { threadId, turnId }, undefined, "Native subagent ended").catch(
+				() => undefined,
+			);
+		};
+		try {
+			signal.throwIfAborted();
+			if (this.#finished) throw new Error("Native subagent unavailable");
+			const starting = this.request(
+				"turn/start",
+				{
+					threadId,
+					input: [{ type: "text", text: input.prompt, text_elements: [] }],
+					effort: input.effort,
+					environments: [],
+					runtimeWorkspaceRoots: [],
+					sandboxPolicy: { type: "readOnly", networkAccess: false },
+				},
+				`side-turn:${threadId}`,
+			).then((value) => {
+				const id = identifier(object(object(value).turn).id);
+				if (thread.turnId !== undefined && thread.turnId !== id) throw new Error("Native subagent binding failed");
+				if (!thread.turnId && !this.#subagents.has(threadId)) stop(id);
+				thread.turnId = id;
+			});
+			await untilAborted(Promise.all([starting, done]), signal, "Native subagent cancelled");
+			if (!thread.fenced || thread.active > 0) throw new Error("Native subagent incomplete");
+			thread.observation?.finish("succeeded");
+			return {
+				inputTokens: (thread.usage?.inputTokens as number | undefined) ?? 0,
+				outputTokens: (thread.usage?.outputTokens as number | undefined) ?? 0,
+				totalTokens: (thread.usage?.totalTokens as number | undefined) ?? 0,
+			};
+		} catch (error) {
+			thread.observation?.finish(signal.aborted ? "cancelled" : "failed");
+			throw error;
+		} finally {
+			this.#subagents.delete(threadId);
+			addBounded(this.#endedSubagents, threadId);
+			if (!thread.completed && thread.turnId) stop(thread.turnId);
+			boundary.close();
+		}
+	}
+
+	#subagentMessage(message: Record<string, unknown>): boolean {
+		const params = message.params as Record<string, unknown> | undefined;
+		const threadId = params?.threadId;
+		if (!params || typeof threadId !== "string" || threadId === this.#threadId) return false;
+		const thread = this.#subagents.get(threadId);
+		if (!thread && !this.#endedSubagents.has(threadId)) return false;
+		if (message.id !== undefined) {
+			if (
+				this.#finished ||
+				!thread ||
+				thread.reported ||
+				thread.completed ||
+				!thread.fenced ||
+				thread.signal.aborted ||
+				message.method !== "item/tool/call" ||
+				params.namespace !== "qorpera" ||
+				typeof params.tool !== "string" ||
+				params.turnId !== thread.turnId ||
+				(params.tool === "report_work" && thread.active > 0)
+			) {
+				this.#write({
+					id: message.id,
+					error: { code: -32601, message: "Operation unavailable for this subagent" },
+				});
+				return true;
+			}
+			const callId = identifier(params.callId);
+			if (thread.calls.has(callId) || thread.calls.size >= TRACKED_REQUESTS)
+				throw new Error("Invalid subagent call");
+			thread.calls.add(callId);
+			thread.active++;
+			this.#toolCalls++;
+			void thread.boundary.invoke(callId, params.namespace, params.tool, params.arguments).then(
+				({ completesTurn, answered: _answered, ...result }) => {
+					thread.active--;
+					if (this.#subagents.get(threadId) !== thread || thread.signal.aborted) return;
+					this.#write({ id: message.id, result });
+					if (params.tool === "report_work" && completesTurn) {
+						thread.reported = true;
+						thread.resolve();
+					}
+				},
+				() => {
+					thread.active--;
+					thread.reject(new Error("Native subagent tool dispatch failed"));
+				},
+			);
+			return true;
+		}
+		if (!thread) return true;
+		if (message.method === "turn/started" || message.method === "turn/completed") {
+			const turn = object(params.turn);
+			const id = identifier(turn.id);
+			if (thread.turnId !== undefined && thread.turnId !== id) throw new Error("Native subagent binding failed");
+			thread.turnId = id;
+			if (message.method === "turn/completed") {
+				thread.completed = true;
+				if (turn.status === "completed" && turn.error == null && thread.active === 0) thread.resolve();
+				else thread.reject(new Error("Native subagent did not complete"));
+			}
+		} else if (message.method === "thread/tokenUsage/updated" && thread.turnId && params.turnId === thread.turnId) {
+			try {
+				const usage = nativeTokenUsage(params.tokenUsage);
+				if (usage) {
+					const previous = thread.usage;
+					thread.usage = usage.total;
+					thread.observation?.update(tokenCounters(usage.total));
+					if (
+						(usage.last.inputTokens as number) > 0 &&
+						TOKEN_COUNTERS.every(
+							(key) =>
+								(usage.total[key] as number) ===
+								((previous?.[key] as number) ?? 0) + (usage.last[key] as number),
+						)
+					)
+						thread.observation?.child("model_request").finish("succeeded", tokenCounters(usage.last));
+				}
+			} catch {
+				return true;
+			}
+		}
+		return true;
 	}
 
 	#assertReviewRequest(request: ModelRequestIdentity): void {
@@ -1336,6 +1602,21 @@ class CodexBoundaryRpc {
 				void this.request("turn/interrupt", { threadId, turnId: params!.turnId }).catch(() => undefined);
 			return true;
 		}
+		if (message.method === "thread/tokenUsage/updated") {
+			try {
+				const usage = nativeTokenUsage(params?.tokenUsage);
+				if (usage && (usage.last.inputTokens as number) > 0) {
+					this.#observability
+						?.start("model_request", {
+							...(this.#turnObservation ? { parentAttemptId: this.#turnObservation.attemptId } : {}),
+						})
+						.finish("succeeded", tokenCounters(usage.last));
+				}
+			} catch {
+				void 0;
+			}
+			return true;
+		}
 		if (message.method === "turn/started" && review && turn) {
 			const turnId = identifier(object(params!.turn).id);
 			if (turn.id !== undefined && turn.id !== turnId) turn.reject(new Error("Native review binding failed"));
@@ -1588,7 +1869,20 @@ class CodexBoundaryRpc {
 	#compactNotification(thread: CompactThread, method: unknown, params: Record<string, unknown>): void {
 		if (method === "thread/tokenUsage/updated") {
 			const usage = nativeTokenUsage(params.tokenUsage);
-			if (usage) thread.total = usage.total;
+			if (usage) {
+				thread.total = usage.total;
+				try {
+					if ((usage.last.inputTokens as number) > 0) {
+						this.#observability
+							?.start("model_request", {
+								...(this.#turnObservation ? { parentAttemptId: this.#turnObservation.attemptId } : {}),
+							})
+							.finish("succeeded", tokenCounters(usage.last));
+					}
+				} catch {
+					void 0;
+				}
+			}
 			return;
 		}
 		const turn = thread.turn;
@@ -2048,9 +2342,19 @@ class CodexBoundaryRpc {
 		if (!value || typeof value !== "object" || Array.isArray(value)) return;
 		const item = value as Record<string, unknown>;
 		if (item.type !== "webSearch" || typeof item.id !== "string") return;
-		if (method === "item/completed")
+		if (method === "item/completed") {
+			const span = this.#webSearchSpans.get(item.id);
+			if (span) {
+				this.#webSearchSpans.delete(item.id);
+				span.finish("succeeded");
+			}
 			this.#boundary?.webSearched(item.id, typeof item.query === "string" ? item.query : "");
-		else if (method === "item/started") this.#boundary?.webSearched(item.id, "", false);
+		} else if (method === "item/started") {
+			if (this.#turnObservation && !this.#webSearchSpans.has(item.id)) {
+				this.#webSearchSpans.set(item.id, this.#turnObservation.child("web_search"));
+			}
+			this.#boundary?.webSearched(item.id, "", false);
+		}
 	}
 
 	#notePlan(message: Record<string, unknown>): void {
@@ -2224,10 +2528,17 @@ class CodexBoundaryRpc {
 		);
 	}
 
-	#bindModelRequest(request: ModelRequestIdentity): "review" | "compact" | "voice" | "picture" | "prewarm" | "turn" {
+	#bindModelRequest(request: ModelRequestIdentity): SideThreadKind | "prewarm" | "turn" {
 		if (this.#failure || this.#closed) throw new Error("Native result boundary stopped");
 		const sideStarting = request.purpose === "prewarm" && !this.#sideThread(request.threadId);
 		const sideLane = this.sideLaneOf(request);
+		if (sideLane === "subagent") {
+			this.#assertSubagentRequest(request);
+			this.#underWay(
+				request.purpose !== "prewarm" ? `side-turn:${request.threadId}` : sideStarting && "side-thread",
+			);
+			return "subagent";
+		}
 		if (sideLane === "compact") {
 			this.#assertCompactRequest(request);
 			this.#underWay(
@@ -2295,7 +2606,7 @@ class CodexBoundaryRpc {
 
 	assertModelRequest(request: CloudNativeFenceRequest): void {
 		const lane = this.#bindModelRequest(request);
-		if (lane === "review" || lane === "compact" || lane === "voice" || lane === "picture") return;
+		if (lane !== "prewarm" && lane !== "turn") return;
 		if (lane === "prewarm") {
 			this.#observeFence(request);
 			return;
@@ -2346,6 +2657,10 @@ class CodexBoundaryRpc {
 			review.retire = true;
 			review.turn?.reject(this.#failure);
 			this.#endReview(review.threadId);
+		}
+		for (const thread of this.#subagents.values()) {
+			thread.boundary.close();
+			thread.reject(new Error("Native subagent connection closed"));
 		}
 		for (const threadId of [...this.#compactions.keys()]) this.#endCompaction(threadId, this.#compactStop());
 		this.#closeVoiceWindows();
@@ -2488,6 +2803,10 @@ class CodexBoundaryRpc {
 			review.turn?.reject(new Error("Native boundary transport closed"));
 			this.#endReview(review.threadId);
 		}
+		for (const thread of this.#subagents.values()) {
+			thread.boundary.close();
+			thread.reject(new Error("Native subagent connection closed"));
+		}
 		for (const threadId of [...this.#compactions.keys()]) this.#endCompaction(threadId, this.#compactStop());
 		this.#closeVoiceWindows();
 		if (this.#voice) this.#endVoice(this.#voice, new CloudVoiceUnavailable());
@@ -2608,8 +2927,17 @@ class CodexBoundaryRpc {
 				TOKEN_COUNTERS.every(
 					(key) => (total[key] as number) === ((previous?.[key] as number) ?? 0) + (last[key] as number),
 				)
-			)
-				this.#turnObservation.child("model_request").finish("succeeded", tokenCounters(last));
+			) {
+				const durationMs =
+					this.#modelRequestStartedAt !== undefined
+						? Math.max(0, Math.round(performance.now() - this.#modelRequestStartedAt))
+						: undefined;
+				this.#modelRequestStartedAt = undefined;
+				this.#turnObservation.child("model_request").finish("succeeded", {
+					...tokenCounters(last),
+					...(durationMs !== undefined ? { durationMs } : {}),
+				});
+			}
 		} catch {
 			// Malformed optional diagnostics remain unavailable; protocol enforcement is unchanged.
 		}
@@ -2621,7 +2949,8 @@ class CodexBoundaryRpc {
 		this.#notePlan(message);
 		if (
 			message.method !== undefined &&
-			(this.#reviewMessage(message) ||
+			(this.#subagentMessage(message) ||
+				this.#reviewMessage(message) ||
 				this.#compactMessage(message) ||
 				this.#voiceMessage(message) ||
 				this.#pictureMessage(message))
@@ -2685,6 +3014,9 @@ class CodexBoundaryRpc {
 					else if (completesTurn) addBounded(this.#turnEndCallIds, callId);
 					if (answered) this.#answered = true;
 					this.#write({ id: message.id, result });
+					if (this.#activeCalls === 0 && !this.#finished) {
+						this.#modelRequestStartedAt = performance.now();
+					}
 				},
 				() => {
 					this.#activeCalls--;
@@ -2705,6 +3037,7 @@ class CodexBoundaryRpc {
 				throw new Error("Native turn binding failed");
 			this.#turnId = turnId;
 			this.#startingTurn = false;
+			this.#modelRequestStartedAt = performance.now();
 		} else if (message.method === "turn/completed") {
 			const params = object(message.params);
 			const turn = object(params.turn);
@@ -3003,6 +3336,7 @@ async function startCloudCodexProcess(
 				rpc.assertModelRequest(request);
 			},
 			releaseReviewOutputs: (request) => rpc?.releaseSideOutputs(request),
+			fenceSubagentOutputs: (request) => rpc?.fenceSubagentOutputs(request),
 			context: {
 				assertRequest: (request) => {
 					if (!rpc?.bound) throw new Error("Native result boundary not initialized");
@@ -3013,7 +3347,7 @@ async function startCloudCodexProcess(
 			},
 			recordContextView: async (request, outputs, contextSignal) => {
 				await binding.recordContextView?.(request, outputs, contextSignal);
-				rpc?.contextRecorded(request.requestId);
+				rpc?.contextRecorded(request);
 			},
 			onFailure: () => {
 				state.fenceFailed = true;
@@ -3294,6 +3628,7 @@ export interface CloudCodexToolSessionResult {
 	toolCalls: number;
 	codexVersion: string;
 	fencedRequests: number;
+	ttftMs?: number;
 	usageSignal?: NativeRuntimeUsageSignal;
 }
 
@@ -3314,6 +3649,7 @@ export async function runCloudCodexToolSession(options: {
 	beforeModelStart?: (signal: AbortSignal) => Promise<void>;
 	opening?: (signal: AbortSignal) => Promise<CloudCodexOpening>;
 	reviewer?: CloudActionReviewChannel;
+	subagents?: CloudCodexSubagentChannel;
 	compactor?: MemoryCompactChannel;
 	voice?: CloudVoiceChannel;
 	pictures?: CloudPictureChannel;
@@ -3515,6 +3851,11 @@ export async function runCloudCodexToolSession(options: {
 				);
 				const threadId = identifier(object(thread.thread).id);
 				rpc.bindThread(threadId);
+				if (options.subagents) {
+					if (!options.recordContextView) throw new Error("Missing subagent context recorder");
+					options.subagents.execute = (input) =>
+						rpc.subagent({ ...input, cwd: started.workspace, model: options.model, effort });
+				}
 				const reviewing = rpc;
 				options.reviewer?.attach({
 					review: (input, reviewSignal) => reviewing.review({ ...input, cwd: started.workspace }, reviewSignal),
@@ -3596,6 +3937,7 @@ export async function runCloudCodexToolSession(options: {
 					rpc.codexError,
 				);
 			} finally {
+				if (options.subagents) options.subagents.execute = undefined;
 				options.reviewer?.attach(undefined);
 				options.compactor?.attach(undefined);
 				options.voice?.attach(undefined);

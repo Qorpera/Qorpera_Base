@@ -350,7 +350,7 @@ export class CodeSiteUploads {
 							due.target.companyId,
 							due.target.environmentId,
 							signal,
-							(job) => this.#read(job, { repository, tree: site.tree }),
+							(job) => this.#read(job, { repository, tree: site.tree, native: true }),
 							{ yields: true },
 						),
 					);

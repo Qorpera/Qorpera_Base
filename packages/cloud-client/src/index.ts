@@ -9,6 +9,7 @@ export * from "./code-git-tokens.ts";
 export * from "./company-path-presence.ts";
 export * from "./company-path-schema.ts";
 export * from "./member-company-path-presence.ts";
+export * from "./missions.ts";
 export * from "./native-provider-login.ts";
 export * from "./surface-studio-patches.ts";
 export * from "./surfaces.ts";

@@ -81,6 +81,8 @@ describe("cloud-client surface session images", () => {
 			true,
 			{ clientInputId, images: [image] },
 			changeId,
+			undefined,
+			"queue",
 		);
 		const row = { objectSha256: image.sha256, bytes: image.bytes, mediaType: image.mediaType };
 		expect(rpc.mock.calls[0]).toEqual([
@@ -100,6 +102,7 @@ describe("cloud-client surface session images", () => {
 				p_keep_open: true,
 				p_client_input_id: clientInputId,
 				p_images: [row],
+				p_mode: "queue",
 				p_change_id: changeId,
 			},
 		]);

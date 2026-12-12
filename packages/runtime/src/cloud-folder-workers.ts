@@ -12,7 +12,7 @@ import {
 	writeWorkerBriefFile,
 	writeWorkerResultsFile,
 } from "@qorpera/cloud-client/company-state-files";
-import type { CloudCodingRepository, JsonValue } from "@qorpera/contracts";
+import type { CloudCodingHarness, CloudCodingRepository, JsonValue } from "@qorpera/contracts";
 import {
 	type CloudCompanyFolderClient,
 	type CloudCompanyFolderCommitResult,
@@ -65,8 +65,9 @@ export interface CloudFolderWorkerChange {
 	readonly sources?: readonly string[];
 	readonly access?: "read" | "write";
 	readonly revival?: "batch" | "each";
+	readonly allowSubworkers?: boolean;
 	readonly species?: "in-house" | "coding";
-	readonly harness?: "codex" | "claude-code";
+	readonly harness?: CloudCodingHarness;
 	readonly repository?: CloudCodingRepository;
 	readonly owner?: string;
 	readonly claimedPaths?: readonly string[];
@@ -223,6 +224,7 @@ export class CloudFolderWorkers {
 					context: briefContext || null,
 					sources,
 					...(request.species === undefined ? {} : { species: request.species }),
+					...(request.allowSubworkers ? { allowSubworkers: true } : {}),
 					...(request.harness === undefined ? {} : { harness: request.harness }),
 					...(request.repository === undefined ? {} : { repository: request.repository }),
 					...(request.owner === undefined ? {} : { owner: request.owner }),
@@ -242,6 +244,7 @@ export class CloudFolderWorkers {
 					access,
 					revival,
 					...(request.species === undefined ? {} : { species: request.species }),
+					...(request.allowSubworkers ? { allowSubworkers: true } : {}),
 					...(request.harness === undefined ? {} : { harness: request.harness }),
 					...(request.repository === undefined ? {} : { repository: { ...request.repository } }),
 					...(request.owner === undefined ? {} : { owner: request.owner }),
@@ -658,7 +661,9 @@ export class CloudFolderWorkers {
 								? "Your decision is recorded."
 								: coding
 									? "The coding session is queued for its machine and starts by itself; its result comes back to you by itself: tell the member in one sentence what is running and end your turn; do not wait or poll."
-									: "The worker starts shortly and its result comes back to you by itself: tell the member in one sentence what is running and end your turn; do not wait or poll."
+									: this.#outputFolder
+										? "The original agent will receive this worker's report. Finish your own part and call report_work with what you delegated."
+										: "The worker starts shortly and its result comes back to you by itself: tell the member in one sentence what is running and end your turn; do not wait or poll."
 							: saved.outcome === "conflict"
 								? "The worker's files changed since they were read: call again with a new operationKey."
 								: "Nothing was changed: say why to the member, or correct the arguments and call again with a new operationKey.",

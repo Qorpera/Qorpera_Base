@@ -74,7 +74,7 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		kind: "capability",
 		date: "2026-11-15",
 		title: "Workers on Claude Code",
-		text: "When a member asks for Claude Code to do work, a worker can run on it: manage_worker with harness claude-code and access write hands the work to Claude Code, which works on your own machine and in the company's files with your rights there, on that member's own Claude sign-in, one at a time for that member, and reports back like any worker. A member without a Claude sign-in is refused at the dispatch, in words that say what to do; if their sign-in ends before the run, the worker comes back blocked.",
+		text: "When a member asks for Claude Code to do work, a worker can run on it: manage_worker with harness claude-code and access write hands the work to Claude Code, which works on your own machine and in the company's files with your rights there, on that member's own Claude sign-in and reports back like any worker. A member without a Claude sign-in is refused at the dispatch, in words that say what to do; if their sign-in ends before the run, the worker comes back blocked.",
 	},
 	{
 		id: "data-on-machines",
@@ -102,7 +102,7 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		kind: "behaviour",
 		date: "2026-11-16",
 		title: "Coding and design work goes to Claude Code first",
-		text: "A worker you dispatch with access write and no harness now runs on Claude Code by itself when the member who asked can use it (signed in to Claude, with Claude open in the company) and your machine runs for their work, one at a time for that member like any Claude Code worker; otherwise it runs on Codex, as before. If Claude Code cannot do it (their sign-in ended, their plan reached its limit, or it could not start), the same worker carries on on Codex. Name a harness only when a member asks for one: codex for GPT, claude-code for Claude Code.",
+		text: "A worker you dispatch with access write and no harness now runs on Claude Code by itself when the member who asked can use it (signed in to Claude, with Claude open in the company) and your machine runs for their work. Otherwise it runs on Codex. If Claude Code cannot do it (their sign-in ended, their plan reached its limit, or it could not start), the same worker carries on on Codex. Name a harness only when a member asks for one: codex for GPT, claude-code for Claude Code.",
 	},
 	{
 		id: "no-name-and-mail-handles",
@@ -228,7 +228,7 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		kind: "model",
 		date: "2026-11-21",
 		title: "Gemini 4 Neon in conversations",
-		text: "A member who adds a Gemini API key in Settings, AI subscriptions can pick Gemini 4 Neon in a conversation's Model menu (with Low, Medium, High and Extra high effort) or set it as their default for chats. Your attended conversation turns run directly on Gemini 4 Neon with your company files, machines, workers, apps, routines and search, while background workers, routines and coding sessions stay on Codex or Claude Code. Members can set a monthly USD spend cap; reaching it pauses Gemini turns and notifies them rather than switching logins.",
+		text: "A member who adds a Gemini API key in Settings, AI subscriptions can pick Gemini 4 Neon in a conversation's Model menu (with Low, Medium, High and Extra high effort) or set it as their default for chats. Your attended conversation turns run directly on Gemini 4 Neon with your company files, machines, workers, apps, routines and search, while background workers and routines stay on Codex or Claude Code. Members can set a monthly USD spend cap; reaching it pauses Gemini turns and notifies them rather than switching logins.",
 	},
 	{
 		id: "data-in-coding-sessions",
@@ -277,7 +277,7 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		kind: "behaviour",
 		date: "2026-11-22",
 		title: "Higher parallel worker limits per member",
-		text: "Operators can now raise the global or per-member Claude Code parallel worker limit up to 64 (the default stays unchanged until raised), and extra workers wait in the queue until a slot frees. Split work into as many independent parallel workers or coding sessions as the task benefits from rather than assuming a fixed cap of four; coding sessions automatically spread across additional machines when one is busy.",
+		text: "Members can set their Claude Code parallel limit between 1 and 64 in Settings. Extra workers wait in the queue until a slot frees. Split independent tasks across workers or coding sessions. Coding sessions automatically spread across additional machines when one is busy.",
 	},
 	{
 		id: "company-search-filters-and-counts",
@@ -726,6 +726,13 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		date: "2026-12-12",
 		title: "GPT-6.3 Astra is the new GPT default",
 		text: "Your agents, conversations and coding sessions now use GPT-6.3 Astra (gpt-6.3-astra) by default on OpenAI. Earlier Astra choices move to this model. Members can still choose GPT-6.2 Sol (gpt-6.2-sol) in a conversation or in Settings. Existing Sol choices stay in effect.",
+	},
+	{
+		id: "missions-dag-and-cross-surface-swarms",
+		kind: "capability",
+		date: "2026-12-12",
+		title: "Coordinate parallel work across surfaces",
+		text: "Use manage_mission to split a goal across surfaces. Set dependencies only where needed, claim files with claimedPaths, and share decisions on the mission board. Choose reviewPolicy and notifyOnReady for checks and a callback. Use separate worktrees for parallel edits by subagents. Enable allowSubworkers only for a Codex worker with write access on its assigned todo. Claude defaults to 16 parallel runs. Members can change the limit and opt into Gemini coding with a key and a compatible executor. A member approves the reviewed work in Mission Control. Merges run in order and stop on failure. Check what already landed before retrying. Save reusable lessons on the board.",
 	},
 ]);
 

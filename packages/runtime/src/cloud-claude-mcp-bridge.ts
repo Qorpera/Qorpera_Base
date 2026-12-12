@@ -15,8 +15,8 @@ const SUPPORTED_PROTOCOL_VERSIONS: ReadonlySet<string> = new Set([
 	"2025-11-25",
 ]);
 const MAX_LINE_BYTES = 4 * 1024 * 1024;
-const MAX_CONNECTIONS = 8;
-const MAX_IN_FLIGHT_TOOL_CALLS = 32;
+const MAX_CONNECTIONS = 32;
+const MAX_IN_FLIGHT_TOOL_CALLS = 64;
 const DATA_IMAGE_URL = /^data:(image\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=]+)$/;
 
 export interface CloudClaudeMcpToolDescriptor {
@@ -83,6 +83,7 @@ export class CloudClaudeMcpBridge {
 	#server?: Server;
 	#path?: string;
 	#seq = 0;
+	#inFlightToolCalls = 0;
 
 	constructor(options: {
 		readonly boundary: CloudNativeToolBoundary;
@@ -157,19 +158,18 @@ export class CloudClaudeMcpBridge {
 		};
 
 		let pending: Buffer = Buffer.alloc(0);
-		let inFlightToolCalls = 0;
 		const dispatch = (line: string): void => {
 			if (this.#signal.aborted) return;
 			const task = this.#handleLine(line, send, () => {
-				if (inFlightToolCalls >= MAX_IN_FLIGHT_TOOL_CALLS) return false;
-				inFlightToolCalls += 1;
+				if (this.#inFlightToolCalls >= MAX_IN_FLIGHT_TOOL_CALLS) return false;
+				this.#inFlightToolCalls += 1;
 				return true;
 			});
 			if (task) {
 				void task
 					.catch(() => undefined)
 					.finally(() => {
-						inFlightToolCalls -= 1;
+						this.#inFlightToolCalls -= 1;
 					});
 			}
 		};

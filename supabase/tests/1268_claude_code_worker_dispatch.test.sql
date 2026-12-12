@@ -315,6 +315,7 @@ declare v_alice jsonb := pg_temp.c4_alice(); v_drain jsonb; v_pass jsonb; v_run 
 	w2 public.qorpera_runtime_workers%rowtype; v_wake public.qorpera_wake_occurrences%rowtype;
 	l public.qorpera_claude_worker_leases%rowtype; v_result jsonb;
 begin
+	perform public.qorpera_set_claude_parallel_cap(1::smallint);
 	v_drain := pg_temp.c4_drain();
 	w := pg_temp.c4_worker('12680000-0000-4000-8000-0000000000b1');
 	perform pg_temp.base_assert(v_drain ->> 'state' = 'done' and (v_drain ->> 'started')::integer = 1 and w.occurrence_id is not null,

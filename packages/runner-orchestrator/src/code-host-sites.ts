@@ -93,11 +93,23 @@ async function readObjects(
 
 export async function readCodeSiteTree(
 	job: CodeHostJob,
-	value: { repository: CloudCodingRepository; tree: string },
+	value: { repository: CloudCodingRepository; tree: string; native?: boolean },
 ): Promise<{ files: CodeSiteTreeFile[]; manifestSha256: string }> {
-	const input = closed(value, ["repository", "tree"]);
-	const repository = keptRepositoryOf(input.repository),
+	const hasNative = typeof value === "object" && value !== null && "native" in value;
+	let repository: ReturnType<typeof keptRepositoryOf>;
+	let tree: unknown;
+	let native = false;
+	if (hasNative) {
+		const input = closed(value, ["repository", "tree", "native"]);
+		repository = keptRepositoryOf(input.repository);
 		tree = input.tree;
+		if (typeof input.native !== "boolean") throw new Error("INVALID_CODE_HOST_JOB");
+		native = input.native;
+	} else {
+		const input = closed(value, ["repository", "tree"]);
+		repository = keptRepositoryOf(input.repository);
+		tree = input.tree;
+	}
 	if (typeof tree !== "string" || !SHA.test(tree)) throw new Error("INVALID_CODE_HOST_JOB");
 	return withJob(job, repository, async (run) => {
 		if (job.preparedKeptArea !== run.area) {
@@ -143,56 +155,11 @@ export async function readCodeSiteTree(
 				}
 			}
 			folders += next.length;
-			if (folders > CODE_SITE_MAX_FOLDERS)
+			if (folders > (native ? MAX_SURFACE_WALK_FOLDERS : CODE_SITE_MAX_FOLDERS))
 				throw new CodeSiteTreeInvalid({ code: "SITE_TOO_MANY_FOLDERS", path: null, variable: null });
 			level = next;
 		}
-		entries.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-		const blobs = entries.filter((entry) => entry.type === "blob");
-		if (blobs.length) {
-			const sized = (
-				await run.gitOk(run.repo, ["cat-file", "--batch-check"], READ_FAILED, {
-					stdin: Buffer.from(blobs.map((entry) => `${entry.name}\n`).join("")),
-					maximumOutputBytes: MAX_LISTING,
-				})
-			)
-				.toString("latin1")
-				.split("\n");
-			if (sized.pop() !== "" || sized.length !== blobs.length)
-				throw new CodeHostJobFailure(READ_FAILED, "cat-file's lines are not git's");
-			blobs.forEach((entry, index) => {
-				const size = (sized[index] as string).startsWith(`${entry.name} blob `)
-					? (sized[index] as string).slice(entry.name.length + 6)
-					: "";
-				if (!/^\d{1,10}$/.test(size))
-					throw new CodeHostJobFailure(READ_FAILED, `${entry.path}: its file version is not here`);
-				entry.bytes = Number(size);
-			});
-		}
-		const problem = codeSiteTreeProblem(entries);
-		if (problem) throw new CodeSiteTreeInvalid(problem);
-		const versions = [...new Map(entries.map((entry) => [entry.name, entry.bytes])).entries()],
-			length = versions.reduce((sum, [name, bytes]) => sum + `${name} blob ${bytes}\n`.length + bytes + 1, 0);
-		const read = await readObjects(
-			run,
-			"blob",
-			versions.map(([name]) => name),
-			length,
-			(id) => id,
-		);
-		const digests = new Map(
-			[...read].map(([name, bytes]) => [name, createHash("sha256").update(bytes).digest("hex")]),
-		);
-		const files = entries.map(({ name, path, bytes }): CodeSiteTreeFile => {
-			const content = read.get(name) as Buffer;
-			return {
-				path,
-				bytes,
-				sha256: digests.get(name) as string,
-				content: new Uint8Array(content.buffer, content.byteOffset, content.length),
-			};
-		});
-		return { files, manifestSha256: codeSiteManifest(files) };
+		return readSiteFiles(run, entries, native);
 	});
 }
 
@@ -453,12 +420,24 @@ async function readSurfaceSiteTreeInRun(
 		level = next;
 	}
 
+	return readSiteFiles(run, entries, true);
+}
+
+async function readSiteFiles(
+	run: Run,
+	entries: { mode: string; type: string; name: string; path: string; bytes: number }[],
+	native: boolean,
+): Promise<{ files: CodeSiteTreeFile[]; manifestSha256: string }> {
+	const other = entries.find((entry) => entry.type !== "blob");
+	if (other) throw new CodeSiteTreeInvalid({ code: "SITE_FILE_NAME", path: other.path, variable: null });
+	if (native && entries.length > NATIVE_SITE_MAX_FILES + 2)
+		throw new CodeSiteTreeInvalid({ code: "SITE_TOO_MANY_FILES", path: null, variable: null });
 	entries.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
 	if (entries.length) {
 		const sized = (
 			await run.gitOk(run.repo, ["cat-file", "--batch-check"], READ_FAILED, {
 				stdin: Buffer.from(entries.map((entry) => `${entry.name}\n`).join("")),
-				maximumOutputBytes: Math.max(MAX_LISTING, entries.length * 80),
+				maximumOutputBytes: entries.length * 80,
 			})
 		)
 			.toString("latin1")
@@ -474,18 +453,25 @@ async function readSurfaceSiteTreeInRun(
 			entry.bytes = Number(size);
 		});
 	}
-	const problem = nativeSiteTreeProblem(entries);
+	const problem = native ? nativeSiteTreeProblem(entries) : codeSiteTreeProblem(entries);
 	if (problem) throw new CodeSiteTreeInvalid(problem);
-	const versions = [...new Map(entries.map((entry) => [entry.name, entry.bytes])).entries()],
-		length = versions.reduce((sum, [name, bytes]) => sum + `${name} blob ${bytes}\n`.length + bytes + 1, 0);
-	const read = await readObjects(
-		run,
-		"blob",
-		versions.map(([name]) => name),
-		length,
-		(id) => id,
-	);
-	const digests = new Map([...read].map(([name, bytes]) => [name, createHash("sha256").update(bytes).digest("hex")]));
+	const versions = [...new Map(entries.map((entry) => [entry.name, entry.bytes]))];
+	const read = new Map<string, Buffer>();
+	const digests = new Map<string, string>();
+	let batch: string[] = [];
+	let length = 0;
+	for (const [name, bytes] of versions) {
+		batch.push(name);
+		length += `${name} blob ${bytes}\n`.length + bytes + 1;
+		if (length < 32 * 1024 * 1024 && name !== versions.at(-1)?.[0]) continue;
+		const objects = await readObjects(run, "blob", batch, length, (id) => id);
+		for (const [id, content] of objects) {
+			read.set(id, content);
+			digests.set(id, createHash("sha256").update(content).digest("hex"));
+		}
+		batch = [];
+		length = 0;
+	}
 	const files = entries.map(({ name, path, bytes }): CodeSiteTreeFile => {
 		const content = read.get(name) as Buffer;
 		return {

@@ -86,6 +86,8 @@ async function setup(
 		| "onboardingAvailable"
 		| "beginProviderLogin"
 		| "listClaudeLogins"
+		| "getClaudeParallelCap"
+		| "setClaudeParallelCap"
 	> = {
 		listConnections: vi.fn(async () => structuredClone(initial)),
 		// Claude is offered while the member may sign in with it (20260930564000); these flows are the same for both.
@@ -2589,5 +2591,53 @@ describe("several Claude logins, one In use", () => {
 		expect(claudeCard.querySelector('.connection-usage-credits [role="meter"]')?.getAttribute("aria-valuenow")).toBe(
 			"75",
 		);
+	});
+
+	it("renders and updates the member parallel Claude sessions cap on the primary Claude card", async () => {
+		const claudePrimary: WebClaudeLogin = {
+			loginId: id(76),
+			clientConnectionId: id(176),
+			createdAt: timestamp,
+			providerAccountEmail: "parallel@example.com",
+			inUse: true,
+		};
+		const { client } = await setup(true, observed());
+		client.listClaudeLogins = vi.fn(async () => ({
+			signInOpen: true,
+			readable: false,
+			logins: [claudePrimary],
+		}));
+		client.getClaudeParallelCap = vi.fn(async () => ({
+			effectiveCap: 16,
+			globalDefaultCap: 16,
+			overrideCap: null,
+			activeCount: 3,
+			minCap: 1,
+			maxCap: 64,
+		}));
+		client.setClaudeParallelCap = vi.fn(async (cap) => ({
+			effectiveCap: cap ?? 16,
+			globalDefaultCap: 16,
+			overrideCap: cap,
+			activeCount: 3,
+			minCap: 1,
+			maxCap: 64,
+		}));
+		view.dispose();
+		document.body.replaceChildren();
+		view = new ConnectionsView(client, new AbortController().signal);
+		document.body.append(view.el);
+		await settle();
+
+		const select = view.el.querySelector<HTMLSelectElement>('[data-focus-key="claude-parallel-cap"]')!;
+		expect(select).not.toBeNull();
+		expect(select.value).toBe("16");
+		expect(view.el.textContent).toContain("3 active now · up to 16 concurrent Claude Code runs");
+
+		select.value = "32";
+		select.dispatchEvent(new Event("change"));
+		await settle();
+		expect(client.setClaudeParallelCap).toHaveBeenCalledWith(32, expect.any(AbortSignal));
+		expect(view.el.textContent).toContain("3 active now · up to 32 concurrent Claude Code runs");
 	});
 });

@@ -157,6 +157,10 @@ function main(): void {
 			? cloudClaudeRipgrepCommand(process.argv.slice(3))
 			: (process.argv[2] ?? "");
 	const input = hook ? hookInput() : undefined;
+	if (input === "") {
+		write(2, Buffer.from("REVIEW_UNAVAILABLE: The tool call was empty or too large to check.\n"));
+		process.exit(2);
+	}
 	const env: Record<string, string> = {};
 	for (const name of FORWARDED) {
 		const text = process.env[name];
@@ -175,10 +179,10 @@ function main(): void {
 	const maxLineChars = 16 * 1024 * 1024;
 	let parts: string[] = [];
 	let partLen = 0;
-	let code = 255;
+	const failure = hook ? 2 : 255;
 	socket.on("error", () => {
 		write(2, Buffer.from("HOME_UNAVAILABLE: this agent's machine could not be reached.\n"));
-		process.exit(255);
+		process.exit(failure);
 	});
 	socket.on("connect", () =>
 		socket.write(
@@ -199,7 +203,7 @@ function main(): void {
 			const tail = chunk.slice(start, end);
 			if (partLen + tail.length > maxLineChars) {
 				socket.destroy();
-				process.exit(255);
+				process.exit(failure);
 			}
 			const line = parts.length === 0 ? tail : `${parts.join("")}${tail}`;
 			parts = [];
@@ -215,8 +219,8 @@ function main(): void {
 			if (typeof message.o === "string") write(1, Buffer.from(message.o, "base64"));
 			else if (typeof message.e === "string") write(2, Buffer.from(message.e, "base64"));
 			else if (typeof message.x === "number") {
-				code = Number.isInteger(message.x) && message.x >= 0 && message.x < 256 ? message.x : 255;
-				process.exit(code);
+				if (hook) process.exit(message.x === 0 ? 0 : 2);
+				process.exit(Number.isInteger(message.x) && message.x >= 0 && message.x < 256 ? message.x : failure);
 			}
 		}
 		if (start < chunk.length) {
@@ -224,12 +228,12 @@ function main(): void {
 			partLen += tail.length;
 			if (partLen > maxLineChars) {
 				socket.destroy();
-				process.exit(255);
+				process.exit(failure);
 			}
 			parts.push(tail);
 		}
 	});
-	socket.on("close", () => process.exit(code));
+	socket.on("close", () => process.exit(failure));
 }
 
 // Run as the prefix (or as `rg`); imported, it only gives its two functions to the tests.

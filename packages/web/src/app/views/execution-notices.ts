@@ -94,8 +94,13 @@ function sentence(
 				return t("{member} no longer supervises the agents in {area}: the area is gone.", { member, area });
 			return t("{member} left the company, so the agents in {area} have no supervisor.", { member, area });
 		}
-		case "qorpera.member-notification.run-no-progress/v1":
-			return undefined;
+		case "qorpera.member-notification.run-no-progress/v1": {
+			const agent = agentName?.(subject.staffAgentId) ?? t("An agent");
+			return t("{agent} has made no progress for {minutes} minutes. Open the thread to steer or stop it.", {
+				agent,
+				minutes: String(subject.minutes),
+			});
+		}
 		case "qorpera.member-notification.provider-usage-limit/v1": {
 			if (subject.accountEmail === undefined || !subject.runStopped) return undefined;
 			const account = subject.accountEmail;
@@ -136,7 +141,13 @@ function sentence(
 				},
 			);
 		case "qorpera.member-notification.machine-capacity/v1":
-			return undefined;
+			return t(
+				"All {ceiling} company machines are in use ({used}/{ceiling}). New parallel runs wait until a slot frees up.",
+				{
+					ceiling: String(subject.ceiling),
+					used: String(subject.used),
+				},
+			);
 		case "routine-needs-model-account":
 			return undefined;
 	}

@@ -72,6 +72,7 @@
 - `interface-apps`: the interface app format (deploy/first-node/RUNTIME-INTERFACE-APPS.md): `APPS_FOLDER`, the limits and file kinds, `parseAppManifest` (every problem with its line), `writeAppManifest`, `setAppPosted` (that one line changed in place), `appPath`, `isAppManifestPath`, `appRelativePath`, `appFileKind` and `appLinkName` (`app:<name>`).
 - `CloudMemberFolderClient.readFilePieces(file, signal, onPiece)`: a file's bytes as its pieces, in order, for a file too large to read under one deadline or to hold twice (own code storage, step 2b: a download of up to 256 MiB). The manifest and each piece of at most 4 MiB are checked against their hashes, have the client's deadline to themselves and get three tries (a refusal and the caller's stop get one); `pieceRetryMs` sets the pause between tries. A file of at most 8 MiB is also checked whole before a piece is handed out, as `readFile` checks it; a larger one is not, since a browser cannot hash it without a second copy.
 - Added `CloudSurfacesClient.connectSurfaceWebsite` to submit the reviewed source, repository folder, GitHub destination and hosting settings atomically. It also verifies the last settings the user saw before changing a target or disconnecting.
+- Added `CloudMissionsClient` for mission review, board notes, shipping, cancellation, diagnostics and lesson dismissal. Session replies accept a steering mode, including replies with images. Members can read and set their Claude parallel limit.
 
 ### Breaking Changes
 

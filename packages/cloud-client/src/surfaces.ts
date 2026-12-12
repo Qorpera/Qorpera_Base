@@ -26,6 +26,7 @@ import {
 	type SurfaceAutomationSummary,
 	type SurfaceChangeUnit,
 	type SurfaceCombineTracksResult,
+	type SurfaceDiscardCategory,
 	type SurfaceExternalHostProvider,
 	type SurfaceHistoryDirection,
 	type SurfaceHistoryState,
@@ -40,6 +41,7 @@ import {
 	type SurfaceSessionExternalPr,
 	type SurfaceSessionImages,
 	type SurfaceSessionMessage,
+	type SurfaceSteerMode,
 	type SurfaceSummary,
 	type SurfaceUnseenNote,
 	type SurfaceWorkspace,
@@ -400,25 +402,22 @@ export class CloudSurfacesClient {
 		attach?: { clientInputId: string; images: readonly SurfaceImageRef[] },
 		changeId?: string | null,
 		signal?: AbortSignal,
+		mode?: SurfaceSteerMode,
 	): Promise<SurfaceSession> {
 		const normalizedChangeId = changeId?.trim() || null;
-		const baseArgs = { p_session_id: sessionId, p_message: message, p_keep_open: keepOpen };
-		const rpcName =
-			attach && attach.images.length > 0
-				? "qorpera_reply_surface_session_with_images"
-				: "qorpera_reply_surface_session";
-		const args =
-			attach && attach.images.length > 0
-				? {
-						...baseArgs,
-						p_client_input_id: attach.clientInputId,
-						p_images: surfaceImageRows(attach.images),
-						...(normalizedChangeId ? { p_change_id: normalizedChangeId } : {}),
-					}
-				: {
-						...baseArgs,
-						...(normalizedChangeId ? { p_change_id: normalizedChangeId } : {}),
-					};
+		const baseArgs = {
+			p_session_id: sessionId,
+			p_message: message,
+			p_keep_open: keepOpen,
+			...(normalizedChangeId ? { p_change_id: normalizedChangeId } : {}),
+			...(mode ? { p_mode: mode } : {}),
+		};
+		const rpcName = attach?.images.length
+			? "qorpera_reply_surface_session_with_images"
+			: "qorpera_reply_surface_session";
+		const args = attach?.images.length
+			? { ...baseArgs, p_client_input_id: attach.clientInputId, p_images: surfaceImageRows(attach.images) }
+			: baseArgs;
 		const data = await this.#rpc(rpcName, args, signal);
 		return parseSurfaceSession(data, "session");
 	}
@@ -519,8 +518,20 @@ export class CloudSurfacesClient {
 		return parseSurfaceSession(data, "session");
 	}
 
-	async discardSurfaceChange(changeId: string, signal?: AbortSignal): Promise<SurfaceSession> {
-		const data = await this.#rpc("qorpera_discard_surface_change", { p_change_id: changeId }, signal);
+	async discardSurfaceChange(
+		changeId: string,
+		signal?: AbortSignal,
+		options?: { readonly reason?: string | null; readonly category?: SurfaceDiscardCategory | null },
+	): Promise<SurfaceSession> {
+		const data = await this.#rpc(
+			"qorpera_discard_surface_change",
+			{
+				p_change_id: changeId,
+				...(options?.reason ? { p_reason: options.reason } : {}),
+				...(options?.category ? { p_category: options.category } : {}),
+			},
+			signal,
+		);
 		return parseSurfaceSession(data, "session");
 	}
 
@@ -538,20 +549,35 @@ export class CloudSurfacesClient {
 		sessionId: string,
 		optionGroupKey: string,
 		signal?: AbortSignal,
+		options?: { readonly reason?: string | null; readonly category?: SurfaceDiscardCategory | null },
 	): Promise<SurfaceSession> {
 		const data = await this.#rpc(
 			"qorpera_discard_surface_option_group",
 			{
 				p_session_id: sessionId,
 				p_option_group_key: optionGroupKey,
+				...(options?.reason ? { p_reason: options.reason } : {}),
+				...(options?.category ? { p_category: options.category } : {}),
 			},
 			signal,
 		);
 		return parseSurfaceSession(data, "session");
 	}
 
-	async discardSurfaceSession(sessionId: string, signal?: AbortSignal): Promise<SurfaceSession> {
-		const data = await this.#rpc("qorpera_discard_surface_session", { p_session_id: sessionId }, signal);
+	async discardSurfaceSession(
+		sessionId: string,
+		signal?: AbortSignal,
+		options?: { readonly reason?: string | null; readonly category?: SurfaceDiscardCategory | null },
+	): Promise<SurfaceSession> {
+		const data = await this.#rpc(
+			"qorpera_discard_surface_session",
+			{
+				p_session_id: sessionId,
+				...(options?.reason ? { p_reason: options.reason } : {}),
+				...(options?.category ? { p_category: options.category } : {}),
+			},
+			signal,
+		);
 		return parseSurfaceSession(data, "session");
 	}
 
@@ -581,8 +607,20 @@ export class CloudSurfacesClient {
 		return parseSurfaceSession(data, "session");
 	}
 
-	async discardExploration(explorationId: string, signal?: AbortSignal): Promise<void> {
-		await this.#rpc("qorpera_discard_exploration", { p_exploration_id: explorationId }, signal);
+	async discardExploration(
+		explorationId: string,
+		signal?: AbortSignal,
+		options?: { readonly reason?: string | null; readonly category?: SurfaceDiscardCategory | null },
+	): Promise<void> {
+		await this.#rpc(
+			"qorpera_discard_exploration",
+			{
+				p_exploration_id: explorationId,
+				...(options?.reason ? { p_reason: options.reason } : {}),
+				...(options?.category ? { p_category: options.category } : {}),
+			},
+			signal,
+		);
 	}
 
 	async reconcileChanges(

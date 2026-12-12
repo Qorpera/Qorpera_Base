@@ -11,6 +11,7 @@ export * from "./company-computer-native-endpoint.ts";
 export * from "./env-allowlist.ts";
 export * from "./folder-key.ts";
 export * from "./idle-rule.ts";
+export * from "./missions.ts";
 export * from "./phone-calls.ts";
 export type {
 	KnownRpcName,
@@ -35,6 +36,7 @@ export * from "./surface-talk.ts";
 export * from "./surface-tour.ts";
 export * from "./surface-why.ts";
 export * from "./surfaces.ts";
+export * from "./swarm-diagnostics.ts";
 export * from "./trace.ts";
 export * from "./wire-values.ts";
 

@@ -412,6 +412,52 @@ export interface GeminiUsageReceipt {
 	readonly capReached: boolean;
 }
 
+export class GeminiRunMeter {
+	readonly #usage = { inputTokens: 0, cachedTokens: 0, outputTokens: 0 };
+	#spendBeforeRun: number;
+	#capCents: number | null;
+	#reached = false;
+
+	constructor(spendBeforeRun: number, capCents: number | null) {
+		this.#spendBeforeRun = spendBeforeRun;
+		this.#capCents = capCents;
+	}
+
+	get monthlyCapCents(): number | null {
+		return this.#capCents;
+	}
+
+	get usage(): GeminiToolSessionUsage {
+		return { ...this.#usage };
+	}
+
+	add(delta: GeminiToolSessionUsage): void {
+		this.#usage.inputTokens += delta.inputTokens;
+		this.#usage.cachedTokens += delta.cachedTokens;
+		this.#usage.outputTokens += delta.outputTokens;
+	}
+
+	confirm(receipt: GeminiUsageReceipt, snapshot: GeminiToolSessionUsage): void {
+		this.#spendBeforeRun = Math.max(
+			this.#spendBeforeRun,
+			receipt.monthSpendMicrodollars - geminiNeonSpendMicrodollars(snapshot),
+		);
+		if (!this.#reached) this.#capCents = receipt.monthlyCapCents;
+		this.#reached ||= receipt.capReached;
+	}
+
+	assertWithinCap(): void {
+		const spend = this.#spendBeforeRun + geminiNeonSpendMicrodollars(this.#usage);
+		if (this.#reached || (this.#capCents !== null && spend >= this.#capCents * 10_000)) {
+			throw tagNativeRuntimeFailure(
+				new GeminiCapReachedError(this.#capCents ?? 0, spend),
+				"native-tools",
+				"budget_exhausted",
+			);
+		}
+	}
+}
+
 interface GeminiSchema {
 	type?: "OBJECT" | "STRING" | "INTEGER" | "NUMBER" | "BOOLEAN" | "ARRAY";
 	description?: string;
@@ -451,6 +497,9 @@ interface GeminiFunctionCall {
 interface GeminiApiResponse {
 	readonly parts: GeminiPart[];
 	readonly usage: GeminiToolSessionUsage;
+	readonly candidatesTokens: number;
+	readonly reasoningTokens: number;
+	readonly ttftMs?: number;
 	readonly finishReason?: string;
 	readonly groundingMetadata?: Record<string, unknown>;
 }
@@ -559,6 +608,7 @@ async function readGeminiSseResponse(options: {
 	reply: Response;
 	maxBytes: number;
 	signal: AbortSignal;
+	startedAt?: number;
 	onVisibleText?: () => void;
 }): Promise<GeminiApiResponse> {
 	if (!options.reply.body) throw new GeminiMalformedResponseError("Gemini API returned an empty response");
@@ -572,6 +622,7 @@ async function readGeminiSseResponse(options: {
 	let finishReason: string | undefined;
 	let groundingMetadata: Record<string, unknown> | undefined;
 	let sawFrame = false;
+	let ttftMs: number | undefined;
 
 	const processFrame = (payloadText: string): void => {
 		const trimmed = payloadText.trim();
@@ -595,6 +646,13 @@ async function readGeminiSseResponse(options: {
 		const rawParts = content && Array.isArray(content.parts) ? content.parts : [];
 		for (const part of rawParts) {
 			if (!isPlainObject(part)) continue;
+			if (
+				ttftMs === undefined &&
+				options.startedAt !== undefined &&
+				((typeof part.text === "string" && part.text.length > 0) || isPlainObject(part.functionCall))
+			) {
+				ttftMs = Math.max(0, Math.round(performance.now() - options.startedAt));
+			}
 			appendStreamPart(parts, part);
 			if (part.thought !== true && typeof part.text === "string" && part.text.length > 0) {
 				options.onVisibleText?.();
@@ -672,9 +730,13 @@ async function readGeminiSseResponse(options: {
 		if (pendingLine || tail) consumeLine(pendingLine + tail);
 		flushEvent();
 		if (!sawFrame) throw new GeminiMalformedResponseError("Gemini API returned an empty response");
+		const parsedUsage = parseUsageMetadataDetail(rawUsageMetadata);
 		return {
 			parts,
-			usage: parseUsageMetadata(rawUsageMetadata),
+			usage: parsedUsage.usage,
+			candidatesTokens: parsedUsage.candidatesTokens,
+			reasoningTokens: parsedUsage.reasoningTokens,
+			...(ttftMs !== undefined ? { ttftMs } : {}),
 			...(finishReason !== undefined ? { finishReason } : {}),
 			...(groundingMetadata !== undefined ? { groundingMetadata } : {}),
 		};
@@ -900,15 +962,25 @@ function validateGeminiBaseUrl(value: string, allowLoopback: boolean): string {
 	return url.origin;
 }
 
-function parseUsageMetadata(value: unknown): GeminiToolSessionUsage {
-	if (!isPlainObject(value)) return { inputTokens: 0, cachedTokens: 0, outputTokens: 0 };
+function parseUsageMetadataDetail(value: unknown): {
+	readonly usage: GeminiToolSessionUsage;
+	readonly candidatesTokens: number;
+	readonly reasoningTokens: number;
+} {
+	if (!isPlainObject(value)) {
+		return { usage: { inputTokens: 0, cachedTokens: 0, outputTokens: 0 }, candidatesTokens: 0, reasoningTokens: 0 };
+	}
 	const nonNegative = (field: unknown): number =>
 		typeof field === "number" && Number.isSafeInteger(field) && field >= 0 ? field : 0;
 	const inputTokens = nonNegative(value.promptTokenCount);
 	const cachedTokens = Math.min(inputTokens, nonNegative(value.cachedContentTokenCount));
 	const candidatesTokens = nonNegative(value.candidatesTokenCount);
-	const thoughtsTokens = nonNegative(value.thoughtsTokenCount);
-	return { inputTokens, cachedTokens, outputTokens: candidatesTokens + thoughtsTokens };
+	const reasoningTokens = nonNegative(value.thoughtsTokenCount);
+	return {
+		usage: { inputTokens, cachedTokens, outputTokens: candidatesTokens + reasoningTokens },
+		candidatesTokens,
+		reasoningTokens,
+	};
 }
 
 function extractFunctionCalls(parts: readonly GeminiPart[]): GeminiFunctionCall[] {
@@ -955,11 +1027,15 @@ async function generateGeminiContent(options: {
 	signal: AbortSignal;
 	retryOnBusy: boolean;
 	observability?: CloudRuntimeObservability;
+	parentAttemptId?: string;
 	compositionContext?: { readonly threadId: string; readonly turnId: string };
 }): Promise<GeminiApiResponse> {
 	const url = `${options.baseUrl}/v1beta/models/${encodeURIComponent(options.model)}:streamGenerateContent?alt=sse`;
 	const payload = JSON.stringify(options.body);
-	const observation = options.observability?.start("model_request");
+	const requestStartedAt = performance.now();
+	const observation = options.observability?.start("model_request", {
+		...(options.parentAttemptId ? { parentAttemptId: options.parentAttemptId } : {}),
+	});
 	let recorded = false;
 	const failObservation = (
 		errorCategory:
@@ -1121,6 +1197,7 @@ async function generateGeminiContent(options: {
 								reply,
 								maxBytes: MAX_GEMINI_RESPONSE_BYTES,
 								signal: requestSignal,
+								startedAt: requestStartedAt,
 								onVisibleText: composition.onVisibleText,
 							});
 							compositionOutcome = "succeeded";
@@ -1213,8 +1290,9 @@ async function generateGeminiContent(options: {
 				observation?.finish("succeeded", {
 					inputTokens: streamed.usage.inputTokens,
 					cachedInputTokens: streamed.usage.cachedTokens,
-					outputTokens: streamed.usage.outputTokens,
-					totalTokens: streamed.usage.inputTokens + streamed.usage.outputTokens,
+					outputTokens: streamed.candidatesTokens,
+					reasoningOutputTokens: streamed.reasoningTokens,
+					totalTokens: streamed.usage.inputTokens + streamed.candidatesTokens + streamed.reasoningTokens,
 				});
 				return streamed;
 			}
@@ -1249,17 +1327,20 @@ async function generateGeminiContent(options: {
 			const finishReason = first && typeof first.finishReason === "string" ? first.finishReason : undefined;
 			const groundingMetadata =
 				first && isPlainObject(first.groundingMetadata) ? first.groundingMetadata : undefined;
-			const usage = parseUsageMetadata(parsed.usageMetadata);
+			const parsedUsage = parseUsageMetadataDetail(parsed.usageMetadata);
 			recorded = true;
 			observation?.finish("succeeded", {
-				inputTokens: usage.inputTokens,
-				cachedInputTokens: usage.cachedTokens,
-				outputTokens: usage.outputTokens,
-				totalTokens: usage.inputTokens + usage.outputTokens,
+				inputTokens: parsedUsage.usage.inputTokens,
+				cachedInputTokens: parsedUsage.usage.cachedTokens,
+				outputTokens: parsedUsage.candidatesTokens,
+				reasoningOutputTokens: parsedUsage.reasoningTokens,
+				totalTokens: parsedUsage.usage.inputTokens + parsedUsage.candidatesTokens + parsedUsage.reasoningTokens,
 			});
 			return {
 				parts,
-				usage,
+				usage: parsedUsage.usage,
+				candidatesTokens: parsedUsage.candidatesTokens,
+				reasoningTokens: parsedUsage.reasoningTokens,
 				...(finishReason !== undefined ? { finishReason } : {}),
 				...(groundingMetadata !== undefined ? { groundingMetadata } : {}),
 			};
@@ -1369,6 +1450,9 @@ export async function runCloudGeminiToolSession(options: {
 	fetch?: typeof fetch;
 	initialSpendMicrodollars: number;
 	monthlyCapCents: number | null;
+	meter?: GeminiRunMeter;
+	onSessionUsage?: (delta: GeminiToolSessionUsage) => void;
+	subagentId?: string;
 	onUsage?: (usage: GeminiToolSessionUsage, signal: AbortSignal) => Promise<GeminiUsageReceipt | undefined>;
 	beforeModelStart?: (signal: AbortSignal) => Promise<void>;
 	opening?: (signal: AbortSignal) => Promise<CloudCodexOpening>;
@@ -1396,38 +1480,19 @@ export async function runCloudGeminiToolSession(options: {
 	const fetcher = options.fetch ?? fetch;
 	const runWithSession = async (sessionSignal: AbortSignal): Promise<CloudCodexToolSessionResult> => {
 		const threadId = `gemini-${randomUUID()}`;
-		let monthSpendMicrodollars = options.initialSpendMicrodollars;
-		let monthlyCapCents = options.monthlyCapCents;
-		let capReached = false;
-		let lastCapCents = options.monthlyCapCents ?? 0;
-		let totalInputTokens = 0;
-		let totalCachedTokens = 0;
-		let totalOutputTokens = 0;
-		let localRunSpendMicrodollars = 0;
+		const meter = options.meter ?? new GeminiRunMeter(options.initialSpendMicrodollars, options.monthlyCapCents);
+		let usageVersion = 0;
 		let usageDirty = false;
 		let usageFlushQueue: Promise<boolean> = Promise.resolve(true);
 		const seenCallIds = new Set<string>();
 		let toolCalls = 0;
 		let fencedRequests = 0;
 
-		const assertWithinCap = (): void => {
-			if (capReached || (monthlyCapCents !== null && monthSpendMicrodollars >= monthlyCapCents * 10_000)) {
-				throw tagNativeRuntimeFailure(
-					new GeminiCapReachedError(monthlyCapCents ?? lastCapCents, monthSpendMicrodollars),
-					"native-tools",
-					"budget_exhausted",
-				);
-			}
-		};
-
 		const flushUsageNow = async (flushSignal?: AbortSignal): Promise<boolean> => {
 			if (!options.onUsage || !usageDirty) return true;
 			const onUsage = options.onUsage;
-			const snapshot: GeminiToolSessionUsage = {
-				inputTokens: totalInputTokens,
-				cachedTokens: totalCachedTokens,
-				outputTokens: totalOutputTokens,
-			};
+			const version = usageVersion;
+			const snapshot = meter.usage;
 			try {
 				const receipt = await withAbortScopes(
 					flushSignal ? [flushSignal] : [],
@@ -1435,17 +1500,8 @@ export async function runCloudGeminiToolSession(options: {
 					10_000,
 				);
 				if (!receipt) return false;
-				monthSpendMicrodollars = Math.max(monthSpendMicrodollars, receipt.monthSpendMicrodollars);
-				monthlyCapCents = receipt.monthlyCapCents;
-				if (receipt.monthlyCapCents !== null) lastCapCents = receipt.monthlyCapCents;
-				if (receipt.capReached) capReached = true;
-				if (
-					totalInputTokens === snapshot.inputTokens &&
-					totalCachedTokens === snapshot.cachedTokens &&
-					totalOutputTokens === snapshot.outputTokens
-				) {
-					usageDirty = false;
-				}
+				meter.confirm(receipt, snapshot);
+				if (usageVersion === version) usageDirty = false;
 				return true;
 			} catch {
 				return false;
@@ -1462,6 +1518,7 @@ export async function runCloudGeminiToolSession(options: {
 		};
 
 		const allocateCallId = (rawId: string | undefined, index: number): string => {
+			if (options.subagentId) return `sub-${options.subagentId}-${fencedRequests}-${index + 1}`;
 			if (rawId !== undefined && CALL_ID.test(rawId) && !seenCallIds.has(rawId)) {
 				seenCallIds.add(rawId);
 				return rawId;
@@ -1480,22 +1537,14 @@ export async function runCloudGeminiToolSession(options: {
 
 		const recordUsage = async (usage: GeminiToolSessionUsage): Promise<void> => {
 			if (usage.inputTokens === 0 && usage.cachedTokens === 0 && usage.outputTokens === 0) return;
-			totalInputTokens += usage.inputTokens;
-			totalCachedTokens += usage.cachedTokens;
-			totalOutputTokens += usage.outputTokens;
-			const nextRunSpend = geminiNeonSpendMicrodollars({
-				inputTokens: totalInputTokens,
-				cachedTokens: totalCachedTokens,
-				outputTokens: totalOutputTokens,
-			});
-			const delta = Math.max(0, nextRunSpend - localRunSpendMicrodollars);
-			localRunSpendMicrodollars = Math.max(localRunSpendMicrodollars, nextRunSpend);
-			monthSpendMicrodollars += delta;
+			meter.add(usage);
+			options.onSessionUsage?.(usage);
+			usageVersion++;
 			usageDirty = true;
 			await flushUsage(sessionSignal);
 		};
 
-		assertWithinCap();
+		meter.assertWithinCap();
 		await options.beforeModelStart?.(sessionSignal);
 		const opened: CloudCodexOpening = options.opening
 			? await options.opening(sessionSignal)
@@ -1509,20 +1558,22 @@ export async function runCloudGeminiToolSession(options: {
 			? rawInstructions
 			: [CLOUD_TOOL_RESULT_INSTRUCTIONS, rawInstructions].filter(Boolean).join("\n\n");
 		const systemText = redactCloudWebhookSecrets(
-			[baseInstructions, CLOUD_GEMINI_SEARCH_CITATION_INSTRUCTIONS].filter(Boolean).join("\n\n"),
+			[baseInstructions, ...(options.subagentId ? [] : [CLOUD_GEMINI_SEARCH_CITATION_INSTRUCTIONS])]
+				.filter(Boolean)
+				.join("\n\n"),
 		);
 		const initialPrompt = redactCloudWebhookSecrets(opened.prompt);
 		const declarations = geminiFunctionDeclarations(options.boundary.specification);
 		const tools: Record<string, unknown>[] = [
 			...(declarations.length > 0 ? [{ functionDeclarations: declarations }] : []),
-			{ google_search: {} },
+			...(options.subagentId ? [] : [{ google_search: {} }]),
 		];
 		const reviewDeclarations = geminiFunctionDeclarations(CLOUD_ACTION_REVIEW_SPECIFICATION);
 
 		if (options.reviewer) {
 			options.reviewer.attach({
 				review: async (input, reviewSignal) => {
-					assertWithinCap();
+					meter.assertWithinCap();
 					const reviewModel = GEMINI_REVIEW_MODEL.test(input.model) ? input.model : options.model;
 					const reviewEffort = (CLOUD_RUNTIME_GEMINI_EFFORTS as readonly string[]).includes(input.effort)
 						? input.effort
@@ -1562,6 +1613,13 @@ export async function runCloudGeminiToolSession(options: {
 			});
 		}
 
+		const turnSpan = options.observability?.start("model_turn");
+		let turnSucceeded = false;
+		let turnInputTokens = 0;
+		let turnCachedTokens = 0;
+		let turnCandidatesTokens = 0;
+		let turnReasoningTokens = 0;
+		let firstTtftMs: number | undefined;
 		try {
 			const history: GeminiHistoryItem[] = [
 				{
@@ -1586,11 +1644,11 @@ export async function runCloudGeminiToolSession(options: {
 
 			while (true) {
 				sessionSignal.throwIfAborted();
-				assertWithinCap();
+				meter.assertWithinCap();
 				const effectiveMaxTurns =
 					explicitMaxTurns !== undefined
 						? explicitMaxTurns
-						: options.timeoutMs === undefined && monthlyCapCents === null
+						: options.timeoutMs === undefined && meter.monthlyCapCents === null
 							? MAX_GEMINI_TURNS
 							: null;
 				if (effectiveMaxTurns !== null && !isCorrectionTurn && countedTurns >= effectiveMaxTurns)
@@ -1624,6 +1682,7 @@ export async function runCloudGeminiToolSession(options: {
 					{ requestId: frame.requestId, threadId, turnId, model: options.model },
 					sessionSignal,
 				);
+				meter.assertWithinCap();
 				const response = await generateGeminiContent({
 					baseUrl,
 					model: options.model,
@@ -1632,6 +1691,7 @@ export async function runCloudGeminiToolSession(options: {
 					signal: sessionSignal,
 					retryOnBusy: true,
 					observability: options.observability,
+					...(turnSpan ? { parentAttemptId: turnSpan.attemptId } : {}),
 					compositionContext: { threadId, turnId },
 					body: {
 						...(systemText ? { systemInstruction: { parts: [{ text: systemText }] } } : {}),
@@ -1643,10 +1703,20 @@ export async function runCloudGeminiToolSession(options: {
 						},
 					},
 				});
+				turnInputTokens += response.usage.inputTokens;
+				turnCachedTokens += response.usage.cachedTokens;
+				turnCandidatesTokens += response.candidatesTokens;
+				turnReasoningTokens += response.reasoningTokens;
+				if (firstTtftMs === undefined && response.ttftMs !== undefined) firstTtftMs = response.ttftMs;
 				const visibleText = extractVisibleText(response.parts);
 				if (visibleText) options.boundary.runLog?.agentText(visibleText);
 				if (response.groundingMetadata !== undefined) {
 					sawGrounding = true;
+					options.observability
+						?.start("web_search", {
+							...(turnSpan?.attemptId ? { parentAttemptId: turnSpan.attemptId } : {}),
+						})
+						.finish("succeeded");
 				}
 
 				const functionCalls = extractFunctionCalls(response.parts);
@@ -1801,6 +1871,11 @@ export async function runCloudGeminiToolSession(options: {
 					const correction = await options.turnCorrection(sessionSignal);
 					if (correction) {
 						correctionSent = true;
+						options.observability
+							?.start("turn_correction", {
+								...(turnSpan?.attemptId ? { parentAttemptId: turnSpan.attemptId } : {}),
+							})
+							.finish("succeeded");
 						if (response.parts.length === 0) {
 							history.push({
 								role: "model",
@@ -1829,13 +1904,22 @@ export async function runCloudGeminiToolSession(options: {
 			}
 
 			await options.closing?.(sessionSignal);
+			turnSucceeded = true;
 			return {
 				providerSessionId: `gemini:${options.model}:${threadId}`,
 				toolCalls,
 				codexVersion: options.model,
 				fencedRequests,
+				...(firstTtftMs !== undefined ? { ttftMs: firstTtftMs } : {}),
 			};
 		} finally {
+			turnSpan?.finish(sessionSignal.aborted ? "cancelled" : turnSucceeded ? "succeeded" : "failed", {
+				inputTokens: turnInputTokens,
+				cachedInputTokens: turnCachedTokens,
+				outputTokens: turnCandidatesTokens,
+				reasoningOutputTokens: turnReasoningTokens,
+				totalTokens: turnInputTokens + turnCandidatesTokens + turnReasoningTokens,
+			});
 			options.reviewer?.attach(undefined);
 			// WHY: qorpera_record_gemini_run_usage requires an active lease, so if this attempt was cut off and superseded
 			// before its final response flushed, this retry is refused and logged rather than blocking teardown.

@@ -33,6 +33,7 @@ import {
 	type SurfaceAutomationSummary,
 	type SurfaceChangeUnit,
 	type SurfaceCombineTracksResult,
+	type SurfaceDiscardCategory,
 	type SurfaceExplorationSet,
 	type SurfaceHistoryDirection,
 	type SurfaceImageRef,
@@ -43,6 +44,7 @@ import {
 	type SurfaceSession,
 	type SurfaceSessionArtifact,
 	type SurfaceSessionImages,
+	type SurfaceSteerMode,
 	type SurfaceSummary,
 	type SurfaceUnseenNote,
 	type SurfaceWorkspace,
@@ -5084,7 +5086,7 @@ export class SurfacesStore {
 			return created;
 		} catch (error) {
 			if (this.#options.signal.aborted) return undefined;
-			if (isMissingSurfaceRpcError(error) && targetSurface) return createLocal();
+			if (this.isLocalInteractive && targetSurface && isMissingSurfaceRpcError(error)) return createLocal();
 			this.store.set({
 				error: isMissingSurfaceRpcError(error) ? this.#options.unavailableMessage : describe(error),
 			});
@@ -5302,7 +5304,20 @@ export class SurfacesStore {
 		return this.state.drawer?.sessionId === sessionId;
 	}
 
+	#approvalBlocked(sessionId: string): boolean {
+		const block = this.session(sessionId)?.approvalBlock;
+		if (!block) return false;
+		this.store.set({
+			error:
+				block === "mission"
+					? t("Approve this work in Mission Control.")
+					: t("Finish verification before approving this work."),
+		});
+		return true;
+	}
+
 	async approveChange(sessionId: string, changeId: string): Promise<ApprovalOutcome | undefined> {
+		if (this.#approvalBlocked(sessionId)) return undefined;
 		const found = this.#sessionAt(sessionId);
 		if (this.isLocalInteractive && found && isLocalSurfaceId(found.workspace.surface.id)) {
 			const drawerOpen = this.drawerOpenOn(sessionId);
@@ -5365,6 +5380,7 @@ export class SurfacesStore {
 		sessionId: string,
 		options: { readonly offerUndo?: boolean; readonly review?: SurfaceSession } = {},
 	): Promise<boolean> {
+		if (this.#approvalBlocked(sessionId)) return false;
 		const offerUndo = options.offerUndo !== false;
 		const before = this.session(sessionId);
 		const found = this.#sessionAt(sessionId);
@@ -5424,7 +5440,11 @@ export class SurfacesStore {
 		return true;
 	}
 
-	async discardChange(sessionId: string, changeId: string): Promise<boolean> {
+	async discardChange(
+		sessionId: string,
+		changeId: string,
+		options?: { readonly reason?: string | null; readonly category?: SurfaceDiscardCategory | null },
+	): Promise<boolean> {
 		const found = this.#sessionAt(sessionId);
 		if (!found) return false;
 		if (this.isLocalInteractive && isLocalSurfaceId(found.workspace.surface.id)) {
@@ -5479,7 +5499,11 @@ export class SurfacesStore {
 			this.#applySession(updated, outcome);
 			return true;
 		}
-		const updated = await this.#run(`change:${changeId}`, (client) => client.discardSurfaceChange(changeId));
+		const updated = await this.#run(`change:${changeId}`, (client) =>
+			options?.reason || options?.category
+				? client.discardSurfaceChange(changeId, undefined, options)
+				: client.discardSurfaceChange(changeId),
+		);
 		if (!updated) return false;
 		const openCount = countOpenSurfaceChanges(updated.changes);
 		const hasMerged = updated.changes.some((change) => change.status === "merged");
@@ -5506,7 +5530,10 @@ export class SurfacesStore {
 		return true;
 	}
 
-	async discardExploration(exploration: SurfaceExplorationSet): Promise<boolean> {
+	async discardExploration(
+		exploration: SurfaceExplorationSet,
+		options?: { readonly reason?: string | null; readonly category?: SurfaceDiscardCategory | null },
+	): Promise<boolean> {
 		if (this.state.insteadOf?.explorationId === exploration.id) this.store.set({ insteadOf: undefined });
 		if (this.isLocalInteractive && isLocalSurfaceId(exploration.surfaceId)) {
 			const workspace = this.workspace(exploration.surfaceId);
@@ -5550,13 +5577,17 @@ export class SurfacesStore {
 		}
 		if (this.#options.client?.discardExploration && !isLocalSurfaceId(exploration.surfaceId)) {
 			const result = await this.#run(`exploration:discard:${exploration.id}`, async (client) => {
-				await client.discardExploration!(exploration.id);
+				if (options?.reason || options?.category) {
+					await client.discardExploration!(exploration.id, undefined, options);
+				} else {
+					await client.discardExploration!(exploration.id);
+				}
 				return true;
 			});
 			if (!result) return false;
 		} else {
 			for (const variantId of exploration.variantSessionIds) {
-				if (!(await this.discardSession(variantId))) return false;
+				if (!(await this.discardSession(variantId, options))) return false;
 			}
 		}
 		const drawer = this.state.drawer;
@@ -5572,7 +5603,10 @@ export class SurfacesStore {
 		return true;
 	}
 
-	async discardSession(sessionId: string): Promise<boolean> {
+	async discardSession(
+		sessionId: string,
+		options?: { readonly reason?: string | null; readonly category?: SurfaceDiscardCategory | null },
+	): Promise<boolean> {
 		const session = this.session(sessionId);
 		if (!session) return false;
 		if (this.isLocalInteractive && isLocalSurfaceId(session.surfaceId)) {
@@ -5594,7 +5628,9 @@ export class SurfacesStore {
 			return true;
 		}
 		const closed = await this.#run(`discard-session:${sessionId}`, (client) =>
-			client.discardSurfaceSession(sessionId),
+			options?.reason || options?.category
+				? client.discardSurfaceSession(sessionId, undefined, options)
+				: client.discardSurfaceSession(sessionId),
 		);
 		if (!closed) return false;
 		if (this.drawerOpenOn(sessionId)) this.store.set({ drawer: undefined });
@@ -5823,6 +5859,7 @@ export class SurfacesStore {
 		files: readonly File[] = [],
 		changeId?: string,
 		keepOpen = true,
+		mode?: SurfaceSteerMode,
 	): Promise<boolean> {
 		const message = text.trim();
 		if (!message || this.state.busy[`reply:${sessionId}`]) return false;
@@ -5884,11 +5921,21 @@ export class SurfacesStore {
 			const surfaceId = existing?.surfaceId;
 			if (files.length && !surfaceId) throw new Error(t("This session is not available."));
 			const attached = surfaceId ? await this.#uploadImages(client, surfaceId, files) : undefined;
-			return targetChangeId || !keepOpen
-				? client.replySurfaceSession(sessionId, message, keepOpen, attached, targetChangeId)
-				: attached
-					? client.replySurfaceSession(sessionId, message, true, attached)
-					: client.replySurfaceSession(sessionId, message);
+			return mode
+				? client.replySurfaceSession(
+						sessionId,
+						message,
+						keepOpen,
+						attached,
+						targetChangeId ?? null,
+						undefined,
+						mode,
+					)
+				: targetChangeId || !keepOpen
+					? client.replySurfaceSession(sessionId, message, keepOpen, attached, targetChangeId)
+					: attached
+						? client.replySurfaceSession(sessionId, message, true, attached)
+						: client.replySurfaceSession(sessionId, message);
 		});
 		if (!updated) {
 			this.store.set((state) => ({ notes: state.notes.filter((item) => item.id !== note.id) }));
@@ -6113,7 +6160,11 @@ export class SurfacesStore {
 		return true;
 	}
 
-	async discardOptionGroup(sessionId: string, optionGroupKey: string): Promise<boolean> {
+	async discardOptionGroup(
+		sessionId: string,
+		optionGroupKey: string,
+		options?: { readonly reason?: string | null; readonly category?: SurfaceDiscardCategory | null },
+	): Promise<boolean> {
 		const found = this.#sessionAt(sessionId);
 		if (!found) return false;
 		const pickKey = optionGroupId(sessionId, optionGroupKey);
@@ -6183,7 +6234,9 @@ export class SurfacesStore {
 				.map((change) => change.id),
 		);
 		const updated = await this.#run(`option-group:${pickKey}`, (client) =>
-			client.discardSurfaceOptionGroup(sessionId, optionGroupKey),
+			options?.reason || options?.category
+				? client.discardSurfaceOptionGroup(sessionId, optionGroupKey, undefined, options)
+				: client.discardSurfaceOptionGroup(sessionId, optionGroupKey),
 		);
 		if (!updated) return false;
 		clearPick();
@@ -6715,6 +6768,7 @@ export class SurfacesStore {
 	}
 
 	async shipTrack(sessionId: string, publish = false): Promise<SurfaceSession | undefined> {
+		if (this.#approvalBlocked(sessionId)) return undefined;
 		const existing = this.session(sessionId);
 		const updated = await this.#run(`ship-track:${sessionId}`, async (client) => {
 			if (!client.shipSurfaceTrack) throw new Error(this.#options.unavailableMessage);
@@ -6746,7 +6800,8 @@ export class SurfacesStore {
 		land = false,
 	): Promise<SurfaceCombineTracksResult | undefined> {
 		const ids = [...new Set(sessionIds.filter(Boolean))];
-		if (ids.length < 2 || isLocalSurfaceId(surfaceId)) return undefined;
+		if (ids.length < 2 || isLocalSurfaceId(surfaceId) || (land && ids.some((id) => this.#approvalBlocked(id))))
+			return undefined;
 		const result = await this.#run(`combine-tracks:${surfaceId}`, async (client) => {
 			if (!client.combineSurfaceTracks) throw new Error(this.#options.unavailableMessage);
 			return await client.combineSurfaceTracks(surfaceId, ids, land);
@@ -7119,11 +7174,16 @@ export class SurfacesStore {
 		});
 	}
 
+	layerApprovalBlock(surfaceId: string): SurfaceSession["approvalBlock"] {
+		return this.layers(surfaceId).find(({ on, session }) => on && session.approvalBlock)?.session.approvalBlock;
+	}
+
 	layerSelection(surfaceId: string) {
 		return this.layers(surfaceId)
 			.filter((layer) => layer.on)
 			.map(({ session }) => ({
 				id: session.id,
+				approvalBlock: session.approvalBlock ?? null,
 				changes: session.changes
 					.filter((change) => change.status === "staged")
 					.map(({ id, headSha, parentSha }) => ({ id, headSha, parentSha })),
@@ -7160,6 +7220,7 @@ export class SurfacesStore {
 		if (!surface || (running && running.step !== "done" && running.step !== "failed")) return false;
 		const selected = this.layerSelection(surfaceId);
 		const sessionIds = selected.map((session) => session.id);
+		if (sessionIds.some((sessionId) => this.#approvalBlocked(sessionId))) return false;
 		if (surface.publishStatus === "publishing" || this.isSurfaceMerging(surfaceId)) return false;
 		if (sessionIds.length === 0 && !surface.hasUnpublishedChanges && surface.unpublishedChangeCount === 0)
 			return false;

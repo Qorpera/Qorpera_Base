@@ -93,3 +93,4 @@
 - Added provider-neutral cloud execution identity, capability, budget, and JSON value contracts.
 - Shared the portable company-computer layout validation and legacy screen/profile adoption mapper between provider preparation and the headless runtime, without filesystem or desktop dependencies.
 - Added retained-workbench receipts and boot-configuration packets binding the original adoption, planned boot intent, shutdown bytes and resumed boot observation. Shared confidential material validation preserves the original configuration format. New receipts describe current directory custody without asserting that mutable files still match their copied inventory.
+- Added mission tasks, board notes, review tokens, swarm diagnostics and session approval restrictions. Coding contracts now include Gemini. The RPC catalog includes the six swarm migrations from `20260930980000` through `20260930985000`.

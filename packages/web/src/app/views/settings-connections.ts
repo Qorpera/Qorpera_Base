@@ -14,6 +14,7 @@ import {
 	type WebAccountLogin,
 	type WebClaudeLogin,
 	type WebClaudeLogins,
+	type WebClaudeParallelCap,
 	type WebClaudeResetEntry,
 	type WebClaudeResetKind,
 	type WebClaudeUsage,
@@ -44,6 +45,8 @@ export type ConnectionsClient = Pick<
 			| "listAccountLogins"
 			| "signOutEverywhere"
 			| "listClaudeLogins"
+			| "getClaudeParallelCap"
+			| "setClaudeParallelCap"
 			| "signOutClaude"
 			| "readClaude"
 			| "useClaude"
@@ -280,6 +283,8 @@ export class ConnectionsView {
 	#accountLogins = new Map<string, WebAccountLogin>();
 	#logins: readonly WebAccountLogin[] = [];
 	#claude: WebClaudeLogins | undefined;
+	#claudeParallelCap: WebClaudeParallelCap | undefined;
+	#claudeCapSaving = false;
 	#claudeLeaving: string | undefined;
 	#claudeReset: ClaudeResetUse | undefined;
 	readonly #accountWide: { companyName: string } | undefined;
@@ -571,9 +576,20 @@ export class ConnectionsView {
 							() => ({ ok: false as const }),
 						)
 					: undefined;
+			const claudeCapPromise =
+				this.#client.getClaudeParallelCap && !this.#accountWide
+					? this.#client.getClaudeParallelCap(signal).then(
+							(value) => ({ ok: true as const, value }),
+							() => ({ ok: false as const }),
+						)
+					: undefined;
 			const observed = await connectionsPromise;
 			if (signal.aborted) return;
-			const [accountResult, claudeResult] = await Promise.all([accountPromise, claudePromise]);
+			const [accountResult, claudeResult, claudeCapResult] = await Promise.all([
+				accountPromise,
+				claudePromise,
+				claudeCapPromise,
+			]);
 			if (signal.aborted) return;
 			const latest = new Map<string, WebMemberConnection>();
 			for (const connection of observed.connections) {
@@ -596,6 +612,9 @@ export class ConnectionsView {
 			if (claudeResult?.ok) {
 				this.#claude = claudeResult.value;
 				this.#reconcileClaudeReset();
+			}
+			if (claudeCapResult?.ok) {
+				this.#claudeParallelCap = claudeCapResult.value;
 			}
 			this.#connections = connections;
 			this.#error = undefined;
@@ -1031,6 +1050,68 @@ export class ConnectionsView {
 		const entries = rawEntries.filter((entry) => entry.left > 0);
 		return this.#claudeResetRows(login, entries, limited);
 	}
+	async #setClaudeParallelCap(cap: number | null): Promise<void> {
+		if (!this.#client.setClaudeParallelCap || this.#claudeCapSaving || this.#lifetime.signal.aborted) return;
+		this.#claudeCapSaving = true;
+		this.#error = undefined;
+		this.#draw();
+		try {
+			this.#claudeParallelCap = await this.#client.setClaudeParallelCap(cap, this.#lifetime.signal);
+		} catch {
+			if (!this.#lifetime.signal.aborted)
+				this.#error = t("Parallel Claude session limit could not be saved. Try again.");
+		} finally {
+			this.#claudeCapSaving = false;
+			if (!this.#lifetime.signal.aborted) this.#draw();
+		}
+	}
+	#claudeParallelCapControl(login: WebClaudeLogin, logins: readonly WebClaudeLogin[]): HTMLElement | null {
+		const cap = this.#claudeParallelCap;
+		if (!cap || !this.#client.setClaudeParallelCap) return null;
+		const primary = logins.find((item) => item.inUse) ?? logins[0];
+		if (primary?.loginId !== login.loginId) return null;
+		const presets = [1, 2, 4, 8, 12, 16, 24, 32, 48, 64].filter((n) => n >= cap.minCap && n <= cap.maxCap);
+		const values = [...new Set([...presets, cap.globalDefaultCap, cap.effectiveCap])].sort((a, b) => a - b);
+		const select = h(
+			"select",
+			{
+				class: "settings-select",
+				"aria-label": t("Parallel Claude sessions"),
+				disabled: this.#claudeCapSaving || Boolean(this.#working),
+				dataset: { focusKey: "claude-parallel-cap" },
+				onchange: (event: Event) => {
+					const raw = Number((event.target as HTMLSelectElement).value);
+					if (!Number.isSafeInteger(raw) || raw < cap.minCap || raw > cap.maxCap) return;
+					void this.#setClaudeParallelCap(raw === cap.globalDefaultCap ? null : raw);
+				},
+			},
+			...values.map((n) =>
+				h(
+					"option",
+					{ value: String(n), selected: n === cap.effectiveCap },
+					n === cap.globalDefaultCap ? t("{count} (default)", { count: n }) : String(n),
+				),
+			),
+		);
+		return h(
+			"div",
+			{ class: "connection-away" },
+			h(
+				"div",
+				{ class: "settings-copy" },
+				h("strong", null, t("Parallel Claude sessions")),
+				h(
+					"small",
+					null,
+					t("{active} active now · up to {cap} concurrent Claude Code runs", {
+						active: cap.activeCount,
+						cap: cap.effectiveCap,
+					}),
+				),
+			),
+			select,
+		);
+	}
 	#claudeCard(login: WebClaudeLogin): HTMLElement {
 		const logins = this.#claude?.logins ?? [];
 		const several = logins.length > 1;
@@ -1111,6 +1192,7 @@ export class ConnectionsView {
 			),
 			h("div", { class: "connection-actions" }, use, signOut),
 			...(this.#claudeReadable() || login.usage ? this.#claudeUsage(login, using) : []),
+			this.#claudeParallelCapControl(login, logins),
 			leave,
 		);
 	}

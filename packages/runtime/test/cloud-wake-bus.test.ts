@@ -623,6 +623,26 @@ describe("worker dispatch and completion envelopes", () => {
 		expect(parsed.policy.maxPublicSends).toBe(0);
 		expect(Object.isFrozen(parsed.payload.dispatch)).toBe(true);
 	});
+	it("checks an optional worker delegation grant against its depth, scope and assignment", () => {
+		const { identity, wake } = workerWakeFixture("worker-dispatch");
+		const delegation = { depth: 0, parentWorkerId: null, allowed: true };
+		const payload = { ...wake.payload, access: "write", delegation };
+		expect(parseCloudWakeEnvelope({ ...wake, payload }, identity).payload.delegation).toEqual(delegation);
+		const child = { ...delegation, depth: 1, parentWorkerId: randomUUID() };
+		expect(
+			parseCloudWakeEnvelope({ ...wake, payload: { ...payload, delegation: child } }, identity).payload.delegation,
+		).toEqual(child);
+		for (const invalid of [
+			{ access: "read" },
+			{ harness: "claude-code" },
+			{ delegation: { ...child, depth: 2 } },
+			{ delegation: { ...child, depth: -1 } },
+			{ delegation: { ...child, parentWorkerId: wake.source.id } },
+			{ delegation: { ...delegation, depth: 1 } },
+			{ delegation: { ...child, allowed: "true" } },
+		])
+			expect(() => parseCloudWakeEnvelope({ ...wake, payload: { ...payload, ...invalid } }, identity)).toThrow();
+	});
 	it("admits a coding session turn: species coding with the executor's scope, up to 64 turns, read access", () => {
 		const { identity, wake } = workerWakeFixture("worker-dispatch");
 		const workerId = wake.source.id;
@@ -637,6 +657,15 @@ describe("worker dispatch and completion envelopes", () => {
 		};
 		const turn = { ...wake, payload: { ...wake.payload, species: "coding", coding } };
 		expect(parseCloudWakeEnvelope(turn, identity).payload.species).toBe("coding");
+		expect(
+			parseCloudWakeEnvelope(
+				{
+					...turn,
+					payload: { ...turn.payload, coding: { ...coding, harness: "gemini" } },
+				},
+				identity,
+			).payload.coding,
+		).toMatchObject({ harness: "gemini", sequence: 1 });
 		expect(() =>
 			parseCloudWakeEnvelope(
 				{ ...turn, source: { ...turn.source, occurrenceKey: `${turn.source.occurrenceKey}:codex` } },
@@ -729,7 +758,7 @@ describe("worker dispatch and completion envelopes", () => {
 		const claude = { ...wake, payload: { ...wake.payload, harness: "claude-code" } };
 		expect(parseCloudWakeEnvelope(claude, identity).payload.harness).toBe("claude-code");
 		// Codex is never named, nothing else is a plain worker's harness, and a coding turn's harness is in its scope.
-		for (const harness of ["codex", "claude", null, ""])
+		for (const harness of ["codex", "claude", "gemini", null, ""])
 			expect(() => parseCloudWakeEnvelope({ ...wake, payload: { ...wake.payload, harness } }, identity)).toThrow(
 				"Invalid worker dispatch wake",
 			);
