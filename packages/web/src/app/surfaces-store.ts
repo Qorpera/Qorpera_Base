@@ -967,7 +967,13 @@ export function unpublishedChanges(
 	state: Pick<SurfacesState, "workspaces" | "publishedChangeIds">,
 	surfaceId: string,
 ): UnpublishedChangeEntry[] {
-	const workspace = state.workspaces[surfaceId];
+	return pendingChanges(state.workspaces[surfaceId], state.publishedChangeIds);
+}
+
+function pendingChanges(
+	workspace: SurfaceWorkspace | undefined,
+	publishedChangeIds: SurfacesState["publishedChangeIds"],
+): UnpublishedChangeEntry[] {
 	if (!workspace) return [];
 	const seen = new Set<string>();
 	const items: UnpublishedChangeEntry[] = [];
@@ -977,12 +983,7 @@ export function unpublishedChanges(
 			? workspace.explorations.find((item) => item.id === session.explorationId)
 			: undefined;
 		for (const change of session.changes) {
-			if (
-				change.status !== "merged" ||
-				change.publishedAt ||
-				state.publishedChangeIds[change.id] ||
-				seen.has(change.id)
-			)
+			if (change.status !== "merged" || change.publishedAt || publishedChangeIds[change.id] || seen.has(change.id))
 				continue;
 			seen.add(change.id);
 			items.push({ change, session, ...(exploration ? { exploration } : {}) });
@@ -7180,7 +7181,9 @@ export class SurfacesStore {
 			)
 				return fail(changed);
 		}
-		const changeIds = new Set(selected.flatMap((session) => session.changes.map((change) => change.id)));
+		const staged = selected.flatMap((session) => session.changes);
+		const changeIds = new Set(staged.map((change) => change.id));
+		const confirmed = [...staged, ...unpublishedChanges(this.state, surfaceId).map(({ change }) => change)];
 		if (surface.autoPublish && selected.length && !(await this.setAutoPublish(surfaceId, false, { quiet: true })))
 			return fail(this.state.error);
 		for (const layer of selected) {
@@ -7209,14 +7212,17 @@ export class SurfacesStore {
 		put("review");
 		const [review] = await Promise.all([this.refreshWorkspace(surfaceId), this.refreshSurfaces()]);
 		if (!review || this.#options.signal.aborted) return fail(this.state.error);
-		const merged = new Set(
-			[...review.activeSessions, ...review.recentHistory].flatMap((session) =>
-				session.changes.filter((change) => change.status === "merged").map((change) => change.id),
-			),
+		const merged = new Map(
+			pendingChanges(review, this.state.publishedChangeIds).map(({ change }) => [change.id, change]),
 		);
 		const before = review.surface;
 		if (
-			[...changeIds].some((id) => !merged.has(id)) ||
+			merged.size !== confirmed.length ||
+			confirmed.some(({ id, headSha, parentSha }) => {
+				const landed = merged.get(id);
+				return !landed || landed.headSha !== headSha || landed.parentSha !== parentSha;
+			}) ||
+			(!staged.length && before.liveHeadSha !== surface.liveHeadSha) ||
 			!sameTarget(before) ||
 			(selected.length > 0 && before.autoPublish) ||
 			before.unpublishedChangeCount > surface.unpublishedChangeCount + changeIds.size ||

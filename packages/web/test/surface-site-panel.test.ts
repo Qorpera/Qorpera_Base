@@ -899,6 +899,54 @@ describe("the website site panel", () => {
 		done();
 	});
 
+	it("stops before shipping a version revised under the same change ID during Build", async () => {
+		const recentHistory: SurfaceSession[] = [];
+		const { press, text, client, done } = await sitePanel({
+			sessions: [layer(HERO, "Homepage", HERO_CHANGE)],
+			recentHistory,
+		});
+		const approve = vi.mocked(client.approveSessionAll);
+		const original = approve.getMockImplementation()!;
+		approve.mockImplementationOnce(async (id) => {
+			const merged = await original(id);
+			const revised = { ...merged, changes: [{ ...merged.changes[0]!, headSha: "revised" }] };
+			recentHistory[0] = revised;
+			return revised;
+		});
+		await press("publish");
+		await press("publish");
+		expect(approve).toHaveBeenCalledOnce();
+		expect(client.publishSurface).not.toHaveBeenCalled();
+		expect(text(".surface-site-note.is-problem")).toContain("Review them");
+		done();
+	});
+
+	it("detects a teammate replacing a merged change during Build even if the count stays the same", async () => {
+		const recentHistory = [layer(SUMMIT, "Price list", SUMMIT_CHANGE, "merged")];
+		const { press, text, client, done } = await sitePanel({
+			sessions: [layer(HERO, "Homepage", HERO_CHANGE)],
+			recentHistory,
+			shown: { hasUnpublishedChanges: true, unpublishedChangeCount: 1 },
+		});
+		const approve = vi.mocked(client.approveSessionAll);
+		const original = approve.getMockImplementation()!;
+		approve.mockImplementationOnce(async (id) => {
+			const merged = await original(id);
+			recentHistory[0] = layer(BADGES, "Shipping rates", "replacement", "merged");
+			return merged;
+		});
+		await press("publish");
+		await press("publish");
+		expect(approve).toHaveBeenCalledOnce();
+		expect(client.publishSurface).not.toHaveBeenCalled();
+		expect(text(".surface-site-note.is-problem")).toContain("Review them");
+		await press("publish");
+		await press("publish");
+		expect(client.publishSurface).toHaveBeenCalledOnce();
+		expect(approve).toHaveBeenCalledOnce();
+		done();
+	});
+
 	it("stops when review cannot verify the selected changes and lets the user retry the merged changes", async () => {
 		const { press, panel, text, client, done, current } = await sitePanel();
 		const read = vi.mocked(client.getSurfaceWorkspace);
