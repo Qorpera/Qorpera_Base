@@ -1,20 +1,20 @@
 diff --git a/codex-rs/Cargo.lock b/codex-rs/Cargo.lock
-index 9ff507f98..eac94faeb 100644
+index abceb939f..b6b7d0bb4 100644
 --- a/codex-rs/Cargo.lock
 +++ b/codex-rs/Cargo.lock
-@@ -3127,6 +3127,7 @@ dependencies = [
+@@ -3171,6 +3171,7 @@ dependencies = [
   "serde_json",
   "serial_test",
   "sha1 0.10.6",
 + "sha2 0.10.9",
   "shlex",
   "similar",
-  "tempfile",
+  "sys-locale",
 diff --git a/codex-rs/app-server-protocol/src/protocol/common.rs b/codex-rs/app-server-protocol/src/protocol/common.rs
-index 52ed76c60..00d9f7b40 100644
+index 32d49c030..d7deb61a6 100644
 --- a/codex-rs/app-server-protocol/src/protocol/common.rs
 +++ b/codex-rs/app-server-protocol/src/protocol/common.rs
-@@ -2096,6 +2096,8 @@ server_notification_definitions! {
+@@ -2167,6 +2167,8 @@ server_notification_definitions! {
      RawResponseItemCompleted => "rawResponseItem/completed" (v2::RawResponseItemCompletedNotification),
      /// This event is internal-only. Used by clients that need exact upstream usage.
      RawResponseCompleted => "rawResponse/completed" (v2::RawResponseCompletedNotification),
@@ -24,10 +24,10 @@ index 52ed76c60..00d9f7b40 100644
      /// EXPERIMENTAL - proposed plan streaming deltas for plan items.
      PlanDelta => "item/plan/delta" (v2::PlanDeltaNotification),
 diff --git a/codex-rs/app-server-protocol/src/protocol/v2/item.rs b/codex-rs/app-server-protocol/src/protocol/v2/item.rs
-index 932212343..2f232a5b5 100644
+index df059fb9d..d4d5d298a 100644
 --- a/codex-rs/app-server-protocol/src/protocol/v2/item.rs
 +++ b/codex-rs/app-server-protocol/src/protocol/v2/item.rs
-@@ -1565,6 +1565,17 @@ pub struct RawResponseItemCompletedNotification {
+@@ -1569,6 +1569,17 @@ pub struct RawResponseItemCompletedNotification {
      pub item: ResponseItem,
  }
  
@@ -45,7 +45,7 @@ index 932212343..2f232a5b5 100644
  // Item-specific progress notifications
  #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
  #[serde(rename_all = "camelCase")]
-@@ -1940,3 +1951,26 @@ pub struct ToolRequestUserInputAnswer {
+@@ -2053,3 +2064,26 @@ pub struct ToolRequestUserInputAnswer {
  pub struct ToolRequestUserInputResponse {
      pub answers: HashMap<String, ToolRequestUserInputAnswer>,
  }
@@ -73,10 +73,10 @@ index 932212343..2f232a5b5 100644
 +    }
 +}
 diff --git a/codex-rs/app-server/src/bespoke_event_handling.rs b/codex-rs/app-server/src/bespoke_event_handling.rs
-index 485f8e144..cefaa5682 100644
+index 5aed2c695..a54eb1a4f 100644
 --- a/codex-rs/app-server/src/bespoke_event_handling.rs
 +++ b/codex-rs/app-server/src/bespoke_event_handling.rs
-@@ -1242,6 +1242,19 @@ pub(crate) async fn apply_bespoke_event_handling(
+@@ -1230,6 +1230,19 @@ pub(crate) async fn apply_bespoke_event_handling(
              }
              outgoing.send_server_notification(notification).await;
          }
@@ -97,7 +97,7 @@ index 485f8e144..cefaa5682 100644
              let notification = RawResponseCompletedNotification {
                  thread_id: conversation_id.to_string(),
 diff --git a/codex-rs/app-server/src/notification_media.rs b/codex-rs/app-server/src/notification_media.rs
-index 1e3d3d91c..5a0815ec7 100644
+index 6c666e939..0d9f50314 100644
 --- a/codex-rs/app-server/src/notification_media.rs
 +++ b/codex-rs/app-server/src/notification_media.rs
 @@ -56,6 +56,8 @@ pub(crate) fn without_notification_media(notification: ServerNotification) -> Se
@@ -110,10 +110,10 @@ index 1e3d3d91c..5a0815ec7 100644
          | ServerNotification::ThreadStatusChanged(_)
          | ServerNotification::ThreadReadStateChanged(_)
 diff --git a/codex-rs/app-server/src/request_processors/initialize_processor.rs b/codex-rs/app-server/src/request_processors/initialize_processor.rs
-index f6b282e7e..651b0dd7b 100644
+index 566761f75..9c3bc6404 100644
 --- a/codex-rs/app-server/src/request_processors/initialize_processor.rs
 +++ b/codex-rs/app-server/src/request_processors/initialize_processor.rs
-@@ -211,7 +211,12 @@ impl InitializeRequestProcessor {
+@@ -208,7 +208,12 @@ impl InitializeRequestProcessor {
              }
          }
  
@@ -128,12 +128,12 @@ index f6b282e7e..651b0dd7b 100644
              user_agent,
              codex_home,
 diff --git a/codex-rs/codex-api/src/api_bridge.rs b/codex-rs/codex-api/src/api_bridge.rs
-index 4a65ddcd4..db119f871 100644
+index 344f71132..aa525ca1b 100644
 --- a/codex-rs/codex-api/src/api_bridge.rs
 +++ b/codex-rs/codex-api/src/api_bridge.rs
-@@ -266,6 +266,8 @@ fn map_api_error_details(err: ApiError) -> CodexErr {
-                                         | "organization_spend_limit_exceeded"
-                                         | "project_spend_limit_exceeded"
+@@ -272,6 +272,8 @@ fn map_api_error_details(err: ApiError) -> CodexErr {
+                                     "insufficient_quota"
+                                         | "credit_balance_exhausted"
                                          | "organization_usage_limit_exceeded"
 +                                        // Qorpera: a ChatGPT plan's usage limit.
 +                                        | "subscription_sharing_usage_limit_exceeded"
@@ -141,10 +141,10 @@ index 4a65ddcd4..db119f871 100644
                              )
                          {
 diff --git a/codex-rs/codex-api/src/api_bridge_tests.rs b/codex-rs/codex-api/src/api_bridge_tests.rs
-index 99bd0bc14..3c9723236 100644
+index 3cbdf860d..f4029bb3a 100644
 --- a/codex-rs/codex-api/src/api_bridge_tests.rs
 +++ b/codex-rs/codex-api/src/api_bridge_tests.rs
-@@ -655,6 +655,28 @@ fn map_api_error_preserves_optional_usage_limit_window() {
+@@ -906,6 +906,28 @@ fn map_api_error_preserves_optional_usage_limit_window() {
      }
  }
  
@@ -174,11 +174,11 @@ index 99bd0bc14..3c9723236 100644
  fn map_api_error_maps_usage_limit_limit_name_header() {
      let mut headers = HeaderMap::new();
 diff --git a/codex-rs/codex-api/src/sse/responses.rs b/codex-rs/codex-api/src/sse/responses.rs
-index eafc92dd6..77743b600 100644
+index e08893731..117448c01 100644
 --- a/codex-rs/codex-api/src/sse/responses.rs
 +++ b/codex-rs/codex-api/src/sse/responses.rs
-@@ -1250,6 +1250,20 @@ mod tests {
-         assert_matches!(events[0], Err(ApiError::QuotaExceeded));
+@@ -1291,6 +1291,20 @@ mod tests {
+         }
      }
  
 +    #[tokio::test]
@@ -199,37 +199,34 @@ index eafc92dd6..77743b600 100644
      async fn cyber_policy_error_is_fatal() {
          let raw_error = r#"{"type":"response.failed","sequence_number":3,"response":{"id":"resp_fatal_cyber","object":"response","created_at":1759771626,"status":"failed","background":false,"error":{"code":"cyber_policy","message":"This request was flagged for cyber policy."},"incomplete_details":null}}"#;
 diff --git a/codex-rs/codex-api/src/sse/responses_error.rs b/codex-rs/codex-api/src/sse/responses_error.rs
-index b16822c14..2852963cc 100644
+index 90b88bc0c..9dda64acf 100644
 --- a/codex-rs/codex-api/src/sse/responses_error.rs
 +++ b/codex-rs/codex-api/src/sse/responses_error.rs
-@@ -49,7 +49,9 @@ pub(super) fn parse_failed_response(response: Option<Value>) -> ApiError {
-             "insufficient_quota"
-             | "credit_balance_exhausted"
-             | "organization_spend_limit_exceeded"
--            | "project_spend_limit_exceeded",
-+            | "project_spend_limit_exceeded"
-+            // Qorpera: a ChatGPT plan's usage limit, which can end a response mid-stream.
-+            | "subscription_sharing_usage_limit_exceeded",
-         ) => ApiError::QuotaExceeded,
-         Some("usage_not_included") => ApiError::UsageNotIncluded,
-         Some("cyber_policy") => ApiError::CyberPolicy {
+@@ -71,6 +71,7 @@ pub(super) fn parse_failed_response(response: Option<Value>) -> ApiError {
+     };
+ 
+     match error.code.as_deref() {
++        Some("subscription_sharing_usage_limit_exceeded") => ApiError::QuotaExceeded,
+         Some("policy_capacity_unavailable") => ApiError::PolicyCapacityUnavailable {
+             retry_after: retry_after_header,
+         },
 diff --git a/codex-rs/core/Cargo.toml b/codex-rs/core/Cargo.toml
-index c485813d0..9ab49c408 100644
+index d16e4e4dd..fc513ecec 100644
 --- a/codex-rs/core/Cargo.toml
 +++ b/codex-rs/core/Cargo.toml
-@@ -111,6 +111,7 @@ rmcp = { workspace = true, default-features = false, features = [
- serde = { workspace = true, features = ["derive"] }
- serde_json = { workspace = true }
+@@ -122,6 +122,7 @@ serde_json = { workspace = true }
+ os_info = { workspace = true }
+ sys-locale = { workspace = true }
  sha1 = { workspace = true }
 +sha2 = { workspace = true }
  shlex = { workspace = true }
  similar = { workspace = true }
  tempfile = { workspace = true }
 diff --git a/codex-rs/core/src/client.rs b/codex-rs/core/src/client.rs
-index 5913d07c7..396ecfc18 100644
+index ad0e01f95..547bfcd9e 100644
 --- a/codex-rs/core/src/client.rs
 +++ b/codex-rs/core/src/client.rs
-@@ -1158,6 +1158,8 @@ impl ModelClient {
+@@ -1258,6 +1258,8 @@ impl ModelClient {
          }
      }
  
@@ -238,7 +235,7 @@ index 5913d07c7..396ecfc18 100644
      #[allow(clippy::too_many_arguments)]
      pub(crate) fn build_responses_request(
          &self,
-@@ -1169,7 +1171,71 @@ impl ModelClient {
+@@ -1269,7 +1271,71 @@ impl ModelClient {
          responses_metadata: &CodexResponsesMetadata,
          include_internal: bool,
      ) -> Result<ResponsesApiRequest> {
@@ -311,68 +308,48 @@ index 5913d07c7..396ecfc18 100644
          if !self.reasoning_effort_override_enabled(model_info) {
              // Unsupported models and disabled overrides must also accept saved history.
              // Filter only the request copy; persisted history remains unchanged.
-@@ -2029,15 +2095,18 @@ impl ResponsesHttpExecutor<'_> {
+@@ -2224,7 +2290,7 @@ impl ResponsesHttpExecutor<'_> {
                  )
                  .await;
  
 -            let mut request = self.client.build_responses_request(
--                prompt,
--                model_info,
--                effort.clone(),
--                summary,
--                service_tier.clone(),
--                responses_metadata,
--                include_internal,
++            let mut request = self.client.build_fenced_responses_request(
+                 prompt,
+                 model_info,
+                 sampling.reasoning_effort.clone(),
+@@ -2232,7 +2298,7 @@ impl ResponsesHttpExecutor<'_> {
+                 sampling.service_tier.clone(),
+                 responses_metadata,
+                 include_internal,
 -            )?;
-+            let mut request = self
-+                .client
-+                .build_fenced_responses_request(
-+                    prompt,
-+                    model_info,
-+                    effort.clone(),
-+                    summary,
-+                    service_tier.clone(),
-+                    responses_metadata,
-+                    include_internal,
-+                )
-+                .await?;
-             self.client.set_guardian_metadata(
-                 &mut request.client_metadata,
-                 responses_metadata.parent_response_id.as_deref(),
-@@ -2227,15 +2296,18 @@ impl ModelClientSession {
++            ).await?;
+             if self.client.uses_codex_backend(client_setup.auth.as_ref()) {
+                 request.request_country = responses_metadata.request_country.clone();
+             }
+@@ -2466,7 +2532,7 @@ impl ModelClientSession {
                  pending_retry,
              )
              .map_err(|error| self.client.state.provider.map_api_error(error))?;
 -            let mut request = self.client.build_responses_request(
--                prompt,
--                model_info,
--                effort.clone(),
--                summary,
--                service_tier.clone(),
--                responses_metadata,
--                include_internal,
++            let mut request = self.client.build_fenced_responses_request(
+                 prompt,
+                 model_info,
+                 sampling.reasoning_effort.clone(),
+@@ -2474,7 +2540,7 @@ impl ModelClientSession {
+                 sampling.service_tier.clone(),
+                 responses_metadata,
+                 include_internal,
 -            )?;
-+            let mut request = self
-+                .client
-+                .build_fenced_responses_request(
-+                    prompt,
-+                    model_info,
-+                    effort.clone(),
-+                    summary,
-+                    service_tier.clone(),
-+                    responses_metadata,
-+                    include_internal,
-+                )
-+                .await?;
-             if is_guardian_reviewer(&responses_headers) {
-                 request.service_tier = None;
++            ).await?;
+             if self.client.uses_codex_backend(client_setup.auth.as_ref()) {
+                 request.request_country = responses_metadata.request_country.clone();
              }
 diff --git a/codex-rs/core/src/client_common.rs b/codex-rs/core/src/client_common.rs
-index df995f71a..5c49b6118 100644
+index 90b894ce0..c895beb4e 100644
 --- a/codex-rs/core/src/client_common.rs
 +++ b/codex-rs/core/src/client_common.rs
-@@ -69,7 +69,7 @@ impl Prompt {
-     }
+@@ -86,7 +86,7 @@ pub(crate) fn provider_allows_service_tier(
+             .any(|tier| tier.id == service_tier)
  }
  
 -fn normalize_image_details(items: &mut [ResponseItem], model_info: &ModelInfo) {
@@ -381,7 +358,7 @@ index df995f71a..5c49b6118 100644
          match item {
              ResponseItem::Message { content, .. } => {
 diff --git a/codex-rs/core/src/lib.rs b/codex-rs/core/src/lib.rs
-index 12d65a0b7..e6b89da2e 100644
+index da72ae973..48a2a46ce 100644
 --- a/codex-rs/core/src/lib.rs
 +++ b/codex-rs/core/src/lib.rs
 @@ -10,6 +10,9 @@ mod apps;
@@ -2478,10 +2455,10 @@ index 000000000..e50482bbb
 +    }
 +}
 diff --git a/codex-rs/core/src/session/turn.rs b/codex-rs/core/src/session/turn.rs
-index 0d3da231c..71814d16b 100644
+index 9502dd26e..e9d736ffc 100644
 --- a/codex-rs/core/src/session/turn.rs
 +++ b/codex-rs/core/src/session/turn.rs
-@@ -2523,6 +2523,7 @@ pub(super) fn realtime_text_for_event(msg: &EventMsg) -> Option<RealtimeEventTex
+@@ -2900,6 +2900,7 @@ pub(super) fn realtime_text_for_event(msg: &EventMsg) -> Option<RealtimeEventTex
          | EventMsg::RawResponseItem(_)
          | EventMsg::PrivateSessionEvent(_)
          | EventMsg::RawResponseCompleted(_)
@@ -2489,57 +2466,55 @@ index 0d3da231c..71814d16b 100644
          | EventMsg::ItemStarted(_)
          | EventMsg::HookStarted(_)
          | EventMsg::HookCompleted(_)
-@@ -3062,6 +3063,10 @@ async fn try_run_sampling_request(
+@@ -3425,6 +3426,10 @@ async fn try_run_sampling_request(
+         plan_mode.then(|| PlanModeStreamState::new(unfinished_plan_id.clone()));
      let defer_streamed_turn_items_for_contributors =
          !sess.services.extensions.turn_item_contributors().is_empty();
-     let mut active_item_is_streaming_to_client = false;
 +    let mut public_message_composition =
 +        crate::qorpera_message_composition::PublicMessageComposition::new(
 +            std::env::var_os("QORPERA_NATIVE_RESULT_FENCE_SOCKET").is_some(),
 +        );
      let receiving_span = trace_span!("receiving_stream");
-     let outcome: CodexResult<SamplingRequestResult> = loop {
-         if response_completed && resampling.accepted_output.is_empty() {
-@@ -3199,6 +3204,10 @@ async fn try_run_sampling_request(
-                 }
+     // Sending the request starts the first item, even before the first stream event arrives.
+     let mut between_items = false;
+@@ -3599,6 +3604,10 @@ async fn try_run_sampling_request(
              }
-             ResponseEvent::OutputItemDone(mut item) => {
+             ResponseEvent::OutputItemDone(item) => {
+                 between_items = true;
 +                if let Some(event) = public_message_composition.done(&item) {
 +                    sess.send_event(&turn_context, EventMsg::QorperaMessageComposition(event))
 +                        .await;
 +                }
                  // Serving emits one final value immediately before this item's completion.
                  // After this handoff, the invocation/cell owns it independently of the stream.
-                 let assessment = pending_assessment
-@@ -3381,6 +3390,10 @@ async fn try_run_sampling_request(
-                 }
+                 let guardian_probe = pending_assessment
+@@ -3770,6 +3779,10 @@ async fn try_run_sampling_request(
              }
-             ResponseEvent::OutputItemAdded(mut item) => {
+             ResponseEvent::OutputItemAdded(item) => {
+                 between_items = false;
 +                if let Some(event) = public_message_composition.added(&item) {
 +                    sess.send_event(&turn_context, EventMsg::QorperaMessageComposition(event))
 +                        .await;
 +                }
-                 sess.assign_missing_response_item_id(&mut item);
                  sess.reserve_assistant_message_order(&turn_context, &item)
                      .await;
-@@ -3760,6 +3773,12 @@ async fn try_run_sampling_request(
+                 if !*draining_for_mailbox
+@@ -4159,6 +4172,10 @@ async fn try_run_sampling_request(
              }
          }
      };
-+    // Every normal, failed, closed or cancelled stream exits through here before
-+    // a retry can begin. Incomplete calls must never leave Writing active.
 +    for event in public_message_composition.finish() {
 +        sess.send_event(&turn_context, EventMsg::QorperaMessageComposition(event))
 +            .await;
 +    }
-     if cancellation_token.is_cancelled() && !response_completed && can_interrupt {
-         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-         if let Some(interrupt) = stream.interrupt.take() {
+     if interrupt_at_boundary {
+         SamplingInterrupt::unregister(&sess, &turn_context).await;
+     }
 diff --git a/codex-rs/core/src/tools/mod.rs b/codex-rs/core/src/tools/mod.rs
-index eebc88af8..af7ac1c37 100644
+index 6c285e05e..35f5c671b 100644
 --- a/codex-rs/core/src/tools/mod.rs
 +++ b/codex-rs/core/src/tools/mod.rs
-@@ -64,7 +64,7 @@ pub(crate) fn flat_tool_name(tool_name: &ToolName) -> Cow<'_, str> {
+@@ -79,7 +79,7 @@ pub(crate) fn flat_tool_name(tool_name: &ToolName) -> Cow<'_, str> {
  }
  
  pub(crate) fn requested_tool_mode(turn_context: &TurnContext, model_info: &ModelInfo) -> ToolMode {
@@ -2548,7 +2523,7 @@ index eebc88af8..af7ac1c37 100644
          if turn_context.config.features.enabled(Feature::CodeModeOnly) {
              ToolMode::CodeModeOnly
          } else if turn_context.config.features.enabled(Feature::CodeMode) {
-@@ -72,7 +72,11 @@ pub(crate) fn requested_tool_mode(turn_context: &TurnContext, model_info: &Model
+@@ -87,7 +87,11 @@ pub(crate) fn requested_tool_mode(turn_context: &TurnContext, model_info: &Model
          } else {
              ToolMode::Direct
          }
@@ -2562,13 +2537,13 @@ index eebc88af8..af7ac1c37 100644
  
  pub(crate) fn effective_tool_mode(turn_context: &TurnContext, model_info: &ModelInfo) -> ToolMode {
 diff --git a/codex-rs/core/src/tools/spec_plan.rs b/codex-rs/core/src/tools/spec_plan.rs
-index a5851263d..bbeaf4f17 100644
+index d76579902..ac27480cc 100644
 --- a/codex-rs/core/src/tools/spec_plan.rs
 +++ b/codex-rs/core/src/tools/spec_plan.rs
-@@ -1373,7 +1373,11 @@ fn add_core_utility_tools(context: &CoreToolPlanContext<'_>, registry: &mut Tool
-         );
-     }
- 
+@@ -1545,7 +1545,11 @@ fn add_core_utility_tools(
+     } else {
+         ToolExposure::DirectModelOnly
+     };
 -    if turn_context.config.experimental_request_user_input_enabled
 +    let native_helper_tools_allowed = crate::qorpera_result_fence::native_helper_tools_allowed(
 +        std::env::var_os("QORPERA_NATIVE_RESULT_FENCE_SOCKET").as_deref(),
@@ -2578,23 +2553,27 @@ index a5851263d..bbeaf4f17 100644
          && !turn_context.root_capabilities_restricted
          && context
              .model_info
-@@ -1401,7 +1405,8 @@ fn add_core_utility_tools(context: &CoreToolPlanContext<'_>, registry: &mut Tool
-         );
-     }
- 
--    if !turn_context.root_capabilities_restricted
-+    if native_helper_tools_allowed
-+        && !turn_context.root_capabilities_restricted
-         && (features.enabled(Feature::SendMessageToUserAsync)
-             || context
-                 .model_info
-@@ -1436,10 +1441,11 @@ fn add_core_utility_tools(context: &CoreToolPlanContext<'_>, registry: &mut Tool
+@@ -1582,7 +1586,7 @@ fn add_core_utility_tools(
+                 .any(|tool| tool == "send_message_to_user_async"));
+     let subagent_messages = features.subagent_async_messages_enabled
+         && turn_context.session_source.parent_thread_id().is_some();
+-    if root_messages || subagent_messages {
++    if native_helper_tools_allowed && (root_messages || subagent_messages) {
+         let exposure = match (
+             can_defer_user_messages,
+             features.async_messages_in_code_mode,
+@@ -1646,7 +1650,7 @@ fn add_core_utility_tools(
          .experimental_supported_tools
          .iter()
          .any(|tool| tool == "clock");
 -    if current_time_reminder_enabled || model_has_clock {
 +    if native_helper_tools_allowed && (current_time_reminder_enabled || model_has_clock) {
-         registry.add(CurrentTimeHandler);
+         let handler = CurrentTimeHandler;
+         let mode = effective_tool_mode(turn_context, context.model_info);
+         let exposure = if features.enabled(Feature::DeferCurrentTimeTool)
+@@ -1659,7 +1663,8 @@ fn add_core_utility_tools(
+         };
+         registry.add_with_exposure(handler, exposure);
      }
 -    if features.enabled(Feature::SleepTool)
 +    if native_helper_tools_allowed
@@ -2602,7 +2581,7 @@ index a5851263d..bbeaf4f17 100644
          && match turn_context.config.sleep_tool_mode {
              SleepToolMode::AlwaysOn => true,
              SleepToolMode::ModelDriven => {
-@@ -1474,7 +1480,11 @@ fn add_core_utility_tools(context: &CoreToolPlanContext<'_>, registry: &mut Tool
+@@ -1695,7 +1700,11 @@ fn add_core_utility_tools(
          ));
      }
  
@@ -2616,10 +2595,10 @@ index a5851263d..bbeaf4f17 100644
          registry.add(ApplyPatchHandler::new(include_environment_id));
      }
 diff --git a/codex-rs/protocol/src/protocol.rs b/codex-rs/protocol/src/protocol.rs
-index 8d4b3fe8b..8b19b1e01 100644
+index d650018dc..241aa873d 100644
 --- a/codex-rs/protocol/src/protocol.rs
 +++ b/codex-rs/protocol/src/protocol.rs
-@@ -1753,6 +1753,8 @@ pub enum EventMsg {
+@@ -1748,6 +1748,8 @@ pub enum EventMsg {
      #[schemars(skip)]
      #[ts(skip)]
      PrivateSessionEvent(PrivateSessionEvent),
@@ -2628,7 +2607,7 @@ index 8d4b3fe8b..8b19b1e01 100644
  
      ItemStarted(ItemStartedEvent),
      ItemCompleted(ItemCompletedEvent),
-@@ -2205,6 +2207,20 @@ pub struct RawResponseCompletedEvent {
+@@ -2226,6 +2228,20 @@ pub struct RawResponseCompletedEvent {
      pub usage_metadata: Option<crate::ResponseUsageMetadata>,
  }
  
@@ -2650,10 +2629,10 @@ index 8d4b3fe8b..8b19b1e01 100644
  pub struct ItemStartedEvent {
      pub thread_id: ThreadId,
 diff --git a/codex-rs/rollout-trace/src/protocol_event.rs b/codex-rs/rollout-trace/src/protocol_event.rs
-index 58481aacb..09bc57a60 100644
+index 9df39993c..985e0a12b 100644
 --- a/codex-rs/rollout-trace/src/protocol_event.rs
 +++ b/codex-rs/rollout-trace/src/protocol_event.rs
-@@ -438,6 +438,7 @@ pub(crate) fn tool_runtime_trace_event(event: &EventMsg) -> Option<ToolRuntimeTr
+@@ -426,6 +426,7 @@ pub(crate) fn tool_runtime_trace_event(event: &EventMsg) -> Option<ToolRuntimeTr
          | EventMsg::PrivateSessionEvent(_)
          | EventMsg::RawResponseItem(_)
          | EventMsg::RawResponseCompleted(_)
@@ -2661,7 +2640,7 @@ index 58481aacb..09bc57a60 100644
          | EventMsg::ItemStarted(_)
          | EventMsg::ItemCompleted(_)
          | EventMsg::HookStarted(_)
-@@ -520,6 +521,7 @@ pub(crate) fn wrapped_protocol_event_type(event: &EventMsg) -> Option<&'static s
+@@ -509,6 +510,7 @@ pub(crate) fn wrapped_protocol_event_type(event: &EventMsg) -> Option<&'static s
          | EventMsg::PrivateSessionEvent(_)
          | EventMsg::RawResponseItem(_)
          | EventMsg::RawResponseCompleted(_)
@@ -2670,22 +2649,22 @@ index 58481aacb..09bc57a60 100644
          | EventMsg::ItemCompleted(_)
          | EventMsg::HookStarted(_)
 diff --git a/codex-rs/rollout/src/policy.rs b/codex-rs/rollout/src/policy.rs
-index e62c42320..b4ca45924 100644
+index 0a8f45b32..c46f3f072 100644
 --- a/codex-rs/rollout/src/policy.rs
 +++ b/codex-rs/rollout/src/policy.rs
-@@ -187,6 +187,7 @@ fn persisted_event_msg(
+@@ -202,6 +202,7 @@ fn persisted_event_msg(
+         | EventMsg::AgentReasoningSectionBreak(_)
          | EventMsg::PrivateSessionEvent(_)
          | EventMsg::RawResponseItem(_)
-         | EventMsg::RawResponseCompleted(_)
 +        | EventMsg::QorperaMessageComposition(_)
          | EventMsg::SessionConfigured(_)
          | EventMsg::EnvironmentConnected(_)
          | EventMsg::EnvironmentDisconnected(_)
 diff --git a/codex-rs/tui/src/app/app_server_event_targets.rs b/codex-rs/tui/src/app/app_server_event_targets.rs
-index cc5d3d8fe..33e35323d 100644
+index 0316f1a96..b6f542e63 100644
 --- a/codex-rs/tui/src/app/app_server_event_targets.rs
 +++ b/codex-rs/tui/src/app/app_server_event_targets.rs
-@@ -103,6 +103,9 @@ pub(super) fn server_notification_thread_target(
+@@ -100,6 +100,9 @@ pub(super) fn server_notification_thread_target(
          ServerNotification::RawResponseItemCompleted(notification) => {
              Some(notification.thread_id.as_str())
          }
@@ -2696,10 +2675,10 @@ index cc5d3d8fe..33e35323d 100644
              Some(notification.thread_id.as_str())
          }
 diff --git a/codex-rs/tui/src/chatwidget/protocol.rs b/codex-rs/tui/src/chatwidget/protocol.rs
-index 3f1ea5a7c..0f6ba8997 100644
+index 6de1df22c..8952b6fe9 100644
 --- a/codex-rs/tui/src/chatwidget/protocol.rs
 +++ b/codex-rs/tui/src/chatwidget/protocol.rs
-@@ -406,6 +406,7 @@ impl ChatWidget {
+@@ -470,6 +470,7 @@ impl ChatWidget {
              | ServerNotification::ThreadAttachmentUpdated(_)
              | ServerNotification::RawResponseItemCompleted(_)
              | ServerNotification::RawResponseCompleted(_)

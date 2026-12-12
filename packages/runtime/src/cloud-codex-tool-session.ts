@@ -125,7 +125,7 @@ import {
 	type MemoryCompactUsage,
 } from "./memory-tree/compact.ts";
 
-export const CLOUD_CODEX_BOUNDARY_VERSION = "0.170.0";
+export const CLOUD_CODEX_BOUNDARY_VERSION = "0.177.3";
 const CLIENT_NAME = "qorpera_cloud_boundary";
 const DIRECT_TOOLS_CAPABILITY = "qorpera.native-direct-tools/v1";
 const MESSAGE_COMPOSITION_CAPABILITY = "qorpera.native-message-composition/v1";
