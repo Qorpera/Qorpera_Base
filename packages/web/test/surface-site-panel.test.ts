@@ -95,6 +95,7 @@ interface Setup {
 	readonly canWrite?: () => boolean;
 	readonly shownPreview?: () => string | undefined;
 	readonly shown?: Partial<SurfaceSummary>;
+	readonly repo?: Partial<CompanyCodeRepositorySummary>;
 	readonly world?: Partial<HostingWorld>;
 	readonly cloudflare?: { connected: () => Promise<boolean>; connect: (token: string) => Promise<void> };
 	readonly setAccess?: (siteId: string, change: SiteAccessChange) => Promise<unknown>;
@@ -129,6 +130,7 @@ async function sitePanel(setup: Setup = {}) {
 			boundSurfaceSlugs: ["website"],
 			createdAt: "2026-12-01T00:00:00Z",
 			updatedAt: "2026-12-01T00:00:00Z",
+			...setup.repo,
 		},
 	];
 	const client = fakeClient({
@@ -196,6 +198,10 @@ async function sitePanel(setup: Setup = {}) {
 				hasUnpublishedChanges: false,
 				...(current.publishTarget === "github_pr" ? { lastPublishPrNumber: 42 } : {}),
 			};
+			return current;
+		}),
+		connectSurfaceWebsite: vi.fn(async ({ previous, githubRepository, ...input }) => {
+			current = { ...previous, ...input, autoPublish: false };
 			return current;
 		}),
 		setSurfaceExternalHost: vi.fn(async (_id: string, input) => {
@@ -810,6 +816,49 @@ describe("reviewing website proposals", () => {
 describe("the website site panel", () => {
 	setLanguagePreference("en");
 
+	it("keeps app history, the website title, viewport and zoom in a dedicated header above the canvas", async () => {
+		const navigation = Object.assign(new EventTarget(), {
+			canGoBack: true,
+			canGoForward: false,
+			back: vi.fn(() => ({ finished: Promise.resolve() })),
+			forward: vi.fn(() => ({ finished: Promise.resolve() })),
+		});
+		vi.stubGlobal("navigation", navigation);
+		try {
+			const { view, store, settle, done } = await sitePanel();
+			const header = view.el.querySelector<HTMLElement>(".surface-stage > .surface-site-header")!;
+			expect(header.hidden).toBe(false);
+			expect(header.querySelector("h1")!.textContent).toBe("Website");
+			expect(view.el.querySelector<HTMLElement>(".surface-bar")!.hidden).toBe(true);
+			expect(header.querySelector(".surface-hide-panels")).toBeNull();
+			expect(header.querySelector<HTMLElement>(".surface-trial-label")!.hidden).toBe(true);
+			const button = (selector: string) => header.querySelector<HTMLButtonElement>(selector)!;
+			expect(button('[aria-label="Forward"]').disabled).toBe(true);
+			button('[aria-label="Back"]').click();
+			expect(navigation.back).toHaveBeenCalledOnce();
+			navigation.canGoBack = false;
+			navigation.canGoForward = true;
+			navigation.dispatchEvent(new Event("currententrychange"));
+			button('[aria-label="Forward"]').click();
+			expect(navigation.forward).toHaveBeenCalledOnce();
+			const zoom = store.state.websiteZoom;
+			button('[data-act="zoom-in"][data-zoom-target="website"]').click();
+			await settle();
+			expect(store.state.websiteZoom).toBeGreaterThan(zoom);
+			button('[data-device="mobile"]').click();
+			await settle();
+			expect(store.state.device).toBe("mobile");
+			expect(button('[data-act="phone-models"]').closest<HTMLElement>(".surface-phone-corner")!.hidden).toBe(false);
+			button('[data-device="desktop"]').click();
+			await settle();
+			expect(store.state.device).toBe("desktop");
+			expect(button('[data-device="desktop"]').getAttribute("aria-pressed")).toBe("true");
+			done();
+		} finally {
+			vi.unstubAllGlobals();
+		}
+	});
+
 	it("replaces the notch's address, Live / Preview and Publish with a capsule of layers", async () => {
 		const { view, store, client, panel, text, done } = await sitePanel();
 		expect(view.el.querySelector(".surface-notch .surface-pill-address, .surface-notch .surface-publish")).toBeNull();
@@ -1224,7 +1273,12 @@ describe("the website site panel", () => {
 			"Cloudflare deploys",
 		]);
 		await press("wizard-next");
-		expect(client.setSurfaceExternalHost).toHaveBeenCalledWith(SURFACE, {
+		expect(client.connectSurfaceWebsite).toHaveBeenCalledWith({
+			previous: expect.objectContaining({ repositoryKey: "thetaband/site" }),
+			repositoryKey: "thetaband/site",
+			repositorySubpath: null,
+			githubRepository: "thetaband/site",
+			defaultBranch: "main",
 			externalHostUrl: "https://thetaband.dk/SummerSale",
 			externalHostProvider: "cloudflare",
 			publishTarget: "github_pr",
@@ -1239,6 +1293,83 @@ describe("the website site panel", () => {
 			publishTarget: "qorpera_edge",
 		});
 		expect(panel().querySelector('[data-key="connect-host"]')).not.toBeNull();
+		done();
+	});
+
+	it("switches the source and hosting together and keeps a failed connection inside the guide", async () => {
+		const { press, panel, text, field, type, store, client, current, view, done } = await sitePanel({
+			sessions: [],
+			shown: { repositoryKey: "surfaces/website", liveUrl: "https://example.qorpera.site", defaultBranch: "main" },
+			repo: {
+				repositoryKey: "qorpera/qorpera-website",
+				sourceUrl: "https://github.com/Qorpera/Qorpera_Website",
+				sourceBranch: "master",
+			},
+		});
+		const problem = "Finish open website conversations and review their layers before switching repositories.";
+		vi.mocked(client.connectSurfaceWebsite!).mockRejectedValueOnce(new Error(problem));
+		await press("address");
+		await press("connect-host");
+		expect(text(".surface-site-choice-title b")).toBe("Qorpera/Qorpera_Website");
+		await press("repo:qorpera/qorpera-website");
+		await type(field("Subfolder (optional)")!, "../private");
+		await press("wizard-next");
+		expect(text(".surface-site-problem")).toBe("Use a relative subfolder like packages/web.");
+		await type(field("Subfolder (optional)")!, "landing/");
+		await press("wizard-next");
+		await press("provider:vercel");
+		await type(field("Address visitors use today")!, "https://qorpera.com/");
+		await press("wizard-next");
+		expect(text(".surface-site-flow")).toContain("GitHub receives the full commit.");
+		expect(text(".surface-site-flow")).toContain("Vercel deploys");
+		expect(text(".surface-site-flow")).toContain("Folder landing");
+		expect(text(".surface-site-flow")).toContain("Connecting won’t publish the site or change DNS.");
+		expect(text('[data-key="wizard-target:github_pr"]')).toContain("master");
+		await press("wizard-next");
+		expect(text(".surface-site-problem")).toBe(problem);
+		expect(
+			[...view.el.querySelectorAll('[role="alert"]')].filter((el) => el.textContent?.includes(problem)),
+		).toHaveLength(1);
+		expect(store.state.error).toBeUndefined();
+		expect(current().repositoryKey).toBe("surfaces/website");
+		expect(client.setSurfaceExternalHost).not.toHaveBeenCalled();
+		expect(client.bindSurfaceRepository).toBeUndefined();
+		await press("wizard-next");
+		expect(client.connectSurfaceWebsite).toHaveBeenLastCalledWith({
+			previous: expect.objectContaining({ repositoryKey: "surfaces/website", defaultBranch: "main" }),
+			repositoryKey: "qorpera/qorpera-website",
+			repositorySubpath: "landing",
+			githubRepository: "Qorpera/Qorpera_Website",
+			defaultBranch: "master",
+			publishTarget: "github_pr",
+			externalHostUrl: "https://qorpera.com",
+			externalHostProvider: "vercel",
+		});
+		expect(store.workspace(SURFACE)?.surface.repositoryKey).toBe("qorpera/qorpera-website");
+		expect(text(".surface-site-repo b")).toBe("Qorpera/Qorpera_Website");
+		expect(text(".surface-site-repo")).toContain("Folder landing");
+		expect(panel().querySelector(".surface-site-wizard")).toBeNull();
+		expect(client.publishSurface).not.toHaveBeenCalled();
+		done();
+	});
+
+	it("keeps platform domains reserved and carries the current address into the GitHub guide", async () => {
+		const { press, panel, text, type, field, hosting, client, done } = await sitePanel();
+		await press("address");
+		await press("add-domain");
+		await type(field("Domain")!, "https://qorpera.com/");
+		await press("add-continue");
+		expect(text(".surface-site-problem")).toContain("Platform domains cannot be added");
+		await press("domain-connect-host");
+		await press("wizard-next");
+		expect(field("Address visitors use today")!.value).toBe("https://qorpera.com");
+		await press("provider:vercel");
+		await press("wizard-next");
+		expect(text(".surface-site-flow")).toContain("Vercel deploys");
+		expect(panel().querySelector('[data-key="wizard-target:github_pr"]')?.getAttribute("aria-pressed")).toBe("true");
+		expect(hosting.client.addDomain).not.toHaveBeenCalled();
+		expect(client.startSurfaceSession).not.toHaveBeenCalled();
+		expect(client.connectSurfaceWebsite).not.toHaveBeenCalled();
 		done();
 	});
 

@@ -94,10 +94,12 @@ import { type CompanyReleaseReads, companyReleaseReads } from "./release-reads.t
 import { currentRoute, navigate, type Route, routeHash } from "./router.ts";
 import { createConversationStarter } from "./start-conversation.ts";
 import { debounce } from "./state.ts";
+import { isLayeredWebsite } from "./surface-kinds.ts";
 import {
 	attachSurfaces,
 	isLocalSurfaceId,
 	SurfacesStore,
+	surfaceBySlug,
 	surfacesDisabledOf,
 	surfacesOf,
 	surfacesStoreOf,
@@ -1257,6 +1259,7 @@ export function mountApplication(
 		syncAppCardObserver(undefined);
 		settingsAfterHome = undefined;
 		clearShellCompanyState(active);
+		if (!disposed) railLayout.setWebsiteMode(false);
 		disposeCompanyViews();
 		executionNotices.replaceChildren();
 		unsubscribeCompany?.();
@@ -2441,6 +2444,16 @@ export function mountApplication(
 			deleteGroup: createGroupDeleter({ company: controller, current: companyCurrent, folder: groupFolder }),
 		};
 		rail.hidden = route.section === "concepts" || controller.store.get().accessLost === true;
+		const surfaces = surfacesOf(controller);
+		const activeSurface =
+			!rail.hidden && route.section === "surface" && route.id && surfaces
+				? surfaceBySlug(surfaces.state, route.id)
+				: undefined;
+		railLayout.setWebsiteMode(
+			activeSurface !== undefined &&
+				isLayeredWebsite(activeSurface, surfaces?.state.surfaceLooks) &&
+				siteServed(controller.store.get(), activeSurface) === true,
+		);
 		syncRailReopen();
 		const context = shellContext(authState.user, route);
 		renderTopbar(topbar, context, rail.hidden ? undefined : controller);
@@ -2547,8 +2560,7 @@ export function mountApplication(
 			else void groupDetailsModule.load().then((mod) => mount(mod.GroupDetails));
 		};
 		showWaitingInTitle(
-			controller.agentsWaitingOnMe() +
-				offersWaitingOn(surfacesOf(controller)?.state.automations ?? [], controller.userId),
+			controller.agentsWaitingOnMe() + offersWaitingOn(surfaces?.state.automations ?? [], controller.userId),
 		);
 		if (!rail.hidden) {
 			try {
@@ -3787,7 +3799,6 @@ export function mountApplication(
 				return;
 			}
 			case "surface": {
-				const surfaces = surfacesOf(controller);
 				if (!surfaces) {
 					if (surfacesDisabledOf(controller)) {
 						navigate({ name: "company", profileId: controller.profile.profileId, section: "home" }, true);

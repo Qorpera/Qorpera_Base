@@ -3,7 +3,7 @@ import { chmod, mkdir, mkdtemp, open, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
-import { type CloudCodingRepository, isSurfaceRepositorySubpath } from "@qorpera/contracts";
+import { type CloudCodingRepository, isRecord, isSurfaceRepositorySubpath } from "@qorpera/contracts";
 import {
 	CODE_AREA_IN_QORPERA_REF,
 	type CodeHostJob,
@@ -230,7 +230,8 @@ const SURFACE_ROOT_CONFIG_FILES = new Set([
 	"next.config.cjs",
 ]);
 const SURFACE_TSCONFIG_FILE = /^tsconfig\.[^/]+\.json$/i;
-const MAX_SURFACE_CHECKS_BYTES = 64 * 1024;
+const MAX_SURFACE_CONFIG_BYTES = 64 * 1024;
+const MAX_VITE_LOCKFILE_BYTES = 1024 * 1024;
 const MAX_SURFACE_WALK_FOLDERS = NATIVE_SITE_MAX_FILES;
 
 interface ParsedGitTreeEntry {
@@ -283,25 +284,44 @@ async function readSurfaceChecksText(run: Run, rootEntries: readonly ParsedGitTr
 	if (!qorperaDir) return null;
 	const dirTrees = await readObjects(run, "tree", [qorperaDir.id], MAX_LISTING, () => ".qorpera");
 	const dirEntries = parseGitTreeEntries(dirTrees.get(qorperaDir.id) as Buffer, ".qorpera");
-	const checksEntry = dirEntries.find((entry) => entry.name === "checks.json" && isRegularBlobMode(entry.mode));
-	if (!checksEntry) return null;
+	return readSurfaceConfigText(run, dirEntries, "checks.json");
+}
+
+async function readSurfaceConfigText(
+	run: Run,
+	entries: readonly ParsedGitTreeEntry[],
+	name: string,
+	maxBytes = MAX_SURFACE_CONFIG_BYTES,
+): Promise<string | null> {
+	const entry = entries.find((item) => item.name === name && isRegularBlobMode(item.mode));
+	if (!entry) return null;
 	const meta = (
 		await run.gitOk(run.repo, ["cat-file", "--batch-check"], READ_FAILED, {
-			stdin: Buffer.from(`${checksEntry.id}\n`),
+			stdin: Buffer.from(`${entry.id}\n`),
 		})
 	).toString("latin1");
-	const sizeText = meta.startsWith(`${checksEntry.id} blob `) ? meta.slice(checksEntry.id.length + 6).trim() : "";
+	const sizeText = meta.startsWith(`${entry.id} blob `) ? meta.slice(entry.id.length + 6).trim() : "";
 	if (!/^\d{1,10}$/.test(sizeText)) return null;
 	const size = Number(sizeText);
-	if (size <= 0 || size > MAX_SURFACE_CHECKS_BYTES) return null;
-	const blobs = await readObjects(
-		run,
-		"blob",
-		[checksEntry.id],
-		`${checksEntry.id} blob ${size}\n`.length + size + 1,
-		() => ".qorpera/checks.json",
-	);
-	return (blobs.get(checksEntry.id) as Buffer).toString("utf8");
+	if (size <= 0 || size > maxBytes) return null;
+	const blobs = await readObjects(run, "blob", [entry.id], `${entry.id} blob ${size}\n`.length + size + 1, () => name);
+	return (blobs.get(entry.id) as Buffer).toString("utf8");
+}
+
+async function readSurfaceConfigObject(
+	run: Run,
+	entries: readonly ParsedGitTreeEntry[],
+	name: string,
+	maxBytes?: number,
+): Promise<Record<string, unknown> | null> {
+	const text = await readSurfaceConfigText(run, entries, name, maxBytes);
+	if (!text) return null;
+	try {
+		const parsed = parseCodingJson(text, false);
+		return isRecord(parsed) ? parsed : null;
+	} catch {
+		return null;
+	}
 }
 
 function parseChecksSiteFolder(text: string | null): string | null {
@@ -653,20 +673,84 @@ export async function readSurfaceSiteTree(
 	});
 }
 
+async function readProjectEntries(
+	run: Run,
+	tree: string,
+	rootEntries: readonly ParsedGitTreeEntry[],
+	cwd: string,
+): Promise<readonly ParsedGitTreeEntry[]> {
+	if (cwd === ".") return rootEntries;
+	const cwdTree = await resolveTreeFolder(run, tree, cwd);
+	if (!cwdTree) return [];
+	const cwdTrees = await readObjects(run, "tree", [cwdTree], MAX_LISTING, () => cwd);
+	return parseGitTreeEntries(cwdTrees.get(cwdTree) as Buffer, cwd);
+}
+
 async function hasPackageJsonInCwd(
 	run: Run,
 	tree: string,
 	rootEntries: readonly ParsedGitTreeEntry[],
 	cwd: string,
 ): Promise<boolean> {
-	let cwdEntries = rootEntries;
-	if (cwd !== ".") {
-		const cwdTree = await resolveTreeFolder(run, tree, cwd);
-		if (!cwdTree) return false;
-		const cwdTrees = await readObjects(run, "tree", [cwdTree], MAX_LISTING, () => cwd);
-		cwdEntries = parseGitTreeEntries(cwdTrees.get(cwdTree) as Buffer, cwd);
-	}
+	const cwdEntries = await readProjectEntries(run, tree, rootEntries, cwd);
 	return cwdEntries.some((entry) => entry.name === "package.json" && isRegularBlobMode(entry.mode));
+}
+
+async function readSurfaceBuildPlan(
+	run: Run,
+	tree: string,
+	rootEntries: readonly ParsedGitTreeEntry[],
+	subpath: string | null,
+	scoped: Awaited<ReturnType<typeof resolveScopedChecksAndTree>>,
+): Promise<Extract<SurfacePreviewPlan, { kind: "build" | "invalid" }> | null> {
+	if (scoped.checksText !== null) {
+		const read = resolvePreviewRecipeForScope(scoped.checksText, subpath, scoped.checksFromSubpath);
+		if (read.kind === "invalid") return read;
+		return read.kind === "recipe" && (await hasPackageJsonInCwd(run, tree, rootEntries, read.recipe.cwd))
+			? { kind: "build", recipe: read.recipe }
+			: null;
+	}
+	if (rootEntries.some((entry) => entry.name === ".qorpera")) return null;
+	const config = await readSurfaceConfigObject(run, rootEntries, "vercel.json");
+	if (
+		!config ||
+		(config.framework != null && config.framework !== "vite") ||
+		typeof config.buildCommand !== "string"
+	) {
+		return null;
+	}
+	const build = /^(?:cd ([A-Za-z0-9_./-]+) && )?(?:npx )?vite build$/.exec(config.buildCommand);
+	if (!build || (build[1] !== undefined && !isSurfaceRepositorySubpath(build[1]))) return null;
+	const cwd = build[1] ?? ".";
+	if (subpath && subpath !== cwd) return null;
+	const prefix = cwd === "." ? "" : `cd ${cwd} && `;
+	if (config.installCommand !== `${prefix}npm install` && config.installCommand !== `${prefix}npm ci`) return null;
+	const dist = cwd === "." ? "dist" : `${cwd}/dist`;
+	const folder = config.outputDirectory;
+	if (folder !== dist && folder !== `${dist}/client`) return null;
+
+	const entries = subpath ? scoped.scopedEntries : await readProjectEntries(run, tree, rootEntries, cwd);
+	if (entries.some((entry) => entry.name === ".qorpera" || entry.name === "npm-shrinkwrap.json")) return null;
+	const pkg = await readSurfaceConfigObject(run, entries, "package.json");
+	if (
+		![pkg?.dependencies, pkg?.devDependencies].some(
+			(deps) => isRecord(deps) && typeof deps.vite === "string" && /^[~^]?\d+\.\d+\.\d+$/.test(deps.vite),
+		)
+	)
+		return null;
+	const lock = await readSurfaceConfigObject(run, entries, "package-lock.json", MAX_VITE_LOCKFILE_BYTES);
+	if (!lock || (lock.lockfileVersion !== 2 && lock.lockfileVersion !== 3) || !isRecord(lock.packages)) return null;
+	const vite = lock.packages["node_modules/vite"];
+	if (!isRecord(vite) || typeof vite.version !== "string" || !/^\d+\.\d+\.\d+$/.test(vite.version)) return null;
+	return {
+		kind: "build",
+		recipe: {
+			run: "npm ci --ignore-scripts --no-audit --no-fund && node node_modules/vite/bin/vite.js build",
+			cwd,
+			folder,
+			timeoutSeconds: 300,
+		},
+	};
 }
 
 export async function readSurfacePreviewPlan(
@@ -709,12 +793,7 @@ export async function readSurfacePreviewPlan(
 					: null;
 			return { kind: "app", app: { ...appRead.app, recipe } };
 		}
-		const read = resolvePreviewRecipeForScope(scoped.checksText, subpath, scoped.checksFromSubpath);
-		if (read.kind === "none") return { kind: "static" };
-		if (read.kind === "invalid") return read;
-		return (await hasPackageJsonInCwd(run, tree, rootEntries, read.recipe.cwd))
-			? { kind: "build", recipe: read.recipe }
-			: { kind: "static" };
+		return (await readSurfaceBuildPlan(run, tree, rootEntries, subpath, scoped)) ?? { kind: "static" };
 	});
 }
 
@@ -798,11 +877,8 @@ export async function readSurfacePreviewPlanAndTree(
 			}
 			return { kind: "app", app };
 		}
-		const read = resolvePreviewRecipeForScope(scoped.checksText, subpath, scoped.checksFromSubpath);
-		if (read.kind === "invalid") return read;
-		if (read.kind === "recipe" && (await hasPackageJsonInCwd(run, tree, rootEntries, read.recipe.cwd))) {
-			return { kind: "build", recipe: read.recipe };
-		}
+		const buildPlan = await readSurfaceBuildPlan(run, tree, rootEntries, subpath, scoped);
+		if (buildPlan) return buildPlan;
 		const resolvedFolder = resolveConfiguredSiteFolderForScope(scoped.checksText, subpath, scoped.checksFromSubpath);
 		const siteTree = await readSurfaceSiteTreeInRun(
 			run,
