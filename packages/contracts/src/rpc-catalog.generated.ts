@@ -11,8 +11,8 @@ export interface RpcCatalogEntry {
 export const RPC_CATALOG_META = {
 	migrationCount: 1001,
 	lastMigration: "20260930985000_swarm_gemini_coding_admission.sql",
-	migrationsSha256: "84ed317405858be4f4b32c872144c971a90e71a30d57fe6178240ec9c78f534f",
-	rpcCount: 3148,
+	migrationsSha256: "f627e8f1e8100e64c01753a5f2662eefafa4dc00a6e2bb4a65b7e322a4dadcc1",
+	rpcCount: 3149,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -1962,6 +1962,7 @@ export const RPC_CATALOG = {
 	qorpera_mission_insert_tasks: { overloads: [{ r: ["p_profile_id","p_mission_id","p_tasks"], o: [] }], roles: [] },
 	qorpera_mission_json: { overloads: [{ r: ["p_mission"], o: [] }], roles: [] },
 	qorpera_mission_on_land: { overloads: [{ r: [], o: [] }], roles: [] },
+	qorpera_mission_record_lessons: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_mission_sync_session_turn: { overloads: [{ r: ["p_session"], o: ["p_summary"] }], roles: [] },
 	qorpera_mission_track_fingerprint: { overloads: [{ r: ["p_session_id"], o: [] }], roles: [] },
 	qorpera_mission_track_session: { overloads: [{ r: [], o: [] }], roles: [] },

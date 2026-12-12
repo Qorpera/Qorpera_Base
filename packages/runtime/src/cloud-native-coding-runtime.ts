@@ -1340,6 +1340,21 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 			? `code/${initial.repository.owner.toLowerCase()}/${initial.repository.name.toLowerCase()}`
 			: undefined;
 		const buildPlatformTools = (operations: CloudNativeToolOperations, guarded: CloudCodingCommandGateway) => {
+			const missionBoard =
+				surfaceSession &&
+				!surfaceSession.isInternalReconciliation &&
+				surfaceSession.missionId &&
+				context.pathControl
+					? cloudMissionBoardTools({
+							binding,
+							companyId: initial.identity.companyId,
+							control: context.pathControl,
+							agentId: initial.identity.staffAgentId,
+							agentLabel: surfaceSession.surfaceTitle,
+							defaultMissionId: surfaceSession.missionId,
+							defaultSurfaceSlug: surfaceSession.surfaceSlug,
+						})
+					: [];
 			if (preparedSurface) {
 				const surfaceTools = preparedSurface.buildTools(initial.identity, operations, {
 					scope,
@@ -1348,7 +1363,7 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 					gateway: guarded,
 				});
 				return {
-					surfaceTools,
+					surfaceTools: [...surfaceTools, ...missionBoard],
 					subworktreeTools: [] as readonly CloudNativeTool[],
 					recordChangeTool: [] as CloudNativeTool[],
 					workbenchTools: [] as CloudNativeTool[],
@@ -1456,20 +1471,7 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 							}),
 						]
 					: []),
-				...(surfaceSession &&
-				!surfaceSession.isInternalReconciliation &&
-				surfaceSession.missionId &&
-				context.pathControl
-					? cloudMissionBoardTools({
-							binding,
-							companyId: initial.identity.companyId,
-							control: context.pathControl,
-							agentId: initial.identity.staffAgentId,
-							agentLabel: surfaceSession.surfaceTitle,
-							defaultMissionId: surfaceSession.missionId,
-							defaultSurfaceSlug: surfaceSession.surfaceSlug,
-						})
-					: []),
+				...missionBoard,
 				...(surfaceSession && !surfaceSession.isInternalReconciliation && surfaceSession.configureSurfaceRuntime
 					? [
 							createConfigureSurfaceRuntimeTool({

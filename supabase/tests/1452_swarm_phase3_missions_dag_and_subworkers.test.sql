@@ -129,6 +129,9 @@ begin
 	perform public.qorpera_native_mission_post_note(
 		v_company, v_mission_id, 'contracts', 'Checkout API returns { orderId, totalCents }.', 'API Agent', 'agent', null, 'api', 'backend-api'
 	);
+	perform public.qorpera_native_mission_post_note(
+		v_company, v_mission_id, 'lesson', 'Keep money amounts in integer cents.', 'API Agent', 'agent', null, 'api', 'backend-api'
+	);
 	v_board := public.qorpera_native_mission_read_board(v_company, v_mission_id, 'contracts', 10);
 	perform pg_temp.sp3_assert(
 		jsonb_array_length(v_board -> 'notes') = 1
@@ -242,6 +245,10 @@ begin
 
 	perform pg_temp.sp3_as(v_owner);
 	set local role authenticated;
+	perform pg_temp.sp3_assert(
+		jsonb_array_length(public.qorpera_read_swarm_diagnostics(v_company, 7) -> 'lessons') = 0,
+		'failed merge records no success lesson'
+	);
 	perform public.qorpera_ship_mission(v_mission_id);
 	reset role;
 	perform set_config('request.jwt.claims', '{"role":"service_role"}', true);
@@ -264,6 +271,13 @@ begin
 	perform pg_temp.sp3_assert(
 		public.qorpera_ship_mission(v_mission_id) = v_shipped and public.qorpera_cancel_mission(v_mission_id) = v_shipped,
 		'completed mission cannot be shipped twice or relabelled cancelled'
+	);
+	perform pg_temp.sp3_assert(
+		jsonb_array_length(public.qorpera_read_swarm_diagnostics(v_company, 7) -> 'lessons') = 1
+		and public.qorpera_read_swarm_diagnostics(v_company, 7) #> '{lessons,0}' @> jsonb_build_object(
+			'sourceKind', 'mission_ship', 'surfaceSlug', 'backend-api', 'hits', 1, 'lesson', 'Keep money amounts in integer cents.'
+		),
+		'only explicit lesson notes are retained, once, on their own surface after successful shipping'
 	);
 	v_ordered := v_shipped -> 'shipSummary' -> 'orderedTasks';
 	perform pg_temp.sp3_assert(

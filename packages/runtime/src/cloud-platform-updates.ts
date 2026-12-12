@@ -746,7 +746,7 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		kind: "behaviour",
 		date: "2026-12-11",
 		title: "Compounding lessons, cached reading, and swarm diagnostics",
-		text: "Every agent run now receives the company's live reading in its cached head, and every Surface and coding turn automatically receives distilled lessons from founder discards, verification retries, and shipped Missions alongside the company skills index. Founders can inspect live harness telemetry, token spend, subagent adoption, discard categories, and Surface reliability from the Swarm Runtime tab in Diagnostics.",
+		text: "Company agents receive the company's latest reading. Surface sessions can use the company skills index, the Surface playbook, and active lessons from discards and repeated verification failures. Post reusable findings under the lesson topic on a Mission board to retain them for that Surface after shipping. Founders can dismiss lessons and inspect run counts, token usage, subagent adoption, and Surface reliability in Diagnostics.",
 	},
 	{
 		id: "scoped-worker-delegation",

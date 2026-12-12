@@ -81,10 +81,14 @@ begin
 	v_surface := (public.qorpera_create_surface(
 		v_profile, 'Gemini site', 'gemini-site', 'live_build', 'website', 'globe', '#0a84ff', null, null, false
 	) ->> 'id')::uuid;
-	v_session := (public.qorpera_start_surface_session(v_surface, 'Build the site', 'Build') ->> 'id')::uuid;
 	reset role;
 	perform pg_temp.as_service();
 	set local role service_role;
+	v_result := public.qorpera_native_mission_create(
+		v_profile, 'Launch', 'Build the site', null,
+		jsonb_build_array(jsonb_build_object('taskKey','site','title','Build','prompt','Build the site','surfaceId',v_surface))
+	);
+	v_session := (v_result #>> '{tasks,0,surfaceSessionId}')::uuid;
 	v_result := public.qorpera_surface_claim_pending_jobs_for_lane(16, 'sessions');
 	select (elem ->> 'leaseToken')::uuid into strict v_lease from jsonb_array_elements(v_result -> 'sessions') elem
 	where (elem ->> 'sessionId')::uuid = v_session;
@@ -132,7 +136,7 @@ begin
 	from unnest(array['coding_run_command','coding_read_command','coding_cancel_command','coding_finish','coding_ask',
 		'make_picture','company_search','coding_record_change','coding_view_attachment','coding_publish_artifact',
 		'coding_report_progress','configure_surface_runtime','subagent_spawn','subagent_wait','subagent_status','subagent_cancel',
-		'coding_subworktree_create','coding_subworktree_diff','coding_subworktree_merge','coding_subworktree_cleanup']) as tool;
+		'coding_subworktree_create','coding_subworktree_diff','coding_subworktree_merge','coding_subworktree_cleanup','swarm_read_board','swarm_post_note']) as tool;
 	v_result := public.qorpera_begin_native_coding_execution(v_binding, v_manifest ->> 'nativeBinarySha256',
 		v_run.runtime_bundle_sha256, v_run.reasoning_policy_sha256, v_catalog::text, repeat('d',64), 100);
 	perform pg_temp.ccd_assert(v_result ->> 'toolCatalogSha256' =

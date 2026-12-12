@@ -4014,7 +4014,11 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 			const stageSurfaceOpsAction = vi
 				.fn()
 				.mockResolvedValue({ changeId: randomUUID(), seq: 1, openChangeCount: 1 });
+			const missionId = randomUUID();
+			const pathControl = { call: vi.fn().mockResolvedValue({ notes: [] }) };
+			f.turn.pathControl = pathControl;
 			f.turn.surfaceSession = {
+				missionId,
 				sessionId: surfaceSessionId,
 				surfaceSlug: "ops",
 				surfaceTitle: "Operations",
@@ -4063,10 +4067,19 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 						"coding_read_command",
 						"coding_cancel_command",
 						"stage_surface_ops_action",
+						"swarm_post_note",
+						"swarm_read_board",
 						"coding_finish",
 						"coding_ask",
 						...subagentTools,
 					]);
+					const boardTool = adapters.tools.find((tool) => tool.name === "swarm_read_board")!;
+					await boardTool.execute(boardTool.parseArguments({}), f.context);
+					expect(pathControl.call).toHaveBeenCalledWith(
+						"qorpera_native_mission_read_board",
+						expect.objectContaining({ p_mission_id: missionId, p_profile_id: f.authority.identity.companyId }),
+						expect.any(AbortSignal),
+					);
 					const opsTool = adapters.tools.find((tool) => tool.name === "stage_surface_ops_action")!;
 					await opsTool.execute(
 						opsTool.parseArguments({

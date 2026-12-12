@@ -69,7 +69,7 @@ create function public.qorpera_record_swarm_lesson(
 returns uuid
 language plpgsql security definer set search_path = '' as $$
 declare
-	v_clean text := left(regexp_replace(btrim(coalesce(p_lesson, '')), '\s+', ' ', 'g'), 600);
+	v_clean text := left(btrim(regexp_replace(coalesce(p_lesson, ''), '\s+', ' ', 'g')), 600);
 	v_category text := nullif(left(lower(btrim(coalesce(p_category, ''))), 64), '');
 	v_fp text;
 	v_id uuid;
@@ -88,8 +88,8 @@ begin
 		set
 			hits = public.qorpera_swarm_lessons.hits + 1,
 			category = coalesce(excluded.category, public.qorpera_swarm_lessons.category),
-			active = true,
 			updated_at = clock_timestamp()
+	where public.qorpera_swarm_lessons.active
 	returning id into v_id;
 	return v_id;
 end $$;
@@ -151,7 +151,7 @@ $old$	v_session := public.qorpera_evaluate_surface_session_lifecycle(v_change.se
 		perform public.qorpera_surface_enqueue_session_cleanup(v_session.id, auth.uid());
 	end if;
 	return public.qorpera_surface_session_json(v_session);$old$,
-$new$	if v_reason is not null or v_category is not null then
+$new$	if v_discarded_count > 0 and (v_reason is not null or v_category is not null) then
 		perform public.qorpera_record_swarm_lesson(
 			v_change.profile_id,
 			v_change.surface_id,
@@ -208,6 +208,64 @@ $new$		'siblingSessions', public.qorpera_surface_active_siblings_json(v_session.
 		'surfaceLessons', public.qorpera_surface_active_lessons_json(v_session.profile_id, v_session.surface_id),$new$
 	]
 );
+
+select pg_temp.sp4_patch(
+	'public.qorpera_discard_surface_option_group(uuid,text,text,text)'::regprocedure,
+	array[
+$old$		if v_category is not null or v_reason is not null then$old$,
+$new$		if v_category is not null or v_reason is not null then
+			perform public.qorpera_record_swarm_lesson(v_session.profile_id, v_session.surface_id, 'discard', v_category,
+				coalesce(v_reason, 'Options discarded for ' || replace(v_category, '_', ' ') || '.'));$new$
+	]
+);
+
+select pg_temp.sp4_patch(
+	'public.qorpera_discard_exploration(uuid,text,text)'::regprocedure,
+	array[
+$old$	if coalesce(cardinality(v_discarded_ids), 0) > 0 then
+		perform public.qorpera_surface_enqueue_standalone_dependents(v_exploration.surface_id, v_discarded_ids);
+	end if;$old$,
+$new$	if coalesce(cardinality(v_discarded_ids), 0) > 0 then
+		perform public.qorpera_surface_enqueue_standalone_dependents(v_exploration.surface_id, v_discarded_ids);
+	end if;
+	if v_category is not null or v_reason is not null then
+		perform public.qorpera_record_swarm_lesson(v_exploration.profile_id, v_exploration.surface_id, 'discard', v_category,
+			coalesce(v_reason, 'Exploration discarded for ' || replace(v_category, '_', ' ') || '.'));
+	end if;$new$
+	]
+);
+
+create function public.qorpera_mission_record_lessons()
+returns trigger language plpgsql security definer set search_path = '' as $$
+declare
+	v_item record;
+begin
+	for v_item in
+		with candidates as (
+			select distinct t.surface_id, n.ord, n.note ->> 'body' as body
+			from jsonb_array_elements(new.board_notes) with ordinality as n(note, ord)
+			join public.qorpera_swarm_tasks t on t.mission_id = new.id and t.status = 'completed'
+			join public.qorpera_surfaces s on s.id = t.surface_id and s.profile_id = new.profile_id
+			where n.note ->> 'topic' = 'lesson'
+				and (n.note ->> 'surfaceSlug' = s.slug
+					or (n.note ->> 'authorKind' = 'member' and n.note ->> 'surfaceSlug' is null))
+				and (n.note ->> 'taskKey' is null or n.note ->> 'taskKey' = t.task_key)
+		), ranked as (
+			select surface_id, body, row_number() over (partition by surface_id order by ord desc) as position
+			from candidates
+		)
+		select distinct surface_id, body from ranked where position <= 3 order by surface_id, body
+	loop
+		perform public.qorpera_record_swarm_lesson(new.profile_id, v_item.surface_id, 'mission_ship', 'lesson', v_item.body);
+	end loop;
+	return new;
+end $$;
+revoke all on function public.qorpera_mission_record_lessons()
+	from public, anon, authenticated, service_role, qorpera_secret_broker;
+create trigger qorpera_mission_record_lessons
+	after update of status on public.qorpera_missions
+	for each row when (new.status = 'completed' and old.status = 'shipping')
+	execute function public.qorpera_mission_record_lessons();
 
 create function public.qorpera_dismiss_swarm_lesson(p_lesson_id uuid)
 returns jsonb

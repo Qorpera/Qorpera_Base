@@ -177,6 +177,7 @@ begin
 	perform pg_temp.sp2_check_catalog('{"harness":"claude-code"}', v_base || v_trees, true);
 	perform pg_temp.sp2_check_catalog(v_scope, v_commands || v_base || v_surface || v_agents || v_trees, true);
 	perform pg_temp.sp2_check_catalog(v_scope, v_commands || v_base || v_agents || array['company_write'], false);
+	perform pg_temp.sp2_check_catalog(v_scope, v_commands || v_base || array['swarm_read_board','swarm_post_note'], false);
 	perform pg_temp.sp2_check_catalog(v_scope, v_commands || v_base || v_agents || array['coding_workspace'], false);
 	perform pg_temp.sp2_check_catalog(v_scope, v_commands || v_base || v_trees || v_trees, false);
 	perform pg_temp.sp2_check_catalog(v_scope, v_agents || v_trees, false);

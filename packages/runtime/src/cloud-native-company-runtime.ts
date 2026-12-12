@@ -2037,35 +2037,17 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 											fixNumber,
 											signal: reviewSignal,
 										}) => {
-											const opKey = `surface-lesson:${sessionId}:${binding.runId}:${fixNumber}`;
-											const path = `QorperaOS/surfaces/${surfaceSlug}/lessons.md`;
-											await operations.execute({
-												operation: {
-													tool: "write_file",
-													toolVersion: "1",
-													logicalOperationKey: opKey,
-													arguments: { path },
-													target: { path },
-													requiresCompanyRevision: true,
+											await persistSurfacePlaybookLesson({
+												folder: folder.client,
+												operations,
+												authorize: (requestSignal) => gateway.assertReadableContext(requestSignal),
+												surfaceSlug,
+												lesson: {
+													sourceKind: "verification_failure",
+													category: "critic",
+													summary: feedback,
 												},
-												authorize: async () => {
-													await gateway.assertReadableContext(reviewSignal);
-												},
-												perform: async (_operation, { receiptId, signal: performSignal }) => {
-													await persistSurfacePlaybookLesson({
-														folder: folder.client,
-														surfaceSlug,
-														lesson: {
-															sourceKind: "verification_failure",
-															category: "critic",
-															summary: feedback,
-														},
-														operationKey: opKey,
-														receiptId,
-														signal: performSignal,
-													});
-													return { content: { kind: "text", value: "ok" } };
-												},
+												operationKey: `surface-lesson:${sessionId}:${binding.runId}:${fixNumber}`,
 												signal: reviewSignal,
 											});
 										},

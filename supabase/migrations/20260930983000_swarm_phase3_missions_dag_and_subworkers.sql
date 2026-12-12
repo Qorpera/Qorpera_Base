@@ -233,6 +233,19 @@ $new$							and s.folder_erased_at is null
 	]
 );
 
+select pg_temp.sp3_patch(
+	'public.qorpera_begin_native_coding_execution(jsonb,text,text,text,text,text,integer)'::regprocedure,
+	array[
+		$old$and not (v_workspace_kind = 'git_repo' and tool ->> 'name' in ($old$,
+		$new$and not (v_is_surface and tool ->> 'name' in ('swarm_post_note','swarm_read_board') and exists (
+			select 1 from public.qorpera_surface_sessions s
+			where s.id = (v_authority #>> '{coding,surfaceSessionId}')::uuid
+				and s.profile_id = (v_authority #>> '{identity,companyId}')::uuid and s.mission_id is not null
+		))
+		and not (v_workspace_kind = 'git_repo' and tool ->> 'name' in ($new$
+	]
+);
+
 create table public.qorpera_missions (
 	id uuid primary key default gen_random_uuid(),
 	profile_id uuid not null references public.qorpera_profiles(id) on delete cascade,

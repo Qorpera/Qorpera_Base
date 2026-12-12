@@ -93,4 +93,13 @@ begin
 		'dismiss_swarm_lesson removes dismissed lesson from active diagnostics and turns'
 	);
 	reset role;
+	perform public.qorpera_record_swarm_lesson(
+		v_company, v_surface_id, 'discard', 'other', E'  KEEP PRICING above the fold\non mobile screens. '
+	);
+	perform pg_temp.sp4_assert(
+		public.qorpera_surface_active_lessons_json(v_company,v_surface_id) = '[]'::jsonb
+		and (select count(*) = 1 and not bool_or(active) and max(hits) = 1
+			from public.qorpera_swarm_lessons where profile_id = v_company),
+		'duplicate feedback cannot reactivate a dismissed lesson'
+	);
 end $$;
