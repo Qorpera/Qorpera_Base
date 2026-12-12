@@ -6,6 +6,7 @@ import type { CodeGitHubSyncOutcome, CodeGitHubSyncRequest } from "../src/code-g
 import { type CodeHostCommand, type CodeHostJob, startCodeArea } from "../src/code-host-jobs.ts";
 import { parseClaimedSurfaceJobs } from "../src/orchestrator-surface-wire.ts";
 import { type SurfaceCodeHostControl, SurfaceCodeHostWorker } from "../src/surface-code-host-worker.ts";
+import { createSurfaceExecutionHandlers } from "../src/surface-execution-bridge.ts";
 import { localShell } from "./helpers/code-host-shell.ts";
 
 const JOB_ID = "11111111-1111-4111-8111-111111111111";
@@ -13,6 +14,7 @@ const SURFACE_ID = "22222222-2222-4222-8222-222222222222";
 const PROFILE_ID = "33333333-3333-4333-8333-333333333333";
 const ENVIRONMENT_ID = "44444444-4444-4444-8444-444444444444";
 const LEASE_TOKEN = "55555555-5555-4555-8555-555555555555";
+const CHANGE_ID = "66666666-6666-4666-8666-666666666666";
 const GIT = "/usr/bin/git";
 const roots: string[] = [];
 
@@ -91,7 +93,45 @@ describe("surface GitHub publish targets", () => {
 		});
 	});
 
-	it("pushes a release branch and opens a GitHub PR when publishTarget is github_pr", async () => {
+	it("resolves merge jobs against Qorpera main when the imported GitHub branch is master", async () => {
+		const completeSurfaceMerge = vi.fn(async () => ({}));
+		const undoCodeRepoChange = vi.fn(async () => ({
+			status: "landed" as const,
+			mainBefore: "b".repeat(40),
+			mainAfter: "a".repeat(40),
+		}));
+		const handlers = createSurfaceExecutionHandlers({
+			controlPlane: { completeSurfaceMerge, completeSurfacePreview: vi.fn(), completeSurfacePublish: vi.fn() },
+			undoCodeRepoChange,
+		});
+		await handlers.runMergeJob(
+			{
+				jobId: JOB_ID,
+				kind: "undo_change",
+				surfaceId: SURFACE_ID,
+				sessionId: null,
+				profileId: PROFILE_ID,
+				sourceKind: "code_repo",
+				repositoryKey: "company/site",
+				defaultBranch: "master",
+				folderRoot: null,
+				payload: { changeId: CHANGE_ID, landedMainBefore: "a".repeat(40), landedMainAfter: "b".repeat(40) },
+			},
+			new AbortController().signal,
+		);
+		expect(undoCodeRepoChange).toHaveBeenCalledWith(
+			expect.objectContaining({
+				repository: { host: "qorpera", owner: "company", name: "site", baseBranch: "main" },
+			}),
+			expect.any(AbortSignal),
+		);
+		expect(completeSurfaceMerge).toHaveBeenCalledWith(
+			expect.objectContaining({ status: "landed" }),
+			expect.any(AbortSignal),
+		);
+	});
+
+	it("pushes a release branch from Qorpera main and opens a PR against GitHub master", async () => {
 		const { headSha, hosts } = await createGitFixture();
 		const calls: Array<{ method: string; args: Record<string, unknown> }> = [];
 		const control: SurfaceCodeHostControl = {
@@ -102,7 +142,7 @@ describe("surface GitHub publish targets", () => {
 						sessions: [],
 						previews: [],
 						merges: [],
-						publishes: [makePublishRow(headSha, { publishTarget: "github_pr" })],
+						publishes: [makePublishRow(headSha, { publishTarget: "github_pr", defaultBranch: "master" })],
 						cleanups: [],
 					};
 				}
@@ -135,7 +175,7 @@ describe("surface GitHub publish targets", () => {
 					url: "https://github.com/Qorpera/Qorpera_Website/pull/42",
 					prState: "open",
 					headBranch: request.headBranch ?? `qorpera/website-${headSha.slice(0, 8)}`,
-					baseBranch: "main",
+					baseBranch: "master",
 					title: request.title ?? "Publish Qorpera Website",
 					headSha,
 					draft: false,
@@ -158,7 +198,7 @@ describe("surface GitHub publish targets", () => {
 			token: LEASE_TOKEN,
 			githubRepo: "Qorpera/Qorpera_Website",
 			headBranch: `qorpera/website-${headSha.slice(0, 8)}`,
-			baseBranch: "main",
+			baseBranch: "master",
 		});
 		const completion = calls.find((entry) => entry.method === "qorpera_surface_complete_publish");
 		expect(completion?.args).toMatchObject({

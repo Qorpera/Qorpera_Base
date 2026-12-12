@@ -5,7 +5,7 @@ import tokens from "../src/styles/tokens.css?raw";
 import { h } from "../src/ui/dom.ts";
 import { isPhoneLayout } from "../src/ui/layout.ts";
 import { applyUiSize, setUiSizePreference, uiSizePreference, watchTheme } from "../src/ui/preferences.ts";
-import { RailLayout } from "../src/ui/rail-layout.ts";
+import { COMPACT, HIDDEN_STORAGE_KEY, RailLayout, STORAGE_KEY } from "../src/ui/rail-layout.ts";
 import { uiScale } from "../src/ui/scale.ts";
 
 const key = "qorpera.web.ui-size";
@@ -146,5 +146,44 @@ describe("interface size", () => {
 		expect(isPhoneLayout()).toBe(true);
 		setUiSizePreference("small");
 		expect(isPhoneLayout()).toBe(false);
+	});
+
+	it("resizes the website rail within the space left by the site and restores the member's hidden rail", () => {
+		localStorage.setItem(STORAGE_KEY, "336");
+		localStorage.setItem(HIDDEN_STORAGE_KEY, "1");
+		applyUiSize();
+		const aside = h("aside");
+		const frame = h("div", null, aside);
+		document.body.append(frame);
+		rail = new RailLayout(frame, aside);
+		rail.setWebsiteMode(true);
+		expect(aside.inert).toBe(true);
+		rail.setHidden(false);
+		expect(aside.style.getPropertyValue("--rail-width")).toBe("104px");
+		expect(frame.classList.contains("rail-compact")).toBe(true);
+		rail.el.dispatchEvent(new KeyboardEvent("keydown", { key: "End" }));
+		rail.setWebsiteMode(true);
+		expect(rail.el.getAttribute("aria-valuenow")).toBe("470");
+		expect(frame.classList.contains("rail-compact")).toBe(false);
+
+		vi.stubGlobal("innerWidth", 1200);
+		window.dispatchEvent(new Event("resize"));
+		expect(rail.el.getAttribute("aria-valuenow")).toBe(String(COMPACT));
+		expect(rail.el.hidden).toBe(true);
+		vi.stubGlobal("innerWidth", 900);
+		window.dispatchEvent(new Event("resize"));
+		expect(isPhoneLayout()).toBe(true);
+		expect(frame.classList.contains("rail-compact")).toBe(false);
+		expect(aside.inert).toBe(false);
+		vi.stubGlobal("innerWidth", 1600);
+		window.dispatchEvent(new Event("resize"));
+		expect(rail.el.getAttribute("aria-valuenow")).toBe("470");
+		expect(rail.el.hidden).toBe(false);
+
+		rail.setWebsiteMode(false);
+		expect(rail.el.getAttribute("aria-valuenow")).toBe("336");
+		expect(aside.inert).toBe(true);
+		expect(localStorage.getItem(STORAGE_KEY)).toBe("336");
+		expect(localStorage.getItem(HIDDEN_STORAGE_KEY)).toBe("1");
 	});
 });

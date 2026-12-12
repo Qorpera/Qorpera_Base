@@ -959,20 +959,18 @@ export function createSurfaceExecutionHandlers(ports: SurfaceExecutionBridgePort
 		if (!repositoryKey) {
 			throw new Error("Surface job is missing repositoryKey");
 		}
-		const normalizedBranch =
-			typeof defaultBranch === "string" && defaultBranch.length > 0 ? defaultBranch : undefined;
 		if (ports.resolveRepository) {
 			return await ports.resolveRepository(
 				{
 					profileId,
 					surfaceId,
 					repositoryKey,
-					...(normalizedBranch !== undefined ? { defaultBranch: normalizedBranch } : {}),
+					...(typeof defaultBranch === "string" && defaultBranch.length > 0 ? { defaultBranch } : {}),
 				},
 				signal,
 			);
 		}
-		const parsed = parseSurfaceRepositoryKey(repositoryKey, normalizedBranch ?? "main");
+		const parsed = parseSurfaceRepositoryKey(repositoryKey);
 		if (!parsed) {
 			throw new Error(`Invalid surface repositoryKey "${repositoryKey}"`);
 		}

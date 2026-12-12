@@ -1154,18 +1154,14 @@ export const SURFACES: Record<string, string> = {
 	"No repository": "Intet repository",
 	"Publish to": "Udgiv til",
 	"Disconnect host and keep repository": "Afbryd hosting, og behold repository",
-	"Changes arrive as a pull request on {repo}. {host} deploys them when you merge.":
-		"Ændringer kommer som en pull request på {repo}. {host} udruller dem, når du merger.",
 	"Changes go straight to {branch} on {repo}. {host} deploys them right away.":
 		"Ændringer går direkte til {branch} på {repo}. {host} udruller dem med det samme.",
-	"Qorpera serves {site} from {repo}. Point the domain at Qorpera and {host} is no longer used.":
-		"Qorpera leverer {site} fra {repo}. Peg domænet på Qorpera, så bruges {host} ikke længere.",
 	"Which repository is the site?": "Hvilket repository er siden?",
 	"Qorpera reads the code from GitHub, so every layer is previewed on the real site.":
 		"Qorpera læser koden fra GitHub, så hvert lag forhåndsvises på den rigtige side.",
 	"Where does it run today?": "Hvor kører den i dag?",
-	"Nothing changes on your host yet. We only need to know where visitors see it.":
-		"Intet ændres hos din host endnu. Vi skal bare vide, hvor besøgende ser den.",
+	"Choose the host that deploys your site from GitHub. Your DNS can be somewhere else.":
+		"Vælg den udbyder, der udgiver din side fra GitHub. Du kan have DNS et andet sted.",
 	"What should Publish do?": "Hvad skal Udgiv gøre?",
 	"Pick how finished layers leave Qorpera. You can switch any time.":
 		"Vælg, hvordan færdige lag forlader Qorpera. Du kan skifte når som helst.",
@@ -1176,7 +1172,7 @@ export const SURFACES: Record<string, string> = {
 	"No GitHub repositories are connected yet. Connect GitHub in Company connections first.":
 		"Der er ikke forbundet nogen GitHub-repositories endnu. Forbind GitHub under Virksomhedens forbindelser først.",
 	"Branch {branch}": "Branch {branch}",
-	"Pages, Workers, or DNS behind the orange cloud": "Pages, Workers eller DNS bag den orange sky",
+	"Pages or Workers connected to GitHub": "Pages eller Workers forbundet til GitHub",
 	"Deploys from GitHub on every push": "Udruller fra GitHub ved hvert push",
 	"Netlify, your own server or anything else": "Netlify, din egen server eller noget helt andet",
 	"Somewhere else": "Et andet sted",
@@ -1272,4 +1268,28 @@ export const SURFACES: Record<string, string> = {
 	"https://example.com": "https://eksempel.dk",
 	Cloudflare: "Cloudflare",
 	"The check did not run. Try again.": "Tjekket kørte ikke. Prøv igen.",
+	"Turn on a layer to preview it here.": "Slå et lag til for at se det her.",
+	"Connecting won’t publish the site or change DNS.":
+		"Der bliver hverken udgivet eller ændret DNS, når du forbinder siden.",
+	"Already hosted? Connect via GitHub": "Har du allerede en hjemmeside? Forbind via GitHub",
+	"Changes arrive as a pull request to {branch} on {repo}. {host} deploys them when you merge.":
+		"Ændringer sendes som et pull request til {branch} på {repo}. {host} udgiver dem, når du fletter.",
+	"Qorpera builds {repo} and serves it at {site}. Connect the domain separately when you’re ready.":
+		"Qorpera bygger {repo} og viser siden på {site}. Forbind domænet separat, når du er klar.",
+	"Finish open website conversations and review their layers before switching repositories.":
+		"Afslut åbne samtaler om hjemmesiden, og gennemgå deres lag, før du skifter kodelager.",
+	"Review and publish or undo unpublished changes before switching repositories.":
+		"Gennemgå og udgiv eller fortryd ikke-udgivne ændringer, før du skifter kodelager.",
+	"Wait for website jobs to finish before switching repositories.":
+		"Vent, til arbejdet på hjemmesiden er færdigt, før du skifter kodelager.",
+	"Publishing settings changed. Reopen the guide to review them.":
+		"Indstillingerne for udgivelse er ændret. Åbn guiden igen for at gennemgå dem.",
+	"The GitHub repository or branch changed. Reopen the guide to review it.":
+		"Kodelageret eller grenen på GitHub er ændret. Åbn guiden igen for at gennemgå det.",
+	"When you switch repositories, finished conversations without edits move to history.":
+		"Når du skifter kodelager, flyttes afsluttede samtaler uden ændringer til historikken.",
+	"Folder {folder}": "Mappe {folder}",
+	"Preview uses this folder. GitHub receives the full commit.":
+		"Forhåndsvisning bruger denne mappe. GitHub modtager hele committet.",
+	"Publishing settings could not be saved. Try again.": "Udgivelsesindstillingerne kunne ikke gemmes. Prøv igen.",
 };

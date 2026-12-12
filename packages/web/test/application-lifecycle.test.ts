@@ -6,7 +6,7 @@ import { CloudSurfacesClient } from "@qorpera/cloud-client/surfaces";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { linkedCompanyDatabaseNames, mountApplication } from "../src/app/application.ts";
 import { AuthController } from "../src/app/auth.ts";
-import { CompanyController } from "../src/app/company.ts";
+import { CompanyController, siteServed } from "../src/app/company.ts";
 import { takeWantedDataList } from "../src/app/data-page.ts";
 import { tellAgent } from "../src/app/tell-agent.ts";
 import { HubController, renderHub } from "../src/app/views/hub.ts";
@@ -19,6 +19,7 @@ import type { HostedCompanyOrganization } from "../src/cloud/organization.ts";
 import type { AgentThreadHandle } from "../src/cloud/parse.ts";
 import type { HostedProfile, HostedStaffAgent } from "../src/cloud/types.ts";
 import conversationCss from "../src/styles/conversation.css?raw";
+import surfaceRailCss from "../src/styles/surface-rail.css?raw";
 import { h } from "../src/ui/dom.ts";
 import { appCard, markdown } from "../src/ui/markdown.ts";
 import { PAGE_READY } from "../src/ui/page-frame.ts";
@@ -2395,8 +2396,105 @@ describe("a new website's first publish in the app", () => {
 		await draw();
 		await vi.advanceTimersByTimeAsync(5_000);
 		await draw();
-		return { count, line, hosting };
+		return { count, line, hosting, root: f.root };
 	}
+
+	it("opens the served website with a compact rail that can hide and reopen independently", async () => {
+		vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
+		const { root } = await firstPublish();
+		root.append(h("style", null, surfaceRailCss));
+		const frame = root.querySelector<HTMLElement>(".frame")!;
+		const rail = frame.querySelector<HTMLElement>(".rail")!;
+		const search = rail.querySelector<HTMLButtonElement>(".rail-search-toggle")!;
+		const reopen = frame.querySelector<HTMLButtonElement>(".rail-reopen-btn")!;
+		const website = rail.querySelector<HTMLAnchorElement>('.rail-surface[data-surface-slug="website"]')!;
+		const before = rail.style.getPropertyValue("--rail-width");
+		website.click();
+		await draw();
+		await draw();
+		expect(website.getAttribute("aria-current")).toBe("page");
+		expect(frame.classList.contains("rail-compact")).toBe(true);
+		expect(rail.style.getPropertyValue("--rail-width")).toBe("80px");
+		expect(getComputedStyle(search).display).toBe("none");
+		const add = rail.querySelector<HTMLAnchorElement>(".rail-add")!;
+		expect(add.hidden).toBe(false);
+		add.click();
+		expect(document.querySelector(".surface-create-sheet[open]")).not.toBeNull();
+		document.querySelector<HTMLButtonElement>(".surface-create-sheet .surface-close")!.click();
+		document.dispatchEvent(new KeyboardEvent("keydown", { key: "k", ctrlKey: true, cancelable: true }));
+		await draw();
+		expect(document.querySelector("dialog.search-window[open]")).not.toBeNull();
+		document.dispatchEvent(new KeyboardEvent("keydown", { key: "k", ctrlKey: true, cancelable: true }));
+		const hide = rail.querySelector<HTMLButtonElement>(".rail-sidebar-toggle")!;
+		hide.click();
+		await draw();
+		expect(rail.inert).toBe(true);
+		expect(reopen.hidden).toBe(false);
+		expect(getComputedStyle(reopen).left).toBe("8px");
+		expect(getComputedStyle(reopen).top).toBe("14px");
+		reopen.click();
+		await draw();
+		expect(rail.inert).toBe(false);
+		expect(reopen.hidden).toBe(true);
+		expect(frame.classList.contains("rail-compact")).toBe(true);
+		hide.click();
+		location.hash = `#/c/${profileA.profileId}/team`;
+		await draw();
+		expect(rail.inert).toBe(false);
+		expect(frame.classList.contains("rail-compact")).toBe(false);
+		expect(rail.style.getPropertyValue("--rail-width")).toBe(before);
+		expect(getComputedStyle(search).display).not.toBe("none");
+	});
+
+	it.each(["github_pr", "github_push"] as const)(
+		"keeps the %s website and compact rail when the Edge site read fails, disappears and recovers",
+		async (publishTarget) => {
+			vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
+			const start = vi.spyOn(CompanyController.prototype, "start");
+			const website = surfaceSummary({
+				publishTarget,
+				externalHostUrl: "https://shop.example.com/SummerSale",
+				repositoryKey: "studio/storefront",
+				activeSessionCount: 0,
+				pendingChangeCount: 0,
+			});
+			surfacesOn();
+			vi.spyOn(CloudSurfacesClient.prototype, "listSurfaces").mockResolvedValue([website]);
+			vi.spyOn(CloudSurfacesClient.prototype, "getSurfaceWorkspace").mockResolvedValue(
+				surfaceWorkspace([], { surface: website }),
+			);
+			let edgeLive: boolean | undefined = true;
+			const f = mounted(`#/c/${profileA.profileId}/s/website`);
+			vi.mocked(f.cloud.rpc).mockImplementation(async (name: string) => {
+				if (name === "qorpera_list_company_sites") {
+					if (edgeLive === undefined) throw new Error("offline");
+					return edgeLive ? [siteRow] : [];
+				}
+				if (name === "qorpera_company_site_access") return { schema: "qorpera.company-site-access/v1", sites: [] };
+				throw new Error(`Unexpected RPC: ${name}`);
+			});
+			await draw();
+			await draw();
+			const controller = start.mock.contexts[0] as CompanyController;
+			const header = f.root.querySelector(".surface-site-header");
+			expect(header).not.toBeNull();
+			for (const served of [true, undefined, false, true]) {
+				edgeLive = served;
+				window.dispatchEvent(new Event("focus"));
+				await draw();
+				await draw();
+				expect(siteServed(controller.store.get(), website)).toBe(served);
+				expect(f.root.querySelector(".frame.rail-compact")).not.toBeNull();
+				expect(f.root.querySelector(".is-website .surface-site-header:not([hidden])")).toBe(header);
+				expect(f.root.querySelector(".surface-site-panel:not([hidden])")).not.toBeNull();
+				const empty = f.root.querySelector(".surface-mount:not([hidden]) .surface-empty");
+				expect(empty?.textContent).toContain("studio/storefront");
+				expect(empty?.querySelector("a")?.href).toBe(website.externalHostUrl);
+				expect(f.root.querySelector(".surface-site.is-alone, iframe.site-frame")).toBeNull();
+			}
+			expect(vi.mocked(f.cloud.rpc).mock.calls.some(([name]) => name === "qorpera_site_member_pass")).toBe(false);
+		},
+	);
 
 	it("reads the site list and whether the site is public once more when the first publish ends, and the rail says Not live yet", async () => {
 		const { count, line } = await firstPublish();

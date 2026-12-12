@@ -93,6 +93,16 @@ export interface SetSurfaceExternalHostInput {
 	readonly publishTarget: SurfacePublishTarget;
 }
 
+export interface ConnectSurfaceWebsiteInput extends SetSurfaceExternalHostInput {
+	readonly previous: SurfaceSummary;
+	readonly source: {
+		readonly repositoryKey: string;
+		readonly repositorySubpath: string | null;
+		readonly githubRepository: string;
+		readonly defaultBranch: string;
+	} | null;
+}
+
 export interface SetSurfaceAppRuntimeConfigInput {
 	readonly runtimeEnvConfig: Readonly<Record<string, string>>;
 	readonly linkedDatabaseName: string | null;
@@ -179,6 +189,17 @@ function automationOf(data: unknown, name: string): SurfaceAutomationSummary {
 	if (!data || typeof data !== "object" || Array.isArray(data))
 		throw new CloudSurfacesError(`Invalid ${name} payload`);
 	return parseSurfaceAutomationSummary((data as Record<string, unknown>).automation, "automation");
+}
+
+function publishingSnapshot(review: SurfaceSummary) {
+	return {
+		liveHeadSha: review.liveHeadSha ?? null,
+		repositoryKey: review.repositoryKey,
+		repositorySubpath: review.repositorySubpath ?? null,
+		defaultBranch: review.defaultBranch ?? null,
+		publishTarget: review.publishTarget ?? "qorpera_edge",
+		externalHostUrl: review.externalHostUrl ?? null,
+	};
 }
 
 export class CloudSurfacesClient {
@@ -727,14 +748,7 @@ export class CloudSurfacesClient {
 				"qorpera_publish_reviewed_surface",
 				{
 					p_surface_id: surfaceId,
-					p_review: {
-						liveHeadSha: review.liveHeadSha ?? null,
-						repositoryKey: review.repositoryKey,
-						repositorySubpath: review.repositorySubpath ?? null,
-						defaultBranch: review.defaultBranch ?? null,
-						publishTarget: review.publishTarget ?? "qorpera_edge",
-						externalHostUrl: review.externalHostUrl ?? null,
-					},
+					p_review: publishingSnapshot(review),
 				},
 				signal,
 			);
@@ -779,6 +793,30 @@ export class CloudSurfacesClient {
 	async getSurfaceAppRuntimeConfig(surfaceId: string, signal?: AbortSignal): Promise<SurfaceAppRuntimeConfig> {
 		const data = await this.#rpc("qorpera_get_surface_app_runtime_config", { p_surface_id: surfaceId }, signal);
 		return parseSurfaceAppRuntimeConfig(data, "runtimeConfig");
+	}
+
+	async connectSurfaceWebsite(input: ConnectSurfaceWebsiteInput, signal?: AbortSignal): Promise<SurfaceSummary> {
+		const { previous, source } = input;
+		const data = await this.#rpc(
+			"qorpera_connect_surface_website",
+			{
+				p_surface_id: previous.id,
+				p_previous: {
+					...publishingSnapshot(previous),
+					externalHostProvider: previous.externalHostProvider ?? null,
+					autoPublish: previous.autoPublish,
+				},
+				p_repository_key: source?.repositoryKey ?? null,
+				p_repository_subpath: source?.repositorySubpath ?? null,
+				p_github_repository: source?.githubRepository ?? null,
+				p_default_branch: source?.defaultBranch ?? null,
+				p_external_host_url: input.externalHostUrl,
+				p_external_host_provider: input.externalHostProvider,
+				p_publish_target: input.publishTarget,
+			},
+			signal,
+		);
+		return parseSurfaceSummary(data, "surface");
 	}
 
 	async setSurfaceExternalHost(

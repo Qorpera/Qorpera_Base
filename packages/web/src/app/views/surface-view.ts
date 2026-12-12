@@ -21,6 +21,7 @@ import { afterPaint } from "../../ui/time-slice.ts";
 import {
 	isAppWorkbenchSurface,
 	isDirectApplySurface,
+	isExternallyHostedWebsite,
 	isLayeredWebsite,
 	opsComposerPlaceholder,
 	supportsViewportSplit,
@@ -232,6 +233,17 @@ function targetOriginLabel(target: PointToChangeTarget): string {
 	return label.slice(0, 160);
 }
 
+interface SiteNavigation extends EventTarget {
+	readonly canGoBack: boolean;
+	readonly canGoForward: boolean;
+	back(): { finished: Promise<unknown> };
+	forward(): { finished: Promise<unknown> };
+}
+
+function siteNavigation(): SiteNavigation | undefined {
+	return (window as Window & { navigation?: SiteNavigation }).navigation;
+}
+
 function barFocusKey(element: HTMLElement): string {
 	return `${element.dataset.act ?? ""}:${element.dataset.mode ?? element.dataset.device ?? element.dataset.zoomTarget ?? element.dataset.phoneModel ?? ""}`;
 }
@@ -271,6 +283,32 @@ export class SurfaceView {
 	readonly #lifetime = new AbortController();
 	readonly #bar = h("header", { class: "surface-bar" });
 	readonly #barTitle = h("h1", { class: "visually-hidden surface-title" });
+	readonly #siteBack = h(
+		"button",
+		{
+			type: "button",
+			class: "surface-site-arrow is-back",
+			"aria-label": t("Back"),
+			title: t("Back"),
+			disabled: true,
+		},
+		icon("chevron"),
+	);
+	readonly #siteForward = h(
+		"button",
+		{ type: "button", class: "surface-site-arrow", "aria-label": t("Forward"), title: t("Forward"), disabled: true },
+		icon("chevron"),
+	);
+	readonly #siteTitle = h("h1");
+	readonly #siteTools = h("div", { class: "surface-site-tools" });
+	readonly #siteHeader = h(
+		"header",
+		{ class: "surface-site-header", hidden: true },
+		this.#siteBack,
+		this.#siteForward,
+		this.#siteTitle,
+		this.#siteTools,
+	);
 	readonly #notchPill = h("button", {
 		type: "button",
 		class: "surface-notch-pill",
@@ -410,7 +448,7 @@ export class SurfaceView {
 	readonly #primaryDoor: SurfaceDoorStage;
 	readonly #address: SurfaceAddress;
 	readonly #sitePanel: SurfaceSitePanel;
-	readonly #trialLabel = h("span", { class: "surface-notch-label surface-trial-label", role: "status" }, t("Preview"));
+	readonly #trialLabel = h("span", { class: "surface-trial-label", role: "status", hidden: true });
 	readonly #siteGate = h("div", { class: "surface-site-gate", hidden: true });
 	#siteGateShown = "";
 	#layeredShown = false;
@@ -587,7 +625,23 @@ export class SurfaceView {
 			signal: lifetimeSignal,
 		});
 		this.#viewport.append(this.#siteGate);
+		this.#siteHeader.append(this.#trialLabel);
 		this.#stage.append(this.#canvas, this.#drawer.el, this.#sitePanel.el);
+		const navigation = siteNavigation();
+		if (navigation) {
+			const sync = () => {
+				this.#siteBack.disabled = !navigation.canGoBack;
+				this.#siteForward.disabled = !navigation.canGoForward;
+			};
+			sync();
+			navigation.addEventListener("currententrychange", sync, { signal: lifetimeSignal });
+			this.#siteBack.onclick = () => {
+				if (navigation.canGoBack) void navigation.back().finished.catch(sync);
+			};
+			this.#siteForward.onclick = () => {
+				if (navigation.canGoForward) void navigation.forward().finished.catch(sync);
+			};
+		}
 		this.el.append(this.#stage, this.#panelToggle, this.#backToWorkbench);
 		this.#notchBar.addEventListener("scroll", () => this.#markNotchCut(), { passive: true, signal: lifetimeSignal });
 		this.#bar.addEventListener(
@@ -692,7 +746,7 @@ export class SurfaceView {
 		// WHY: Skip the deferred skeleton flash when returning to a surface whose workspace is already warm in SurfacesStore.
 		const warmSurface = surfaceBySlug(host.store.state, slug);
 		const warmReady = Boolean(
-			warmSurface && host.store.state.workspaces[warmSurface.id] && host.isMountLoading?.(warmSurface) !== true,
+			warmSurface && host.store.state.workspaces[warmSurface.id] && !this.#isMountLoading(warmSurface),
 		);
 		void host.store.openSurface(slug);
 		if (warmReady) this.#contentReady = true;
@@ -1239,7 +1293,7 @@ export class SurfaceView {
 					store.shownPreviewChangeCount(surface.id) > 0,
 			);
 			const waitingForMount = Boolean(
-				!reportMode && !remoteCompare && !showPrimary && this.#host.isMountLoading?.(surface),
+				!reportMode && !remoteCompare && !showPrimary && this.#isMountLoading(surface),
 			);
 			if (reportMode) {
 				this.#clearFrames();
@@ -1271,6 +1325,7 @@ export class SurfaceView {
 				for (const entry of this.#compareDoors.values()) entry.stage.setIdentityTokens(identityTokens);
 			} else if (waitingForWorkspace || waitingForPreview || waitingForMount) {
 				this.#disposeAttachedReport();
+				if (this.#mount && isExternallyHostedWebsite(surface) && this.#isLayered(surface)) this.#disposeMount();
 				this.#clearFrames();
 				this.#showLoading(skeletonKind, t("Opening surface…"));
 			} else {
@@ -1496,7 +1551,7 @@ export class SurfaceView {
 	}
 
 	#fitPhoneCorners(measure = false): boolean {
-		if (!this.#bar.classList.contains("has-phone-corners")) return false;
+		if (!this.#siteHeader.hidden || !this.#bar.classList.contains("has-phone-corners")) return false;
 		const notchShown = this.#hasNotch && !this.#panelsHidden;
 		const cornersKey = `${this.#phoneBarShown}:${notchShown}:${this.#barPinned}:${this.#notch.style.width}:${uiScale()}`;
 		if (!measure && this.#notchResizeObserver && cornersKey === this.#lastPhoneCornersKey) return false;
@@ -1581,7 +1636,9 @@ export class SurfaceView {
 	#hideSitePanel(): void {
 		this.#sitePanel.el.hidden = true;
 		this.#sitePanel.update(undefined);
-		this.el.classList.remove("has-site-panel", "is-site-tall", "is-site-preview");
+		this.#siteHeader.hidden = true;
+		this.#siteHeader.remove();
+		this.el.classList.remove("has-site-panel", "is-website", "is-site-tall", "is-site-preview");
 		this.#siteGate.hidden = true;
 		this.#siteGate.replaceChildren();
 		this.#siteGateShown = "";
@@ -1590,10 +1647,16 @@ export class SurfaceView {
 	}
 
 	#isLayered(surface: SurfaceSummary): boolean {
-		const store = this.#host.store;
-		if (this.#host.sitePanel !== true || !isLayeredWebsite(surface, store.state.surfaceLooks)) return false;
-		if (!this.#host.isSiteLive) return true;
-		return this.#host.isSiteLive(surface) === true;
+		if (this.#host.sitePanel !== true) return false;
+		const edgeLive = this.#host.isSiteLive ? this.#host.isSiteLive(surface) : true;
+		return isLayeredWebsite(surface, edgeLive, this.#host.store.state.surfaceLooks);
+	}
+
+	#isMountLoading(surface: SurfaceSummary): boolean {
+		return (
+			this.#host.isMountLoading?.(surface) === true &&
+			!(isExternallyHostedWebsite(surface) && this.#isLayered(surface))
+		);
 	}
 
 	#drawSitePanel(surface: SurfaceSummary): void {
@@ -1607,6 +1670,7 @@ export class SurfaceView {
 		const sessionShown = layered && store.state.drawer?.surfaceId === surface.id;
 		const shown = layered && !sessionShown;
 		this.#sitePanel.el.hidden = !shown;
+		this.el.classList.toggle("is-website", layered);
 		this.el.classList.toggle("has-site-panel", shown);
 		if (layered) {
 			this.#sitePanel.adoptComposer(this.#composer);
@@ -1617,12 +1681,12 @@ export class SurfaceView {
 			this.#sitePanel.update(undefined);
 		}
 		this.el.classList.toggle("is-site-tall", shown && this.#sitePanel.tall);
-		this.el.classList.toggle(
-			"is-site-preview",
-			layered && store.state.mode === "preview" && !this.#sitePanel.siteOpen,
-		);
+		const gate = shown ? this.#sitePanel.gate() : undefined;
+		this.el.classList.toggle("is-site-preview", layered && store.state.mode === "preview" && !gate);
 		const trial = store.state.layerTrial;
-		if (layered && store.state.mode === "preview") {
+		this.#trialLabel.hidden =
+			!layered || store.state.mode !== "preview" || trial?.surfaceId !== surface.id || !trial.versionId;
+		if (!this.#trialLabel.hidden) {
 			const version =
 				trial?.surfaceId === surface.id && trial.versionId
 					? layerProposals(store.workspace(surface.id))
@@ -1650,12 +1714,10 @@ export class SurfaceView {
 											count: enabled.length,
 										})
 									: t("Trying {letter}", { letter: version.letter });
-			if (this.#trialLabel.textContent !== label) {
-				this.#trialLabel.textContent = label;
-				this.#fitNotch();
-			}
+			this.#trialLabel.hidden = !version;
+			if (this.#trialLabel.textContent !== label) this.#trialLabel.textContent = label;
+			this.#trialLabel.title = label;
 		}
-		const gate = shown ? this.#sitePanel.gate() : undefined;
 		const gateKey = gate ? JSON.stringify(gate) : "";
 		if (gateKey === this.#siteGateShown) return;
 		this.#siteGateShown = gateKey;
@@ -1717,6 +1779,14 @@ export class SurfaceView {
 							: "live";
 		this.#sitePublic = site === "live";
 		const layered = this.#isLayered(surface);
+		this.#siteHeader.hidden = !layered;
+		if (layered && !this.#siteHeader.parentNode) this.#stage.prepend(this.#siteHeader);
+		if (!layered) this.#siteHeader.remove();
+		if (!layered && this.#phoneZoomCorner.parentElement !== this.#bar) {
+			this.#bar.insertBefore(this.#phoneModelCorner, this.#notch);
+			this.#bar.append(this.#phoneZoomCorner);
+			this.#siteTools.replaceChildren();
+		}
 		if (!layered && site === "private" && !this.#address.isWriting) this.#publishWhileNotLive(surface);
 		if (!layered && !directApply && mark === "live" && !this.#address.isWriting)
 			this.#switchAutoPublishOffOwed(surface);
@@ -2086,6 +2156,24 @@ export class SurfaceView {
 				: []),
 		);
 
+		if (layered) {
+			this.#bar.hidden = true;
+			this.#hasNotch = false;
+			this.#barOpen = false;
+			this.#barPinned = false;
+			this.#panelsHidden = false;
+			this.#notchPill.replaceChildren();
+			this.#notchBar.replaceChildren();
+			this.#paintNotch();
+			this.#siteTitle.textContent = surface.title;
+			this.#siteTitle.title = surface.title;
+			const active = document.activeElement;
+			const focused =
+				active instanceof HTMLElement && this.#siteTools.contains(active) ? barFocusKey(active) : undefined;
+			this.#siteTools.replaceChildren(...groups, this.#phoneZoomCorner, this.#phoneModelCorner);
+			restoreBarFocus(this.#siteTools, focused);
+			return;
+		}
 		if (groups.length > 0)
 			groups.push(
 				h(
@@ -2125,9 +2213,7 @@ export class SurfaceView {
 					: t("Preview");
 		const notchCount = effectiveMode !== "preview" && site === "live" && count > 0 ? count : 0;
 		this.#notchPill.replaceChildren(
-			layered && effectiveMode === "preview"
-				? this.#trialLabel
-				: h("span", { class: "surface-notch-label" }, notchLabel),
+			h("span", { class: "surface-notch-label" }, notchLabel),
 			...(showWebsiteZoom && websiteZoom !== DEFAULT_SURFACE_ZOOM
 				? [h("span", { class: "surface-notch-zoom" }, `${Math.round(websiteZoom * 100)}%`)]
 				: []),
@@ -2229,6 +2315,59 @@ export class SurfaceView {
 	#drawMount(surface: SurfaceSummary): void {
 		const store = this.#host.store;
 		const look = store.lookOf(surface);
+		if (
+			surface.externalHostUrl &&
+			(isExternallyHostedWebsite(surface) || (store.state.mode !== "live" && !surface.liveHeadSha)) &&
+			store.state.source === "cloud" &&
+			this.#isLayered(surface)
+		) {
+			const repo = surface.repositoryKey ?? surface.title;
+			const branch = surface.defaultBranch ?? "main";
+			const layers = store.layers(surface.id);
+			const hint =
+				layers.some((layer) => layer.ready) && !layers.some((layer) => layer.on)
+					? t("Turn on a layer to preview it here.")
+					: t("Preview appears here when a change is ready.");
+			const key = JSON.stringify([
+				surface.id,
+				repo,
+				branch,
+				surface.repositorySubpath,
+				surface.externalHostUrl,
+				hint,
+			]);
+			if (this.#mountedFor === key) return;
+			this.#disposeMount();
+			this.#mountedFor = key;
+			this.#mountSlot.replaceChildren(
+				h(
+					"div",
+					{ class: "surface-empty" },
+					h(
+						"div",
+						{ class: "surface-site-gate-card" },
+						h("h2", null, repo),
+						h("p", null, t("Branch {branch}", { branch })),
+						surface.repositorySubpath
+							? h("p", null, t("Folder {folder}", { folder: surface.repositorySubpath }))
+							: null,
+						h("p", { role: "status" }, hint),
+						h(
+							"a",
+							{
+								class: "surface-site-btn",
+								href: surface.externalHostUrl,
+								target: "_blank",
+								rel: "noopener noreferrer",
+							},
+							t("Open {host}", { host: hostOf(surface.externalHostUrl) }),
+							icon("external"),
+						),
+					),
+				),
+			);
+			return;
+		}
 		const key = `${surface.id}:${surface.siteSlug ?? ""}:${surface.archetype}:${look.kind}`;
 		if (key !== this.#mountedFor) {
 			this.#mount?.dispose();
@@ -2268,7 +2407,7 @@ export class SurfaceView {
 				this.#mountSlot.replaceChildren(this.#localHost);
 			} else {
 				// WHY: Retry mount on next update when an ops view (e.g. Files) waits for company team permissions to load.
-				if (this.#mount) this.#mountedFor = key;
+				this.#mountedFor = this.#mount ? key : "";
 				const directApply = isDirectApplySurface(surface, look);
 				const workspace = store.state.workspaces[surface.id];
 				const settingUp =
@@ -2554,6 +2693,7 @@ export class SurfaceView {
 		const state = store.state;
 		const look = store.lookOf(surface);
 		const directApply = isDirectApplySurface(surface, look);
+		const layered = this.#isLayered(surface);
 		const canStart = store.canStartSessions(surface);
 		const pointVisible = !directApply && surface.archetype === "live_build";
 		const pointEnabled = pointVisible && canStart && (this.#primaryDoor.hasShown || Boolean(this.#localFrame));
@@ -2568,6 +2708,7 @@ export class SurfaceView {
 		const key = JSON.stringify([
 			surface.id,
 			directApply,
+			layered,
 			canStart,
 			pointVisible,
 			pointEnabled,
@@ -2592,7 +2733,7 @@ export class SurfaceView {
 					? opsComposerPlaceholder(look.kind)
 					: directApply
 						? t("Describe a change — it applies live")
-						: this.#isLayered(surface)
+						: layered
 							? t("Ask for a change")
 							: t("Describe a change — it runs as its own session");
 		if (instead?.id !== this.#insteadShown) {

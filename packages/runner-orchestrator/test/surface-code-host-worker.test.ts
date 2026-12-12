@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -15,7 +15,12 @@ import {
 	type CodeHostShell,
 	startCodeArea,
 } from "../src/code-host-jobs.ts";
-import { readCodeSiteTree, readSurfacePreviewPlan, readSurfaceSiteTree } from "../src/code-host-sites.ts";
+import {
+	readCodeSiteTree,
+	readSurfacePreviewPlan,
+	readSurfacePreviewPlanAndTree,
+	readSurfaceSiteTree,
+} from "../src/code-host-sites.ts";
 import { ensureSurfaceStarterRepository } from "../src/code-host-surfaces.ts";
 import {
 	SURFACE_CODE_HOST_RPCS,
@@ -1013,6 +1018,147 @@ async function commitFiles(
 const RECIPE_CHECKS = JSON.stringify({
 	checks: [{ name: "build", run: "npm run build" }],
 	preview: { run: "npm ci && npm run build", folder: "dist", timeoutSeconds: 120 },
+});
+
+interface SiteSource {
+	readonly [name: string]: SiteSource | string;
+}
+
+async function previewPlans(files: SiteSource, subpath: string | null = null) {
+	const objects = new Map<string, { header: Buffer; bytes: Buffer }>();
+	const store = (value: SiteSource | string): string => {
+		const kind = typeof value === "string" ? "blob" : "tree";
+		const bytes =
+			typeof value === "string"
+				? Buffer.from(value)
+				: Buffer.concat(
+						Object.entries(value).flatMap(([name, item]) => [
+							Buffer.from(`${typeof item === "string" ? "100644" : "40000"} ${name}\0`),
+							Buffer.from(store(item), "hex"),
+						]),
+					);
+		const id = createHash("sha1").update(`${kind} ${bytes.length}\0`).update(bytes).digest("hex");
+		objects.set(id, { header: Buffer.from(`${id} ${kind} ${bytes.length}\n`), bytes });
+		return id;
+	};
+	const repository = { host: "qorpera" as const, owner: "thetaband", name: "website", baseBranch: "main" };
+	const input = { repository, tree: store(files), subpath };
+	const job: CodeHostJob = {
+		signal: new AbortController().signal,
+		preparedKeptArea: "code/thetaband/website",
+		layout: { companyRoot: "/company", scratchRoot: "/scratch", git: GIT },
+		shell: {
+			async run({ argv, stdin }) {
+				if (argv[0] !== GIT) return { status: 0, stdout: Buffer.alloc(0), stderr: "" };
+				if (!argv.includes("cat-file") || !Buffer.isBuffer(stdin)) throw new Error("Unexpected git call");
+				const chunks = stdin
+					.toString()
+					.trim()
+					.split("\n")
+					.flatMap((id) => {
+						const { header, bytes } = objects.get(id)!;
+						return argv.includes("--batch-check") ? [header] : [header, bytes, Buffer.from("\n")];
+					});
+				return { status: 0, stdout: Buffer.concat(chunks), stderr: "" };
+			},
+		},
+	};
+	const plan = await readSurfacePreviewPlan(job, input);
+	expect(await readSurfacePreviewPlanAndTree(job, input)).toMatchObject(plan);
+	return plan;
+}
+
+describe("Vercel Vite surface plans", () => {
+	const project = {
+		"index.html": "<h1>Source</h1>",
+		"package.json": JSON.stringify({ dependencies: { vite: "6.4.2" } }),
+		"package-lock.json": JSON.stringify({
+			lockfileVersion: 3,
+			packages: { "node_modules/vite": { version: "6.4.2" } },
+		}),
+	};
+	const vercel = {
+		framework: null,
+		installCommand: "cd landing && npm install",
+		buildCommand: "cd landing && npx vite build",
+		outputDirectory: "landing/dist/client",
+		redirects: [{ source: "/privacy", destination: "/privatliv", permanent: true }],
+		rewrites: [{ source: "/(.*)", destination: "/index.html" }],
+	};
+	const run = "npm ci --ignore-scripts --no-audit --no-fund && node node_modules/vite/bin/vite.js build";
+	const source = {
+		"vercel.json": JSON.stringify(vercel),
+		"package.json": JSON.stringify({ scripts: { build: "next build" } }),
+		landing: project,
+		docs: { "index.html": "Docs" },
+	};
+
+	it("builds the selected app from the repository root or matching subpath only", async () => {
+		const expected = {
+			kind: "build",
+			recipe: { run, cwd: "landing", folder: "landing/dist/client", timeoutSeconds: 300 },
+		};
+		expect(await previewPlans(source)).toEqual(expected);
+		expect(await previewPlans(source, "landing")).toEqual(expected);
+		expect(await previewPlans(source, "docs")).toEqual({ kind: "static" });
+	});
+
+	it("uses a root Vite project with a locked dev dependency", async () => {
+		const config = {
+			framework: "vite",
+			installCommand: "npm ci",
+			buildCommand: "vite build",
+			outputDirectory: "dist",
+		};
+		expect(
+			await previewPlans({
+				...project,
+				"package.json": JSON.stringify({ devDependencies: { vite: "^6.4.0" } }),
+				"vercel.json": JSON.stringify(config),
+			}),
+		).toEqual({ kind: "build", recipe: { run, cwd: ".", folder: "dist", timeoutSeconds: 300 } });
+	});
+
+	it("keeps explicit scoped recipes and static Qorpera configurations", async () => {
+		const landing = { ...project, ".qorpera": { "checks.json": RECIPE_CHECKS } };
+		expect(await previewPlans({ ...source, landing }, "landing")).toMatchObject({
+			kind: "build",
+			recipe: { run: "npm ci && npm run build", cwd: "landing", folder: "landing/dist" },
+		});
+		const checks = JSON.stringify({ checks: [{ name: "check", run: "true" }] });
+		expect(await previewPlans({ ...source, ".qorpera": { "checks.json": checks } }, "landing")).toEqual({
+			kind: "static",
+		});
+	});
+
+	it.each([
+		{ buildCommand: "cd landing && npx vite build && echo extra" },
+		{ buildCommand: "cd ../landing && npx vite build" },
+		{ installCommand: "cd landing && npm install; echo extra" },
+		{ installCommand: "cd docs && npm install" },
+		{ outputDirectory: "landing/../docs" },
+		{ outputDirectory: "landing/src" },
+		{ outputDirectory: "/landing/dist/client" },
+		{ framework: "nextjs" },
+		{ buildCommand: ["cd landing && npx vite build"] },
+	])("does not execute unsupported Vercel configuration %j", async (override) => {
+		const config = JSON.stringify({ ...vercel, ...override });
+		expect(await previewPlans({ ...source, "vercel.json": config }, "landing")).toEqual({ kind: "static" });
+	});
+
+	it("requires readable configuration and a locked Vite package in the chosen directory", async () => {
+		for (const text of ["{", "null", "[]", " ".repeat(65_536) + JSON.stringify(vercel)]) {
+			expect(await previewPlans({ ...source, "vercel.json": text }, "landing")).toEqual({ kind: "static" });
+		}
+		for (const landing of [
+			{ "index.html": "app", "package.json": project["package.json"] },
+			{ ...project, "package-lock.json": "{}" },
+			{ ...project, "package.json": "{}" },
+			{ ...project, "package.json": "{" },
+		]) {
+			expect(await previewPlans({ ...source, landing }, "landing")).toEqual({ kind: "static" });
+		}
+	});
 });
 
 function previewClaim(baseSha: string, previewId: string, lease: string) {
