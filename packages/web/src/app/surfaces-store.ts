@@ -6964,7 +6964,12 @@ export class SurfacesStore {
 						continue;
 					}
 					if (previewState?.primary.previewId) {
-						this.#previewIdSelectionKey.set(previewState.primary.previewId, info.selectionKey);
+						const { previewId, toggledChangeIds } = previewState.primary;
+						if (this.state.layered[surfaceId] && [...toggledChangeIds].sort().join(",") !== info.toggledKey) {
+							this.#previewIdSelectionKey.delete(previewId);
+						} else {
+							this.#previewIdSelectionKey.set(previewId, info.selectionKey);
+						}
 					}
 					if (previewState && (previewState.primary.status !== "live_baseline" || !info.hasOpenChanges)) {
 						this.#previewSyncRetryCounts.delete(surfaceId);
