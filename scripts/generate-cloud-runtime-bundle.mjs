@@ -181,7 +181,7 @@ const activationRequires = Object.freeze([
 	[
 		"20260930985000_swarm_gemini_coding_admission",
 		"#2602 explicit Gemini coding selection and admission",
-		"to_regprocedure('public.qorpera_gemini_coding_available(uuid,uuid)') is not null and to_regprocedure('public.qorpera_run_is_gemini_coding(public.qorpera_execution_runs)') is not null and strpos(coalesce(pg_get_functiondef(to_regprocedure('public.qorpera_gemini_coding_selected(uuid,uuid)')), ''), 'qorpera_gemini_coding_available') > 0 and exists (select 1 from pg_constraint where conrelid='public.qorpera_member_default_models'::regclass and conname='qorpera_member_default_models_coding_model_check' and pg_get_constraintdef(oid) like '%gemini-4-neon%' and convalidated)",
+		"to_regprocedure('public.qorpera_gemini_coding_available(uuid,uuid)') is not null and to_regprocedure('public.qorpera_run_is_gemini_coding(public.qorpera_execution_runs)') is not null and strpos(coalesce(pg_get_functiondef(to_regprocedure('public.qorpera_gemini_coding_selected(uuid,uuid)')), ''), 'qorpera_gemini_coding_available') > 0 and exists (select 1 from pg_constraint where conrelid=to_regclass('public.qorpera_member_default_models') and conname='qorpera_member_default_models_coding_model_check' and pg_get_constraintdef(oid) like '%gemini-4-neon%' and convalidated)",
 	],
 ]);
 const activationRequiresSql = activationRequires
