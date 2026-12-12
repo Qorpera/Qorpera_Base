@@ -187,7 +187,7 @@ const INDEX_LINES: Readonly<Record<string, string>> = {
 	subagent_wait: "wait for async subagents and collect their structured findings",
 	subagent_status: "check live status and results of subagents spawned in this run",
 	subagent_cancel: "cancel a running ephemeral subagent",
-	manage_mission: "plan and track dependent tasks",
+	manage_mission: "coordinate work across surfaces in the background",
 	swarm_post_note: "share a mission note",
 	swarm_read_board: "read mission notes and contracts",
 	spawn_cross_surface_session: "hand off to another surface",

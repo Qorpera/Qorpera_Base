@@ -192,6 +192,19 @@ describe("pending updates", () => {
 	const recorded = (lines: string[]) => newestReflections(parseReflections(lines.join("\n")));
 	const ids = (updates: readonly PlatformUpdate[]) => updates.map((update) => update.id);
 
+	it("keeps background coordination guidance pending after the original capability was recorded", () => {
+		const capability = "missions-dag-and-cross-surface-swarms";
+		const guidance = PLATFORM_UPDATES.find((entry) => entry.id === "background-agent-coordination")!;
+		const history = recorded([`- ${capability} | 2026-12-12 | use | Coordinate work across surfaces.`]);
+		const pending = pendingPlatformUpdates(PLATFORM_UPDATES, history, "2026-12-12", guidance.date);
+		expect(ids(pending)).toContain(guidance.id);
+		expect(ids(pending)).not.toContain(capability);
+		expect(guidance.kind).toBe("behaviour");
+		expect(guidance.text).toContain("Co-Founder chat asks for one approval");
+		expect(guidance.text).toContain("Never ask a member to supervise agents");
+		expect(PLATFORM_UPDATES.map((entry) => entry.text).join("\n")).not.toMatch(/Mission Control|\[mission:/i);
+	});
+
 	it("are every update since the company was made when nothing is recorded, oldest first", () => {
 		expect(ids(pendingPlatformUpdates(FIXTURE_UPDATES, new Map(), "2026-11-01", "2026-11-20"))).toEqual([
 			"bank-kit",

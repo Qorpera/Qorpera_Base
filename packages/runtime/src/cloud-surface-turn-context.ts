@@ -739,7 +739,7 @@ export function buildSurfaceTurnBrief(binding: SurfaceTurnBriefInput): string {
 		headerLines.join("\n"),
 		isFolderOnly
 			? (binding.missionId
-					? "## Surface Projection & Mission Review\nStage changes to Company Files with `stage_surface_patch` for the member to approve with the mission. "
+					? "## Surface Projection & Review\nStage changes to Company Files with `stage_surface_patch` for the member to review together with the related changes. "
 					: "## Surface Projection & Direct Apply\n" +
 						"This Surface projects its Company Files folder directly into the live interface. " +
 						"Changes you stage with `stage_surface_patch` apply automatically when your turn finishes (no preview switch or manual approval step; members can step Back and Forward across versions at any time). ") +
@@ -751,7 +751,7 @@ export function buildSurfaceTurnBrief(binding: SurfaceTurnBriefInput): string {
 				(binding.sourceKind === "native_ops"
 					? ""
 					: binding.missionId
-						? "Leave your work staged for the member to approve with the mission. "
+						? "Leave your work staged for the member to review together with the related changes. "
 						: isDirectApply
 							? "Changes you commit and record apply automatically to the live interface when your turn finishes (rebuilding and health-checking before promoting live, with no manual approval ceremony; members can step Back and Forward across versions at any time). Avoid option groups unless the member explicitly asks to compare choices. "
 							: `${SURFACE_SESSION_REVIEW} `) +
@@ -1145,6 +1145,7 @@ export function buildSurfaceTurnBrief(binding: SurfaceTurnBriefInput): string {
 				`This session is part of Mission \`${binding.missionId}\`.`,
 				`Shared contract files live under \`QorperaOS/missions/${binding.missionId}/contracts/\`.`,
 				"Use `swarm_read_board` to read contracts or findings posted by sibling tasks across Surfaces, and `swarm_post_note` to publish API shapes, schemas, or handoffs for downstream tasks. Reserve the topic `lesson` for concise, reusable findings on this Surface that should inform future work after the mission ships.",
+				"Keep task coordination internal. Report results and blockers to the coordinating agent. Ask the member only for a decision they need to make. The Co-Founder chat collects one approval for all linked changes.",
 			].join("\n"),
 		);
 	}

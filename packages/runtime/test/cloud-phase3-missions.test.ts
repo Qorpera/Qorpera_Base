@@ -84,6 +84,10 @@ describe("Phase 3 missions, blackboard, cross-surface tools, and sub-worker dept
 			agentId: identity.staffAgentId,
 			agentLabel: "Co-Founder",
 		});
+		const guidance = tools.find((tool) => tool.name === "manage_mission")?.description;
+		expect(guidance).toContain("in the background");
+		expect(guidance).toContain("Co-Founder chat requests one approval");
+		expect(guidance).not.toMatch(/\[mission:|live card|Mission Control/i);
 		const boundary = new CloudNativeToolBoundary({
 			companyId: identity.companyId,
 			runId: binding.runId,
@@ -283,7 +287,8 @@ describe("Phase 3 missions, blackboard, cross-surface tools, and sub-worker dept
 		});
 		expect(brief).toContain("coding_report_progress");
 		expect(brief).toContain("independent reviewer");
-		expect(brief).toContain("approve with the mission");
+		expect(brief).toContain("review together with the related changes");
+		expect(brief).toContain("Keep task coordination internal");
 		expect(brief).not.toContain("apply automatically");
 		expect(brief).toContain("## Mission Coordination");
 		expect(brief).toContain(`QorperaOS/missions/${missionId}/contracts/`);
@@ -298,7 +303,8 @@ describe("Phase 3 missions, blackboard, cross-surface tools, and sub-worker dept
 			missionId,
 			reviewPolicy: "checks_only",
 		});
-		expect(folderBrief).toContain("approve with the mission");
+		expect(folderBrief).toContain("review together with the related changes");
+		expect(folderBrief).toContain("Keep task coordination internal");
 		expect(folderBrief).not.toContain("apply automatically");
 		expect(folderBrief).not.toContain("coding_report_progress");
 	});
