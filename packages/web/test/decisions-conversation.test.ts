@@ -362,7 +362,10 @@ describe("open decisions in the Co-Founder's chat", () => {
 	});
 	it("synchronizes the inline mission, decision dock and ship failure without a second approval", async () => {
 		const ac = new AbortController();
-		const ready = makeMission({ profileId: profileA.profileId });
+		const ready = makeMission({
+			profileId: profileA.profileId,
+			tasks: makeMission().tasks.map((task) => ({ ...task, autoPublish: task.taskKey === "web" })),
+		});
 		const client = missionClient(ready);
 		const missions = new MissionsStore(ready.profileId, client, ac.signal);
 		missions.setAccess(true, true);
@@ -377,11 +380,15 @@ describe("open decisions in the Co-Founder's chat", () => {
 				f.view.el.querySelector<HTMLButtonElement>(".decision-surface-strip [data-act=mission-ship]");
 			expect(inline()).toBeTruthy();
 			expect(dock()).toBeTruthy();
+			expect(f.view.el.querySelector(".decision-surface-strip")?.textContent).toContain(
+				"Approval also publishes changes on Customer Web.",
+			);
 			client.shipMission.mockRejectedValueOnce(new Error("Approval changed"));
 			dock()!.click();
 			inline()!.click();
 			await settle();
 			expect(client.shipMission).toHaveBeenCalledTimes(1);
+			expect(client.shipMission).toHaveBeenCalledWith(ready.id, ready.reviewToken, expect.any(AbortSignal));
 			expect(f.view.el.querySelectorAll(".mission-action-error")).toHaveLength(2);
 			inline()!.click();
 			await settle();

@@ -87,6 +87,7 @@ function checksBadgeFor(task: SwarmTask): HTMLElement | null {
 export function canShipMission(mission: SwarmMission): boolean {
 	return (
 		mission.status === "ready" &&
+		!!mission.reviewToken &&
 		mission.tasks.length > 0 &&
 		mission.tasks.every(
 			(task) =>
@@ -98,6 +99,15 @@ export function canShipMission(mission: SwarmMission): boolean {
 				task.checksSummary?.status !== "running",
 		)
 	);
+}
+
+export function missionPublishNotice(mission: SwarmMission): string | null {
+	const titles = new Set(
+		mission.tasks.filter((task) => task.autoPublish && task.openChangeCount > 0).map((task) => task.surfaceTitle),
+	);
+	return titles.size
+		? t("Approval also publishes changes on {surfaces}.", { surfaces: [...titles].join(", ") })
+		: null;
 }
 
 export function replaceMissionCards(parent: HTMLElement, ...cards: HTMLElement[]): void {
@@ -119,6 +129,7 @@ export function replaceMissionCards(parent: HTMLElement, ...cards: HTMLElement[]
 export function renderMissionBriefCard(mission: SwarmMission, actions: MissionBriefCardActions = {}): HTMLElement {
 	const readyCount = mission.tasks.filter((task) => task.status === "ready" || task.status === "completed").length;
 	const shippable = canShipMission(mission);
+	const publishNotice = shippable ? missionPublishNotice(mission) : null;
 	const cancellable = !["completed", "shipping", "cancelled"].includes(mission.status);
 	const busy = actions.busy === true;
 
@@ -129,7 +140,11 @@ export function renderMissionBriefCard(mission: SwarmMission, actions: MissionBr
 			"div",
 			{ class: "mission-brief-title-row" },
 			h("strong", { class: "mission-brief-title" }, mission.title),
-			h("span", { class: `mission-status-pill is-${mission.status}` }, missionStatusLabel(mission.status)),
+			h(
+				"span",
+				{ class: `mission-status-pill is-${mission.status}` },
+				mission.status === "ready" && !shippable ? t("Needs attention") : missionStatusLabel(mission.status),
+			),
 		),
 		h(
 			"div",
@@ -359,10 +374,14 @@ export function renderMissionBriefCard(mission: SwarmMission, actions: MissionBr
 					t("Waiting for each merge to land in dependency order."),
 				)
 			: null,
+		mission.status === "ready" && !shippable && !mission.shipError
+			? h("p", { class: "mission-action-error", role: "status" }, t("Review outstanding tracks before shipping."))
+			: null,
 		mission.tasks.length ? taskList : null,
 		notesSection.childElementCount ? notesSection : null,
 		actions.error ? h("p", { class: "mission-action-error", role: "alert" }, actions.error) : null,
 		shipSummaryEl,
+		publishNotice ? h("p", { class: "mission-shipping" }, publishNotice) : null,
 		footer,
 	);
 }

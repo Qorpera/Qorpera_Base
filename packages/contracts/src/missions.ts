@@ -64,6 +64,7 @@ export interface SwarmTask {
 	readonly checksSummary: SurfaceSessionChecksSummary | null;
 	readonly question: SurfaceSessionQuestion | null;
 	readonly openChangeCount: number;
+	readonly autoPublish: boolean;
 	readonly createdAt: string;
 	readonly updatedAt: string;
 }
@@ -92,6 +93,7 @@ export interface SwarmMission {
 	readonly boardNotes: readonly SwarmBoardNote[];
 	readonly boardNoteCount?: number;
 	readonly shipError?: string | null;
+	readonly reviewToken: string | null;
 	readonly summaryOnly?: boolean;
 	readonly shipSummary: SwarmMissionShipSummary | null;
 	readonly tasks: readonly SwarmTask[];
@@ -190,6 +192,7 @@ export function parseSwarmTask(value: unknown, field = "task"): SwarmTask {
 				: null,
 		question: parseQuestion(rec.question),
 		openChangeCount,
+		autoPublish: rec.autoPublish === true,
 		createdAt: parseStringField(rec.createdAt, `${field}.createdAt`),
 		updatedAt: parseStringField(rec.updatedAt, `${field}.updatedAt`),
 	};
@@ -237,6 +240,8 @@ export function parseSwarmMission(value: unknown, field = "mission"): SwarmMissi
 				? Math.max(rec.boardNoteCount, notesRaw.length)
 				: notesRaw.length,
 		summaryOnly: rec.summaryOnly === true,
+		reviewToken:
+			typeof rec.reviewToken === "string" && /^[0-9a-f]{64}$/.test(rec.reviewToken) ? rec.reviewToken : null,
 		shipError: parseOptionalString(rec.shipError, `${field}.shipError`),
 		shipSummary: parseShipSummary(rec.shipSummary, `${field}.shipSummary`),
 		tasks: tasksRaw.map((task, idx) => parseSwarmTask(task, `${field}.tasks[${idx}]`)),

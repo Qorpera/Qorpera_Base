@@ -81,7 +81,7 @@ export class MissionsStore {
 
 	#watchShipping(): void {
 		clearTimeout(this.#shipping);
-		if (this.missions.some((m) => m.status === "shipping")) {
+		if ([...this.store.get().entries.values()].some((entry) => entry.mission?.status === "shipping")) {
 			this.#shipping = setTimeout(() => this.hint(), 8000);
 		}
 	}
@@ -110,6 +110,7 @@ export class MissionsStore {
 					prior &&
 					!prior.summaryOnly &&
 					prior.updatedAt === mission.updatedAt &&
+					prior.reviewToken === mission.reviewToken &&
 					prior.status === mission.status &&
 					mission.summaryOnly
 				)
@@ -117,6 +118,9 @@ export class MissionsStore {
 				entries.set(mission.id, { mission, error: prior ? current?.error : undefined });
 			}
 			this.store.set({ ids, entries });
+			for (const [id, entry] of entries) {
+				if (entry.mission?.status === "shipping" && !ids.includes(id)) void this.load(id, true);
+			}
 		} catch (error) {
 			if (!signal.aborted)
 				this.store.set({ error: error instanceof Error ? error.message : t("Could not load missions.") });
@@ -147,6 +151,7 @@ export class MissionsStore {
 			if (signal.aborted || this.entry(id) !== request) return;
 			if (mission.id !== id || mission.profileId !== this.#companyId) throw new Error();
 			this.#set(id, { mission });
+			this.#watchShipping();
 		} catch {
 			if (!signal.aborted && this.entry(id) === request)
 				this.#set(id, { mission: current?.mission, error: t("Mission unavailable in this company.") });
@@ -156,6 +161,7 @@ export class MissionsStore {
 	async #change(
 		id: string,
 		operation: (mission: SwarmMission, signal: AbortSignal) => Promise<SwarmMission>,
+		reloadAfterFailure = false,
 	): Promise<void> {
 		const signal = this.#access?.signal;
 		const current = this.entry(id);
@@ -172,8 +178,17 @@ export class MissionsStore {
 				throw new Error(t("Mission unavailable in this company."));
 			this.#set(id, { mission: updated });
 		} catch (error) {
-			if (!signal.aborted)
-				this.#set(id, { mission, error: error instanceof Error ? error.message : t("Mission action failed.") });
+			if (signal.aborted) return;
+			const refreshed = reloadAfterFailure
+				? await this.#client.getMission(id, signal).catch(() => undefined)
+				: undefined;
+			if (signal.aborted) return;
+			const latest = refreshed?.id === id && refreshed.profileId === this.#companyId ? refreshed : mission;
+			const settled = latest.status === "shipping" || latest.status === "completed";
+			this.#set(id, {
+				mission: latest,
+				error: settled ? undefined : error instanceof Error ? error.message : t("Mission action failed."),
+			});
 		} finally {
 			if (!signal.aborted) {
 				this.#revision++;
@@ -182,10 +197,17 @@ export class MissionsStore {
 		}
 	}
 
-	async ship(id: string): Promise<void> {
-		const mission = this.entry(id)?.mission;
-		if (!mission || !canShipMission(mission)) return;
-		await this.#change(id, (_, signal) => this.#client.shipMission(id, signal));
+	async ship(id: string, reviewToken: string | null): Promise<void> {
+		const entry = this.entry(id);
+		if (
+			!entry?.mission ||
+			entry.busy ||
+			!reviewToken ||
+			reviewToken !== entry.mission.reviewToken ||
+			!canShipMission(entry.mission)
+		)
+			return;
+		await this.#change(id, (_, signal) => this.#client.shipMission(id, reviewToken, signal), true);
 	}
 
 	cardActions(id: string): MissionBriefCardActions {
@@ -202,7 +224,7 @@ export class MissionsStore {
 							if (value) this.#drafts.set(id, value);
 							else this.#drafts.delete(id);
 						},
-						onShip: () => this.ship(id),
+						onShip: () => this.ship(id, entry?.mission?.reviewToken ?? null),
 						onCancel: () => this.#change(id, (_, signal) => this.#client.cancelMission(id, signal)),
 						onPostNote: (_: string, body: string) =>
 							this.#change(id, async (mission, signal) => {

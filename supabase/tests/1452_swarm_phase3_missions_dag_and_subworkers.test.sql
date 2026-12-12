@@ -34,6 +34,7 @@ declare
 	v_cross_lease uuid;
 	v_member_handoff jsonb;
 	v_shipped jsonb;
+	v_token text;
 	v_cancel_m jsonb;
 	v_errcode text;
 	v_ordered jsonb;
@@ -205,7 +206,7 @@ begin
 	set local role authenticated;
 	v_errcode := null;
 	begin
-		perform public.qorpera_ship_mission(v_mission_id);
+		perform public.qorpera_ship_mission(v_mission_id, v_token);
 	exception when others then
 		v_errcode := sqlstate;
 	end;
@@ -248,10 +249,36 @@ begin
 
 	perform pg_temp.sp3_as(v_owner);
 	set local role authenticated;
-	v_shipped := public.qorpera_ship_mission(v_mission_id);
+	v_token := public.qorpera_get_mission(v_mission_id) ->> 'reviewToken';
+	perform pg_temp.sp3_assert(v_token ~ '^[0-9a-f]{64}$'
+		and v_token = public.qorpera_list_missions(v_company) #>> '{0,reviewToken}'
+		and v_mission ->> 'reviewToken' is null, 'member list and detail bind the same review, agent has no approval token');
+	begin
+		perform public.qorpera_ship_mission(v_mission_id, null);
+		raise exception 'A mission approval must include the reviewed tracks';
+	exception when sqlstate '55000' then null;
+	end;
+	reset role;
+	update public.qorpera_surface_changes set head_sha = repeat('d', 40)
+	where session_id = v_web_sess and status = 'staged';
+	set local role authenticated;
+	begin
+		perform public.qorpera_ship_mission(v_mission_id, v_token);
+		raise exception 'A changed revision with the same task and change IDs must be reviewed again';
+	exception when sqlstate '55000' then
+		perform pg_temp.sp3_assert(sqlerrm like 'This mission changed.%', 'stale approval fails with an actionable error');
+	end;
+	perform pg_temp.sp3_assert(public.qorpera_get_mission(v_mission_id) ->> 'status' = 'ready'
+		and public.qorpera_get_mission(v_mission_id) ->> 'reviewToken' <> v_token,
+		'no upstream work is launched by a stale approval');
+	reset role;
+	update public.qorpera_surface_changes set head_sha = repeat('b', 40)
+	where session_id = v_web_sess and status = 'staged';
+	set local role authenticated;
+	v_shipped := public.qorpera_ship_mission(v_mission_id, v_token);
 	perform pg_temp.sp3_assert(
 		v_shipped ->> 'status' = 'shipping' and v_shipped ->> 'shipSummary' is null
-		and v_shipped ->> 'completedAt' is null and public.qorpera_ship_mission(v_mission_id) = v_shipped,
+		and v_shipped ->> 'completedAt' is null and public.qorpera_ship_mission(v_mission_id, v_token) = v_shipped,
 		'approval waits for the worker and retrying a shipping request is idempotent'
 	);
 	v_errcode := null;
@@ -289,8 +316,27 @@ begin
 		jsonb_array_length(public.qorpera_read_swarm_diagnostics(v_company, 7) -> 'lessons') = 0,
 		'failed merge records no success lesson'
 	);
-	perform public.qorpera_ship_mission(v_mission_id);
+	perform pg_temp.sp3_assert(v_token <> (public.qorpera_get_mission(v_mission_id) ->> 'reviewToken'),
+		'a failed attempt needs a new review even when the changes are identical');
+	v_token := public.qorpera_get_mission(v_mission_id) ->> 'reviewToken';
+	perform public.qorpera_ship_mission(v_mission_id, v_token);
 	reset role;
+	begin
+		update public.qorpera_surfaces set auto_publish = true where id = v_web_surface;
+		perform set_config('request.jwt.claims', '{"role":"service_role"}', true);
+		set local role service_role;
+		v_job := public.qorpera_surface_claim_pending_jobs_for_lane(16, 'code_repo') #> '{merges,0}';
+		perform public.qorpera_surface_complete_merge(
+			(v_job ->> 'jobId')::uuid, 'landed', repeat('a', 40), repeat('b', 40), p_lease_token => (v_job ->> 'leaseToken')::uuid
+		);
+		v_mission := public.qorpera_native_mission_inspect(v_company, v_mission_id) -> 'mission';
+		perform pg_temp.sp3_assert(v_mission ->> 'status' = 'ready'
+			and v_mission ->> 'shipError' like '%Track changed after approval%'
+			and jsonb_array_length(public.qorpera_surface_claim_pending_jobs_for_lane(16, 'code_repo') -> 'merges') = 0,
+			'changed downstream publishing settings cannot take effect under an earlier approval');
+		raise sqlstate 'PT001' using message = 'Restore the original publishing setting and in-flight job';
+	exception when sqlstate 'PT001' then null;
+	end;
 	perform set_config('request.jwt.claims', '{"role":"service_role"}', true);
 	set local role service_role;
 	foreach v_change_session in array array[v_api_sess, v_web_sess] loop
@@ -309,7 +355,7 @@ begin
 	set local role authenticated;
 	v_shipped := public.qorpera_get_mission(v_mission_id);
 	perform pg_temp.sp3_assert(
-		public.qorpera_ship_mission(v_mission_id) = v_shipped and public.qorpera_cancel_mission(v_mission_id) = v_shipped,
+		public.qorpera_ship_mission(v_mission_id, v_token) = v_shipped and public.qorpera_cancel_mission(v_mission_id) = v_shipped,
 		'completed mission cannot be shipped twice or relabelled cancelled'
 	);
 	perform pg_temp.sp3_assert(

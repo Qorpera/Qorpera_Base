@@ -86,7 +86,9 @@ describe("Mission Brief Card & Mission Control View", () => {
 		expect(view.el.querySelectorAll(".mission-brief-card")).toHaveLength(2);
 
 		view.el.querySelector<HTMLButtonElement>('[data-act="mission-ship"]')!.click();
-		await vi.waitFor(() => expect(client.shipMission).toHaveBeenCalledWith(ready.id, expect.any(AbortSignal)));
+		await vi.waitFor(() =>
+			expect(client.shipMission).toHaveBeenCalledWith(ready.id, ready.reviewToken, expect.any(AbortSignal)),
+		);
 		view.dispose();
 		ac.abort();
 	});
@@ -104,6 +106,10 @@ describe("Mission Brief Card & Mission Control View", () => {
 				false,
 			);
 		expect(canShipMission({ ...mission, status: "failed" })).toBe(false);
+		expect(canShipMission({ ...mission, reviewToken: null })).toBe(false);
+		const stale = renderMissionBriefCard({ ...mission, reviewToken: null }, { onShip: vi.fn() });
+		expect(stale.querySelector("[data-act=mission-ship]")).toBeNull();
+		expect(stale.textContent).toContain("Review outstanding tracks");
 		const failed = { ...mission, status: "failed" as const, shipError: "Review the checkout conflict" };
 		const client = missionClient(failed);
 		const ac = new AbortController();
@@ -180,7 +186,10 @@ describe("Mission Brief Card & Mission Control View", () => {
 				}),
 		);
 		const pending = missions.refresh();
-		await Promise.all([missions.ship(mission.id), missions.ship(mission.id)]);
+		await Promise.all([
+			missions.ship(mission.id, mission.reviewToken),
+			missions.ship(mission.id, mission.reviewToken),
+		]);
 		expect(client.shipMission).toHaveBeenCalledTimes(1);
 		expect(view.el.textContent).toContain("Waiting for each merge");
 		expect(view.el.querySelector("[data-act=mission-ship]")).toBeNull();
@@ -197,6 +206,52 @@ describe("Mission Brief Card & Mission Control View", () => {
 		ac.abort();
 	});
 
+	it("shows auto-publishing, rejects stale approvals and recovers lost merge receipts", async () => {
+		const mission = makeMission();
+		const changed = {
+			...mission,
+			reviewToken: "b".repeat(64),
+			tasks: mission.tasks.map((task) => ({ ...task, autoPublish: task.taskKey === "web" })),
+		};
+		const client = missionClient(mission);
+		const ac = new AbortController();
+		const missions = new MissionsStore(mission.profileId, client, ac.signal);
+		missions.setAccess(true, true);
+		const view = new MissionControlView({ missions, signal: ac.signal });
+		await vi.waitFor(() => expect(missions.missions).toHaveLength(1));
+		const original = missions.cardActions(mission.id);
+		client.getMission.mockResolvedValueOnce(changed);
+		client.shipMission.mockRejectedValueOnce(new Error("This mission changed."));
+		await original.onShip!(mission.id);
+		expect(view.el.textContent).toContain("This mission changed.");
+		expect(view.el.textContent).toContain("Approval also publishes changes on Customer Web.");
+		await original.onShip!(mission.id);
+		expect(client.shipMission).toHaveBeenCalledTimes(1);
+		client.shipMission.mockRejectedValueOnce(new Error("Connection lost"));
+		client.getMission.mockResolvedValueOnce({ ...changed, status: "shipping", reviewToken: null });
+		await missions.ship(mission.id, changed.reviewToken);
+		expect(client.shipMission).toHaveBeenLastCalledWith(mission.id, changed.reviewToken, expect.any(AbortSignal));
+		expect(view.el.querySelector("[data-act=mission-ship]")).toBeNull();
+		expect(view.el.textContent).toContain("Waiting for each merge");
+		expect(view.el.textContent).not.toContain("Connection lost");
+		ac.abort();
+	});
+
+	it("updates shipping cards opened from chat outside the main list", async () => {
+		const mission = makeMission({ status: "shipping", reviewToken: null });
+		const client = missionClient(mission);
+		client.listMissions.mockResolvedValue([]);
+		const ac = new AbortController();
+		const missions = new MissionsStore(mission.profileId, client, ac.signal);
+		missions.setAccess(true, true);
+		await missions.load(mission.id);
+		expect(missions.entry(mission.id)?.mission?.status).toBe("shipping");
+		client.getMission.mockResolvedValue({ ...mission, status: "completed" });
+		await missions.refresh();
+		await vi.waitFor(() => expect(missions.entry(mission.id)?.mission?.status).toBe("completed"));
+		ac.abort();
+	});
+
 	it("refuses a mission in another company even if the viewer belongs to both", async () => {
 		const mission = makeMission();
 		const client = missionClient(mission);
@@ -207,7 +262,7 @@ describe("Mission Brief Card & Mission Control View", () => {
 		expect(missions.entry(mission.id)?.mission).toBeUndefined();
 		expect(missions.entry(mission.id)?.error).toMatch(/unavailable/);
 		expect(missions.missions).toHaveLength(0);
-		await missions.ship(mission.id);
+		await missions.ship(mission.id, mission.reviewToken);
 		expect(client.shipMission).not.toHaveBeenCalled();
 		ac.abort();
 	});
@@ -231,7 +286,12 @@ describe("Mission Brief Card & Mission Control View", () => {
 		expect(listed[0]?.id).toBe(ready.id);
 		const loaded = await client.getMission(ready.id);
 		expect(loaded.title).toBe("Checkout v2 launch");
-		const shipped = await client.shipMission(ready.id);
+		const shipped = await client.shipMission(ready.id, loaded.reviewToken!);
+		expect(rpc).toHaveBeenCalledWith(
+			"qorpera_ship_mission",
+			{ p_mission_id: ready.id, p_review_token: ready.reviewToken },
+			undefined,
+		);
 		expect(shipped.status).toBe("completed");
 	});
 });

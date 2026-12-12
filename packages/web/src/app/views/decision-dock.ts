@@ -15,7 +15,7 @@ import { agentFigure } from "../../ui/avatar.ts";
 import { h, personAvatar, replace } from "../../ui/dom.ts";
 import { renderInteractionCard } from "../../ui/interaction-card.ts";
 import type { MailAddressCalls } from "../../ui/mail-address.ts";
-import { canShipMission } from "../../ui/mission-brief-card.ts";
+import { canShipMission, missionPublishNotice } from "../../ui/mission-brief-card.ts";
 import { presentationLocale, t } from "../../ui/preferences.ts";
 import type { OpenQuestions } from "../open-questions.ts";
 import type { QuestionDockHost } from "./question-dock.ts";
@@ -559,9 +559,11 @@ export class DecisionDock {
 			readonly sessionId?: string;
 			readonly explorationId?: string;
 			readonly missionId?: string;
+			readonly reviewToken?: string;
 			readonly busy?: boolean;
 			readonly error?: string;
 			readonly questionText?: string;
+			readonly publishNotice?: string | null;
 			readonly options?: readonly string[];
 		}> = [];
 		for (const mission of readyMissions) {
@@ -571,6 +573,7 @@ export class DecisionDock {
 					"mission",
 					mission.id,
 					mission.updatedAt,
+					mission.reviewToken,
 					writable,
 					missions?.entry(mission.id)?.busy,
 					missions?.entry(mission.id)?.error,
@@ -584,7 +587,9 @@ export class DecisionDock {
 				title: mission.title,
 				kind: "mission",
 				missionId: mission.id,
+				reviewToken: mission.reviewToken ?? undefined,
 				questionText: mission.goal,
+				publishNotice: missionPublishNotice(mission),
 			});
 		}
 		for (const workspace of Object.values(surfaces?.state.workspaces ?? {})) {
@@ -669,6 +674,7 @@ export class DecisionDock {
 						h("span", { class: "decision-surface-surface" }, item.surfaceTitle),
 						h("strong", { class: "decision-surface-title" }, item.title),
 						item.questionText ? h("p", { class: "decision-surface-question" }, item.questionText) : null,
+						item.publishNotice ? h("strong", { class: "decision-surface-title" }, item.publishNotice) : null,
 						item.error ? h("p", { class: "mission-action-error", role: "alert" }, item.error) : null,
 					),
 					h(
@@ -688,7 +694,7 @@ export class DecisionDock {
 									),
 								)
 							: []),
-						item.kind === "mission" && item.missionId && missions && writable
+						item.kind === "mission" && item.missionId && item.reviewToken && missions && writable
 							? h(
 									"button",
 									{
@@ -696,7 +702,7 @@ export class DecisionDock {
 										class: "btn btn-small btn-primary",
 										"data-act": "mission-ship",
 										disabled: item.busy === true,
-										onclick: () => void missions.ship(item.missionId!),
+										onclick: () => void missions.ship(item.missionId!, item.reviewToken!),
 									},
 									t("Approve & Ship Mission"),
 								)

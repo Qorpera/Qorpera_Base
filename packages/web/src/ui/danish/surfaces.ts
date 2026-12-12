@@ -1016,6 +1016,8 @@ export const SURFACES: Record<string, string> = {
 	"Confirm stop": "Bekræft stop",
 	Handoff: "Overdragelse",
 	"Mission notes": "Missionsnoter",
+	"Approval also publishes changes on {surfaces}.": "Godkendelsen udgiver også ændringer på {surfaces}.",
+	"Review outstanding tracks before shipping.": "Gennemgå udestående spor før udgivelse.",
 	"See all {count} notes": "Se alle {count} noter",
 	"Mission unavailable in this company.": "Missionen er ikke tilgængelig i denne virksomhed.",
 	"Waiting for each merge to land in dependency order.":

@@ -330,6 +330,59 @@ $$;
 revoke all on function public.qorpera_mission_has_cycle(uuid)
 	from public, anon, authenticated, service_role, qorpera_secret_broker;
 
+create function public.qorpera_mission_track_fingerprint(p_session_id uuid)
+returns text language sql stable security definer set search_path = '' as $$
+	select encode(extensions.digest(convert_to(jsonb_build_array(
+		s.id, s.branch_head_sha, s.review_policy, s.verification_passed, s.checks_summary,
+		sf.id, sf.repository_key, sf.repository_subpath, sf.default_branch, sf.folder_root,
+		sf.site_id, sf.auto_publish, sf.publish_target,
+		(select jsonb_agg(jsonb_build_array(
+			c.id, c.seq, c.kind, c.parent_sha, c.head_sha, c.patch_manifest, c.depends_on_change_ids,
+			c.preview_base_change_ids, c.option_group_key, c.title, c.summary, c.affected_paths, c.status
+		) order by c.seq, c.id)
+		from public.qorpera_surface_changes c
+		where c.session_id = s.id and c.status in ('staged','merging','conflicted'))
+	)::text, 'utf8'), 'sha256'), 'hex')
+	from public.qorpera_surface_sessions s join public.qorpera_surfaces sf on sf.id = s.surface_id
+	where s.id = p_session_id
+$$;
+revoke all on function public.qorpera_mission_track_fingerprint(uuid)
+	from public, anon, authenticated, service_role, qorpera_secret_broker;
+
+create function public.qorpera_mission_review_token(p_mission_id uuid)
+returns text language plpgsql stable security definer set search_path = '' as $$
+begin
+	if exists (
+		select 1 from public.qorpera_swarm_tasks t
+		left join public.qorpera_surface_sessions s on s.id = t.surface_session_id
+		left join public.qorpera_surfaces sf on sf.id = t.surface_id
+		where t.mission_id = p_mission_id and (
+			t.status not in ('ready', 'completed') or s.id is null or s.mission_id is distinct from p_mission_id
+			or s.surface_id <> t.surface_id or sf.status is distinct from 'active'
+			or s.state not in ('ready', 'completed') or s.question is not null or s.pending_steer
+			or s.verification_request_id is not null or (s.review_policy <> 'none' and not s.verification_passed)
+			or public.qorpera_surface_checks_failure(s) is not null
+			or exists (select 1 from public.qorpera_surface_changes c where c.session_id = s.id and c.status in ('merging', 'conflicted'))
+			or exists (select 1 from public.qorpera_surface_changes c where c.session_id = s.id
+				and c.status = 'staged' and c.option_group_key is not null group by c.option_group_key having count(*) > 1)
+			or (exists (select 1 from public.qorpera_surface_changes c where c.session_id = s.id)
+				and not exists (select 1 from public.qorpera_surface_changes c where c.session_id = s.id and c.status in ('merged','staged')))
+		)
+	) then
+		return null;
+	end if;
+	return (
+		select encode(extensions.digest(convert_to(jsonb_agg(jsonb_build_array(
+			t.mission_id, t.id, t.status, t.task_key, t.depends_on, t.title, t.output_summary, extract(epoch from t.updated_at),
+			sf.live_head_sha, sf.folder_revision, public.qorpera_mission_track_fingerprint(t.surface_session_id)
+		) order by t.id)::text, 'utf8'), 'sha256'), 'hex')
+		from public.qorpera_swarm_tasks t join public.qorpera_surfaces sf on sf.id = t.surface_id
+		where t.mission_id = p_mission_id
+	);
+end $$;
+revoke all on function public.qorpera_mission_review_token(uuid)
+	from public, anon, authenticated, service_role, qorpera_secret_broker;
+
 create function public.qorpera_mission_json(p_mission public.qorpera_missions, p_view text default 'detail')
 returns jsonb
 language sql stable security definer set search_path = '' as $$
@@ -355,6 +408,8 @@ language sql stable security definer set search_path = '' as $$
 		end,
 		'shipSummary', p_mission.ship_summary,
 		'shipError', p_mission.ship_error,
+		'reviewToken', case when p_view <> 'agent' and p_mission.status = 'ready'
+			then public.qorpera_mission_review_token(p_mission.id) end,
 		'createdAt', p_mission.created_at,
 		'updatedAt', p_mission.updated_at,
 		'completedAt', p_mission.completed_at,
@@ -367,6 +422,7 @@ language sql stable security definer set search_path = '' as $$
 					'surfaceId', t.surface_id,
 					'surfaceSlug', sf.slug,
 					'surfaceTitle', sf.title,
+					'autoPublish', sf.auto_publish,
 					'surfaceSessionId', t.surface_session_id,
 					'title', t.title,
 					'prompt', case when p_view = 'detail' then t.prompt end,
@@ -1322,16 +1378,6 @@ create trigger qorpera_surface_guard_track_approval before update of status on p
 	for each row when (old.status in ('staged','conflicted') and new.status in ('merging','merged'))
 	execute function public.qorpera_surface_guard_track_approval();
 
-create function public.qorpera_mission_track_fingerprint(p_session_id uuid)
-returns text language sql stable security definer set search_path = '' as $$
-	select encode(extensions.digest(convert_to(coalesce(jsonb_agg(jsonb_build_array(
-		c.id, c.seq, c.kind, c.parent_sha, c.head_sha, c.patch_manifest, c.depends_on_change_ids, c.preview_base_change_ids
-	) order by c.seq, c.id), '[]'::jsonb)::text, 'utf8'), 'sha256'), 'hex')
-	from public.qorpera_surface_changes c where c.session_id = p_session_id and c.status = 'staged'
-$$;
-revoke all on function public.qorpera_mission_track_fingerprint(uuid)
-	from public, anon, authenticated, service_role, qorpera_secret_broker;
-
 create function public.qorpera_mission_advance_shipping(p_mission_id uuid, p_initial boolean)
 returns void language plpgsql security definer set search_path = '' as $$
 declare
@@ -1351,7 +1397,9 @@ begin
 			select * into strict v_session from public.qorpera_surface_sessions where id = v_task.surface_session_id for update nowait;
 			if v_task.status = 'ready' then
 				perform 1 from public.qorpera_surfaces where id = v_task.surface_id and status = 'active' for update nowait;
-				if not found or v_session.state not in ('ready','completed') or v_session.pending_steer
+				if not found then raise exception 'Mission surface is no longer active' using errcode = '55000'; end if;
+				perform 1 from public.qorpera_surface_changes where session_id = v_session.id order by seq, id for update nowait;
+				if v_session.state not in ('ready','completed') or v_session.pending_steer
 					or v_session.verification_request_id is not null or v_session.question is not null
 					or public.qorpera_surface_checks_failure(v_session) is not null
 					or public.qorpera_mission_track_fingerprint(v_session.id) is distinct from v_task.approval_fingerprint then
@@ -1444,7 +1492,7 @@ create constraint trigger qorpera_mission_on_reconcile after update of status on
 	deferrable initially deferred for each row when (old.auto_approve_after and old.status <> new.status and new.status in ('failed','ready'))
 	execute function public.qorpera_mission_on_land();
 
-create function public.qorpera_ship_mission(p_mission_id uuid)
+create function public.qorpera_ship_mission(p_mission_id uuid, p_review_token text)
 returns jsonb
 language plpgsql security definer set search_path = '' as $$
 declare
@@ -1452,6 +1500,7 @@ declare
 	v_user_id uuid;
 	v_task record;
 	v_ordered text[] := '{}';
+	v_current_token text;
 	v_count integer;
 begin
 	select * into v_mission from public.qorpera_missions where id = p_mission_id;
@@ -1474,24 +1523,9 @@ begin
 	perform 1 from public.qorpera_surface_changes c join public.qorpera_swarm_tasks t on t.surface_session_id = c.session_id
 	where t.mission_id = p_mission_id order by c.session_id, c.seq, c.id for update of c nowait;
 
-	if exists (
-		select 1 from public.qorpera_swarm_tasks t
-		left join public.qorpera_surface_sessions s on s.id = t.surface_session_id
-		left join public.qorpera_surfaces sf on sf.id = t.surface_id
-		where t.mission_id = p_mission_id and (
-			t.status not in ('ready', 'completed') or s.id is null or s.mission_id is distinct from p_mission_id
-			or s.surface_id <> t.surface_id or sf.status is distinct from 'active'
-			or s.state not in ('ready', 'completed') or s.question is not null or s.pending_steer
-			or s.verification_request_id is not null or (s.review_policy <> 'none' and not s.verification_passed)
-			or public.qorpera_surface_checks_failure(s) is not null
-			or exists (select 1 from public.qorpera_surface_changes c where c.session_id = s.id and c.status in ('merging', 'conflicted'))
-			or exists (select 1 from public.qorpera_surface_changes c where c.session_id = s.id
-				and c.status = 'staged' and c.option_group_key is not null group by c.option_group_key having count(*) > 1)
-			or (exists (select 1 from public.qorpera_surface_changes c where c.session_id = s.id)
-				and not exists (select 1 from public.qorpera_surface_changes c where c.session_id = s.id and c.status in ('merged','staged')))
-		)
-	) then
-		raise exception 'Review outstanding tracks before shipping' using errcode = '22023';
+	v_current_token := public.qorpera_mission_review_token(v_mission.id);
+	if v_current_token is null or p_review_token is distinct from v_current_token then
+		raise exception 'This mission changed. Review the latest tracks before shipping.' using errcode = '55000';
 	end if;
 	while cardinality(v_ordered) < v_count loop
 		select * into v_task from public.qorpera_swarm_tasks t
@@ -1513,9 +1547,9 @@ begin
 	select * into strict v_mission from public.qorpera_missions where id = p_mission_id;
 	return public.qorpera_mission_json(v_mission);
 end $$;
-revoke all on function public.qorpera_ship_mission(uuid)
+revoke all on function public.qorpera_ship_mission(uuid, text)
 	from public, anon, service_role, qorpera_secret_broker;
-grant execute on function public.qorpera_ship_mission(uuid) to authenticated;
+grant execute on function public.qorpera_ship_mission(uuid, text) to authenticated;
 
 select pg_temp.sp3_patch(
 	'public.qorpera_record_runtime_observation(uuid,jsonb)'::regprocedure,

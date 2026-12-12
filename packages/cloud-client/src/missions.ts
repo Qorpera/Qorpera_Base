@@ -59,8 +59,12 @@ export class CloudMissionsClient {
 		return parseSwarmMission(data, "mission");
 	}
 
-	async shipMission(missionId: string, signal?: AbortSignal): Promise<SwarmMission> {
-		const data = await this.#rpc("qorpera_ship_mission", { p_mission_id: missionId }, signal);
+	async shipMission(missionId: string, reviewToken: string, signal?: AbortSignal): Promise<SwarmMission> {
+		const data = await this.#rpc(
+			"qorpera_ship_mission",
+			{ p_mission_id: missionId, p_review_token: reviewToken },
+			signal,
+		);
 		return parseSwarmMission(data, "mission");
 	}
 

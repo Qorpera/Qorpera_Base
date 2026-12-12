@@ -11,8 +11,8 @@ export interface RpcCatalogEntry {
 export const RPC_CATALOG_META = {
 	migrationCount: 1003,
 	lastMigration: "20260930985000_swarm_gemini_coding_admission.sql",
-	migrationsSha256: "efef86ab87ee2613f30f55d550c7204a076cbc0c4fc13d679071eca56786ad18",
-	rpcCount: 3153,
+	migrationsSha256: "4ed111b75b3ce2791dd2f6e90f928779bb7796c15ec0759b88f1f44e2ecf8a1c",
+	rpcCount: 3154,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -1962,6 +1962,7 @@ export const RPC_CATALOG = {
 	qorpera_mission_json: { overloads: [{ r: ["p_mission"], o: ["p_view"] }], roles: [] },
 	qorpera_mission_on_land: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_mission_record_lessons: { overloads: [{ r: [], o: [] }], roles: [] },
+	qorpera_mission_review_token: { overloads: [{ r: ["p_mission_id"], o: [] }], roles: [] },
 	qorpera_mission_sync_session_turn: { overloads: [{ r: ["p_session"], o: ["p_summary"] }], roles: [] },
 	qorpera_mission_track_fingerprint: { overloads: [{ r: ["p_session_id"], o: [] }], roles: [] },
 	qorpera_mission_track_session: { overloads: [{ r: [], o: [] }], roles: [] },
@@ -2794,7 +2795,7 @@ export const RPC_CATALOG = {
 	qorpera_settle_coding_turn: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_share_company_connection: { overloads: [{ r: ["p_secret_id","p_preferred_issuer"], o: [] }], roles: [] },
 	qorpera_shared_session_json: { overloads: [{ r: ["p_session"], o: [] }], roles: ["service_role"] },
-	qorpera_ship_mission: { overloads: [{ r: ["p_mission_id"], o: [] }], roles: ["authenticated"] },
+	qorpera_ship_mission: { overloads: [{ r: ["p_mission_id","p_review_token"], o: [] }], roles: ["authenticated"] },
 	qorpera_ship_surface_track: { overloads: [{ r: ["p_session_id"], o: ["p_publish"] }], roles: ["authenticated"] },
 	qorpera_sidebar_assert_agent: { overloads: [{ r: ["p_profile_id","p_staff_agent_id"], o: [] }], roles: [] },
 	qorpera_sidebar_assert_room: { overloads: [{ r: ["p_profile_id","p_room_id"], o: [] }], roles: [] },

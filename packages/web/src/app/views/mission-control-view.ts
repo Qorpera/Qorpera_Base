@@ -89,6 +89,7 @@ export class MissionControlView {
 		const blockedTasks = open.filter(
 			(m) =>
 				m.shipError ||
+				(m.status === "ready" && !canShipMission(m)) ||
 				m.status === "failed" ||
 				m.tasks.some((task) => task.status === "failed" || (task.status === "blocked" && m.status !== "verifying")),
 		).length;
