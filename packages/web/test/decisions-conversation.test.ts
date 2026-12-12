@@ -64,10 +64,12 @@ function setup(cofounder: boolean, missions?: MissionsStore) {
 		unavailable: false,
 	});
 	const stopped = vi.fn();
+	const openSurface = vi.fn();
 	const answered = vi.fn(async () => {});
 	const approved = vi.fn(async () => {});
 	const decisions: QuestionDockHost = {
 		missions,
+		openSurface,
 		questions: {
 			store,
 			watch: () => stopped,
@@ -95,7 +97,6 @@ function setup(cofounder: boolean, missions?: MissionsStore) {
 	};
 	const view = new ConversationView(company, session.sessionId, {
 		decisions,
-		...(missions ? { missions: { controller: missions } } : {}),
 	});
 	document.body.append(view.el);
 	dispose = () => {
@@ -110,7 +111,7 @@ function setup(cofounder: boolean, missions?: MissionsStore) {
 		company.conversation(session.sessionId).set({
 			projection: { items: [{ ...card, answerFailed: true }], hiddenCount: 0, lastSequence: 1 },
 		});
-	return { view, company, store, stopped, answered, approved, reopen, show };
+	return { view, openSurface, company, store, stopped, answered, approved, reopen, show };
 }
 
 function waitingApproval(f: ReturnType<typeof setup>, reviewId: string): TranscriptCard {
@@ -360,46 +361,75 @@ describe("open decisions in the Co-Founder's chat", () => {
 		wokenBy: "agent",
 		createdAt: `2026-09-05T10:0${n}:00Z`,
 	});
-	it("synchronizes the inline mission, decision dock and ship failure without a second approval", async () => {
+	it("keeps background work out of the conversation and asks once for the resulting changes", async () => {
 		const ac = new AbortController();
-		const ready = makeMission({
-			profileId: profileA.profileId,
-			tasks: makeMission().tasks.map((task) => ({ ...task, autoPublish: task.taskKey === "web" })),
-		});
+		const ready = makeMission({ profileId: profileA.profileId });
+		const updated = {
+			...ready,
+			reviewToken: "b".repeat(64),
+			tasks: ready.tasks.map((task) => ({ ...task, autoPublish: task.taskKey === "web" })),
+		};
 		const client = missionClient(ready);
+		client.listMissions.mockResolvedValueOnce([{ ...ready, status: "active" }]);
 		const missions = new MissionsStore(ready.profileId, client, ac.signal);
 		missions.setAccess(true, true);
 		const f = setup(true, missions);
 		try {
-			f.show([update(2, `Review this release [mission:${ready.id}]`)]);
+			f.store.set({ questions: [], decisions: [] });
+			f.show([update(2, "Checkout is being updated.")]);
 			await settle();
-			f.view.el.querySelector<HTMLButtonElement>(".thread-fold")!.click();
+			const strip = () => f.view.el.querySelector<HTMLElement>(".decision-surface-strip");
+			const approve = () => strip()?.querySelector<HTMLButtonElement>("[data-act=approve-linked-changes]");
+			expect(approve()).toBeFalsy();
+			expect(f.view.el.textContent).not.toContain(ready.title);
+			await missions.refresh();
 			await settle();
-			const inline = () => f.view.el.querySelector<HTMLButtonElement>(".mission-brief-card [data-act=mission-ship]");
-			const dock = () =>
-				f.view.el.querySelector<HTMLButtonElement>(".decision-surface-strip [data-act=mission-ship]");
-			expect(inline()).toBeTruthy();
-			expect(dock()).toBeTruthy();
-			expect(f.view.el.querySelector(".decision-surface-strip")?.textContent).toContain(
-				"Approval also publishes changes on Customer Web.",
-			);
-			client.shipMission.mockRejectedValueOnce(new Error("Approval changed"));
-			dock()!.click();
-			inline()!.click();
+			expect(f.view.el.querySelectorAll("[data-act=approve-linked-changes]")).toHaveLength(1);
+			expect(f.view.el.querySelector(".messages")?.textContent).not.toContain(ready.title);
+			expect(strip()?.textContent).toContain(ready.title);
+			expect(strip()?.textContent).not.toMatch(/mission|agent|tasks|orderId|checkout endpoint/i);
+			const links = [
+				...strip()!.querySelectorAll<HTMLButtonElement>(".decision-surface-links [data-act=surface-open]"),
+			];
+			expect(links.map((link) => link.textContent)).toEqual(["Backend API", "Customer Web"]);
+			links[1]!.click();
+			expect(f.openSurface).toHaveBeenCalledWith("customer-web", "99999999-9999-4999-8999-999999999999");
+			const prior = approve()!;
+			expect(prior.textContent).toBe("Approve changes");
+			client.shipMission.mockRejectedValueOnce(new Error("Mission approval changed"));
+			client.getMission.mockResolvedValueOnce(updated);
+			prior.click();
+			prior.click();
 			await settle();
 			expect(client.shipMission).toHaveBeenCalledTimes(1);
 			expect(client.shipMission).toHaveBeenCalledWith(ready.id, ready.reviewToken, expect.any(AbortSignal));
-			expect(f.view.el.querySelectorAll(".mission-action-error")).toHaveLength(2);
-			inline()!.click();
+			expect(strip()?.querySelector("[role=alert]")?.textContent).toContain("Review them again");
+			expect(strip()?.textContent).not.toContain("Mission");
+			expect(strip()?.textContent).toContain("Approval also publishes changes on Customer Web.");
+			expect(approve()?.textContent).toBe("Approve and publish");
+			prior.click();
+			expect(client.shipMission).toHaveBeenCalledTimes(1);
+			approve()!.click();
 			await settle();
 			expect(client.shipMission).toHaveBeenCalledTimes(2);
-			expect(inline()).toBeNull();
-			expect(dock()).toBeNull();
-			expect(f.view.el.querySelector(".mission-brief-card")?.textContent).toContain("Shipping");
-			client.listMissions.mockResolvedValue([{ ...ready, status: "completed", updatedAt: "2026-12-11T10:12:00Z" }]);
-			missions.hint();
+			expect(client.shipMission).toHaveBeenLastCalledWith(ready.id, updated.reviewToken, expect.any(AbortSignal));
+			expect(approve()).toBeFalsy();
+			expect(f.view.el.textContent).not.toContain(ready.title);
+		} finally {
+			ac.abort();
+		}
+	});
+
+	it("does not load linked approvals when talking to another agent", async () => {
+		const ac = new AbortController();
+		const client = missionClient(makeMission({ profileId: profileA.profileId }));
+		const missions = new MissionsStore(profileA.profileId, client, ac.signal);
+		missions.setAccess(true, true);
+		try {
+			const f = setup(false, missions);
 			await settle();
-			expect(f.view.el.querySelector(".mission-brief-card")?.textContent).toContain("Shipped");
+			expect(client.listMissions).not.toHaveBeenCalled();
+			expect(f.view.el.querySelector(".decision-surface-strip")).toBeNull();
 		} finally {
 			ac.abort();
 		}

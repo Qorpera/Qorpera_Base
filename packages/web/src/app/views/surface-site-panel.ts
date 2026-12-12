@@ -1003,17 +1003,19 @@ export class SurfaceSitePanel {
 							"a",
 							{
 								class: "surface-site-publish",
-								href: `#/c/${store.companyId}/missions`,
-								"data-key": "open-missions",
+								href: `#/c/${store.companyId}`,
+								"data-key": "open-cofounder",
 							},
-							t("Mission Control"),
+							t("Open Co-Founder chat"),
 						)
 					: null,
 				h(
 					"span",
 					{ class: "surface-site-note", role: "status" },
 					block === "mission"
-						? t("Approve mission layers together or switch them off to publish the rest.")
+						? t(
+								"Related changes are reviewed together in the Co-Founder chat. Turn off those layers to publish the rest.",
+							)
 						: t("Finish verification before approving this work."),
 				),
 			);

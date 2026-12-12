@@ -1463,12 +1463,8 @@ export class AppWorkbenchView {
 						t("Discard"),
 					)
 				: null,
-			selected.approvalBlock === "mission" && !closed
-				? h(
-						"a",
-						{ class: "btn btn-small", href: `#/c/${store.companyId}/missions` },
-						t("Review in Mission Control"),
-					)
+			selected.approvalBlock === "mission" && !closed && selected.openChangeCount > 0
+				? h("a", { class: "btn btn-small", href: `#/c/${store.companyId}` }, t("Open Co-Founder chat"))
 				: null,
 			approvable
 				? h(

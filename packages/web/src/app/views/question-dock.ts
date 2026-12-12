@@ -22,7 +22,6 @@ export interface QuestionDockHost {
 	readonly surfaces?: SurfacesStore;
 	readonly openSurface?: (surfaceSlug: string, sessionId?: string) => void;
 	readonly missions?: MissionsStore;
-	readonly openMissions?: () => void;
 }
 
 export type QuestionMatch = (apps: ReadonlySet<string>) => boolean;

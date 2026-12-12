@@ -1,0 +1,23 @@
+.decision-surface-strip:not([hidden]) {
+	display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; max-height: min(230px, 30vh); overflow: auto;
+	overscroll-behavior: contain; background: var(--popover); box-shadow: 0 2px 12px rgb(18 18 17 / 5%);
+	border: 1px solid var(--border); border-radius: var(--radius-lg); padding: 10px 14px; pointer-events: auto;
+}
+.decision-stage:not(:empty) ~ .decision-surface-strip { max-height: min(148px, 17vh); }
+.decision-surface-head, .decision-surface-surface, .decision-surface-question { font-size: 12px; color: var(--text-muted); }
+.decision-surface-head { font-weight: 600; padding-bottom: 5px; }
+.decision-surface-item { display: flex; flex-wrap: wrap; align-items: center; gap: 7px 12px; padding: 8px 0; border-top: 1px solid var(--border); }
+.decision-surface-item:last-child { padding-bottom: 2px; }
+.decision-surface-copy { display: grid; flex: 1 1 200px; gap: 1px; min-width: 0; overflow-wrap: anywhere; }
+.decision-surface-title { font-size: 13px; font-weight: 600; }
+.decision-surface-question { margin: 0; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.decision-surface-actions, .surface-handoff-form { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.decision-surface-actions .btn { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.surface-handoff-wrap { min-width: 0; padding-block: 6px; }
+.surface-handoff-form { margin-top: 8px; }
+.surface-handoff-form[hidden], .surface-handoff-wrap[hidden] { display: none; }
+.surface-handoff-target, .surface-handoff-prompt { flex: 1 1 150px; min-width: 0; max-width: 100%; padding: 6px 9px; color: var(--text); background: var(--bg); border: 1px solid var(--border-strong); border-radius: var(--radius); font: inherit; }
+.decision-surface-links { display: flex; flex-wrap: wrap; gap: 2px 12px; }
+.decision-surface-link { padding: 2px 0; border: 0; background: transparent; color: var(--blue); cursor: pointer; font: inherit; font-size: 13px; overflow-wrap: anywhere; text-align: left; }
+.decision-surface-link:hover { text-decoration: underline; }
+.surface-action-error { padding: 9px 12px; margin: 6px 0 0; border-radius: var(--radius-sm); font-size: 13px; line-height: 1.45; overflow-wrap: anywhere; color: var(--text); background: var(--danger-soft); }

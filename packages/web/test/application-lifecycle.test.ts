@@ -2408,6 +2408,7 @@ describe("a new website's first publish in the app", () => {
 		const search = rail.querySelector<HTMLButtonElement>(".rail-search-toggle")!;
 		const reopen = frame.querySelector<HTMLButtonElement>(".rail-reopen-btn")!;
 		const website = rail.querySelector<HTMLAnchorElement>('.rail-surface[data-surface-slug="website"]')!;
+		expect(rail.querySelector('.rail-missions-link, [data-href$="/missions"], [href$="/missions"]')).toBeNull();
 		const before = rail.style.getPropertyValue("--rail-width");
 		website.click();
 		await draw();
@@ -2416,10 +2417,7 @@ describe("a new website's first publish in the app", () => {
 		expect(frame.classList.contains("rail-compact")).toBe(true);
 		expect(rail.style.getPropertyValue("--rail-width")).toBe("80px");
 		expect(getComputedStyle(search).display).toBe("none");
-		const missions = rail.querySelector<HTMLAnchorElement>(".rail-missions-link")!;
-		expect(missions.getAttribute("aria-label")).toBe(missions.querySelector(".rail-surface-name")?.textContent);
-		expect(missions.querySelector(".surface-tile .surface-figure")).not.toBeNull();
-		expect(getComputedStyle(missions.querySelector(".rail-surface-text")!).display).toBe("none");
+		expect(rail.querySelector('.rail-missions-link, [data-href$="/missions"], [href$="/missions"]')).toBeNull();
 		const add = rail.querySelector<HTMLAnchorElement>(".rail-add")!;
 		expect(add.hidden).toBe(false);
 		const toggle = rail.querySelector<HTMLButtonElement>(".rail-sidebar-toggle")!;

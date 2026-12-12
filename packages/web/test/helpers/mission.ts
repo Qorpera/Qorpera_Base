@@ -87,11 +87,5 @@ export function missionClient(ready: SwarmMission) {
 		listMissions: vi.fn(async () => [ready]),
 		getMission: vi.fn(async () => ready),
 		shipMission: vi.fn(async (): Promise<SwarmMission> => ({ ...ready, status: "shipping" })),
-		cancelMission: vi.fn(async (): Promise<SwarmMission> => ({ ...ready, status: "cancelled" })),
-		postMissionNote: vi.fn(async () => ({
-			missionId: ready.id,
-			note: ready.boardNotes[0]!,
-			totalNotes: ready.boardNotes.length + 1,
-		})),
 	};
 }

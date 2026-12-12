@@ -58,7 +58,6 @@ import { interfaceEmblem } from "../../ui/interface-emblem.ts";
 import { matchesKey } from "../../ui/keys.ts";
 import { appCard, type LinkedSite, markdown, markdownBubbles } from "../../ui/markdown.ts";
 import { findMentions, type MentionTarget, matchTargets, mentionParts, mentionQuery } from "../../ui/mentions.ts";
-import { extractMissionIds, renderMissionBriefCard, replaceMissionCards } from "../../ui/mission-brief-card.ts";
 import { easing, foldFrom, leave, playOnce, reducedMotion } from "../../ui/motion.ts";
 import { PhoneCallCardController } from "../../ui/phone-call-card.ts";
 import { presentationDay, presentationLocale, presentationTimeZone, t, timeZoneOption } from "../../ui/preferences.ts";
@@ -234,7 +233,6 @@ interface TimestampRow {
 interface MessageParts {
 	author?: { text: string; node: HTMLElement };
 	body: { key: string; nodes: HTMLElement[] };
-	missions?: { key: string; node: HTMLElement };
 	/** Received files: disposed with their part (it may hold an open preview). */
 	files?: { key: string; view: ReceivedAttachments };
 	caption?: HTMLElement;
@@ -515,7 +513,6 @@ export class ConversationView {
 	#renderedMetaKey = "";
 	#renderedItems: readonly TranscriptItem[] | undefined;
 	readonly #phoneCallControllers = new Map<string, PhoneCallCardController>();
-	readonly #missionSlots = new Map<string, Set<HTMLElement>>();
 	#memberPhoneNumber: string | null | undefined;
 	#memberPhoneRequested = false;
 	#messagesSnap:
@@ -1090,18 +1087,6 @@ export class ConversationView {
 		);
 		this.#body = h("div", { class: "thread-body" }, this.#conversationPane);
 		this.el = h("section", { class: "thread" }, this.#body);
-		if (actions.missions) {
-			const stopMissions = actions.missions.controller.store.subscribe(() => {
-				for (const [id, slots] of this.#missionSlots) {
-					for (const slot of slots) {
-						if (!this.el.contains(slot)) slots.delete(slot);
-						else this.#paintMissionSlot(id, slot);
-					}
-					if (slots.size === 0) this.#missionSlots.delete(id);
-				}
-			});
-			this.#lifetime.signal.addEventListener("abort", stopMissions, { once: true });
-		}
 		company.signal.addEventListener("abort", () => this.#runNotification.remove(), {
 			once: true,
 			signal: this.#lifetime.signal,
@@ -1185,7 +1170,6 @@ export class ConversationView {
 			controller.dispose();
 		}
 		this.#phoneCallControllers.clear();
-		this.#missionSlots.clear();
 		this.#foldPreviews.clear();
 		this.#messagesSnap = undefined;
 		this.#skillsCheckedProjection = undefined;
@@ -4352,27 +4336,6 @@ export class ConversationView {
 			this.#markSkills(nodes);
 			body = { key: keys.body, nodes };
 		}
-		const missionIds =
-			item.kind === "agent" && !item.erased && this.#actions.missions ? extractMissionIds(item.text) : [];
-		const missionsKey = missionIds.join(",");
-		let missionsPart = before?.missions;
-		if (!missionsKey) {
-			missionsPart = undefined;
-		} else if (missionsPart?.key !== missionsKey) {
-			const container = h("div", { class: "message-mission-cards" });
-			for (const missionId of missionIds) {
-				const slot = h("div", { class: "message-mission-card-slot", "data-mission-slot": missionId });
-				let slots = this.#missionSlots.get(missionId);
-				if (!slots) {
-					slots = new Set();
-					this.#missionSlots.set(missionId, slots);
-				}
-				slots.add(slot);
-				this.#paintMissionSlot(missionId, slot);
-				container.append(slot);
-			}
-			missionsPart = { key: missionsKey, node: container };
-		}
 		let files = before?.files;
 		if (!item.attachmentCount) {
 			files?.view.dispose();
@@ -4397,53 +4360,19 @@ export class ConversationView {
 		else if (captionText && !caption) caption = h("div", { class: "message-caption" }, captionText);
 		placeChildren(
 			element,
-			[authorPart?.node, ...body.nodes, missionsPart?.node, files?.view.el, caption].filter(
-				(node): node is HTMLElement => Boolean(node),
+			[authorPart?.node, ...body.nodes, files?.view.el, caption].filter((node): node is HTMLElement =>
+				Boolean(node),
 			),
 		);
 		const message: MessageParts = {
 			body,
 			...(authorPart ? { author: authorPart } : {}),
-			...(missionsPart ? { missions: missionsPart } : {}),
 			...(files ? { files } : {}),
 			...(caption ? { caption } : {}),
 		};
 		if (!base) return { key: "", time: "", element, message };
 		base.message = message;
 		return base;
-	}
-
-	#paintMissionSlot(missionId: string, slot: HTMLElement): void {
-		const adapter = this.#actions.missions;
-		if (!adapter) return;
-		const missions = adapter.controller;
-		const entry = missions.entry(missionId);
-		if (!entry?.mission) {
-			if (!entry && !missions.store.get().loading) void missions.load(missionId);
-			replace(
-				slot,
-				entry?.error
-					? h(
-							"p",
-							{ class: "mission-action-error" },
-							entry.error,
-							h(
-								"button",
-								{ type: "button", class: "mission-more", onclick: () => void missions.load(missionId, true) },
-								t("Retry"),
-							),
-						)
-					: h("p", { class: "mission-brief-loading" }, t("Loading missions…")),
-			);
-			return;
-		}
-		replaceMissionCards(
-			slot,
-			renderMissionBriefCard(entry.mission, {
-				...missions.cardActions(missionId),
-				onOpenSurface: adapter.onOpenSurface,
-			}),
-		);
 	}
 
 	#renderStatus(conversation: ConversationState, canWrite: boolean, session: HostedSession | undefined): void {

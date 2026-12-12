@@ -64,7 +64,6 @@ import { glideRows, measureRows } from "../../ui/rail-flip.ts";
 import { RailHover } from "../../ui/rail-hover.ts";
 import { RailSelection } from "../../ui/rail-selection.ts";
 import { railListSkeleton } from "../../ui/skeleton.ts";
-import { surfaceFigure } from "../../ui/surface-figure.ts";
 import { type IdleLine, idleLine } from "../agent-line.ts";
 import { type AuthController, displayName } from "../auth.ts";
 import {
@@ -2138,14 +2137,12 @@ export function renderRail(container: HTMLElement, company: CompanyController, c
 	].filter((element) => element !== null);
 	const reattachedSurfaceRail = surfaceRail !== undefined && surfaceRail.el.parentElement !== parts.list;
 	const reattachedAgentsHub = agentsHub !== null && agentsHub.parentElement !== parts.dock;
-	const missionsLink = surfaceRail ? syncMissionsLink(company, profileId, context.route) : null;
 	reconcile(
 		parts.list,
 		[
 			...listNotices,
 			cofounderElement ? parts.cofounderGroup : null,
 			surfaceRail ? surfaceRail.el : null,
-			missionsLink,
 			parts.loading ?? null,
 			...(agentsHub || surfaceRail ? [] : legacyNodes),
 			hiddenCount ? hiddenGroup.el : null,
@@ -2249,37 +2246,6 @@ interface AgentsHubInput {
 	readonly workingStaff: readonly HostedStaffAgent[];
 	readonly scheduledStaff: readonly HostedStaffAgent[];
 	readonly idleStaff: readonly HostedStaffAgent[];
-}
-
-const missionsLinks = new WeakMap<CompanyController, HTMLAnchorElement>();
-function syncMissionsLink(company: CompanyController, profileId: string, route: Route): HTMLAnchorElement {
-	let link = missionsLinks.get(company);
-	if (!link) {
-		link = h(
-			"a",
-			{
-				class: "rail-surface rail-missions-link",
-				href: `#/c/${profileId}/missions`,
-			},
-			h("span", { class: "surface-tile", "aria-hidden": "true" }, surfaceFigure("parcel")),
-			h("span", { class: "rail-surface-text" }, h("span", { class: "rail-surface-name" }, t("Missions"))),
-		);
-		missionsLinks.set(company, link);
-	}
-	const href = `#/c/${profileId}/missions`;
-	if (link.getAttribute("href") !== href) link.setAttribute("href", href);
-	const label = link.querySelector<HTMLElement>(".rail-surface-name");
-	const text = t("Missions");
-	if (label && label.textContent !== text) label.textContent = text;
-	if (link.title !== text) {
-		link.title = text;
-		link.setAttribute("aria-label", text);
-	}
-	const active = route.name === "company" && route.section === "missions";
-	link.classList.toggle("active", active);
-	if (active) link.setAttribute("aria-current", "page");
-	else link.removeAttribute("aria-current");
-	return link;
 }
 
 const agentsHubs = new WeakMap<CompanyController, AgentsHubParts>();

@@ -1826,10 +1826,8 @@ export class SurfaceSessionDrawer {
 					),
 				),
 			);
-		if (session.approvalBlock === "mission" && !sessionHeld(session))
-			parts.push(
-				h("a", { href: `#/c/${store.companyId}/missions`, class: "btn btn-small" }, t("Review in Mission Control")),
-			);
+		if (session.approvalBlock === "mission" && !sessionHeld(session) && session.openChangeCount > 0)
+			parts.push(h("a", { href: `#/c/${store.companyId}`, class: "btn btn-small" }, t("Open Co-Founder chat")));
 		if (session.state === "needs_input" && !session.question && session.approvalBlock === "verification")
 			parts.push(h("p", { class: "surface-drawer-working", role: "status" }, t("Verifying")));
 		if (layered && !actionSession && !sessionHeld(session)) {
