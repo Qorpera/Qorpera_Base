@@ -13,9 +13,9 @@
   "nativeCompany": {
     "schema": "qorpera.native-company-guest/v1",
     "binaryPath": "/opt/qorpera-harnesses/native-company/codex",
-    "binarySha256": "9d6a86ec6e280e43d76653d9514aa92769ec67ec157e4ff3bb598fb4a4b48211",
-    "sourceCommit": "29eb79e9866b3262a777fdf8195c1b9e63684c91",
-    "patchSha256": "7218a9e25e4857ead3c40ff4e1d780e0f4b232a48373ba6c998d569e3fad8221",
+    "binarySha256": "1ecbc9377a0421604f2bb354ec92cda8d028527fd3997e26204c8fe1f1036e42",
+    "sourceCommit": "58a34cdec07973026e933ce8ee6d436df11d22b9",
+    "patchSha256": "be380a47cb6f7c0396cf8dbe531f36bb169ae0e03ac18aff0089a98d05dcaaa9",
     "target": "x86_64-unknown-linux-gnu",
     "profile": "release"
   },
@@ -63,12 +63,12 @@
     {
       "file": "native-company/artifact.json",
       "bytes": 1816,
-      "sha256": "117a5f2e6faca21a4cab044c5b35fd53cfe4e928bb60c9bfb45d4f0f43ba6894"
+      "sha256": "25add5588ffcad715b37b93da60d825f0cb0804d05642f992b6078cb1ae5872f"
     },
     {
       "file": "native-company/codex",
-      "bytes": 398449416,
-      "sha256": "9d6a86ec6e280e43d76653d9514aa92769ec67ec157e4ff3bb598fb4a4b48211"
+      "bytes": 438251440,
+      "sha256": "1ecbc9377a0421604f2bb354ec92cda8d028527fd3997e26204c8fe1f1036e42"
     },
     {
       "file": "native-company/LICENSE",
@@ -152,8 +152,8 @@
     },
     {
       "file": "qorpera-native-provider-host.mjs",
-      "bytes": 5095651,
-      "sha256": "4761c100625ad758d6a427abf62c14c926a745ea7dfc1ff5b146d74f251244b6"
+      "bytes": 5096256,
+      "sha256": "d4b185f8a4b150d50cac06bd580ba019413785d1305aa81a75e15fa039015656"
     },
     {
       "file": "qorpera-native-provider-host.service",
