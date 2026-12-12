@@ -78,7 +78,7 @@
 .mission-brief-actions .btn, .mission-note-form .btn { min-height: 32px; padding: 5px 12px; }
 .mission-brief-actions [data-act="mission-cancel"] { order: -1; margin-right: auto; }
 .mission-brief-actions [data-armed] { color: var(--mission-red); background: var(--danger-soft); }
-@container (max-width: 590px) {
+@container (max-width: 42em) {
 	.mission-control-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 	.mission-kpi { padding-inline: 12px; }
 	.mission-kpi:nth-child(odd) { padding-left: 0; border-left: 0; }
