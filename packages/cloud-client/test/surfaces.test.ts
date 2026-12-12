@@ -201,6 +201,27 @@ describe("cloud-client surface publish asks", () => {
 		publishAsk: ask,
 	};
 
+	it("submits exactly the reviewed commit, code source and publish destination", async () => {
+		const expected = {
+			liveHeadSha: "a".repeat(40),
+			repositoryKey: summary.repositoryKey,
+			repositorySubpath: "docs",
+			defaultBranch: "main",
+			publishTarget: "github_pr",
+			externalHostUrl: "https://example.com",
+		};
+		const rpc = vi.fn(async () => ({ data: { ...summary, ...expected }, error: null }));
+		const client = new CloudSurfacesClient({ rpc } as unknown as SupabaseClient);
+		const reviewed = await client.askSurfacePublish(surfaceId, userId);
+		await client.publishSurface(surfaceId, undefined, reviewed);
+		expect(rpc).toHaveBeenLastCalledWith("qorpera_publish_reviewed_surface", {
+			p_surface_id: surfaceId,
+			p_review: expected,
+		});
+		await expect(client.publishSurface(userId, undefined, reviewed)).rejects.toThrow("Review does not match");
+		expect(rpc).toHaveBeenCalledTimes(2);
+	});
+
 	it("asks, declines and takes back through their RPCs and parses the ask", async () => {
 		const rpc = vi.fn(async () => ({ data: summary, error: null }));
 		const client = new CloudSurfacesClient({ rpc } as unknown as SupabaseClient);
@@ -435,6 +456,27 @@ describe("cloud-client surface change option groups", () => {
 		});
 		expect(discarded.state).toBe("discarded");
 		expect(discarded.openChangeCount).toBe(0);
+
+		rpc.mockResolvedValue({ data: chosenSession, error: null });
+		const review = {
+			branchHeadSha: null,
+			changes: { [changeB]: ["a".repeat(40), "2".repeat(40), "staged", null] },
+		};
+		await client.approveSessionAll(sessionId, undefined, chosen);
+		await client.chooseExploration(surfaceId, sessionId, undefined, chosen);
+		await client.chooseSurfaceChangeOption(changeB, undefined, chosen);
+		for (const [index, action, id] of [
+			[3, "approve_all", null],
+			[4, "choose_exploration", surfaceId],
+			[5, "choose_option", changeB],
+		] as const) {
+			expect(rpc).toHaveBeenNthCalledWith(index, "qorpera_review_surface_session", {
+				p_action: action,
+				p_session_id: sessionId,
+				p_choice_id: id,
+				p_review: review,
+			});
+		}
 	});
 
 	it("calls isolated track preview, ship, combine, and non-destructive turn cancel RPCs", async () => {

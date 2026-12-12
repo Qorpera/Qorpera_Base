@@ -21,6 +21,7 @@ import { afterPaint } from "../../ui/time-slice.ts";
 import {
 	isAppWorkbenchSurface,
 	isDirectApplySurface,
+	isLayeredWebsite,
 	opsComposerPlaceholder,
 	supportsViewportSplit,
 } from "../surface-kinds.ts";
@@ -32,6 +33,7 @@ import {
 	isLocalSurfaceId,
 	isOpenChange,
 	isOpenVariant,
+	layerProposals,
 	loadLocalSandbox,
 	MAX_SURFACE_ZOOM,
 	MIN_SURFACE_ZOOM,
@@ -65,6 +67,7 @@ import { firstName, openPublishSheet } from "./surface-publish-sheet.ts";
 import { surfaceTile } from "./surface-rail.ts";
 import { SurfaceReportView } from "./surface-report-view.ts";
 import { SurfaceSessionDrawer } from "./surface-session-drawer.ts";
+import { type SurfaceCloudflareAccess, SurfaceSitePanel } from "./surface-site-panel.ts";
 import { SurfaceStudioView } from "./surface-studio-view.ts";
 
 export interface SurfaceMount {
@@ -97,6 +100,8 @@ export interface SurfaceViewHost {
 	readonly refreshDatabases?: () => Promise<void> | void;
 	readonly canWrite?: () => boolean;
 	readonly live?: SurfaceLiveHosts;
+	readonly cloudflare?: () => SurfaceCloudflareAccess | undefined;
+	readonly sitePanel?: boolean;
 }
 
 interface CompareColumn {
@@ -404,6 +409,11 @@ export class SurfaceView {
 	readonly #agentsWindow: SurfaceAgentsWindow;
 	readonly #primaryDoor: SurfaceDoorStage;
 	readonly #address: SurfaceAddress;
+	readonly #sitePanel: SurfaceSitePanel;
+	readonly #trialLabel = h("span", { class: "surface-notch-label surface-trial-label", role: "status" }, t("Preview"));
+	readonly #siteGate = h("div", { class: "surface-site-gate", hidden: true });
+	#siteGateShown = "";
+	#layeredShown = false;
 	readonly #compareDoors = new Map<string, CompareColumn>();
 	readonly #backToWorkbench = h(
 		"button",
@@ -490,7 +500,7 @@ export class SurfaceView {
 		this.#composer.insertBefore(this.#images.tray.el, this.#shell);
 		this.#composer.append(this.#images.tray.status);
 		this.#images.setAvailable(host.store.canAttachImages);
-		this.#drawer = new SurfaceSessionDrawer(host.store, lifetimeSignal);
+		this.#drawer = new SurfaceSessionDrawer(host.store, lifetimeSignal, host.canWrite);
 		this.#agentsWindow = new SurfaceAgentsWindow(host.store, lifetimeSignal, host.canWrite);
 		this.#primaryDoor = new SurfaceDoorStage(this.#lifetime.signal, {
 			onPick: (target) => {
@@ -499,7 +509,10 @@ export class SurfaceView {
 			onShownChange: () => {
 				if (this.#deactivated || this.#parked) return;
 				const surface = this.surface;
-				if (surface) this.#drawChrome(surface);
+				if (surface) {
+					this.#drawChrome(surface);
+					if (this.#isLayered(surface)) this.#drawSitePanel(surface);
+				}
 			},
 			onRetry: () => {
 				const surface = this.surface;
@@ -542,7 +555,7 @@ export class SurfaceView {
 			beforePublic: () => this.#publishBeforeLive(),
 			publicChanged: (isPublic) => {
 				const surface = this.surface;
-				if (!surface) return;
+				if (!surface || this.#isLayered(surface)) return;
 				if (isPublic) {
 					this.#autoPublishOffOwed.set(surface.id, { tries: 0, at: undefined });
 					return;
@@ -558,7 +571,23 @@ export class SurfaceView {
 			...surfaceAddressBindings(host, () => this.surface),
 			signal: lifetimeSignal,
 		});
-		this.#stage.append(this.#canvas, this.#drawer.el);
+		this.#sitePanel = new SurfaceSitePanel({
+			store: host.store,
+			previewReady: (id) => this.#layerPreviewReady(id),
+			...(host.siteHosting ? { siteHosting: host.siteHosting } : {}),
+			...(host.managesSites ? { managesSites: host.managesSites } : {}),
+			...(host.canWrite ? { canWrite: host.canWrite } : {}),
+			...(host.cloudflare ? { cloudflare: host.cloudflare } : {}),
+			moreSettings: (anchor) => this.#address.open(false, anchor),
+			changed: () => {
+				const surface = this.surface;
+				if (!surface || this.#deactivated || this.#parked) return;
+				this.#drawSitePanel(surface);
+			},
+			signal: lifetimeSignal,
+		});
+		this.#viewport.append(this.#siteGate);
+		this.#stage.append(this.#canvas, this.#drawer.el, this.#sitePanel.el);
 		this.el.append(this.#stage, this.#panelToggle, this.#backToWorkbench);
 		this.#notchBar.addEventListener("scroll", () => this.#markNotchCut(), { passive: true, signal: lifetimeSignal });
 		this.#bar.addEventListener(
@@ -1076,6 +1105,7 @@ export class SurfaceView {
 			this.#stage.hidden = false;
 			if (this.#workbench) this.#workbench.el.hidden = true;
 			this.el.classList.remove("has-drawer", "has-banner", "is-pointing", "is-workbench");
+			this.#hideSitePanel();
 			if (this.#panelsHidden) {
 				this.#panelsHidden = false;
 				this.#paintNotch();
@@ -1104,6 +1134,7 @@ export class SurfaceView {
 			this.#directApply = false;
 			this.el.classList.add("is-workbench");
 			this.el.classList.remove("has-drawer", "has-banner", "is-pointing", "is-direct-apply");
+			this.#hideSitePanel();
 			if (this.#panelsHidden) {
 				this.#panelsHidden = false;
 				this.#paintNotch();
@@ -1267,12 +1298,15 @@ export class SurfaceView {
 			}
 		}
 		this.#drawChrome(surface);
-		this.#drawer.el.hidden = directApply;
-		this.#drawer.update(directApply ? undefined : surface);
+		const layered = this.#isLayered(surface);
+		const sessionShown = layered && state.drawer?.surfaceId === surface.id;
+		this.#drawer.el.hidden = directApply || (layered && !sessionShown);
+		this.#drawer.update(directApply || (layered && !sessionShown) ? undefined : surface);
 		this.#agentsWindow.update(directApply ? surface : undefined);
 		this.#drawToast();
-		const panelOpen = !directApply && store.isPreviewPanelOpen(surface.id);
+		const panelOpen = !directApply && (layered ? sessionShown : store.isPreviewPanelOpen(surface.id));
 		this.el.classList.toggle("has-drawer", panelOpen);
+		this.#drawSitePanel(surface);
 		const effectiveDevice =
 			reportMode || surface.archetype !== "live_build"
 				? "desktop"
@@ -1533,6 +1567,131 @@ export class SurfaceView {
 		this.#syncPhoneViewport(true);
 	}
 
+	#layerPreviewReady(surfaceId: string): boolean {
+		const store = this.#host.store;
+		if (!store.layerPreviewReady(surfaceId)) return false;
+		const frame = store.workspace(surfaceId)?.previewState.primary;
+		return Boolean(
+			isLocalSurfaceId(surfaceId) ||
+				frame?.status === "live_baseline" ||
+				(this.#primaryDoor.hasShown && this.#primaryDoor.lastMetric?.previewId === frame?.previewId),
+		);
+	}
+
+	#hideSitePanel(): void {
+		this.#sitePanel.el.hidden = true;
+		this.#sitePanel.update(undefined);
+		this.el.classList.remove("has-site-panel", "is-site-tall", "is-site-preview");
+		this.#siteGate.hidden = true;
+		this.#siteGate.replaceChildren();
+		this.#siteGateShown = "";
+		if (this.#composer.parentElement !== this.#canvas)
+			this.#canvas.insertBefore(this.#composer, this.#agentsWindow.el);
+	}
+
+	#isLayered(surface: SurfaceSummary): boolean {
+		const store = this.#host.store;
+		if (this.#host.sitePanel !== true || !isLayeredWebsite(surface, store.state.surfaceLooks)) return false;
+		if (!this.#host.isSiteLive) return true;
+		return this.#host.isSiteLive(surface) === true;
+	}
+
+	#drawSitePanel(surface: SurfaceSummary): void {
+		const store = this.#host.store;
+		const layered = this.#isLayered(surface);
+		if (layered !== this.#layeredShown || store.state.layered[surface.id] !== (layered || undefined)) {
+			this.#layeredShown = layered;
+			const surfaceId = surface.id;
+			queueMicrotask(() => store.useLayers(surfaceId, layered));
+		}
+		const sessionShown = layered && store.state.drawer?.surfaceId === surface.id;
+		const shown = layered && !sessionShown;
+		this.#sitePanel.el.hidden = !shown;
+		this.el.classList.toggle("has-site-panel", shown);
+		if (layered) {
+			this.#sitePanel.adoptComposer(this.#composer);
+			this.#sitePanel.update(surface);
+		} else {
+			if (this.#composer.parentElement !== this.#canvas)
+				this.#canvas.insertBefore(this.#composer, this.#agentsWindow.el);
+			this.#sitePanel.update(undefined);
+		}
+		this.el.classList.toggle("is-site-tall", shown && this.#sitePanel.tall);
+		this.el.classList.toggle(
+			"is-site-preview",
+			layered && store.state.mode === "preview" && !this.#sitePanel.siteOpen,
+		);
+		const trial = store.state.layerTrial;
+		if (layered && store.state.mode === "preview") {
+			const version =
+				trial?.surfaceId === surface.id && trial.versionId
+					? layerProposals(store.workspace(surface.id))
+							.find((item) => item.id === trial.proposalId)
+							?.versions.find((item) => item.id === trial.versionId)
+					: undefined;
+			const enabled = store.layers(surface.id).filter((layer) => layer.on);
+			const issue = version && store.layerPreviewIssue(surface.id);
+			const label = !version
+				? t("Preview")
+				: issue === "failed"
+					? t("Preview unavailable. Try again.")
+					: issue === "conflicted"
+						? t("Needs a fix")
+						: !this.#layerPreviewReady(surface.id) || !version.session.changes.some(isOpenChange)
+							? t("Updating preview…")
+							: enabled.length === 1
+								? t("Trying {letter} · with {title}", {
+										letter: version.letter,
+										title: enabled[0]!.session.title,
+									})
+								: enabled.length > 1
+									? t("Trying {letter} · with {count} layers", {
+											letter: version.letter,
+											count: enabled.length,
+										})
+									: t("Trying {letter}", { letter: version.letter });
+			if (this.#trialLabel.textContent !== label) {
+				this.#trialLabel.textContent = label;
+				this.#fitNotch();
+			}
+		}
+		const gate = shown ? this.#sitePanel.gate() : undefined;
+		const gateKey = gate ? JSON.stringify(gate) : "";
+		if (gateKey === this.#siteGateShown) return;
+		this.#siteGateShown = gateKey;
+		this.#siteGate.hidden = !gate;
+		if (!gate) {
+			this.#siteGate.replaceChildren();
+			return;
+		}
+		this.#siteGate.replaceChildren(
+			h(
+				"div",
+				{ class: "surface-site-gate-card" },
+				h("span", { class: "surface-site-gate-name" }, gate.name),
+				h("h2", null, gate.kind === "password" ? t("This site is password protected") : t("Back soon")),
+				h("p", null, gate.kind === "password" ? t("Enter the password you were given to see it.") : gate.message),
+				gate.kind === "password"
+					? h(
+							"div",
+							{ class: "surface-site-gate-field", "aria-hidden": "true" },
+							h("span", null, t("Password")),
+							h("span", { class: "surface-site-gate-enter" }, t("Enter")),
+						)
+					: null,
+			),
+			h(
+				"span",
+				{ class: "surface-site-gate-foot" },
+				gate.pending
+					? t("Preview: what visitors get once you confirm")
+					: gate.kind === "password"
+						? t("What visitors see while the site is password protected")
+						: t("What visitors see while the site is offline"),
+			),
+		);
+	}
+
 	#drawBar(surface: SurfaceSummary): void {
 		const store = this.#host.store;
 		const state = store.state;
@@ -1557,8 +1716,10 @@ export class SurfaceView {
 							? mark
 							: "live";
 		this.#sitePublic = site === "live";
-		if (site === "private" && !this.#address.isWriting) this.#publishWhileNotLive(surface);
-		if (!directApply && mark === "live" && !this.#address.isWriting) this.#switchAutoPublishOffOwed(surface);
+		const layered = this.#isLayered(surface);
+		if (!layered && site === "private" && !this.#address.isWriting) this.#publishWhileNotLive(surface);
+		if (!layered && !directApply && mark === "live" && !this.#address.isWriting)
+			this.#switchAutoPublishOffOwed(surface);
 		if (directApply) {
 			if (this.#panelsHidden) {
 				this.#panelsHidden = false;
@@ -1659,6 +1820,7 @@ export class SurfaceView {
 		const websiteZoom = clampSurfaceZoom(state.websiteZoom);
 		const merging = store.isSurfaceMerging(surface.id);
 		const key = JSON.stringify([
+			layered,
 			site,
 			siteLive,
 			addressKey,
@@ -1696,11 +1858,12 @@ export class SurfaceView {
 		const myAsk = ask && ask.askedByUserId === store.userId ? ask : null;
 		const askKey = askedMe ? `${surface.id}:${ask!.askedAt}` : "";
 		if (askKey && askKey !== this.#askShown) {
-			this.#barOpen = true;
+			if (!layered) this.#barOpen = true;
 			if (state.mode === "live") queueMicrotask(() => store.setMode("preview"));
 		}
 		if (!this.#panelsHidden) this.#askShown = askKey;
-		if ((mobileApp || site === "private") && state.mode === "live") queueMicrotask(() => store.setMode("preview"));
+		if ((mobileApp || (site === "private" && !layered)) && state.mode === "live")
+			queueMicrotask(() => store.setMode("preview"));
 
 		const toggle = (name: string, label: string, ...segments: HTMLElement[]) =>
 			h(
@@ -1737,11 +1900,11 @@ export class SurfaceView {
 			);
 
 		const groups: HTMLElement[] = [];
-		const address = !mobileApp && live ? this.#address.button() : null;
+		const address = !mobileApp && live && !layered ? this.#address.button() : null;
 		const count = surface.unpublishedChangeCount;
 		if (!mobileApp) {
 			if (address) groups.push(address);
-			if (live && site === "live") {
+			if (live && site === "live" && !layered) {
 				groups.push(
 					toggle(
 						"mode",
@@ -1804,7 +1967,7 @@ export class SurfaceView {
 			const publishDisabled = publishBusy || merging;
 			const askBusy = Boolean(state.busy[`publish-ask:${surface.id}`]);
 			const personName = (userId: string) => store.memberName(userId) ?? t("A teammate");
-			if (askedMe && surface.archetype !== "ops" && hasUnpublished && !publishDisabled) {
+			if (!layered && askedMe && surface.archetype !== "ops" && hasUnpublished && !publishDisabled) {
 				const asker = personName(ask!.askedByUserId);
 				const label = t("{name} asks you to publish", { name: firstName(asker) });
 				groups.push(
@@ -1843,7 +2006,7 @@ export class SurfaceView {
 						),
 					),
 				);
-			} else if (site === "live" && surface.archetype !== "ops" && (hasUnpublished || publishBusy)) {
+			} else if (!layered && site === "live" && surface.archetype !== "ops" && (hasUnpublished || publishBusy)) {
 				const askedUser = myAsk && !publishDisabled ? myAsk.askedUserId : null;
 				const saidNo = askedUser && myAsk?.status === "declined" ? firstName(personName(askedUser)) : null;
 				groups.push(
@@ -1912,7 +2075,7 @@ export class SurfaceView {
 		}
 
 		const panelLabel = panelOpen ? t("Close panel") : t("Preview panel");
-		this.#panelToggle.hidden = !(surface.archetype !== "ops" || hasAgents || panelOpen);
+		this.#panelToggle.hidden = layered || !(surface.archetype !== "ops" || hasAgents || panelOpen);
 		this.#panelToggle.setAttribute("aria-pressed", String(panelOpen));
 		this.#panelToggle.setAttribute("aria-label", panelLabel);
 		this.#panelToggle.title = panelLabel;
@@ -1962,7 +2125,9 @@ export class SurfaceView {
 					: t("Preview");
 		const notchCount = effectiveMode !== "preview" && site === "live" && count > 0 ? count : 0;
 		this.#notchPill.replaceChildren(
-			h("span", { class: "surface-notch-label" }, notchLabel),
+			layered && effectiveMode === "preview"
+				? this.#trialLabel
+				: h("span", { class: "surface-notch-label" }, notchLabel),
 			...(showWebsiteZoom && websiteZoom !== DEFAULT_SURFACE_ZOOM
 				? [h("span", { class: "surface-notch-zoom" }, `${Math.round(websiteZoom * 100)}%`)]
 				: []),
@@ -1984,7 +2149,7 @@ export class SurfaceView {
 	}
 
 	#publishWhileNotLive(surface: SurfaceSummary): void {
-		if (this.#host.canWrite?.() !== true) return;
+		if (this.#host.canWrite?.() !== true || (surface.publishTarget ?? "qorpera_edge") !== "qorpera_edge") return;
 		const store = this.#host.store;
 		if (!surface.autoPublish && !this.#autoPublishAsked.has(surface.id)) {
 			this.#autoPublishAsked.add(surface.id);
@@ -2167,7 +2332,11 @@ export class SurfaceView {
 		const look = store.lookOf(surface);
 		const identityTokens = store.companyIdentityTokens();
 		const exploration = openExplorations(workspace)[0];
-		const pickedId = exploration ? store.pickedVariant(exploration) : undefined;
+		const pickedId = state.layered[surface.id]
+			? state.layerTrial?.sessionId
+			: exploration
+				? store.pickedVariant(exploration)
+				: undefined;
 		const appliedChanges =
 			mode === "live"
 				? []
@@ -2423,7 +2592,9 @@ export class SurfaceView {
 					? opsComposerPlaceholder(look.kind)
 					: directApply
 						? t("Describe a change — it applies live")
-						: t("Describe a change — it runs as its own session");
+						: this.#isLayered(surface)
+							? t("Ask for a change")
+							: t("Describe a change — it runs as its own session");
 		if (instead?.id !== this.#insteadShown) {
 			this.#insteadShown = instead?.id;
 			if (instead && canStart) this.#input.focus({ preventScroll: true });
@@ -2608,6 +2779,10 @@ export class SurfaceView {
 			return;
 		}
 		if (event.key === "Escape") {
+			if (!document.querySelector("dialog[open], .settings-overlay") && this.#sitePanel.escapeProposal()) {
+				event.preventDefault();
+				return;
+			}
 			const inside = this.#bar.contains(document.activeElement);
 			if (this.#closeBar()) {
 				if (inside) this.#notchPill.focus();
@@ -2627,7 +2802,7 @@ export class SurfaceView {
 	}
 
 	#drawToast(): void {
-		const undo = this.#host.store.state.undo;
+		const undo = this.surface && !this.#isLayered(this.surface) ? this.#host.store.state.undo : undefined;
 		const key = undo ? `${undo.id}:${undo.pending ? "p" : "r"}:${this.#sitePublic}` : "";
 		if (key === this.#toastShown) return;
 		this.#toastShown = key;
@@ -2762,6 +2937,7 @@ export class SurfaceView {
 		if (
 			!target ||
 			this.#drawer.el.contains(target) ||
+			(this.#sitePanel.el.contains(target) && !this.#composer.contains(target)) ||
 			this.#agentsWindow.el.contains(target) ||
 			this.#workbench?.el.contains(target) ||
 			!this.el.contains(target)
@@ -2872,14 +3048,14 @@ export class SurfaceView {
 				this.#drawChrome(surface);
 				return;
 			case "ask-yes":
-				void store.publish(surface.id);
+				if (!this.#isLayered(surface)) void store.publish(surface.id);
 				return;
 			case "ask-no":
 				void store.declinePublishAsk(surface.id);
 				return;
 			case "publish":
 			case "open-publish":
-				openPublishSheet(store, surface);
+				if (!this.#isLayered(surface)) openPublishSheet(store, surface);
 				return;
 			case "publish-menu": {
 				const box = target.getBoundingClientRect();

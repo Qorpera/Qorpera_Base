@@ -20,7 +20,7 @@ begin
 		foreach v_fn in array array[
 			'public.qorpera_company_site_hosting(uuid)',
 			'public.qorpera_set_company_site_public(uuid,boolean)',
-			'public.qorpera_add_company_site_domain(uuid,text,boolean)',
+			'public.qorpera_add_company_site_domain(uuid,text,boolean,boolean)',
 			'public.qorpera_remove_company_site_domain(uuid)',
 			'public.qorpera_set_primary_site_domain(uuid)',
 			'public.qorpera_recheck_company_site_domain(uuid)'

@@ -31,6 +31,13 @@ const CONNECTOR_TEXT: Record<HostedConnectorId, { summary: string; token?: { lab
 			hint: phrase("A fine-grained token with the repositories the agents may use."),
 		},
 	},
+	cloudflare: {
+		summary: phrase("DNS records, cache purges and edge analytics for your domains."),
+		token: {
+			label: phrase("Connect with API token"),
+			hint: phrase("A scoped Cloudflare API token with Zone Read, DNS Edit and Cache Purge."),
+		},
+	},
 };
 
 const RETURN_REASONS: Readonly<Record<string, string>> = {
@@ -384,10 +391,21 @@ export class ServicesView {
 			disconnect.dataset.focusKey = `service-disconnect:${connector.id}`;
 			actions.push(disconnect);
 		} else if (manage) {
-			const connect = button(busy ? t("Opening sign-in…") : t("Connect"), () => void this.#connect(connector.id), {
-				primary: true,
-				disabled: Boolean(this.#working) || this.#loading,
-			});
+			const connect = button(
+				busy ? (connector.tokenOnly ? t("Working…") : t("Opening sign-in…")) : t("Connect"),
+				() => {
+					if (connector.tokenOnly) {
+						this.#tokenFor = this.#tokenFor === connector.id ? undefined : connector.id;
+						this.#draw(this.#tokenFor ? `service-token:${connector.id}` : `service-connect:${connector.id}`);
+					} else {
+						void this.#connect(connector.id);
+					}
+				},
+				{
+					primary: true,
+					disabled: Boolean(this.#working) || this.#loading,
+				},
+			);
 			connect.dataset.focusKey = `service-connect:${connector.id}`;
 			actions.push(connect);
 		}
@@ -465,7 +483,7 @@ export class ServicesView {
 						h("div", { class: "service-token-row" }, field, save),
 					),
 				);
-			} else {
+			} else if (!connector.tokenOnly) {
 				const alternative = button(
 					t(text.token.label),
 					() => {

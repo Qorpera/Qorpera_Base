@@ -6,11 +6,13 @@ import {
 	parseRecord,
 	SURFACE_AUTOMATION_OUTPUT_MODES,
 	SURFACE_CHANGE_STATUSES,
+	SURFACE_PUBLISH_TARGETS,
 	SURFACE_SESSION_STATES,
 	SURFACE_SOURCE_KINDS,
 	type SurfaceAutomationOutputMode,
 	type SurfaceChangeStatus,
 	type SurfacePreviewConflict,
+	type SurfacePublishTarget,
 	type SurfaceSessionQuestion,
 	type SurfaceSessionState,
 	type SurfaceSourceKind,
@@ -162,6 +164,7 @@ export const SURFACE_SESSION_COMPLETION_STATE_SET: ReadonlySet<string> = new Set
 ]);
 const SURFACE_CHANGE_STATUS_SET: ReadonlySet<string> = new Set(SURFACE_CHANGE_STATUSES);
 const SURFACE_SOURCE_KIND_SET: ReadonlySet<string> = new Set(SURFACE_SOURCE_KINDS);
+const SURFACE_PUBLISH_TARGET_SET: ReadonlySet<string> = new Set(SURFACE_PUBLISH_TARGETS);
 const SURFACE_AUTOMATION_OUTPUT_MODE_SET: ReadonlySet<string> = new Set(SURFACE_AUTOMATION_OUTPUT_MODES);
 
 const SURFACE_SESSION_ALLOWED_KEYS = new Set([
@@ -857,6 +860,27 @@ function parseClaimedSurfacePublishJob(value: unknown): ClaimedSurfacePublishJob
 		input.defaultBranch === undefined
 			? undefined
 			: optionalResponseString(input.defaultBranch, "surface publish default branch");
+	const surfaceSlug =
+		input.surfaceSlug === undefined ? undefined : optionalResponseString(input.surfaceSlug, "surface publish slug");
+	const surfaceTitle =
+		input.surfaceTitle === undefined
+			? undefined
+			: optionalResponseString(input.surfaceTitle, "surface publish title");
+	let publishTarget: SurfacePublishTarget | undefined;
+	if (input.publishTarget !== undefined && input.publishTarget !== null) {
+		if (typeof input.publishTarget !== "string" || !SURFACE_PUBLISH_TARGET_SET.has(input.publishTarget)) {
+			throw new Error("Runner orchestrator returned invalid surface publish target");
+		}
+		publishTarget = input.publishTarget as SurfacePublishTarget;
+	}
+	const externalHostUrl =
+		input.externalHostUrl === undefined
+			? undefined
+			: optionalResponseString(input.externalHostUrl, "surface publish external host url");
+	const githubRepository =
+		input.githubRepository === undefined
+			? undefined
+			: optionalResponseString(input.githubRepository, "surface publish github repository");
 	return {
 		jobId: responseUuid(input.jobId, "surface publish job id"),
 		surfaceId: responseUuid(input.surfaceId, "surface id"),
@@ -868,6 +892,11 @@ function parseClaimedSurfacePublishJob(value: unknown): ClaimedSurfacePublishJob
 		repositoryKey: optionalResponseString(input.repositoryKey, "surface repository key"),
 		...(repositorySubpath !== undefined ? { repositorySubpath } : {}),
 		...(defaultBranch !== undefined ? { defaultBranch } : {}),
+		...(surfaceSlug !== undefined ? { surfaceSlug } : {}),
+		...(surfaceTitle !== undefined ? { surfaceTitle } : {}),
+		...(publishTarget !== undefined ? { publishTarget } : {}),
+		...(externalHostUrl !== undefined ? { externalHostUrl } : {}),
+		...(githubRepository !== undefined ? { githubRepository } : {}),
 		siteId,
 		payload,
 	};

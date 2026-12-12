@@ -714,6 +714,13 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		text: "Studio interfaces (Identity, Strategy, Product, and folder studios) and code-backed internal dashboards or custom tools now apply agent changes directly in place with no preview toggle or approval queue, replacing the right sidepanel with Back and Forward version buttons and a compact Running Agents window. When creating a live server analytics page or internal tool, pick kind dashboard or custom so it opens in this clean single-canvas view, keeping web, mobile, and desktop app kinds for full multi-track product apps.",
 	},
 	{
+		id: "external-host-cloudflare-and-github-publish",
+		kind: "capability",
+		date: "2026-12-11",
+		title: "Review website versions in Layers and connect external hosts",
+		text: "For website alternatives, stage two to four independent options in one group. Members can try each version alongside other layers and ask for another pass. Revise the referenced change in place and keep the other options open. Choosing a version keeps it staged until a member publishes. Publish can update Qorpera Edge, open a GitHub pull request or push to the configured branch for an externally hosted site. A scoped Cloudflare connection lets agents inspect zones, manage DNS, check traffic and purge cache. Proxied domains use TXT to verify ownership.",
+	},
+	{
 		id: "gpt-6-3-astra-default",
 		kind: "model",
 		date: "2026-12-12",

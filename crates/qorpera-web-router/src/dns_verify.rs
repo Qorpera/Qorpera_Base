@@ -69,6 +69,8 @@ pub struct DnsExpectation {
     pub expected_cname_target: Option<String>,
     pub verification_token: String,
     pub require_txt: bool,
+    #[serde(default)]
+    pub proxied: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -266,7 +268,14 @@ pub fn evaluate_dns(expectation: &DnsExpectation, answers: &DnsAnswers) -> DnsVe
             .iter()
             .any(|c| c.trim_end_matches('.').to_ascii_lowercase() == norm)
     });
-    let routing_ok = v4_match || v6_match || cname_match;
+    let routing_ok = if expectation.proxied {
+        !answers.registrable_domain_not_found
+            && (!answers.a_records.is_empty()
+                || !answers.aaaa_records.is_empty()
+                || !answers.cname_records.is_empty())
+    } else {
+        v4_match || v6_match || cname_match
+    };
 
     let verified = routing_ok && txt_ok;
     let reason = if verified {
@@ -735,11 +744,12 @@ async fn verify_domains_once_with_tracker(
 
         set.spawn(async move {
             let _permit = permit;
-            let require_txt = domain.is_apex
-                && matches!(
-                    domain.status,
-                    DomainStatus::PendingDns | DomainStatus::Failed | DomainStatus::Moved
-                );
+            let require_txt = domain.proxied
+                || (domain.is_apex
+                    && matches!(
+                        domain.status,
+                        DomainStatus::PendingDns | DomainStatus::Failed | DomainStatus::Moved
+                    ));
             let mut answers = resolve_domain_dns_with_options(
                 &targets_ref.servers,
                 &domain.hostname,
@@ -755,6 +765,7 @@ async fn verify_domains_once_with_tracker(
                 expected_cname_target: targets_ref.expected_cname_target.clone(),
                 verification_token: domain.verification_token.clone(),
                 require_txt,
+                proxied: domain.proxied,
             };
             let mut eval = evaluate_dns(&expectation, &answers);
             if !eval.verified {
@@ -951,6 +962,7 @@ mod tests {
             expected_cname_target: Some("sites.qorpera.site".to_string()),
             verification_token: "abc123".to_string(),
             require_txt: true,
+            proxied: false,
         };
         let wrong = evaluate_dns(
             &apex,
@@ -981,6 +993,7 @@ mod tests {
             expected_cname_target: Some("sites.qorpera.site".to_string()),
             verification_token: "tok".to_string(),
             require_txt: false,
+            proxied: false,
         };
         let sub_ok = evaluate_dns(
             &sub,
@@ -1149,6 +1162,7 @@ mod tests {
             expected_cname_target: Some("sites.qorpera.site".to_string()),
             verification_token: "tok".to_string(),
             require_txt: true,
+            proxied: false,
         }
     }
 
@@ -1444,6 +1458,7 @@ mod tests {
             expected_cname_target: Some("sites.qorpera.site".to_string()),
             verification_token: "tok".to_string(),
             require_txt: false,
+            proxied: false,
         };
         let eval = evaluate_dns(
             &sub_v6,
@@ -1454,6 +1469,106 @@ mod tests {
         );
         assert!(eval.verified);
         assert!(eval.routing_ok);
+    }
+
+    #[test]
+    fn verifies_cloudflare_proxied_domain_via_txt_ownership_and_resolved_edge_ip() {
+        let proxied = DnsExpectation {
+            hostname: "qorpera.com".to_string(),
+            is_apex: true,
+            expected_ipv4: Some("93.164.62.162".to_string()),
+            expected_ipv6: None,
+            expected_cname_target: Some("sites.qorpera.site".to_string()),
+            verification_token: "cf123".to_string(),
+            require_txt: true,
+            proxied: true,
+        };
+        let ok = evaluate_dns(
+            &proxied,
+            &DnsAnswers {
+                a_records: vec!["104.21.18.44".to_string(), "172.67.181.92".to_string()],
+                txt_records: vec!["\"qorpera-verify=cf123\"".to_string()],
+                ..Default::default()
+            },
+        );
+        assert!(ok.verified);
+        assert!(ok.routing_ok);
+        assert!(ok.txt_ok);
+
+        let missing_txt = evaluate_dns(
+            &proxied,
+            &DnsAnswers {
+                a_records: vec!["104.21.18.44".to_string()],
+                ..Default::default()
+            },
+        );
+        assert!(!missing_txt.verified);
+        assert!(missing_txt.routing_ok);
+        assert!(!missing_txt.txt_ok);
+        assert_eq!(missing_txt.reason, "txt_verification_missing");
+
+        let nx = evaluate_dns(
+            &proxied,
+            &DnsAnswers {
+                registrable_domain_not_found: true,
+                txt_records: vec!["qorpera-verify=cf123".to_string()],
+                ..Default::default()
+            },
+        );
+        assert!(!nx.verified);
+        assert_eq!(nx.reason, "domain_not_found");
+    }
+
+    #[tokio::test]
+    async fn verifies_and_monitors_proxied_domain_txt_across_checks() {
+        use crate::routes::{CustomDomainRecord, EdgeSnapshot, RouteTable};
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+        let txt_present = Arc::new(AtomicBool::new(true));
+        let txt_flag = Arc::clone(&txt_present);
+        let mock_dns = spawn_mock_dns(move |qname, qtype| match (qname, qtype) {
+            ("qorpera.com", DNS_TYPE_A) => (0, vec![(DNS_TYPE_A, vec![104, 21, 18, 44])]),
+            ("_qorpera.qorpera.com", DNS_TYPE_TXT) if txt_flag.load(AtomicOrdering::SeqCst) => {
+                (0, vec![(DNS_TYPE_TXT, txt_rdata("qorpera-verify=cftok"))])
+            }
+            _ => (0, Vec::new()),
+        })
+        .await;
+
+        let snapshot = EdgeSnapshot {
+            hosts_domain: "qorpera.site".to_string(),
+            hosts_enabled: true,
+            public_enabled: true,
+            domains_enabled: true,
+            edge_ipv4: Some("93.164.62.162".to_string()),
+            custom_domains: vec![CustomDomainRecord {
+                id: "dom-cf".to_string(),
+                site_id: "site-1".to_string(),
+                hostname: "qorpera.com".to_string(),
+                is_apex: true,
+                is_primary: true,
+                proxied: true,
+                status: DomainStatus::PendingDns,
+                verification_token: "cftok".to_string(),
+                last_checked_at: None,
+                consecutive_misses: 0,
+            }],
+            ..Default::default()
+        };
+        let routes = Arc::new(SharedRoutes::new(RouteTable::from_snapshot(snapshot)));
+
+        let first = verify_domains_once(&routes, &[mock_dns], None, Duration::from_millis(300)).await;
+        assert_eq!(first[0].next_status, DomainStatus::DnsVerified);
+        assert_eq!(first[0].reason, "ok");
+        assert!(first[0].routing_ok);
+
+        txt_present.store(false, AtomicOrdering::SeqCst);
+        let m1 = verify_domains_once(&routes, &[mock_dns], None, Duration::from_millis(300)).await;
+        assert_eq!(m1[0].next_status, DomainStatus::DnsVerified);
+        let m2 = verify_domains_once(&routes, &[mock_dns], None, Duration::from_millis(300)).await;
+        assert_eq!(m2[0].next_status, DomainStatus::DnsVerified);
+        let m3 = verify_domains_once(&routes, &[mock_dns], None, Duration::from_millis(300)).await;
+        assert_eq!(m3[0].next_status, DomainStatus::Moved);
     }
 
     #[tokio::test]
@@ -1483,6 +1598,7 @@ mod tests {
                 hostname: "shop.example.co.uk".to_string(),
                 is_apex: false,
                 is_primary: true,
+                proxied: false,
                 status: DomainStatus::TlsActive,
                 verification_token: "tok".to_string(),
                 last_checked_at: Some("2026-01-01T00:00:00Z".to_string()),

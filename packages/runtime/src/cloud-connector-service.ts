@@ -1,5 +1,6 @@
 import { createPrivateKey } from "node:crypto";
 import { POSTGRES_UUID_PATTERN, parseRecord } from "@qorpera/contracts";
+import { createCloudflareConnectorAdapters } from "./cloud-connector-cloudflare.ts";
 import { type DigitalPostApp, DigitalPostClient, parseDigitalPostApp } from "./cloud-connector-digital-post.ts";
 import { type EnableBankingApp, EnableBankingClient } from "./cloud-connector-enable-banking.ts";
 import { createGitHubConnectorAdapters } from "./cloud-connector-github.ts";
@@ -149,6 +150,8 @@ export function composeCloudConnectorService(
 		adapters.push(...createGoogleDriveConnectorAdapters({ fetch: fetchImplementation, client: config.google }));
 		connectors.push("gmail", "google_drive");
 	}
+	adapters.push(...createCloudflareConnectorAdapters(fetchImplementation));
+	connectors.push("cloudflare");
 	const bank = config.enableBanking ? new EnableBankingClient(config.enableBanking, fetchImplementation) : undefined;
 	if (bank) connectors.push(BANK_CONNECTOR_ID);
 	const digitalPost = config.digitalPost ? new DigitalPostClient(config.digitalPost) : undefined;

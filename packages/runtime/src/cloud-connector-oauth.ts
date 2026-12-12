@@ -364,7 +364,7 @@ export class CloudConnectorOAuthFlows {
 	}
 
 	#client(connector: CloudConnectorDefinition): GoogleOAuthClient | undefined {
-		return this.#clients[connector.oauth.provider];
+		return connector.oauth ? this.#clients[connector.oauth.provider] : undefined;
 	}
 
 	#sweep(): void {
@@ -402,10 +402,11 @@ export class CloudConnectorOAuthFlows {
 		this.#checkStart(input);
 		const companyId = input.companyId.toLowerCase();
 		const connector = cloudConnector(input.connectorId);
+		const oauth = connector.oauth;
 		const client = this.#client(connector);
-		if (!client) throw new Error("Connector OAuth client is unavailable");
+		if (!oauth || !client) throw new Error("Connector OAuth client is unavailable");
 		const returnTo = this.#admit(input, companyId);
-		const endpoints = CLOUD_CONNECTOR_OAUTH_PROVIDERS[connector.oauth.provider];
+		const endpoints = CLOUD_CONNECTOR_OAUTH_PROVIDERS[oauth.provider];
 		const state = `${companyId}.${Buffer.from(this.#random(32)).toString("base64url")}`;
 		const codeVerifier = endpoints.pkce ? Buffer.from(this.#random(32)).toString("base64url") : undefined;
 		const expiresAt = this.#now() + STATE_TTL_MS;
@@ -413,9 +414,9 @@ export class CloudConnectorOAuthFlows {
 		url.searchParams.set("client_id", client.clientId);
 		url.searchParams.set("redirect_uri", this.#callbackUrl);
 		url.searchParams.set("response_type", "code");
-		url.searchParams.set("scope", connector.oauth.scopes.join(" "));
+		url.searchParams.set("scope", oauth.scopes.join(" "));
 		url.searchParams.set("state", state);
-		if (connector.oauth.provider === "google") {
+		if (oauth.provider === "google") {
 			url.searchParams.set("access_type", "offline");
 			url.searchParams.set("prompt", "consent");
 			url.searchParams.set("include_granted_scopes", "false");
@@ -602,9 +603,10 @@ export class CloudConnectorOAuthFlows {
 			throw new CloudConnectorOAuthError("expired", parked.returnTo, parked.connectorId);
 		if (parked.connectorId === BANK_CONNECTOR_ID) return this.#confirmBank(parked, signal);
 		const connector = cloudConnector(parked.connectorId);
+		const oauth = connector.oauth;
 		const client = this.#client(connector);
-		if (!client) throw new CloudConnectorOAuthError("provider_error", parked.returnTo, parked.connectorId);
-		const endpoints = CLOUD_CONNECTOR_OAUTH_PROVIDERS[connector.oauth.provider];
+		if (!oauth || !client) throw new CloudConnectorOAuthError("provider_error", parked.returnTo, parked.connectorId);
+		const endpoints = CLOUD_CONNECTOR_OAUTH_PROVIDERS[oauth.provider];
 		let tokens: Record<string, unknown>;
 		try {
 			tokens = await this.#exchange(endpoints, client, parked.code, parked.codeVerifier, signal);

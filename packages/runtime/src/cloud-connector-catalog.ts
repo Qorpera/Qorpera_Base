@@ -15,7 +15,7 @@ import type { CloudConnectorInputSchema } from "./cloud-secret-tools.ts";
 
 export const CLOUD_CONNECTOR_CATALOG_VERSION = 1;
 
-export type CloudConnectorId = "github" | "gmail" | "google_drive";
+export type CloudConnectorId = "github" | "gmail" | "google_drive" | "cloudflare";
 export type CloudConnectorOAuthProvider = "github" | "google";
 export type CloudConnectorEffect = "read" | "write";
 
@@ -40,7 +40,7 @@ export interface CloudConnectorDefinition {
 	 * refresh token (Google) or the user access token (GitHub); a GitHub
 	 * fine-grained personal access token is captured into the same field. */
 	readonly credentialName: string;
-	readonly oauth: {
+	readonly oauth?: {
 		readonly provider: CloudConnectorOAuthProvider;
 		readonly scopes: readonly string[];
 	};
@@ -906,7 +906,196 @@ const GOOGLE_DRIVE: CloudConnectorDefinition = {
 	],
 };
 
-export const CLOUD_CONNECTORS: readonly CloudConnectorDefinition[] = Object.freeze([GITHUB, GMAIL, GOOGLE_DRIVE]);
+const CLOUDFLARE_ZONE_ID = {
+	type: "string",
+	description: "Cloudflare zone identifier (32-character hex id).",
+	minLength: 32,
+	maxLength: 32,
+	pattern: "^[0-9a-fA-F]{32}$",
+} as const;
+
+const CLOUDFLARE: CloudConnectorDefinition = {
+	id: "cloudflare",
+	displayName: "Cloudflare",
+	destinationOrigin: "https://api.cloudflare.com",
+	credentialName: "access_token",
+	operations: [
+		{
+			id: "list_zones",
+			version: 1,
+			toolName: "cloudflare_list_zones",
+			effect: "read",
+			description:
+				"List DNS zones accessible with the connected Cloudflare API token. Optional name filters by exact domain name such as 'qorpera.com'.",
+			inputSchema: {
+				type: "object",
+				properties: {
+					name: {
+						type: "string",
+						description: "Exact zone domain name filter.",
+						minLength: 3,
+						maxLength: 253,
+					},
+					limit: {
+						type: "integer",
+						description: "Maximum zones to return (default 20).",
+						minimum: 1,
+						maximum: 50,
+					},
+				},
+				additionalProperties: false,
+			},
+			recipe: "GET /client/v4/zones",
+		},
+		{
+			id: "list_dns_records",
+			version: 1,
+			toolName: "cloudflare_list_dns_records",
+			effect: "read",
+			description:
+				"List DNS records in a Cloudflare zone, optionally filtered by record type (A, AAAA, CNAME, TXT, MX, NS, CAA) or hostname.",
+			inputSchema: {
+				type: "object",
+				properties: {
+					zone_id: CLOUDFLARE_ZONE_ID,
+					type: {
+						type: "string",
+						description: "DNS record type filter.",
+						enum: ["A", "AAAA", "CNAME", "TXT", "MX", "NS", "CAA"],
+					},
+					name: {
+						type: "string",
+						description: "Fully-qualified hostname filter.",
+						minLength: 1,
+						maxLength: 255,
+					},
+					limit: {
+						type: "integer",
+						description: "Maximum records to return (default 50).",
+						minimum: 1,
+						maximum: 100,
+					},
+				},
+				required: ["zone_id"],
+				additionalProperties: false,
+			},
+			recipe: "GET /client/v4/zones/{zone_id}/dns_records",
+		},
+		{
+			id: "upsert_dns_record",
+			version: 1,
+			toolName: "cloudflare_upsert_dns_record",
+			effect: "write",
+			description:
+				"Create a DNS record in a Cloudflare zone, or replace an existing record when record_id is given. Supports orange-cloud proxy toggle on A, AAAA and CNAME records.",
+			inputSchema: {
+				type: "object",
+				properties: {
+					zone_id: CLOUDFLARE_ZONE_ID,
+					record_id: {
+						type: "string",
+						description: "Existing Cloudflare DNS record id to update; omit to create a new record.",
+						minLength: 32,
+						maxLength: 32,
+						pattern: "^[0-9a-fA-F]{32}$",
+					},
+					type: {
+						type: "string",
+						description: "DNS record type.",
+						enum: ["A", "AAAA", "CNAME", "TXT", "MX", "NS", "CAA"],
+					},
+					name: {
+						type: "string",
+						description: "Record hostname such as 'qorpera.com' or '_qorpera.qorpera.com'.",
+						minLength: 1,
+						maxLength: 255,
+					},
+					content: {
+						type: "string",
+						description: "Record value such as an IP address, target hostname, or TXT string.",
+						minLength: 1,
+						maxLength: 512,
+					},
+					proxied: {
+						type: "boolean",
+						description: "Enable Cloudflare orange-cloud proxy (only applies to A, AAAA and CNAME).",
+					},
+					ttl: {
+						type: "integer",
+						description: "TTL in seconds (1 for automatic).",
+						minimum: 1,
+						maximum: 86_400,
+					},
+					comment: {
+						type: "string",
+						description: "Optional short operator note stored on the record.",
+						maxLength: 100,
+					},
+				},
+				required: ["zone_id", "type", "name", "content"],
+				additionalProperties: false,
+			},
+			recipe: "POST /client/v4/zones/{zone_id}/dns_records ;PUT /client/v4/zones/{zone_id}/dns_records/{record_id}",
+		},
+		{
+			id: "purge_cache",
+			version: 1,
+			toolName: "cloudflare_purge_cache",
+			effect: "write",
+			description:
+				"Purge cached responses on a Cloudflare zone, either for specific HTTPS URLs or for the entire zone when purge_everything is true.",
+			inputSchema: {
+				type: "object",
+				properties: {
+					zone_id: CLOUDFLARE_ZONE_ID,
+					purge_everything: {
+						type: "boolean",
+						description: "Set true to purge all cached content in the zone.",
+					},
+					files: {
+						type: "array",
+						description: "Up to 30 exact HTTPS URLs to purge from Cloudflare cache.",
+						items: { type: "string", minLength: 12, maxLength: 512 },
+						maxItems: 30,
+					},
+				},
+				required: ["zone_id"],
+				additionalProperties: false,
+			},
+			recipe: "POST /client/v4/zones/{zone_id}/purge_cache",
+		},
+		{
+			id: "zone_analytics",
+			version: 1,
+			toolName: "cloudflare_zone_analytics",
+			effect: "read",
+			description:
+				"Read daily traffic analytics for a Cloudflare zone (requests, page views, unique visitors, bandwidth, cache hit volume and threats) for the last 1 to 30 days.",
+			inputSchema: {
+				type: "object",
+				properties: {
+					zone_id: CLOUDFLARE_ZONE_ID,
+					days: {
+						type: "integer",
+						description: "Number of trailing days to return (default 7).",
+						minimum: 1,
+						maximum: 30,
+					},
+				},
+				required: ["zone_id"],
+				additionalProperties: false,
+			},
+			recipe: "POST /client/v4/graphql",
+		},
+	],
+};
+
+export const CLOUD_CONNECTORS: readonly CloudConnectorDefinition[] = Object.freeze([
+	GITHUB,
+	GMAIL,
+	GOOGLE_DRIVE,
+	CLOUDFLARE,
+]);
 
 export function cloudConnector(connectorId: string): CloudConnectorDefinition {
 	const connector = CLOUD_CONNECTORS.find((item) => item.id === connectorId);

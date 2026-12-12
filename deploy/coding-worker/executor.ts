@@ -635,11 +635,16 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 				}
 			: {}),
 	}) : undefined;
+	const surfaceGitHubSync =
+		codeHostJobs && brokered
+			? new CodeGitHubSync({ hosts: codeHostJobs, credentials: brokered, scratchRoot: "/var/tmp", report: logCodeRecord })
+			: undefined;
 	const surfaceCodeHost = codeHostJobs && environment.QORPERA_SURFACE_CODE_HOST_WORKER?.trim() === "1"
 		? new SurfaceCodeHostWorker({
 			control,
 			hosts: codeHostJobs,
 			report: logCodeRecord,
+			...(surfaceGitHubSync ? { githubSync: surfaceGitHubSync } : {}),
 			...(nativeEdge
 				? {
 						nativeEdge,
