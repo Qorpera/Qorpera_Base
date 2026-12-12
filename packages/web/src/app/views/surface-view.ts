@@ -1664,6 +1664,8 @@ export class SurfaceView {
 		if (store.state.mode === "live" || !preview || preview.primary.status === "live_baseline") return false;
 		if (!this.#publicAddress(surface)) return true;
 		if (store.isPreviewSyncing(surface.id) || !store.shownPreviewChangeCount(surface.id)) return false;
+		if (preview.primary.status === "failed" && preview.primary.kept)
+			return store.keptPreviewMatchesLayers(surface.id);
 		return preview.primary.status !== "ready" || store.layerPreviewReady(surface.id);
 	}
 

@@ -7049,6 +7049,14 @@ export class SurfacesStore {
 		if (state.layerTrial?.versionId !== versionId) void this.#syncPreview(surfaceId);
 	}
 
+	keptPreviewMatchesLayers(surfaceId: string): boolean {
+		const kept = this.workspace(surfaceId)?.previewState.primary.kept;
+		return (
+			!!kept &&
+			this.#previewIdSelectionKey.get(kept.previewId) === this.#previewSelectionInfo(surfaceId).selectionKey
+		);
+	}
+
 	layerPreviewReady(surfaceId: string): boolean {
 		if (isLocalSurfaceId(surfaceId)) return true;
 		const primary = this.workspace(surfaceId)?.previewState.primary;

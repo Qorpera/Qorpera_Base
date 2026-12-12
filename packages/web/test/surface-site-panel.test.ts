@@ -1056,6 +1056,35 @@ describe("the website site panel", () => {
 		done();
 	});
 
+	it.each(["matching", "dismissed"])("checks the %s fallback after a failed layer build", async (fallback) => {
+		const { press, view, panel, store, client, settle, done } = await sitePanel({
+			shown: { externalHostUrl: "https://thetaband.dk", publishTarget: "github_pr" },
+			sessions: [layer(HERO, "Homepage", HERO_CHANGE), optionsSession()],
+		});
+		const original = store.workspace(SURFACE)!.previewState.primary;
+		store.tryLayerVersion(SURFACE, "options:cards:layout", "card-3");
+		await settle();
+		const trial = store.workspace(SURFACE)!.previewState.primary;
+		expect(original.previewId).not.toBe(trial.previewId);
+		await press("show-live");
+		const failed = readyPreview([HERO_CHANGE], "replacement");
+		const previous = fallback === "matching" ? original : trial;
+		vi.mocked(client.setPreviewSelection).mockResolvedValueOnce({
+			...failed,
+			primary: {
+				...failed.primary,
+				status: "failed",
+				kept: { previewId: previous.previewId!, doorActionUrl: null, memberPass: null },
+			},
+		});
+		await press("show-preview");
+		expect(store.layerPreviewReady(SURFACE)).toBe(false);
+		expect(panel().querySelector('[data-key="retry-preview"]')).not.toBeNull();
+		expect(view.el.querySelector<HTMLElement>(".surface-frames")!.hidden).toBe(fallback === "dismissed");
+		expect(Boolean(view.el.querySelector("iframe.surface-public-site"))).toBe(fallback === "dismissed");
+		done();
+	});
+
 	it("restores selected layers after Live now and requires fresh confirmation to open the PR", async () => {
 		const { press, panel, text, client, view, store, done } = await sitePanel({
 			shown: { externalHostUrl: "https://thetaband.dk", publishTarget: "github_pr" },
