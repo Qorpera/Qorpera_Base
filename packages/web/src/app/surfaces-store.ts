@@ -366,7 +366,12 @@ export interface SurfacesState {
 	readonly loadingCloudFiles: Readonly<Record<string, true>>;
 	readonly updatingCloudFiles: Readonly<Record<string, true>>;
 	readonly surfaceLooks: Readonly<Record<string, SurfaceLook>>;
-	readonly drawer?: { readonly surfaceId: string; readonly sessionId: string; readonly explorationId?: string };
+	readonly drawer?: {
+		readonly surfaceId: string;
+		readonly sessionId: string;
+		readonly explorationId?: string;
+		readonly changeId?: string;
+	};
 	readonly highlight?: { readonly surfaceId: string; readonly sessionId: string };
 	readonly mode: SurfacePreviewMode;
 	readonly activeReportSlug?: string;
@@ -384,6 +389,12 @@ export interface SurfacesState {
 	readonly variantPick: Readonly<Record<string, string>>;
 	readonly layersOff: Readonly<Record<string, true>>;
 	readonly layered: Readonly<Record<string, true>>;
+	readonly layerTrial?: {
+		readonly surfaceId: string;
+		readonly proposalId: string;
+		readonly versionId?: string;
+		readonly sessionId?: string;
+	};
 	readonly layerPublish: Readonly<Record<string, LayerPublishRun>>;
 	readonly insteadOf?: { readonly surfaceId: string; readonly explorationId: string };
 	readonly collapsed: Readonly<Record<string, true>>;
@@ -698,7 +709,7 @@ export function pickedOptionChangeId(
 export function isSessionChangeShown(
 	session: Pick<SurfaceSession, "id" | "changes">,
 	change: SurfaceChangeUnit,
-	state: Pick<SurfacesState, "optionPick">,
+	state: Pick<SurfacesState, "optionPick" | "layerTrial">,
 	shown: ReadonlySet<string>,
 ): boolean {
 	if (change.status === "merging") return true;
@@ -706,6 +717,7 @@ export function isSessionChangeShown(
 	if (change.optionGroupKey) {
 		const options = getSessionOptionGroups(session.changes).get(change.optionGroupKey);
 		if (options && options.length >= 2) {
+			if (state.layerTrial?.sessionId === session.id) return state.layerTrial.versionId === change.id;
 			return pickedOptionChangeId(session, change.optionGroupKey, state.optionPick) === change.id;
 		}
 	}
@@ -785,10 +797,96 @@ export interface SurfaceLayer {
 const LAYER_PUBLISH_POLL_MS = 3_000;
 const LAYER_PUBLISH_WAIT_MS = 10 * 60_000;
 
+export interface LayerVersion {
+	readonly id: string;
+	readonly letter: string;
+	readonly title: string;
+	readonly summary: string;
+	readonly session: SurfaceSession;
+	readonly change?: SurfaceChangeUnit;
+}
+
+export interface LayerProposal {
+	readonly id: string;
+	readonly parentId?: string;
+	readonly title: string;
+	readonly source:
+		| { readonly kind: "exploration"; readonly exploration: SurfaceExplorationSet }
+		| { readonly kind: "options"; readonly sessionId: string; readonly key: string };
+	readonly versions: readonly LayerVersion[];
+}
+
+function hasOptions(session: SurfaceSession): boolean {
+	for (const options of getSessionOptionGroups(session.changes).values()) {
+		if (options.length >= 2) return true;
+	}
+	return false;
+}
+
+export function layerProposals(workspace: SurfaceWorkspace | undefined): LayerProposal[] {
+	if (!workspace) return [];
+	const proposals: LayerProposal[] = [];
+	const sessions = new Map(workspace.activeSessions.map((session) => [session.id, session]));
+	for (const exploration of openExplorations(workspace)) {
+		const versions: LayerVersion[] = [];
+		for (const [index, id] of exploration.variantSessionIds.entries()) {
+			const session = sessions.get(id);
+			if (!session || session.explorationId !== exploration.id) continue;
+			const changes = session.changes.filter(isOpenChange);
+			const change = changes.length === 1 ? changes[0] : undefined;
+			versions.push({
+				id,
+				letter: String.fromCharCode(65 + index),
+				title: session.explorationVariantLabel?.trim() || change?.title || formatTrackTitle(session),
+				summary: change?.summary || changes.map((item) => item.title).join(" · "),
+				session,
+				change,
+			});
+		}
+		proposals.push({
+			id: `exploration:${exploration.id}`,
+			title: exploration.title,
+			source: { kind: "exploration", exploration },
+			versions,
+		});
+	}
+	for (const session of workspace.activeSessions) {
+		if (!hasOptions(session)) continue;
+		const parentId = isOpenVariant(session, workspace) ? `exploration:${session.explorationId}` : undefined;
+		for (const entry of groupSessionChanges(session.changes)) {
+			if (entry.kind !== "option_group") continue;
+			const { key, title, options } = entry.group;
+			proposals.push({
+				id: `options:${optionGroupId(session.id, key)}`,
+				parentId,
+				title:
+					parentId && title
+						? `${session.explorationVariantLabel || formatTrackTitle(session)} · ${title}`
+						: title || formatTrackTitle(session),
+				source: { kind: "options", sessionId: session.id, key },
+				versions: options.map((change, index) => ({
+					id: change.id,
+					letter: String.fromCharCode(65 + index),
+					title: change.title,
+					summary: change.summary,
+					session,
+					change,
+				})),
+			});
+		}
+	}
+	return proposals;
+}
+
+export function isLayerUpdating(session: SurfaceSession): boolean {
+	return isRunningSession(session) && session.state !== "needs_input" && !session.question;
+}
+
 export function isLayerReady(session: SurfaceSession): boolean {
 	return (
 		(session.state === "ready" || session.state === "completed") &&
 		!session.question &&
+		!hasOptions(session) &&
 		session.changes.some((change) => change.status === "staged") &&
 		!session.changes.some((change) => change.status === "conflicted" || change.status === "merging")
 	);
@@ -801,7 +899,7 @@ export function surfaceLayers(
 	if (!workspace) return [];
 	const layers: SurfaceLayer[] = [];
 	for (const session of workspace.activeSessions) {
-		if (isOpenVariant(session, workspace)) continue;
+		if (isOpenVariant(session, workspace) || hasOptions(session)) continue;
 		const ready = isLayerReady(session);
 		const needsYou =
 			session.state === "failed" ||
@@ -815,7 +913,8 @@ export function surfaceLayers(
 }
 
 export function shownSessionIds(
-	state: Pick<SurfacesState, "drawer" | "variantPick"> & Partial<Pick<SurfacesState, "layersOff" | "layered">>,
+	state: Pick<SurfacesState, "drawer" | "variantPick"> &
+		Partial<Pick<SurfacesState, "layersOff" | "layered" | "layerTrial">>,
 	workspace: SurfaceWorkspace | undefined,
 ): ReadonlySet<string> {
 	if (!workspace) return new Set();
@@ -825,12 +924,11 @@ export function shownSessionIds(
 	const layersOff = state.layersOff;
 	if (layersOff && state.layered?.[workspace.surface.id]) {
 		const shown = new Set<string>();
-		if (focused) shown.add(focused);
+		const focus = focused && workspace.activeSessions.find((session) => session.id === focused);
+		if (focus && !isOpenVariant(focus, workspace) && !hasOptions(focus)) shown.add(focus.id);
 		for (const layer of surfaceLayers({ layersOff }, workspace)) if (layer.on) shown.add(layer.session.id);
-		for (const exploration of openExplorations(workspace)) {
-			const picked = state.variantPick[exploration.id] ?? exploration.variantSessionIds[0];
-			if (picked) shown.add(picked);
-		}
+		const trial = state.layerTrial;
+		if (trial?.surfaceId === workspace.surface.id && trial.sessionId) shown.add(trial.sessionId);
 		return shown;
 	}
 	if (focused) return new Set([focused]);
@@ -3166,6 +3264,8 @@ export class SurfacesStore {
 	setActiveSurface(surfaceId: string | undefined): void {
 		const changed = this.#activeSurfaceId !== surfaceId;
 		this.#activeSurfaceId = surfaceId;
+		if (changed && this.state.layerTrial?.surfaceId !== surfaceId && this.state.layerTrial)
+			this.store.set({ layerTrial: undefined });
 		if (surfaceId && this.isDirectApply(surfaceId) && this.state.drawer?.surfaceId === surfaceId) {
 			this.closeDrawer();
 		}
@@ -3557,6 +3657,14 @@ export class SurfacesStore {
 			const workspaceUnchanged = existingWorkspace !== undefined && deepEqual(existingWorkspace, mergedWorkspace);
 			const existingSurface = state.surfaces.find((surface) => surface.id === surfaceId);
 			const surfaceUnchanged = existingSurface !== undefined && deepEqual(existingSurface, workspace.surface);
+			const trial = state.layerTrial;
+			const trialClosed =
+				trial?.surfaceId === surfaceId &&
+				!layerProposals(mergedWorkspace).some(
+					(proposal) =>
+						proposal.id === trial.proposalId &&
+						(!trial.versionId || proposal.versions.some((version) => version.id === trial.versionId)),
+				);
 			const clearOpsPanel = state.opsPanelSurfaceId === surfaceId && !workspaceHasOpenWork(mergedWorkspace);
 			if (
 				workspaceUnchanged &&
@@ -3586,6 +3694,7 @@ export class SurfacesStore {
 					? { reconciliationRequests: nextReconciliationRequests }
 					: {}),
 				...(notes.length !== state.notes.length ? { notes } : {}),
+				...(trialClosed ? { layerTrial: undefined } : {}),
 				...(clearOpsPanel ? { opsPanelSurfaceId: undefined } : {}),
 			};
 		});
@@ -3650,7 +3759,7 @@ export class SurfacesStore {
 			const primaryIds = [...new Set(primary.toggledChangeIds)].sort().join(",");
 			const stalePreviewId = Boolean(
 				primary.previewId &&
-					this.#previewIdSelectionKey.has(primary.previewId) &&
+					(this.state.layered[surfaceId] || this.#previewIdSelectionKey.has(primary.previewId)) &&
 					this.#previewIdSelectionKey.get(primary.previewId) !== info.selectionKey,
 			);
 			const matchesPrimary =
@@ -4312,6 +4421,7 @@ export class SurfacesStore {
 		const wasCompare = this.state.mode === "compare";
 		this.store.set({
 			mode,
+			...(mode !== "preview" ? { layerTrial: undefined } : {}),
 			...(mode !== "compare" ? { compareFocusSessionId: undefined } : {}),
 			...(mode !== "report" ? { activeReportSlug: undefined } : {}),
 		});
@@ -5447,7 +5557,7 @@ export class SurfacesStore {
 			if (!result) return false;
 		} else {
 			for (const variantId of exploration.variantSessionIds) {
-				await this.discardSession(variantId);
+				if (!(await this.discardSession(variantId))) return false;
 			}
 		}
 		const drawer = this.state.drawer;
@@ -5586,7 +5696,7 @@ export class SurfacesStore {
 			const exploration = found.session.explorationId
 				? found.workspace.explorations.find((item) => item.id === found.session.explorationId)
 				: undefined;
-			if (exploration) {
+			if (exploration && !this.state.layered[surfaceId]) {
 				const now = new Date().toISOString();
 				const variantIds = new Set(exploration.variantSessionIds);
 				const allSessions = [...found.workspace.activeSessions, ...found.workspace.recentHistory];
@@ -5702,7 +5812,13 @@ export class SurfacesStore {
 		return this.reply(sessionId, t("Retry and complete the requested changes."));
 	}
 
-	async reply(sessionId: string, text: string, files: readonly File[] = [], changeId?: string): Promise<boolean> {
+	async reply(
+		sessionId: string,
+		text: string,
+		files: readonly File[] = [],
+		changeId?: string,
+		keepOpen = true,
+	): Promise<boolean> {
 		const message = text.trim();
 		if (!message || this.state.busy[`reply:${sessionId}`]) return false;
 		const length = surfaceMessageLength(message);
@@ -5763,8 +5879,8 @@ export class SurfacesStore {
 			const surfaceId = existing?.surfaceId;
 			if (files.length && !surfaceId) throw new Error(t("This session is not available."));
 			const attached = surfaceId ? await this.#uploadImages(client, surfaceId, files) : undefined;
-			return targetChangeId
-				? client.replySurfaceSession(sessionId, message, true, attached, targetChangeId)
+			return targetChangeId || !keepOpen
+				? client.replySurfaceSession(sessionId, message, keepOpen, attached, targetChangeId)
 				: attached
 					? client.replySurfaceSession(sessionId, message, true, attached)
 					: client.replySurfaceSession(sessionId, message);
@@ -5828,28 +5944,44 @@ export class SurfacesStore {
 		return true;
 	}
 
-	openDrawer(surfaceId: string, sessionId: string): void {
+	openDrawer(surfaceId: string, sessionId: string, changeId?: string): void {
 		if (this.state.highlight?.sessionId === sessionId) this.store.set({ highlight: undefined });
 		const previous = this.state.drawer;
-		if (previous?.sessionId === sessionId && !previous.explorationId) return;
+		if (previous?.sessionId === sessionId && !previous.explorationId && previous.changeId === changeId) return;
 		if (previous) this.closeDrawer();
 		const surface = this.state.surfaces.find((item) => item.id === surfaceId);
 		this.store.set((state) => ({
-			drawer: { surfaceId, sessionId },
+			layerTrial:
+				state.layerTrial?.surfaceId === surfaceId && state.layerTrial.sessionId === sessionId
+					? state.layerTrial
+					: undefined,
+			drawer: { surfaceId, sessionId, ...(changeId ? { changeId } : {}) },
 			...(state.mode === "live" && surface && surface.archetype !== "ops" ? { mode: "preview" as const } : {}),
 		}));
 		if (!isLocalSurfaceId(surfaceId))
 			void this.#options.client?.setSessionChatOpen(sessionId, true).catch(() => undefined);
 	}
 
+	openLayerProposal(surfaceId: string, proposalId: string): void {
+		const trial = this.state.layerTrial;
+		this.closeDrawer();
+		if (trial?.surfaceId === surfaceId && trial.proposalId === proposalId) return;
+		if (this.state.mode !== "preview") this.setMode("preview");
+		this.tryLayerVersion(surfaceId, proposalId);
+	}
+
 	openExplorationDrawer(surfaceId: string, explorationId: string): void {
+		if (this.state.layered[surfaceId]) {
+			this.openLayerProposal(surfaceId, `exploration:${explorationId}`);
+			return;
+		}
 		const previous = this.state.drawer;
 		if (previous?.explorationId === explorationId) return;
 		const exploration = this.workspace(surfaceId)?.explorations.find((item) => item.id === explorationId);
 		const sessionId = exploration ? this.pickedVariant(exploration) : undefined;
 		if (!exploration || !sessionId) return;
 		if (previous) this.closeDrawer();
-		this.store.set({ drawer: { surfaceId, sessionId, explorationId } });
+		this.store.set({ layerTrial: undefined, drawer: { surfaceId, sessionId, explorationId } });
 		if (!isLocalSurfaceId(surfaceId))
 			void this.#options.client?.setSessionChatOpen(sessionId, true).catch(() => undefined);
 	}
@@ -6344,7 +6476,7 @@ export class SurfacesStore {
 		const state = this.state;
 		const workspace = this.workspace(surfaceId);
 		const shown = shownSessionIds(state, workspace);
-		const primaryExploration = openExplorations(workspace)[0];
+		const primaryExploration = state.layered[surfaceId] ? undefined : openExplorations(workspace)[0];
 		const picked = primaryExploration ? this.pickedVariant(primaryExploration) : undefined;
 		const explorationSessionId = picked && shown.has(picked) ? picked : null;
 		const toggledChangeIds: string[] = [];
@@ -6394,8 +6526,9 @@ export class SurfacesStore {
 				: undefined;
 		const explorationChangeStamps =
 			explorationSession?.changes.filter(isOpenChange).map((change) => changeStamp(change.id)) ?? [];
-		const toggledKey = [...new Set(selection.toggledChangeIds)].sort().join(",");
-		const toggledStampKey = [...new Set(selection.toggledChangeIds)].sort().map(changeStamp).join(",");
+		const toggled = [...new Set(selection.toggledChangeIds)].sort();
+		const toggledKey = toggled.join(",");
+		const toggledStampKey = toggled.map(changeStamp).join(",");
 		const explorationKey = [...new Set(explorationChangeStamps)].sort().join(",");
 		const explorationHeadKey = explorationSession?.branchHeadSha ?? "";
 		const compareKey = compareSessionIds
@@ -6814,6 +6947,13 @@ export class SurfacesStore {
 					const previewState = await client.setPreviewSelection(surfaceId, info.selection);
 					if (this.#options.signal.aborted) return;
 					if ((this.#previewSyncGen.get(surfaceId) ?? 0) !== gen) continue;
+					if (
+						this.state.layered[surfaceId] &&
+						this.#previewSelectionInfo(surfaceId).selectionKey !== info.selectionKey
+					) {
+						this.#previewSyncDirty.add(surfaceId);
+						continue;
+					}
 					if (previewState?.primary.previewId) {
 						this.#previewIdSelectionKey.set(previewState.primary.previewId, info.selectionKey);
 					}
@@ -6876,9 +7016,52 @@ export class SurfacesStore {
 			const layered = { ...state.layered };
 			if (on) layered[surfaceId] = true;
 			else delete layered[surfaceId];
-			return { layered };
+			return { layered, ...(!on && state.layerTrial?.surfaceId === surfaceId ? { layerTrial: undefined } : {}) };
 		});
+		const drawer = this.state.drawer;
+		if (on && drawer?.surfaceId === surfaceId && drawer.explorationId) {
+			this.openLayerProposal(surfaceId, `exploration:${drawer.explorationId}`);
+			return;
+		}
 		void this.#syncPreview(surfaceId);
+	}
+
+	tryLayerVersion(surfaceId: string, proposalId?: string, versionId?: string): void {
+		const state = this.state;
+		if (!state.layered[surfaceId] || state.mode !== "preview") return;
+		const proposal = proposalId && layerProposals(this.workspace(surfaceId)).find((item) => item.id === proposalId);
+		if (proposalId && !proposal) return;
+		const version = proposal ? proposal.versions.find((item) => item.id === versionId) : undefined;
+		if (versionId && !version) return;
+		const layerTrial = proposal
+			? { surfaceId, proposalId: proposal.id, versionId, sessionId: version?.session.id }
+			: undefined;
+		this.store.set({ layerTrial });
+		if (state.layerTrial?.versionId !== versionId) void this.#syncPreview(surfaceId);
+	}
+
+	layerPreviewReady(surfaceId: string): boolean {
+		if (isLocalSurfaceId(surfaceId)) return true;
+		const primary = this.workspace(surfaceId)?.previewState.primary;
+		if (!primary || this.isPreviewSyncing(surfaceId)) return false;
+		const info = this.#previewSelectionInfo(surfaceId);
+		if (!info.hasOpenChanges) return primary.status === "live_baseline";
+		return Boolean(
+			primary.status === "ready" &&
+				!primary.conflictReport &&
+				primary.previewId &&
+				this.#previewIdSelectionKey.get(primary.previewId) === info.selectionKey &&
+				[...primary.toggledChangeIds].sort().join(",") === info.toggledKey,
+		);
+	}
+
+	layerPreviewIssue(surfaceId: string): "failed" | "conflicted" | undefined {
+		if (this.isPreviewSyncing(surfaceId) || this.layerPreviewReady(surfaceId)) return undefined;
+		const primary = this.workspace(surfaceId)?.previewState.primary;
+		if (primary?.status === "conflicted" || primary?.conflictReport) return "conflicted";
+		if (!primary || primary.status === "failed" || primary.status === "ready" || primary.status === "live_baseline")
+			return "failed";
+		return undefined;
 	}
 
 	layers(surfaceId: string): SurfaceLayer[] {
@@ -6925,9 +7108,32 @@ export class SurfacesStore {
 			}));
 	}
 
+	layerPublishKey(surface: SurfaceSummary): string {
+		return JSON.stringify([
+			surface.publishTarget,
+			surface.externalHostUrl,
+			surface.repositoryKey,
+			surface.defaultBranch,
+			surface.liveHeadSha,
+			surface.unpublishedChangeCount,
+			surface.hasUnpublishedChanges,
+			surface.autoPublish,
+			surface.publishAsk,
+			unpublishedChanges(this.state, surface.id).map(({ change }) => [change.id, change.headSha]),
+			this.layerSelection(surface.id),
+		]);
+	}
+
 	async publishLayers(surfaceId: string): Promise<boolean> {
 		const surface = this.state.surfaces.find((item) => item.id === surfaceId);
 		const running = this.state.layerPublish[surfaceId];
+		if (
+			this.state.layered[surfaceId] &&
+			(this.state.layerTrial?.surfaceId === surfaceId ||
+				this.state.drawer?.surfaceId === surfaceId ||
+				!this.layerPreviewReady(surfaceId))
+		)
+			return false;
 		if (!surface || (running && running.step !== "done" && running.step !== "failed")) return false;
 		const selected = this.layerSelection(surfaceId);
 		const sessionIds = selected.map((session) => session.id);
@@ -6960,6 +7166,20 @@ export class SurfacesStore {
 			current.defaultBranch === surface.defaultBranch &&
 			current.externalHostUrl === surface.externalHostUrl &&
 			(current.publishTarget ?? "qorpera_edge") === target;
+		if (this.state.layered[surfaceId]) {
+			const confirmation = this.layerPublishKey(surface);
+			const fresh = await this.refreshWorkspace(surfaceId);
+			if (!fresh || this.#options.signal.aborted) return fail(this.state.error);
+			if (
+				this.layerPublishKey(fresh.surface) !== confirmation ||
+				!this.layerPreviewReady(surfaceId) ||
+				fresh.surface.publishStatus === "publishing" ||
+				this.isSurfaceMerging(surfaceId) ||
+				this.state.layerTrial?.surfaceId === surfaceId ||
+				this.state.drawer?.surfaceId === surfaceId
+			)
+				return fail(changed);
+		}
 		const changeIds = new Set(selected.flatMap((session) => session.changes.map((change) => change.id)));
 		if (surface.autoPublish && selected.length && !(await this.setAutoPublish(surfaceId, false, { quiet: true })))
 			return fail(this.state.error);
