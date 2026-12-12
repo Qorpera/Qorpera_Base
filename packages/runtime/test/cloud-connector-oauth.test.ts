@@ -338,8 +338,13 @@ it("composes the broker's connector service from one credential and refuses inco
 	);
 	// Sign-ins return only to the broker's own member origins (config v2).
 	const service = composeCloudConnectorService(config, ["https://app.qorpera.test"], vi.fn<typeof fetch>());
-	expect(service.connectors).toEqual(["gmail", "google_drive"]);
+	expect(service.connectors).toEqual(["gmail", "google_drive", "cloudflare"]);
 	expect(service.adapters.map((adapter) => `${adapter.connectorId}:${adapter.operationId}`).sort()).toEqual([
+		"cloudflare:list_dns_records",
+		"cloudflare:list_zones",
+		"cloudflare:purge_cache",
+		"cloudflare:upsert_dns_record",
+		"cloudflare:zone_analytics",
 		"gmail:block_sender",
 		"gmail:create_draft",
 		"gmail:delete_draft",
@@ -412,9 +417,15 @@ it("takes Qorpera's Digital Post certificate, alone or beside the OAuth clients,
 		);
 		expect(alone.digitalPost).toEqual(digitalPost);
 		const service = composeCloudConnectorService(alone, ["https://app.qorpera.test"], vi.fn<typeof fetch>());
-		expect(service.connectors).toEqual(["digital_post"]);
+		expect(service.connectors).toEqual(["cloudflare", "digital_post"]);
 		expect(service.digitalPost).toBeInstanceOf(DigitalPostClient);
-		expect(service.adapters).toEqual([]);
+		expect(service.adapters.map((adapter) => adapter.connectorId)).toEqual([
+			"cloudflare",
+			"cloudflare",
+			"cloudflare",
+			"cloudflare",
+			"cloudflare",
+		]);
 		const beside = composeCloudConnectorService(
 			parseCloudConnectorServiceConfig(
 				JSON.stringify({
@@ -427,7 +438,7 @@ it("takes Qorpera's Digital Post certificate, alone or beside the OAuth clients,
 			["https://app.qorpera.test"],
 			vi.fn<typeof fetch>(),
 		);
-		expect(beside.connectors).toEqual(["github", "digital_post"]);
+		expect(beside.connectors).toEqual(["github", "cloudflare", "digital_post"]);
 		expect(() =>
 			parseCloudConnectorServiceConfig(
 				JSON.stringify({

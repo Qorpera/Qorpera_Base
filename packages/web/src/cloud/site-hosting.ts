@@ -2,6 +2,7 @@ import { withCloudDeadline } from "@qorpera/cloud-client/cloud-request";
 import { CODE_SITE_RESERVED_NAMES } from "@qorpera/contracts";
 import type { Cloud } from "./client.ts";
 import { UUID_PATTERN } from "./parse.ts";
+import { parseCompanySitePassword } from "./sites.ts";
 
 export const NATIVE_SITE_HOST = /^([a-z0-9]+(?:-[a-z0-9]+)*)(--next)?\.qorpera\.(?:com|site)$/;
 
@@ -14,6 +15,7 @@ export interface SiteCustomDomain {
 	readonly hostname: string;
 	readonly isApex: boolean;
 	readonly isPrimary: boolean;
+	readonly proxied: boolean;
 	readonly status: CustomDomainStatus;
 	readonly verificationToken: string;
 	readonly lastCheckedAt: string | null;
@@ -26,6 +28,7 @@ export interface SiteHostingEntry {
 	readonly siteId: string;
 	readonly slug: string;
 	readonly isPublic: boolean;
+	readonly offlineMessage: string | null;
 	readonly deploymentKind: SiteDeploymentKind;
 	readonly storageMode: SiteStorageMode;
 	readonly liveDeploymentId: string | null;
@@ -49,10 +52,28 @@ export interface AddedSiteDomain {
 	readonly hostname: string;
 	readonly isApex: boolean;
 	readonly isPrimary: boolean;
+	readonly proxied: boolean;
 	readonly status: CustomDomainStatus;
 	readonly verificationToken: string;
 	readonly dns: SiteDnsSetup;
 }
+
+export type SiteAccess = "live" | "password" | "offline";
+
+export type SiteAccessChange =
+	| { readonly access: "live" }
+	| { readonly access: "password"; readonly password?: string }
+	| { readonly access: "offline"; readonly message: string };
+
+export interface SiteAccessResult {
+	readonly siteId: string;
+	readonly access: SiteAccess;
+	readonly isPublic: boolean;
+	readonly offlineMessage: string | null;
+}
+
+export const SITE_OFFLINE_MESSAGE_LIMIT = 280;
+export const SITE_PASSWORD_MIN = 10;
 
 export interface SiteDnsSetup {
 	readonly recordType: "A" | "CNAME";
@@ -103,7 +124,15 @@ export interface WebSiteHosting {
 	setPublic(siteId: string, isPublic: boolean, signal?: AbortSignal): Promise<boolean>;
 	checkSlug(siteId: string, slug: string, signal?: AbortSignal): Promise<SiteSlugAvailability>;
 	setSlug(siteId: string, slug: string, signal?: AbortSignal): Promise<UpdatedSiteSlug>;
-	addDomain(siteId: string, hostname: string, isApex: boolean, signal?: AbortSignal): Promise<AddedSiteDomain>;
+	addDomain(
+		siteId: string,
+		hostname: string,
+		isApex: boolean,
+		signal?: AbortSignal,
+		options?: { readonly proxied?: boolean },
+	): Promise<AddedSiteDomain>;
+	setAccess(siteId: string, change: SiteAccessChange, signal?: AbortSignal): Promise<SiteAccessResult>;
+	password(siteId: string, signal?: AbortSignal): Promise<string>;
 	removeDomain(domainId: string, signal?: AbortSignal): Promise<boolean>;
 	setPrimaryDomain(domainId: string, signal?: AbortSignal): Promise<string>;
 	recheckDomain(domainId: string, signal?: AbortSignal): Promise<CustomDomainStatus>;
@@ -236,6 +265,7 @@ function parseCustomDomain(value: unknown): SiteCustomDomain | undefined {
 		hostname: item.hostname,
 		isApex: item.isApex,
 		isPrimary: item.isPrimary,
+		proxied: item.proxied === true,
 		status: item.status as CustomDomainStatus,
 		verificationToken: item.verificationToken,
 		lastCheckedAt: nullableString(item.lastCheckedAt),
@@ -387,6 +417,7 @@ export function parseCompanySiteHostingState(value: unknown): CompanySiteHosting
 			siteId: entry.siteId,
 			slug: entry.slug,
 			isPublic: entry.isPublic,
+			offlineMessage: typeof entry.offlineMessage === "string" && entry.offlineMessage ? entry.offlineMessage : null,
 			deploymentKind: entry.deploymentKind as SiteDeploymentKind,
 			storageMode: entry.storageMode as SiteStorageMode,
 			liveDeploymentId:
@@ -405,6 +436,45 @@ export function parseCompanySiteHostingState(value: unknown): CompanySiteHosting
 		edgeIpv6: nullableString(input.edgeIpv6),
 		edgeCnameTarget: nullableString(input.edgeCnameTarget),
 		sites,
+	};
+}
+
+export function siteAccessOf(entry: Pick<SiteHostingEntry, "isPublic" | "offlineMessage">): SiteAccess {
+	if (entry.offlineMessage) return "offline";
+	return entry.isPublic ? "live" : "password";
+}
+
+export function validateSiteAccessChange(change: SiteAccessChange): string | undefined {
+	if (change.access === "offline") {
+		const message = change.message.trim();
+		if (!message) return "Write a short message for visitors.";
+		if (message.length > SITE_OFFLINE_MESSAGE_LIMIT || /\p{Cc}/u.test(message))
+			return "Keep the message to one short paragraph.";
+	}
+	if (change.access === "password" && change.password !== undefined) {
+		const password = change.password;
+		if (password.trim().length < SITE_PASSWORD_MIN || password.length > 128 || /\p{Cc}/u.test(password))
+			return "Use at least 10 characters for the password.";
+	}
+	return undefined;
+}
+
+export function parseSiteAccessResult(value: unknown, siteId: string): SiteAccessResult {
+	const input = asRecord(value);
+	if (
+		input?.schema !== "qorpera.company-site-access/v1" ||
+		input.siteId !== siteId ||
+		(input.access !== "live" && input.access !== "password" && input.access !== "offline") ||
+		typeof input.isPublic !== "boolean" ||
+		(input.offlineMessage !== null && typeof input.offlineMessage !== "string")
+	) {
+		throw new Error("Invalid site access response.");
+	}
+	return {
+		siteId,
+		access: input.access,
+		isPublic: input.isPublic,
+		offlineMessage: typeof input.offlineMessage === "string" ? input.offlineMessage : null,
 	};
 }
 
@@ -437,6 +507,7 @@ export function parseAddedSiteDomain(value: unknown): AddedSiteDomain {
 		hostname: input.hostname,
 		isApex: input.isApex,
 		isPrimary: input.isPrimary,
+		proxied: input.proxied === true,
 		status: input.status as CustomDomainStatus,
 		verificationToken: input.verificationToken,
 		dns: {
@@ -566,26 +637,51 @@ export function createWebSiteHosting(cloud: Cloud, company: { profileId: string 
 			);
 			return parseUpdatedSiteSlug(raw, siteId);
 		},
-		async addDomain(siteId, hostname, isApex, signal) {
+		async addDomain(siteId, hostname, isApex, signal, options) {
 			signal?.throwIfAborted();
 			if (!UUID_PATTERN.test(siteId)) throw new Error("Invalid site.");
 			const problem = validateCustomDomainInput(hostname);
 			if (problem) throw new Error(problem);
+			const args = {
+				p_site_id: siteId,
+				p_hostname: hostname.trim().toLowerCase().replace(/\.$/, ""),
+				p_is_apex: isApex,
+				...(options?.proxied ? { p_proxied: true } : {}),
+			};
 			const raw = await withCloudDeadline(
-				(deadline) =>
-					cloud.rpc(
-						"qorpera_add_company_site_domain",
-						{
-							p_site_id: siteId,
-							p_hostname: hostname.trim().toLowerCase().replace(/\.$/, ""),
-							p_is_apex: isApex,
-						},
-						deadline,
-					),
+				(deadline) => cloud.rpc("qorpera_add_company_site_domain", args, deadline),
 				HOSTING_TIMEOUT_MS,
 				signal,
 			);
 			return parseAddedSiteDomain(raw);
+		},
+		async setAccess(siteId, change, signal) {
+			signal?.throwIfAborted();
+			if (!UUID_PATTERN.test(siteId)) throw new Error("Invalid site.");
+			const problem = validateSiteAccessChange(change);
+			if (problem) throw new Error(problem);
+			const args = {
+				p_site_id: siteId,
+				p_access: change.access,
+				...(change.access === "password" && change.password !== undefined ? { p_password: change.password } : {}),
+				...(change.access === "offline" ? { p_offline_message: change.message.trim() } : {}),
+			};
+			const raw = await withCloudDeadline(
+				(deadline) => cloud.rpc("qorpera_set_company_site_access", args, deadline),
+				HOSTING_TIMEOUT_MS,
+				signal,
+			);
+			return parseSiteAccessResult(raw, siteId);
+		},
+		async password(siteId, signal) {
+			signal?.throwIfAborted();
+			if (!UUID_PATTERN.test(siteId)) throw new Error("Invalid site.");
+			const raw = await withCloudDeadline(
+				(deadline) => cloud.rpc("qorpera_company_site_password", { p_site_id: siteId }, deadline),
+				HOSTING_TIMEOUT_MS,
+				signal,
+			);
+			return parseCompanySitePassword(raw, siteId).password;
 		},
 		async removeDomain(domainId, signal) {
 			signal?.throwIfAborted();

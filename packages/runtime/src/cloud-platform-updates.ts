@@ -713,6 +713,13 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		title: "Direct live updates on Studio and internal dashboards",
 		text: "Studio interfaces (Identity, Strategy, Product, and folder studios) and code-backed internal dashboards or custom tools now apply agent changes directly in place with no preview toggle or approval queue, replacing the right sidepanel with Back and Forward version buttons and a compact Running Agents window. When creating a live server analytics page or internal tool, pick kind dashboard or custom so it opens in this clean single-canvas view, keeping web, mobile, and desktop app kinds for full multi-track product apps.",
 	},
+	{
+		id: "external-host-cloudflare-and-github-publish",
+		kind: "capability",
+		date: "2026-12-11",
+		title: "Connect external sites, Cloudflare, and GitHub publish",
+		text: "Code-backed websites and apps can now record their existing external live URL (such as a Cloudflare-proxied domain) and choose whether Publish updates Qorpera Edge, opens a GitHub pull request, or pushes directly to the tracked branch. Companies can also connect a scoped Cloudflare API token so agents can inspect zones, read or update DNS records, check edge traffic analytics, and purge cache, and custom domains proxied behind Cloudflare verify cleanly via TXT ownership.",
+	},
 ]);
 
 export const REFLECTION_DECISIONS = ["use", "later", "not", "reviewed"] as const;

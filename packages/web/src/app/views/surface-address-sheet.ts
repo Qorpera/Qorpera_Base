@@ -204,6 +204,7 @@ const REFUSALS: Readonly<Record<string, string>> = {
 	SITE_SLUG_INVALID: phrase("Use 3–48 lowercase letters, numbers, and single hyphens."),
 	SITE_SLUG_TAKEN: phrase("That address is already taken."),
 	SITE_KIND_UNSUPPORTED: phrase("This address cannot be changed here."),
+	SITE_OFFLINE_MESSAGE_INVALID: phrase("Write a short message for visitors."),
 };
 const MANAGERS_ONLY = phrase("Only founders and admins can change this.");
 const NOT_GONE_LIVE = phrase("The site did not go live. Try again.");
@@ -254,6 +255,7 @@ function pending(hostname: string): SiteCustomDomain {
 		hostname,
 		isApex: isApexHostname(hostname),
 		isPrimary: false,
+		proxied: false,
 		status: "pending_dns",
 		verificationToken: "",
 		lastCheckedAt: null,

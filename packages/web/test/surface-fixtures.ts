@@ -21,6 +21,8 @@ import {
 	type CompanySiteHostingState,
 	type CustomDomainStatus,
 	cleanSiteSlugInput,
+	type SiteAccessChange,
+	type SiteAccessResult,
 	type SiteCustomDomain,
 	type SiteSlugAvailability,
 	type UpdatedSiteSlug,
@@ -273,6 +275,7 @@ export function siteDomain(
 		hostname,
 		isApex: hostname.split(".").length === 2,
 		isPrimary: false,
+		proxied: false,
 		status,
 		verificationToken: "9f3a1c",
 		lastCheckedAt: null,
@@ -284,7 +287,13 @@ export function siteDomain(
 }
 
 export interface HostingWorld {
-	entry: { slug?: string; isPublic: boolean; domains: SiteCustomDomain[] } | null;
+	entry: {
+		slug?: string;
+		isPublic: boolean;
+		offlineMessage?: string | null;
+		password?: string;
+		domains: SiteCustomDomain[];
+	} | null;
 	hostsDomain?: string;
 	hostsEnabled?: boolean;
 	takenSlugs?: string[];
@@ -321,6 +330,7 @@ export function fakeSiteHosting(world: Partial<HostingWorld> = {}) {
 								siteId: HOSTED_SITE,
 								slug: currentSlug(),
 								isPublic: now.entry.isPublic,
+								offlineMessage: now.entry.offlineMessage ?? null,
 								deploymentKind: "static" as const,
 								storageMode: "db" as const,
 								liveDeploymentId: null,
@@ -354,11 +364,19 @@ export function fakeSiteHosting(world: Partial<HostingWorld> = {}) {
 			return { siteId, slug: cleaned, url: `https://${cleaned}.${hostsDomain()}/` };
 		}),
 		addDomain: vi.fn(
-			async (siteId: string, hostname: string, isApex: boolean, _signal?: AbortSignal): Promise<AddedSiteDomain> => {
+			async (
+				siteId: string,
+				hostname: string,
+				isApex: boolean,
+				_signal?: AbortSignal,
+				options?: { readonly proxied?: boolean },
+			): Promise<AddedSiteDomain> => {
 				made++;
+				const proxied = options?.proxied === true;
 				const domain = siteDomain(hostname, "pending_dns", {
 					id: `77777777-7777-4777-8777-7777777777b${made}`,
 					isApex,
+					proxied,
 				});
 				now.entry?.domains.push(domain);
 				return {
@@ -367,6 +385,7 @@ export function fakeSiteHosting(world: Partial<HostingWorld> = {}) {
 					hostname,
 					isApex,
 					isPrimary: false,
+					proxied,
 					status: "pending_dns",
 					verificationToken: domain.verificationToken,
 					dns: {
@@ -380,6 +399,22 @@ export function fakeSiteHosting(world: Partial<HostingWorld> = {}) {
 				};
 			},
 		),
+		setAccess: vi.fn(
+			async (siteId: string, change: SiteAccessChange, _signal?: AbortSignal): Promise<SiteAccessResult> => {
+				if (now.entry) {
+					now.entry.isPublic = change.access === "live";
+					now.entry.offlineMessage = change.access === "offline" ? change.message.trim() : null;
+					if (change.access === "password" && change.password) now.entry.password = change.password;
+				}
+				return {
+					siteId,
+					access: change.access,
+					isPublic: change.access === "live",
+					offlineMessage: change.access === "offline" ? change.message.trim() : null,
+				};
+			},
+		),
+		password: vi.fn(async (_siteId: string, _signal?: AbortSignal) => now.entry?.password ?? "trail-gate-2026"),
 		removeDomain: vi.fn(async (domainId: string, _signal?: AbortSignal) => {
 			if (now.entry) now.entry.domains = now.entry.domains.filter((domain) => domain.id !== domainId);
 			return true;

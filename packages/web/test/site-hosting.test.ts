@@ -12,13 +12,16 @@ import {
 	parseAddedSiteDomain,
 	parseCompanySiteHostingState,
 	parseDomainCheck,
+	parseSiteAccessResult,
 	parseSiteSlugAvailability,
 	parseUpdatedSiteSlug,
 	registrableDomain,
 	type SiteDnsSetup,
 	shopHostname,
+	siteAccessOf,
 	siteDnsRecords,
 	validateCustomDomainInput,
+	validateSiteAccessChange,
 	validateSiteSlugInput,
 } from "../src/cloud/site-hosting.ts";
 import { createWebSites, parseCompanySite, parseSiteMemberPass, siteOfLink } from "../src/cloud/sites.ts";
@@ -337,6 +340,141 @@ describe("site-hosting", () => {
 					siteId: SITE_ID,
 					slug: "fresh-shop",
 					url: "http://evil.example/",
+				},
+				SITE_ID,
+			),
+		).toThrow();
+	});
+
+	it("sets live, password and offline access, keeps proxied domains, and reads the visitor password", async () => {
+		const calls: [string, unknown][] = [];
+		const rpc = vi.fn(async (name: string, args: unknown) => {
+			calls.push([name, args]);
+			const input = args as Record<string, unknown>;
+			if (name === "qorpera_company_site_hosting")
+				return {
+					schema: "qorpera.company-site-hosting/v1",
+					hostsDomain: "qorpera.site",
+					hostsEnabled: true,
+					publicEnabled: true,
+					domainsEnabled: true,
+					edgeIpv4: "93.164.62.162",
+					edgeIpv6: null,
+					edgeCnameTarget: "sites.qorpera.site",
+					sites: [
+						{
+							siteId: SITE_ID,
+							slug: "nordic-shop",
+							isPublic: false,
+							offlineMessage: "Closed for the winter.",
+							deploymentKind: "static",
+							storageMode: "db",
+							liveDeploymentId: null,
+							domains: [
+								{
+									id: DOMAIN_ID,
+									hostname: "minbutik.dk",
+									isApex: true,
+									isPrimary: true,
+									proxied: true,
+									status: "pending_dns",
+									verificationToken: "a".repeat(32),
+									lastCheckedAt: null,
+									verifiedAt: null,
+									tlsActiveAt: null,
+									lastError: null,
+								},
+							],
+						},
+					],
+				};
+			if (name === "qorpera_set_company_site_access")
+				return {
+					schema: "qorpera.company-site-access/v1",
+					siteId: SITE_ID,
+					access: input.p_access,
+					isPublic: input.p_access === "live",
+					offlineMessage: input.p_access === "offline" ? input.p_offline_message : null,
+				};
+			if (name === "qorpera_company_site_password")
+				return {
+					schema: "qorpera.company-site-password/v1",
+					siteId: SITE_ID,
+					password: "trail-gate-2026",
+					changedAt: "2026-12-11T09:00:00Z",
+				};
+			return {
+				schema: "qorpera.company-site-domain/v1",
+				id: DOMAIN_ID,
+				siteId: SITE_ID,
+				hostname: "shop.minbutik.dk",
+				isApex: false,
+				isPrimary: false,
+				proxied: true,
+				status: "pending_dns",
+				verificationToken: "b".repeat(32),
+				dns: {
+					recordType: "CNAME",
+					ipv4: "93.164.62.162",
+					ipv6: null,
+					cnameTarget: "sites.qorpera.site",
+					txtHost: "_qorpera.shop.minbutik.dk",
+					txtValue: `qorpera-verify=${"b".repeat(32)}`,
+				},
+			};
+		});
+		const client = createWebSiteHosting({ rpc } as unknown as Cloud, { profileId: COMPANY_ID });
+		const entry = (await client.read()).sites.get(SITE_ID)!;
+		expect(entry.offlineMessage).toBe("Closed for the winter.");
+		expect(entry.domains[0]?.proxied).toBe(true);
+		expect(siteAccessOf(entry)).toBe("offline");
+		expect(siteAccessOf({ isPublic: false, offlineMessage: null })).toBe("password");
+		expect(siteAccessOf({ isPublic: true, offlineMessage: null })).toBe("live");
+
+		expect(await client.setAccess(SITE_ID, { access: "offline", message: "  Back in March.  " })).toEqual({
+			siteId: SITE_ID,
+			access: "offline",
+			isPublic: false,
+			offlineMessage: "Back in March.",
+		});
+		expect(calls.at(-1)).toEqual([
+			"qorpera_set_company_site_access",
+			{ p_site_id: SITE_ID, p_access: "offline", p_offline_message: "Back in March." },
+		]);
+		await client.setAccess(SITE_ID, { access: "password", password: "a-new-secret-1" });
+		expect(calls.at(-1)?.[1]).toEqual({ p_site_id: SITE_ID, p_access: "password", p_password: "a-new-secret-1" });
+		await client.setAccess(SITE_ID, { access: "password" });
+		expect(calls.at(-1)?.[1]).toEqual({ p_site_id: SITE_ID, p_access: "password" });
+		expect((await client.setAccess(SITE_ID, { access: "live" })).isPublic).toBe(true);
+		await expect(client.setAccess(SITE_ID, { access: "password", password: "short" })).rejects.toThrow(
+			"Use at least 10 characters for the password.",
+		);
+		await expect(client.setAccess(SITE_ID, { access: "offline", message: "   " })).rejects.toThrow(
+			"Write a short message for visitors.",
+		);
+		expect(validateSiteAccessChange({ access: "offline", message: "x".repeat(281) })).toBe(
+			"Keep the message to one short paragraph.",
+		);
+		expect(validateSiteAccessChange({ access: "offline", message: "Back\u0007soon" })).toBe(
+			"Keep the message to one short paragraph.",
+		);
+
+		expect(await client.password(SITE_ID)).toBe("trail-gate-2026");
+
+		const added = await client.addDomain(SITE_ID, "shop.minbutik.dk", false, undefined, { proxied: true });
+		expect(added.proxied).toBe(true);
+		expect(calls.at(-1)?.[1]).toMatchObject({ p_proxied: true });
+		await client.addDomain(SITE_ID, "shop.minbutik.dk", false);
+		expect(calls.at(-1)?.[1]).not.toHaveProperty("p_proxied");
+
+		expect(() =>
+			parseSiteAccessResult(
+				{
+					schema: "qorpera.company-site-access/v1",
+					siteId: SITE_ID,
+					access: "hidden",
+					isPublic: false,
+					offlineMessage: null,
 				},
 				SITE_ID,
 			),

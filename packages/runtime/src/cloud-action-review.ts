@@ -76,6 +76,8 @@ const CONNECTOR_TITLES: Readonly<Record<string, string>> = {
 	github_create_repository: "Create a GitHub repository",
 	github_create_pull_request: "Open a GitHub pull request",
 	github_update_pull_request: "Update a GitHub pull request",
+	cloudflare_upsert_dns_record: "Change a Cloudflare DNS record",
+	cloudflare_purge_cache: "Purge Cloudflare cache",
 };
 
 const BUILT_INS = ["none", "money", "legal_terms", "delete_outside", "access_change", "not_requested"] as const;
@@ -1652,6 +1654,23 @@ export function describeCloudAction(
 		);
 		add("description", input.description);
 		add("starts with", input.auto_init === false ? "Nothing, an empty repository" : "A README");
+	} else if (tool.name === "cloudflare_upsert_dns_record") {
+		title = CONNECTOR_TITLES[tool.name] ?? title;
+		const input = jsonObject(args.input ?? parsed);
+		target = text(input.name) || text(input.zone_id) || null;
+		add("type", input.type);
+		add("content", input.content);
+		if (typeof input.proxied === "boolean")
+			add("proxied", input.proxied ? "yes (Cloudflare proxy)" : "no (DNS only)");
+		add("record id", input.record_id);
+	} else if (tool.name === "cloudflare_purge_cache") {
+		title = CONNECTOR_TITLES[tool.name] ?? title;
+		const input = jsonObject(args.input ?? parsed);
+		target = text(input.zone_id) || null;
+		if (input.purge_everything === true) add("scope", "entire zone");
+		else if (Array.isArray(input.files)) {
+			add("files", input.files.filter((file): file is string => typeof file === "string").join(", "));
+		}
 	} else if (tool.source === "connector") {
 		title = CONNECTOR_TITLES[tool.name] ?? title;
 		const input = jsonObject(args.input ?? parsed);
