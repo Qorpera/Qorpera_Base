@@ -7317,6 +7317,29 @@ describe("a run of a repository's checks in the session's machine (own code stor
 			expect(f.logged.at(-1)).not.toHaveProperty("site");
 		});
 
+		it("uses native limits and v2 even for an implicit static recipe, and reports the matching refusal", async () => {
+			const nativeEdge = {
+				routerInternalUrl: "http://127.0.0.1:8088",
+				controlToken: "tok",
+				fetchImpl: vi.fn(async () => ({ ok: true, status: 200 })),
+			};
+			const f = await siteFixture({
+				nativeEdge,
+				collect: { printed: `tree ${TREE}\nfiles 10000\nbytes 536870912\n` },
+			});
+			expect(await f.site()).toMatchObject({
+				state: "passed",
+				site: { state: "made", kind: "static", files: 10000, bytes: 536870912 },
+			});
+			expect(f.command("collect").environment.QORPERA_SITE_NATIVE).toBe("1");
+			const failed = await siteFixture({
+				nativeEdge,
+				collect: { code: 3, printed: "SITE_FILE_TOO_LARGE movie.mp4\n" },
+			});
+			const run = await failed.site();
+			if (run.state !== "site_refused") throw new Error(run.state);
+			expect(codeSiteRefusedSummary(run.problem, RECIPE.folder)).toContain("100 MiB: movie.mp4");
+		});
 		it("collects the site after the last check passed, as one more command of the run, and makes it once the boundary saved it", async () => {
 			const f = await siteFixture();
 			expect(await f.site()).toEqual({

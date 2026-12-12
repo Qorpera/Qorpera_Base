@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, truncateSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { JsonValue } from "@qorpera/contracts";
@@ -1339,12 +1339,12 @@ describe("coding_run_command runChecks pre-flight runner", () => {
 		}
 	});
 
-	it("validates server site dockerfile with lstat in pre-flight clean copy", async () => {
+	it("checks the server Dockerfile and native static publishing limits against a clean copy", async () => {
 		const root = mkdtempSync(join(tmpdir(), "qorpera-preflight-server-site-"));
 		const dir = join(root, ".qorpera-preflight", "run");
 		mkdirSync(dir, { recursive: true });
 		try {
-			const runServerSitePreflight = async (opKey: string, site: Record<string, unknown>) => {
+			const runSitePreflight = async (opKey: string, site: Record<string, unknown>) => {
 				let sawSiteValidate = false;
 				const f = await preflightFixture({
 					pollMs: 5,
@@ -1391,7 +1391,41 @@ describe("coding_run_command runChecks pre-flight runner", () => {
 				}
 			};
 
-			const missing = await runServerSitePreflight("pf-srv-missing", {
+			const dist = join(dir, "dist");
+			mkdirSync(dist);
+			writeFileSync(join(dist, "index.html"), "x");
+			const unit = 1024 * 1024;
+			const sizes = [
+				["data.wasm", 100],
+				["asset.glb", 100],
+				["view.gltf", 100],
+				["readme.md", 100],
+				["feed.rss", 100],
+				["clip.vtt", 12],
+			] as const;
+			for (const [file, size] of sizes) {
+				const path = join(dist, file);
+				writeFileSync(path, "");
+				truncateSync(path, size * unit - (file === "clip.vtt" ? 1 : 0));
+			}
+			const limit = await runSitePreflight("pf-static-limit", { folder: "dist" });
+			expect(limit.parsed).toMatchObject({
+				state: "passed",
+				siteValidation: { state: "valid", folder: "dist", files: 7, bytes: 512 * unit },
+			});
+			writeFileSync(join(dist, "feed.atom"), "x");
+			const total = await runSitePreflight("pf-static-total", { folder: "dist" });
+			expect(total.parsed).toMatchObject({
+				state: "failed",
+				siteValidation: { problem: { code: "SITE_TOO_LARGE" } },
+			});
+			truncateSync(join(dist, "asset.glb"), 100 * unit + 1);
+			const file = await runSitePreflight("pf-static-file", { folder: "dist" });
+			expect(file.parsed).toMatchObject({
+				state: "failed",
+				siteValidation: { problem: { code: "SITE_FILE_TOO_LARGE", path: "asset.glb" } },
+			});
+			const missing = await runSitePreflight("pf-srv-missing", {
 				kind: "server",
 				dockerfile: "docker/Dockerfile",
 			});
@@ -1408,7 +1442,7 @@ describe("coding_run_command runChecks pre-flight runner", () => {
 			mkdirSync(join(dir, "docker"), { recursive: true });
 			writeFileSync(join(dir, "real-dockerfile"), "FROM node:22\n");
 			symlinkSync(join(dir, "real-dockerfile"), join(dir, "docker", "Dockerfile"));
-			const symlinked = await runServerSitePreflight("pf-srv-symlink", {
+			const symlinked = await runSitePreflight("pf-srv-symlink", {
 				kind: "server",
 				dockerfile: "docker/Dockerfile",
 			});
@@ -1424,7 +1458,7 @@ describe("coding_run_command runChecks pre-flight runner", () => {
 
 			unlinkSync(join(dir, "docker", "Dockerfile"));
 			writeFileSync(join(dir, "docker", "Dockerfile"), "FROM node:22\n");
-			const present = await runServerSitePreflight("pf-srv-present", {
+			const present = await runSitePreflight("pf-srv-present", {
 				kind: "server",
 				dockerfile: "docker/Dockerfile",
 			});
@@ -1434,7 +1468,7 @@ describe("coding_run_command runChecks pre-flight runner", () => {
 				siteValidation: { state: "valid", folder: ".", files: 0, bytes: 0 },
 			});
 
-			const noDockerfile = await runServerSitePreflight("pf-srv-auto", { kind: "server" });
+			const noDockerfile = await runSitePreflight("pf-srv-auto", { kind: "server" });
 			expect(noDockerfile.sawSiteValidate).toBe(false);
 			expect(noDockerfile.parsed).toMatchObject({
 				state: "passed",

@@ -1,12 +1,15 @@
 import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { withTimeoutScope } from "./abort-scope.ts";
-import type { CodeSiteProblem } from "./code-site.ts";
+import {
+	type CodeSiteProblem,
+	NATIVE_SITE_MAX_BYTES,
+	NATIVE_SITE_MAX_FILE_BYTES,
+	NATIVE_SITE_MAX_FILES,
+} from "./code-site.ts";
 import type { CodeSiteUploadFile } from "./code-site-uploads.ts";
 
-export const NATIVE_SITE_MAX_FILES = 10_000;
-export const NATIVE_SITE_MAX_BYTES = 512 * 1024 * 1024;
-export const NATIVE_SITE_MAX_FILE_BYTES = 100 * 1024 * 1024;
+export { NATIVE_SITE_MAX_BYTES, NATIVE_SITE_MAX_FILE_BYTES, NATIVE_SITE_MAX_FILES };
 export const NATIVE_SITE_MAX_PATH_BYTES = 1024;
 export const NATIVE_SITE_MAX_SEGMENTS = 24;
 export const NATIVE_SITE_CONTROL_FILE_MAX_BYTES = 256 * 1024;

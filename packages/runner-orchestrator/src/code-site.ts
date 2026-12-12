@@ -19,6 +19,9 @@ export const CODE_SITE_MAX_FILES = 500;
 export const CODE_SITE_MAX_BYTES = 25 * 1024 * 1024;
 const CODE_SITE_MAX_FILE_BYTES = 10 * 1024 * 1024;
 export const CODE_SITE_MAX_FOLDERS = 100;
+export const NATIVE_SITE_MAX_FILES = 10_000;
+export const NATIVE_SITE_MAX_BYTES = 512 * 1024 * 1024;
+export const NATIVE_SITE_MAX_FILE_BYTES = 100 * 1024 * 1024;
 /** A site path's most bytes, beside the path rule (`qorpera_site_path_valid`). */
 const CODE_SITE_MAX_PATH_BYTES = 512;
 const PART = "[A-Za-z0-9_][A-Za-z0-9._-]{0,199}";
@@ -90,6 +93,7 @@ export interface CodeSiteProblem {
 	readonly path: string | null;
 	readonly variable: string | null;
 	readonly links?: number | null;
+	readonly native?: boolean;
 }
 
 /** What became of a run's site: made (its tree written into the repository's storage and saved, with the recipe it was
@@ -360,35 +364,37 @@ while todo:
 					paths.append(p)
 paths.sort()
 RULE=re.compile(rb"${PART}(/${PART}){0,15}")
-def env_limit(name,default):
-	raw=E.get(name)
-	if not raw:
-		return default
-	try:
-		value=int(raw)
-		return value if value>0 else default
-	except ValueError:
-		return default
-MAX_FILES=env_limit(b"QORPERA_SITE_MAX_FILES",${CODE_SITE_MAX_FILES})
-MAX_BYTES=env_limit(b"QORPERA_SITE_MAX_BYTES",${CODE_SITE_MAX_BYTES})
-MAX_FILE_BYTES=env_limit(b"QORPERA_SITE_MAX_FILE_BYTES",${CODE_SITE_MAX_FILE_BYTES})
-MAX_FOLDERS=env_limit(b"QORPERA_SITE_MAX_FOLDERS",${CODE_SITE_MAX_FOLDERS})
-files=[]
-total=0
-folders=set()
-for p in paths:
-	if len(p)>${CODE_SITE_MAX_PATH_BYTES} or not RULE.fullmatch(p):
-		named(b"SITE_FILE_NAME",p)
+native=E.get(b"QORPERA_SITE_NATIVE")==b"1"
+MAX_FILES=${NATIVE_SITE_MAX_FILES} if native else ${CODE_SITE_MAX_FILES}
+MAX_BYTES=${NATIVE_SITE_MAX_BYTES} if native else ${CODE_SITE_MAX_BYTES}
+MAX_FILE_BYTES=${NATIVE_SITE_MAX_FILE_BYTES} if native else ${CODE_SITE_MAX_FILE_BYTES}
+MAX_FOLDERS=${NATIVE_SITE_MAX_FILES} if native else ${CODE_SITE_MAX_FOLDERS}
+def read_file(p):
 	fd=os.open(top+b"/"+p,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
 	with os.fdopen(fd,"rb") as f:
-		if not stat.S_ISREG(os.fstat(fd).st_mode):
+		info=os.fstat(fd)
+		if not stat.S_ISREG(info.st_mode):
 			sys.exit(4)
-		content=f.read(MAX_FILE_BYTES+1)
-	if len(content)>MAX_FILE_BYTES:
-		named(b"SITE_FILE_TOO_LARGE",p)
-	files.append((p,content))
+		if info.st_size>MAX_FILE_BYTES:
+			named(b"SITE_FILE_TOO_LARGE",p)
+		content=f.read(info.st_size+1)
+		if len(content)!=info.st_size:
+			sys.exit(4)
+		return content
+def blob_id(content):
+	h=hashlib.sha1(b"blob %d\0"%len(content))
+	h.update(content)
+	return h.hexdigest().encode()
+blobs=[]
+total=0
+folders=set()
+held=None
+for p in paths:
+	if len(p)>${CODE_SITE_MAX_PATH_BYTES} or not RULE.fullmatch(p) or (native and p.split(b"/",1)[0].lower()==b"__qorpera"):
+		named(b"SITE_FILE_NAME",p)
+	content=read_file(p)
 	total+=len(content)
-	if len(files)>MAX_FILES:
+	if len(blobs)>=MAX_FILES:
 		say(b"SITE_TOO_MANY_FILES")
 	if total>MAX_BYTES:
 		say(b"SITE_TOO_LARGE")
@@ -398,12 +404,18 @@ for p in paths:
 		slash=p.find(b"/",slash+1)
 	if len(folders)>MAX_FOLDERS:
 		say(b"SITE_TOO_MANY_FOLDERS")
+	for i,(name,value) in enumerate(SECRETS):
+		if held and held[0]<=i:
+			break
+		if value in content or value in p:
+			held=(i,p,name)
+			break
+	blobs.append(blob_id(content))
+	del content
 if b"index.html" not in paths:
 	say(b"SITE_NO_INDEX")
-for name,value in SECRETS:
-	for p,content in files:
-		if value in content or value in p:
-			named(b"SITE_HOLDS_SECRET",p,name)
+if held:
+	named(b"SITE_HOLDS_SECRET",held[1],held[2])
 # Links from the root: a help, so that an agent hears "use relative links" before a site goes out without its design.
 # No security boundary, and nothing depends on it being complete: a spelling it misses leaves the site exactly as it
 # would be without the check. It reads pages and styles as a browser does, and where it must guess, it counts a link.
@@ -677,8 +689,13 @@ class Page(html.parser.HTMLParser):
 		if self.sheet is not None:
 			self.links+=css("".join(self.sheet))
 			self.sheet=None
-for p,content in files if E.get(b"QORPERA_SITE_ROOT_LINKS")!=b"allowed" else ():
+for p,digest in zip(paths,blobs) if E.get(b"QORPERA_SITE_ROOT_LINKS")!=b"allowed" else ():
 	kind=p.rsplit(b".",1)[-1].lower()
+	if kind not in (b"html",b"htm",b"css"):
+		continue
+	content=read_file(p)
+	if blob_id(content)!=digest:
+		sys.exit(4)
 	links=0
 	if kind in (b"html",b"htm"):
 		later=[]
@@ -693,6 +710,7 @@ for p,content in files if E.get(b"QORPERA_SITE_ROOT_LINKS")!=b"allowed" else ():
 			links+=again.links
 	elif kind==b"css":
 		links=css(content.decode("utf-8","surrogateescape"))
+	del content
 	if links:
 		named(b"SITE_LINKS_FROM_ROOT",p,count=links)
 scratch=d+b"/site.git"
@@ -707,9 +725,10 @@ def git(args,given=b"",more={},cwd=d):
 		sys.exit(4)
 	return r.stdout
 git([b"init",b"--quiet",b"--bare",b"--template=",b"--object-format=sha1",b"--initial-branch=site"])
-blobs=[hashlib.sha1(b"blob %d\0"%len(content)+content).hexdigest().encode() for p,content in files]
-git([b"hash-object",b"-w",b"--no-filters",b"--stdin-paths"],b"".join(p+b"\n" for p,content in files),cwd=top)
-git([b"update-index",b"--add",b"-z",b"--index-info"],b"".join(b"100644 %s\t%s\0"%(i,p) for i,(p,content) in zip(blobs,files)))
+written=git([b"hash-object",b"-w",b"--no-filters",b"--stdin-paths"],b"".join(p+b"\n" for p in paths),cwd=top)
+if written.splitlines()!=blobs:
+	sys.exit(4)
+git([b"update-index",b"--add",b"-z",b"--index-info"],b"".join(b"100644 %s\t%s\0"%(i,p) for i,p in zip(blobs,paths)))
 tree=git([b"write-tree"]).strip()
 trees=[y.split(b"\t")[0].split(b" ")[2] for y in git([b"ls-tree",b"-r",b"-t",b"-z",tree]).split(b"\0") if y[:12]==b"040000 tree "]
 ids=list(dict.fromkeys(sorted(blobs)+trees[::-1]+[tree]))
@@ -745,7 +764,7 @@ for i in [i for i,y in zip(ids,held) if y==i+b" missing"]:
 		if os.path.lexists(temporary):
 			os.unlink(temporary)
 		raise
-os.write(1,b"tree %s\nfiles %d\nbytes %d\n"%(tree,len(files),total))`;
+os.write(1,b"tree %s\nfiles %d\nbytes %d\n"%(tree,len(paths),total))`;
 
 /** The collect (part C2 starts it as one more command of the run, after the last check passed): the run's own guard,
  * then everything it prints to stderr goes to `$d/site.err` (stdout and stderr are one output, which must hold nothing
@@ -835,8 +854,6 @@ export const CODE_SITE_DROP = [
 
 // The answers ---------------------------------------------------------------------------------------------------------
 
-const MADE = /^tree ([0-9a-f]{40})\nfiles ([1-9][0-9]{0,2})\nbytes (0|[1-9][0-9]{0,7})\n$/;
-const MADE_NATIVE = /^tree ([0-9a-f]{40})\nfiles ([1-9][0-9]{0,4})\nbytes (0|[1-9][0-9]{0,9})\n$/;
 const MADE_APP = /^tree ([0-9a-f]{40})\nfiles (0|[1-9][0-9]{0,4})\nbytes (0|[1-9][0-9]{0,9})\n$/;
 const REFUSED = /^(SITE_[A-Z_]+)(?: ([^\n]+))?\n$/;
 const VARIABLE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
@@ -876,29 +893,14 @@ export function codeSiteCollectAnswer(
 	options?: { readonly allowEmpty?: boolean; readonly native?: boolean },
 ): { made: { tree: string; files: number; bytes: number } } | { problem: CodeSiteProblem } | null {
 	if (exitCode === 0) {
-		if (options?.allowEmpty) {
-			const made = MADE_APP.exec(output);
-			if (!made) return null;
-			const files = Number(made[2]);
-			const total = Number(made[3]);
-			return files <= 10_000 && total <= 512 * 1024 * 1024
-				? { made: { tree: made[1] as string, files, bytes: total } }
-				: null;
-		}
-		if (options?.native) {
-			const made = MADE_NATIVE.exec(output);
-			if (!made) return null;
-			const files = Number(made[2]);
-			const total = Number(made[3]);
-			return files <= 10_000 && total <= 512 * 1024 * 1024
-				? { made: { tree: made[1] as string, files, bytes: total } }
-				: null;
-		}
-		const made = MADE.exec(output);
+		const made = MADE_APP.exec(output);
 		if (!made) return null;
-		const files = Number(made[2]),
-			total = Number(made[3]);
-		return files <= CODE_SITE_MAX_FILES && total <= CODE_SITE_MAX_BYTES
+		const files = Number(made[2]);
+		const total = Number(made[3]);
+		const native = options?.native || options?.allowEmpty;
+		return files >= (options?.allowEmpty ? 0 : 1) &&
+			files <= (native ? NATIVE_SITE_MAX_FILES : CODE_SITE_MAX_FILES) &&
+			total <= (native ? NATIVE_SITE_MAX_BYTES : CODE_SITE_MAX_BYTES)
 			? { made: { tree: made[1] as string, files, bytes: total } }
 			: null;
 	}
@@ -1005,10 +1007,10 @@ export function codeSiteReported(collected: CodeSiteCollected | null): Record<st
 		!TREE.test(tree) ||
 		!Number.isSafeInteger(files) ||
 		files < (effectiveKind === "static" ? 1 : 0) ||
-		files > 10_000 ||
+		files > NATIVE_SITE_MAX_FILES ||
 		!Number.isSafeInteger(total) ||
 		total < 0 ||
-		total > 512 * 1024 * 1024 ||
+		total > NATIVE_SITE_MAX_BYTES ||
 		!codeSiteFolderValid(folder) ||
 		(name !== null && !codeSiteNameValid(name)) ||
 		(title !== null && !codeSiteTitleValid(title))
@@ -1061,16 +1063,16 @@ function refusedWords(problem: CodeSiteProblem, folder: string): string {
 			what = "has no index.html at its top";
 			break;
 		case "SITE_TOO_MANY_FILES":
-			what = `has more than ${CODE_SITE_MAX_FILES} web files`;
+			what = `has more than ${problem.native ? NATIVE_SITE_MAX_FILES : CODE_SITE_MAX_FILES} web files`;
 			break;
 		case "SITE_TOO_MANY_FOLDERS":
-			what = `has web files in more than ${CODE_SITE_MAX_FOLDERS} folders`;
+			what = `has web files in more than ${problem.native ? NATIVE_SITE_MAX_FILES : CODE_SITE_MAX_FOLDERS} folders`;
 			break;
 		case "SITE_FILE_TOO_LARGE":
-			what = problem.path === null ? "has a file over 10 MB" : `has a file over 10 MB: ${path}`;
+			what = `has a file over ${problem.native ? "100 MiB" : "10 MB"}${problem.path === null ? "" : `: ${path}`}`;
 			break;
 		case "SITE_TOO_LARGE":
-			what = "is over 25 MB";
+			what = problem.native ? "is over 512 MiB" : "is over 25 MB";
 			break;
 		case "SITE_FILE_NAME":
 			what =

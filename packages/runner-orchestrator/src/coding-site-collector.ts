@@ -6,8 +6,6 @@ import {
 	CODE_SITE_APP_COLLECT,
 	CODE_SITE_COLLECT,
 	CODE_SITE_DROP,
-	CODE_SITE_MAX_BYTES,
-	CODE_SITE_MAX_FILES,
 	type CodeSiteCollected,
 	type CodeSiteProblem,
 	codeSiteCollectAnswer,
@@ -45,12 +43,7 @@ import {
 } from "./coding-host-utils.ts";
 import { type LxdCodingMachineBinding, lxdCodingMachineName } from "./coding-machine.ts";
 import type { LxdInstanceExecPipeClient } from "./lxd-client.ts";
-import {
-	type BlobUploadFetch,
-	NATIVE_SITE_MAX_BYTES,
-	NATIVE_SITE_MAX_FILE_BYTES,
-	NATIVE_SITE_MAX_FILES,
-} from "./site-blob-upload.ts";
+import type { BlobUploadFetch } from "./site-blob-upload.ts";
 import { collectAndUploadPreviewBuildToEdge } from "./surface-preview-build-upload.ts";
 import { previewBuildOutcome, type SurfacePreviewBuildOutcome } from "./surface-preview-runner.ts";
 import { parseLeadingPackageInstall, previewWorkspaceDir, previewWorkspaceKey } from "./surface-preview-workspace.ts";
@@ -214,14 +207,7 @@ export class CodingSiteCollector {
 			QORPERA_SITE_FOLDER: recipe.folder,
 			QORPERA_SITE_ROOT_LINKS: run.rootLinks ? "allowed" : "refused",
 			...(recipe.dockerfile ? { QORPERA_SITE_DOCKERFILE: recipe.dockerfile } : {}),
-			...(useNativeLimits
-				? {
-						QORPERA_SITE_MAX_FILES: String(NATIVE_SITE_MAX_FILES),
-						QORPERA_SITE_MAX_BYTES: String(NATIVE_SITE_MAX_BYTES),
-						QORPERA_SITE_MAX_FILE_BYTES: String(NATIVE_SITE_MAX_FILE_BYTES),
-						QORPERA_SITE_MAX_FOLDERS: String(NATIVE_SITE_MAX_FILES),
-					}
-				: {}),
+			QORPERA_SITE_NATIVE: useNativeLimits ? "1" : "0",
 		};
 		let names: string[];
 		try {
@@ -276,12 +262,16 @@ export class CodingSiteCollector {
 						? "CODE_SITE_COLLECT_ANSWER_INVALID"
 						: `CODE_SITE_COLLECT_EXIT_${receipt.exitCode}`,
 				);
-			else if ("problem" in ending)
-				site = { problem: await this.#siteProblemMasked(ready, run, ending.problem, signal) };
-			else {
-				const requiresV2 = ending.made.files > CODE_SITE_MAX_FILES || ending.made.bytes > CODE_SITE_MAX_BYTES;
+			else if ("problem" in ending) {
+				const problem = await this.#siteProblemMasked(ready, run, ending.problem, signal);
+				site = { problem: useNativeLimits ? { ...problem, native: true } : problem };
+			} else {
 				const extra = {
-					...(recipe.kind !== undefined ? { kind: recipe.kind } : requiresV2 ? { kind: "static" as const } : {}),
+					...(recipe.kind !== undefined
+						? { kind: recipe.kind }
+						: useNativeLimits
+							? { kind: "static" as const }
+							: {}),
 					...(recipe.dockerfile !== undefined ? { dockerfile: recipe.dockerfile } : {}),
 					...(recipe.port !== undefined ? { port: recipe.port } : {}),
 					...(recipe.healthPath !== undefined ? { healthPath: recipe.healthPath } : {}),
@@ -438,6 +428,7 @@ export class CodingSiteCollector {
 						inputSha256: digest(
 							JSON.stringify({
 								schema: "qorpera.code-site-command/v1",
+								...(this.#context.nativeEdge ? { native: true } : {}),
 								commit: run.commit,
 								folder: run.recipe.folder,
 								...(run.rootLinks ? { rootLinks: true } : {}),

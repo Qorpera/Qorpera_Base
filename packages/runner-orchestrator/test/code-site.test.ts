@@ -506,6 +506,9 @@ describe("the words of a refused site", () => {
 			`${head}has a file over 10 MB: media/a.mp4.${foot}`,
 		);
 		expect(said(problem("SITE_TOO_LARGE"))).toBe(`${head}is over 25 MB.${foot}`);
+		expect(said({ ...problem("SITE_TOO_LARGE"), native: true })).toContain("512 MiB");
+		expect(said({ ...problem("SITE_FILE_TOO_LARGE"), native: true })).toContain("100 MiB");
+		expect(said({ ...problem("SITE_TOO_MANY_FILES"), native: true })).toContain("10000 web files");
 		expect(said(problem("SITE_FILE_NAME", "my page.html"))).toBe(
 			`${head}has a file whose name a site cannot serve: my page.html (only letters, digits, dots, hyphens and underscores, each part starting with a letter, a digit or an underscore and at most 200 bytes, at most 16 parts and 512 bytes in all).${foot}`,
 		);
@@ -1250,10 +1253,7 @@ describe("the collect's rules on the machine, as the tree's", { timeout: 180_000
 			await m.site(name, files(520), "dist");
 			const run = await m.collected(name, {
 				QORPERA_SITE_FOLDER: "dist",
-				QORPERA_SITE_MAX_FILES: "10000",
-				QORPERA_SITE_MAX_BYTES: String(512 * 1024 * 1024),
-				QORPERA_SITE_MAX_FILE_BYTES: String(100 * 1024 * 1024),
-				QORPERA_SITE_MAX_FOLDERS: "10000",
+				QORPERA_SITE_NATIVE: "1",
 			});
 			return { run, answer: codeSiteCollectAnswer(run.output, run.code, { native: true }) };
 		});
@@ -1261,6 +1261,32 @@ describe("the collect's rules on the machine, as the tree's", { timeout: 180_000
 		expect(nativeAllowed.answer).toEqual({
 			made: { tree: expect.any(String), files: 520, bytes: expect.any(Number) },
 		});
+	});
+
+	it("bounds native collection, verifies the receipt at the edge limit and refuses malformed receipts", async () => {
+		const limits = { native: true };
+		const answer = (files: number, bytes: number) =>
+			codeSiteCollectAnswer(`tree ${TREE}\nfiles ${files}\nbytes ${bytes}\n`, 0, limits);
+		expect(answer(10000, 512 * MiB)).toEqual({ made: { tree: TREE, files: 10000, bytes: 512 * MiB } });
+		for (const [count, bytes] of [
+			[0, 0],
+			[10001, 1],
+			[1, 512 * MiB + 1],
+		] as const)
+			expect(answer(count, bytes)).toBeNull();
+		const large = await pool.run(async (m, name) => {
+			await m.site(name, { ...index, "assets/model.glb": Buffer.alloc(26 * MiB, 0x33) }, "dist");
+			const result = await m.collected(name, { QORPERA_SITE_NATIVE: "1" });
+			return codeSiteCollectAnswer(result.output, result.code, limits);
+		});
+		expect(large).toEqual({
+			made: { tree: expect.any(String), files: 2, bytes: 26 * MiB + Buffer.byteLength(index["index.html"]) },
+		});
+		const invalid = await pool.run(async (m, name) => {
+			await m.site(name, { ...index, "__qorpera/control.js": "bad" }, "dist");
+			return m.collected(name, { QORPERA_SITE_NATIVE: "1" });
+		});
+		expect(invalid.output).toBe("SITE_FILE_NAME __qorpera/control.js\n");
 	});
 
 	it("takes 100 folders, counted on every file's way, and refuses 101", async () => {

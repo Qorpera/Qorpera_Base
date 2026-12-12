@@ -66,6 +66,10 @@ const SITE_EXTENSIONS_JSON = JSON.stringify([
 	"txt",
 	"csv",
 	"xml",
+	"vtt",
+	"md",
+	"rss",
+	"atom",
 	"svg",
 	"png",
 	"jpg",
@@ -85,6 +89,9 @@ const SITE_EXTENSIONS_JSON = JSON.stringify([
 	"ogg",
 	"wav",
 	"pdf",
+	"wasm",
+	"glb",
+	"gltf",
 ]);
 
 const READ_CHECKS_COMMAND =
@@ -246,7 +253,7 @@ function buildSiteValidateCommand(folder: string, workDir?: string): string {
 		"\t\tm=EXT_RE.search(fn)",
 		"\t\tif not m or m.group(1).lower() not in EXT:continue",
 		'\t\trel=os.path.relpath(fp,cur).replace(os.sep,"/")',
-		"\t\tif len(rel.encode('utf-8'))>512 or not PATH_RE.fullmatch(rel):fail('SITE_FILE_NAME',rel)",
+		"\t\tif len(rel.encode('utf-8'))>512 or not PATH_RE.fullmatch(rel) or rel.split('/',1)[0].lower()=='__qorpera':fail('SITE_FILE_NAME',rel)",
 		"\t\tsz=os.lstat(fp).st_size",
 		"\t\tif sz>100*1024*1024:fail('SITE_FILE_TOO_LARGE',rel)",
 		"\t\tfiles+=1",

@@ -385,7 +385,7 @@ describe("the coding composition of a native turn", () => {
 					// Own code storage, step 4 (20260930729000): a website's built folder, named in the checks file, is the
 					// change's site for What's new, within a site's limits and with none of the session's secret values.
 					'When the project is a website, add "site": {"folder": "dist"} to the checks file, with the folder your build writes:',
-					"once every check passed, Qorpera takes the web files in that folder (index.html at its top, at most 500 files and 25 MB in at most 100 folders, none hidden) as the site of this change, and nothing goes in when they are missing or hold one of this session's secret values.",
+					"once every check passed, Qorpera takes the web files in that folder (index.html at its top, on native hosting up to 10,000 files and 512 MiB in total, 100 MiB per file, in up to 10,000 folders, none hidden) as the site of this change, and nothing goes in when they are missing or hold one of this session's secret values.",
 					// Step 4's live proof (11 November 2026): What's new showed the site's address; a site's title is its name there.
 					// Step 5.1 (v247): the name makes the site's own host, and follows the kernel's name rule in its own words.
 					'It may also give "name", the name in the site\'s address, used once, when the site is first made, and "title", the name members see for the site (1 to 120 characters on one line, no space at either end).',
