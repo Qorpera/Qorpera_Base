@@ -53,6 +53,10 @@ declare
 	v_lease uuid := extensions.gen_random_uuid();
 	v_old_builder uuid;
 	v_old_worker uuid;
+	v_next uuid := extensions.gen_random_uuid();
+	v_unrelated uuid := extensions.gen_random_uuid();
+	v_peer uuid;
+	v_peer_worker uuid;
 	v_json jsonb;
 	v_deploy jsonb;
 	v_role text;
@@ -353,8 +357,30 @@ begin
 		raise exception 'An agent follow-up must start from the previewed website, not the last release';
 	end if;
 	update public.qorpera_surface_sessions set state = 'ready', lease_token = null, lease_expires_at = null where id = v_session;
+	foreach v_peer in array array[v_next, v_unrelated] loop
+		insert into public.qorpera_surface_sessions(
+			id, profile_id, surface_id, title, prompt, origin_kind, state, base_sha, branch_head_sha
+		) values (v_peer, v_profile, v_surface, 'Peer', 'Edit section', 'member', 'ready', v_second, repeat('5', 40));
+		insert into public.qorpera_surface_changes(profile_id, surface_id, session_id, seq, title, kind, status, parent_sha, head_sha)
+		values (v_profile, v_surface, v_peer, 1, 'Section', 'git_range', 'staged', v_second, repeat('5', 40));
+	end loop;
+	foreach v_peer in array array[v_session, v_next, v_unrelated] loop
+		insert into public.qorpera_runtime_workers(
+			profile_id, environment_id, staff_agent_id, worker_key, species, title, access, revival, dispatch, state,
+			sequence, requested_by_user_id, owner_user_id, surface_backed, surface_session_id,
+			owner_sponsor_binding_id, owner_sponsor_version
+		)
+		select w.profile_id, w.environment_id, w.staff_agent_id, 'website-' || v_peer::text, w.species, 'Section',
+			'read', 'each', '{"goal":"Edit section"}', 'active', 1, v_owner, v_owner, true, v_peer, sv.binding_id, sv.version
+		from public.qorpera_runtime_workers w
+		join public.qorpera_execution_sponsor_bindings sb on sb.profile_id = w.profile_id
+		join public.qorpera_execution_sponsor_versions sv on sv.binding_id = sb.id
+		where w.id = v_old_worker order by sv.version desc limit 1 returning id into strict v_peer_worker;
+		update public.qorpera_surface_sessions set worker_id = v_peer_worker where id = v_peer;
+	end loop;
 	v_review := jsonb_build_object(
 		'branchHeadSha', repeat('c', 40), 'websiteBaseSha', v_first,
+		'websiteFollowing', jsonb_build_array(v_next),
 		'changes', jsonb_build_object(v_change, jsonb_build_array(v_second, repeat('c', 40), 'staged', null))
 	);
 	set local role authenticated;
@@ -363,6 +389,13 @@ begin
 		raise exception 'A stale website approval passed';
 	exception when sqlstate '55000' then
 		if sqlerrm not like 'The website repository changed.%' then raise; end if;
+	end;
+	begin
+		perform public.qorpera_review_surface_session(v_session, 'approve_all', null,
+			v_review || jsonb_build_object('websiteBaseSha', v_second, 'websiteFollowing', jsonb_build_array(v_session)));
+		raise exception 'An unvalidated peer exemption passed';
+	exception when sqlstate '55000' then
+		if sqlerrm not like 'The versions changed.%' then raise; end if;
 	end;
 	perform public.qorpera_review_surface_session(v_session, 'approve_all', null,
 		jsonb_set(v_review, '{websiteBaseSha}', to_jsonb(v_second)));
@@ -373,6 +406,8 @@ begin
 	if not exists (
 		select 1 from jsonb_array_elements(v_json -> 'merges') m
 		where m ->> 'sessionId' = v_session::text and m ->> 'expectMainSha' = v_second
+			and not exists (select 1 from jsonb_array_elements(m -> 'peerSessions') peer where peer ->> 'sessionId' = v_next::text)
+			and exists (select 1 from jsonb_array_elements(m -> 'peerSessions') peer where peer ->> 'sessionId' = v_unrelated::text)
 	) then
 		raise exception 'The worker must check the reviewed website head even when another commit arrives: %', v_json -> 'merges';
 	end if;

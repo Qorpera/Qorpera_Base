@@ -10,11 +10,11 @@
 .rail-compact .rail-surfaces { justify-items: center; gap: 4px; }
 .rail-compact .rail-surface-group { justify-items: center; width: 100%; }
 .rail-compact .rail-surface-title,
-.rail-compact .rail-surface-text,
 .rail-compact .surface-conflict-paths { display: none; }
 .rail-compact .rail-surface {
 	width: 56px; min-height: 56px; padding: 4px; justify-content: center; gap: 0;
 }
+.rail-compact .rail-missions-link { justify-self: center; margin-inline: auto; }
 /* WHY: The surface-first rail lists Inbox, Money, Members and Databases itself, so the icon drawer that repeated them
  * above the Co-Founder folds away (shell.ts marks the rail; its elements stay for the legacy rail and its tests). */
 .has-surface-rail .rail-apps, .has-surface-rail > .rail-apps-drawer { display: none !important; }
@@ -196,6 +196,7 @@
 .rail-compact .rail-surface > .rail-here { --here-size: 18px; top: 2px; right: 2px; transform: none; }
 .rail-compact .rail-surface:has(> .rail-here) { padding-right: 4px; }
 .rail-surface-text { display: grid; flex: 1; min-width: 0; gap: 2px; }
+.rail-compact .rail-surface-text { display: none; }
 .rail-surface-name {
 	min-width: 0; overflow: hidden; color: var(--text); font-size: 14.5px; font-weight: 660; line-height: 20px;
 	letter-spacing: -0.005em; text-overflow: ellipsis; white-space: nowrap;

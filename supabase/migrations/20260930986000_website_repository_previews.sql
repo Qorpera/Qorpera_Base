@@ -433,9 +433,12 @@ select pg_temp.website_patch(
 	'public.qorpera_surface_request_build(text,uuid,uuid,text,text,jsonb,text,boolean)'::regprocedure,
 	$old$	v_recipe_sha := encode(extensions.digest(convert_to(p_recipe::text, 'utf8'), 'sha256'), 'hex');$old$,
 	$new$	v_recipe_sha := encode(extensions.digest(convert_to(case
-		when public.qorpera_website_surface(v_surface) and v_surface.repository_key is not null then
+		when public.qorpera_website_preview_head(v_surface) is not null then
 			jsonb_build_array(v_surface.repository_key, v_surface.repository_subpath, v_surface.default_branch,
 				extract(epoch from v_surface.website_bound_at), p_commit_sha, coalesce(p_defer_settle, false), p_recipe)::text
+		when public.qorpera_website_surface(v_surface) and v_surface.repository_key is not null then
+			jsonb_build_array(v_surface.repository_key, v_surface.repository_subpath, v_surface.default_branch,
+				extract(epoch from v_surface.website_bound_at), p_recipe)::text
 		else p_recipe::text end, 'utf8'), 'sha256'), 'hex');$new$
 );
 
@@ -546,6 +549,14 @@ select pg_temp.website_patch(
 
 select pg_temp.website_patch(
 	'public.qorpera_review_surface_session(uuid,text,uuid,jsonb)'::regprocedure,
+	$old$v_changes jsonb;$old$,
+	$new$v_changes jsonb;
+	v_following jsonb;
+	v_approved jsonb;$new$
+);
+
+select pg_temp.website_patch(
+	'public.qorpera_review_surface_session(uuid,text,uuid,jsonb)'::regprocedure,
 	$old$	perform 1 from public.qorpera_surface_changes where session_id = p_session_id order by seq, id for update;$old$,
 	$new$	if p_action = 'approve_all' and public.qorpera_website_surface(v_surface)
 		and v_surface.publish_target in ('github_pr', 'github_push') then
@@ -556,7 +567,20 @@ select pg_temp.website_patch(
 		if (p_review ->> 'websiteBaseSha') is distinct from public.qorpera_website_preview_head(v_surface) then
 			raise exception 'The website repository changed. Review the current preview before publishing.' using errcode = '55000';
 		end if;
-		p_review := p_review - 'websiteBaseSha';
+		v_following := p_review -> 'websiteFollowing';
+		if v_following is not null then
+			if jsonb_typeof(v_following) <> 'array' or p_review ->> 'websiteBaseSha' is null then
+				raise exception 'Invalid website approval' using errcode = '22023';
+			end if;
+			if jsonb_array_length(v_following) <> (
+				select count(distinct c.session_id) from public.qorpera_surface_changes c
+				where c.surface_id = v_surface.id and c.profile_id = v_surface.profile_id and c.session_id <> p_session_id
+					and c.kind = 'git_range' and c.status = 'staged' and v_following ? c.session_id::text
+			) then
+				raise exception 'The versions changed. Check the preview and try again.' using errcode = '55000';
+			end if;
+		end if;
+		p_review := p_review - 'websiteBaseSha' - 'websiteFollowing';
 	end if;
 	perform 1 from public.qorpera_surface_changes where session_id = p_session_id order by seq, id for update;$new$
 );
@@ -574,6 +598,27 @@ select pg_temp.website_patch(
 	$new$'expectMainSha', case when j.kind = 'land_change' then
 					coalesce(j.payload ->> 'websiteBaseSha', public.qorpera_website_preview_head(surf), surf.live_head_sha)
 					else surf.live_head_sha end,$new$
+);
+
+select pg_temp.website_patch(
+	'public.qorpera_review_surface_session(uuid,text,uuid,jsonb)'::regprocedure,
+	$old$	return public.qorpera_approve_session_all(p_session_id);$old$,
+	$new$	v_approved := public.qorpera_approve_session_all(p_session_id);
+		if v_following is not null then
+			update public.qorpera_surface_jobs
+			set payload = payload || jsonb_build_object('websiteFollowing', v_following)
+			where surface_id = v_surface.id and session_id = p_session_id and profile_id = v_surface.profile_id
+				and kind = 'land_change' and status = 'queued' and requested_by_user_id = auth.uid()
+				and payload ? 'websiteBaseSha';
+		end if;
+		return v_approved;$new$
+);
+
+select pg_temp.website_patch(
+	'public.qorpera_surface_claim_pending_jobs_for_lane(integer,text)'::regprocedure,
+	$old$and peer.id is distinct from j.session_id$old$,
+	$new$and peer.id is distinct from j.session_id
+							and not (coalesce(j.payload -> 'websiteFollowing', '[]'::jsonb) ? peer.id::text)$new$
 );
 
 drop function pg_temp.website_patch(regprocedure, text, text, int);

@@ -1127,6 +1127,7 @@ describe("the website site panel", () => {
 			"b".repeat(40),
 			"c".repeat(40),
 		]);
+		expect(approve.mock.calls.map(([, , review]) => review?.websiteFollowing)).toEqual([[SUMMIT], []]);
 		expect(client.publishSurface).toHaveBeenCalledOnce();
 		done();
 	});
@@ -1160,6 +1161,39 @@ describe("the website site panel", () => {
 		expect(publish().disabled).toBe(true);
 		expect(await store.publishLayers(SURFACE)).toBe(false);
 		expect(client.publishSurface).not.toHaveBeenCalled();
+		done();
+	});
+
+	it("keeps Retry available when a diverged trial fails and its fallback is unrelated", async () => {
+		const { client, store, view, press, panel, done } = await sitePanel({
+			sessions: [optionsSession()],
+			recentHistory: [layer(HERO, "Quiet hero", HERO_CHANGE, "merged")],
+			shown: {
+				...externalWebsite,
+				liveHeadSha: "a".repeat(40),
+				hasUnpublishedChanges: true,
+				unpublishedChangeCount: 1,
+			},
+			website: websitePreview,
+		});
+		await press("options:cards:tone");
+		const failed = readyPreview(["card-0", "card-1"]);
+		vi.mocked(client.setPreviewSelection).mockResolvedValueOnce({
+			...failed,
+			website: websitePreview(),
+			primary: {
+				...failed.primary,
+				status: "failed",
+				kept: { previewId: "unrelated", doorActionUrl: null, memberPass: null },
+			},
+		});
+		await press("try:card-1");
+		expect(store.layerPreviewIssue(SURFACE)).toBe("failed");
+		expect(view.el.querySelector(".surface-trial-label")?.textContent).toBe("Preview unavailable. Try again.");
+		expect(panel().querySelector('[data-key="retry-version"]')).not.toBeNull();
+		await press("retry-version");
+		expect(store.layerPreviewIssue(SURFACE)).toBe("changed");
+		expect(await store.publishLayers(SURFACE)).toBe(false);
 		done();
 	});
 

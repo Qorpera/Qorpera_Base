@@ -5399,7 +5399,7 @@ export class SurfacesStore {
 		sessionId: string,
 		options: {
 			readonly offerUndo?: boolean;
-			readonly review?: SurfaceSession & { readonly websiteBaseSha?: string };
+			readonly review?: Parameters<CloudSurfacesClient["approveSessionAll"]>[2];
 		} = {},
 	): Promise<boolean> {
 		if (this.#approvalBlocked(sessionId)) return false;
@@ -7206,8 +7206,7 @@ export class SurfacesStore {
 
 	layerPreviewIssue(surfaceId: string): "failed" | "conflicted" | "changed" | undefined {
 		if (this.isPreviewSyncing(surfaceId)) return undefined;
-		if (this.#websiteHeadChanged(surfaceId)) return "changed";
-		if (this.layerFrameReady(surfaceId)) return undefined;
+		if (this.layerFrameReady(surfaceId)) return this.#websiteHeadChanged(surfaceId) ? "changed" : undefined;
 		const state = this.workspace(surfaceId)?.previewState;
 		const primary = state?.primary.status === "live_baseline" && state.website ? state.website.frame : state?.primary;
 		if (primary?.status === "conflicted" || primary?.conflictReport) return "conflicted";
@@ -7374,7 +7373,9 @@ export class SurfacesStore {
 			if (!review || !isLayerReady(review)) return fail(changed);
 			const approved = await this.approveAll(layer.id, {
 				offerUndo: false,
-				review: websiteBaseSha ? { ...review, websiteBaseSha } : review,
+				review: websiteBaseSha
+					? { ...review, websiteBaseSha, websiteFollowing: sessionIds.slice(index + 1) }
+					: review,
 			});
 			if (!approved) return fail(this.state.error);
 			if (websiteBaseSha && index + 1 < selected.length) {

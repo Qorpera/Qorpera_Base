@@ -538,12 +538,13 @@ describe("cloud-client surface change option groups", () => {
 			});
 		}
 		const websiteBaseSha = "b".repeat(40);
-		await client.approveSessionAll(sessionId, undefined, { ...chosen, websiteBaseSha });
+		const websiteFollowing = ["13740000-0000-4000-8000-000000000009"];
+		await client.approveSessionAll(sessionId, undefined, { ...chosen, websiteBaseSha, websiteFollowing });
 		expect(rpc).toHaveBeenLastCalledWith("qorpera_review_surface_session", {
 			p_action: "approve_all",
 			p_session_id: sessionId,
 			p_choice_id: null,
-			p_review: { ...review, websiteBaseSha },
+			p_review: { ...review, websiteBaseSha, websiteFollowing },
 		});
 	});
 
