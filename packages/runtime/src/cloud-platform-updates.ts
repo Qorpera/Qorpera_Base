@@ -74,7 +74,7 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		kind: "capability",
 		date: "2026-11-15",
 		title: "Workers on Claude Code",
-		text: "When a member asks for Claude Code to do work, a worker can run on it: manage_worker with harness claude-code and access write hands the work to Claude Code, which works on your own machine and in the company's files with your rights there, on that member's own Claude sign-in, one at a time for that member, and reports back like any worker. A member without a Claude sign-in is refused at the dispatch, in words that say what to do; if their sign-in ends before the run, the worker comes back blocked.",
+		text: "When a member asks for Claude Code to do work, a worker can run on it: manage_worker with harness claude-code and access write hands the work to Claude Code, which works on your own machine and in the company's files with your rights there, on that member's own Claude sign-in and reports back like any worker. A member without a Claude sign-in is refused at the dispatch, in words that say what to do; if their sign-in ends before the run, the worker comes back blocked.",
 	},
 	{
 		id: "data-on-machines",
@@ -102,7 +102,7 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		kind: "behaviour",
 		date: "2026-11-16",
 		title: "Coding and design work goes to Claude Code first",
-		text: "A worker you dispatch with access write and no harness now runs on Claude Code by itself when the member who asked can use it (signed in to Claude, with Claude open in the company) and your machine runs for their work, one at a time for that member like any Claude Code worker; otherwise it runs on Codex, as before. If Claude Code cannot do it (their sign-in ended, their plan reached its limit, or it could not start), the same worker carries on on Codex. Name a harness only when a member asks for one: codex for GPT, claude-code for Claude Code.",
+		text: "A worker you dispatch with access write and no harness now runs on Claude Code by itself when the member who asked can use it (signed in to Claude, with Claude open in the company) and your machine runs for their work. Otherwise it runs on Codex. If Claude Code cannot do it (their sign-in ended, their plan reached its limit, or it could not start), the same worker carries on on Codex. Name a harness only when a member asks for one: codex for GPT, claude-code for Claude Code.",
 	},
 	{
 		id: "no-name-and-mail-handles",
@@ -228,7 +228,7 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		kind: "model",
 		date: "2026-11-21",
 		title: "Gemini 4 Neon in conversations",
-		text: "A member who adds a Gemini API key in Settings, AI subscriptions can pick Gemini 4 Neon in a conversation's Model menu (with Low, Medium, High and Extra high effort) or set it as their default for chats. Your attended conversation turns run directly on Gemini 4 Neon with your company files, machines, workers, apps, routines and search, while background workers, routines and coding sessions stay on Codex or Claude Code. Members can set a monthly USD spend cap; reaching it pauses Gemini turns and notifies them rather than switching logins.",
+		text: "A member who adds a Gemini API key in Settings, AI subscriptions can pick Gemini 4 Neon in a conversation's Model menu (with Low, Medium, High and Extra high effort) or set it as their default for chats. Your attended conversation turns run directly on Gemini 4 Neon with your company files, machines, workers, apps, routines and search, while background workers and routines stay on Codex or Claude Code. Members can set a monthly USD spend cap; reaching it pauses Gemini turns and notifies them rather than switching logins.",
 	},
 	{
 		id: "data-in-coding-sessions",
@@ -277,7 +277,7 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		kind: "behaviour",
 		date: "2026-11-22",
 		title: "Higher parallel worker limits per member",
-		text: "Operators can now raise the global or per-member Claude Code parallel worker limit up to 64 (the default stays unchanged until raised), and extra workers wait in the queue until a slot frees. Split work into as many independent parallel workers or coding sessions as the task benefits from rather than assuming a fixed cap of four; coding sessions automatically spread across additional machines when one is busy.",
+		text: "Members can set their Claude Code parallel limit between 1 and 64 in Settings. Extra workers wait in the queue until a slot frees. Split independent tasks across workers or coding sessions. Coding sessions automatically spread across additional machines when one is busy.",
 	},
 	{
 		id: "company-search-filters-and-counts",
@@ -714,55 +714,6 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		text: "Studio interfaces (Identity, Strategy, Product, and folder studios) and code-backed internal dashboards or custom tools now apply agent changes directly in place with no preview toggle or approval queue, replacing the right sidepanel with Back and Forward version buttons and a compact Running Agents window. When creating a live server analytics page or internal tool, pick kind dashboard or custom so it opens in this clean single-canvas view, keeping web, mobile, and desktop app kinds for full multi-track product apps.",
 	},
 	{
-		id: "parallel-claude-subagents-and-compare",
-		kind: "capability",
-		date: "2026-12-11",
-		title: "Higher parallel Claude cap, subagents, and track compare",
-		text: "Claude Code coding and worker runs now scale up to 16 parallel sessions by default (configurable from 1 to 64 in Settings under AI subscriptions) and use built-in Task subagents for parallel exploration and isolated subtasks while guarding final submission tools on the parent run. Founders can also select and combine multiple ready app tracks directly in the workbench and compare side-by-side exploration variants from the session drawer. Split large builds into independent tracks or parallel coding runs instead of serializing them one at a time.",
-	},
-	{
-		id: "closed-loop-surface-orchestration",
-		kind: "capability",
-		date: "2026-12-11",
-		title: "Closed-loop Surface wakes, live steering, and verification",
-		text: "Pass notifyOnReady and an optional reviewPolicy for automated checks or independent critique when starting a Surface session to wake automatically when a track or all exploration variants finish, with up to three verification retries before escalating failures. You can also inspect staged changes, checks, artifacts, and siblings directly, steer running or ready tracks in queue or interrupt mode, and cancel an active turn without discarding staged changes.",
-	},
-	{
-		id: "subagents-subworktrees-and-path-claims",
-		kind: "capability",
-		date: "2026-12-11",
-		title: "Parallel subagents, isolated sub-worktrees, and path claims",
-		text: "Agents can now spawn up to six parallel ephemeral subagents (scout, verifier, analyst, and disjoint editor roles up to nesting depth two) sharing the parent run's authority, and coding sessions can isolate parallel edits in sibling git worktrees before squash-merging back cleanly. When starting parallel Surface sessions, pass claimedPaths to flag overlapping scopes immediately and inject active sibling paths into each session's turn brief so parallel builders avoid collisions.",
-	},
-	{
-		id: "missions-dag-and-cross-surface-swarms",
-		kind: "capability",
-		date: "2026-12-11",
-		title: "Cross-Surface Missions, task DAGs, and shared blackboard",
-		text: "You can now orchestrate multi-Surface goals as Missions with task dependencies and claimed paths. Qorpera dispatches dependency-free tasks in parallel across Surfaces and automatically starts downstream tasks as upstream tracks become ready. Participating agents coordinate over each Mission's shared blackboard and contract folder, and you can hand off follow-up sessions across Surfaces directly. Founders review the Mission tree and approve all ready tracks together in Mission Control. Each merge waits for its dependencies. If a merge fails, check what landed before retrying.",
-	},
-	{
-		id: "institutional-memory-and-swarm-diagnostics",
-		kind: "behaviour",
-		date: "2026-12-11",
-		title: "Compounding lessons, cached reading, and swarm diagnostics",
-		text: "Company agents receive the company's latest reading. Surface sessions can use the company skills index, the Surface playbook, and active lessons from discards and repeated verification failures. Post reusable findings under the lesson topic on a Mission board to retain them for that Surface after shipping. Founders can dismiss lessons and inspect run counts, token usage, subagent adoption, and Surface reliability in Diagnostics.",
-	},
-	{
-		id: "scoped-worker-delegation",
-		kind: "capability",
-		date: "2026-12-12",
-		title: "Delegation on an assigned todo",
-		text: "For work that benefits from separate reports, set allowSubworkers to true when dispatching an in-house worker with the codex harness and write access. It can dispatch up to six workers on the same todo. A write-enabled child can delegate one level further. Reports return to you for review and stopping a worker stops its descendants.",
-	},
-	{
-		id: "gemini-coding-choice",
-		kind: "model",
-		date: "2026-12-12",
-		title: "Gemini for coding sessions",
-		text: "Members with an active Gemini key and a compatible executor can select Gemini for coding in Settings. Use the gemini harness for their coding sessions only when they have made that choice. Coding and its subagents share the member's Gemini spending limit. If access ends, ask the member to check their key and coding preference.",
-	},
-	{
 		id: "external-host-cloudflare-and-github-publish",
 		kind: "capability",
 		date: "2026-12-11",
@@ -775,6 +726,13 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		date: "2026-12-12",
 		title: "GPT-6.3 Astra is the new GPT default",
 		text: "Your agents, conversations and coding sessions now use GPT-6.3 Astra (gpt-6.3-astra) by default on OpenAI. Earlier Astra choices move to this model. Members can still choose GPT-6.2 Sol (gpt-6.2-sol) in a conversation or in Settings. Existing Sol choices stay in effect.",
+	},
+	{
+		id: "missions-dag-and-cross-surface-swarms",
+		kind: "capability",
+		date: "2026-12-12",
+		title: "Coordinate parallel work across surfaces",
+		text: "Use manage_mission to split a goal across surfaces. Set dependencies only where needed, claim files with claimedPaths, and share decisions on the mission board. Choose reviewPolicy and notifyOnReady for checks and a callback. Use separate worktrees for parallel edits by subagents. Enable allowSubworkers only for a Codex worker with write access on its assigned todo. Claude defaults to 16 parallel runs. Members can change the limit and opt into Gemini coding with a key and a compatible executor. A member approves the reviewed work in Mission Control. Merges run in order and stop on failure. Check what already landed before retrying. Save reusable lessons on the board.",
 	},
 ]);
 

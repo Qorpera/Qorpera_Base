@@ -31,6 +31,17 @@ import { CLOUD_ASK_MEMBER_INPUT_SCHEMA, cloudAskMemberInstructions } from "@qorp
 import { CloudVoiceChannel } from "@qorpera/runtime/cloud-voice-channel";
 import { cloudCoworkerMessageTool } from "@qorpera/runtime/cloud-wake-bus";
 import { cloudWorkerTools } from "@qorpera/runtime/cloud-worker-tools";
+import { cloudMissionTools } from "../../src/cloud-mission-tools.ts";
+import {
+	createArchiveSurfaceTool,
+	createCancelSurfaceSessionTurnTool,
+	createConfigureSurfaceRuntimeTool,
+	createCreateSurfaceTool,
+	createInspectSurfaceSessionTool,
+	createManageSurfaceAutomationTool,
+	createStartSurfaceSessionTool,
+	createSteerSurfaceSessionTool,
+} from "../../src/cloud-surface-tools.ts";
 import { nativeCompanyContextFixture } from "./native-company-context-fixture.ts";
 import { nativeToolAuthorityFixture } from "./native-tool-authority-fixture.ts";
 
@@ -137,6 +148,20 @@ export async function catalogs() {
 			folderWorkers: standIn(),
 		}),
 		...cloudCodeTools({ folder, identity }),
+		createCreateSurfaceTool(standIn()),
+		createArchiveSurfaceTool(binding, standIn()),
+		createStartSurfaceSessionTool(standIn()),
+		createSteerSurfaceSessionTool(standIn()),
+		createInspectSurfaceSessionTool(standIn()),
+		createCancelSurfaceSessionTurnTool(standIn()),
+		createConfigureSurfaceRuntimeTool({ port: standIn() }),
+		createManageSurfaceAutomationTool(identity.companyId, standIn()),
+		...cloudMissionTools({
+			binding,
+			companyId: identity.companyId,
+			control: standIn(),
+			agentId: identity.staffAgentId,
+		}),
 		{
 			name: "send_message",
 			source: "runtime",
@@ -170,7 +195,13 @@ export async function catalogs() {
 	];
 	const employee = staff.filter(
 		(tool) =>
-			!["crew_and_members", "offer_agents_to_member", "record_reflection", "update_reading"].includes(tool.name),
+			![
+				"crew_and_members",
+				"offer_agents_to_member",
+				"record_reflection",
+				"update_reading",
+				"archive_surface",
+			].includes(tool.name),
 	);
 	return { staff, employee, worker, all: [...staff, ...worker] };
 }
