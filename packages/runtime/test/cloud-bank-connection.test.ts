@@ -268,10 +268,16 @@ it("reads the Enable Banking application from the connectors credential, alone o
 	);
 	expect(config.enableBanking?.applicationId).toBe(applicationId);
 	const service = composeCloudConnectorService(config, [WEB], vi.fn<typeof fetch>());
-	expect(service.connectors).toEqual(["bank"]);
+	expect(service.connectors).toEqual(["cloudflare", "bank"]);
 	expect(service.oauth.available()).toEqual(["bank"]);
 	expect(service.bank).toBeInstanceOf(EnableBankingClient);
-	expect(service.adapters).toEqual([]);
+	expect(service.adapters.map((adapter) => `${adapter.connectorId}:${adapter.operationId}`).sort()).toEqual([
+		"cloudflare:list_dns_records",
+		"cloudflare:list_zones",
+		"cloudflare:purge_cache",
+		"cloudflare:upsert_dns_record",
+		"cloudflare:zone_analytics",
+	]);
 	for (const enableBanking of [
 		{ applicationId: "not-an-id", privateKeyPem },
 		{ applicationId, privateKeyPem: "-----BEGIN PRIVATE KEY-----\nnope\n-----END PRIVATE KEY-----\n" },

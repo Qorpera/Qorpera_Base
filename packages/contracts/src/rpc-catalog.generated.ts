@@ -11,8 +11,8 @@ export interface RpcCatalogEntry {
 export const RPC_CATALOG_META = {
 	migrationCount: 997,
 	lastMigration: "20260930971000_remove_friends_leaderboard.sql",
-	migrationsSha256: "e72e98faadcc3c119c63724c392c393566626357c171b27870c36c021c8e4667",
-	rpcCount: 3102,
+	migrationsSha256: "5e1b3ba4441b8c019a85995285935c82e74c783cb8bd265d4b557ccdabb2dc92",
+	rpcCount: 3105,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -2209,6 +2209,7 @@ export const RPC_CATALOG = {
 	qorpera_publish_company_logo: { overloads: [{ r: ["p_profile_id","p_object_name"], o: [] }], roles: ["authenticated","service_role"] },
 	qorpera_publish_company_path: { overloads: [{ r: ["p_actor","p_binding","p_plan","p_expected_head","p_tree_sha256","p_receipt_id","p_proposal_id"], o: [] }], roles: [] },
 	qorpera_publish_node_update: { overloads: [{ r: ["p_release_text","p_signature","p_company_ids","p_evidence_sha256"], o: [] }], roles: [] },
+	qorpera_publish_reviewed_surface: { overloads: [{ r: ["p_surface_id","p_review"], o: [] }], roles: ["authenticated"] },
 	qorpera_publish_surface: { overloads: [{ r: ["p_surface_id"], o: [] }], roles: ["authenticated","service_role"] },
 	qorpera_purge_company: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: [] },
 	qorpera_purge_event_deliveries: { overloads: [{ r: [], o: ["p_limit"] }], roles: ["service_role"] },
@@ -2429,6 +2430,7 @@ export const RPC_CATALOG = {
 	qorpera_review_rule_view: { overloads: [{ r: ["p_rule"], o: [] }], roles: [] },
 	qorpera_review_rules_assert_room: { overloads: [{ r: ["p_profile_id","p_scope","p_member_user_id"], o: [] }], roles: [] },
 	qorpera_review_rules_for: { overloads: [{ r: ["p_profile_id","p_member_user_id"], o: [] }], roles: [] },
+	qorpera_review_surface_session: { overloads: [{ r: ["p_session_id","p_action","p_choice_id","p_review"], o: [] }], roles: ["authenticated"] },
 	qorpera_revoke_app_secret_grant: { overloads: [{ r: ["p_profile_id","p_grant_id"], o: [] }], roles: ["authenticated"] },
 	qorpera_revoke_app_secret_grants_on_membership_change: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_revoke_browser_membership: { overloads: [{ r: [], o: [] }], roles: [] },
@@ -2963,6 +2965,7 @@ export const RPC_CATALOG = {
 	qorpera_surface_preview_slot_host: { overloads: [{ r: ["p_slug","p_slot"], o: [] }], roles: [] },
 	qorpera_surface_preview_turn_context: { overloads: [{ r: ["p_surface","p_base_change_ids"], o: [] }], roles: [] },
 	qorpera_surface_publish_asks_member_left: { overloads: [{ r: [], o: [] }], roles: [] },
+	qorpera_surface_publish_snapshot: { overloads: [{ r: ["s"], o: [] }], roles: [] },
 	qorpera_surface_reconciliation_json: { overloads: [{ r: ["p_rec"], o: [] }], roles: [] },
 	qorpera_surface_reconciliation_key: { overloads: [{ r: ["p_surface","p_change_ids"], o: [] }], roles: [] },
 	qorpera_surface_reconciliation_omitted_bases: { overloads: [{ r: ["p_surface_id","p_selected_ids"], o: [] }], roles: [] },

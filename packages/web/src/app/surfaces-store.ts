@@ -5370,7 +5370,10 @@ export class SurfacesStore {
 		return outcome;
 	}
 
-	async approveAll(sessionId: string, options: { readonly offerUndo?: boolean } = {}): Promise<boolean> {
+	async approveAll(
+		sessionId: string,
+		options: { readonly offerUndo?: boolean; readonly review?: SurfaceSession } = {},
+	): Promise<boolean> {
 		const offerUndo = options.offerUndo !== false;
 		const before = this.session(sessionId);
 		const found = this.#sessionAt(sessionId);
@@ -5397,7 +5400,11 @@ export class SurfacesStore {
 			}
 			return true;
 		}
-		const updated = await this.#run(`session:${sessionId}`, (client) => client.approveSessionAll(sessionId));
+		const updated = await this.#run(`session:${sessionId}`, (client) =>
+			options.review
+				? client.approveSessionAll(sessionId, undefined, options.review)
+				: client.approveSessionAll(sessionId),
+		);
 		if (!updated) return false;
 		const merged = updated.changes
 			.filter(
@@ -5754,7 +5761,11 @@ export class SurfacesStore {
 		return true;
 	}
 
-	async chooseVariant(exploration: SurfaceExplorationSet, sessionId: string): Promise<boolean> {
+	async chooseVariant(
+		exploration: SurfaceExplorationSet,
+		sessionId: string,
+		review?: SurfaceSession,
+	): Promise<boolean> {
 		const focusChosen = (state: SurfacesState): Partial<SurfacesState> => ({
 			mode: state.mode === "compare" ? "preview" : state.mode,
 			...(state.insteadOf?.explorationId === exploration.id ? { insteadOf: undefined } : {}),
@@ -5800,7 +5811,9 @@ export class SurfacesStore {
 			return true;
 		}
 		const chosen = await this.#run(`exploration:${exploration.id}`, (client) =>
-			client.chooseExploration(exploration.id, sessionId),
+			review
+				? client.chooseExploration(exploration.id, sessionId, undefined, review)
+				: client.chooseExploration(exploration.id, sessionId),
 		);
 		if (!chosen) return false;
 		this.store.set(focusChosen);
@@ -6023,7 +6036,7 @@ export class SurfacesStore {
 		await this.#syncPreview(surfaceId);
 	}
 
-	async chooseOption(sessionId: string, changeId: string): Promise<boolean> {
+	async chooseOption(sessionId: string, changeId: string, review?: SurfaceSession): Promise<boolean> {
 		const found = this.#sessionAt(sessionId);
 		if (!found) return false;
 		const target = found.session.changes.find((item) => item.id === changeId);
@@ -6083,7 +6096,11 @@ export class SurfacesStore {
 				)
 				.map((change) => change.id),
 		);
-		const updated = await this.#run(busyKey, (client) => client.chooseSurfaceChangeOption(changeId));
+		const updated = await this.#run(busyKey, (client) =>
+			review
+				? client.chooseSurfaceChangeOption(changeId, undefined, review)
+				: client.chooseSurfaceChangeOption(changeId),
+		);
 		if (!updated) return false;
 		const hasDependents =
 			droppedIds.size > 0 &&
@@ -7114,6 +7131,7 @@ export class SurfacesStore {
 			surface.publishTarget,
 			surface.externalHostUrl,
 			surface.repositoryKey,
+			surface.repositorySubpath,
 			surface.defaultBranch,
 			surface.liveHeadSha,
 			surface.unpublishedChangeCount,
@@ -7164,6 +7182,7 @@ export class SurfacesStore {
 		const changed = t("The layers or publishing settings changed. Review them and try again.");
 		const sameTarget = (current: SurfaceSummary) =>
 			current.repositoryKey === surface.repositoryKey &&
+			current.repositorySubpath === surface.repositorySubpath &&
 			current.defaultBranch === surface.defaultBranch &&
 			current.externalHostUrl === surface.externalHostUrl &&
 			(current.publishTarget ?? "qorpera_edge") === target;
@@ -7190,7 +7209,9 @@ export class SurfacesStore {
 			const current = this.state.surfaces.find((item) => item.id === surfaceId);
 			const active = this.layerSelection(surfaceId).find((item) => item.id === layer.id);
 			if (!current || current.autoPublish || !sameTarget(current) || !deepEqual(active, layer)) return fail(changed);
-			if (!(await this.approveAll(layer.id, { offerUndo: false }))) return fail(this.state.error);
+			const review = this.session(layer.id);
+			if (!review || !isLayerReady(review)) return fail(changed);
+			if (!(await this.approveAll(layer.id, { offerUndo: false, review }))) return fail(this.state.error);
 		}
 		const changeStatus = () => {
 			const statuses: SurfaceChangeUnit["status"][] = [];
@@ -7217,6 +7238,7 @@ export class SurfacesStore {
 		);
 		const before = review.surface;
 		if (
+			before.publishStatus === "publishing" ||
 			merged.size !== confirmed.length ||
 			confirmed.some(({ id, headSha, parentSha }) => {
 				const landed = merged.get(id);
@@ -7230,11 +7252,9 @@ export class SurfacesStore {
 		)
 			return fail(changed);
 		put("ship");
-		if (before.publishStatus !== "publishing") {
-			if (before.unpublishedChangeCount === 0 && !before.hasUnpublishedChanges)
-				return fail(before.lastPublishError ?? changed);
-			if (!(await this.publish(surfaceId, { quiet: true }))) return fail(this.state.error);
-		}
+		if (before.unpublishedChangeCount === 0 && !before.hasUnpublishedChanges)
+			return fail(before.lastPublishError ?? changed);
+		if (!(await this.publish(surfaceId, { quiet: true, review: before }))) return fail(this.state.error);
 		const shipped = await this.#waitForSurface(
 			surfaceId,
 			() => this.state.surfaces.find((item) => item.id === surfaceId)?.publishStatus !== "publishing",
@@ -7310,7 +7330,9 @@ export class SurfacesStore {
 		return updated;
 	}
 
-	async publish(surfaceId: string, options: QuietCall = {}): Promise<boolean> {
+	async publish(surfaceId: string, options: QuietCall & { readonly review?: SurfaceSummary } = {}): Promise<boolean> {
+		const target = this.state.surfaces.find((item) => item.id === surfaceId)?.publishTarget;
+		if (!options.review && (this.state.layered[surfaceId] || (target && target !== "qorpera_edge"))) return false;
 		const pendingIds = unpublishedChanges(this.state, surfaceId).map((entry) => entry.change.id);
 		const markPublished = () => {
 			if (!pendingIds.length) return;
@@ -7329,7 +7351,10 @@ export class SurfacesStore {
 		}
 		const surface = await this.#run(
 			`publish:${surfaceId}`,
-			(client) => client.publishSurface(surfaceId),
+			(client) =>
+				options.review
+					? client.publishSurface(surfaceId, undefined, options.review)
+					: client.publishSurface(surfaceId),
 			options.quiet,
 		);
 		if (!surface) return false;

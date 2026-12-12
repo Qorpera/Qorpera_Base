@@ -493,8 +493,8 @@ export class LayerProposalPicker {
 			if (action === "choose" && version) {
 				success =
 					source.kind === "exploration"
-						? await store.chooseVariant(source.exploration, version.session.id)
-						: await store.chooseOption(version.session.id, version.id);
+						? await store.chooseVariant(source.exploration, version.session.id, version.session)
+						: await store.chooseOption(version.session.id, version.id, version.session);
 			} else if (action === "send" && version) {
 				const body = version.change ? `Re: [${version.title}]\n${text}` : text;
 				success = await store.reply(version.session.id, body, [], version.change?.id, false);

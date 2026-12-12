@@ -232,6 +232,9 @@ where p.pronamespace = 'public'::regnamespace
 		'public.qorpera_ship_surface_track(uuid,boolean)'::regprocedure,
 		'public.qorpera_combine_surface_tracks(uuid,uuid[],boolean)'::regprocedure,
 		'public.qorpera_reply_surface_session(uuid,text,boolean,uuid)'::regprocedure,
+		'public.qorpera_revoke_company_connector_secrets(uuid)'::regprocedure,
+		'public.qorpera_publish_surface(uuid)'::regprocedure,
+		'public.qorpera_surface_complete_merge(uuid,text,text,text,uuid,text[],text,jsonb,uuid)'::regprocedure,
 		'public.qorpera_surface_trigger_runtime_refresh(uuid,uuid)'::regprocedure,
 		'public.qorpera_set_company_site_public(uuid,boolean)'::regprocedure,
 		'public.qorpera_authorize_github_sync_credential(uuid,text,uuid,uuid,text,jsonb)'::regprocedure,
@@ -355,6 +358,163 @@ select pg_temp.ehcp_patch(
 );
 
 select pg_temp.ehcp_patch(
+	'public.qorpera_revoke_company_connector_secrets(uuid)'::regprocedure,
+	array[
+		$old$and connector_id in ('gmail', 'google_drive', 'github', 'bank')
+	order by id$old$,
+		$new$and connector_id in ('gmail', 'google_drive', 'github', 'bank', 'cloudflare')
+	order by id$new$,
+		$old$and connector_id in ('gmail', 'google_drive', 'github', 'bank')
+		returning id$old$,
+		$new$and connector_id in ('gmail', 'google_drive', 'github', 'bank', 'cloudflare')
+		returning id$new$
+	]
+);
+
+create function public.qorpera_review_surface_session(
+	p_session_id uuid, p_action text, p_choice_id uuid, p_review jsonb
+)
+returns jsonb language plpgsql volatile security definer set search_path = '' set lock_timeout = '3s' as $$
+declare
+	v_session public.qorpera_surface_sessions%rowtype;
+	v_surface public.qorpera_surfaces%rowtype;
+	v_changes jsonb;
+begin
+	if auth.role() is distinct from 'authenticated' or auth.uid() is null then
+		raise exception 'Membership required' using errcode = '42501';
+	end if;
+	select * into strict v_session from public.qorpera_surface_sessions where id = p_session_id;
+	perform public.qorpera_assert_surface_member(v_session.profile_id, true);
+	if p_action = 'choose_exploration' then
+		perform 1 from public.qorpera_surface_explorations
+		where id = p_choice_id and surface_id = v_session.surface_id and status = 'open' for update;
+		if not found or p_choice_id is distinct from v_session.exploration_id then
+			raise exception 'Exploration is no longer open' using errcode = '55000';
+		end if;
+		perform 1 from public.qorpera_surface_sessions where exploration_id = p_choice_id order by id for update;
+	end if;
+	select * into strict v_session from public.qorpera_surface_sessions where id = p_session_id for update;
+	select * into strict v_surface from public.qorpera_surfaces where id = v_session.surface_id for update;
+	perform 1 from public.qorpera_surface_changes where session_id = p_session_id order by seq, id for update;
+	select jsonb_object_agg(c.id, jsonb_build_array(c.parent_sha, c.head_sha, c.status, c.option_group_key))
+	into v_changes from public.qorpera_surface_changes c
+	where c.session_id = p_session_id and c.status in ('staged', 'merging', 'conflicted');
+	if v_surface.status <> 'active' or v_session.state not in ('ready', 'completed') or v_session.question is not null
+		or v_changes is null
+		or p_review is distinct from jsonb_build_object('branchHeadSha', v_session.branch_head_sha, 'changes', v_changes)
+		or exists (
+			select 1 from public.qorpera_surface_changes c
+			where c.session_id = p_session_id and c.status in ('merging', 'conflicted')
+				and (p_action <> 'choose_option' or c.id = p_choice_id or c.option_group_key is null)
+		) then
+		raise exception 'The versions changed. Check the preview and try again.' using errcode = '55000';
+	end if;
+	if p_action = 'choose_exploration' then
+		return public.qorpera_choose_exploration(p_choice_id, p_session_id);
+	elsif p_action = 'choose_option' then
+		if not exists (select 1 from public.qorpera_surface_changes
+			where session_id = p_session_id and id = p_choice_id and option_group_key is not null and status = 'staged') then
+			raise exception 'Option is no longer open' using errcode = '55000';
+		end if;
+		return public.qorpera_choose_surface_change_option(p_choice_id);
+	elsif p_action = 'approve_all' and p_choice_id is null and not v_surface.auto_publish then
+		return public.qorpera_approve_session_all(p_session_id);
+	end if;
+	raise exception 'Invalid review action or publishing settings changed' using errcode = '55000';
+end $$;
+
+revoke all on function public.qorpera_review_surface_session(uuid,text,uuid,jsonb)
+	from public, anon, authenticated, service_role, qorpera_secret_broker, qorpera_site_relay;
+grant execute on function public.qorpera_review_surface_session(uuid,text,uuid,jsonb) to authenticated;
+
+create function public.qorpera_surface_publish_snapshot(s public.qorpera_surfaces)
+returns jsonb language sql stable set search_path = '' as $$
+	select jsonb_build_object(
+		'liveHeadSha', s.live_head_sha, 'repositoryKey', s.repository_key, 'repositorySubpath', s.repository_subpath,
+		'defaultBranch', s.default_branch, 'publishTarget', s.publish_target, 'externalHostUrl', s.external_host_url
+	)
+$$;
+revoke all on function public.qorpera_surface_publish_snapshot(public.qorpera_surfaces)
+	from public, anon, authenticated, service_role, qorpera_secret_broker, qorpera_site_relay;
+
+create function public.qorpera_publish_reviewed_surface(p_surface_id uuid, p_review jsonb)
+returns jsonb language plpgsql volatile security definer set search_path = '' set lock_timeout = '3s' as $$
+declare
+	v_surface public.qorpera_surfaces%rowtype;
+	v_user uuid;
+	v_repository text;
+begin
+	if auth.role() is distinct from 'authenticated' or auth.uid() is null then
+		raise exception 'Membership required' using errcode = '42501';
+	end if;
+	select * into strict v_surface from public.qorpera_surfaces where id = p_surface_id for update;
+	v_user := public.qorpera_assert_surface_member(v_surface.profile_id, true);
+	if v_surface.status <> 'active' or v_surface.publish_status = 'publishing'
+		or p_review is distinct from public.qorpera_surface_publish_snapshot(v_surface)
+		or exists (
+			select 1 from public.qorpera_surface_jobs
+			where surface_id = p_surface_id and status in ('queued', 'running')
+				and kind in ('land_change', 'undo_change', 'restore_history', 'publish_surface')
+		) then
+		raise exception 'The layers or publishing settings changed. Review them and try again.' using errcode = '55000';
+	end if;
+	if v_surface.source_kind <> 'code_repo' or v_surface.repository_key is null then
+		return public.qorpera_publish_surface(p_surface_id);
+	end if;
+	if v_surface.live_head_sha is null or v_surface.live_head_sha !~ '^[a-f0-9]{40}$' then
+		raise exception 'The website has no reviewed commit to publish' using errcode = '55000';
+	end if;
+	if v_surface.publish_target <> 'qorpera_edge' then
+		select nullif(btrim(r.imported_from ->> 'repository'), '') into v_repository
+		from public.qorpera_code_repositories r
+		where r.profile_id = v_surface.profile_id
+			and lower(r.owner || '/' || r.name) = lower(v_surface.repository_key)
+			and r.imported_from ->> 'kind' = 'github' for share;
+		if v_repository is null or v_surface.external_host_url is null then
+			raise exception 'GitHub publishing is unavailable' using errcode = '55000';
+		end if;
+	end if;
+	if v_surface.site_id is null then perform public.qorpera_surface_ensure_site(p_surface_id); end if;
+	update public.qorpera_surfaces
+	set publish_status = 'publishing', last_publish_error = null, last_publish_pr_number = null, updated_at = clock_timestamp()
+	where id = p_surface_id returning * into v_surface;
+	insert into public.qorpera_surface_jobs(profile_id, surface_id, kind, payload, requested_by_user_id)
+	values (v_surface.profile_id, p_surface_id, 'publish_surface', jsonb_build_object(
+		'repositoryKey', v_surface.repository_key, 'review', p_review, 'reviewedRepository', v_repository
+	), v_user);
+	return public.qorpera_surface_summary_json(v_surface);
+end $$;
+
+revoke all on function public.qorpera_publish_reviewed_surface(uuid,jsonb)
+	from public, anon, authenticated, service_role, qorpera_secret_broker, qorpera_site_relay;
+grant execute on function public.qorpera_publish_reviewed_surface(uuid,jsonb) to authenticated;
+
+select pg_temp.ehcp_patch(
+	'public.qorpera_publish_surface(uuid)'::regprocedure,
+	array[
+		$old$	if v_surface.source_kind = 'code_repo' and v_surface.repository_key is not null then$old$,
+		$new$	if v_surface.publish_target <> 'qorpera_edge' or exists (
+		select 1 from public.qorpera_surface_jobs
+		where surface_id = p_surface_id and kind = 'publish_surface' and status in ('queued', 'running') and payload ? 'review'
+	) then
+		raise exception 'Review the website and its publishing target before publishing' using errcode = '55000';
+	end if;
+	if v_surface.source_kind = 'code_repo' and v_surface.repository_key is not null then$new$
+	]
+);
+
+do $$
+declare
+	v_def text := pg_get_functiondef('public.qorpera_surface_complete_merge(uuid,text,text,text,uuid,text[],text,jsonb,uuid)'::regprocedure);
+	v_anchor text := 'where id = v_queued_publish_id;';
+begin
+	if (length(v_def) - length(replace(v_def, v_anchor, ''))) / length(v_anchor) <> 2 then
+		raise exception 'Expected two surface merge publish updates';
+	end if;
+	execute replace(v_def, v_anchor, 'where id = v_queued_publish_id and not (payload ? ''review'');');
+end $$;
+
+select pg_temp.ehcp_patch(
 	'public.qorpera_authorize_github_sync_credential(uuid,text,uuid,uuid,text,jsonb)'::regprocedure,
 	array[
 		$old$	if v_request.id is null or v_request.kind <> 'github_sync' or v_request.profile_id <> v_authority.profile_id then$old$,
@@ -370,7 +530,9 @@ select pg_temp.ehcp_patch(
 			and lower(r.owner || '/' || r.name) = lower(s.repository_key)
 		where j.id = p_request_id and j.profile_id = v_authority.profile_id
 			and j.kind = 'publish_surface' and j.status = 'running'
-			and j.payload ->> 'pinnedHeadSha' is null and j.payload ->> 'liveHeadSha' is not null
+			and j.payload ->> 'pinnedHeadSha' is null and j.payload ->> 'liveHeadSha' = s.live_head_sha
+			and j.payload -> 'review' = public.qorpera_surface_publish_snapshot(s)
+			and j.payload ->> 'reviewedRepository' = r.imported_from ->> 'repository'
 			and j.lease_token = p_lease_token and j.lease_expires_at > clock_timestamp()
 			and s.status = 'active' and s.source_kind = 'code_repo'
 			and s.publish_target in ('github_pr', 'github_push') and s.external_host_url is not null
@@ -437,6 +599,68 @@ select pg_temp.ehcp_patch(
 select pg_temp.ehcp_patch(
 	'public.qorpera_surface_claim_pending_jobs_for_lane(integer,text)'::regprocedure,
 	array[
+		$old$		select j.id, surf.live_head_sha
+		from candidate_publishes cp$old$,
+		$new$		select j.id, surf.live_head_sha,
+			case when j.payload ? 'review' then
+				(j.payload -> 'review') is not distinct from public.qorpera_surface_publish_snapshot(surf)
+				and surf.status = 'active' and j.payload ->> 'pinnedHeadSha' is null
+				and (surf.publish_target = 'qorpera_edge' or exists (
+					select 1 from public.qorpera_code_repositories r
+					where r.profile_id = surf.profile_id
+						and lower(r.owner || '/' || r.name) = lower(surf.repository_key)
+						and r.imported_from ->> 'kind' = 'github'
+						and r.imported_from ->> 'repository' = j.payload ->> 'reviewedRepository'
+				))
+			else surf.publish_target = 'qorpera_edge' end as verified
+		from candidate_publishes cp$new$,
+		$old$		for update of j, surf skip locked
+	),
+	claimed as (
+		update public.qorpera_surface_jobs j
+		set
+			status = 'running',
+			attempts = j.attempts + 1,
+			lease_expires_at = v_lease,
+			lease_token = extensions.gen_random_uuid(),
+			payload = (coalesce(j.payload, '{}'::jsonb) - 'liveHeadSha' - 'requestedHeadSha')$old$,
+		$new$		for update of j, surf skip locked
+	),
+	stale as (
+		update public.qorpera_surface_jobs j
+		set status = 'failed', completed_at = v_now, updated_at = v_now,
+			error_detail = 'The layers or publishing settings changed. Review them and try again.'
+		from picked where j.id = picked.id and picked.verified is not true
+		returning j.surface_id, j.id, j.error_detail
+	),
+	stopped as (
+		update public.qorpera_surfaces s
+		set publish_status = case when exists (
+				select 1 from public.qorpera_surface_jobs pending
+				where pending.surface_id = s.id and pending.id <> stale.id and pending.kind = 'publish_surface'
+					and pending.status in ('queued', 'running')
+			) then 'publishing' else 'failed' end,
+			last_publish_error = stale.error_detail, updated_at = v_now
+		from stale where s.id = stale.surface_id
+	),
+	claimed as (
+		update public.qorpera_surface_jobs j
+		set
+			status = 'running',
+			attempts = j.attempts + 1,
+			lease_expires_at = v_lease,
+			lease_token = extensions.gen_random_uuid(),
+			payload = (coalesce(j.payload, '{}'::jsonb) - 'liveHeadSha' - 'requestedHeadSha')$new$,
+		$old$					'claimedAt', v_now
+				),
+			updated_at = v_now
+		from picked
+		where j.id = picked.id$old$,
+		$new$					'claimedAt', v_now
+				),
+			updated_at = v_now
+		from picked
+		where j.id = picked.id and picked.verified$new$,
 		$old$				'siteId', surf.site_id,
 				'liveHeadSha', coalesce(nullif(j.payload ->> 'pinnedHeadSha', ''), surf.live_head_sha),
 				'payload', j.payload$old$,
@@ -554,7 +778,7 @@ begin
 	if exists (
 		select 1 from public.qorpera_surface_jobs j
 		where j.surface_id = v_surface.id and j.status in ('queued', 'running')
-			and j.kind in ('land_change', 'undo_change', 'publish_surface')
+			and j.kind in ('land_change', 'undo_change', 'restore_history', 'publish_surface')
 	) then
 		raise exception 'Wait for pending merge or publish jobs to finish before changing hosting' using errcode = '55000';
 	end if;
@@ -598,7 +822,10 @@ begin
 				or proname in (
 					'qorpera_add_company_site_domain',
 					'qorpera_set_company_site_access',
-					'qorpera_set_surface_external_host'
+					'qorpera_set_surface_external_host',
+					'qorpera_review_surface_session',
+					'qorpera_publish_reviewed_surface',
+					'qorpera_surface_publish_snapshot'
 				)
 			)
 	loop

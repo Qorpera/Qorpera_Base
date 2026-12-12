@@ -2149,7 +2149,7 @@ export class SurfaceView {
 	}
 
 	#publishWhileNotLive(surface: SurfaceSummary): void {
-		if (this.#host.canWrite?.() !== true) return;
+		if (this.#host.canWrite?.() !== true || (surface.publishTarget ?? "qorpera_edge") !== "qorpera_edge") return;
 		const store = this.#host.store;
 		if (!surface.autoPublish && !this.#autoPublishAsked.has(surface.id)) {
 			this.#autoPublishAsked.add(surface.id);
@@ -2802,7 +2802,7 @@ export class SurfaceView {
 	}
 
 	#drawToast(): void {
-		const undo = this.#host.store.state.undo;
+		const undo = this.surface && !this.#isLayered(this.surface) ? this.#host.store.state.undo : undefined;
 		const key = undo ? `${undo.id}:${undo.pending ? "p" : "r"}:${this.#sitePublic}` : "";
 		if (key === this.#toastShown) return;
 		this.#toastShown = key;
@@ -3048,14 +3048,14 @@ export class SurfaceView {
 				this.#drawChrome(surface);
 				return;
 			case "ask-yes":
-				void store.publish(surface.id);
+				if (!this.#isLayered(surface)) void store.publish(surface.id);
 				return;
 			case "ask-no":
 				void store.declinePublishAsk(surface.id);
 				return;
 			case "publish":
 			case "open-publish":
-				openPublishSheet(store, surface);
+				if (!this.#isLayered(surface)) openPublishSheet(store, surface);
 				return;
 			case "publish-menu": {
 				const box = target.getBoundingClientRect();

@@ -1,6 +1,7 @@
 import {
 	type CompanyCodeRepositorySummary,
 	type CrossSurfaceHandoffRequest,
+	OPEN_SURFACE_CHANGE_STATUSES,
 	type PointToChangeTarget,
 	parseCompanyCodeRepositorySummary,
 	parsePointToChangeTarget,
@@ -461,7 +462,38 @@ export class CloudSurfacesClient {
 		return parseSurfaceSession(data, "session");
 	}
 
-	async approveSessionAll(sessionId: string, signal?: AbortSignal): Promise<SurfaceSession> {
+	async #applyReview(
+		session: SurfaceSession,
+		action: "approve_all" | "choose_option" | "choose_exploration",
+		choiceId: string | null,
+		signal?: AbortSignal,
+	): Promise<SurfaceSession> {
+		const changes = Object.fromEntries(
+			session.changes
+				.filter((change) => OPEN_SURFACE_CHANGE_STATUSES.has(change.status))
+				.map(({ id, parentSha, headSha, status, optionGroupKey }) => [
+					id,
+					[parentSha, headSha, status, optionGroupKey ?? null],
+				]),
+		);
+		const data = await this.#rpc(
+			"qorpera_review_surface_session",
+			{
+				p_session_id: session.id,
+				p_action: action,
+				p_choice_id: choiceId,
+				p_review: { branchHeadSha: session.branchHeadSha ?? null, changes },
+			},
+			signal,
+		);
+		return parseSurfaceSession(data, "session");
+	}
+
+	async approveSessionAll(sessionId: string, signal?: AbortSignal, review?: SurfaceSession): Promise<SurfaceSession> {
+		if (review) {
+			if (review.id !== sessionId) throw new Error("Review does not match the session");
+			return this.#applyReview(review, "approve_all", null, signal);
+		}
 		const data = await this.#rpc("qorpera_approve_session_all", { p_session_id: sessionId }, signal);
 		return parseSurfaceSession(data, "session");
 	}
@@ -471,7 +503,12 @@ export class CloudSurfacesClient {
 		return parseSurfaceSession(data, "session");
 	}
 
-	async chooseSurfaceChangeOption(changeId: string, signal?: AbortSignal): Promise<SurfaceSession> {
+	async chooseSurfaceChangeOption(
+		changeId: string,
+		signal?: AbortSignal,
+		review?: SurfaceSession,
+	): Promise<SurfaceSession> {
+		if (review) return this.#applyReview(review, "choose_option", changeId, signal);
 		const data = await this.#rpc("qorpera_choose_surface_change_option", { p_change_id: changeId }, signal);
 		return parseSurfaceSession(data, "session");
 	}
@@ -502,7 +539,16 @@ export class CloudSurfacesClient {
 		return parseSurfaceSession(data, "session");
 	}
 
-	async chooseExploration(explorationId: string, sessionId: string, signal?: AbortSignal): Promise<SurfaceSession> {
+	async chooseExploration(
+		explorationId: string,
+		sessionId: string,
+		signal?: AbortSignal,
+		review?: SurfaceSession,
+	): Promise<SurfaceSession> {
+		if (review) {
+			if (review.id !== sessionId) throw new Error("Review does not match the session");
+			return this.#applyReview(review, "choose_exploration", explorationId, signal);
+		}
 		const data = await this.#rpc(
 			"qorpera_choose_exploration",
 			{
@@ -674,7 +720,26 @@ export class CloudSurfacesClient {
 		return parseSurfaceSession(data, "session");
 	}
 
-	async publishSurface(surfaceId: string, signal?: AbortSignal): Promise<SurfaceSummary> {
+	async publishSurface(surfaceId: string, signal?: AbortSignal, review?: SurfaceSummary): Promise<SurfaceSummary> {
+		if (review) {
+			if (review.id !== surfaceId) throw new Error("Review does not match the surface");
+			const data = await this.#rpc(
+				"qorpera_publish_reviewed_surface",
+				{
+					p_surface_id: surfaceId,
+					p_review: {
+						liveHeadSha: review.liveHeadSha ?? null,
+						repositoryKey: review.repositoryKey,
+						repositorySubpath: review.repositorySubpath ?? null,
+						defaultBranch: review.defaultBranch ?? null,
+						publishTarget: review.publishTarget ?? "qorpera_edge",
+						externalHostUrl: review.externalHostUrl ?? null,
+					},
+				},
+				signal,
+			);
+			return parseSurfaceSummary(data, "surface");
+		}
 		const data = await this.#rpc("qorpera_publish_surface", { p_surface_id: surfaceId }, signal);
 		return parseSurfaceSummary(data, "surface");
 	}

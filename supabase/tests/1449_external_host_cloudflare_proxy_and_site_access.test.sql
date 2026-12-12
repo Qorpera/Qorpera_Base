@@ -31,6 +31,11 @@ declare
 	v_role text;
 	v_res jsonb;
 	v_hosting jsonb;
+	v_review jsonb;
+	v_revision jsonb;
+	v_stale uuid;
+	v_option uuid;
+	v_cf_secret uuid := extensions.gen_random_uuid();
 	v_snap jsonb;
 	v_job_id uuid;
 	v_claimed jsonb;
@@ -54,6 +59,12 @@ begin
 		perform pg_temp.ehcp_assert(
 			has_function_privilege(v_role, 'public.qorpera_set_company_site_access(uuid,text,text,text)', 'EXECUTE') = (v_role = 'authenticated'),
 			'qorpera_set_company_site_access execute privilege mismatch for ' || v_role
+		);
+		perform pg_temp.ehcp_assert(
+			has_function_privilege(v_role, 'public.qorpera_publish_reviewed_surface(uuid,jsonb)', 'EXECUTE') = (v_role = 'authenticated')
+			and has_function_privilege(v_role, 'public.qorpera_review_surface_session(uuid,text,uuid,jsonb)', 'EXECUTE') = (v_role = 'authenticated')
+			and not has_function_privilege(v_role, 'public.qorpera_surface_publish_snapshot(public.qorpera_surfaces)', 'EXECUTE'),
+			'review execute privilege mismatch for ' || v_role
 		);
 	end loop;
 
@@ -261,9 +272,55 @@ begin
 	reset role;
 
 	update public.qorpera_surfaces set live_head_sha = repeat('a', 40) where id = v_surface_id;
-	perform pg_temp.ehcp_as(v_owner);
+	v_review := jsonb_build_object(
+		'liveHeadSha', repeat('a', 40), 'repositoryKey', 'company/qorpera-website', 'repositorySubpath', null,
+		'defaultBranch', 'main', 'publishTarget', 'github_pr', 'externalHostUrl', 'https://fjordfield.dk'
+	);
+	perform pg_temp.ehcp_as(v_viewer);
 	set local role authenticated;
-	perform public.qorpera_publish_surface(v_surface_id);
+	begin
+		perform public.qorpera_publish_reviewed_surface(v_surface_id, v_review);
+		raise exception 'Viewers must not queue a reviewed publish';
+	exception when insufficient_privilege then null;
+	end;
+	perform pg_temp.ehcp_as(v_owner);
+	begin
+		perform public.qorpera_publish_surface(v_surface_id);
+		raise exception 'GitHub publishing must not use a legacy request without review';
+	exception when sqlstate '55000' then null;
+	end;
+	begin
+		perform public.qorpera_publish_reviewed_surface(v_surface_id, v_review || '{"publishTarget":"github_push"}');
+		raise exception 'A changed destination must invalidate confirmation';
+	exception when sqlstate '55000' then null;
+	end;
+	begin
+		perform public.qorpera_publish_reviewed_surface(v_surface_id, v_review || jsonb_build_object('liveHeadSha', repeat('f', 40)));
+		raise exception 'A changed commit must invalidate confirmation';
+	exception when sqlstate '55000' then null;
+	end;
+	perform public.qorpera_publish_reviewed_surface(v_surface_id, v_review);
+	reset role;
+	select id into strict v_stale from public.qorpera_surface_jobs
+	where surface_id = v_surface_id and kind = 'publish_surface';
+	update public.qorpera_surfaces set live_head_sha = repeat('d', 40) where id = v_surface_id;
+	set local role service_role;
+	v_claimed := public.qorpera_surface_claim_pending_jobs_for_lane(10, 'code_repo');
+	reset role;
+	perform pg_temp.ehcp_assert(
+		not exists (select 1 from jsonb_array_elements(v_claimed -> 'publishes') p where p ->> 'jobId' = v_stale::text)
+		and (select status = 'failed' and lease_token is null from public.qorpera_surface_jobs where id = v_stale)
+		and (select publish_status = 'failed' from public.qorpera_surfaces where id = v_surface_id),
+		'A concurrent merge before claim must stop the job without a worker lease'
+	);
+	update public.qorpera_surfaces set live_head_sha = repeat('a', 40) where id = v_surface_id;
+	set local role authenticated;
+	perform public.qorpera_publish_reviewed_surface(v_surface_id, v_review);
+	begin
+		perform public.qorpera_publish_reviewed_surface(v_surface_id, v_review);
+		raise exception 'A second publish cannot overwrite a reviewed job';
+	exception when sqlstate '55000' then null;
+	end;
 	begin
 		perform public.qorpera_set_surface_external_host(v_surface_id, 'https://fjordfield.dk', 'cloudflare', 'github_push');
 		raise exception 'A queued PR must not turn into a push';
@@ -271,7 +328,7 @@ begin
 	end;
 	reset role;
 	select id into strict v_job_id from public.qorpera_surface_jobs
-	where surface_id = v_surface_id and kind = 'publish_surface';
+	where surface_id = v_surface_id and kind = 'publish_surface' and status = 'queued';
 
 	set local role service_role;
 	v_claimed := public.qorpera_surface_claim_pending_jobs_for_lane(10, 'code_repo');
@@ -286,6 +343,8 @@ begin
 				and j ->> 'publishTarget' = 'github_pr'
 				and j ->> 'externalHostUrl' = 'https://fjordfield.dk'
 				and j ->> 'githubRepository' = 'Qorpera/Qorpera_Website'
+				and j #> '{payload,review}' = v_review
+				and j ->> 'liveHeadSha' = repeat('a', 40)
 		),
 		'claimed publish job must include surfaceSlug, surfaceTitle, publishTarget, externalHostUrl, and githubRepository'
 	);
@@ -383,7 +442,28 @@ begin
 		perform pg_temp.ehcp_assert(sqlerrm = 'Choose a version before approving its changes', sqlerrm);
 	end;
 
-	perform public.qorpera_choose_exploration(v_set, v_first);
+	v_revision := jsonb_build_object('branchHeadSha', null, 'changes',
+		jsonb_build_object(v_choice, jsonb_build_array(repeat('a', 40), repeat('b', 40), 'staged', null)));
+	begin
+		perform public.qorpera_review_surface_session(v_first, 'choose_exploration', v_set,
+			v_revision || jsonb_build_object('branchHeadSha', repeat('d', 40)));
+		raise exception 'A different branch head must not close the other versions';
+	exception when sqlstate '55000' then null;
+	end;
+	reset role;
+	update public.qorpera_surface_changes set head_sha = repeat('d', 40) where id = v_choice;
+	set local role authenticated;
+	begin
+		perform public.qorpera_review_surface_session(v_first, 'choose_exploration', v_set, v_revision);
+		raise exception 'A replacement with the same change ID must invalidate the choice';
+	exception when sqlstate '55000' then null;
+	end;
+	reset role;
+	perform pg_temp.ehcp_assert((select state = 'ready' from public.qorpera_surface_sessions where id = v_second),
+		'Stale review must leave the other version untouched');
+	update public.qorpera_surface_changes set head_sha = repeat('b', 40) where id = v_choice;
+	set local role authenticated;
+	perform public.qorpera_review_surface_session(v_first, 'choose_exploration', v_set, v_revision);
 	begin
 		perform public.qorpera_reply_surface_session(v_second, 'Change the font', false, v_alternative);
 		raise exception 'A stale reply must not reopen an eliminated version';
@@ -396,11 +476,41 @@ begin
 		and (select state = 'discarded' from public.qorpera_surface_sessions where id = v_second),
 		'Choosing keeps the winner staged and closes the other version'
 	);
+	update public.qorpera_surface_changes set option_group_key = 'heading', option_group_title = 'Heading'
+	where id = v_choice;
+	insert into public.qorpera_surface_changes(profile_id, surface_id, session_id, seq, title, kind, parent_sha, head_sha,
+		option_group_key, option_group_title)
+	values (v_company, v_surface_id, v_first, 2, 'Warm', 'git_range', repeat('a', 40), repeat('e', 40), 'heading', 'Heading')
+	returning id into v_option;
 	set local role authenticated;
-	perform public.qorpera_approve_session_all(v_first);
+	begin
+		perform public.qorpera_review_surface_session(v_first, 'choose_option', v_choice, v_revision);
+		raise exception 'An unreviewed new option cannot be discarded';
+	exception when sqlstate '55000' then null;
+	end;
+	perform public.qorpera_review_surface_session(v_first, 'choose_option', v_choice, jsonb_build_object(
+		'branchHeadSha', null, 'changes', jsonb_build_object(
+			v_choice, jsonb_build_array(repeat('a', 40), repeat('b', 40), 'staged', 'heading'),
+			v_option, jsonb_build_array(repeat('a', 40), repeat('e', 40), 'staged', 'heading'))));
+	begin
+		perform public.qorpera_review_surface_session(v_first, 'approve_all', null, '{}'::jsonb);
+		raise exception 'Approving changes without a matching review must fail';
+	exception when sqlstate '55000' then null;
+	end;
+	perform public.qorpera_review_surface_session(v_first, 'approve_all', null, v_revision);
 	reset role;
 	perform pg_temp.ehcp_assert(
 		(select status in ('merging', 'merged') from public.qorpera_surface_changes where id = v_choice),
 		'The chosen layer can be approved'
+	);
+	insert into public.qorpera_cloud_secrets(id, profile_id, environment_id, broker_authority_id, owner_kind,
+		owner_user_id, connector_id, secret_name, purpose, current_version, created_by_user_id)
+	values (v_cf_secret, v_company, v_env_id, v_broker, 'company', null, 'cloudflare', 'primary', 'DNS token', 1, v_owner);
+	insert into public.qorpera_cloud_secret_versions(secret_id, version, broker_authority_id, key_id, encrypted_envelope, envelope_sha256, created_by_user_id)
+	values (v_cf_secret, 1, v_broker, 'company-kek-1', v_envelope, encode(extensions.digest(v_envelope, 'sha256'), 'hex'), v_owner);
+	perform public.qorpera_revoke_company_connector_secrets(v_company);
+	perform pg_temp.ehcp_assert(
+		(select status = 'revoked' from public.qorpera_cloud_secrets where id = v_cf_secret),
+		'Closing a company must revoke its Cloudflare credential'
 	);
 end $$;

@@ -371,7 +371,7 @@ describe("reviewing website proposals", () => {
 		await settle();
 		expect(use().disabled).toBe(false);
 		await press("use-version");
-		expect(client.chooseExploration).toHaveBeenCalledWith("home", "home-1");
+		expect(client.chooseExploration).toHaveBeenCalledWith("home", "home-1", undefined, winner);
 		expect(store.state.layerTrial).toBeUndefined();
 		expect(store.layers(SURFACE).map(({ session, on }) => [session.id, on])).toEqual([["home-1", true]]);
 		expect(client.approveSessionAll).not.toHaveBeenCalled();
@@ -879,6 +879,8 @@ describe("the website site panel", () => {
 		await press("publish");
 		expect(client.approveSessionAll).toHaveBeenCalledTimes(2);
 		expect(client.publishSurface).toHaveBeenCalledTimes(1);
+		expect(client.approveSessionAll).toHaveBeenCalledWith(HERO, undefined, expect.objectContaining({ id: HERO }));
+		expect(client.publishSurface).toHaveBeenCalledWith(SURFACE, undefined, expect.objectContaining({ id: SURFACE }));
 		expect(steps).toEqual(["build", "review", "ship", "done"]);
 		expect(text(".surface-site-done-card b")).toBe("Live on thetaband.dk");
 		expect(text(".surface-site-done-card span span")).toBe("Shipped 2 layers just now");
