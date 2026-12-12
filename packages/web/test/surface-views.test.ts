@@ -3633,4 +3633,125 @@ describe("removing a session from the Sessions list", () => {
 
 		controller.abort();
 	});
+
+	it("toggles side-by-side exploration compare mode from the drawer exploration card", async () => {
+		const expId = "66666666-6666-4666-8666-666666666611";
+		const v1 = session(["staged"], {
+			id: SESSION,
+			explorationId: expId,
+			explorationVariantLabel: "Editorial",
+		});
+		const v2 = session(["staged"], {
+			id: "33333333-3333-4333-8333-333333333339",
+			explorationId: expId,
+			explorationVariantLabel: "Minimal",
+			changes: [change(CHANGES[1], 1, "staged", { sessionId: "33333333-3333-4333-8333-333333333339" })],
+		});
+		const client = fakeClient({
+			listSurfaces: vi.fn(async () => [summary()]),
+			getSurfaceWorkspace: vi.fn(async () =>
+				workspace([v1, v2], {
+					explorations: [
+						{
+							id: expId,
+							surfaceId: SURFACE,
+							title: "Hero directions",
+							status: "open",
+							variantSessionIds: [v1.id, v2.id],
+							chosenSessionId: null,
+							createdAt: "2026-12-11T10:00:00Z",
+							resolvedAt: null,
+						},
+					],
+				}),
+			),
+		});
+		const store = storeWith(client);
+		await store.load();
+		store.openPreviewPanel(SURFACE);
+		const view = new SurfaceView({ store, mount: () => undefined, openMigration: () => undefined }, "website");
+		document.body.append(view.el);
+		await flush();
+		view.update();
+
+		const compareBtn = view.el.querySelector<HTMLButtonElement>(
+			`[data-act="compare-exploration"][data-exploration="${expId}"]`,
+		);
+		expect(compareBtn).not.toBeNull();
+		expect(compareBtn?.textContent).toBe("Compare");
+
+		compareBtn!.click();
+		await flush();
+		view.update();
+		expect(store.state.mode).toBe("compare");
+		expect(store.state.compareTargetId).toBe(expId);
+		expect(
+			view.el.querySelector<HTMLButtonElement>(`[data-act="compare-exploration"][data-exploration="${expId}"]`)
+				?.textContent,
+		).toBe("Exit compare");
+
+		view.el
+			.querySelector<HTMLButtonElement>(`[data-act="compare-exploration"][data-exploration="${expId}"]`)!
+			.click();
+		await flush();
+		view.update();
+		expect(store.state.mode).toBe("preview");
+
+		view.dispose();
+		store.dispose();
+	});
+
+	it("hands off work to another surface from the session drawer", async () => {
+		const site = summary();
+		const brand = summary({
+			id: "99999999-9999-4999-8999-999999999902",
+			slug: "identity",
+			title: "Identity",
+			archetype: "studio",
+		});
+		const active = session(["staged"], { id: SESSION, surfaceId: site.id, state: "ready" });
+		const spawned = session(["staged"], {
+			id: "33333333-3333-4333-8333-333333333399",
+			surfaceId: brand.id,
+			state: "running",
+			title: "Refresh palette",
+		});
+		const spawnCrossSurfaceSession = vi.fn(async () => spawned);
+		const client = fakeClient({
+			listSurfaces: vi.fn(async () => [site, brand]),
+			getSurfaceWorkspace: vi.fn(async () => workspace([active], { surface: site })),
+			spawnCrossSurfaceSession,
+		});
+		const store = storeWith(client);
+		await store.load();
+		const view = new SurfaceView({ store, mount: () => undefined, openMigration: () => undefined }, "website");
+		document.body.append(view.el);
+		await flush();
+		store.openDrawer(site.id, active.id);
+		await flush();
+		view.update();
+
+		const toggle = view.el.querySelector<HTMLButtonElement>('[data-act="toggle-handoff"]')!;
+		expect(toggle).not.toBeNull();
+		toggle.click();
+		await flush();
+		view.update();
+
+		const select = view.el.querySelector<HTMLSelectElement>(".surface-handoff-target")!;
+		expect(select.value).toBe(brand.slug);
+		const input = view.el.querySelector<HTMLInputElement>(".surface-handoff-prompt")!;
+		input.value = "Sync hero palette with new landing page";
+		view.el.querySelector<HTMLButtonElement>('[data-act="submit-handoff"]')!.click();
+		await flush();
+
+		expect(spawnCrossSurfaceSession).toHaveBeenCalledWith({
+			sourceSurfaceId: site.id,
+			targetSurfaceSlug: brand.slug,
+			prompt: "Sync hero palette with new landing page",
+			sourceRef: { sessionId: active.id },
+		});
+
+		view.dispose();
+		store.dispose();
+	});
 });

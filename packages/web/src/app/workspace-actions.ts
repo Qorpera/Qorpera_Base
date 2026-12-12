@@ -2,6 +2,7 @@ import type { WebCompanyComputer } from "../cloud/computer.ts";
 import type { WebEventHooks } from "../cloud/event-hooks.ts";
 import type { GroupChatDetails, GroupChatDraft } from "../cloud/group-details.ts";
 import type { WebMessageErases } from "../cloud/message-erases.ts";
+import type { WebMissionsClient } from "../cloud/missions.ts";
 import type { WebNativeSubscription } from "../cloud/native-subscription.ts";
 import type { CodeReleases } from "../cloud/releases.ts";
 import type { WebRoutines } from "../cloud/routines.ts";
@@ -73,6 +74,10 @@ export interface WorkspaceActions {
 	/** The company's sites: a message that links one shows the site's card under its words (views/thread-sites.ts).
 	 * Only while the company has a site. `canManage`: the member may see passwords (owner or admin). */
 	companySites?: { readonly client: ThreadSitesClient; readonly canManage: () => boolean };
+	missions?: {
+		readonly client: Pick<WebMissionsClient, "getMission" | "shipMission" | "cancelMission" | "postMissionNote">;
+		readonly onOpenSurface?: (surfaceSlug: string, sessionId?: string) => void;
+	};
 	/** Supplies already-authorized bytes. No URL from a transcript is fetched. */
 	previewAttachment?: (messageId: string, attachmentIndex: number, signal: AbortSignal) => Promise<Blob>;
 	sendMessage?: (sessionId: string, text: string, signal: AbortSignal) => Promise<boolean>;

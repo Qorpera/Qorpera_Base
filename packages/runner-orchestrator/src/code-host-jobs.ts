@@ -1090,6 +1090,46 @@ export interface CodeWorktreeAdded {
 	restored: string[];
 }
 
+export interface CodeWorktreesBatchEntry {
+	workerId: string;
+	baseSha: string;
+	preferCurrentBase?: boolean;
+}
+
+export interface CodeWorktreesBatch {
+	repository: CloudCodingRepository;
+	entries: readonly CodeWorktreesBatchEntry[];
+}
+
+export interface CodeWorktreesBatchAdded {
+	results: readonly (CodeWorktreeAdded & { workerId: string })[];
+	restored: string[];
+}
+
+const worktreeAddTails = new Map<string, Promise<void>>();
+
+// WHY: Parallel `git worktree add` against one bare repo races on `worktrees/*/commondir` before git writes it; serializing per repo path avoids intermittent CODE_HOST_WORKTREE_FAILED.
+async function withWorktreeAddLock<T>(repoPath: string, signal: AbortSignal, fn: () => Promise<T>): Promise<T> {
+	signal.throwIfAborted();
+	const prev = worktreeAddTails.get(repoPath) ?? Promise.resolve();
+	let release!: () => void;
+	const mine = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	const nextTail = prev.then(() => mine);
+	worktreeAddTails.set(repoPath, nextTail);
+	try {
+		await prev;
+		signal.throwIfAborted();
+		return await fn();
+	} finally {
+		release();
+		if (worktreeAddTails.get(repoPath) === nextTail) {
+			worktreeAddTails.delete(repoPath);
+		}
+	}
+}
+
 export async function addCodeWorktree(job: CodeHostJob, value: CodeWorktree): Promise<CodeWorktreeAdded> {
 	const input = closedWith(value, ["repository", "workerId", "baseSha"], ["preferCurrentBase"]);
 	const repository = repositoryOf(input.repository),
@@ -1150,22 +1190,153 @@ export async function addCodeWorktree(job: CodeHostJob, value: CodeWorktree): Pr
 		});
 		const refused = codeFolderRefuses(run.area, records, `worktrees/${workerId}`);
 		if (refused.length) throw new CodeWorktreeNamesRefused("CODE_HOST_NAMES_FOLDER_REFUSES", refused, of);
-		if (adminLeft) {
-			const removed = await run.command(["/usr/bin/rm", "-rf", "--", admin]);
-			if (removed.status !== 0) throw new CodeHostJobFailure("CODE_HOST_WORKTREE_FAILED", tail(removed.stderr));
-			run.restored.push(run.relative(admin));
+		return withWorktreeAddLock(run.repo, job.signal, async () => {
+			if (adminLeft) {
+				const removed = await run.command(["/usr/bin/rm", "-rf", "--", admin]);
+				if (removed.status !== 0) throw new CodeHostJobFailure("CODE_HOST_WORKTREE_FAILED", tail(removed.stderr));
+				run.restored.push(run.relative(admin));
+			}
+			await run.gitOk(
+				run.repo,
+				head
+					? ["worktree", "add", "--quiet", "--lock", "--reason", WORKTREE_LOCK, tree, branch]
+					: ["worktree", "add", "--quiet", "--lock", "--reason", WORKTREE_LOCK, "-b", branch, tree, startSha],
+				"CODE_HOST_WORKTREE_FAILED",
+			);
+			const [linkBytes, branchHead] = await Promise.all([run.read(`${tree}/.git`), run.ref(`refs/heads/${branch}`)]);
+			if (!linkBytes?.equals(Buffer.from(`gitdir: ${admin}\n`)))
+				throw new CodeHostJobFailure(
+					"CODE_HOST_WORKTREE_FAILED",
+					"the worktree did not get its own admin directory",
+				);
+			return { state: "added", headSha: branchHead, restored: run.restored };
+		});
+	});
+}
+
+export async function addCodeWorktrees(job: CodeHostJob, value: CodeWorktreesBatch): Promise<CodeWorktreesBatchAdded> {
+	const input = closed(value, ["repository", "entries"]);
+	const repository = repositoryOf(input.repository);
+	if (!Array.isArray(input.entries) || input.entries.length < 1 || input.entries.length > 64) {
+		throw new Error("INVALID_CODE_HOST_JOB");
+	}
+	const seen = new Set<string>();
+	const parsed = input.entries.map((entry) => {
+		const rec = closedWith(entry, ["workerId", "baseSha"], ["preferCurrentBase"]);
+		if (rec.preferCurrentBase !== undefined && typeof rec.preferCurrentBase !== "boolean") {
+			throw new Error("INVALID_CODE_HOST_JOB");
 		}
-		await run.gitOk(
-			run.repo,
-			head
-				? ["worktree", "add", "--quiet", "--lock", "--reason", WORKTREE_LOCK, tree, branch]
-				: ["worktree", "add", "--quiet", "--lock", "--reason", WORKTREE_LOCK, "-b", branch, tree, startSha],
-			"CODE_HOST_WORKTREE_FAILED",
-		);
-		const [linkBytes, branchHead] = await Promise.all([run.read(`${tree}/.git`), run.ref(`refs/heads/${branch}`)]);
-		if (!linkBytes?.equals(Buffer.from(`gitdir: ${admin}\n`)))
-			throw new CodeHostJobFailure("CODE_HOST_WORKTREE_FAILED", "the worktree did not get its own admin directory");
-		return { state: "added", headSha: branchHead, restored: run.restored };
+		const workerId = workerIdOf(rec.workerId);
+		if (seen.has(workerId)) throw new Error("INVALID_CODE_HOST_JOB");
+		seen.add(workerId);
+		return {
+			workerId,
+			baseSha: sha(rec.baseSha),
+			preferCurrentBase: rec.preferCurrentBase === true,
+		};
+	});
+
+	return withJob(job, repository, async (run) => {
+		const prepared = await run.prepare();
+		if (!prepared.seeded) throw new CodeHostRefusal("CODE_HOST_NOT_SEEDED", [run.area]);
+
+		const wantsCurrentBase = repository.host === "qorpera" && parsed.some((entry) => entry.preferCurrentBase);
+		const currentBase = wantsCurrentBase ? await run.ref(`refs/heads/${repository.baseBranch}`) : null;
+		const verifiedCommits = new Set<string>();
+		const recordsBySha = new Map<string, ReturnType<typeof treeRecords>>();
+		const results: Array<CodeWorktreeAdded & { workerId: string }> = [];
+
+		await withWorktreeAddLock(run.repo, job.signal, async () => {
+			for (const entry of parsed) {
+				job.signal.throwIfAborted();
+				const branch = `qorpera/coding/${entry.workerId}`;
+				const tree = `${run.code}/worktrees/${entry.workerId}`;
+				const admin = `${run.repo}/worktrees/${entry.workerId}`;
+				const types = await run.types([tree, admin, `${admin}/locked`]);
+				const [treeType, adminType, lockedType] = types as [PathType, PathType, PathType];
+				const head = await run.ref(`refs/heads/${branch}`);
+
+				if (treeType === "directory" && adminType === "directory") {
+					const [link, back] = await run.readMany([`${tree}/.git`, `${admin}/gitdir`]);
+					if (!link?.equals(Buffer.from(`gitdir: ${admin}\n`)) || !back?.equals(Buffer.from(`${tree}/.git\n`))) {
+						throw new CodeHostRefusal("CODE_HOST_WORKTREE_CHANGED", [run.relative(tree)]);
+					}
+					if (lockedType === "none") await run.keep(`${admin}/locked`, WORKTREE_LOCK);
+					results.push({ workerId: entry.workerId, state: "present", headSha: head, restored: [...run.restored] });
+					continue;
+				}
+				const adminLeft = treeType === "none" && adminType === "directory";
+				if (!adminLeft && (treeType !== "none" || adminType !== "none")) {
+					throw new CodeHostRefusal("CODE_HOST_WORKTREE_INCOMPLETE", [
+						...(treeType === "none" ? [] : [run.relative(tree)]),
+						...(adminType === "none" ? [] : [run.relative(admin)]),
+					]);
+				}
+
+				let startSha = entry.baseSha;
+				if (!head) {
+					if (!verifiedCommits.has(entry.baseSha)) {
+						const ok = await run.isCommit(run.repo, entry.baseSha);
+						if (!ok) throw new CodeHostRefusal("CODE_HOST_BASE_UNKNOWN", [entry.baseSha]);
+						verifiedCommits.add(entry.baseSha);
+					}
+					if (entry.preferCurrentBase && currentBase && currentBase !== entry.baseSha) {
+						const ancestor = await run.git(run.repo, ["merge-base", "--is-ancestor", entry.baseSha, currentBase]);
+						if (ancestor.status !== 0 && ancestor.status !== 1) {
+							throw new CodeHostJobFailure("CODE_HOST_WORKTREE_FAILED", tail(ancestor.stderr));
+						}
+						if (ancestor.status === 0) startSha = currentBase;
+					}
+				}
+
+				const targetSha = head ?? startSha;
+				const of = head ? "branch" : "base";
+				let records = recordsBySha.get(targetSha);
+				if (!records) {
+					records = await run.checkNames(run.repo, targetSha).catch((error: unknown) => {
+						throw error instanceof CodeHostRefusal
+							? new CodeWorktreeNamesRefused(error.code, error.paths, of)
+							: error;
+					});
+					recordsBySha.set(targetSha, records);
+				}
+				const refused = codeFolderRefuses(run.area, records, `worktrees/${entry.workerId}`);
+				if (refused.length) throw new CodeWorktreeNamesRefused("CODE_HOST_NAMES_FOLDER_REFUSES", refused, of);
+
+				if (adminLeft) {
+					const removed = await run.command(["/usr/bin/rm", "-rf", "--", admin]);
+					if (removed.status !== 0) {
+						throw new CodeHostJobFailure("CODE_HOST_WORKTREE_FAILED", tail(removed.stderr));
+					}
+					run.restored.push(run.relative(admin));
+				}
+				await run.gitOk(
+					run.repo,
+					head
+						? ["worktree", "add", "--quiet", "--lock", "--reason", WORKTREE_LOCK, tree, branch]
+						: ["worktree", "add", "--quiet", "--lock", "--reason", WORKTREE_LOCK, "-b", branch, tree, startSha],
+					"CODE_HOST_WORKTREE_FAILED",
+				);
+				const [linkBytes, branchHead] = await Promise.all([
+					run.read(`${tree}/.git`),
+					run.ref(`refs/heads/${branch}`),
+				]);
+				if (!linkBytes?.equals(Buffer.from(`gitdir: ${admin}\n`))) {
+					throw new CodeHostJobFailure(
+						"CODE_HOST_WORKTREE_FAILED",
+						"the worktree did not get its own admin directory",
+					);
+				}
+				results.push({
+					workerId: entry.workerId,
+					state: "added",
+					headSha: branchHead,
+					restored: [...run.restored],
+				});
+			}
+		});
+
+		return { results, restored: run.restored };
 	});
 }
 

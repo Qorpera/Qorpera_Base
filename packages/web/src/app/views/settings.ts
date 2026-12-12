@@ -1,4 +1,4 @@
-import { TraceRecorder } from "@qorpera/contracts";
+import { parseSwarmDiagnosticsReport, TraceRecorder } from "@qorpera/contracts";
 import type { CloudApi } from "../../cloud/api.ts";
 import { WebCompanyFiles } from "../../cloud/company-files.ts";
 import { createWebConnectors } from "../../cloud/connectors.ts";
@@ -592,9 +592,27 @@ export class SettingsView {
 	#drawDiagnostics(): void {
 		if (this.#lifetime.signal.aborted) return;
 		if (!this.#diagnostics) {
+			const swarmPort = this.#company
+				? {
+						load: async (days: number, signal?: AbortSignal) => {
+							const companyId = this.#company?.profile.profileId;
+							if (!companyId) throw new Error("No active company");
+							const raw = await this.#api.cloud.rpc(
+								"qorpera_read_swarm_diagnostics",
+								{ p_company_id: companyId, p_days: days },
+								signal,
+							);
+							return parseSwarmDiagnosticsReport(raw, "diagnostics");
+						},
+						dismissLesson: async (lessonId: string, signal?: AbortSignal) => {
+							await this.#api.cloud.rpc("qorpera_dismiss_swarm_lesson", { p_lesson_id: lessonId }, signal);
+						},
+					}
+				: undefined;
 			this.#diagnostics = new DiagnosticsView(
 				this.#api.cloud.traces ?? new TraceRecorder(200),
 				this.#lifetime.signal,
+				swarmPort,
 			);
 			this.#panels.set("diagnostics", this.#diagnostics.el);
 		} else {

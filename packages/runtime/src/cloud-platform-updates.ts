@@ -713,6 +713,41 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		title: "Direct live updates on Studio and internal dashboards",
 		text: "Studio interfaces (Identity, Strategy, Product, and folder studios) and code-backed internal dashboards or custom tools now apply agent changes directly in place with no preview toggle or approval queue, replacing the right sidepanel with Back and Forward version buttons and a compact Running Agents window. When creating a live server analytics page or internal tool, pick kind dashboard or custom so it opens in this clean single-canvas view, keeping web, mobile, and desktop app kinds for full multi-track product apps.",
 	},
+	{
+		id: "parallel-claude-subagents-and-compare",
+		kind: "capability",
+		date: "2026-12-11",
+		title: "Higher parallel Claude cap, subagents, and track compare",
+		text: "Claude Code coding and worker runs now scale up to 16 parallel sessions by default (configurable from 1 to 64 in Settings under AI subscriptions) and use built-in Task subagents for parallel exploration and isolated subtasks while guarding final submission tools on the parent run. Founders can also select and combine multiple ready app tracks directly in the workbench and compare side-by-side exploration variants from the session drawer. Split large builds into independent tracks or parallel coding runs instead of serializing them one at a time.",
+	},
+	{
+		id: "closed-loop-surface-orchestration",
+		kind: "capability",
+		date: "2026-12-11",
+		title: "Closed-loop Surface wakes, live steering, and verification",
+		text: "You can now run closed-loop Surface work end to end. Pass notifyOnReady and an optional reviewPolicy (checks or critic) when starting a Surface session to wake automatically when a track or all exploration variants finish, with up to three bounded verification retries before escalating failures. You can also inspect staged changes, checks, artifacts, and siblings directly, steer running or ready tracks in queue or interrupt mode, and cancel an active turn without discarding staged changes.",
+	},
+	{
+		id: "subagents-subworktrees-and-path-claims",
+		kind: "capability",
+		date: "2026-12-11",
+		title: "Parallel subagents, isolated sub-worktrees, and path claims",
+		text: "Agents can now spawn up to six parallel ephemeral subagents (scout, verifier, analyst, and disjoint editor roles up to nesting depth two) sharing the parent run's authority, and coding sessions can isolate parallel edits in sibling git worktrees before squash-merging back cleanly. When starting parallel Surface sessions, pass claimedPaths to flag overlapping scopes immediately and inject active sibling paths into each session's turn brief so parallel builders avoid collisions.",
+	},
+	{
+		id: "missions-dag-and-cross-surface-swarms",
+		kind: "capability",
+		date: "2026-12-11",
+		title: "Cross-Surface Missions, task DAGs, and shared blackboard",
+		text: "You can now orchestrate multi-Surface goals as Missions with task dependencies and claimed paths: Qorpera dispatches dependency-free tasks in parallel across Surfaces and automatically starts downstream tasks as upstream tracks become ready. Participating agents coordinate over each Mission's shared blackboard and contract folder, and you can hand off follow-up sessions across Surfaces directly. Founders review the Mission tree and atomically ship all ready tracks in dependency order from Mission Control.",
+	},
+	{
+		id: "institutional-memory-and-swarm-diagnostics",
+		kind: "behaviour",
+		date: "2026-12-11",
+		title: "Compounding lessons, cached reading, and swarm diagnostics",
+		text: "Every agent run now receives the company's live reading in its cached head, and every Surface and coding turn automatically receives distilled lessons from founder discards, verification retries, and shipped Missions alongside the company skills index. Founders can inspect live harness telemetry, token spend, subagent adoption, discard categories, and Surface reliability from the Swarm Runtime tab in Diagnostics.",
+	},
 ]);
 
 export const REFLECTION_DECISIONS = ["use", "later", "not", "reviewed"] as const;

@@ -1,0 +1,233 @@
+-- @fixture 856_folder_company_creation.test.sql until "-- 4. No usable login"
+
+create function pg_temp.sp3_assert(p_condition boolean, p_message text)
+returns void language plpgsql as $$
+begin
+	if not coalesce(p_condition, false) then
+		raise exception 'swarm_phase3: %', p_message;
+	end if;
+end $$;
+
+create function pg_temp.sp3_as(p_user_id uuid)
+returns void language sql as $$
+	select set_config('request.jwt.claims', jsonb_build_object('role', 'authenticated', 'sub', p_user_id)::text, true)::text::void
+$$;
+
+do $$
+declare
+	v_claim jsonb := current_setting('qorpera_test.claim')::jsonb;
+	v_owner constant uuid := '85600000-0000-4000-8000-000000000001';
+	v_company uuid := (v_claim ->> 'profileId')::uuid;
+	v_api_surface uuid;
+	v_web_surface uuid;
+	v_mission jsonb;
+	v_mission_id uuid;
+	v_api_sess uuid;
+	v_web_sess uuid;
+	v_docs_sess uuid;
+	v_claimed jsonb;
+	v_lease uuid;
+	v_board jsonb;
+	v_cross jsonb;
+	v_shipped jsonb;
+	v_cancel_m jsonb;
+	v_errcode text;
+	v_ordered jsonb;
+begin
+	update public.qorpera_surface_settings set enabled = true, updated_at = clock_timestamp() where singleton = true;
+
+	perform pg_temp.sp3_as(v_owner);
+	set local role authenticated;
+	v_api_surface := (public.qorpera_create_surface(
+		v_company, 'Backend API', 'backend-api', 'live_build', 'web_app', 'pointer', '#0a84ff', null, null, false
+	) ->> 'id')::uuid;
+	v_web_surface := (public.qorpera_create_surface(
+		v_company, 'Customer Web', 'customer-web', 'live_build', 'web_app', 'browser', '#10b981', null, null, false
+	) ->> 'id')::uuid;
+	reset role;
+
+	perform set_config('request.jwt.claims', '{"role":"service_role"}', true);
+	set local role service_role;
+
+	perform pg_temp.sp3_assert(
+		public.qorpera_worker_validate_depth(null) = 0,
+		'root worker depth is 0'
+	);
+
+	v_errcode := null;
+	begin
+		perform public.qorpera_native_mission_create(
+			v_company,
+			'Cyclic mission',
+			'Should fail cycle check',
+			null,
+			jsonb_build_array(
+				jsonb_build_object('taskKey', 'a', 'title', 'A', 'prompt', 'Do A', 'surfaceSlug', 'backend-api', 'dependsOn', jsonb_build_array('b')),
+				jsonb_build_object('taskKey', 'b', 'title', 'B', 'prompt', 'Do B', 'surfaceSlug', 'customer-web', 'dependsOn', jsonb_build_array('a'))
+			)
+		);
+	exception when others then
+		v_errcode := sqlstate;
+	end;
+	perform pg_temp.sp3_assert(v_errcode = '22023', 'rejects cyclic mission DAG');
+
+	v_mission := public.qorpera_native_mission_create(
+		v_company,
+		'Launch checkout v2',
+		'Coordinate API checkout endpoints and Customer Web UI together',
+		null,
+		jsonb_build_array(
+			jsonb_build_object(
+				'taskKey', 'api',
+				'title', 'Build checkout API',
+				'prompt', 'Implement /api/checkout endpoint',
+				'surfaceSlug', 'backend-api',
+				'claimedPaths', jsonb_build_array('src/api/checkout.ts'),
+				'reviewPolicy', 'none'
+			),
+			jsonb_build_object(
+				'taskKey', 'web',
+				'title', 'Build checkout UI',
+				'prompt', 'Wire checkout screen to /api/checkout',
+				'surfaceSlug', 'customer-web',
+				'claimedPaths', jsonb_build_array('src/pages/checkout.tsx'),
+				'dependsOn', jsonb_build_array('api'),
+				'reviewPolicy', 'none'
+			),
+			jsonb_build_object(
+				'taskKey', 'docs',
+				'title', 'Update checkout copy',
+				'prompt', 'Update checkout FAQ',
+				'surfaceSlug', 'customer-web',
+				'claimedPaths', jsonb_build_array('src/pages/faq.tsx'),
+				'dependsOn', jsonb_build_array('api'),
+				'reviewPolicy', 'none'
+			)
+		)
+	);
+	v_mission_id := (v_mission ->> 'id')::uuid;
+	perform pg_temp.sp3_assert(
+		v_mission ->> 'status' = 'active'
+		and v_mission ->> 'contractsPath' = 'QorperaOS/missions/' || v_mission_id::text || '/contracts'
+		and jsonb_array_length(v_mission -> 'tasks') = 3,
+		'mission created with 3 tasks and contractsPath'
+	);
+
+	select (t ->> 'surfaceSessionId')::uuid into v_api_sess
+	from jsonb_array_elements(v_mission -> 'tasks') t where t ->> 'taskKey' = 'api';
+	select (t ->> 'surfaceSessionId')::uuid into v_web_sess
+	from jsonb_array_elements(v_mission -> 'tasks') t where t ->> 'taskKey' = 'web';
+	perform pg_temp.sp3_assert(
+		v_api_sess is not null and v_web_sess is null,
+		'only dependency-free api task is dispatched immediately while web remains pending'
+	);
+
+	perform public.qorpera_native_mission_post_note(
+		v_company, v_mission_id, 'contracts', 'Checkout API returns { orderId, totalCents }.', 'API Agent', 'agent', null, 'api', 'backend-api'
+	);
+	v_board := public.qorpera_native_mission_read_board(v_company, v_mission_id, 'contracts', 10);
+	perform pg_temp.sp3_assert(
+		jsonb_array_length(v_board -> 'notes') = 1
+		and (v_board -> 'notes' -> 0 ->> 'topic') = 'contracts',
+		'blackboard stores and filters notes by topic'
+	);
+
+	v_cross := public.qorpera_native_spawn_cross_surface_session(
+		v_company, v_api_surface, 'customer-web', 'Sync brand theme', 'Brand sync', v_mission_id, null, array['src/theme.css'], 'none'
+	);
+	perform pg_temp.sp3_assert(
+		(v_cross ->> 'sessionId') is not null
+		and v_cross ->> 'targetSurfaceSlug' = 'customer-web',
+		'native cross-surface session spawn works'
+	);
+
+	v_claimed := public.qorpera_surface_claim_pending_jobs_for_lane(16, 'sessions');
+	select (elem ->> 'leaseToken')::uuid into strict v_lease
+	from jsonb_array_elements(v_claimed -> 'sessions') elem
+	where (elem ->> 'sessionId')::uuid = v_api_sess;
+	perform public.qorpera_surface_complete_session_turn(
+		v_api_sess, 'ready', 'API ready for downstream web.', null, array['src/api/checkout.ts'], null, v_lease
+	);
+
+	v_mission := (public.qorpera_native_mission_inspect(v_company, v_mission_id) -> 'mission');
+	select (t ->> 'surfaceSessionId')::uuid into v_web_sess
+	from jsonb_array_elements(v_mission -> 'tasks') t where t ->> 'taskKey' = 'web';
+	select (t ->> 'surfaceSessionId')::uuid into v_docs_sess
+	from jsonb_array_elements(v_mission -> 'tasks') t where t ->> 'taskKey' = 'docs';
+	perform pg_temp.sp3_assert(
+		v_web_sess is not null and v_docs_sess is not null,
+		'completing api auto-unblocked and dispatched both web and docs tasks'
+	);
+	reset role;
+
+	perform pg_temp.sp3_as(v_owner);
+	set local role authenticated;
+	v_errcode := null;
+	begin
+		perform public.qorpera_ship_mission(v_mission_id);
+	exception when others then
+		v_errcode := sqlstate;
+	end;
+	perform pg_temp.sp3_assert(v_errcode = '22023', 'ship_mission refuses while tasks are not ready');
+	perform public.qorpera_post_mission_note(v_mission_id, 'review', 'Looks good from founder review.');
+	reset role;
+
+	perform set_config('request.jwt.claims', '{"role":"service_role"}', true);
+	set local role service_role;
+	v_claimed := public.qorpera_surface_claim_pending_jobs_for_lane(16, 'sessions');
+	select (elem ->> 'leaseToken')::uuid into strict v_lease
+	from jsonb_array_elements(v_claimed -> 'sessions') elem
+	where (elem ->> 'sessionId')::uuid = v_web_sess;
+	perform public.qorpera_surface_complete_session_turn(
+		v_web_sess, 'ready', 'Web UI ready.', null, array['src/pages/checkout.tsx'], null, v_lease
+	);
+	select (elem ->> 'leaseToken')::uuid into strict v_lease
+	from jsonb_array_elements(v_claimed -> 'sessions') elem
+	where (elem ->> 'sessionId')::uuid = v_docs_sess;
+	perform public.qorpera_surface_complete_session_turn(
+		v_docs_sess, 'ready', 'Docs ready.', null, array['src/pages/faq.tsx'], null, v_lease
+	);
+	v_mission := (public.qorpera_native_mission_inspect(v_company, v_mission_id) -> 'mission');
+	perform pg_temp.sp3_assert(v_mission ->> 'status' = 'ready', 'mission transitions to ready once all tasks are ready');
+	reset role;
+
+	perform pg_temp.sp3_as(v_owner);
+	set local role authenticated;
+	v_shipped := public.qorpera_ship_mission(v_mission_id);
+	v_ordered := v_shipped -> 'shipSummary' -> 'orderedTasks';
+	perform pg_temp.sp3_assert(
+		v_shipped ->> 'status' = 'completed'
+		and jsonb_array_length(v_ordered) = 3
+		and (v_ordered -> 0 ->> 'taskKey') = 'api',
+		'ship_mission ships tasks in topological order with api first and marks mission completed'
+	);
+	perform pg_temp.sp3_assert(
+		jsonb_array_length(public.qorpera_list_missions(v_company, 10)) = 1
+		and (public.qorpera_get_mission(v_mission_id) ->> 'id')::uuid = v_mission_id,
+		'member list_missions and get_mission return mission details'
+	);
+	reset role;
+
+	perform set_config('request.jwt.claims', '{"role":"service_role"}', true);
+	set local role service_role;
+	v_cancel_m := public.qorpera_native_mission_create(
+		v_company,
+		'Cancel test',
+		'Will be cancelled',
+		null,
+		jsonb_build_array(
+			jsonb_build_object('taskKey', 't1', 'title', 'Task 1', 'prompt', 'Work', 'surfaceSlug', 'backend-api')
+		)
+	);
+	reset role;
+
+	perform pg_temp.sp3_as(v_owner);
+	set local role authenticated;
+	v_cancel_m := public.qorpera_cancel_mission((v_cancel_m ->> 'id')::uuid);
+	perform pg_temp.sp3_assert(
+		v_cancel_m ->> 'status' = 'cancelled'
+		and (v_cancel_m -> 'tasks' -> 0 ->> 'status') = 'cancelled',
+		'cancel_mission cancels mission and active tasks'
+	);
+	reset role;
+end $$;

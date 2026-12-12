@@ -431,6 +431,7 @@ export class SurfaceSessionDrawer {
 	#sessionId = "";
 	#messages = 0;
 	#quotedChange: QuotedChangeRef | undefined;
+	#handoffSessionId: string | null = null;
 	#armedApprove: string | undefined;
 	#armTimer: ReturnType<typeof setTimeout> | undefined;
 	#openedByPress = false;
@@ -1216,6 +1217,7 @@ export class SurfaceSessionDrawer {
 		const picked = variants.find((item) => item.id === pickedId) ?? variants[0];
 		const busy = Boolean(state.busy[`exploration:${exploration.id}`]);
 		const running = variants.some(isRunningSession);
+		const comparing = state.mode === "compare" && state.compareTargetId === exploration.id;
 		const ownedNotes = reportsOwnedBy(state, surface.id, { kind: "exploration", id: exploration.id });
 		const noteNodes = this.#noteButtons(ownedNotes);
 		return h(
@@ -1288,6 +1290,20 @@ export class SurfaceSessionDrawer {
 							},
 							t("Use this one"),
 						),
+						variants.length >= 2
+							? h(
+									"button",
+									{
+										type: "button",
+										class: `surface-overview-act${comparing ? " is-primary" : " is-quiet"}`,
+										disabled: busy,
+										"aria-pressed": String(comparing),
+										"data-act": "compare-exploration",
+										"data-exploration": exploration.id,
+									},
+									comparing ? t("Exit compare") : t("Compare"),
+								)
+							: null,
 						h(
 							"button",
 							{
@@ -1509,6 +1525,8 @@ export class SurfaceSessionDrawer {
 			look?.kind,
 			look?.accent,
 			this.#armedApprove,
+			this.#handoffSessionId === session.id,
+			state.surfaces.filter((item) => item.status === "active" && item.id !== resolvedSurface?.id).length,
 			ownedNotes,
 		];
 		if (state.unseenNotes[session.id]) store.seeNotes(session.id);
@@ -1574,6 +1592,8 @@ export class SurfaceSessionDrawer {
 			look?.kind,
 			look?.accent,
 			this.#armedApprove,
+			this.#handoffSessionId === session.id,
+			state.surfaces.filter((item) => item.status === "active" && item.id !== resolvedSurface?.id).length,
 			ownedNotes,
 		];
 		if (!sameDeps(this.#focusedTailDeps, tailDeps)) {
@@ -1911,6 +1931,69 @@ export class SurfaceSessionDrawer {
 				);
 			}
 		}
+		if (surface) {
+			const otherSurfaces = store.state.surfaces.filter(
+				(item) => item.status === "active" && item.id !== surface.id,
+			);
+			if (otherSurfaces.length > 0) {
+				const open = this.#handoffSessionId === session.id;
+				const busyHandoff = Boolean(store.state.busy[`handoff:${surface.id}`]);
+				parts.push(
+					h(
+						"div",
+						{ class: "surface-handoff-wrap" },
+						h(
+							"button",
+							{
+								type: "button",
+								class: "btn btn-small",
+								disabled: busyHandoff,
+								"aria-expanded": String(open),
+								"data-act": "toggle-handoff",
+								"data-session": session.id,
+							},
+							open ? t("Cancel handoff") : t("Handoff to another surface"),
+						),
+						open
+							? h(
+									"div",
+									{
+										class: "surface-handoff-form",
+										role: "group",
+										"aria-label": t("Handoff to another surface"),
+									},
+									h(
+										"select",
+										{
+											class: "surface-handoff-target",
+											"aria-label": t("Target surface"),
+											disabled: busyHandoff,
+										},
+										...otherSurfaces.map((target) => h("option", { value: target.slug }, target.title)),
+									),
+									h("input", {
+										type: "text",
+										class: "surface-handoff-prompt",
+										placeholder: t("What should the target surface do?"),
+										disabled: busyHandoff,
+									}),
+									h(
+										"button",
+										{
+											type: "button",
+											class: "btn btn-small btn-primary",
+											disabled: busyHandoff,
+											"data-act": "submit-handoff",
+											"data-session": session.id,
+										},
+										t("Send handoff"),
+									),
+								)
+							: null,
+					),
+				);
+			}
+		}
 		return parts;
 	}
 
@@ -2074,6 +2157,15 @@ export class SurfaceSessionDrawer {
 				if (set && session) void store.chooseVariant(set, session);
 				return;
 			}
+			case "compare-exploration":
+				if (exploration) {
+					if (store.state.mode === "compare" && store.state.compareTargetId === exploration) {
+						store.setMode("preview");
+					} else {
+						store.compareExploration(exploration);
+					}
+				}
+				return;
 			case "instead-of":
 				if (exploration) store.askInstead(surfaceId, exploration);
 				return;
@@ -2104,6 +2196,34 @@ export class SurfaceSessionDrawer {
 			case "open-publish": {
 				const targetSurface = store.state.surfaces.find((item) => item.id === surfaceId);
 				if (targetSurface) openPublishSheet(store, targetSurface);
+				return;
+			}
+			case "toggle-handoff": {
+				if (!sessionId) return;
+				this.#handoffSessionId = this.#handoffSessionId === sessionId ? null : sessionId;
+				this.update();
+				return;
+			}
+			case "submit-handoff": {
+				if (!sessionId) return;
+				const wrap = target.closest(".surface-handoff-form");
+				const select = wrap?.querySelector<HTMLSelectElement>(".surface-handoff-target");
+				const input = wrap?.querySelector<HTMLInputElement>(".surface-handoff-prompt");
+				const targetSurfaceSlug = select?.value?.trim() ?? "";
+				const prompt = input?.value?.trim() ?? "";
+				if (!targetSurfaceSlug || !prompt) return;
+				this.#handoffSessionId = null;
+				void store
+					.spawnCrossSurfaceSession({
+						sourceSurfaceId: surfaceId,
+						targetSurfaceSlug,
+						prompt,
+						sourceRef: { sessionId },
+					})
+					.then(() => {
+						if (!this.#signal.aborted) this.update();
+					});
+				this.update();
 				return;
 			}
 			case "retry-session":

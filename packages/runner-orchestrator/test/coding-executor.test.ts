@@ -33,6 +33,7 @@ import {
 	parseCodingSubmission,
 	parseCodingTurnState,
 	prepareUnfinished,
+	publicationUnfinished,
 	TURN_START_UNFINISHED,
 	withinBytes,
 } from "../src/coding-executor.ts";
@@ -1010,33 +1011,53 @@ describe("the coding executor over a session turn", () => {
 		expect(w.host.detachSession).not.toHaveBeenCalled();
 	});
 
-	it("a publication that fails for another reason fails the turn and says so, instead of letting the lease lapse", async () => {
-		const w = world();
-		const report = vi.fn();
-		vi.mocked(w.host.publish).mockRejectedValueOnce(new Error("CODING_GIT_RECONCILIATION_REQUIRED"));
-		const finish = {
-			schema: "qorpera.coding-submission/v1",
-			workerId: w.world.claim.workerId,
-			sequence: 1,
-			kind: "finish",
-			state: "submitted",
-			summary: "Tests passed",
-			headSha,
-			operationKey: "done",
-		};
-		const control = withHook(w.control, endTurnOnPoll(w.world, "completed", finish));
-		const executor = new CloudCodingExecutor({ control, host: w.host, owner: "exec-test", turnPollMs: 1, report });
-		expect(await executor.runOnce(new AbortController().signal)).toBe("failed");
-		const completion = w.world.calls.find((c) => c.method === "qorpera_complete_coding_turn")!.args;
-		expect(completion.p_outcome).toBe("failed");
-		expect(completion.p_summary).toBe(PUBLICATION_UNFINISHED);
-		expect(completion.p_pull_request).toBeNull();
-		expect(report).toHaveBeenCalledWith(
-			"publish",
-			expect.objectContaining({ message: "CODING_GIT_RECONCILIATION_REQUIRED" }),
+	it("a publication that fails for another reason fails the turn and preserves its structured code, falling back to PUBLICATION_UNFINISHED", async () => {
+		for (const [failure, expected] of [
+			[
+				new Error("CODING_GIT_RECONCILIATION_REQUIRED"),
+				publicationUnfinished(new Error("CODING_GIT_RECONCILIATION_REQUIRED")),
+			],
+			[
+				Object.assign(new Error("broken pipe"), { code: "EPIPE" }),
+				publicationUnfinished(Object.assign(new Error("broken pipe"), { code: "EPIPE" })),
+			],
+			[new Error("socket hang up"), PUBLICATION_UNFINISHED],
+		] as [Error, string][]) {
+			const w = world();
+			const report = vi.fn();
+			vi.mocked(w.host.publish).mockRejectedValueOnce(failure);
+			const finish = {
+				schema: "qorpera.coding-submission/v1",
+				workerId: w.world.claim.workerId,
+				sequence: 1,
+				kind: "finish",
+				state: "submitted",
+				summary: "Tests passed",
+				headSha,
+				operationKey: "done",
+			};
+			const control = withHook(w.control, endTurnOnPoll(w.world, "completed", finish));
+			const executor = new CloudCodingExecutor({ control, host: w.host, owner: "exec-test", turnPollMs: 1, report });
+			expect(await executor.runOnce(new AbortController().signal)).toBe("failed");
+			const completion = w.world.calls.find((c) => c.method === "qorpera_complete_coding_turn")!.args;
+			expect(completion.p_outcome).toBe("failed");
+			expect(completion.p_summary).toBe(expected);
+			expect(completion.p_pull_request).toBeNull();
+			expect(report).toHaveBeenCalledWith("publish", failure);
+			expect(w.host.endTurn).toHaveBeenCalledTimes(1);
+			expect(w.host.detachSession).not.toHaveBeenCalled();
+		}
+		expect(publicationUnfinished(new Error("CODING_GIT_RECONCILIATION_REQUIRED"))).toContain(
+			"[code=CODING_GIT_RECONCILIATION_REQUIRED]",
 		);
-		expect(w.host.endTurn).toHaveBeenCalledTimes(1);
-		expect(w.host.detachSession).not.toHaveBeenCalled();
+		expect(publicationUnfinished(Object.assign(new Error("broken pipe"), { code: "EPIPE" }))).toContain(
+			"[code=CODING_PUBLICATION_UNFINISHED:EPIPE]",
+		);
+		expect(
+			publicationUnfinished(
+				new Error("wrapped", { cause: Object.assign(new Error("x"), { code: "CODE_HOST_TIMEOUT" }) }),
+			),
+		).toContain("[code=CODE_HOST_TIMEOUT]");
 	});
 
 	it("reports a non-retryable folder refusal instead of PUBLICATION_UNFINISHED on UNSAVED_REFUSED", async () => {
@@ -1135,6 +1156,8 @@ describe("the coding executor over a session turn", () => {
 		// stopped responding". Now the turn says what stopped it; an error that is no code reads as the generic one.
 		for (const [failure, code] of [
 			[new Error("CODING_ENVIRONMENT_UNAVAILABLE"), "CODING_ENVIRONMENT_UNAVAILABLE"],
+			[Object.assign(new Error("timed out"), { code: "ETIMEDOUT" }), "CODING_PREPARE_UNFINISHED:ETIMEDOUT"],
+			[Object.assign(new Error("git failed"), { code: "CODE_HOST_MAIN_FAILED" }), "CODE_HOST_MAIN_FAILED"],
 			[new Error("socket hang up"), "CODING_PREPARE_UNFINISHED"],
 		] as [Error, string][]) {
 			const w = world();

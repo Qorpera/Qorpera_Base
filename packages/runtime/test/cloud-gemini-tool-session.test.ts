@@ -1352,6 +1352,7 @@ describe("runCloudGeminiToolSession", () => {
 		});
 
 		expect(observed).toEqual([
+			{ kind: "model_turn", status: "succeeded" },
 			{ kind: "model_request", status: "succeeded" },
 			{ kind: "model_request", status: "succeeded" },
 		]);

@@ -237,11 +237,32 @@ function recoveryRequired(error: unknown): boolean {
 }
 /** A workspace that could not be prepared for a reason the host does not name: the turn did not start, nothing changed,
  * and the step's own code, when it is one, travels in the summary for the agent and the session's card. */
+const STRUCTURED_FAILURE_CODE = /^[A-Z][A-Z0-9_]{2,41}(?::[A-Z0-9_]{1,42})?$/;
+const STRUCTURED_FAILURE_CODE_TAG = /\[code=([A-Z][A-Z0-9_]{2,41}(?::[A-Z0-9_]{1,42})?)\]/;
+const STRUCTURED_FAILURE_SEGMENT = /^[A-Z][A-Z0-9_]{2,41}$/;
+
+function structuredFailureCode(error: unknown, fallback: string): string {
+	let current: unknown = error;
+	for (let depth = 0; depth < 3 && current !== undefined && current !== null; depth += 1) {
+		const raw =
+			typeof current === "object" && typeof (current as { code?: unknown }).code === "string"
+				? (current as { code: string }).code
+				: current instanceof Error
+					? STRUCTURED_FAILURE_CODE.test(current.message)
+						? current.message
+						: STRUCTURED_FAILURE_CODE_TAG.exec(current.message)?.[1]
+					: undefined;
+		if (raw && STRUCTURED_FAILURE_CODE.test(raw)) {
+			if (raw.includes(":") || raw.startsWith("CODING_") || raw.startsWith("CODE_HOST_")) return raw;
+			if (STRUCTURED_FAILURE_SEGMENT.test(raw)) return `${fallback}:${raw}`;
+		}
+		current = current instanceof Error ? current.cause : undefined;
+	}
+	return fallback;
+}
+
 export function prepareUnfinished(error: unknown): string {
-	const code =
-		error instanceof Error && /^[A-Z][A-Z0-9_]{2,80}(?::[A-Z0-9_]{1,80})?$/.test(error.message)
-			? error.message
-			: "CODING_PREPARE_UNFINISHED";
+	const code = structuredFailureCode(error, "CODING_PREPARE_UNFINISHED");
 	return `Preparing the session's workspace did not finish, so the coding turn did not start. Nothing was changed; a follow-up tries again. [code=${code}]`;
 }
 /** A turn whose start did not go through once its workspace was ready (10 Nov 2026: one turn in six ended as "the
@@ -306,6 +327,11 @@ export function landRefusal(
 /** A publication that failed for another reason than a refusal (the step's own code is in the executor's log). */
 export const PUBLICATION_UNFINISHED =
 	"Handing in the work did not finish, so it may not have reached the repository yet. The work is kept on the session's branch; finishing again hands it in. [code=CODING_PUBLICATION_UNFINISHED]";
+
+export function publicationUnfinished(error: unknown): string {
+	const code = structuredFailureCode(error, "CODING_PUBLICATION_UNFINISHED");
+	return `Handing in the work did not finish, so it may not have reached the repository yet. The work is kept on the session's branch; finishing again hands it in. [code=${code}]`;
+}
 export const COMPLETION_REFUSED =
 	"The work this turn did is kept, but Qorpera could not save the turn's result, so it does not show as finished. The fault is on Qorpera's side, not in the work. Sending the same message again will fail the same way until it is fixed. [code=CODING_COMPLETION_REFUSED]";
 export const PUBLICATION_FOLDER_REFUSED =
@@ -1402,7 +1428,7 @@ export class CloudCodingExecutor {
 							await complete("failed", PUBLICATION_FOLDER_REFUSED);
 							return "failed";
 						}
-						await complete("failed", PUBLICATION_UNFINISHED);
+						await complete("failed", publicationUnfinished(error));
 						return "failed";
 					}
 					if (!publication.pullRequest && !publication.noChange && !publication.landed && !publication.staged)

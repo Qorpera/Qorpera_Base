@@ -6,7 +6,11 @@ import { CLOUD_MACHINE_HOME, type JsonValue, POSTGRES_UUID_PATTERN } from "@qorp
 import type { CloudActionCall, CloudActionGateResult } from "./cloud-action-review.ts";
 import { type CloudHomeChannelKind, CloudHomeChannelRefused, cloudHomeChannelLines } from "./cloud-home-channel.ts";
 import type { CloudRunLog } from "./cloud-run-log.ts";
-import { CloudRuntimeDiagnosticError } from "./cloud-runtime-observability.ts";
+import {
+	CloudRuntimeDiagnosticError,
+	type CloudRuntimeObservability,
+	type CloudRuntimeObservationSpan,
+} from "./cloud-runtime-observability.ts";
 
 export const CLOUD_HOME_ENVIRONMENT_ID = "home";
 export const CLOUD_HOME_CWD = CLOUD_MACHINE_HOME.cwd;
@@ -525,6 +529,8 @@ export class CloudCodexHome {
 	readonly #patches = new Map<string, CloudCodexHomePatch>();
 	readonly #admitted = new Map<string, Promise<string | undefined>>();
 	readonly #patchNotices = new Set<() => void>();
+	readonly #observability?: CloudRuntimeObservability;
+	readonly #commandSpans = new Map<string, CloudRuntimeObservationSpan>();
 	#unnamed = 0;
 	#again = 0;
 	#opened = false;
@@ -541,6 +547,7 @@ export class CloudCodexHome {
 		program?: string;
 		review?: CloudCodexHomeReview;
 		steps?: CloudCodexHomeSteps;
+		observability?: CloudRuntimeObservability;
 		endSession?: (sessionId: string, reason: "ended" | "stopped") => Promise<void>;
 		signal: AbortSignal;
 	}) {
@@ -549,6 +556,7 @@ export class CloudCodexHome {
 		this.#machine = options.machine;
 		this.#review = options.review;
 		this.#steps = options.steps;
+		this.#observability = options.observability;
 		this.#signal = options.signal;
 		this.#endSession = options.endSession;
 		this.program = options.program;
@@ -580,15 +588,22 @@ export class CloudCodexHome {
 	noteItem(method: string, params: Record<string, unknown>): void {
 		if (method !== "item/started" && method !== "item/completed") return;
 		const item = params.item && typeof params.item === "object" ? (params.item as Record<string, unknown>) : {};
-		if (
-			method === "item/started" &&
-			item.type === "commandExecution" &&
-			typeof item.id === "string" &&
-			CALL_ID.test(item.id)
-		) {
-			const command = typeof item.command === "string" ? item.command : "";
-			this.#known.set(item.id, { tool: "exec_command", argumentsText: JSON.stringify({ command }), paths: [] });
-			remember(this.#known, MAX_REMEMBERED);
+		if (item.type === "commandExecution" && typeof item.id === "string" && CALL_ID.test(item.id)) {
+			if (method === "item/started") {
+				const command = typeof item.command === "string" ? item.command : "";
+				this.#known.set(item.id, { tool: "exec_command", argumentsText: JSON.stringify({ command }), paths: [] });
+				remember(this.#known, MAX_REMEMBERED);
+				if (this.#observability && !this.#commandSpans.has(item.id)) {
+					this.#commandSpans.set(item.id, this.#observability.start("home_command"));
+				}
+			} else if (method === "item/completed") {
+				const span = this.#commandSpans.get(item.id);
+				if (span) {
+					this.#commandSpans.delete(item.id);
+					const exitCode = typeof item.exitCode === "number" ? item.exitCode : 0;
+					span.finish(exitCode === 0 ? "succeeded" : "failed");
+				}
+			}
 		}
 		const patch = parseCloudCodexHomePatch(params.item);
 		if (!patch) return;
@@ -631,6 +646,8 @@ export class CloudCodexHome {
 	}
 
 	async close(reason: "ended" | "stopped" = "ended"): Promise<void> {
+		for (const span of this.#commandSpans.values()) span.finish(reason === "stopped" ? "cancelled" : "unconfirmed");
+		this.#commandSpans.clear();
 		for (const socket of this.#sockets) socket.destroy();
 		this.#sockets.clear();
 		for (const wake of this.#patchNotices) wake();

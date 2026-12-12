@@ -1866,7 +1866,13 @@ export class SurfaceCodeHostWorker {
 			async (job) => {
 				let files: readonly CodeSiteTreeFile[];
 				try {
-					files = (await this.#readBuiltTree(job, { repository, tree: builtTreeSha })).files;
+					files = (
+						await this.#readBuiltTree(job, {
+							repository,
+							tree: builtTreeSha,
+							...(this.#nativeEdge ? { native: true } : {}),
+						})
+					).files;
 				} catch (error) {
 					if (error instanceof CodeHostRefusal && error.code === "CODE_HOST_SITE_TREE_UNKNOWN") return null;
 					throw error;

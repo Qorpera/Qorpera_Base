@@ -6,6 +6,8 @@ import {
 	CODE_SITE_APP_COLLECT,
 	CODE_SITE_COLLECT,
 	CODE_SITE_DROP,
+	CODE_SITE_MAX_BYTES,
+	CODE_SITE_MAX_FILES,
 	type CodeSiteCollected,
 	type CodeSiteProblem,
 	codeSiteCollectAnswer,
@@ -43,7 +45,12 @@ import {
 } from "./coding-host-utils.ts";
 import { type LxdCodingMachineBinding, lxdCodingMachineName } from "./coding-machine.ts";
 import type { LxdInstanceExecPipeClient } from "./lxd-client.ts";
-import type { BlobUploadFetch } from "./site-blob-upload.ts";
+import {
+	type BlobUploadFetch,
+	NATIVE_SITE_MAX_BYTES,
+	NATIVE_SITE_MAX_FILE_BYTES,
+	NATIVE_SITE_MAX_FILES,
+} from "./site-blob-upload.ts";
 import { collectAndUploadPreviewBuildToEdge } from "./surface-preview-build-upload.ts";
 import { previewBuildOutcome, type SurfacePreviewBuildOutcome } from "./surface-preview-runner.ts";
 import { parseLeadingPackageInstall, previewWorkspaceDir, previewWorkspaceKey } from "./surface-preview-workspace.ts";
@@ -152,19 +159,19 @@ export class CodingSiteCollector {
 			signal,
 		);
 		if (!useNativeEdge || !nativeEdge || !execPipeClient) {
-			return previewBuildOutcome(run, build.recipe);
+			return previewBuildOutcome(run, build.recipe, { native: Boolean(nativeEdge) });
 		}
 		if (run.state !== "passed") {
-			return previewBuildOutcome(run, build.recipe);
+			return previewBuildOutcome(run, build.recipe, { native: true });
 		}
 		const ready = this.#context.active(claim);
 		if (!ready.folder) {
-			return previewBuildOutcome(run, build.recipe);
+			return previewBuildOutcome(run, build.recipe, { native: true });
 		}
 		const uid = ready.folder.uid;
 		const runName = codeChecksRunName(claim.sequence, build.attempt);
 		if (runName === null) {
-			return previewBuildOutcome(run, build.recipe);
+			return previewBuildOutcome(run, build.recipe, { native: true });
 		}
 		const srcDir =
 			warmKey !== null
@@ -200,12 +207,21 @@ export class CodingSiteCollector {
 		const { recipe, budget } = run;
 		const missed = (code: string): CodeSiteCollected => ({ state: "missed", code });
 		const isServerOnly = recipe.kind === "server";
+		const useNativeLimits = Boolean(this.#context.nativeEdge);
 		const own: Record<string, string> = {
 			...run.base,
 			QORPERA_CHECKS_REPOSITORY: run.repository,
 			QORPERA_SITE_FOLDER: recipe.folder,
 			QORPERA_SITE_ROOT_LINKS: run.rootLinks ? "allowed" : "refused",
 			...(recipe.dockerfile ? { QORPERA_SITE_DOCKERFILE: recipe.dockerfile } : {}),
+			...(useNativeLimits
+				? {
+						QORPERA_SITE_MAX_FILES: String(NATIVE_SITE_MAX_FILES),
+						QORPERA_SITE_MAX_BYTES: String(NATIVE_SITE_MAX_BYTES),
+						QORPERA_SITE_MAX_FILE_BYTES: String(NATIVE_SITE_MAX_FILE_BYTES),
+						QORPERA_SITE_MAX_FOLDERS: String(NATIVE_SITE_MAX_FILES),
+					}
+				: {}),
 		};
 		let names: string[];
 		try {
@@ -250,7 +266,10 @@ export class CodingSiteCollector {
 			site = missed(`CODE_SITE_COLLECT_${collected.receipt.state.toUpperCase()}`);
 		else {
 			const { receipt } = collected;
-			const ending = codeSiteCollectAnswer(receipt.output, receipt.exitCode, { allowEmpty: isServerOnly });
+			const ending = codeSiteCollectAnswer(receipt.output, receipt.exitCode, {
+				allowEmpty: isServerOnly,
+				native: useNativeLimits,
+			});
 			if (ending === null)
 				site = missed(
 					receipt.exitCode === 0 || receipt.exitCode === 3
@@ -260,8 +279,9 @@ export class CodingSiteCollector {
 			else if ("problem" in ending)
 				site = { problem: await this.#siteProblemMasked(ready, run, ending.problem, signal) };
 			else {
+				const requiresV2 = ending.made.files > CODE_SITE_MAX_FILES || ending.made.bytes > CODE_SITE_MAX_BYTES;
 				const extra = {
-					...(recipe.kind !== undefined ? { kind: recipe.kind } : {}),
+					...(recipe.kind !== undefined ? { kind: recipe.kind } : requiresV2 ? { kind: "static" as const } : {}),
 					...(recipe.dockerfile !== undefined ? { dockerfile: recipe.dockerfile } : {}),
 					...(recipe.port !== undefined ? { port: recipe.port } : {}),
 					...(recipe.healthPath !== undefined ? { healthPath: recipe.healthPath } : {}),

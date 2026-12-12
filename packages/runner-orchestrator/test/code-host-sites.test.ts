@@ -402,6 +402,9 @@ describe("code host: a repository's site tree (own code storage, step 4, part B)
 				problem: { code, path: null },
 			});
 		await tooMany({ files: { ...files, "f00/one-more.js": "x\n" } }, "SITE_TOO_MANY_FILES");
+		const nativeTree = await p.site({ files: { ...files, "f00/one-more.js": "x\n" } });
+		const nativeRead = await readCodeSiteTree(p.job, { repository: kept, tree: nativeTree, native: true });
+		expect(nativeRead.files).toHaveLength(501);
 		// The same 500 files with deep.js one folder further down: n, n/m and n/m/k, 101 folders.
 		const { "n/m/deep.js": deep, ...rest } = files;
 		await tooMany({ files: { ...rest, "n/m/k/deep.js": deep as string } }, "SITE_TOO_MANY_FOLDERS");

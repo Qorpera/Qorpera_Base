@@ -49,6 +49,7 @@ import {
 	SURFACE_PROGRESS_STEP_STATUSES,
 	SURFACE_PUBLISH_STATUSES,
 	SURFACE_REPORT_RESEARCH_KEYS,
+	SURFACE_REVIEW_POLICIES,
 	SURFACE_SESSION_ARTIFACT_FORMATS,
 	SURFACE_SESSION_ARTIFACT_KEY_PATTERN,
 	SURFACE_SESSION_ARTIFACT_KINDS,
@@ -56,6 +57,7 @@ import {
 	SURFACE_SESSION_STATES,
 	SURFACE_SOURCE_KINDS,
 	SURFACE_STATUSES,
+	SURFACE_STEER_MODES,
 	SURFACE_TALK_FILE,
 	type SurfaceArchetype,
 	type SurfaceAutomationStatus,
@@ -65,6 +67,7 @@ import {
 	type SurfaceKind,
 	type SurfacePreviewMode,
 	type SurfacePublishStatus,
+	type SurfaceReviewPolicy,
 	type SurfaceSessionArtifact,
 	type SurfaceSessionArtifactFormat,
 	type SurfaceSessionArtifactKind,
@@ -73,6 +76,7 @@ import {
 	type SurfaceSessionState,
 	type SurfaceSourceKind,
 	type SurfaceStatus,
+	type SurfaceSteerMode,
 	type SurfaceTalk,
 	surfaceReportLookDays,
 	surfaceReportMarkedKey,
@@ -318,6 +322,12 @@ export interface StartSurfaceSessionToolRequest {
 	readonly ownerLabel?: string | null;
 	readonly variantLabels?: readonly string[] | null;
 	readonly supersedeKey?: string | null;
+	readonly notifyOnReady?: boolean;
+	readonly callbackAgentId?: string | null;
+	readonly missionId?: string | null;
+	readonly parentRunId?: string | null;
+	readonly reviewPolicy?: SurfaceReviewPolicy;
+	readonly claimedPaths?: readonly string[];
 }
 
 export interface SteerSurfaceSessionRequest {
@@ -325,6 +335,26 @@ export interface SteerSurfaceSessionRequest {
 	readonly message: string;
 	readonly changeId: string | null;
 	readonly originLabel?: string | null;
+	readonly mode?: SurfaceSteerMode;
+}
+
+export interface CancelSurfaceSessionTurnRequest {
+	readonly sessionId: string;
+	readonly reason?: string | null;
+}
+
+export interface RequestSurfaceVerificationHandbackRequest {
+	readonly sessionId: string;
+	readonly kind: "verify" | "critic";
+	readonly feedback: string;
+	readonly changeId?: string | null;
+}
+
+export interface SurfaceVerificationHandbackResult {
+	readonly handbackId: string;
+	readonly state: "queued" | "capped";
+	readonly fixNumber: number;
+	readonly maxAttempts: number;
 }
 
 export interface StageSurfacePatchRequest {
@@ -409,11 +439,25 @@ export interface CloudSurfaceToolsPort {
 	startSurfaceSession(
 		request: StartSurfaceSessionToolRequest,
 		context: CloudToolContext,
-	): Promise<{ readonly sessionId: string; readonly explorationId: string | null }>;
+	): Promise<{
+		readonly sessionId: string;
+		readonly sessionIds?: readonly string[];
+		readonly explorationId: string | null;
+		readonly overlappingSiblings?: readonly JsonValue[];
+	}>;
 	steerSurfaceSession?(
 		request: SteerSurfaceSessionRequest,
 		context: CloudToolContext,
+	): Promise<{ readonly sessionId: string; readonly state: string; readonly pendingSteer?: boolean }>;
+	inspectSurfaceSession?(sessionId: string, context: CloudToolContext): Promise<Readonly<Record<string, JsonValue>>>;
+	cancelSurfaceSessionTurn?(
+		request: CancelSurfaceSessionTurnRequest,
+		context: CloudToolContext,
 	): Promise<{ readonly sessionId: string; readonly state: string }>;
+	requestVerificationHandback?(
+		request: RequestSurfaceVerificationHandbackRequest,
+		context: CloudToolContext,
+	): Promise<SurfaceVerificationHandbackResult>;
 	configureSurfaceRuntime?(
 		request: ConfigureSurfaceRuntimeRequest,
 		context: CloudToolContext,
@@ -429,6 +473,9 @@ export type SurfaceControlPlaneRpc =
 	| "qorpera_native_surface_archive"
 	| "qorpera_native_surface_start_session"
 	| "qorpera_native_surface_steer_session"
+	| "qorpera_native_surface_inspect_session"
+	| "qorpera_native_surface_cancel_session_turn"
+	| "qorpera_native_surface_request_verification_handback"
 	| "qorpera_native_surface_configure_runtime"
 	| "qorpera_native_surface_record_change"
 	| "qorpera_native_surface_upsert_artifact"
@@ -1058,16 +1105,39 @@ export function createControlPlaneSurfaceToolsPort(
 					...(request.supersedeKey !== undefined && request.supersedeKey !== null
 						? { p_supersede_key: request.supersedeKey }
 						: {}),
+					...(request.notifyOnReady !== undefined ? { p_notify_on_ready: request.notifyOnReady } : {}),
+					...(request.callbackAgentId !== undefined && request.callbackAgentId !== null
+						? { p_callback_agent_id: request.callbackAgentId }
+						: {}),
+					...(request.missionId !== undefined && request.missionId !== null
+						? { p_mission_id: request.missionId }
+						: {}),
+					...(request.parentRunId !== undefined && request.parentRunId !== null
+						? { p_parent_run_id: request.parentRunId }
+						: {}),
+					...(request.reviewPolicy !== undefined ? { p_review_policy: request.reviewPolicy } : {}),
+					...(request.claimedPaths && request.claimedPaths.length > 0
+						? { p_claimed_paths: [...request.claimedPaths] }
+						: {}),
 				},
 				context.signal,
 			);
 			const row = parseRecord(response, "startSurfaceSession");
+			const sessionId = parseUuid(row.sessionId, "startSurfaceSession.sessionId");
+			const sessionIds = Array.isArray(row.sessionIds)
+				? row.sessionIds.map((id, idx) => parseUuid(id, `startSurfaceSession.sessionIds[${idx}]`))
+				: undefined;
+			const overlappingSiblings = Array.isArray(row.overlappingSiblings)
+				? (row.overlappingSiblings as JsonValue[])
+				: undefined;
 			return {
-				sessionId: parseUuid(row.sessionId, "startSurfaceSession.sessionId"),
+				sessionId,
+				...(sessionIds !== undefined ? { sessionIds } : {}),
 				explorationId:
 					row.explorationId === null || row.explorationId === undefined
 						? null
 						: parseUuid(row.explorationId, "startSurfaceSession.explorationId"),
+				...(overlappingSiblings && overlappingSiblings.length > 0 ? { overlappingSiblings } : {}),
 			};
 		},
 
@@ -1080,6 +1150,7 @@ export function createControlPlaneSurfaceToolsPort(
 					p_message: request.message,
 					p_origin_label: request.originLabel ?? options.defaultOriginLabel ?? "Co-Founder",
 					...(request.changeId ? { p_change_id: request.changeId } : {}),
+					...(request.mode !== undefined ? { p_mode: request.mode } : {}),
 				},
 				context.signal,
 			);
@@ -1087,6 +1158,60 @@ export function createControlPlaneSurfaceToolsPort(
 			return {
 				sessionId: parseUuid(row.id ?? row.sessionId ?? request.sessionId, "steerSurfaceSession.sessionId"),
 				state: typeof row.state === "string" ? row.state : "queued",
+				...(typeof row.pendingSteer === "boolean" ? { pendingSteer: row.pendingSteer } : {}),
+			};
+		},
+
+		async inspectSurfaceSession(sessionId, context) {
+			const response = await rpc(
+				"qorpera_native_surface_inspect_session",
+				{
+					p_profile_id: context.companyId,
+					p_session_id: sessionId,
+				},
+				context.signal,
+			);
+			return parseRecord(response, "inspectSurfaceSession") as Readonly<Record<string, JsonValue>>;
+		},
+
+		async cancelSurfaceSessionTurn(request, context) {
+			const response = await rpc(
+				"qorpera_native_surface_cancel_session_turn",
+				{
+					p_profile_id: context.companyId,
+					p_session_id: request.sessionId,
+					...(request.reason !== undefined && request.reason !== null ? { p_reason: request.reason } : {}),
+				},
+				context.signal,
+			);
+			const row = parseRecord(response, "cancelSurfaceSessionTurn");
+			return {
+				sessionId: parseUuid(row.id ?? row.sessionId ?? request.sessionId, "cancelSurfaceSessionTurn.sessionId"),
+				state: typeof row.state === "string" ? row.state : "ready",
+			};
+		},
+
+		async requestVerificationHandback(request, context) {
+			const response = await rpc(
+				"qorpera_native_surface_request_verification_handback",
+				{
+					p_profile_id: context.companyId,
+					p_session_id: request.sessionId,
+					p_kind: request.kind,
+					p_feedback: request.feedback,
+					...(request.changeId !== undefined && request.changeId !== null
+						? { p_change_id: request.changeId }
+						: {}),
+				},
+				context.signal,
+			);
+			const row = parseRecord(response, "requestVerificationHandback");
+			const state = row.state === "capped" ? "capped" : "queued";
+			return {
+				handbackId: parseUuid(row.handbackId, "requestVerificationHandback.handbackId"),
+				state,
+				fixNumber: parseInteger(row.fixNumber, "requestVerificationHandback.fixNumber", 1, 4),
+				maxAttempts: parseInteger(row.maxAttempts ?? 3, "requestVerificationHandback.maxAttempts", 1, 10),
 			};
 		},
 
@@ -1815,7 +1940,7 @@ export function createStartSurfaceSessionTool(
 		name: "start_surface_session",
 		source: "runtime",
 		description:
-			"Launch a parallel scoped Session directly on a Surface. Optionally set explorationCount (2 or 3) and variantLabels to spawn side-by-side comparable directions.",
+			"Launch a parallel scoped Session directly on a Surface. Optionally set explorationCount (2 or 3) and variantLabels to spawn side-by-side comparable directions, notifyOnReady to wake you when the session or all exploration variants finish, and reviewPolicy ('checks_only' or 'critic') for automated verification handback.",
 		inputSchema: {
 			type: "object",
 			additionalProperties: false,
@@ -1844,6 +1969,28 @@ export function createStartSurfaceSessionTool(
 					description:
 						"Optional stable lower-case key (e.g. 'github-sync') for recurring upkeep or sync sessions; changes staged by this session supersede earlier unapproved changes on the same Surface carrying the same key.",
 				},
+				notifyOnReady: {
+					type: "boolean",
+					description:
+						"When true, wake you automatically once this session (or every variant in an exploration) finishes so you can inspect, synthesize, or follow up.",
+				},
+				reviewPolicy: {
+					type: "string",
+					enum: [...SURFACE_REVIEW_POLICIES],
+					description:
+						"Optional automated verification policy before notifying ready: 'none' (default), 'checks_only', or 'critic'.",
+				},
+				missionId: {
+					type: "string",
+					description: "Optional Mission UUID grouping related sessions across Surfaces.",
+				},
+				claimedPaths: {
+					type: "array",
+					maxItems: 32,
+					items: { type: "string", minLength: 1, maxLength: 300 },
+					description:
+						"Optional list of up to 32 disjoint relative repository/folder paths owned by this parallel session to detect and prevent merge conflicts across sibling sessions.",
+				},
 			},
 		},
 		parseArguments(value: JsonValue): JsonValue {
@@ -1853,7 +2000,18 @@ export function createStartSurfaceSessionTool(
 					value,
 					"start_surface_session",
 					["surfaceId", "prompt"],
-					["title", "explorationCount", "explorationTitle", "ownerLabel", "variantLabels", "supersedeKey"],
+					[
+						"title",
+						"explorationCount",
+						"explorationTitle",
+						"ownerLabel",
+						"variantLabels",
+						"supersedeKey",
+						"notifyOnReady",
+						"reviewPolicy",
+						"missionId",
+						"claimedPaths",
+					],
 				);
 			} catch (error) {
 				throw new CloudToolArgumentRefusal(error instanceof Error ? error.message : "Invalid arguments");
@@ -1869,6 +2027,19 @@ export function createStartSurfaceSessionTool(
 			const explorationTitle = parseOptionalBounded(raw.explorationTitle, "explorationTitle", 160);
 			const ownerLabel = parseOptionalBounded(raw.ownerLabel, "ownerLabel", MAX_OWNER_LABEL_CHARS);
 			const supersedeKey = parseSupersedeKeyArg(raw);
+			const notifyOnReady =
+				raw.notifyOnReady === undefined || raw.notifyOnReady === null
+					? undefined
+					: parseBooleanArg(raw.notifyOnReady, "notifyOnReady", false);
+			const reviewPolicy =
+				raw.reviewPolicy === undefined || raw.reviewPolicy === null
+					? undefined
+					: parseEnumArg(raw.reviewPolicy, SURFACE_REVIEW_POLICIES, "reviewPolicy");
+			let missionId: string | undefined;
+			if (raw.missionId !== undefined && raw.missionId !== null) {
+				if (!isUuid(raw.missionId)) throw new CloudToolArgumentRefusal("missionId must be a valid UUID");
+				missionId = raw.missionId;
+			}
 			let explorationCount: 2 | 3 | null = null;
 			if (raw.explorationCount !== undefined && raw.explorationCount !== null) {
 				if (raw.explorationCount !== 2 && raw.explorationCount !== 3) {
@@ -1901,6 +2072,33 @@ export function createStartSurfaceSessionTool(
 					explorationCount = variantLabels.length as 2 | 3;
 				}
 			}
+			let claimedPaths: string[] | undefined;
+			if (raw.claimedPaths !== undefined && raw.claimedPaths !== null) {
+				if (!Array.isArray(raw.claimedPaths) || raw.claimedPaths.length > 32) {
+					throw new CloudToolArgumentRefusal("claimedPaths must contain at most 32 relative paths");
+				}
+				const seen = new Set<string>();
+				claimedPaths = [];
+				for (const entry of raw.claimedPaths) {
+					if (typeof entry !== "string") {
+						throw new CloudToolArgumentRefusal("claimedPaths entries must be relative path strings");
+					}
+					const cleaned = entry.trim().replace(/^\/+|\/+$/g, "");
+					if (
+						!cleaned ||
+						Buffer.byteLength(cleaned) > 300 ||
+						cleaned.includes("\\") ||
+						cleaned.includes("\0") ||
+						cleaned.split("/").some((part) => !part || part === "." || part === "..")
+					) {
+						throw new CloudToolArgumentRefusal("claimedPaths entries must be safe relative paths");
+					}
+					if (!seen.has(cleaned)) {
+						seen.add(cleaned);
+						claimedPaths.push(cleaned);
+					}
+				}
+			}
 			return {
 				surfaceId: raw.surfaceId,
 				prompt,
@@ -1910,11 +2108,20 @@ export function createStartSurfaceSessionTool(
 				ownerLabel,
 				variantLabels,
 				...(supersedeKey !== undefined ? { supersedeKey } : {}),
+				...(notifyOnReady !== undefined ? { notifyOnReady } : {}),
+				...(reviewPolicy !== undefined ? { reviewPolicy } : {}),
+				...(missionId !== undefined ? { missionId } : {}),
+				...(claimedPaths && claimedPaths.length > 0 ? { claimedPaths } : {}),
 			};
 		},
 		async execute(argumentsValue: JsonValue, context: CloudToolContext) {
 			const parsed = argumentsValue as unknown as StartSurfaceSessionToolRequest;
-			let result: { readonly sessionId: string; readonly explorationId: string | null };
+			let result: {
+				readonly sessionId: string;
+				readonly sessionIds?: readonly string[];
+				readonly explorationId: string | null;
+				readonly overlappingSiblings?: readonly JsonValue[];
+			};
 			try {
 				result = await port.startSurfaceSession(parsed, context);
 			} catch (error) {
@@ -1925,7 +2132,11 @@ export function createStartSurfaceSessionTool(
 				value: cloudToolJsonText({
 					schema: "qorpera.surface-session-started/v1",
 					sessionId: result.sessionId,
+					sessionIds: result.sessionIds ? [...result.sessionIds] : [result.sessionId],
 					explorationId: result.explorationId,
+					...(result.overlappingSiblings && result.overlappingSiblings.length > 0
+						? { overlappingSiblings: [...result.overlappingSiblings] }
+						: {}),
 				}),
 			};
 		},
@@ -1939,7 +2150,7 @@ export function createSteerSurfaceSessionTool(port: {
 		name: "steer_surface_session",
 		source: "runtime",
 		description:
-			"Send steering direction or unblock a paused, conflicted, or failed Surface session and re-queue its next turn. Use when answering a Surface escalation directly or relaying the founder's decision.",
+			"Send steering direction or follow-up instructions to a Surface session in any non-discarded state (queued, running, ready, completed, paused, conflicted, or failed). Set mode='queue' to queue guidance after an active turn completes, or mode='interrupt' (default) to supersede an active turn immediately.",
 		inputSchema: {
 			type: "object",
 			additionalProperties: false,
@@ -1948,12 +2159,18 @@ export function createSteerSurfaceSessionTool(port: {
 				sessionId: { type: "string" },
 				message: { type: "string", minLength: 1, maxLength: SURFACE_MAX_PROMPT_CHARS },
 				changeId: { type: "string" },
+				mode: {
+					type: "string",
+					enum: [...SURFACE_STEER_MODES],
+					description:
+						"'interrupt' (default) supersedes a running turn immediately; 'queue' delivers after the current turn finishes.",
+				},
 			},
 		},
 		parseArguments(value: JsonValue): JsonValue {
 			let raw: Record<string, unknown>;
 			try {
-				raw = parseClosedRecord(value, "steer_surface_session", ["sessionId", "message"], ["changeId"]);
+				raw = parseClosedRecord(value, "steer_surface_session", ["sessionId", "message"], ["changeId", "mode"]);
 			} catch (error) {
 				throw new CloudToolArgumentRefusal(error instanceof Error ? error.message : "Invalid arguments");
 			}
@@ -1970,11 +2187,20 @@ export function createSteerSurfaceSessionTool(port: {
 				if (!isUuid(raw.changeId)) throw new CloudToolArgumentRefusal("changeId must be a valid UUID");
 				changeId = raw.changeId;
 			}
-			return { sessionId: raw.sessionId, message, changeId };
+			const mode =
+				raw.mode === undefined || raw.mode === null
+					? undefined
+					: parseEnumArg(raw.mode, SURFACE_STEER_MODES, "mode");
+			return {
+				sessionId: raw.sessionId,
+				message,
+				changeId,
+				...(mode !== undefined ? { mode } : {}),
+			};
 		},
 		async execute(argumentsValue: JsonValue, context: CloudToolContext) {
 			const parsed = argumentsValue as unknown as SteerSurfaceSessionRequest;
-			let result: { readonly sessionId: string; readonly state: string };
+			let result: { readonly sessionId: string; readonly state: string; readonly pendingSteer?: boolean };
 			try {
 				result = await port.steerSurfaceSession(parsed, context);
 			} catch (error) {
@@ -1984,6 +2210,101 @@ export function createSteerSurfaceSessionTool(port: {
 				kind: "text",
 				value: cloudToolJsonText({
 					schema: "qorpera.surface-session-steered/v1",
+					sessionId: result.sessionId,
+					state: result.state,
+					...(result.pendingSteer !== undefined ? { pendingSteer: result.pendingSteer } : {}),
+				}),
+			};
+		},
+	};
+}
+
+export function createInspectSurfaceSessionTool(port: {
+	inspectSurfaceSession: NonNullable<CloudSurfaceToolsPort["inspectSurfaceSession"]>;
+}): CloudNativeTool {
+	return {
+		name: "inspect_surface_session",
+		source: "runtime",
+		parallelRead: true,
+		description:
+			"Inspect a Surface session's current state, latest reply, checksSummary, progressSteps, staged changes, artifacts, preview status, verification handbacks, and exploration siblings.",
+		inputSchema: {
+			type: "object",
+			additionalProperties: false,
+			required: ["sessionId"],
+			properties: {
+				sessionId: { type: "string" },
+			},
+		},
+		parseArguments(value: JsonValue): JsonValue {
+			let raw: Record<string, unknown>;
+			try {
+				raw = parseClosedRecord(value, "inspect_surface_session", ["sessionId"], []);
+			} catch (error) {
+				throw new CloudToolArgumentRefusal(error instanceof Error ? error.message : "Invalid arguments");
+			}
+			if (!isUuid(raw.sessionId)) throw new CloudToolArgumentRefusal("sessionId must be a valid UUID");
+			return { sessionId: raw.sessionId };
+		},
+		async execute(argumentsValue: JsonValue, context: CloudToolContext) {
+			const { sessionId } = argumentsValue as { sessionId: string };
+			let result: Readonly<Record<string, JsonValue>>;
+			try {
+				result = await port.inspectSurfaceSession(sessionId, context);
+			} catch (error) {
+				relayControlRefusal(error);
+			}
+			return {
+				kind: "text",
+				value: cloudToolJsonText(result),
+			};
+		},
+	};
+}
+
+export function createCancelSurfaceSessionTurnTool(port: {
+	cancelSurfaceSessionTurn: NonNullable<CloudSurfaceToolsPort["cancelSurfaceSessionTurn"]>;
+}): CloudNativeTool {
+	return {
+		name: "cancel_surface_session_turn",
+		source: "runtime",
+		description:
+			"Stop a queued or running Surface session turn cleanly without discarding staged changes, returning the session to ready state so you can inspect or steer it.",
+		inputSchema: {
+			type: "object",
+			additionalProperties: false,
+			required: ["sessionId"],
+			properties: {
+				sessionId: { type: "string" },
+				reason: { type: "string", minLength: 1, maxLength: 500 },
+			},
+		},
+		parseArguments(value: JsonValue): JsonValue {
+			let raw: Record<string, unknown>;
+			try {
+				raw = parseClosedRecord(value, "cancel_surface_session_turn", ["sessionId"], ["reason"]);
+			} catch (error) {
+				throw new CloudToolArgumentRefusal(error instanceof Error ? error.message : "Invalid arguments");
+			}
+			if (!isUuid(raw.sessionId)) throw new CloudToolArgumentRefusal("sessionId must be a valid UUID");
+			const reason = parseOptionalBounded(raw.reason, "reason", 500);
+			return {
+				sessionId: raw.sessionId,
+				...(reason !== null ? { reason } : {}),
+			};
+		},
+		async execute(argumentsValue: JsonValue, context: CloudToolContext) {
+			const parsed = argumentsValue as unknown as CancelSurfaceSessionTurnRequest;
+			let result: { readonly sessionId: string; readonly state: string };
+			try {
+				result = await port.cancelSurfaceSessionTurn(parsed, context);
+			} catch (error) {
+				relayControlRefusal(error);
+			}
+			return {
+				kind: "text",
+				value: cloudToolJsonText({
+					schema: "qorpera.surface-session-cancelled/v1",
 					sessionId: result.sessionId,
 					state: result.state,
 				}),

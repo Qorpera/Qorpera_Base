@@ -325,6 +325,36 @@ function sessionCount(value: unknown): number {
 	return value;
 }
 
+export interface WebClaudeParallelCap {
+	readonly effectiveCap: number;
+	readonly globalDefaultCap: number;
+	readonly overrideCap: number | null;
+	readonly activeCount: number;
+	readonly minCap: number;
+	readonly maxCap: number;
+}
+
+function parseClaudeParallelCap(value: unknown): WebClaudeParallelCap {
+	const input =
+		value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
+	if (!input || input.schema !== "qorpera.member-claude-parallel-cap/v1") {
+		throw new Error("Invalid Claude parallel cap response.");
+	}
+	const whole = (value: unknown, min: number, max: number): number => {
+		if (typeof value !== "number" || !Number.isSafeInteger(value) || value < min || value > max) {
+			throw new Error("Invalid Claude parallel cap response.");
+		}
+		return value;
+	};
+	const minCap = whole(input.minCap, 1, 64);
+	const maxCap = whole(input.maxCap, minCap, 64);
+	const effectiveCap = whole(input.effectiveCap, minCap, maxCap);
+	const globalDefaultCap = whole(input.globalDefaultCap, minCap, maxCap);
+	const overrideCap = input.overrideCap === null ? null : whole(input.overrideCap, minCap, maxCap);
+	const activeCount = whole(input.activeCount, 0, Number.MAX_SAFE_INTEGER);
+	return { effectiveCap, globalDefaultCap, overrideCap, activeCount, minCap, maxCap };
+}
+
 export const planLogin = (connection: WebMemberConnection): boolean => connection.loginKind === "chatgpt_plan";
 
 export interface WebNativeSubscription {
@@ -345,6 +375,8 @@ export interface WebNativeSubscription {
 	recordRoutineOffer?(connectionId: string, signal?: AbortSignal): Promise<string>;
 	chatGptPlanAvailable?(signal?: AbortSignal): Promise<boolean>;
 	listClaudeLogins?(signal?: AbortSignal): Promise<WebClaudeLogins>;
+	getClaudeParallelCap?(signal?: AbortSignal): Promise<WebClaudeParallelCap>;
+	setClaudeParallelCap?(cap: number | null, signal?: AbortSignal): Promise<WebClaudeParallelCap>;
 	signOutClaude?(loginId: string, signal?: AbortSignal, nextLoginId?: string): Promise<void>;
 	useClaude?(loginId: string, signal?: AbortSignal): Promise<void>;
 	readClaude?(
@@ -1182,6 +1214,10 @@ export function createWebNativeSubscription(
 		revokeConnection: (input, signal) => client(signal).revokeConnection({ ...input, profileId }),
 		listClaudeLogins: async (signal) =>
 			parseClaudeLogins(await rpc("qorpera_list_claude_logins", { p_profile_id: profileId }, signal)),
+		getClaudeParallelCap: async (signal) =>
+			parseClaudeParallelCap(await rpc("qorpera_get_my_claude_parallel_cap", {}, signal)),
+		setClaudeParallelCap: async (cap, signal) =>
+			parseClaudeParallelCap(await rpc("qorpera_set_my_claude_parallel_cap", { p_cap: cap }, signal)),
 		readClaude: async ({ loginId, force = false, reset }, signal) =>
 			withScopedCloudDeadline(
 				[companySignal, signal],

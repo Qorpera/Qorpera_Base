@@ -1,8 +1,14 @@
-import type { TraceRecorder, TraceSpan } from "@qorpera/contracts";
+import type { SwarmDiagnosticsReport, TraceRecorder, TraceSpan } from "@qorpera/contracts";
 import { h, replace } from "../../ui/dom.ts";
 import { t } from "../../ui/preferences.ts";
 
 export type DiagnosticsFilter = "all" | "active" | "slow" | "errors";
+export type DiagnosticsTab = "browser" | "swarm";
+
+export interface SwarmDiagnosticsPort {
+	readonly load: (days: number, signal?: AbortSignal) => Promise<SwarmDiagnosticsReport>;
+	readonly dismissLesson?: (lessonId: string, signal?: AbortSignal) => Promise<void>;
+}
 
 const SLOW_THRESHOLD_MS = 500;
 const RENDER_THROTTLE_MS = 120;
@@ -27,12 +33,22 @@ function copyText(text: string): void {
 export class DiagnosticsView {
 	readonly el: HTMLElement;
 	readonly #traces: TraceRecorder;
+	readonly #swarm: SwarmDiagnosticsPort | undefined;
+	readonly #tabsBar = h("div", { class: "diagnostics-mode-tabs", role: "tablist", hidden: true });
+	readonly #browserPanel = h("div", { class: "diagnostics-browser-panel" });
+	readonly #swarmPanel = h("div", { class: "diagnostics-swarm-panel", hidden: true });
 	readonly #summary = h("div", { class: "diagnostics-summary" });
 	readonly #filtersEl = h("div", { class: "diagnostics-filters", role: "group", "aria-label": t("Filter requests") });
 	readonly #opsBody = h("tbody");
 	readonly #opsSection = h("section", { class: "settings-group diagnostics-ops" });
 	readonly #timelineList = h("div", { class: "diagnostics-timeline" });
 	readonly #copyJsonButton: HTMLButtonElement;
+	#tab: DiagnosticsTab = "browser";
+	#swarmDays = 7;
+	#swarmReport: SwarmDiagnosticsReport | null = null;
+	#swarmLoading = false;
+	#swarmError: string | null = null;
+	#expandedRunId: string | null = null;
 	#filter: DiagnosticsFilter = "all";
 	#unsubscribe: (() => void) | undefined;
 	#disposed = false;
@@ -42,9 +58,12 @@ export class DiagnosticsView {
 	#copiedSpanId: string | null = null;
 	#copiedJson = false;
 	#copyResetTimer: ReturnType<typeof setTimeout> | undefined;
+	readonly #signal: AbortSignal | undefined;
 
-	constructor(traces: TraceRecorder, signal?: AbortSignal) {
+	constructor(traces: TraceRecorder, signal?: AbortSignal, swarm?: SwarmDiagnosticsPort) {
 		this.#traces = traces;
+		this.#signal = signal;
+		this.#swarm = swarm;
 		this.#copyJsonButton = h(
 			"button",
 			{
@@ -107,6 +126,8 @@ export class DiagnosticsView {
 			this.#timelineList,
 		);
 
+		this.#browserPanel.append(this.#summary, this.#opsSection, timelineSection);
+
 		this.el = h(
 			"div",
 			{ class: "diagnostics-view" },
@@ -116,9 +137,9 @@ export class DiagnosticsView {
 				{ class: "settings-lead" },
 				t("Live browser request timings, slow operations, and request IDs for this session."),
 			),
-			this.#summary,
-			this.#opsSection,
-			timelineSection,
+			this.#tabsBar,
+			this.#browserPanel,
+			this.#swarmPanel,
 		);
 
 		this.render();
@@ -191,8 +212,420 @@ export class DiagnosticsView {
 		return [...spans];
 	}
 
+	setTab(next: DiagnosticsTab): void {
+		if (next === "swarm" && !this.#swarm) return;
+		if (this.#tab === next) return;
+		this.#tab = next;
+		this.render();
+		if (next === "swarm" && !this.#swarmReport && !this.#swarmLoading) {
+			void this.refreshSwarm();
+		}
+	}
+
+	async refreshSwarm(days = this.#swarmDays): Promise<void> {
+		if (!this.#swarm || this.#disposed) return;
+		this.#swarmDays = days;
+		this.#swarmLoading = true;
+		this.#swarmError = null;
+		this.render();
+		try {
+			const report = await this.#swarm.load(days, this.#signal);
+			if (this.#disposed) return;
+			this.#swarmReport = report;
+		} catch (error) {
+			if (this.#disposed) return;
+			this.#swarmError = error instanceof Error ? error.message : t("Could not load swarm diagnostics.");
+		} finally {
+			this.#swarmLoading = false;
+			if (!this.#disposed) this.render();
+		}
+	}
+
+	async #dismissLesson(lessonId: string): Promise<void> {
+		if (!this.#swarm?.dismissLesson || this.#disposed) return;
+		try {
+			await this.#swarm.dismissLesson(lessonId, this.#signal);
+			if (this.#disposed) return;
+			if (this.#swarmReport) {
+				this.#swarmReport = {
+					...this.#swarmReport,
+					lessons: this.#swarmReport.lessons.filter((lesson) => lesson.id !== lessonId),
+				};
+			}
+			this.render();
+		} catch (error) {
+			if (this.#disposed) return;
+			this.#swarmError = error instanceof Error ? error.message : t("Could not dismiss lesson.");
+			this.render();
+		}
+	}
+
+	#renderSwarmPanel(): void {
+		if (!this.#swarm) return;
+		const controls = h(
+			"div",
+			{ class: "diagnostics-bar diagnostics-swarm-bar" },
+			h(
+				"div",
+				{ class: "diagnostics-filters", role: "group" },
+				...[7, 21, 30].map((days) =>
+					h(
+						"button",
+						{
+							type: "button",
+							class: `diagnostics-filter${this.#swarmDays === days ? " is-active" : ""}`,
+							"data-swarm-days": String(days),
+							"aria-pressed": String(this.#swarmDays === days),
+							onclick: () => void this.refreshSwarm(days),
+						},
+						t("{days} days", { days: String(days) }),
+					),
+				),
+			),
+			h(
+				"button",
+				{
+					type: "button",
+					class: "btn btn-sm",
+					"data-act": "swarm-refresh",
+					disabled: this.#swarmLoading,
+					onclick: () => void this.refreshSwarm(this.#swarmDays),
+				},
+				t("Refresh"),
+			),
+		);
+
+		if (this.#swarmError) {
+			replace(this.#swarmPanel, controls, h("p", { class: "diagnostics-row-error" }, this.#swarmError));
+			return;
+		}
+		if (!this.#swarmReport) {
+			replace(
+				this.#swarmPanel,
+				controls,
+				h(
+					"p",
+					{ class: "muted small diagnostics-empty" },
+					this.#swarmLoading ? t("Loading swarm runtime…") : t("No swarm telemetry yet."),
+				),
+			);
+			return;
+		}
+
+		const report = this.#swarmReport;
+		const s = report.summary;
+		const metricCard = (label: string, value: string, tone?: "error" | "warn" | "live"): HTMLElement =>
+			h(
+				"div",
+				{ class: `diagnostics-kpi${tone ? ` is-${tone}` : ""}` },
+				h("span", { class: "diagnostics-kpi-label" }, label),
+				h("strong", { class: "diagnostics-kpi-value" }, value),
+			);
+
+		const kpis = h(
+			"div",
+			{ class: "diagnostics-summary" },
+			metricCard(t("Agent runs"), String(s.totalRuns)),
+			metricCard(t("Failure rate"), `${s.failureRatePct}%`, s.failureRatePct >= 10 ? "error" : undefined),
+			metricCard(t("Discard rate"), `${s.discardRatePct}%`, s.discardRatePct >= 40 ? "warn" : undefined),
+			metricCard(
+				t("Subagent adoption"),
+				`${s.subagentAdoptionPct}%`,
+				s.subagentAdoptionPct > 0 ? "live" : undefined,
+			),
+			metricCard(t("Token spend"), `$${s.totalCostUsd.toFixed(2)}`),
+			metricCard(
+				t("Active swarm"),
+				t("{coding} coding · {missions} missions", {
+					coding: String(s.activeCodingSessions),
+					missions: String(s.activeMissions + s.readyMissions),
+				}),
+				s.activeCodingSessions > 0 || s.activeMissions > 0 ? "live" : undefined,
+			),
+		);
+
+		const harnessSection =
+			report.byHarness.length > 0
+				? h(
+						"section",
+						{ class: "settings-group diagnostics-swarm-harnesses" },
+						h("h2", null, t("By harness")),
+						h(
+							"div",
+							{ class: "diagnostics-table-wrap" },
+							h(
+								"table",
+								{ class: "diagnostics-table" },
+								h(
+									"thead",
+									null,
+									h(
+										"tr",
+										null,
+										h("th", null, t("Harness")),
+										h("th", null, t("Runs")),
+										h("th", null, t("Failed")),
+										h("th", null, t("Subagents")),
+										h("th", null, t("Avg duration")),
+										h("th", null, t("Spend")),
+									),
+								),
+								h(
+									"tbody",
+									null,
+									...report.byHarness.map((row) =>
+										h(
+											"tr",
+											null,
+											h("td", null, row.harness),
+											h("td", null, String(row.runs)),
+											h("td", { class: row.failedRuns > 0 ? "is-error" : "" }, String(row.failedRuns)),
+											h("td", null, String(row.subagentCalls)),
+											h("td", null, formatMs(row.avgDurationMs)),
+											h("td", null, `$${row.costUsd.toFixed(2)}`),
+										),
+									),
+								),
+							),
+						),
+					)
+				: null;
+
+		const surfaceSection =
+			report.bySurface.length > 0
+				? h(
+						"section",
+						{ class: "settings-group diagnostics-swarm-surfaces" },
+						h("h2", null, t("By Surface")),
+						h(
+							"div",
+							{ class: "diagnostics-table-wrap" },
+							h(
+								"table",
+								{ class: "diagnostics-table" },
+								h(
+									"thead",
+									null,
+									h(
+										"tr",
+										null,
+										h("th", null, t("Surface")),
+										h("th", null, t("Sessions")),
+										h("th", null, t("Failed")),
+										h("th", null, t("Resolved")),
+										h("th", null, t("Discarded")),
+										h("th", null, t("Discard rate")),
+									),
+								),
+								h(
+									"tbody",
+									null,
+									...report.bySurface.map((row) =>
+										h(
+											"tr",
+											null,
+											h("td", null, row.surfaceTitle),
+											h("td", null, String(row.sessions)),
+											h(
+												"td",
+												{ class: row.failedSessions > 0 ? "is-error" : "" },
+												String(row.failedSessions),
+											),
+											h("td", null, String(row.resolvedChanges)),
+											h("td", null, String(row.discardedChanges)),
+											h(
+												"td",
+												{ class: row.discardRatePct >= 40 ? "is-warn" : "" },
+												`${row.discardRatePct}%`,
+											),
+										),
+									),
+								),
+							),
+						),
+					)
+				: null;
+
+		const categoriesSection =
+			report.discardCategories.length > 0
+				? h(
+						"section",
+						{ class: "settings-group diagnostics-swarm-discards" },
+						h("h2", null, t("Discard reasons")),
+						h(
+							"div",
+							{ class: "diagnostics-discard-chips" },
+							...report.discardCategories.map((cat) =>
+								h("span", { class: "diagnostics-pill" }, `${cat.category}: ${cat.count}`),
+							),
+						),
+					)
+				: null;
+
+		const lessonsSection =
+			report.lessons.length > 0
+				? h(
+						"section",
+						{ class: "settings-group diagnostics-swarm-lessons" },
+						h("h2", null, t("Distilled lessons")),
+						h(
+							"div",
+							{ class: "diagnostics-lessons-list" },
+							...report.lessons.map((lesson) =>
+								h(
+									"div",
+									{ class: "diagnostics-lesson-row", "data-lesson-id": lesson.id },
+									h(
+										"div",
+										{ class: "diagnostics-lesson-copy" },
+										h("span", { class: "diagnostics-pill" }, lesson.surfaceTitle ?? t("Company-wide")),
+										lesson.category ? h("span", { class: "diagnostics-pill" }, lesson.category) : null,
+										h("span", { class: "diagnostics-lesson-text" }, lesson.lesson),
+									),
+									this.#swarm?.dismissLesson
+										? h(
+												"button",
+												{
+													type: "button",
+													class: "btn btn-sm",
+													"data-act": "dismiss-lesson",
+													"data-lesson-id": lesson.id,
+													onclick: () => void this.#dismissLesson(lesson.id),
+												},
+												t("Dismiss"),
+											)
+										: null,
+								),
+							),
+						),
+					)
+				: null;
+
+		const runsSection = h(
+			"section",
+			{ class: "settings-group diagnostics-swarm-runs" },
+			h("h2", null, t("Recent run traces")),
+			report.recentRuns.length === 0
+				? h("p", { class: "muted small diagnostics-empty" }, t("No agent runs recorded in this window."))
+				: h(
+						"div",
+						{ class: "diagnostics-timeline" },
+						...report.recentRuns.map((run) => {
+							const expanded = this.#expandedRunId === run.runId;
+							const tone = run.outcome === "failed" ? "error" : run.outcome === "succeeded" ? "ok" : "warn";
+							return h(
+								"div",
+								{
+									class: `diagnostics-row is-${tone}`,
+									"data-run-id": run.runId,
+								},
+								h(
+									"button",
+									{
+										type: "button",
+										class: "diagnostics-row-head diagnostics-run-toggle",
+										"aria-expanded": String(expanded),
+										onclick: () => {
+											this.#expandedRunId = expanded ? null : run.runId;
+											this.render();
+										},
+									},
+									h("span", { class: `diagnostics-dot is-${tone}` }),
+									h("span", { class: "diagnostics-row-name" }, `${run.harness} · ${run.runKind}`),
+									run.model ? h("span", { class: "diagnostics-pill" }, run.model) : null,
+									h("span", { class: "diagnostics-pill" }, run.outcome),
+									run.subagentCalls > 0
+										? h(
+												"span",
+												{ class: "diagnostics-pill is-timing" },
+												t("{count} subagents (depth {depth})", {
+													count: String(run.subagentCalls),
+													depth: String(run.maxSubagentDepth),
+												}),
+											)
+										: null,
+									h("span", { class: "diagnostics-row-dur" }, formatMs(run.durationMs)),
+								),
+								expanded
+									? h(
+											"div",
+											{ class: "diagnostics-run-detail" },
+											h(
+												"p",
+												{ class: "small muted" },
+												t("Tokens: {in} in ({cached} cached) · {out} out · {tools} tool calls · {cost}", {
+													in: String(run.inputTokens),
+													cached: String(run.cachedInputTokens),
+													out: String(run.outputTokens),
+													tools: String(run.toolCalls),
+													cost: `$${run.costUsd.toFixed(4)}`,
+												}),
+											),
+											run.errorCode ? h("p", { class: "diagnostics-row-error" }, run.errorCode) : null,
+											run.stepHighlights.length > 0
+												? h(
+														"pre",
+														{ class: "diagnostics-step-json" },
+														JSON.stringify(run.stepHighlights.slice(0, 12), null, 2),
+													)
+												: null,
+										)
+									: null,
+							);
+						}),
+					),
+		);
+
+		replace(
+			this.#swarmPanel,
+			controls,
+			kpis,
+			harnessSection,
+			surfaceSection,
+			categoriesSection,
+			lessonsSection,
+			runsSection,
+		);
+	}
+
 	render(): void {
 		this.#lastRenderAtMs = performance.now();
+		this.#tabsBar.hidden = !this.#swarm;
+		if (this.#swarm) {
+			replace(
+				this.#tabsBar,
+				h(
+					"button",
+					{
+						type: "button",
+						role: "tab",
+						class: `diagnostics-filter${this.#tab === "browser" ? " is-active" : ""}`,
+						"data-diag-tab": "browser",
+						"aria-selected": String(this.#tab === "browser"),
+						onclick: () => this.setTab("browser"),
+					},
+					t("Browser requests"),
+				),
+				h(
+					"button",
+					{
+						type: "button",
+						role: "tab",
+						class: `diagnostics-filter${this.#tab === "swarm" ? " is-active" : ""}`,
+						"data-diag-tab": "swarm",
+						"aria-selected": String(this.#tab === "swarm"),
+						onclick: () => this.setTab("swarm"),
+					},
+					t("Swarm runtime"),
+				),
+			);
+		}
+		this.#browserPanel.hidden = this.#tab !== "browser";
+		this.#swarmPanel.hidden = this.#tab !== "swarm";
+		if (this.#tab === "swarm") {
+			this.#renderSwarmPanel();
+			return;
+		}
 		const allSpans = this.#traces.snapshot();
 		const stats = this.#traces.stats(SLOW_THRESHOLD_MS);
 		const ops = this.#traces.operations(8);

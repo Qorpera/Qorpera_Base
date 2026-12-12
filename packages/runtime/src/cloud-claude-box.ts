@@ -12,9 +12,11 @@ import {
 	CLAUDE_FILE_UNREADABLE,
 	CLAUDE_REVIEW_HOOK_PATH,
 	CLAUDE_REVIEW_HOOK_TOOLS,
+	CLAUDE_SUBAGENT_GUARD_HOOK_SECONDS,
 	type ClaudeFileChange,
 	CloudClaudeFilesGate,
 	cloudClaudeFileCall,
+	cloudClaudeSubagentTerminalToolGuard,
 } from "./cloud-claude-home-review.ts";
 import {
 	CLOUD_CLAUDE_SHELL_SOCKET_NAME,
@@ -87,8 +89,54 @@ export interface ClaudeBoxProofWeakening {
 }
 
 export const CLAUDE_REVIEW_HOOK_SECONDS = 600;
+export const CLAUDE_WARM_REVIEWER_CONCURRENCY = 4;
+const CLAUDE_SUBAGENT_GUARD_TOOL_NAME = /^[A-Za-z0-9_:-]{1,128}$/;
 
-export function claudeBoxSettings(weakening?: ClaudeBoxProofWeakening, options: { reviewHook?: boolean } = {}): string {
+function normalizeSubagentGuardTools(tools?: readonly string[]): readonly string[] {
+	if (!tools || tools.length === 0) return [];
+	const unique = new Set<string>();
+	for (const tool of tools) {
+		if (!CLAUDE_SUBAGENT_GUARD_TOOL_NAME.test(tool) || unique.has(tool)) {
+			throw new Error("Invalid Claude subagent guard tools");
+		}
+		unique.add(tool);
+	}
+	return [...unique];
+}
+
+export function claudeBoxSettings(
+	weakening?: ClaudeBoxProofWeakening,
+	options: { reviewHook?: boolean; subagentGuardTools?: readonly string[] } = {},
+): string {
+	const guardTools = normalizeSubagentGuardTools(options.subagentGuardTools);
+	const preToolUse: {
+		matcher: string;
+		hooks: { type: "command"; command: string; timeout: number }[];
+	}[] = [];
+	if (options.reviewHook) {
+		preToolUse.push({
+			matcher: CLAUDE_REVIEW_HOOK_TOOLS.join("|"),
+			hooks: [
+				{
+					type: "command",
+					command: CLAUDE_BOX_PATHS.reviewHook,
+					timeout: CLAUDE_REVIEW_HOOK_SECONDS,
+				},
+			],
+		});
+	}
+	if (guardTools.length > 0) {
+		preToolUse.push({
+			matcher: guardTools.join("|"),
+			hooks: [
+				{
+					type: "command",
+					command: CLAUDE_BOX_PATHS.reviewHook,
+					timeout: CLAUDE_SUBAGENT_GUARD_HOOK_SECONDS,
+				},
+			],
+		});
+	}
 	return `${JSON.stringify({
 		permissions: {
 			defaultMode: "bypassPermissions",
@@ -96,24 +144,7 @@ export function claudeBoxSettings(weakening?: ClaudeBoxProofWeakening, options: 
 		},
 		sandbox: { enabled: false },
 		attribution: { commit: "", pr: "" },
-		...(options.reviewHook
-			? {
-					hooks: {
-						PreToolUse: [
-							{
-								matcher: CLAUDE_REVIEW_HOOK_TOOLS.join("|"),
-								hooks: [
-									{
-										type: "command",
-										command: CLAUDE_BOX_PATHS.reviewHook,
-										timeout: CLAUDE_REVIEW_HOOK_SECONDS,
-									},
-								],
-							},
-						],
-					},
-				}
-			: {}),
+		...(preToolUse.length > 0 ? { hooks: { PreToolUse: preToolUse } } : {}),
 	})}\n`;
 }
 
@@ -398,6 +429,7 @@ export function claudeBoxInvocation(options: {
 	tools?: readonly ClaudeBoxTool[];
 	systemNote?: boolean;
 	reviewHook?: boolean;
+	subagentGuardTools?: readonly string[];
 	homeFolders?: readonly string[];
 	cwd?: string;
 	mcp?: { readonly socketPath: string; readonly serverName?: string };
@@ -409,6 +441,8 @@ export function claudeBoxInvocation(options: {
 	const login = options.login === "token" ? "token" : "folder";
 	const config = options.login === "token" ? s.config : options.login.folder;
 	const { folders, cwd } = resolveBoxFoldersAndCwd(options.homeFolders, options.cwd);
+	const guardTools = normalizeSubagentGuardTools(options.subagentGuardTools);
+	const hasHookBinary = Boolean(options.reviewHook) || guardTools.length > 0;
 	if (options.tmpDir !== undefined) {
 		assertClaudeTmpDir(options.tmpDir);
 		if (!folders.includes("/tmp") || options.reviewHook) throw new Error("Invalid Claude tmpDir");
@@ -455,7 +489,7 @@ export function claudeBoxInvocation(options: {
 		"--ro-bind",
 		s.rg,
 		`${CLAUDE_BOX_PATHS.searchBin}/rg`,
-		...(options.reviewHook ? ["--ro-bind", s.reviewHook, CLAUDE_BOX_PATHS.reviewHook] : []),
+		...(hasHookBinary ? ["--ro-bind", s.reviewHook, CLAUDE_BOX_PATHS.reviewHook] : []),
 		"--ro-bind",
 		s.settings,
 		CLAUDE_BOX_PATHS.settings,
@@ -736,46 +770,58 @@ export class ClaudeCodeReviewer implements CloudActionReviewer {
 	readonly #run: (input: ReviewInput, signal: AbortSignal) => Promise<unknown>;
 	readonly #onClose?: () => void | Promise<void>;
 	readonly #closing = new AbortController();
-	#queue: Promise<unknown> = Promise.resolve();
+	readonly #maxConcurrency: number;
+	#active = 0;
+	readonly #waiters: (() => void)[] = [];
 	reviews = 0;
 
 	constructor(
 		run: (input: ReviewInput, signal: AbortSignal) => Promise<unknown>,
 		onClose?: () => void | Promise<void>,
+		maxConcurrency = 1,
 	) {
 		this.#run = run;
 		this.#onClose = onClose;
+		this.#maxConcurrency = Math.max(1, Math.floor(maxConcurrency));
+	}
+
+	#release(): void {
+		const next = this.#waiters.shift();
+		if (next) next();
+		else this.#active = Math.max(0, this.#active - 1);
 	}
 
 	review(input: ReviewInput, signal: AbortSignal): Promise<unknown> {
 		return withAbortScopes([signal, this.#closing.signal], async (both) => {
 			both.throwIfAborted();
-			const wait = this.#queue;
-			let release!: () => void;
-			const mine = new Promise<void>((resolve) => {
-				release = resolve;
-			});
-			this.#queue = wait.then(() => mine);
-			try {
+			if (this.#active < this.#maxConcurrency) {
+				this.#active += 1;
+			} else {
 				await new Promise<void>((resolve, reject) => {
-					const onAbort = () => reject(both.reason);
+					let settled = false;
+					const onGrant = (): void => {
+						if (settled) return;
+						settled = true;
+						both.removeEventListener("abort", onAbort);
+						resolve();
+					};
+					const onAbort = (): void => {
+						if (settled) return;
+						settled = true;
+						const index = this.#waiters.indexOf(onGrant);
+						if (index >= 0) this.#waiters.splice(index, 1);
+						reject(both.reason);
+					};
 					both.addEventListener("abort", onAbort, { once: true });
-					wait.then(
-						() => {
-							both.removeEventListener("abort", onAbort);
-							resolve();
-						},
-						() => {
-							both.removeEventListener("abort", onAbort);
-							resolve();
-						},
-					);
+					this.#waiters.push(onGrant);
 				});
+			}
+			try {
 				both.throwIfAborted();
 				this.reviews += 1;
 				return await this.#run(input, both);
 			} finally {
-				release();
+				this.#release();
 			}
 		});
 	}
@@ -1094,6 +1140,45 @@ export class WarmClaudeReviewer {
 	}
 }
 
+export class WarmClaudeReviewerPool {
+	readonly #options: ReviewerRunnerOptions;
+	readonly #idle: WarmClaudeReviewer[] = [];
+	readonly #all = new Set<WarmClaudeReviewer>();
+	#closed = false;
+
+	constructor(options: ReviewerRunnerOptions) {
+		this.#options = options;
+	}
+
+	async review(input: ReviewInput, signal: AbortSignal): Promise<unknown> {
+		signal.throwIfAborted();
+		if (this.#closed) throw new Error("The reviewer is closed");
+		let worker = this.#idle.pop();
+		if (!worker) {
+			worker = new WarmClaudeReviewer(this.#options);
+			this.#all.add(worker);
+		}
+		try {
+			return await worker.review(input, signal);
+		} finally {
+			if (this.#closed) {
+				this.#all.delete(worker);
+				await worker.close().catch(() => undefined);
+			} else {
+				this.#idle.push(worker);
+			}
+		}
+	}
+
+	async close(): Promise<void> {
+		this.#closed = true;
+		this.#idle.length = 0;
+		const workers = [...this.#all];
+		this.#all.clear();
+		await Promise.all(workers.map((worker) => worker.close().catch(() => undefined)));
+	}
+}
+
 async function runClaudeReviewer(
 	options: ReviewerRunnerOptions,
 	input: ReviewInput,
@@ -1262,6 +1347,7 @@ export interface ClaudeCodeBoxOptions {
 	cwd?: string;
 	shellBaseEnv?: Readonly<Record<string, string>>;
 	mcp?: { readonly socketPath: string; readonly serverName?: string };
+	subagentGuardTools?: readonly string[];
 	tmpDir?: string;
 	resumeSessionId?: string;
 	signal: AbortSignal;
@@ -1358,6 +1444,8 @@ async function startBox(
 		...(options.resumeSessionId !== undefined ? { resumeSessionId: options.resumeSessionId } : {}),
 	});
 	const { folders } = resolveBoxFoldersAndCwd(options.homeFolders, options.cwd);
+	const guardTools = normalizeSubagentGuardTools(options.subagentGuardTools);
+	const guardToolSet = new Set(guardTools);
 	if (options.mcp) {
 		if (!isAbsolute(options.mcp.socketPath) || options.mcp.socketPath.includes("\0"))
 			throw new Error("Invalid Claude MCP socket");
@@ -1437,10 +1525,17 @@ async function startBox(
 	};
 	try {
 		for (const folder of [s.config, s.home, s.mount]) await mkdir(folder, { mode: 0o700 });
-		await writeFile(s.settings, claudeBoxSettings(options.proof?.weakening, { reviewHook: review !== undefined }), {
-			mode: 0o400,
-			flag: "wx",
-		});
+		await writeFile(
+			s.settings,
+			claudeBoxSettings(options.proof?.weakening, {
+				reviewHook: review !== undefined,
+				...(guardTools.length > 0 ? { subagentGuardTools: guardTools } : {}),
+			}),
+			{
+				mode: 0o400,
+				flag: "wx",
+			},
+		);
 		if (options.systemNote !== undefined)
 			await writeFile(s.systemNote, options.systemNote, { mode: 0o400, flag: "wx" });
 		await writeFile(s.passwd, `claude:x:${uid}:${gid}::${CLAUDE_BOX_PATHS.home}:/bin/bash\n`, {
@@ -1458,7 +1553,7 @@ async function startBox(
 			`#!/bin/sh\nexec ${configuration.node} ${CLAUDE_BOX_PATHS.shellPrefix}${extname(configuration.shellClient)} --rg "$@"\n`,
 			{ mode: 0o500, flag: "wx" },
 		);
-		if (review)
+		if (review || guardTools.length > 0)
 			await writeFile(
 				s.reviewHook,
 				`#!/bin/sh\nexec ${configuration.node} ${CLAUDE_BOX_PATHS.shellPrefix}${extname(configuration.shellClient)} --hook\n`,
@@ -1494,10 +1589,15 @@ async function startBox(
 			signal,
 			...(options.shellBaseEnv ? { baseEnv: options.shellBaseEnv } : {}),
 			...(options.pictures ? { pictures: options.pictures } : {}),
-			...(review
+			...(review ? { review: { gate: review.gate, machine: review.machine } } : {}),
+			...(review || guardTools.length > 0
 				? {
-						review: { gate: review.gate, machine: review.machine },
 						hook: async (text: string, hookSignal: AbortSignal, realPath?: string) => {
+							if (guardToolSet.size > 0) {
+								const guard = cloudClaudeSubagentTerminalToolGuard(text, guardToolSet);
+								if (guard.matched) return guard.refusal;
+							}
+							if (!review) return undefined;
 							const call = cloudClaudeFileCall(text, realPath);
 							if (!call) return CLAUDE_FILE_UNREADABLE;
 							return gate ? await gate.admit(call, hookSignal) : CLAUDE_FILE_UNACCOUNTED;
@@ -1525,7 +1625,7 @@ async function startBox(
 		});
 		cleanups.push(() => relay.close());
 		if (review) {
-			const warm = new WarmClaudeReviewer({
+			const warmPool = new WarmClaudeReviewerPool({
 				configuration,
 				scratchRoot: options.scratchRoot,
 				relayPath: relay.path,
@@ -1534,8 +1634,9 @@ async function startBox(
 				spawnBox,
 			});
 			const made = new ClaudeCodeReviewer(
-				(input, reviewSignal) => warm.review(input, reviewSignal),
-				() => warm.close(),
+				(input, reviewSignal) => warmPool.review(input, reviewSignal),
+				() => warmPool.close(),
+				CLAUDE_WARM_REVIEWER_CONCURRENCY,
 			);
 			reviewer = made;
 			review.attach(made);
@@ -1560,6 +1661,7 @@ async function startBox(
 			tools: options.tools,
 			systemNote: options.systemNote !== undefined,
 			reviewHook: review !== undefined,
+			...(guardTools.length > 0 ? { subagentGuardTools: guardTools } : {}),
 			...(options.homeFolders ? { homeFolders: options.homeFolders } : {}),
 			...(options.cwd ? { cwd: options.cwd } : {}),
 			...(options.mcp ? { mcp: options.mcp } : {}),

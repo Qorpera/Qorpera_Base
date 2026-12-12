@@ -67,7 +67,7 @@ export const CLOUD_CLAUDE_SHELL_ENVIRONMENT = Object.freeze({
 const REQUEST_BYTES = 4 * 1024 * 1024;
 const VALUE_CHARS = 4096;
 /** Commands at once (Claude Code runs background tasks beside the foreground one). */
-const MAX_CONNECTIONS = 64;
+const MAX_CONNECTIONS = 128;
 /** How long `initialize` may take on a fresh channel. */
 const INITIALIZE_MS = 20_000;
 const FIRST_LINE_TIMEOUT_MS = 10_000;

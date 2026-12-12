@@ -451,6 +451,9 @@ interface GeminiFunctionCall {
 interface GeminiApiResponse {
 	readonly parts: GeminiPart[];
 	readonly usage: GeminiToolSessionUsage;
+	readonly candidatesTokens: number;
+	readonly reasoningTokens: number;
+	readonly ttftMs?: number;
 	readonly finishReason?: string;
 	readonly groundingMetadata?: Record<string, unknown>;
 }
@@ -559,6 +562,7 @@ async function readGeminiSseResponse(options: {
 	reply: Response;
 	maxBytes: number;
 	signal: AbortSignal;
+	startedAt?: number;
 	onVisibleText?: () => void;
 }): Promise<GeminiApiResponse> {
 	if (!options.reply.body) throw new GeminiMalformedResponseError("Gemini API returned an empty response");
@@ -572,6 +576,7 @@ async function readGeminiSseResponse(options: {
 	let finishReason: string | undefined;
 	let groundingMetadata: Record<string, unknown> | undefined;
 	let sawFrame = false;
+	let ttftMs: number | undefined;
 
 	const processFrame = (payloadText: string): void => {
 		const trimmed = payloadText.trim();
@@ -587,6 +592,9 @@ async function readGeminiSseResponse(options: {
 			const code =
 				typeof frame.error.code === "number" && Number.isSafeInteger(frame.error.code) ? frame.error.code : 500;
 			throw new GeminiStreamError(code, trimmed);
+		}
+		if (!sawFrame && options.startedAt !== undefined) {
+			ttftMs = Math.max(0, Math.round(performance.now() - options.startedAt));
 		}
 		sawFrame = true;
 		const candidates = Array.isArray(frame.candidates) ? frame.candidates : [];
@@ -672,9 +680,13 @@ async function readGeminiSseResponse(options: {
 		if (pendingLine || tail) consumeLine(pendingLine + tail);
 		flushEvent();
 		if (!sawFrame) throw new GeminiMalformedResponseError("Gemini API returned an empty response");
+		const parsedUsage = parseUsageMetadataDetail(rawUsageMetadata);
 		return {
 			parts,
-			usage: parseUsageMetadata(rawUsageMetadata),
+			usage: parsedUsage.usage,
+			candidatesTokens: parsedUsage.candidatesTokens,
+			reasoningTokens: parsedUsage.reasoningTokens,
+			...(ttftMs !== undefined ? { ttftMs } : {}),
 			...(finishReason !== undefined ? { finishReason } : {}),
 			...(groundingMetadata !== undefined ? { groundingMetadata } : {}),
 		};
@@ -900,15 +912,25 @@ function validateGeminiBaseUrl(value: string, allowLoopback: boolean): string {
 	return url.origin;
 }
 
-function parseUsageMetadata(value: unknown): GeminiToolSessionUsage {
-	if (!isPlainObject(value)) return { inputTokens: 0, cachedTokens: 0, outputTokens: 0 };
+function parseUsageMetadataDetail(value: unknown): {
+	readonly usage: GeminiToolSessionUsage;
+	readonly candidatesTokens: number;
+	readonly reasoningTokens: number;
+} {
+	if (!isPlainObject(value)) {
+		return { usage: { inputTokens: 0, cachedTokens: 0, outputTokens: 0 }, candidatesTokens: 0, reasoningTokens: 0 };
+	}
 	const nonNegative = (field: unknown): number =>
 		typeof field === "number" && Number.isSafeInteger(field) && field >= 0 ? field : 0;
 	const inputTokens = nonNegative(value.promptTokenCount);
 	const cachedTokens = Math.min(inputTokens, nonNegative(value.cachedContentTokenCount));
 	const candidatesTokens = nonNegative(value.candidatesTokenCount);
-	const thoughtsTokens = nonNegative(value.thoughtsTokenCount);
-	return { inputTokens, cachedTokens, outputTokens: candidatesTokens + thoughtsTokens };
+	const reasoningTokens = nonNegative(value.thoughtsTokenCount);
+	return {
+		usage: { inputTokens, cachedTokens, outputTokens: candidatesTokens + reasoningTokens },
+		candidatesTokens,
+		reasoningTokens,
+	};
 }
 
 function extractFunctionCalls(parts: readonly GeminiPart[]): GeminiFunctionCall[] {
@@ -955,11 +977,15 @@ async function generateGeminiContent(options: {
 	signal: AbortSignal;
 	retryOnBusy: boolean;
 	observability?: CloudRuntimeObservability;
+	parentAttemptId?: string;
 	compositionContext?: { readonly threadId: string; readonly turnId: string };
 }): Promise<GeminiApiResponse> {
 	const url = `${options.baseUrl}/v1beta/models/${encodeURIComponent(options.model)}:streamGenerateContent?alt=sse`;
 	const payload = JSON.stringify(options.body);
-	const observation = options.observability?.start("model_request");
+	const requestStartedAt = performance.now();
+	const observation = options.observability?.start("model_request", {
+		...(options.parentAttemptId ? { parentAttemptId: options.parentAttemptId } : {}),
+	});
 	let recorded = false;
 	const failObservation = (
 		errorCategory:
@@ -1121,6 +1147,7 @@ async function generateGeminiContent(options: {
 								reply,
 								maxBytes: MAX_GEMINI_RESPONSE_BYTES,
 								signal: requestSignal,
+								startedAt: requestStartedAt,
 								onVisibleText: composition.onVisibleText,
 							});
 							compositionOutcome = "succeeded";
@@ -1213,8 +1240,9 @@ async function generateGeminiContent(options: {
 				observation?.finish("succeeded", {
 					inputTokens: streamed.usage.inputTokens,
 					cachedInputTokens: streamed.usage.cachedTokens,
-					outputTokens: streamed.usage.outputTokens,
-					totalTokens: streamed.usage.inputTokens + streamed.usage.outputTokens,
+					outputTokens: streamed.candidatesTokens,
+					reasoningOutputTokens: streamed.reasoningTokens,
+					totalTokens: streamed.usage.inputTokens + streamed.candidatesTokens + streamed.reasoningTokens,
 				});
 				return streamed;
 			}
@@ -1249,17 +1277,20 @@ async function generateGeminiContent(options: {
 			const finishReason = first && typeof first.finishReason === "string" ? first.finishReason : undefined;
 			const groundingMetadata =
 				first && isPlainObject(first.groundingMetadata) ? first.groundingMetadata : undefined;
-			const usage = parseUsageMetadata(parsed.usageMetadata);
+			const parsedUsage = parseUsageMetadataDetail(parsed.usageMetadata);
 			recorded = true;
 			observation?.finish("succeeded", {
-				inputTokens: usage.inputTokens,
-				cachedInputTokens: usage.cachedTokens,
-				outputTokens: usage.outputTokens,
-				totalTokens: usage.inputTokens + usage.outputTokens,
+				inputTokens: parsedUsage.usage.inputTokens,
+				cachedInputTokens: parsedUsage.usage.cachedTokens,
+				outputTokens: parsedUsage.candidatesTokens,
+				reasoningOutputTokens: parsedUsage.reasoningTokens,
+				totalTokens: parsedUsage.usage.inputTokens + parsedUsage.candidatesTokens + parsedUsage.reasoningTokens,
 			});
 			return {
 				parts,
-				usage,
+				usage: parsedUsage.usage,
+				candidatesTokens: parsedUsage.candidatesTokens,
+				reasoningTokens: parsedUsage.reasoningTokens,
 				...(finishReason !== undefined ? { finishReason } : {}),
 				...(groundingMetadata !== undefined ? { groundingMetadata } : {}),
 			};
@@ -1562,6 +1593,13 @@ export async function runCloudGeminiToolSession(options: {
 			});
 		}
 
+		const turnSpan = options.observability?.start("model_turn");
+		let turnSucceeded = false;
+		let turnInputTokens = 0;
+		let turnCachedTokens = 0;
+		let turnCandidatesTokens = 0;
+		let turnReasoningTokens = 0;
+		let firstTtftMs: number | undefined;
 		try {
 			const history: GeminiHistoryItem[] = [
 				{
@@ -1632,6 +1670,7 @@ export async function runCloudGeminiToolSession(options: {
 					signal: sessionSignal,
 					retryOnBusy: true,
 					observability: options.observability,
+					...(turnSpan ? { parentAttemptId: turnSpan.attemptId } : {}),
 					compositionContext: { threadId, turnId },
 					body: {
 						...(systemText ? { systemInstruction: { parts: [{ text: systemText }] } } : {}),
@@ -1643,10 +1682,20 @@ export async function runCloudGeminiToolSession(options: {
 						},
 					},
 				});
+				turnInputTokens += response.usage.inputTokens;
+				turnCachedTokens += response.usage.cachedTokens;
+				turnCandidatesTokens += response.candidatesTokens;
+				turnReasoningTokens += response.reasoningTokens;
+				if (firstTtftMs === undefined && response.ttftMs !== undefined) firstTtftMs = response.ttftMs;
 				const visibleText = extractVisibleText(response.parts);
 				if (visibleText) options.boundary.runLog?.agentText(visibleText);
 				if (response.groundingMetadata !== undefined) {
 					sawGrounding = true;
+					options.observability
+						?.start("web_search", {
+							...(turnSpan?.attemptId ? { parentAttemptId: turnSpan.attemptId } : {}),
+						})
+						.finish("succeeded");
 				}
 
 				const functionCalls = extractFunctionCalls(response.parts);
@@ -1801,6 +1850,11 @@ export async function runCloudGeminiToolSession(options: {
 					const correction = await options.turnCorrection(sessionSignal);
 					if (correction) {
 						correctionSent = true;
+						options.observability
+							?.start("turn_correction", {
+								...(turnSpan?.attemptId ? { parentAttemptId: turnSpan.attemptId } : {}),
+							})
+							.finish("succeeded");
 						if (response.parts.length === 0) {
 							history.push({
 								role: "model",
@@ -1829,13 +1883,22 @@ export async function runCloudGeminiToolSession(options: {
 			}
 
 			await options.closing?.(sessionSignal);
+			turnSucceeded = true;
 			return {
 				providerSessionId: `gemini:${options.model}:${threadId}`,
 				toolCalls,
 				codexVersion: options.model,
 				fencedRequests,
+				...(firstTtftMs !== undefined ? { ttftMs: firstTtftMs } : {}),
 			};
 		} finally {
+			turnSpan?.finish(sessionSignal.aborted ? "cancelled" : turnSucceeded ? "succeeded" : "failed", {
+				inputTokens: turnInputTokens,
+				cachedInputTokens: turnCachedTokens,
+				outputTokens: turnCandidatesTokens,
+				reasoningOutputTokens: turnReasoningTokens,
+				totalTokens: turnInputTokens + turnCandidatesTokens + turnReasoningTokens,
+			});
 			options.reviewer?.attach(undefined);
 			// WHY: qorpera_record_gemini_run_usage requires an active lease, so if this attempt was cut off and superseded
 			// before its final response flushed, this retry is refused and logged rather than blocking teardown.

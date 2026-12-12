@@ -15,6 +15,7 @@ import { agentFigure } from "../../ui/avatar.ts";
 import { h, personAvatar, replace } from "../../ui/dom.ts";
 import { renderInteractionCard } from "../../ui/interaction-card.ts";
 import type { MailAddressCalls } from "../../ui/mail-address.ts";
+import { canShipMission } from "../../ui/mission-brief-card.ts";
 import { presentationLocale, t } from "../../ui/preferences.ts";
 import type { OpenQuestions } from "../open-questions.ts";
 import type { QuestionDockHost } from "./question-dock.ts";
@@ -156,7 +157,9 @@ export class DecisionDock {
 	readonly #listeners = new Set<() => void>();
 	readonly #stage = h("div", { class: "decision-stage" });
 	readonly #tabs = h("div", { class: "decision-tabs", role: "tablist" });
+	readonly #surfaceStrip = h("div", { class: "decision-surface-strip", hidden: true });
 	readonly #stopWatch: () => void;
+	#surfaceKey = "";
 	readonly #sizes: ResizeObserver | undefined;
 	#current: string | undefined;
 	#watched: { sessionId: string; stop: () => void } | undefined;
@@ -208,10 +211,14 @@ export class DecisionDock {
 			},
 			true,
 		);
-		this.el.append(this.#stage, this.#tabs);
+		this.el.append(this.#stage, this.#tabs, this.#surfaceStrip);
 		const unsubscribe = host.questions.store.subscribe(() => this.#draw());
 		this.#stopWatch = host.questions.watch();
 		this.#lifetime.signal.addEventListener("abort", unsubscribe, { once: true });
+		if (host.surfaces) {
+			const unsubSurfaces = host.surfaces.store.subscribe(() => this.#draw());
+			this.#lifetime.signal.addEventListener("abort", unsubSurfaces, { once: true });
+		}
 		if (typeof window !== "undefined") {
 			const signal = this.#lifetime.signal;
 			window.addEventListener("pagehide", () => this.#sendHeld(true), { signal });
@@ -504,7 +511,8 @@ export class DecisionDock {
 		this.#watch(current?.sessionId);
 		this.#syncKeys(cards);
 		this.#watchDecided();
-		this.el.hidden = !current;
+		const surfaceCount = this.#drawSurfaceStrip();
+		this.el.hidden = !current && surfaceCount === 0;
 		this.el.classList.toggle("is-narrow", this.#narrow);
 		if (current) {
 			this.#drawStage(current);
@@ -520,10 +528,197 @@ export class DecisionDock {
 			replace(this.#stage);
 			replace(this.#tabs);
 		}
-		const told = `${this.#waiting}|${this.#decidedKey}`;
+		const told = `${this.#waiting}|${this.#decidedKey}|${this.#surfaceKey}`;
 		if (told === this.#told) return;
 		this.#told = told;
 		for (const listener of this.#listeners) listener();
+	}
+
+	#drawSurfaceStrip(): number {
+		const surfaces = this.#host.surfaces;
+		const readyMissions = (this.#host.readyMissions?.() ?? []).filter((mission) => canShipMission(mission));
+		if (!surfaces && readyMissions.length === 0) {
+			this.#surfaceStrip.hidden = true;
+			this.#surfaceKey = "";
+			return 0;
+		}
+		const items: Array<{
+			readonly key: string;
+			readonly surfaceTitle: string;
+			readonly surfaceSlug: string;
+			readonly surfaceId: string;
+			readonly title: string;
+			readonly kind: "question" | "exploration" | "ready" | "mission";
+			readonly sessionId?: string;
+			readonly explorationId?: string;
+			readonly missionId?: string;
+			readonly questionText?: string;
+			readonly options?: readonly string[];
+		}> = [];
+		for (const mission of readyMissions) {
+			const surfaceNames = [...new Set(mission.tasks.map((task) => task.surfaceTitle))].join(" + ");
+			items.push({
+				key: `m:${mission.id}:${mission.updatedAt}`,
+				surfaceTitle: surfaceNames || t("Mission Control"),
+				surfaceSlug: mission.tasks[0]?.surfaceSlug ?? "",
+				surfaceId: mission.id,
+				title: mission.title,
+				kind: "mission",
+				missionId: mission.id,
+				questionText: mission.goal,
+			});
+		}
+		for (const workspace of Object.values(surfaces?.state.workspaces ?? {})) {
+			const surfaceTitle = workspace.surface.title;
+			const surfaceSlug = workspace.surface.slug;
+			const surfaceId = workspace.surface.id;
+			for (const session of workspace.activeSessions) {
+				if (session.state === "needs_input" && session.question) {
+					items.push({
+						key: `q:${session.id}:${session.updatedAt}`,
+						surfaceTitle,
+						surfaceSlug,
+						surfaceId,
+						title: session.title,
+						kind: "question",
+						sessionId: session.id,
+						questionText: session.question.text,
+						options: session.question.options,
+					});
+				}
+			}
+			for (const exploration of workspace.explorations) {
+				if (exploration.status !== "open") continue;
+				const readyCount = exploration.variantSessionIds.filter((id) => {
+					const found = workspace.activeSessions.find((s) => s.id === id);
+					return found && found.state === "ready";
+				}).length;
+				if (readyCount > 0) {
+					items.push({
+						key: `e:${exploration.id}:${readyCount}`,
+						surfaceTitle,
+						surfaceSlug,
+						surfaceId,
+						title: exploration.title,
+						kind: "exploration",
+						explorationId: exploration.id,
+					});
+				}
+			}
+			for (const session of workspace.activeSessions) {
+				if (session.state === "ready" && session.openChangeCount > 0 && !session.explorationId) {
+					items.push({
+						key: `r:${session.id}:${session.openChangeCount}:${session.updatedAt}`,
+						surfaceTitle,
+						surfaceSlug,
+						surfaceId,
+						title: session.title,
+						kind: "ready",
+						sessionId: session.id,
+					});
+				}
+			}
+		}
+		const limited = items.slice(0, 6);
+		const nextKey = `${presentationLocale()}|${limited.map((item) => item.key).join(",")}`;
+		this.#surfaceStrip.hidden = limited.length === 0;
+		if (nextKey === this.#surfaceKey) return limited.length;
+		this.#surfaceKey = nextKey;
+		if (limited.length === 0) {
+			replace(this.#surfaceStrip);
+			return 0;
+		}
+		replace(
+			this.#surfaceStrip,
+			h(
+				"div",
+				{ class: "decision-surface-head" },
+				h("span", null, t("Surface updates ready ({count})", { count: String(items.length) })),
+			),
+			...limited.map((item) =>
+				h(
+					"div",
+					{ class: `decision-surface-item is-${item.kind}`, "data-surface-decision": item.key },
+					h(
+						"div",
+						{ class: "decision-surface-copy" },
+						h("span", { class: "decision-surface-surface" }, item.surfaceTitle),
+						h("strong", { class: "decision-surface-title" }, item.title),
+						item.questionText ? h("p", { class: "decision-surface-question" }, item.questionText) : null,
+					),
+					h(
+						"div",
+						{ class: "decision-surface-actions" },
+						...(item.kind === "question" && surfaces && item.sessionId && item.options?.length
+							? item.options.slice(0, 4).map((option) =>
+									h(
+										"button",
+										{
+											type: "button",
+											class: "btn btn-small",
+											"data-act": "surface-answer",
+											onclick: () => void surfaces.reply(item.sessionId!, option),
+										},
+										option,
+									),
+								)
+							: []),
+						item.kind === "mission" && item.missionId && this.#host.shipMission
+							? h(
+									"button",
+									{
+										type: "button",
+										class: "btn btn-small btn-primary",
+										"data-act": "mission-ship",
+										onclick: () => void this.#host.shipMission?.(item.missionId!),
+									},
+									t("Approve & Ship Mission"),
+								)
+							: null,
+						item.kind === "exploration" && surfaces && item.explorationId
+							? h(
+									"button",
+									{
+										type: "button",
+										class: "btn btn-small btn-primary",
+										"data-act": "surface-compare",
+										onclick: () => {
+											surfaces.compareExploration(item.explorationId!);
+											this.#host.openSurface?.(item.surfaceSlug);
+										},
+									},
+									t("Compare"),
+								)
+							: null,
+						item.kind === "ready" && surfaces && item.sessionId
+							? h(
+									"button",
+									{
+										type: "button",
+										class: "btn btn-small btn-primary",
+										"data-act": "surface-approve",
+										onclick: () => void surfaces.approveAll(item.sessionId!),
+									},
+									t("Approve"),
+								)
+							: null,
+						this.#host.openSurface && item.surfaceSlug
+							? h(
+									"button",
+									{
+										type: "button",
+										class: "btn btn-small",
+										"data-act": "surface-open",
+										onclick: () => this.#host.openSurface?.(item.surfaceSlug, item.sessionId),
+									},
+									t("Open"),
+								)
+							: null,
+					),
+				),
+			),
+		);
+		return limited.length;
 	}
 
 	#drawStage(current: OpenDecision): void {

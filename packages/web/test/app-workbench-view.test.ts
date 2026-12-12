@@ -603,8 +603,9 @@ describe("AppWorkbenchView", () => {
 		expect(view.el.querySelectorAll('[data-act="stop-turn"]').length).toBe(1);
 		const input = q<HTMLTextAreaElement>(view, ".workbench-composer-input");
 		expect(input.rows).toBe(1);
-		expect(input.placeholder).toBe("Working…");
-		expect(input.disabled).toBe(true);
+		expect(input.placeholder).toBe("Send guidance while working…");
+		expect(input.disabled).toBe(false);
+		expect(view.el.querySelector(".workbench-send")?.getAttribute("aria-label")).toBe("Queue guidance");
 
 		press(view, '[data-act="stop-turn"]');
 		await flush();
@@ -1519,7 +1520,7 @@ describe("AppWorkbenchView", () => {
 		await openSession(view, SESSION);
 		input.style.height = "56px";
 		view.update();
-		expect(input.disabled).toBe(true);
+		expect(input.disabled).toBe(false);
 		expect(input.style.height).toBe("");
 		expect(attachBtn.hidden).toBe(false);
 		expect(attachBtn.disabled).toBe(true);
@@ -1962,6 +1963,186 @@ describe("AppWorkbenchView", () => {
 		expect(q<HTMLIFrameElement>(view, ".workbench-artifact-iframe")).not.toBe(mockupFrame);
 
 		unsub();
+		view.dispose();
+		store.dispose();
+	});
+
+	it("shows checks badges on ready tracks and combines selected tracks for preview or armed approval", async () => {
+		const webApp = appSummary();
+		const trackA = session(["staged"], {
+			id: SESSION,
+			surfaceId: webApp.id,
+			title: "Checkout Flow",
+			checksSummary: { status: "passed", summary: "All passed", commands: [] },
+		});
+		const trackB = session(["staged"], {
+			id: SESSION_2,
+			surfaceId: webApp.id,
+			title: "Billing Banner",
+			changes: [change(CHANGES[1], 1, "staged", { sessionId: SESSION_2, title: "Banner" })],
+			checksSummary: { status: "failed", summary: "1 test failed", commands: [] },
+		});
+		const combineSurfaceTracks = vi.fn(async (_surfaceId: string, sessionIds: readonly string[], land = false) => ({
+			surfaceId: webApp.id,
+			sessionIds: [...sessionIds],
+			changeIds: [CHANGES[0], CHANGES[1]],
+			mode: land ? ("land" as const) : ("preview" as const),
+			previewState: trackPreview(null, { toggledChangeIds: [CHANGES[0], CHANGES[1]] }),
+			jobId: land ? "99999999-9999-4999-8999-999999999999" : null,
+		}));
+		const client = fakeClient({
+			listSurfaces: vi.fn(async () => [webApp]),
+			getSurfaceWorkspace: vi.fn(async () => workspace([trackA, trackB], { surface: webApp })),
+			combineSurfaceTracks,
+		});
+		const store = storeWith(client);
+		await store.load();
+		const view = await mountApp(store);
+
+		expect(view.el.querySelectorAll(".workbench-session-row .workbench-pill")).toHaveLength(2);
+		expect(view.el.textContent).toContain("Checks passed");
+		expect(view.el.textContent).toContain("Checks failed");
+
+		const checks = [...view.el.querySelectorAll<HTMLInputElement>('[data-act="toggle-combine-track"]')];
+		expect(checks).toHaveLength(2);
+		expect(view.el.querySelector(".workbench-combine-bar")).toBeNull();
+
+		checks[0]!.click();
+		await flush();
+		view.update();
+		expect(view.el.querySelector(".workbench-combine-bar")).toBeNull();
+
+		q<HTMLInputElement>(view, `[data-act="toggle-combine-track"][data-session="${SESSION_2}"]`).click();
+		await flush();
+		view.update();
+		expect(view.el.querySelector(".workbench-combine-bar")).not.toBeNull();
+
+		press(view, '[data-act="combine-preview"]');
+		await flush();
+		view.update();
+		expect(combineSurfaceTracks).toHaveBeenCalledWith(webApp.id, [SESSION, SESSION_2], false);
+		expect(store.state.mode).toBe("preview");
+
+		press(view, '[data-act="back-to-workbench"]');
+		await flush();
+		view.update();
+
+		press(view, '[data-act="combine-ship"]');
+		await flush();
+		view.update();
+		expect(combineSurfaceTracks).toHaveBeenCalledTimes(1);
+
+		press(view, '[data-act="combine-ship"]');
+		await flush();
+		view.update();
+		expect(combineSurfaceTracks).toHaveBeenCalledTimes(2);
+		expect(combineSurfaceTracks).toHaveBeenLastCalledWith(webApp.id, [SESSION, SESSION_2], true);
+
+		view.dispose();
+		store.dispose();
+	});
+
+	it("queues mid-turn steering while a track is running and forwards structured discard reasons", async () => {
+		const webApp = appSummary();
+		const runningTrack = session(["staged"], {
+			id: SESSION,
+			surfaceId: webApp.id,
+			state: "running",
+			title: "Checkout Flow",
+		});
+		const replySurfaceSession = vi.fn(async () => ({ ...runningTrack, pendingSteer: true }));
+		const discardSurfaceSession = vi.fn(async () => ({
+			...runningTrack,
+			state: "discarded" as const,
+			openChangeCount: 0,
+		}));
+		const client = fakeClient({
+			listSurfaces: vi.fn(async () => [webApp]),
+			getSurfaceWorkspace: vi.fn(async () => workspace([runningTrack], { surface: webApp })),
+			replySurfaceSession,
+			discardSurfaceSession,
+		});
+		const store = storeWith(client);
+		await store.load();
+		const view = await mountApp(store);
+		await openSession(view, SESSION);
+
+		const input = q<HTMLTextAreaElement>(view, ".workbench-composer-input");
+		expect(input.disabled).toBe(false);
+		input.value = "Use annual billing as the default";
+		input.dispatchEvent(new Event("input", { bubbles: true }));
+		q<HTMLFormElement>(view, ".workbench-composer").dispatchEvent(new Event("submit", { cancelable: true }));
+		await flush();
+		view.update();
+
+		expect(replySurfaceSession).toHaveBeenCalledWith(
+			SESSION,
+			"Use annual billing as the default",
+			true,
+			undefined,
+			null,
+			undefined,
+			"queue",
+		);
+		expect(input.placeholder).toBe("Guidance queued for next turn…");
+
+		press(view, '[data-act="discard-track"]');
+		await flush();
+		const chip = document.querySelector<HTMLButtonElement>('[data-discard-category="wrong_direction"]')!;
+		chip.click();
+		const note = document.querySelector<HTMLInputElement>(".discard-reason-input")!;
+		note.value = "Shifted priority to onboarding";
+		document.querySelector<HTMLButtonElement>(".confirm-dialog .btn-danger")!.click();
+		await flush();
+
+		expect(discardSurfaceSession).toHaveBeenCalledWith(SESSION, undefined, {
+			category: "wrong_direction",
+			reason: "Shifted priority to onboarding",
+		});
+
+		view.dispose();
+		store.dispose();
+	});
+
+	it("reconciles selected ready tracks from the combine bar", async () => {
+		const webApp = appSummary();
+		const trackA = session(["staged"], {
+			id: SESSION,
+			surfaceId: webApp.id,
+			state: "ready",
+			title: "Pricing cards",
+		});
+		const trackB = session(["staged"], {
+			id: SESSION_2,
+			surfaceId: webApp.id,
+			state: "ready",
+			title: "Billing toggle",
+			changes: [change(CHANGES[1], 1, "staged", { sessionId: SESSION_2 })],
+		});
+		const reconcileChanges = vi.fn(async () => trackA);
+		const client = fakeClient({
+			listSurfaces: vi.fn(async () => [webApp]),
+			getSurfaceWorkspace: vi.fn(async () => workspace([trackA, trackB], { surface: webApp })),
+			reconcileChanges,
+		});
+		const store = storeWith(client);
+		await store.load();
+		const view = await mountApp(store);
+
+		q<HTMLInputElement>(view, `[data-act="toggle-combine-track"][data-session="${SESSION}"]`).click();
+		await flush();
+		view.update();
+		q<HTMLInputElement>(view, `[data-act="toggle-combine-track"][data-session="${SESSION_2}"]`).click();
+		await flush();
+		view.update();
+
+		const reconcileBtn = q<HTMLButtonElement>(view, '[data-act="combine-reconcile"]');
+		expect(reconcileBtn.textContent).toBe("Reconcile (2)");
+		reconcileBtn.click();
+		await flush();
+
+		expect(reconcileChanges).toHaveBeenCalledWith(webApp.id, [CHANGES[0], CHANGES[1]]);
+
 		view.dispose();
 		store.dispose();
 	});

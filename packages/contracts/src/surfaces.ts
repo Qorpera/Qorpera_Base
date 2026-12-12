@@ -398,6 +398,22 @@ export type SurfaceChecksStatus = (typeof SURFACE_CHECKS_STATUSES)[number];
 export const SURFACE_PREVIEW_SCOPES = ["combined", "track", "explicit"] as const;
 export type SurfacePreviewScope = (typeof SURFACE_PREVIEW_SCOPES)[number];
 
+export const SURFACE_REVIEW_POLICIES = ["none", "checks_only", "critic"] as const;
+export type SurfaceReviewPolicy = (typeof SURFACE_REVIEW_POLICIES)[number];
+
+export const SURFACE_DISCARD_CATEGORIES = [
+	"wrong_direction",
+	"visual_quality",
+	"broken_build",
+	"conflict",
+	"superseded",
+	"other",
+] as const;
+export type SurfaceDiscardCategory = (typeof SURFACE_DISCARD_CATEGORIES)[number];
+
+export const SURFACE_STEER_MODES = ["queue", "interrupt"] as const;
+export type SurfaceSteerMode = (typeof SURFACE_STEER_MODES)[number];
+
 export interface SurfaceSessionArtifact {
 	readonly id: string;
 	readonly sessionId: string;
@@ -491,6 +507,13 @@ export interface SurfaceSession {
 	readonly externalPr?: SurfaceSessionExternalPr | null;
 	readonly artifacts?: readonly SurfaceSessionArtifact[];
 	readonly branchHeadSha?: string | null;
+	readonly notifyOnReady?: boolean;
+	readonly reviewPolicy?: SurfaceReviewPolicy;
+	readonly missionId?: string | null;
+	readonly pendingSteer?: boolean;
+	readonly discardCategory?: SurfaceDiscardCategory | null;
+	readonly discardReason?: string | null;
+	readonly claimedPaths?: readonly string[];
 	readonly hasActiveChat: boolean;
 	readonly question: SurfaceSessionQuestion | null;
 	readonly notePaths?: readonly string[];
@@ -1390,6 +1413,37 @@ export function parseSurfaceSession(value: unknown, label = "session"): SurfaceS
 			: parseStringArray(raw.notePaths, `${label}.notePaths`, 64, 512);
 	const branchHeadSha =
 		raw.branchHeadSha === undefined ? undefined : parseOptionalText(raw.branchHeadSha, `${label}.branchHeadSha`, 64);
+	const notifyOnReady =
+		raw.notifyOnReady === undefined
+			? undefined
+			: typeof raw.notifyOnReady === "boolean"
+				? raw.notifyOnReady
+				: (() => {
+						throw new WireValueError(`${label}.notifyOnReady`);
+					})();
+	const reviewPolicy =
+		raw.reviewPolicy === undefined
+			? undefined
+			: parseEnum(raw.reviewPolicy, SURFACE_REVIEW_POLICIES, `${label}.reviewPolicy`);
+	const missionId = raw.missionId === undefined ? undefined : parseOptionalUuid(raw.missionId, `${label}.missionId`);
+	const pendingSteer =
+		raw.pendingSteer === undefined
+			? undefined
+			: typeof raw.pendingSteer === "boolean"
+				? raw.pendingSteer
+				: (() => {
+						throw new WireValueError(`${label}.pendingSteer`);
+					})();
+	const discardCategory =
+		raw.discardCategory === undefined
+			? undefined
+			: raw.discardCategory === null
+				? null
+				: parseEnum(raw.discardCategory, SURFACE_DISCARD_CATEGORIES, `${label}.discardCategory`);
+	const discardReason =
+		raw.discardReason === undefined
+			? undefined
+			: parseOptionalText(raw.discardReason, `${label}.discardReason`, 1000);
 	const supersedeKey =
 		raw.supersedeKey === undefined
 			? undefined
@@ -1434,6 +1488,15 @@ export function parseSurfaceSession(value: unknown, label = "session"): SurfaceS
 		}
 		artifacts = raw.artifacts.map((item, index) => parseSurfaceSessionArtifact(item, `${label}.artifacts[${index}]`));
 	}
+	let claimedPaths: string[] | undefined;
+	if (raw.claimedPaths !== undefined && raw.claimedPaths !== null) {
+		if (!Array.isArray(raw.claimedPaths) || raw.claimedPaths.length > 32) {
+			throw new WireValueError(`${label}.claimedPaths`);
+		}
+		claimedPaths = raw.claimedPaths.map((item, index) =>
+			parseBoundedText(item, `${label}.claimedPaths[${index}]`, 300),
+		);
+	}
 	return {
 		id: parseUuid(raw.id, `${label}.id`),
 		surfaceId: parseUuid(raw.surfaceId, `${label}.surfaceId`),
@@ -1455,6 +1518,13 @@ export function parseSurfaceSession(value: unknown, label = "session"): SurfaceS
 		...(externalPr !== undefined ? { externalPr } : {}),
 		...(artifacts !== undefined ? { artifacts } : {}),
 		...(branchHeadSha !== undefined ? { branchHeadSha } : {}),
+		...(notifyOnReady !== undefined ? { notifyOnReady } : {}),
+		...(reviewPolicy !== undefined ? { reviewPolicy } : {}),
+		...(missionId !== undefined ? { missionId } : {}),
+		...(pendingSteer !== undefined ? { pendingSteer } : {}),
+		...(discardCategory !== undefined ? { discardCategory } : {}),
+		...(discardReason !== undefined ? { discardReason } : {}),
+		...(claimedPaths !== undefined ? { claimedPaths } : {}),
 		hasActiveChat: raw.hasActiveChat,
 		question,
 		...(notePaths !== undefined ? { notePaths } : {}),

@@ -25,6 +25,7 @@ import {
 	type SurfaceAutomationSummary,
 	type SurfaceChangeUnit,
 	type SurfaceCombineTracksResult,
+	type SurfaceDiscardCategory,
 	type SurfaceHistoryDirection,
 	type SurfaceHistoryState,
 	type SurfaceImageRef,
@@ -37,6 +38,7 @@ import {
 	type SurfaceSessionExternalPr,
 	type SurfaceSessionImages,
 	type SurfaceSessionMessage,
+	type SurfaceSteerMode,
 	type SurfaceSummary,
 	type SurfaceUnseenNote,
 	type SurfaceWorkspace,
@@ -370,6 +372,7 @@ export class CloudSurfacesClient {
 		attach?: { clientInputId: string; images: readonly SurfaceImageRef[] },
 		changeId?: string | null,
 		signal?: AbortSignal,
+		mode?: SurfaceSteerMode,
 	): Promise<SurfaceSession> {
 		const normalizedChangeId = changeId?.trim() || null;
 		const baseArgs = { p_session_id: sessionId, p_message: message, p_keep_open: keepOpen };
@@ -388,6 +391,7 @@ export class CloudSurfacesClient {
 				: {
 						...baseArgs,
 						...(normalizedChangeId ? { p_change_id: normalizedChangeId } : {}),
+						...(mode ? { p_mode: mode } : {}),
 					};
 		const data = await this.#rpc(rpcName, args, signal);
 		return parseSurfaceSession(data, "session");
@@ -458,8 +462,20 @@ export class CloudSurfacesClient {
 		return parseSurfaceSession(data, "session");
 	}
 
-	async discardSurfaceChange(changeId: string, signal?: AbortSignal): Promise<SurfaceSession> {
-		const data = await this.#rpc("qorpera_discard_surface_change", { p_change_id: changeId }, signal);
+	async discardSurfaceChange(
+		changeId: string,
+		signal?: AbortSignal,
+		options?: { readonly reason?: string | null; readonly category?: SurfaceDiscardCategory | null },
+	): Promise<SurfaceSession> {
+		const data = await this.#rpc(
+			"qorpera_discard_surface_change",
+			{
+				p_change_id: changeId,
+				...(options?.reason ? { p_reason: options.reason } : {}),
+				...(options?.category ? { p_category: options.category } : {}),
+			},
+			signal,
+		);
 		return parseSurfaceSession(data, "session");
 	}
 
@@ -472,20 +488,35 @@ export class CloudSurfacesClient {
 		sessionId: string,
 		optionGroupKey: string,
 		signal?: AbortSignal,
+		options?: { readonly reason?: string | null; readonly category?: SurfaceDiscardCategory | null },
 	): Promise<SurfaceSession> {
 		const data = await this.#rpc(
 			"qorpera_discard_surface_option_group",
 			{
 				p_session_id: sessionId,
 				p_option_group_key: optionGroupKey,
+				...(options?.reason ? { p_reason: options.reason } : {}),
+				...(options?.category ? { p_category: options.category } : {}),
 			},
 			signal,
 		);
 		return parseSurfaceSession(data, "session");
 	}
 
-	async discardSurfaceSession(sessionId: string, signal?: AbortSignal): Promise<SurfaceSession> {
-		const data = await this.#rpc("qorpera_discard_surface_session", { p_session_id: sessionId }, signal);
+	async discardSurfaceSession(
+		sessionId: string,
+		signal?: AbortSignal,
+		options?: { readonly reason?: string | null; readonly category?: SurfaceDiscardCategory | null },
+	): Promise<SurfaceSession> {
+		const data = await this.#rpc(
+			"qorpera_discard_surface_session",
+			{
+				p_session_id: sessionId,
+				...(options?.reason ? { p_reason: options.reason } : {}),
+				...(options?.category ? { p_category: options.category } : {}),
+			},
+			signal,
+		);
 		return parseSurfaceSession(data, "session");
 	}
 
@@ -506,8 +537,20 @@ export class CloudSurfacesClient {
 		return parseSurfaceSession(data, "session");
 	}
 
-	async discardExploration(explorationId: string, signal?: AbortSignal): Promise<void> {
-		await this.#rpc("qorpera_discard_exploration", { p_exploration_id: explorationId }, signal);
+	async discardExploration(
+		explorationId: string,
+		signal?: AbortSignal,
+		options?: { readonly reason?: string | null; readonly category?: SurfaceDiscardCategory | null },
+	): Promise<void> {
+		await this.#rpc(
+			"qorpera_discard_exploration",
+			{
+				p_exploration_id: explorationId,
+				...(options?.reason ? { p_reason: options.reason } : {}),
+				...(options?.category ? { p_category: options.category } : {}),
+			},
+			signal,
+		);
 	}
 
 	async reconcileChanges(

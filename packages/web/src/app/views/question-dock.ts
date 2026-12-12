@@ -1,3 +1,4 @@
+import type { SwarmMission } from "@qorpera/contracts";
 import { type InteractionAnswer, type InteractionOutcome, questionInput } from "../../cloud/interactions.ts";
 import type { OpenQuestion } from "../../cloud/open-questions.ts";
 import type { HostedStaffAgent, JsonValue } from "../../cloud/types.ts";
@@ -9,6 +10,7 @@ import { presentationLocale, t } from "../../ui/preferences.ts";
 import type { ConversationState } from "../company.ts";
 import { ANSWERED_HOLD_MS, type OpenQuestions, questionApps } from "../open-questions.ts";
 import type { Store } from "../state.ts";
+import type { SurfacesStore } from "../surfaces-store.ts";
 
 export interface QuestionDockHost {
 	readonly questions: OpenQuestions;
@@ -17,6 +19,10 @@ export interface QuestionDockHost {
 	readonly image?: InteractionCardContext["image"];
 	readonly app?: InteractionCardContext["app"];
 	readonly conversation: (sessionId: string) => Store<ConversationState>;
+	readonly surfaces?: SurfacesStore;
+	readonly openSurface?: (surfaceSlug: string, sessionId?: string) => void;
+	readonly readyMissions?: () => readonly SwarmMission[];
+	readonly shipMission?: (missionId: string) => Promise<void>;
 }
 
 export type QuestionMatch = (apps: ReadonlySet<string>) => boolean;
