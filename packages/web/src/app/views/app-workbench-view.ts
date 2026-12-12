@@ -2573,7 +2573,7 @@ export class AppWorkbenchView {
 
 		const sent = selectedId
 			? runningSteer
-				? await store.reply(selectedId, text, files, undefined, "queue")
+				? await store.reply(selectedId, text, files, undefined, true, "queue")
 				: await store.reply(selectedId, text, files)
 			: Boolean(await store.startSession(surfaceId, text, { previewBaseChangeIds: [] }, files));
 		if (!sent) {

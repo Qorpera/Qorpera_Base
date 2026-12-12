@@ -889,4 +889,9 @@ export const SETTINGS: Record<string, string> = {
 	"{count} subagents (depth {depth})": "{count} underagenter (dybde {depth})",
 	"Tokens: {in} in ({cached} cached) · {out} out · {tools} tool calls · {cost}":
 		"Tokens: {in} ind ({cached} cachet) · {out} ud · {tools} værktøjskald · {cost}",
+	"DNS records, cache purges and edge analytics for your domains.":
+		"DNS-poster, cache-rydning og edge-analyse for dine domæner.",
+	"Connect with API token": "Forbind med API-token",
+	"A scoped Cloudflare API token with Zone Read, DNS Edit and Cache Purge.":
+		"Et afgrænset Cloudflare API-token med Zone Read, DNS Edit og Cache Purge.",
 };

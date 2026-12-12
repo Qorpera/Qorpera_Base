@@ -68,11 +68,11 @@ function setup(
 		list: vi.fn(async () => structuredClone(state.connections)),
 		beginSignIn: vi.fn(async () => "https://accounts.google.com/o/oauth2/v2/auth?state=abc"),
 		finishSignIn: vi.fn(async () => "octocat"),
-		captureToken: vi.fn(async () => {
+		captureToken: vi.fn(async (connectorId: string) => {
 			state.connections.push({
 				...gmail,
-				secretId: id(92),
-				connectorId: "github",
+				secretId: connectorId === "cloudflare" ? id(97) : id(92),
+				connectorId,
 				accountLabel: null,
 				availableToAllAgents: false,
 				activeGrantCount: 0,
@@ -97,11 +97,11 @@ const card = (index: number): HTMLElement => cards()[index]!;
 const buttons = (cardEl: HTMLElement) => [...cardEl.querySelectorAll<HTMLButtonElement>("button")];
 
 describe("services", () => {
-	it("lists Gmail, Google Drive and GitHub with Connect, showing a connected account by its label", async () => {
+	it("lists Gmail, Google Drive, GitHub and Cloudflare with Connect, showing a connected account by its label", async () => {
 		setup([gmail]);
 		await settle();
-		expect(cards().map((item) => item.dataset.connector)).toEqual(["gmail", "google_drive", "github"]);
-		const [gmailCard, driveCard, githubCard] = [card(0), card(1), card(2)];
+		expect(cards().map((item) => item.dataset.connector)).toEqual(["gmail", "google_drive", "github", "cloudflare"]);
+		const [gmailCard, driveCard, githubCard, cloudflareCard] = [card(0), card(1), card(2), card(3)];
 		expect(gmailCard.textContent).toContain("Connected as anna@example.com by Anna Owner");
 		expect(gmailCard.textContent).toContain("Available to every agent in the company");
 		expect(buttons(gmailCard).map((button) => button.textContent)).toEqual(["Disconnect"]);
@@ -110,6 +110,7 @@ describe("services", () => {
 			"Connect",
 			"Use a personal access token instead",
 		]);
+		expect(buttons(cloudflareCard).map((button) => button.textContent)).toEqual(["Connect"]);
 		expect(view?.el.querySelector('input[type="password"]')).toBeNull();
 	});
 
@@ -123,7 +124,31 @@ describe("services", () => {
 			"./assets/provider-gmail.svg",
 			"./assets/provider-drive.svg",
 			"./assets/provider-github.svg",
+			"./assets/provider-cloudflare.svg",
 		]);
+	});
+
+	it("captures a Cloudflare API token directly when clicking Connect", async () => {
+		const { client } = setup();
+		await settle();
+		buttons(card(3))[0]!.click();
+		const cloudflareCard = card(3);
+		const field = cloudflareCard.querySelector<HTMLInputElement>('input[type="password"]');
+		expect(field).not.toBeNull();
+		expect(client.beginSignIn).not.toHaveBeenCalled();
+		field!.value = "cf_api_token_example_value";
+		[...cloudflareCard.querySelectorAll<HTMLButtonElement>("button")]
+			.find((button) => button.textContent === "Save token")!
+			.click();
+		await settle();
+		expect(client.captureToken).toHaveBeenCalledWith(
+			"cloudflare",
+			"cf_api_token_example_value",
+			undefined,
+			expect.any(AbortSignal),
+		);
+		expect(client.grantAllAgents).toHaveBeenCalledWith(id(97), expect.any(AbortSignal));
+		expect(card(3).textContent).toContain("Cloudflare is connected");
 	});
 
 	it("starts a provider sign-in and leaves for the consent page", async () => {
@@ -241,6 +266,7 @@ describe("services", () => {
 			gmail,
 			{ ...gmail, secretId: id(94), connectorId: "google_drive", availableToAllAgents: false, activeGrantCount: 0 },
 			{ ...gmail, secretId: id(95), connectorId: "github", availableToAllAgents: true, activeGrantCount: 0 },
+			{ ...gmail, secretId: id(98), connectorId: "cloudflare", availableToAllAgents: true, activeGrantCount: 0 },
 		]);
 		await settle();
 		for (const item of cards()) {

@@ -1,6 +1,7 @@
 import {
 	type CompanyCodeRepositorySummary,
 	type CrossSurfaceHandoffRequest,
+	OPEN_SURFACE_CHANGE_STATUSES,
 	type PointToChangeTarget,
 	parseCompanyCodeRepositorySummary,
 	parsePointToChangeTarget,
@@ -26,12 +27,14 @@ import {
 	type SurfaceChangeUnit,
 	type SurfaceCombineTracksResult,
 	type SurfaceDiscardCategory,
+	type SurfaceExternalHostProvider,
 	type SurfaceHistoryDirection,
 	type SurfaceHistoryState,
 	type SurfaceImageRef,
 	type SurfaceKind,
 	type SurfaceMigrationChecklist,
 	type SurfacePreviewCompositionState,
+	type SurfacePublishTarget,
 	type SurfaceReconciliation,
 	type SurfaceSession,
 	type SurfaceSessionArtifact,
@@ -84,6 +87,12 @@ export interface BindSurfaceRepositoryInput {
 	readonly repositoryKey: string;
 	readonly repositorySubpath?: string | null;
 	readonly defaultBranch?: string | null;
+}
+
+export interface SetSurfaceExternalHostInput {
+	readonly externalHostUrl: string | null;
+	readonly externalHostProvider: SurfaceExternalHostProvider | null;
+	readonly publishTarget: SurfacePublishTarget;
 }
 
 export interface SetSurfaceAppRuntimeConfigInput {
@@ -375,24 +384,19 @@ export class CloudSurfacesClient {
 		mode?: SurfaceSteerMode,
 	): Promise<SurfaceSession> {
 		const normalizedChangeId = changeId?.trim() || null;
-		const baseArgs = { p_session_id: sessionId, p_message: message, p_keep_open: keepOpen };
-		const rpcName =
-			attach && attach.images.length > 0
-				? "qorpera_reply_surface_session_with_images"
-				: "qorpera_reply_surface_session";
-		const args =
-			attach && attach.images.length > 0
-				? {
-						...baseArgs,
-						p_client_input_id: attach.clientInputId,
-						p_images: surfaceImageRows(attach.images),
-						...(normalizedChangeId ? { p_change_id: normalizedChangeId } : {}),
-					}
-				: {
-						...baseArgs,
-						...(normalizedChangeId ? { p_change_id: normalizedChangeId } : {}),
-						...(mode ? { p_mode: mode } : {}),
-					};
+		const baseArgs = {
+			p_session_id: sessionId,
+			p_message: message,
+			p_keep_open: keepOpen,
+			...(normalizedChangeId ? { p_change_id: normalizedChangeId } : {}),
+			...(mode ? { p_mode: mode } : {}),
+		};
+		const rpcName = attach?.images.length
+			? "qorpera_reply_surface_session_with_images"
+			: "qorpera_reply_surface_session";
+		const args = attach?.images.length
+			? { ...baseArgs, p_client_input_id: attach.clientInputId, p_images: surfaceImageRows(attach.images) }
+			: baseArgs;
 		const data = await this.#rpc(rpcName, args, signal);
 		return parseSurfaceSession(data, "session");
 	}
@@ -457,7 +461,38 @@ export class CloudSurfacesClient {
 		return parseSurfaceSession(data, "session");
 	}
 
-	async approveSessionAll(sessionId: string, signal?: AbortSignal): Promise<SurfaceSession> {
+	async #applyReview(
+		session: SurfaceSession,
+		action: "approve_all" | "choose_option" | "choose_exploration",
+		choiceId: string | null,
+		signal?: AbortSignal,
+	): Promise<SurfaceSession> {
+		const changes = Object.fromEntries(
+			session.changes
+				.filter((change) => OPEN_SURFACE_CHANGE_STATUSES.has(change.status))
+				.map(({ id, parentSha, headSha, status, optionGroupKey }) => [
+					id,
+					[parentSha, headSha, status, optionGroupKey ?? null],
+				]),
+		);
+		const data = await this.#rpc(
+			"qorpera_review_surface_session",
+			{
+				p_session_id: session.id,
+				p_action: action,
+				p_choice_id: choiceId,
+				p_review: { branchHeadSha: session.branchHeadSha ?? null, changes },
+			},
+			signal,
+		);
+		return parseSurfaceSession(data, "session");
+	}
+
+	async approveSessionAll(sessionId: string, signal?: AbortSignal, review?: SurfaceSession): Promise<SurfaceSession> {
+		if (review) {
+			if (review.id !== sessionId) throw new Error("Review does not match the session");
+			return this.#applyReview(review, "approve_all", null, signal);
+		}
 		const data = await this.#rpc("qorpera_approve_session_all", { p_session_id: sessionId }, signal);
 		return parseSurfaceSession(data, "session");
 	}
@@ -479,7 +514,12 @@ export class CloudSurfacesClient {
 		return parseSurfaceSession(data, "session");
 	}
 
-	async chooseSurfaceChangeOption(changeId: string, signal?: AbortSignal): Promise<SurfaceSession> {
+	async chooseSurfaceChangeOption(
+		changeId: string,
+		signal?: AbortSignal,
+		review?: SurfaceSession,
+	): Promise<SurfaceSession> {
+		if (review) return this.#applyReview(review, "choose_option", changeId, signal);
 		const data = await this.#rpc("qorpera_choose_surface_change_option", { p_change_id: changeId }, signal);
 		return parseSurfaceSession(data, "session");
 	}
@@ -525,7 +565,16 @@ export class CloudSurfacesClient {
 		return parseSurfaceSession(data, "session");
 	}
 
-	async chooseExploration(explorationId: string, sessionId: string, signal?: AbortSignal): Promise<SurfaceSession> {
+	async chooseExploration(
+		explorationId: string,
+		sessionId: string,
+		signal?: AbortSignal,
+		review?: SurfaceSession,
+	): Promise<SurfaceSession> {
+		if (review) {
+			if (review.id !== sessionId) throw new Error("Review does not match the session");
+			return this.#applyReview(review, "choose_exploration", explorationId, signal);
+		}
 		const data = await this.#rpc(
 			"qorpera_choose_exploration",
 			{
@@ -709,7 +758,26 @@ export class CloudSurfacesClient {
 		return parseSurfaceSession(data, "session");
 	}
 
-	async publishSurface(surfaceId: string, signal?: AbortSignal): Promise<SurfaceSummary> {
+	async publishSurface(surfaceId: string, signal?: AbortSignal, review?: SurfaceSummary): Promise<SurfaceSummary> {
+		if (review) {
+			if (review.id !== surfaceId) throw new Error("Review does not match the surface");
+			const data = await this.#rpc(
+				"qorpera_publish_reviewed_surface",
+				{
+					p_surface_id: surfaceId,
+					p_review: {
+						liveHeadSha: review.liveHeadSha ?? null,
+						repositoryKey: review.repositoryKey,
+						repositorySubpath: review.repositorySubpath ?? null,
+						defaultBranch: review.defaultBranch ?? null,
+						publishTarget: review.publishTarget ?? "qorpera_edge",
+						externalHostUrl: review.externalHostUrl ?? null,
+					},
+				},
+				signal,
+			);
+			return parseSurfaceSummary(data, "surface");
+		}
 		const data = await this.#rpc("qorpera_publish_surface", { p_surface_id: surfaceId }, signal);
 		return parseSurfaceSummary(data, "surface");
 	}
@@ -749,6 +817,24 @@ export class CloudSurfacesClient {
 	async getSurfaceAppRuntimeConfig(surfaceId: string, signal?: AbortSignal): Promise<SurfaceAppRuntimeConfig> {
 		const data = await this.#rpc("qorpera_get_surface_app_runtime_config", { p_surface_id: surfaceId }, signal);
 		return parseSurfaceAppRuntimeConfig(data, "runtimeConfig");
+	}
+
+	async setSurfaceExternalHost(
+		surfaceId: string,
+		input: SetSurfaceExternalHostInput,
+		signal?: AbortSignal,
+	): Promise<SurfaceSummary> {
+		const data = await this.#rpc(
+			"qorpera_set_surface_external_host",
+			{
+				p_surface_id: surfaceId,
+				p_external_host_url: input.externalHostUrl,
+				p_external_host_provider: input.externalHostProvider,
+				p_publish_target: input.publishTarget,
+			},
+			signal,
+		);
+		return parseSurfaceSummary(data, "surface");
 	}
 
 	async setSurfaceAppRuntimeConfig(

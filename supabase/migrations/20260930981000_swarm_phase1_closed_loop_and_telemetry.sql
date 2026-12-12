@@ -7,6 +7,7 @@ do $$ begin
 		or to_regprocedure('public.qorpera_native_surface_start_session(uuid,uuid,text,text,text,text,integer,text,text[],text)') is null
 		or to_regprocedure('public.qorpera_native_surface_steer_session(uuid,uuid,text,text,uuid)') is null
 		or to_regprocedure('public.qorpera_reply_surface_session(uuid,text,boolean,uuid)') is null
+		or to_regprocedure('public.qorpera_review_surface_session(uuid,text,uuid,jsonb)') is null
 		or to_regprocedure('public.qorpera_surface_complete_session_turn(uuid,text,text,jsonb,text[],text,uuid)') is null
 		or to_regprocedure('public.qorpera_surface_emit_cofounder_escalation(uuid,text,text,jsonb)') is null
 		or to_regprocedure('public.qorpera_pin_wake_occurrence()') is null
@@ -678,6 +679,13 @@ begin
 		raise exception 'Cannot steer a surface session while reconciling' using errcode = '55000';
 	end if;
 
+	if (v_session.exploration_id is not null and v_session.state = 'discarded') or exists (
+		select 1 from public.qorpera_surface_changes ch
+		where ch.id = p_change_id and ch.session_id = p_session_id and ch.status = 'discarded'
+		and (ch.discarded_by_exploration or ch.option_group_key is not null)
+	) then
+		raise exception 'This version is no longer open' using errcode = '55000';
+	end if;
 	if p_change_id is not null and not exists (
 		select 1 from public.qorpera_surface_changes ch
 		where ch.id = p_change_id
@@ -825,6 +833,13 @@ begin
 		raise exception 'Connect a model account in Settings → AI subscriptions to reply' using errcode = '42501';
 	end if;
 
+	if (v_session.exploration_id is not null and v_session.state = 'discarded') or exists (
+		select 1 from public.qorpera_surface_changes ch
+		where ch.id = p_change_id and ch.session_id = p_session_id and ch.status = 'discarded'
+		and (ch.discarded_by_exploration or ch.option_group_key is not null)
+	) then
+		raise exception 'This version is no longer open' using errcode = '55000';
+	end if;
 	if p_change_id is not null and not exists (
 		select 1 from public.qorpera_surface_changes ch
 		where ch.id = p_change_id
@@ -885,6 +900,49 @@ revoke all on function public.qorpera_reply_surface_session(uuid, text, boolean,
 	from public, anon, qorpera_secret_broker;
 grant execute on function public.qorpera_reply_surface_session(uuid, text, boolean, uuid, text)
 	to authenticated, service_role;
+
+drop function public.qorpera_reply_surface_session_with_images(uuid,text,boolean,uuid,jsonb,uuid);
+create function public.qorpera_reply_surface_session_with_images(
+	p_session_id uuid, p_message text, p_keep_open boolean, p_client_input_id uuid,
+	p_images jsonb, p_change_id uuid default null, p_mode text default 'interrupt'
+)
+returns jsonb language plpgsql security definer set search_path = '' as $$
+declare v_images jsonb; v_session public.qorpera_surface_sessions%rowtype; v_surface public.qorpera_surfaces%rowtype;
+	v_user uuid; v_result jsonb; v_message uuid;
+begin
+	if p_images is null or p_images = '[]'::jsonb then
+		return public.qorpera_reply_surface_session(p_session_id, p_message, p_keep_open, p_change_id, p_mode);
+	end if;
+	v_images := public.qorpera_surface_images_normalized(p_images);
+	if p_client_input_id is null or v_images is null then
+		raise exception 'Member attachment is invalid' using errcode = '22023'; end if;
+	select * into v_session from public.qorpera_surface_sessions where id = p_session_id;
+	if v_session.id is null then raise exception 'Surface session not found' using errcode = 'P0002'; end if;
+	v_user := public.qorpera_assert_surface_member(v_session.profile_id, true);
+	select * into v_surface from public.qorpera_surfaces where id = v_session.surface_id;
+	perform public.qorpera_surface_image_input_lock(v_surface.profile_id, v_surface.id, p_client_input_id, v_user);
+	if exists (select 1 from public.qorpera_surface_message_images where session_id = p_session_id
+		and client_input_id = p_client_input_id) then
+		return public.qorpera_surface_session_json(v_session);
+	end if;
+	if exists (select 1 from public.qorpera_surface_message_images where surface_id = v_surface.id
+		and client_input_id = p_client_input_id) then
+		raise exception 'Submitted input attachments cannot change' using errcode = '42501'; end if;
+	perform public.qorpera_surface_images_check(v_surface.id, p_client_input_id, v_user, v_images);
+	v_result := public.qorpera_reply_surface_session(p_session_id, p_message, p_keep_open, p_change_id, p_mode);
+	select m.id into v_message from public.qorpera_surface_session_messages m
+	where m.session_id = p_session_id and m.author_kind = 'member' and m.author_user_id = v_user
+		and not exists (select 1 from public.qorpera_surface_message_images r where r.message_id = m.id)
+	order by m.created_at desc, m.id desc limit 1;
+	if v_message is null then
+		raise exception 'Surface session images could not be attached' using errcode = '55000'; end if;
+	insert into public.qorpera_surface_message_images(message_id, session_id, surface_id, profile_id, client_input_id, images)
+	values (v_message, p_session_id, v_surface.id, v_session.profile_id, p_client_input_id, v_images);
+	return v_result;
+end $$;
+revoke all on function public.qorpera_reply_surface_session_with_images(uuid,text,boolean,uuid,jsonb,uuid,text)
+	from public, anon, service_role, qorpera_secret_broker;
+grant execute on function public.qorpera_reply_surface_session_with_images(uuid,text,boolean,uuid,jsonb,uuid,text) to authenticated;
 
 create function public.qorpera_native_surface_cancel_session_turn(
 	p_profile_id uuid,
@@ -2023,7 +2081,7 @@ begin
 			'public.qorpera_surface_complete_session_turn(uuid,text,text,jsonb,text[],text,uuid)'::regprocedure,
 			'public.qorpera_surface_trigger_automation(uuid)'::regprocedure,
 			'public.qorpera_native_surface_start_session(uuid,uuid,text,text,text,text,integer,text,text[],text,boolean,uuid,uuid,uuid,text)'::regprocedure,
-			'public.qorpera_reply_surface_session_with_images(uuid,text,boolean,uuid,jsonb,uuid)'::regprocedure,
+			'public.qorpera_reply_surface_session_with_images(uuid,text,boolean,uuid,jsonb,uuid,text)'::regprocedure,
 			'public.qorpera_native_surface_cancel_session_turn(uuid,uuid,text)'::regprocedure,
 			'public.qorpera_native_surface_inspect_session(uuid,uuid)'::regprocedure,
 			'public.qorpera_native_surface_request_verification_handback(uuid,uuid,text,text,uuid)'::regprocedure,

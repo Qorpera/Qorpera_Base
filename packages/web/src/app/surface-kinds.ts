@@ -133,6 +133,18 @@ export function isAppWorkbenchSurface(
 	);
 }
 
+export function isLayeredWebsite(
+	surface: Pick<
+		SurfaceSummary,
+		"id" | "slug" | "icon" | "archetype" | "kind" | "accentHex" | "sourceKind" | "directApply"
+	>,
+	looks: Readonly<Record<string, SurfaceLook>> = {},
+): boolean {
+	if (surface.archetype !== "live_build" || surface.sourceKind !== "code_repo") return false;
+	const look = surfaceLookOf(surface, looks);
+	return look.kind === "website" && !isDirectApplySurface(surface, look);
+}
+
 export function isDirectApplySurface(
 	surface: Pick<SurfaceSummary, "archetype" | "sourceKind" | "kind" | "slug" | "icon" | "directApply">,
 	look?: Pick<SurfaceLook, "kind">,

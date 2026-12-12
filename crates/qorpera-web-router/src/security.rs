@@ -435,6 +435,14 @@ pub fn render_almost_ready_page(hostname: &str, danish: bool) -> String {
     )
 }
 
+pub fn render_offline_page(message: &str, danish: bool) -> String {
+    let (lang, title) = if danish { ("da", "Tilbage snart") } else { ("en", "Back soon") };
+    let escaped = escape_html(message);
+    format!(
+        "<!doctype html><html lang=\"{lang}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta name=\"robots\" content=\"noindex,nofollow\"><title>{title}</title><style>body{{font-family:system-ui,-apple-system,sans-serif;display:grid;place-items:center;min-height:100vh;margin:0;background:#f8fafc;color:#0f172a}}main{{max-width:420px;padding:24px;text-align:center}}h1{{font-size:20px;margin:0 0 8px}}p{{color:#475569;margin:0;white-space:pre-line}}</style></head><body><main><h1>{title}</h1><p>{escaped}</p></main></body></html>"
+    )
+}
+
 pub fn render_takedown_page() -> &'static str {
     "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta name=\"robots\" content=\"noindex,nofollow\"><title>Site unavailable</title><style>body{font-family:system-ui,-apple-system,sans-serif;display:grid;place-items:center;min-height:100vh;margin:0;background:#f8fafc;color:#0f172a}main{max-width:420px;padding:24px;text-align:center}h1{font-size:20px;margin:0 0 8px}p{color:#475569;margin:0}</style></head><body><main><h1>This site is not available</h1><p>This site has been taken offline.</p></main></body></html>"
 }
@@ -1544,6 +1552,11 @@ mod tests {
         }
         assert!(render_not_live_page(false).contains("<h1>Not live yet</h1>"));
         assert!(render_not_live_page(true).contains("<h1>Ikke live endnu</h1>"));
+        let offline = render_offline_page("Back <soon> & \"ready\"", false);
+        assert!(offline.contains("<h1>Back soon</h1>"));
+        assert!(offline.contains("<p>Back &lt;soon&gt; &amp; &quot;ready&quot;</p>"));
+        assert!(offline.contains("noindex"));
+        assert!(render_offline_page("Lukket", true).contains("<h1>Tilbage snart</h1>"));
     }
 
     #[test]

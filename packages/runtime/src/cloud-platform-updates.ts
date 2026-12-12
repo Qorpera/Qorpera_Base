@@ -763,6 +763,13 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		text: "Members with an active Gemini key and a compatible executor can select Gemini for coding in Settings. Use the gemini harness for their coding sessions only when they have made that choice. Coding and its subagents share the member's Gemini spending limit. If access ends, ask the member to check their key and coding preference.",
 	},
 	{
+		id: "external-host-cloudflare-and-github-publish",
+		kind: "capability",
+		date: "2026-12-11",
+		title: "Review website versions in Layers and connect external hosts",
+		text: "For website alternatives, stage two to four independent options in one group. Members can try each version alongside other layers and ask for another pass. Revise the referenced change in place and keep the other options open. Choosing a version keeps it staged until a member publishes. Publish can update Qorpera Edge, open a GitHub pull request or push to the configured branch for an externally hosted site. A scoped Cloudflare connection lets agents inspect zones, manage DNS, check traffic and purge cache. Proxied domains use TXT to verify ownership.",
+	},
+	{
 		id: "gpt-6-3-astra-default",
 		kind: "model",
 		date: "2026-12-12",

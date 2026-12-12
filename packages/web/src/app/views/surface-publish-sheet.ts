@@ -2,7 +2,12 @@ import type { SurfaceSummary } from "@qorpera/contracts";
 import { SurfaceDialog } from "../../ui/dialog.ts";
 import { h, icon, personAvatar } from "../../ui/dom.ts";
 import { t } from "../../ui/preferences.ts";
-import { askedToPublish, type SurfacesStore, unpublishedChanges } from "../surfaces-store.ts";
+import {
+	askedToPublish,
+	type SurfacesStore,
+	type UnpublishedChangeEntry,
+	unpublishedChanges,
+} from "../surfaces-store.ts";
 import { publishFailureDetail, publishFailureText } from "./surface-door.ts";
 import { surfaceTile } from "./surface-rail.ts";
 
@@ -17,6 +22,212 @@ function hostOf(url: string | null): string {
 	} catch {
 		return url;
 	}
+}
+
+export function publishReviewControls(
+	store: SurfacesStore,
+	surface: SurfaceSummary,
+	options: {
+		readonly entries: readonly UnpublishedChangeEntry[];
+		readonly choosing: boolean;
+		readonly publishing: boolean;
+		readonly rollingBack?: ReadonlySet<string>;
+		readonly readOnly?: boolean;
+		readonly confirmUndo?: string;
+	},
+) {
+	const { entries, choosing, publishing, rollingBack, readOnly } = options;
+	const state = store.state;
+	const merging = store.isSurfaceMerging(surface.id);
+	const hasUnpublished = entries.length > 0 || surface.unpublishedChangeCount > 0 || surface.hasUnpublishedChanges;
+	const me = store.userId;
+	const ask = surface.publishAsk ?? null;
+	const askedMe = askedToPublish(surface, me);
+	const myAsk = ask && ask.askedByUserId === me ? ask : null;
+	const teammates = store.publishTeammates();
+	const askBusy = Boolean(readOnly || state.busy[`publish-ask:${surface.id}`]);
+	const nameOf = (userId: string) => store.memberName(userId) ?? t("A teammate");
+	const list =
+		entries.length > 0
+			? h(
+					"ul",
+					{ class: "surface-publish-changes" },
+					...entries.map(({ change }) => {
+						const approver =
+							change.approvedByUserId && change.approvedByUserId !== me
+								? store.memberName(change.approvedByUserId)
+								: undefined;
+						const busy =
+							readOnly ||
+							!change.canUndo ||
+							rollingBack?.has(change.id) ||
+							Boolean(state.busy[`undo:${change.id}`]) ||
+							publishing ||
+							merging;
+						const together =
+							change.kind === "folder_patch" || change.kind === "git_range" ? (change.undoBatchSize ?? 1) : 1;
+						return h(
+							"li",
+							{ class: "surface-publish-change", "data-change": change.id },
+							h(
+								"div",
+								{ class: "surface-publish-change-top" },
+								h("strong", null, change.title),
+								h(
+									"button",
+									{
+										type: "button",
+										class: "surface-publish-undo",
+										disabled: busy,
+										"data-act": "rollback",
+										"data-confirming": options.confirmUndo === change.id ? "true" : null,
+										"data-change": change.id,
+										...(together > 1
+											? { title: t("They were approved together, so they are undone together.") }
+											: {}),
+									},
+									icon("reset"),
+									h(
+										"span",
+										null,
+										options.confirmUndo === change.id
+											? t("Confirm undo")
+											: together === 2
+												? t("Undo with 1 other")
+												: together > 2
+													? t("Undo with {count} others", { count: together - 1 })
+													: t("Undo"),
+									),
+								),
+							),
+							change.summary ? h("p", null, change.summary) : null,
+							approver
+								? h(
+										"p",
+										{ class: "surface-publish-change-by" },
+										t("Approved by {name}", { name: firstName(approver) }),
+									)
+								: null,
+						);
+					}),
+				)
+			: null;
+
+	const publishInProgress = publishing || surface.publishStatus === "publishing";
+	const publishDisabled = publishInProgress || merging;
+	const askLine = (userId: string, text: string, ...actions: HTMLElement[]) =>
+		h(
+			"div",
+			{ class: "surface-publish-ask-line" },
+			personAvatar(nameOf(userId), userId),
+			h("span", { class: "surface-publish-ask-text" }, text),
+			...actions,
+		);
+	const askNote = askedMe
+		? askLine(ask!.askedByUserId, t("{name} asks you to publish.", { name: firstName(nameOf(ask!.askedByUserId)) }))
+		: myAsk?.status === "declined"
+			? askLine(
+					myAsk.askedUserId,
+					t("{name} said no.", { name: firstName(nameOf(myAsk.askedUserId)) }),
+					h(
+						"button",
+						{
+							type: "button",
+							class: "surface-publish-ask-act",
+							disabled: askBusy,
+							"data-act": "withdraw-ask",
+						},
+						t("OK"),
+					),
+				)
+			: myAsk
+				? askLine(
+						myAsk.askedUserId,
+						t("Waiting for {name}.", { name: firstName(nameOf(myAsk.askedUserId)) }),
+						h(
+							"button",
+							{
+								type: "button",
+								class: "surface-publish-ask-act",
+								disabled: askBusy,
+								"data-act": "withdraw-ask",
+							},
+							t("Take back"),
+						),
+					)
+				: ask?.status === "open"
+					? askLine(
+							ask.askedUserId,
+							t("{asker} asked {name} to publish.", {
+								asker: firstName(nameOf(ask.askedByUserId)),
+								name: firstName(nameOf(ask.askedUserId)),
+							}),
+						)
+					: null;
+	const canAsk =
+		!readOnly &&
+		!askedMe &&
+		ask?.status !== "open" &&
+		!surface.autoPublish &&
+		hasUnpublished &&
+		!publishDisabled &&
+		teammates.length > 0;
+	const only = teammates.length === 1 ? teammates[0]! : null;
+	const askBtn = canAsk
+		? only
+			? h(
+					"button",
+					{
+						type: "button",
+						class: "btn surface-publish-ask-btn",
+						disabled: askBusy,
+						"data-act": "ask",
+						"data-user": only.userId,
+					},
+					personAvatar(only.name, only.userId),
+					t("Ask {name}", { name: firstName(only.name) }),
+				)
+			: h(
+					"button",
+					{
+						type: "button",
+						class: "btn surface-publish-ask-btn",
+						disabled: askBusy,
+						"aria-expanded": String(choosing),
+						"data-act": "ask-menu",
+					},
+					t("Ask a teammate"),
+				)
+		: null;
+	const picker =
+		canAsk && !only && choosing
+			? h(
+					"div",
+					{ class: "surface-publish-ask-pick", role: "group", "aria-label": t("Ask a teammate") },
+					...teammates.map((person) =>
+						h(
+							"button",
+							{
+								type: "button",
+								class: "surface-publish-ask-person",
+								disabled: askBusy,
+								"data-act": "ask",
+								"data-user": person.userId,
+							},
+							personAvatar(person.name, person.userId),
+							h("span", null, person.name),
+						),
+					),
+				)
+			: null;
+	const declineBtn = askedMe
+		? h(
+				"button",
+				{ type: "button", class: "btn", disabled: askBusy || publishing, "data-act": "decline-ask" },
+				t("No"),
+			)
+		: null;
+	return { list, askNote, picker, declineBtn, askBtn };
 }
 
 export function openPublishSheet(store: SurfacesStore, initialSurface: SurfaceSummary): SurfaceDialog {
@@ -66,11 +277,9 @@ export function openPublishSheet(store: SurfacesStore, initialSurface: SurfaceSu
 
 		const me = store.userId;
 		const ask = surface.publishAsk ?? null;
-		const askedMe = askedToPublish(surface, me);
-		const myAsk = ask && ask.askedByUserId === me ? ask : null;
+
 		const teammates = store.publishTeammates();
 		const askBusy = Boolean(state.busy[`publish-ask:${surface.id}`]);
-		const nameOf = (userId: string) => store.memberName(userId) ?? t("A teammate");
 
 		const publishError =
 			surface.publishStatus === "failed"
@@ -108,186 +317,21 @@ export function openPublishSheet(store: SurfacesStore, initialSurface: SurfaceSu
 				change.summary ?? "",
 				store.memberName(change.approvedByUserId) ?? "",
 				change.undoBatchSize ?? 1,
+				change.canUndo,
 				rollingBack.has(change.id) || Boolean(state.busy[`undo:${change.id}`]),
 			]),
 		]);
 		if (renderKey === lastRenderKey) return;
 		lastRenderKey = renderKey;
 
-		const list =
-			entries.length > 0
-				? h(
-						"ul",
-						{ class: "surface-publish-changes" },
-						...entries.map(({ change }) => {
-							const approver =
-								change.approvedByUserId && change.approvedByUserId !== me
-									? store.memberName(change.approvedByUserId)
-									: undefined;
-							const busy =
-								rollingBack.has(change.id) || Boolean(state.busy[`undo:${change.id}`]) || publishing || merging;
-							const together =
-								change.kind === "folder_patch" || change.kind === "git_range" ? (change.undoBatchSize ?? 1) : 1;
-							return h(
-								"li",
-								{ class: "surface-publish-change", "data-change": change.id },
-								h(
-									"div",
-									{ class: "surface-publish-change-top" },
-									h("strong", null, change.title),
-									h(
-										"button",
-										{
-											type: "button",
-											class: "surface-publish-undo",
-											disabled: busy,
-											"data-act": "rollback",
-											"data-change": change.id,
-											...(together > 1
-												? { title: t("They were approved together, so they are undone together.") }
-												: {}),
-										},
-										icon("reset"),
-										h(
-											"span",
-											null,
-											together === 2
-												? t("Undo with 1 other")
-												: together > 2
-													? t("Undo with {count} others", { count: together - 1 })
-													: t("Undo"),
-										),
-									),
-								),
-								change.summary ? h("p", null, change.summary) : null,
-								approver
-									? h(
-											"p",
-											{ class: "surface-publish-change-by" },
-											t("Approved by {name}", { name: firstName(approver) }),
-										)
-									: null,
-							);
-						}),
-					)
-				: null;
-
 		const publishInProgress = publishing || surface.publishStatus === "publishing";
 		const publishDisabled = publishInProgress || merging;
-		const askLine = (userId: string, text: string, ...actions: HTMLElement[]) =>
-			h(
-				"div",
-				{ class: "surface-publish-ask-line" },
-				personAvatar(nameOf(userId), userId),
-				h("span", { class: "surface-publish-ask-text" }, text),
-				...actions,
-			);
-		const askNote = askedMe
-			? askLine(
-					ask!.askedByUserId,
-					t("{name} asks you to publish.", { name: firstName(nameOf(ask!.askedByUserId)) }),
-				)
-			: myAsk?.status === "declined"
-				? askLine(
-						myAsk.askedUserId,
-						t("{name} said no.", { name: firstName(nameOf(myAsk.askedUserId)) }),
-						h(
-							"button",
-							{
-								type: "button",
-								class: "surface-publish-ask-act",
-								disabled: askBusy,
-								"data-act": "withdraw-ask",
-							},
-							t("OK"),
-						),
-					)
-				: myAsk
-					? askLine(
-							myAsk.askedUserId,
-							t("Waiting for {name}.", { name: firstName(nameOf(myAsk.askedUserId)) }),
-							h(
-								"button",
-								{
-									type: "button",
-									class: "surface-publish-ask-act",
-									disabled: askBusy,
-									"data-act": "withdraw-ask",
-								},
-								t("Take back"),
-							),
-						)
-					: ask?.status === "open"
-						? askLine(
-								ask.askedUserId,
-								t("{asker} asked {name} to publish.", {
-									asker: firstName(nameOf(ask.askedByUserId)),
-									name: firstName(nameOf(ask.askedUserId)),
-								}),
-							)
-						: null;
-		const canAsk =
-			!askedMe &&
-			ask?.status !== "open" &&
-			!surface.autoPublish &&
-			hasUnpublished &&
-			!publishDisabled &&
-			teammates.length > 0;
-		const only = teammates.length === 1 ? teammates[0]! : null;
-		const askBtn = canAsk
-			? only
-				? h(
-						"button",
-						{
-							type: "button",
-							class: "btn surface-publish-ask-btn",
-							disabled: askBusy,
-							"data-act": "ask",
-							"data-user": only.userId,
-						},
-						personAvatar(only.name, only.userId),
-						t("Ask {name}", { name: firstName(only.name) }),
-					)
-				: h(
-						"button",
-						{
-							type: "button",
-							class: "btn surface-publish-ask-btn",
-							disabled: askBusy,
-							"aria-expanded": String(choosing),
-							"data-act": "ask-menu",
-						},
-						t("Ask a teammate"),
-					)
-			: null;
-		const picker =
-			canAsk && !only && choosing
-				? h(
-						"div",
-						{ class: "surface-publish-ask-pick", role: "group", "aria-label": t("Ask a teammate") },
-						...teammates.map((person) =>
-							h(
-								"button",
-								{
-									type: "button",
-									class: "surface-publish-ask-person",
-									disabled: askBusy,
-									"data-act": "ask",
-									"data-user": person.userId,
-								},
-								personAvatar(person.name, person.userId),
-								h("span", null, person.name),
-							),
-						),
-					)
-				: null;
-		const declineBtn = askedMe
-			? h(
-					"button",
-					{ type: "button", class: "btn", disabled: askBusy || publishing, "data-act": "decline-ask" },
-					t("No"),
-				)
-			: null;
+		const { list, askNote, picker, declineBtn, askBtn } = publishReviewControls(store, surface, {
+			entries,
+			choosing,
+			publishing,
+			rollingBack,
+		});
 		const lastBtn =
 			hasUnpublished || publishDisabled
 				? h(

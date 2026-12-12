@@ -23,7 +23,7 @@ use crate::security::{
     is_content_hashed_preview_asset, is_trusted_peer, parse_cookie, prefers_danish,
     render_almost_ready_page, render_app_unavailable_page, render_not_found_page,
     render_not_live_page, render_password_page, render_preview_inspector_script,
-    render_takedown_page, rewrite_css_urls_for_preview, sanitize_next_path,
+    render_offline_page, render_takedown_page, rewrite_css_urls_for_preview, sanitize_next_path,
     sanitize_redirect_location, sign_preview_cookie, sign_session_cookie,
     sign_surface_preview_cookie, verify_preview_cookie, verify_session_cookie,
     verify_surface_preview_cookie, HSTS_HEADER, INSPECTOR_PATH, PREVIEW_BLOB_PREFIX,
@@ -1553,6 +1553,18 @@ async fn handle_public_inner(
 
     if site.taken_down {
         return html_response(StatusCode::GONE, render_takedown_page(), true);
+    }
+
+    if let Some(message) = site.offline_message.as_deref() {
+        if matches!(scope, HostScope::OwnHost | HostScope::CustomDomain) {
+            let danish = prefers_danish(accept_language(&req).as_deref());
+            let mut res = html_response(StatusCode::SERVICE_UNAVAILABLE, render_offline_page(message, danish), true);
+            res.headers_mut()
+                .insert(HeaderName::from_static("vary"), HeaderValue::from_static("Accept-Language"));
+            res.headers_mut()
+                .insert(HeaderName::from_static("retry-after"), HeaderValue::from_static("3600"));
+            return res;
+        }
     }
 
     if matches!(scope, HostScope::NextHost | HostScope::PreviewSlot(_))
