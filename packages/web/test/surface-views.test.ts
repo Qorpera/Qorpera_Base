@@ -2153,6 +2153,193 @@ describe("the surface page", () => {
 		store.dispose();
 	});
 
+	it("replaces the old Edge mount with the connected repository until a layer is previewed", async () => {
+		const edge = summary({ activeSessionCount: 0, pendingChangeCount: 0, liveHeadSha: "a".repeat(40) });
+		const connected = summary({
+			...edge,
+			repositoryKey: "studio/storefront",
+			defaultBranch: "production",
+			externalHostUrl: "https://shop.example.com/SummerSale",
+			publishTarget: "github_pr",
+			liveHeadSha: null,
+		});
+		const base = workspace([]).previewState;
+		let current = workspace([], { surface: edge });
+		const store = storeWith(
+			fakeClient({
+				listSurfaces: vi.fn(async () => [current.surface]),
+				getSurfaceWorkspace: vi.fn(async () => current),
+				setPreviewSelection: vi.fn(async (_id: string, selection: { toggledChangeIds: readonly string[] }) =>
+					selection.toggledChangeIds.length ? { ...base, primary: previewFrame() } : base,
+				),
+			}),
+		);
+		await store.load();
+		const oldSite = document.createElement("div");
+		const dispose = vi.fn();
+		let edgeLive: boolean | undefined = true;
+		const mount = vi.fn(() => ({ el: oldSite, update: vi.fn(), dispose }));
+		const view = new SurfaceView(
+			{
+				store,
+				mount,
+				sitePanel: true,
+				isSiteLive: () => edgeLive,
+				isMountLoading: () => edgeLive === undefined,
+				openMigration: vi.fn(),
+			},
+			"website",
+		);
+		document.body.append(view.el);
+		await flush();
+		view.update();
+		await flush();
+		expect(oldSite.isConnected).toBe(true);
+
+		current = workspace([], { surface: connected });
+		await store.refreshWorkspace(SURFACE);
+		const syncing = vi.spyOn(store, "isPreviewSyncing").mockReturnValue(true);
+		const selected = vi.spyOn(store, "shownPreviewChangeCount").mockReturnValue(1);
+		view.update();
+		expect(oldSite.isConnected).toBe(false);
+		expect(dispose).toHaveBeenCalledOnce();
+		syncing.mockRestore();
+		selected.mockRestore();
+		view.update();
+		const empty = view.el.querySelector(".surface-mount .surface-empty")!;
+		expect(empty.textContent).toContain("studio/storefront");
+		expect(empty.textContent).toContain("Branch production");
+		expect(empty.textContent).toContain("Preview appears here when a change is ready.");
+		const link = empty.querySelector("a")!;
+		expect(link.href).toBe(connected.externalHostUrl);
+		expect(link.target).toBe("_blank");
+		expect(link.rel).toBe("noopener noreferrer");
+		expect(view.el.querySelector("iframe")).toBeNull();
+		for (const served of [undefined, false, true]) {
+			edgeLive = served;
+			view.update();
+			await flush();
+			expect(view.el.classList.contains("is-website")).toBe(true);
+			expect(view.el.querySelector(".surface-site-header:not([hidden])")).not.toBeNull();
+			expect(view.el.querySelector(".surface-mount:not([hidden]) .surface-empty")).toBe(empty);
+			expect(store.state.layered[SURFACE]).toBe(true);
+			expect(mount).toHaveBeenCalledOnce();
+		}
+
+		current = workspace([session(["staged"])], { surface: { ...connected, liveHeadSha: "b".repeat(40) } });
+		await store.refreshWorkspace(SURFACE);
+		await flush();
+		view.update();
+		expect(view.el.querySelector("iframe.surface-frame")?.getAttribute("src")).toBe(SITE_DOOR_URL);
+		expect(view.el.querySelector<HTMLElement>(".surface-mount")?.hidden).toBe(true);
+		await store.setLayerOn(SURFACE, SESSION, false);
+		view.update();
+		expect(view.el.querySelector("iframe.surface-frame")).toBeNull();
+		expect(view.el.querySelector(".surface-mount")?.textContent).toContain("Turn on a layer to preview it here.");
+		expect(mount).toHaveBeenCalledOnce();
+		view.dispose();
+		store.dispose();
+	});
+
+	it("keeps publishing manual after switching to an unavailable Edge site or disconnecting", async () => {
+		const connected = summary({
+			activeSessionCount: 0,
+			hasUnpublishedChanges: true,
+			unpublishedChangeCount: 2,
+			pendingChangeCount: 0,
+			externalHostUrl: "https://shop.example.com",
+			publishTarget: "github_push",
+			liveHeadSha: "a".repeat(40),
+		});
+		let current = workspace([], { surface: connected });
+		const store = storeWith(
+			fakeClient({
+				listSurfaces: vi.fn(async () => [current.surface]),
+				getSurfaceWorkspace: vi.fn(async () => current),
+				setPreviewSelection: vi.fn(async () => current.previewState),
+			}),
+		);
+		await store.load();
+		const mount = vi.fn(() => undefined);
+		const enable = vi.spyOn(store, "setAutoPublish");
+		const publish = vi.spyOn(store, "publish");
+		const open = () =>
+			new SurfaceView(
+				{ store, mount, sitePanel: true, isSiteLive: () => false, canWrite: () => true, openMigration: vi.fn() },
+				"website",
+			);
+		let view = open();
+		document.body.append(view.el);
+		await flush();
+		view.update();
+		expect(view.el.querySelector(".surface-mount a")?.getAttribute("href")).toBe(connected.externalHostUrl);
+		expect(mount).not.toHaveBeenCalled();
+
+		for (const surface of [
+			summary({ ...connected, publishTarget: "qorpera_edge" }),
+			summary({ ...connected, publishTarget: "qorpera_edge", externalHostUrl: null }),
+		]) {
+			current = workspace([], { surface });
+			await store.refreshWorkspace(SURFACE);
+			view.update();
+			expect(view.el.querySelector(".surface-site-header")).not.toBeNull();
+			expect(view.el.querySelector(".surface-mount")?.textContent).toContain("Nothing is live yet.");
+			expect(view.el.querySelector<HTMLTextAreaElement>(".surface-input")?.placeholder).toBe("Ask for a change");
+			view.dispose();
+			view.el.remove();
+			view = open();
+			document.body.append(view.el);
+			await flush();
+			view.update();
+			expect(view.el.querySelector(".surface-site-header")).not.toBeNull();
+			expect(enable).not.toHaveBeenCalled();
+			expect(publish).not.toHaveBeenCalled();
+		}
+
+		current = workspace([], { surface: connected });
+		await store.refreshWorkspace(SURFACE);
+		view.update();
+		expect(view.el.querySelector(".surface-mount a")?.getAttribute("href")).toBe(connected.externalHostUrl);
+		expect(view.el.querySelector<HTMLTextAreaElement>(".surface-input")?.placeholder).toBe("Ask for a change");
+		view.dispose();
+		store.dispose();
+	});
+
+	it("keeps Live now available while a new repository has no Edge preview yet", async () => {
+		const surface = summary({
+			activeSessionCount: 0,
+			pendingChangeCount: 0,
+			externalHostUrl: "https://shop.example.com",
+			publishTarget: "qorpera_edge",
+			liveHeadSha: null,
+		});
+		const current = workspace([], { surface });
+		const store = storeWith(
+			fakeClient({
+				listSurfaces: vi.fn(async () => [surface]),
+				getSurfaceWorkspace: vi.fn(async () => current),
+				setPreviewSelection: vi.fn(async () => current.previewState),
+			}),
+		);
+		await store.load();
+		const mount = vi.fn(() => ({ el: document.createElement("div"), update: vi.fn(), dispose: vi.fn() }));
+		const view = new SurfaceView({ store, mount, sitePanel: true, openMigration: vi.fn() }, "website");
+		document.body.append(view.el);
+		await flush();
+		view.update();
+		expect(mount).not.toHaveBeenCalled();
+		expect(view.el.querySelector(".surface-empty")?.textContent).toContain("Branch main");
+		store.setMode("live");
+		view.update();
+		expect(mount).toHaveBeenCalledOnce();
+		expect(view.el.querySelector(".surface-empty")).toBeNull();
+		store.setMode("preview");
+		view.update();
+		expect(view.el.querySelector(".surface-empty")).not.toBeNull();
+		view.dispose();
+		store.dispose();
+	});
+
 	it("disposes a live_build mount when switching away from Live mode to Preview", async () => {
 		const liveSurface = summary({
 			activeSessionCount: 1,

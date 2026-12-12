@@ -256,6 +256,18 @@ begin
 		and v_token = public.qorpera_list_missions(v_company) #>> '{0,reviewToken}'
 		and v_mission ->> 'reviewToken' is null, 'member list and detail bind the same review, agent has no approval token');
 	begin
+		reset role;
+		update public.qorpera_surfaces set external_host_url = 'https://checkout.example.com', external_host_provider = 'custom'
+		where id = v_web_surface;
+		perform pg_temp.sp3_assert(public.qorpera_mission_review_token(v_mission_id) <> v_token,
+			'a new website destination needs a new review');
+		update public.qorpera_surface_sessions set state = 'completed', closed_for_repository_switch = true where id = v_docs_sess;
+		perform pg_temp.sp3_assert(public.qorpera_mission_review_token(v_mission_id) is null,
+			'a track retired by a website switch cannot be approved');
+		raise sqlstate 'PT001' using message = 'Restore the current website';
+	exception when sqlstate 'PT001' then null;
+	end;
+	begin
 		perform public.qorpera_ship_mission(v_mission_id, null);
 		raise exception 'A mission approval must include the reviewed tracks';
 	exception when sqlstate '55000' then null;

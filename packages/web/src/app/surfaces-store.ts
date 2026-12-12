@@ -9,11 +9,11 @@ import {
 	type ApplySurfaceMigrationInput,
 	type BindSurfaceRepositoryInput,
 	type CloudSurfacesClient,
+	type ConnectSurfaceWebsiteInput,
 	type GrantSurfaceAppSecretInput,
 	isMissingSurfaceRpcError,
 	isSurfacesDisabledError,
 	type SetSurfaceAppRuntimeConfigInput,
-	type SetSurfaceExternalHostInput,
 	type StartSurfaceSessionOptions,
 } from "@qorpera/cloud-client/surfaces";
 import {
@@ -141,7 +141,7 @@ export type SurfacesClient = Pick<
 			| "createSurface"
 			| "listCompanyCodeRepositories"
 			| "bindSurfaceRepository"
-			| "setSurfaceExternalHost"
+			| "connectSurfaceWebsite"
 			| "getSurfaceAppRuntimeConfig"
 			| "setSurfaceAppRuntimeConfig"
 			| "grantAppSecret"
@@ -4385,18 +4385,9 @@ export class SurfacesStore {
 				client.bindSurfaceRepository!(surfaceId, input),
 			);
 			if (!updated) return undefined;
-			this.#surfacesMutationEpoch += 1;
-			this.store.set((state) => {
-				const existing = state.workspaces[surfaceId];
-				return {
-					surfaces: state.surfaces.map((item) => (item.id === surfaceId ? updated : item)),
-					...(existing
-						? { workspaces: { ...state.workspaces, [surfaceId]: { ...existing, surface: updated } } }
-						: {}),
-					error: undefined,
-				};
-			});
-			void this.refreshWorkspace(surfaceId, 0, { background: true });
+			const previous =
+				this.workspace(surfaceId)?.surface ?? this.state.surfaces.find((item) => item.id === surfaceId);
+			this.#acceptRepositoryBinding(previous, updated);
 			return updated;
 		}
 		const surface = this.state.surfaces.find((item) => item.id === surfaceId);
@@ -7358,37 +7349,57 @@ export class SurfacesStore {
 		});
 	}
 
-	async setSurfaceExternalHost(
-		surfaceId: string,
-		input: SetSurfaceExternalHostInput,
-	): Promise<SurfaceSummary | undefined> {
-		const surface = this.state.surfaces.find((item) => item.id === surfaceId);
-		if (!surface || surface.sourceKind !== "code_repo") return undefined;
-		const local = this.state.source !== "cloud" || isLocalSurfaceId(surfaceId);
-		const updated = local
-			? {
-					...surface,
-					externalHostUrl: input.externalHostUrl,
-					externalHostProvider: input.externalHostUrl ? (input.externalHostProvider ?? "custom") : null,
-					publishTarget: input.publishTarget,
+	async connectSurfaceWebsite(input: ConnectSurfaceWebsiteInput): Promise<string | undefined> {
+		const surfaceId = input.previous.id;
+		const unavailable = this.#options.unavailableMessage;
+		if (this.state.source !== "cloud" || isLocalSurfaceId(surfaceId)) {
+			if (input.source || input.previous.sourceKind !== "code_repo") return unavailable;
+			this.#putSurface({
+				...input.previous,
+				externalHostUrl: input.externalHostUrl,
+				externalHostProvider: input.externalHostUrl ? (input.externalHostProvider ?? "custom") : null,
+				publishTarget: input.publishTarget,
+			});
+			return undefined;
+		}
+		const result = await this.#run(
+			`surface:external-host:${surfaceId}`,
+			async (client) => {
+				if (!client.connectSurfaceWebsite) return unavailable;
+				try {
+					return await client.connectSurfaceWebsite(input);
+				} catch (error) {
+					return isMissingSurfaceRpcError(error) ? unavailable : describe(error);
 				}
-			: await this.#run(`surface:external-host:${surfaceId}`, async (client) => {
-					if (!client.setSurfaceExternalHost) throw new Error(this.#options.unavailableMessage);
-					return await client.setSurfaceExternalHost(surfaceId, input);
-				});
-		if (!updated) return undefined;
-		this.#surfacesMutationEpoch += 1;
-		this.store.set((state) => {
-			const existing = state.workspaces[surfaceId];
-			return {
-				surfaces: state.surfaces.map((item) => (item.id === surfaceId ? updated : item)),
-				...(existing
-					? { workspaces: { ...state.workspaces, [surfaceId]: { ...existing, surface: updated } } }
-					: {}),
-				error: undefined,
-			};
-		});
-		return updated;
+			},
+			true,
+		);
+		if (!result || typeof result === "string") {
+			void this.refreshWorkspace(surfaceId, 0, { background: true });
+			return result || unavailable;
+		}
+		this.#acceptRepositoryBinding(input.previous, result);
+		return undefined;
+	}
+
+	#acceptRepositoryBinding(previous: SurfaceSummary | undefined, result: SurfaceSummary): void {
+		const surfaceId = result.id;
+		this.#workspaceEpoch.set(surfaceId, (this.#workspaceEpoch.get(surfaceId) ?? 0) + 1);
+		if (
+			previous?.repositoryKey !== result.repositoryKey ||
+			(previous?.repositorySubpath ?? null) !== (result.repositorySubpath ?? null) ||
+			(previous?.defaultBranch ?? "main") !== (result.defaultBranch ?? "main")
+		) {
+			this.#previewSyncGen.set(surfaceId, (this.#previewSyncGen.get(surfaceId) ?? 0) + 1);
+			this.#lastPreviewSyncKey.delete(surfaceId);
+			this.#previewSyncSettledBaselineKey.delete(surfaceId);
+			this.#clearPreviewSyncRetry(surfaceId);
+			this.#setPreviewSyncing(surfaceId, false);
+			const workspace = this.workspace(surfaceId);
+			if (workspace) this.#putWorkspace({ ...localWorkspace(result), briefSummary: workspace.briefSummary }, false);
+		}
+		this.#putSurface(result);
+		void this.refreshWorkspace(surfaceId, 0, { background: true });
 	}
 
 	async publish(surfaceId: string, options: QuietCall & { readonly review?: SurfaceSummary } = {}): Promise<boolean> {

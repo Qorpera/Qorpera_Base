@@ -1,6 +1,8 @@
 import {
 	type CompanyCodeRepositorySummary,
 	isSurfaceExternalHostUrl,
+	isSurfaceRepositorySubpath,
+	normalizeSurfaceRepositorySubpath,
 	type SurfaceExternalHostProvider,
 	type SurfacePublishTarget,
 	type SurfaceSummary,
@@ -64,7 +66,9 @@ type Wizard = 0 | 1 | 2 | 3;
 type PublishWord = "edge" | "pr" | "push";
 
 interface HostDraft {
+	readonly previous: SurfaceSummary;
 	repositoryKey: string;
+	repositorySubpath: string;
 	provider: SurfaceExternalHostProvider;
 	url: string;
 	target: SurfacePublishTarget;
@@ -122,9 +126,21 @@ export function normalizeExternalHostUrl(raw: string): string | null {
 	return isSurfaceExternalHostUrl(cleaned) ? cleaned : null;
 }
 
-function repoLabel(repo: Pick<CompanyCodeRepositorySummary, "owner" | "name">): string {
-	return `${repo.owner}/${repo.name}`;
+function repoLabel(repo: CompanyCodeRepositorySummary): string {
+	return repo.sourceUrl?.replace(/^https:\/\/github\.com\//, "") || repo.repositoryKey;
 }
+
+function websiteBranch(previous: SurfaceSummary, repo: CompanyCodeRepositorySummary): string {
+	return repo.repositoryKey === previous.repositoryKey ? (previous.defaultBranch ?? "main") : repo.sourceBranch;
+}
+
+const CONNECTION_PROBLEMS = new Set([
+	phrase("Finish open website conversations and review their layers before switching repositories."),
+	phrase("Review and publish or undo unpublished changes before switching repositories."),
+	phrase("Wait for website jobs to finish before switching repositories."),
+	phrase("Publishing settings changed. Reopen the guide to review them."),
+	phrase("The GitHub repository or branch changed. Reopen the guide to review it."),
+]);
 
 function liveDomain(entry: SiteHostingEntry | undefined): SiteCustomDomain | undefined {
 	const domains = entry?.domains ?? [];
@@ -199,6 +215,13 @@ export class SurfaceSitePanel {
 		autocomplete: "off",
 		placeholder: t("Token with Zone, DNS, Edit"),
 	});
+	readonly #folderInput = h("input", {
+		class: "surface-site-input",
+		type: "text",
+		autocomplete: "off",
+		spellcheck: "false",
+		placeholder: t("e.g. packages/web"),
+	});
 	readonly #urlInput = h("input", {
 		class: "surface-site-input",
 		type: "url",
@@ -235,6 +258,7 @@ export class SurfaceSitePanel {
 	#wizard: Wizard = 0;
 	#draft: HostDraft | undefined;
 	#repos: readonly CompanyCodeRepositorySummary[] | undefined;
+	#reposRequest = 0;
 	#reposFailed = false;
 	#hostProblem: string | undefined;
 	#hostSaving = false;
@@ -268,6 +292,13 @@ export class SurfaceSitePanel {
 			if (event.key !== "Enter") return;
 			event.preventDefault();
 			this.#submitDomain();
+		});
+		this.#folderInput.addEventListener("input", () => {
+			if (this.#draft) this.#draft.repositorySubpath = this.#folderInput.value;
+			if (this.#hostProblem) {
+				this.#hostProblem = undefined;
+				this.#paint(true);
+			}
 		});
 		this.#urlInput.addEventListener("input", () => {
 			if (this.#draft) this.#draft.url = this.#urlInput.value;
@@ -337,8 +368,10 @@ export class SurfaceSitePanel {
 	}
 
 	update(surface: SurfaceSummary | undefined): void {
+		const newSource = surface?.id !== this.#surface?.id || surface?.repositoryKey !== this.#surface?.repositoryKey;
 		if (surface?.id !== this.#surface?.id) this.#reset();
 		this.#surface = surface;
+		if (newSource && surface?.externalHostUrl && !this.#repos) void this.#loadRepos();
 		if (!surface) {
 			this.#shownKey = "";
 			return;
@@ -387,6 +420,7 @@ export class SurfaceSitePanel {
 		this.#loaded = undefined;
 		this.#clearSecrets();
 		this.#cfConnected = undefined;
+		this.#reposRequest += 1;
 		this.#repos = undefined;
 		this.#hostSaving = false;
 		this.#addBusy = false;
@@ -418,11 +452,21 @@ export class SurfaceSitePanel {
 		return Boolean(surface?.externalHostUrl && surface.publishTarget && surface.publishTarget !== "qorpera_edge");
 	}
 
+	#sourceLabel(surface: SurfaceSummary): string {
+		const repo = this.#repos?.find((item) => item.repositoryKey === surface.repositoryKey);
+		return repo ? repoLabel(repo) : (surface.repositoryKey ?? "GitHub");
+	}
+
+	#edgeName(): string {
+		return (
+			liveDomain(this.#loaded?.entry)?.hostname || hostOfUrl(this.#surface?.liveUrl) || this.#surface?.title || ""
+		);
+	}
+
 	#siteName(): string {
 		const surface = this.#surface;
 		if (this.#served()) return hostOfUrl(surface?.externalHostUrl);
-		const domain = liveDomain(this.#loaded?.entry);
-		return domain?.hostname || hostOfUrl(surface?.liveUrl) || surface?.title || "";
+		return this.#edgeName();
 	}
 
 	#canManage(): boolean {
@@ -1093,7 +1137,7 @@ export class SurfaceSitePanel {
 	}
 
 	#armedNote(surface: SurfaceSummary, word: PublishWord): string {
-		const repo = surface.repositoryKey ?? "GitHub";
+		const repo = this.#sourceLabel(surface);
 		if (word === "pr") return t("Click again to open a pull request on {repo}.", { repo });
 		if (word === "push")
 			return t("Click again to push to {branch}. Check {host} for deployment status.", {
@@ -1141,7 +1185,7 @@ export class SurfaceSitePanel {
 
 	#runView(surface: SurfaceSummary, run: LayerPublishRun): HTMLElement {
 		const word = wordOf(run.target);
-		const repo = surface.repositoryKey ?? "GitHub";
+		const repo = this.#sourceLabel(surface);
 		const order = ["build", "review", "ship"] as const;
 		const at = order.indexOf(run.step as (typeof order)[number]);
 		const note =
@@ -1187,7 +1231,7 @@ export class SurfaceSitePanel {
 	#doneView(surface: SurfaceSummary, run: LayerPublishRun): HTMLElement {
 		const word = wordOf(run.target);
 		const host = hostNameCap(surface.externalHostProvider);
-		const repo = surface.repositoryKey ?? "GitHub";
+		const repo = this.#sourceLabel(surface);
 		const access = this.#loaded ? siteAccessOf(this.#loaded.entry) : "live";
 		const title =
 			word === "pr"
@@ -1664,7 +1708,7 @@ export class SurfaceSitePanel {
 		const extHost = hostOfUrl(surface.externalHostUrl);
 		const hostLine =
 			target === "qorpera_edge"
-				? t("Served by Qorpera Edge · {site}", { site: extHost })
+				? t("Served by Qorpera Edge · {site}", { site: this.#edgeName() })
 				: surface.externalHostProvider === "custom"
 					? t("Hosted elsewhere · {site}", { site: extHost })
 					: t("Hosted on {host} · {site}", { host: hostNameCap(surface.externalHostProvider), site: extHost });
@@ -1688,7 +1732,10 @@ export class SurfaceSitePanel {
 				h(
 					"span",
 					{ class: "surface-site-card-copy" },
-					h("b", null, surface.repositoryKey ?? t("No repository")),
+					h("b", null, surface.repositoryKey ? this.#sourceLabel(surface) : t("No repository")),
+					surface.repositorySubpath
+						? h("span", null, t("Folder {folder}", { folder: surface.repositorySubpath }))
+						: null,
 					h("span", null, hostLine),
 				),
 				h(
@@ -1734,7 +1781,7 @@ export class SurfaceSitePanel {
 				{ class: "surface-site-note" },
 				this.#targetNote(
 					surface.externalHostProvider ?? "custom",
-					surface.repositoryKey ?? "GitHub",
+					this.#sourceLabel(surface),
 					target,
 					surface.defaultBranch ?? "main",
 				),
@@ -1746,17 +1793,11 @@ export class SurfaceSitePanel {
 					class: "surface-site-link is-quiet",
 					disabled: !manage || saving,
 					"data-key": "disconnect-host",
-					onClick: () => {
-						this.#disarm();
-						void store.setSurfaceExternalHost(surface.id, {
-							externalHostUrl: null,
-							externalHostProvider: null,
-							publishTarget: "qorpera_edge",
-						});
-					},
+					onClick: () => void this.#setTarget(surface, null),
 				},
 				t("Disconnect host and keep repository"),
 			),
+			this.#hostProblem ? h("span", { class: "surface-site-problem", role: "alert" }, this.#hostProblem) : null,
 		);
 	}
 
@@ -1766,10 +1807,10 @@ export class SurfaceSitePanel {
 		target: SurfacePublishTarget,
 		branch: string,
 	): string {
-		const host = hostName(provider);
 		const hostCap = hostNameCap(provider);
 		if (target === "github_pr")
-			return t("Changes arrive as a pull request on {repo}. {host} deploys them when you merge.", {
+			return t("Changes arrive as a pull request to {branch} on {repo}. {host} deploys them when you merge.", {
+				branch,
 				repo,
 				host: hostCap,
 			});
@@ -1779,47 +1820,64 @@ export class SurfaceSitePanel {
 				repo,
 				host: hostCap,
 			});
-		return t("Qorpera serves {site} from {repo}. Point the domain at Qorpera and {host} is no longer used.", {
-			site: this.#siteName(),
+		return t("Qorpera builds {repo} and serves it at {site}. Connect the domain separately when you’re ready.", {
+			site: this.#edgeName(),
 			repo,
-			host,
 		});
 	}
 
-	async #setTarget(surface: SurfaceSummary, target: SurfacePublishTarget): Promise<void> {
-		if ((surface.publishTarget ?? "qorpera_edge") === target) return;
+	async #setTarget(surface: SurfaceSummary, target: SurfacePublishTarget | null): Promise<void> {
+		if ((surface.publishTarget ?? "qorpera_edge") === target || this.#hostSaving) return;
 		this.#disarm();
 		this.#pending = null;
-		await this.#host.store.setSurfaceExternalHost(surface.id, {
-			externalHostUrl: surface.externalHostUrl ?? null,
-			externalHostProvider: surface.externalHostProvider ?? null,
-			publishTarget: target,
+		this.#hostProblem = undefined;
+		const problem = await this.#host.store.connectSurfaceWebsite({
+			previous: surface,
+			source: null,
+			externalHostUrl: target ? (surface.externalHostUrl ?? null) : null,
+			externalHostProvider: target ? (surface.externalHostProvider ?? null) : null,
+			publishTarget: target ?? "qorpera_edge",
 		});
+		if (surface.id !== this.#surface?.id || this.#host.signal.aborted || this.#wizard || !this.#siteOpen) return;
+		if (problem) {
+			this.#hostProblem = CONNECTION_PROBLEMS.has(problem)
+				? t(problem)
+				: t("Publishing settings could not be saved. Try again.");
+		}
+		this.#paint(true);
 		this.#host.changed();
 	}
 
-	#startWizard(surface: SurfaceSummary): void {
+	#startWizard(surface: SurfaceSummary, address?: string): void {
 		this.#wizard = 1;
 		this.#hostProblem = undefined;
 		this.#draft = {
+			previous: surface,
 			repositoryKey: surface.repositoryKey ?? "",
+			repositorySubpath: surface.repositorySubpath ?? "",
 			provider: surface.externalHostProvider ?? "cloudflare",
-			url: surface.externalHostUrl ?? (this.#siteName() ? `https://${this.#siteName()}` : ""),
+			url: address ?? surface.externalHostUrl ?? "",
 			target: surface.externalHostUrl ? (surface.publishTarget ?? "github_pr") : "github_pr",
 		};
+		this.#repos = undefined;
+		this.#reposFailed = false;
+		this.#folderInput.value = this.#draft.repositorySubpath;
 		this.#urlInput.value = this.#draft.url;
 		this.#paint(true);
-		if (!this.#repos) void this.#loadRepos();
+		void this.#loadRepos();
 	}
 
 	async #loadRepos(): Promise<void> {
+		const request = ++this.#reposRequest;
 		this.#reposFailed = false;
 		try {
-			this.#repos = (await this.#host.store.listCodeRepositories(this.#host.signal)).filter((repo) =>
-				repo.sourceUrl?.startsWith("https://github.com/"),
-			);
+			const repos = await this.#host.store.listCodeRepositories(this.#host.signal);
+			if (request !== this.#reposRequest || this.#host.signal.aborted) return;
+			this.#repos = repos.filter((repo) => repo.sourceUrl?.startsWith("https://github.com/"));
 		} catch {
+			if (request !== this.#reposRequest || this.#host.signal.aborted) return;
 			this.#reposFailed = true;
+			this.#repos = undefined;
 		}
 		this.#paint(true);
 	}
@@ -1835,7 +1893,7 @@ export class SurfaceSitePanel {
 			},
 			2: {
 				title: t("Where does it run today?"),
-				sub: t("Nothing changes on your host yet. We only need to know where visitors see it."),
+				sub: t("Choose the host that deploys your site from GitHub. Your DNS can be somewhere else."),
 			},
 			3: {
 				title: t("What should Publish do?"),
@@ -1883,9 +1941,7 @@ export class SurfaceSitePanel {
 			h("h3", null, shown.title),
 			h("p", { class: "surface-site-note" }, shown.sub),
 			body,
-			step === 3 && this.#hostProblem
-				? h("span", { class: "surface-site-problem", role: "alert" }, this.#hostProblem)
-				: null,
+			this.#hostProblem ? h("span", { class: "surface-site-problem", role: "alert" }, this.#hostProblem) : null,
 			h(
 				"div",
 				{ class: "surface-site-actions" },
@@ -1958,7 +2014,11 @@ export class SurfaceSitePanel {
 	#repoStep(draft: HostDraft): HTMLElement {
 		const repos = this.#repos;
 		const pick = (key: string) => {
+			if (draft.repositoryKey === key) return;
 			draft.repositoryKey = key;
+			draft.repositorySubpath = key === draft.previous.repositoryKey ? (draft.previous.repositorySubpath ?? "") : "";
+			this.#folderInput.value = draft.repositorySubpath;
+			this.#hostProblem = undefined;
 			this.#paint(true);
 		};
 		if (!repos)
@@ -1983,17 +2043,20 @@ export class SurfaceSitePanel {
 					`repo:${repo.repositoryKey}`,
 					draft.repositoryKey === repo.repositoryKey,
 					repoLabel(repo),
-					t("Branch {branch}", { branch: repo.sourceBranch }),
+					t("Branch {branch}", { branch: websiteBranch(draft.previous, repo) }),
 					() => pick(repo.repositoryKey),
 					h("img", { class: "surface-site-logo", src: "./assets/provider-github.svg", alt: "" }),
 				),
 			),
+			repos.some((repo) => repo.repositoryKey === draft.repositoryKey)
+				? h("label", { class: "surface-site-field" }, h("span", null, t("Subfolder (optional)")), this.#folderInput)
+				: null,
 		);
 	}
 
 	#hostStep(draft: HostDraft): HTMLElement {
 		const notes: Readonly<Record<SurfaceExternalHostProvider, string>> = {
-			cloudflare: t("Pages, Workers, or DNS behind the orange cloud"),
+			cloudflare: t("Pages or Workers connected to GitHub"),
 			vercel: t("Deploys from GitHub on every push"),
 			custom: t("Netlify, your own server or anything else"),
 		};
@@ -2023,17 +2086,13 @@ export class SurfaceSitePanel {
 				),
 			),
 			h("label", { class: "surface-site-field" }, h("span", null, t("Address visitors use today")), this.#urlInput),
-			this.#hostProblem ? h("span", { class: "surface-site-problem", role: "alert" }, this.#hostProblem) : null,
 		);
 	}
 
 	#targetStep(draft: HostDraft): HTMLElement {
 		const selected = this.#repos?.find((item) => item.repositoryKey === draft.repositoryKey);
-		const repo = selected?.sourceUrl?.replace(/^https:\/\/github\.com\//, "") ?? draft.repositoryKey;
-		const branch =
-			draft.repositoryKey === this.#surface?.repositoryKey
-				? (this.#surface.defaultBranch ?? "main")
-				: (selected?.sourceBranch ?? "main");
+		const repo = selected ? repoLabel(selected) : draft.repositoryKey;
+		const branch = selected ? websiteBranch(draft.previous, selected) : "main";
 		const labels: Readonly<Record<SurfacePublishTarget, string>> = {
 			github_pr: t("Open a pull request"),
 			github_push: t("Push to {branch}", { branch }),
@@ -2042,11 +2101,7 @@ export class SurfaceSitePanel {
 		const hostCap = hostNameCap(draft.provider);
 		const flow =
 			draft.target === "qorpera_edge"
-				? [
-						t("Qorpera builds"),
-						t("Qorpera Edge"),
-						hostOfUrl(normalizeExternalHostUrl(draft.url)) || this.#siteName(),
-					]
+				? [t("Qorpera builds"), t("Qorpera Edge"), this.#edgeName()]
 				: draft.target === "github_pr"
 					? [t("Pull request"), t("You merge"), t("{host} deploys", { host: hostCap })]
 					: [t("Push to {branch}", { branch }), t("{host} deploys", { host: hostCap })];
@@ -2070,6 +2125,24 @@ export class SurfaceSitePanel {
 			h(
 				"div",
 				{ class: "surface-site-flow" },
+				draft.repositorySubpath ? h("span", null, t("Folder {folder}", { folder: draft.repositorySubpath })) : null,
+				draft.repositorySubpath && draft.target !== "qorpera_edge"
+					? h(
+							"span",
+							{ class: "surface-site-note" },
+							t("Preview uses this folder. GitHub receives the full commit."),
+						)
+					: null,
+				h("span", { class: "surface-site-note" }, t("Connecting won’t publish the site or change DNS.")),
+				(draft.repositoryKey !== draft.previous.repositoryKey ||
+					draft.repositorySubpath !== (draft.previous.repositorySubpath ?? "")) &&
+					draft.previous.activeSessionCount
+					? h(
+							"span",
+							{ class: "surface-site-note" },
+							t("When you switch repositories, finished conversations without edits move to history."),
+						)
+					: null,
 				this.#surface?.autoPublish && draft.target !== "qorpera_edge"
 					? h("span", { class: "surface-site-note" }, t("GitHub publishing turns off auto-publish on approval."))
 					: null,
@@ -2091,6 +2164,17 @@ export class SurfaceSitePanel {
 	async #wizardNext(surface: SurfaceSummary): Promise<void> {
 		const draft = this.#draft;
 		if (!draft) return;
+		if (this.#wizard === 1) {
+			const folder = normalizeSurfaceRepositorySubpath(this.#folderInput.value);
+			if (folder && !isSurfaceRepositorySubpath(folder)) {
+				this.#hostProblem = t("Use a relative subfolder like packages/web.");
+				this.#paint(true);
+				this.#folderInput.focus();
+				return;
+			}
+			draft.repositorySubpath = folder ?? "";
+			this.#folderInput.value = draft.repositorySubpath;
+		}
 		if (this.#wizard === 2 && !normalizeExternalHostUrl(this.#urlInput.value)) {
 			this.#hostProblem = t("Enter a valid https:// address such as https://example.com.");
 			this.#paint(true);
@@ -2109,32 +2193,29 @@ export class SurfaceSitePanel {
 			this.#paint(true);
 			return;
 		}
-		const store = this.#host.store;
+		const repo = this.#repos?.find((item) => item.repositoryKey === draft.repositoryKey);
+		if (!repo?.sourceUrl || this.#hostSaving || draft.previous.id !== surface.id) return;
 		this.#hostSaving = true;
 		this.#hostProblem = undefined;
 		this.#paint(true);
-		let ok = true;
-		if (draft.repositoryKey && draft.repositoryKey !== surface.repositoryKey) {
-			const repo = this.#repos?.find((item) => item.repositoryKey === draft.repositoryKey);
-			ok = Boolean(
-				await store.bindSurfaceRepository(surface.id, {
-					repositoryKey: draft.repositoryKey,
-					repositorySubpath: null,
-					defaultBranch: repo?.sourceBranch ?? null,
-				}),
-			);
-		}
-		if (ok)
-			ok = Boolean(
-				await store.setSurfaceExternalHost(surface.id, {
-					externalHostUrl: url,
-					externalHostProvider: draft.provider,
-					publishTarget: draft.target,
-				}),
-			);
+		const problem = await this.#host.store.connectSurfaceWebsite({
+			previous: draft.previous,
+			source: {
+				repositoryKey: repo.repositoryKey,
+				repositorySubpath: draft.repositorySubpath || null,
+				githubRepository: repoLabel(repo),
+				defaultBranch: websiteBranch(draft.previous, repo),
+			},
+			externalHostUrl: url,
+			externalHostProvider: draft.provider,
+			publishTarget: draft.target,
+		});
+		if (this.#draft !== draft || this.#host.signal.aborted) return;
 		this.#hostSaving = false;
-		if (!ok) {
-			this.#hostProblem = store.state.error ?? t("The site could not be connected. Try again.");
+		if (problem) {
+			this.#hostProblem = CONNECTION_PROBLEMS.has(problem)
+				? t(problem)
+				: t("The site could not be connected. Try again.");
 			this.#paint(true);
 			return;
 		}
@@ -2274,6 +2355,22 @@ export class SurfaceSitePanel {
 				{ class: "surface-site-pending" },
 				h("label", { class: "surface-site-field" }, h("span", null, t("Domain")), this.#domainInput),
 				problem,
+				manage && !surface.externalHostUrl
+					? h(
+							"button",
+							{
+								type: "button",
+								class: "surface-site-link",
+								"data-key": "domain-connect-host",
+								onClick: () => {
+									const address = normalizeExternalHostUrl(this.#domainInput.value);
+									this.#cancelAdd();
+									this.#startWizard(surface, address ?? undefined);
+								},
+							},
+							t("Already hosted? Connect via GitHub"),
+						)
+					: null,
 				h(
 					"div",
 					{ class: "surface-site-actions" },

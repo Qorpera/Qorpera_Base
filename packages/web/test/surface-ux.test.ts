@@ -3529,6 +3529,33 @@ describe("a website's rail row", () => {
 		store.dispose();
 	});
 
+	it.each(["github_pr", "github_push"] as const)(
+		"shows the external address with %s even if Edge is private",
+		async (publishTarget) => {
+			const site = summary({
+				activeSessionCount: 0,
+				liveUrl: "https://starter.qorpera.site",
+				externalHostUrl: "https://thetaband.dk/SummerSale",
+				publishTarget,
+			});
+			const store = storeWith(fakeClient({ listSurfaces: vi.fn(async () => [site]) }));
+			await store.load();
+			const rail = new SurfaceRail(
+				store,
+				COMPANY,
+				new AbortController().signal,
+				undefined,
+				undefined,
+				() => "private",
+			);
+			rail.update(undefined);
+			expect(
+				rail.el.querySelector('.rail-surface[data-surface-slug="website"] .rail-surface-sub')?.textContent,
+			).toBe("thetaband.dk");
+			store.dispose();
+		},
+	);
+
 	it("names an Analytics studio by what it shows, and keeps the Financial Dashboard's line", async () => {
 		const store = storeWith(
 			fakeClient({

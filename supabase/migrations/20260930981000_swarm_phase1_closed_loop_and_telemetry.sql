@@ -7,6 +7,8 @@ do $$ begin
 		or to_regprocedure('public.qorpera_native_surface_start_session(uuid,uuid,text,text,text,text,integer,text,text[],text)') is null
 		or to_regprocedure('public.qorpera_native_surface_steer_session(uuid,uuid,text,text,uuid)') is null
 		or to_regprocedure('public.qorpera_reply_surface_session(uuid,text,boolean,uuid)') is null
+		or not exists (select 1 from pg_attribute where attrelid = 'public.qorpera_surface_sessions'::regclass
+			and attname = 'closed_for_repository_switch' and not attisdropped)
 		or to_regprocedure('public.qorpera_review_surface_session(uuid,text,uuid,jsonb)') is null
 		or to_regprocedure('public.qorpera_surface_complete_session_turn(uuid,text,text,jsonb,text[],text,uuid)') is null
 		or to_regprocedure('public.qorpera_surface_emit_cofounder_escalation(uuid,text,text,jsonb)') is null
@@ -19,7 +21,7 @@ do $$ begin
 		or to_regprocedure('public.qorpera_discard_surface_option_group(uuid,text)') is null
 		or to_regprocedure('public.qorpera_record_runtime_observation(uuid,jsonb)') is null
 		or to_regprocedure('public.qorpera_native_tool_locked_run(jsonb)') is null then
-		raise exception '20260930981000 requires 20260930980000 and prior surface/coding/observability migrations';
+		raise exception '20260930981000 requires 20260930972000, 20260930980000 and prior surface/coding/observability migrations';
 	end if;
 end $$;
 
@@ -690,6 +692,9 @@ begin
 	if v_session.id is null then
 		raise exception 'Surface session not found' using errcode = 'P0002';
 	end if;
+	if v_session.closed_for_repository_switch then
+		raise exception 'This conversation belongs to the previous repository. Start a new change.' using errcode = '55000';
+	end if;
 	if v_session.state = 'discarded' or coalesce(v_session.is_internal, false) then
 		raise exception 'Cannot steer a discarded or internal surface session' using errcode = '55000';
 	end if;
@@ -828,6 +833,9 @@ begin
 	end if;
 	select * into v_session from public.qorpera_surface_sessions where id = p_session_id for update;
 	if v_session.id is null then raise exception 'Surface session not found' using errcode = 'P0002'; end if;
+	if v_session.closed_for_repository_switch then
+		raise exception 'This conversation belongs to the previous repository. Start a new change.' using errcode = '55000';
+	end if;
 	-- WHY: after the session lock, so the sponsor binding is locked in the same order as the enqueue takes it.
 	if exists (
 		select 1 from public.qorpera_surfaces surf

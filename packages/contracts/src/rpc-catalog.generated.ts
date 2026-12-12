@@ -9,10 +9,10 @@ export interface RpcCatalogEntry {
 }
 
 export const RPC_CATALOG_META = {
-	migrationCount: 1003,
+	migrationCount: 1004,
 	lastMigration: "20260930985000_swarm_gemini_coding_admission.sql",
-	migrationsSha256: "09c90ee1442331c24c6ab2de155602937615e38d39a7a41923236fef30b89955",
-	rpcCount: 3157,
+	migrationsSha256: "bfa4d275c334b72a62f80e9a05d33ac6708f5c597d87739f3aaf3883c5fdd313",
+	rpcCount: 3158,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -861,6 +861,7 @@ export const RPC_CATALOG = {
 	qorpera_confirm_runtime_identity_retirement: { overloads: [{ r: ["p_provider_id","p_machine_id_sha256","p_compute_identity_id","p_evidence"], o: [] }], roles: ["service_role"] },
 	qorpera_confirmed_account: { overloads: [{ r: ["p_email"], o: [] }], roles: ["service_role"] },
 	qorpera_connect_existing_google_mailbox: { overloads: [{ r: ["p_environment_id","p_secret_id"], o: [] }], roles: ["authenticated"] },
+	qorpera_connect_surface_website: { overloads: [{ r: ["p_surface_id","p_previous","p_repository_key","p_github_repository","p_default_branch","p_external_host_url","p_external_host_provider","p_publish_target"], o: ["p_repository_subpath"] }], roles: ["authenticated"] },
 	qorpera_connection_is_chatgpt_plan: { overloads: [{ r: ["p_connection_id"], o: [] }], roles: [] },
 	qorpera_connection_login_pass_refused: { overloads: [{ r: ["p_connection_id","p_connection_version"], o: [] }], roles: [] },
 	qorpera_connection_plan_awaits_consent: { overloads: [{ r: ["p_connection_id"], o: [] }], roles: [] },

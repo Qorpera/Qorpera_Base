@@ -14,6 +14,12 @@ export const SMALL_DEFAULT = 452;
 export const MAX_SHARE = 0.44;
 export const STORAGE_KEY = "qorpera.web.rail-width.v6";
 export const HIDDEN_STORAGE_KEY = "qorpera.web.rail-hidden.v1";
+const MIN_WEBSITE_WIDTH = 760;
+
+interface RailPreferences {
+	width: number | undefined;
+	hidden: boolean;
+}
 
 /** Two fifths of the window, but never below the narrowest expanded rail. */
 function cap(): number {
@@ -44,12 +50,12 @@ export class RailLayout {
 	readonly #rail: HTMLElement;
 	readonly #lifetime = new AbortController();
 	/** An explicit width, or the current size's default; shown clamped to the window. */
-	#preferred: number | undefined;
+	readonly #saved: RailPreferences = { width: undefined, hidden: false };
+	#website: RailPreferences | undefined;
 	#width = DEFAULT;
 	#max = 0;
 	#scale = 0;
 	#drawer = false;
-	#hidden = false;
 	#appliedHidden = false;
 	#dragging = false;
 	#dragged = false;
@@ -58,8 +64,8 @@ export class RailLayout {
 		this.#rail = rail;
 		try {
 			const width = Number(localStorage.getItem(STORAGE_KEY));
-			if (Number.isFinite(width) && (width === COMPACT || width >= MIN)) this.#preferred = width;
-			this.#hidden = localStorage.getItem(HIDDEN_STORAGE_KEY) === "1";
+			if (Number.isFinite(width) && (width === COMPACT || width >= MIN)) this.#saved.width = width;
+			this.#saved.hidden = localStorage.getItem(HIDDEN_STORAGE_KEY) === "1";
 		} catch {
 			/* Browser storage is optional. */
 		}
@@ -106,7 +112,7 @@ export class RailLayout {
 			if (matchesKey(event, "left")) width = this.#width <= MIN ? COMPACT : this.#width - 16;
 			if (matchesKey(event, "right")) width = this.#width === COMPACT ? MIN : this.#width + 16;
 			if (matchesKey(event, "first")) width = COMPACT;
-			if (matchesKey(event, "last")) width = cap();
+			if (matchesKey(event, "last")) width = this.#max;
 			if (width !== undefined) {
 				event.preventDefault();
 				this.#set(width);
@@ -120,56 +126,74 @@ export class RailLayout {
 		});
 		this.#apply();
 	}
+
+	get #preferences(): RailPreferences {
+		return this.#website ?? this.#saved;
+	}
+
+	setWebsiteMode(active: boolean): void {
+		if (active === Boolean(this.#website)) return;
+		this.#website = active ? { width: COMPACT, hidden: this.#saved.hidden } : undefined;
+		this.#apply();
+	}
+
 	/** A choice the member makes now is bounded by what they can see now. */
 	#set(width: number, persist = true): void {
-		const next = width === COMPACT ? COMPACT : Math.round(Math.max(MIN, Math.min(cap(), width)));
+		const next = width === COMPACT ? COMPACT : Math.round(Math.min(this.#max, Math.max(MIN, width)));
 		// An action that moves nothing on screen is not a choice either.
 		if (next === this.#width) return;
-		this.#preferred = next;
+		this.#preferences.width = next;
 		this.#apply();
 		if (persist) this.#persist();
 	}
 	/** Back to the default, not clamped: a narrow window shows less of it, a wide one all of it. */
 	#reset(): void {
-		this.#preferred = undefined;
+		this.#preferences.width = undefined;
 		this.#apply();
 		this.#persist();
 	}
 	/** The default is stored as no choice at all, so a later default reaches this member too. */
 	#persist(): void {
+		if (this.#website) return;
 		try {
-			if (this.#preferred === undefined) localStorage.removeItem(STORAGE_KEY);
-			else localStorage.setItem(STORAGE_KEY, String(this.#preferred));
+			if (this.#saved.width === undefined) localStorage.removeItem(STORAGE_KEY);
+			else localStorage.setItem(STORAGE_KEY, String(this.#saved.width));
 		} catch {
 			/* Layout still works for this window. */
 		}
 	}
 	get hidden(): boolean {
-		return this.#hidden;
+		return this.#preferences.hidden;
 	}
 
 	setHidden(hidden: boolean): void {
-		if (this.#hidden === hidden) return;
-		this.#hidden = hidden;
+		if (this.hidden === hidden) return;
+		this.#preferences.hidden = hidden;
+		this.#apply();
+		if (this.#website) return;
 		try {
 			if (hidden) localStorage.setItem(HIDDEN_STORAGE_KEY, "1");
 			else localStorage.removeItem(HIDDEN_STORAGE_KEY);
 		} catch {
 			/* Layout still works for this window. */
 		}
-		this.#apply();
 	}
 
 	toggleHidden(): void {
-		this.setHidden(!this.#hidden);
+		this.setHidden(!this.hidden);
 	}
 
 	#apply(): void {
-		const max = cap();
-		const width = Math.min(this.#preferred ?? (uiSizePreference() === "small" ? SMALL_DEFAULT : DEFAULT), max);
 		const drawer = isPhoneLayout();
 		const scale = uiScale();
-		const hiddenDesktop = this.#hidden && !drawer;
+		const preferences = drawer ? this.#saved : this.#preferences;
+		let max = cap();
+		if (this.#website && !drawer) {
+			const available = Math.floor(window.innerWidth / scale) - MIN_WEBSITE_WIDTH;
+			max = available < MIN ? COMPACT : Math.min(max, available);
+		}
+		const width = Math.min(preferences.width ?? (uiSizePreference() === "small" ? SMALL_DEFAULT : DEFAULT), max);
+		const hiddenDesktop = preferences.hidden && !drawer;
 		if (
 			width === this.#width &&
 			max === this.#max &&
@@ -191,7 +215,7 @@ export class RailLayout {
 		this.#frame.classList.toggle("rail-compact", width === COMPACT && !drawer);
 		this.#frame.classList.toggle("rail-hidden-desktop", hiddenDesktop);
 		this.#rail.inert = hiddenDesktop;
-		this.el.hidden = hiddenDesktop;
+		this.el.hidden = hiddenDesktop || max === COMPACT;
 		this.el.setAttribute("aria-valuemax", String(max));
 		this.el.setAttribute("aria-valuenow", String(width));
 		this.el.setAttribute("aria-valuetext", width === COMPACT ? t("Compact") : t("{width} pixels", { width }));

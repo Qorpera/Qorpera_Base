@@ -204,6 +204,63 @@ describe("cloud-client surface publish asks", () => {
 		publishAsk: ask,
 	};
 
+	it("pins the displayed source and previous settings in one website connection RPC", async () => {
+		const rpc = vi.fn(async () => ({ data: { ...summary, defaultBranch: "main" }, error: null }));
+		const client = new CloudSurfacesClient({ rpc } as unknown as SupabaseClient);
+		const previous = await client.askSurfacePublish(surfaceId, userId);
+		await client.connectSurfaceWebsite({
+			previous,
+			source: {
+				repositoryKey: "qorpera/qorpera-website",
+				repositorySubpath: "landing",
+				githubRepository: "Qorpera/Qorpera_Website",
+				defaultBranch: "master",
+			},
+			externalHostUrl: "https://qorpera.com",
+			externalHostProvider: "cloudflare",
+			publishTarget: "github_pr",
+		});
+		expect(rpc).toHaveBeenCalledTimes(2);
+		expect(rpc).toHaveBeenLastCalledWith("qorpera_connect_surface_website", {
+			p_surface_id: surfaceId,
+			p_previous: {
+				repositoryKey: "surfaces/website",
+				repositorySubpath: null,
+				defaultBranch: "main",
+				liveHeadSha: null,
+				publishTarget: "qorpera_edge",
+				externalHostUrl: null,
+				externalHostProvider: null,
+				autoPublish: false,
+			},
+			p_repository_key: "qorpera/qorpera-website",
+			p_repository_subpath: "landing",
+			p_github_repository: "Qorpera/Qorpera_Website",
+			p_default_branch: "master",
+			p_external_host_url: "https://qorpera.com",
+			p_external_host_provider: "cloudflare",
+			p_publish_target: "github_pr",
+		});
+		await client.connectSurfaceWebsite({
+			previous,
+			source: null,
+			externalHostUrl: null,
+			externalHostProvider: null,
+			publishTarget: "qorpera_edge",
+		});
+		expect(rpc).toHaveBeenLastCalledWith("qorpera_connect_surface_website", {
+			p_surface_id: surfaceId,
+			p_previous: expect.objectContaining({ repositoryKey: "surfaces/website", defaultBranch: "main" }),
+			p_repository_key: null,
+			p_repository_subpath: null,
+			p_github_repository: null,
+			p_default_branch: null,
+			p_external_host_url: null,
+			p_external_host_provider: null,
+			p_publish_target: "qorpera_edge",
+		});
+	});
+
 	it("submits exactly the reviewed commit, code source and publish destination", async () => {
 		const expected = {
 			liveHeadSha: "a".repeat(40),

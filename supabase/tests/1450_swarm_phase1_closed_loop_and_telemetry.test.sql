@@ -137,6 +137,29 @@ begin
 		'exploration start returns all variant sessionIds: ' || v_exp::text
 	);
 
+	begin
+		reset role;
+		update public.qorpera_surface_sessions set state = 'completed', closed_for_repository_switch = true where id = v_sess;
+		set local role service_role;
+		begin
+			perform public.qorpera_native_surface_steer_session(v_company, v_sess, 'Wrong repository', 'Co-Founder', null, 'queue');
+			raise exception 'Agent steering reopened a previous repository';
+		exception when sqlstate '55000' then
+			if sqlerrm <> 'This conversation belongs to the previous repository. Start a new change.' then raise; end if;
+		end;
+		reset role;
+		perform pg_temp.sp1_as(v_owner);
+		set local role authenticated;
+		begin
+			perform public.qorpera_reply_surface_session(v_sess, 'Wrong repository', true, null, 'queue');
+			raise exception 'A queued reply reopened a previous repository';
+		exception when sqlstate '55000' then
+			if sqlerrm <> 'This conversation belongs to the previous repository. Start a new change.' then raise; end if;
+		end;
+		raise sqlstate 'PT001' using message = 'Restore the current repository';
+	exception when sqlstate 'PT001' then null;
+	end;
+
 	if to_regprocedure('public.qorpera_surface_hold_for_usage(uuid,jsonb,boolean)') is not null then
 		reset role;
 		perform public.qorpera_surface_hold_for_usage(v_sess, jsonb_build_object('userId', v_owner), true);

@@ -333,9 +333,9 @@ revoke all on function public.qorpera_mission_has_cycle(uuid)
 create function public.qorpera_mission_track_fingerprint(p_session_id uuid)
 returns text language sql stable security definer set search_path = '' as $$
 	select encode(extensions.digest(convert_to(jsonb_build_array(
-		s.id, s.branch_head_sha, s.review_policy, s.verification_passed, s.checks_summary,
+		s.id, s.branch_head_sha, s.review_policy, s.verification_passed, s.checks_summary, s.closed_for_repository_switch,
 		sf.id, sf.repository_key, sf.repository_subpath, sf.default_branch, sf.folder_root,
-		sf.site_id, sf.auto_publish, sf.publish_target,
+		sf.site_id, sf.auto_publish, sf.publish_target, sf.external_host_url, sf.external_host_provider,
 		(select jsonb_agg(jsonb_build_array(
 			c.id, c.seq, c.kind, c.parent_sha, c.head_sha, c.patch_manifest, c.base_files, c.depends_on_change_ids,
 			c.preview_base_change_ids, c.option_group_key, c.title, c.summary, c.affected_paths,
@@ -370,7 +370,7 @@ begin
 		left join public.qorpera_surfaces sf on sf.id = t.surface_id
 		where t.mission_id = p_mission_id and (
 			t.status not in ('ready', 'completed') or s.id is null or s.mission_id is distinct from p_mission_id
-			or s.surface_id <> t.surface_id or sf.status is distinct from 'active'
+			or s.closed_for_repository_switch or s.surface_id <> t.surface_id or sf.status is distinct from 'active'
 			or s.state not in ('ready', 'completed') or s.question is not null or s.pending_steer
 			or s.verification_request_id is not null or (s.review_policy <> 'none' and not s.verification_passed)
 			or public.qorpera_surface_checks_failure(s) is not null

@@ -36,6 +36,7 @@ import type { SiteAnswer } from "../company.ts";
 import { surfaceHash } from "../router.ts";
 import {
 	isAppWorkbenchSurface,
+	isExternallyHostedWebsite,
 	type SurfaceLook,
 	surfaceFigureOf,
 	surfaceLookOf,
@@ -175,6 +176,8 @@ function surfaceSubtitle(surface: SurfaceSummary, look: SurfaceLook, site: SiteA
 	if (surface.needsAttentionCount > 0) return t("Needs you");
 	if (surface.activeSessionCount === 1) return t("1 session active");
 	if (surface.activeSessionCount > 1) return t("{count} sessions active", { count: surface.activeSessionCount });
+	if (surface.archetype === "live_build" && surface.externalHostUrl && isExternallyHostedWebsite(surface))
+		return hostOf(surface.externalHostUrl);
 	if (surface.archetype === "live_build" && surface.liveUrl) {
 		const host = hostOf(surface.liveUrl);
 		return site === "live" ? t("Live · {host}", { host }) : site === "private" ? t("Not live yet") : host;
