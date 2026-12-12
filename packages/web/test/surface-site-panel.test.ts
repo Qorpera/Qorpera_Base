@@ -1097,10 +1097,30 @@ describe("the website site panel", () => {
 		done();
 	});
 
+	it("stops a refused website merge before approving the next edit", async () => {
+		const hero = layer(HERO, "Quiet hero", HERO_CHANGE);
+		const { press, client, text, done } = await sitePanel({
+			sessions: [hero, layer(SUMMIT, "New rates", SUMMIT_CHANGE)],
+			shown: { ...externalWebsite, liveHeadSha: "b".repeat(40) },
+			website: websitePreview,
+		});
+		vi.mocked(client.approveSessionAll).mockResolvedValueOnce(hero);
+		await press("publish");
+		await press("publish");
+		expect(client.approveSessionAll).toHaveBeenCalledOnce();
+		expect(client.publishSurface).not.toHaveBeenCalled();
+		expect(text(".surface-site-note.is-problem")).toContain("Review them");
+		done();
+	});
+
 	it("pins the first approval to Preview, then builds only on the previous approved result", async () => {
 		let metadata = websitePreview();
+		const rates = layer(SUMMIT, "New rates", SUMMIT_CHANGE);
 		const { press, client, done } = await sitePanel({
-			sessions: [layer(HERO, "Quiet hero", HERO_CHANGE), layer(SUMMIT, "New rates", SUMMIT_CHANGE)],
+			sessions: [
+				{ ...rates, changes: [{ ...rates.changes[0]!, previewBaseChangeIds: [HERO_CHANGE] }] },
+				layer(HERO, "Quiet hero", HERO_CHANGE),
+			],
 			shown: { ...externalWebsite, liveHeadSha: "a".repeat(40) },
 			website: () => metadata,
 		});

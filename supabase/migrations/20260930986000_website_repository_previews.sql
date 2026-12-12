@@ -621,6 +621,31 @@ select pg_temp.website_patch(
 							and not (coalesce(j.payload -> 'websiteFollowing', '[]'::jsonb) ? peer.id::text)$new$
 );
 
+select pg_temp.website_patch(
+	'public.qorpera_approve_session_all(uuid)'::regprocedure,
+	$old$if public.qorpera_surface_needs_standalone_reconciliation(v_surface, v_change_ids) then$old$,
+	$new$if public.qorpera_surface_needs_standalone_reconciliation(v_surface, v_change_ids) then
+			if public.qorpera_website_preview_head(v_surface) is not null then
+				raise exception 'Preview this change on its own first. It needs a new review.' using errcode = '55000';
+			end if;$new$
+);
+
+do $$
+declare
+	v_finish regprocedure := 'public.qorpera_surface_complete_merge(uuid,text,text,text,uuid,text[],text,jsonb,uuid)'::regprocedure;
+begin
+	perform pg_temp.website_patch(v_finish,
+		$old$status = 'staged',
+				conflict_paths = null
+			where id = any(v_change_ids) and surface_id = v_job.surface_id and status = 'merging';$old$,
+		$new$status = case when v_job.payload ? 'websiteBaseSha' then 'conflicted' else 'staged' end,
+				conflict_paths = case when v_job.payload ? 'websiteBaseSha' then coalesce(p_conflict_paths, '{}'::text[]) end
+			where id = any(v_change_ids) and surface_id = v_job.surface_id and status = 'merging';$new$);
+	perform pg_temp.website_patch(v_finish,
+		$old$and not (v_job.payload ? 'reconciliationId') then$old$,
+		$new$and not (v_job.payload ? 'reconciliationId') and not (v_job.payload ? 'websiteBaseSha') then$new$);
+end $$;
+
 drop function pg_temp.website_patch(regprocedure, text, text, int);
 
 commit;

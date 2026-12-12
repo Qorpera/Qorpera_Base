@@ -1147,6 +1147,8 @@ export const SURFACES: Record<string, string> = {
 		"Siden er live. Lagene er ændret, så gennemgå dem før udgivelse.",
 	"The layers or publishing settings changed. Review them and try again.":
 		"Lagene eller udgivelsesindstillingerne er ændret. Tjek dem, og prøv igen.",
+	"These changes depend on each other. Review them separately.":
+		"Ændringerne afhænger af hinanden. Gennemgå dem hver for sig.",
 	"This domain is already listed. Check its current settings above.":
 		"Domænet er allerede på listen. Tjek indstillingerne ovenfor.",
 	"Pull request #{number} opened": "Pull request #{number} åbnet",

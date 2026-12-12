@@ -397,6 +397,21 @@ begin
 	exception when sqlstate '55000' then
 		if sqlerrm not like 'The versions changed.%' then raise; end if;
 	end;
+	reset role;
+	update public.qorpera_surface_changes set preview_base_change_ids = array(
+		select id from public.qorpera_surface_changes where session_id = v_unrelated
+	) where id = v_change;
+	set local role authenticated;
+	begin
+		perform public.qorpera_review_surface_session(v_session, 'approve_all', null,
+			jsonb_set(v_review, '{websiteBaseSha}', to_jsonb(v_second)));
+		raise exception 'A review that depends on an omitted change scheduled an automatic merge';
+	exception when sqlstate '55000' then
+		if sqlerrm not like 'Preview this change on its own first.%' then raise; end if;
+	end;
+	reset role;
+	update public.qorpera_surface_changes set preview_base_change_ids = '{}' where id = v_change;
+	set local role authenticated;
 	perform public.qorpera_review_surface_session(v_session, 'approve_all', null,
 		jsonb_set(v_review, '{websiteBaseSha}', to_jsonb(v_second)));
 	reset role;
@@ -410,6 +425,19 @@ begin
 			and exists (select 1 from jsonb_array_elements(m -> 'peerSessions') peer where peer ->> 'sessionId' = v_unrelated::text)
 	) then
 		raise exception 'The worker must check the reviewed website head even when another commit arrives: %', v_json -> 'merges';
+	end if;
+	select m into strict v_json from jsonb_array_elements(v_json -> 'merges') m where m ->> 'sessionId' = v_session::text;
+	perform public.qorpera_surface_complete_merge((v_json ->> 'jobId')::uuid, 'conflicted', v_second, null, v_change,
+		array['landing/index.html'], 'Header changed', null, (v_json ->> 'leaseToken')::uuid);
+	if not exists (select 1 from public.qorpera_surface_changes where id = v_change and status = 'conflicted'
+		and conflict_paths = array['landing/index.html']) or exists (
+		select 1 from public.qorpera_surface_reconciliations
+		where surface_id = v_surface and (auto_approve_after or auto_publish_after)
+	) or exists (
+		select 1 from public.qorpera_surface_jobs
+		where surface_id = v_surface and kind in ('land_change', 'publish_surface') and status in ('queued', 'running')
+	) then
+		raise exception 'A conflict needs fresh review before the approved website can be merged or published';
 	end if;
 	update public.qorpera_code_repositories set last_main = v_second where environment_id = v_env;
 	perform pg_temp.website_as(v_owner);

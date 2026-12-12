@@ -7365,6 +7365,29 @@ export class SurfacesStore {
 			return statuses;
 		};
 		let websiteBaseSha = this.websitePreview(surface)?.commitSha;
+		if (websiteBaseSha && selected.length > 1) {
+			const remaining = new Map(selected.map((layer) => [layer.id, layer]));
+			const owners = new Map(
+				selected.flatMap((layer) => layer.changes.map((change) => [change.id, layer.id] as const)),
+			);
+			selected.length = 0;
+			while (remaining.size) {
+				const next = [...remaining.values()].find(
+					({ id }) =>
+						!this.session(id)?.changes.some(
+							(change) =>
+								change.status === "staged" &&
+								[...change.dependsOnChangeIds, ...(change.previewBaseChangeIds ?? [])].some((base) => {
+									const owner = owners.get(base);
+									return owner && owner !== id && remaining.has(owner);
+								}),
+						),
+				);
+				if (!next) return fail(t("These changes depend on each other. Review them separately."));
+				selected.push(next);
+				remaining.delete(next.id);
+			}
+		}
 		for (const [index, layer] of selected.entries()) {
 			const current = this.state.surfaces.find((item) => item.id === surfaceId);
 			const active = this.layerSelection(surfaceId).find((item) => item.id === layer.id);
@@ -7374,19 +7397,18 @@ export class SurfacesStore {
 			const approved = await this.approveAll(layer.id, {
 				offerUndo: false,
 				review: websiteBaseSha
-					? { ...review, websiteBaseSha, websiteFollowing: sessionIds.slice(index + 1) }
+					? { ...review, websiteBaseSha, websiteFollowing: selected.slice(index + 1).map((item) => item.id) }
 					: review,
 			});
 			if (!approved) return fail(this.state.error);
 			if (websiteBaseSha && index + 1 < selected.length) {
 				const ids = new Set(layer.changes.map((change) => change.id));
-				const landed = await this.#waitForSurface(
-					surfaceId,
-					() => !changeStatus(ids).some((status) => status === "merging" || status === "staged"),
-				);
+				const landed = await this.#waitForSurface(surfaceId, () => !changeStatus(ids).includes("merging"));
 				if (!landed) return fail(t("Building took too long. Try Publish again."));
 				const next = await this.refreshWorkspace(surfaceId);
 				const statuses = changeStatus(ids);
+				if (statuses.includes("conflicted"))
+					return fail(t("A layer clashed with the live site. Ask for a fix, then publish again."));
 				if (
 					!next ||
 					statuses.length !== ids.size ||
@@ -7400,11 +7422,12 @@ export class SurfacesStore {
 		}
 		const landed = await this.#waitForSurface(
 			surfaceId,
-			() => !changeStatus().some((status) => status === "merging" || status === "staged"),
+			() => !changeStatus().some((status) => status === "merging" || (!websiteBaseSha && status === "staged")),
 		);
 		if (!landed) return fail(t("Building took too long. Try Publish again."));
 		if (changeStatus().some((status) => status === "conflicted"))
 			return fail(t("A layer clashed with the live site. Ask for a fix, then publish again."));
+		if (websiteBaseSha && changeStatus().includes("staged")) return fail(changed);
 		put("review");
 		const [review] = await Promise.all([this.refreshWorkspace(surfaceId), this.refreshSurfaces()]);
 		if (!review || this.#options.signal.aborted) return fail(this.state.error);
