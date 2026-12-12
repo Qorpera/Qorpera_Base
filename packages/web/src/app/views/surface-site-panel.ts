@@ -572,6 +572,9 @@ export class SurfaceSitePanel {
 		const top = this.#body.scrollTop;
 		const before = this.#body.querySelector<HTMLElement>(".surface-proposal.is-open .surface-proposal-head");
 		const previousKey = before?.dataset.key;
+		const selectedVersion = () =>
+			this.#body.querySelector<HTMLElement>('.surface-proposal-version[aria-pressed="true"]')?.dataset.key;
+		const previousVersion = before ? selectedVersion() : undefined;
 		const height = before?.parentElement?.offsetHeight;
 		const byKey = (key: string) =>
 			[...this.el.querySelectorAll<HTMLElement>("[data-key]")].find((item) => item.dataset.key === key);
@@ -613,6 +616,8 @@ export class SurfaceSitePanel {
 					easing: "ease-out",
 				});
 			}
+		} else if (expanded && previousVersion !== selectedVersion()) {
+			expanded.parentElement?.scrollIntoView?.({ block: "nearest" });
 		}
 		if (this.#composer && this.#composer.parentElement !== this.#askSlot) this.#askSlot.append(this.#composer);
 		if (field && this.el.contains(field)) field.focus({ preventScroll: true });

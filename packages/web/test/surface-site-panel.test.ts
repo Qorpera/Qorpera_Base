@@ -521,6 +521,7 @@ describe("reviewing website proposals", () => {
 		expect(drawer.querySelectorAll('[data-act="quote-change"]')).toHaveLength(1);
 		await type(drawer.querySelector<HTMLInputElement>(".surface-drawer-input")!, "@Alex How is the contrast?");
 		expect(drawer.querySelector(".surface-drawer-foot")?.classList.contains("is-note")).toBe(true);
+		expect(drawer.querySelector(".surface-note-recipient")?.textContent).toBe("Note to Alex");
 		drawer.querySelector<HTMLFormElement>("form")!.requestSubmit();
 		await settle();
 		expect(client.noteSurfaceSession).toHaveBeenCalledWith("cards", "Re: [Night]\n@Alex How is the contrast?", [
@@ -942,7 +943,7 @@ describe("the website site panel", () => {
 	});
 
 	it("keeps a teammate’s publish request visible and lets the recipient decline without shipping", async () => {
-		const { client, press, text, panel, settle, done } = await sitePanel({
+		const { client, press, text, panel, view, settle, done } = await sitePanel({
 			sessions: [],
 			recentHistory: [layer(HERO, "Quiet hero", HERO_CHANGE, "merged")],
 			shown: {
@@ -959,6 +960,7 @@ describe("the website site panel", () => {
 			},
 		});
 		expect(text(".surface-publish-ask-line")).toContain("Alex asks you to publish.");
+		expect(view.el.querySelector(".surface-notch.is-open")).toBeNull();
 		panel().querySelector<HTMLButtonElement>('[data-act="decline-ask"]')!.click();
 		await settle();
 		expect(client.declineSurfacePublishAsk).toHaveBeenCalledWith(SURFACE);

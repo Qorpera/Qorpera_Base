@@ -1006,6 +1006,7 @@ a.surface-address-row:hover { text-decoration: none; }
 @media (max-width: 560px) {
 	.surface-drawer { position: absolute; top: 0; right: 0; bottom: 0; box-shadow: -12px 0 36px rgb(18 18 17 / 18%); }
 	.surface-drawer.is-open { max-width: calc(100% - 44px); }
+	.surface-page.has-drawer .surface-bar:has(.surface-trial-label) { visibility: hidden; }
 	.surface-page.has-drawer .surface-bar { right: var(--surface-drawer-shown, 0px); }
 }
 .surface-drawer.is-overlay { position: absolute; top: 0; right: 0; bottom: 0; box-shadow: -12px 0 36px rgb(18 18 17 / 18%); }
@@ -1366,6 +1367,8 @@ a.surface-address-row:hover { text-decoration: none; }
 .surface-done p { grid-column: 2; margin: 0; color: var(--text-muted); font-size: 12.5px; }
 .surface-drawer-foot { display: grid; gap: 8px; padding: 10px; }
 .surface-drawer-foot[hidden] { display: none; }
+.surface-note-recipient { color: var(--text-muted); padding-inline: 5px; font-size: 12px; overflow-wrap: anywhere; }
+.surface-drawer-foot.is-note:has(.surface-note-recipient:not([hidden])) .surface-send { background: var(--composer-accent); }
 .surface-drawer-reply { display: flex; align-items: center; gap: 8px; padding: 2px 2px 2px 4px; }
 .surface-drawer-reply[hidden] { display: none; }
 .surface-drawer-reply-copy {
@@ -4123,6 +4126,11 @@ button.workbench-repo-chip:hover { background: var(--hover); border-color: var(-
 .surface-proposal-content { padding: 2px 10px 12px; }
 .surface-proposal-content .surface-site-note, .surface-proposal-content .surface-site-problem { overflow-wrap: anywhere; text-align: center; }
 .surface-proposal-options { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(88px, 100%), 1fr)); gap: 7px; }
+.surface-proposal-options:has(> :nth-child(4)) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.surface-proposal-version:nth-child(4) .surface-proposal-letter { --cover: #cf5182; }
+@media (min-width: 761px) {
+	.surface-proposal-options:has(> :nth-child(4)) .surface-proposal-letter { height: 54px; font-size: 24px; }
+}
 .surface-proposal-version {
 	display: flex; flex-direction: column; min-width: 0; gap: 6px; align-items: center;
 	background: color-mix(in srgb, var(--text) 4%, transparent); padding: 5px 5px 8px;

@@ -1855,7 +1855,7 @@ export class SurfaceView {
 		const myAsk = ask && ask.askedByUserId === store.userId ? ask : null;
 		const askKey = askedMe ? `${surface.id}:${ask!.askedAt}` : "";
 		if (askKey && askKey !== this.#askShown) {
-			this.#barOpen = true;
+			if (!layered) this.#barOpen = true;
 			if (state.mode === "live") queueMicrotask(() => store.setMode("preview"));
 		}
 		if (!this.#panelsHidden) this.#askShown = askKey;

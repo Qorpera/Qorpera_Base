@@ -717,8 +717,8 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		id: "external-host-cloudflare-and-github-publish",
 		kind: "capability",
 		date: "2026-12-11",
-		title: "Connect external sites, Cloudflare, and GitHub publish",
-		text: "Code-backed websites and apps can now record their existing external live URL (such as a Cloudflare-proxied domain) and choose whether Publish updates Qorpera Edge, opens a GitHub pull request, or pushes directly to the tracked branch. Companies can also connect a scoped Cloudflare API token so agents can inspect zones, read or update DNS records, check edge traffic analytics, and purge cache, and custom domains proxied behind Cloudflare verify cleanly via TXT ownership.",
+		title: "Review website versions in Layers and connect external hosts",
+		text: "For website alternatives, stage two to four independent options in one group. Members can try each version alongside other layers and ask for another pass. Revise the referenced change in place and keep the other options open. Choosing a version keeps it staged until a member publishes. Publish can update Qorpera Edge, open a GitHub pull request or push to the configured branch for an externally hosted site. A scoped Cloudflare connection lets agents inspect zones, manage DNS, check traffic and purge cache. Proxied domains use TXT to verify ownership.",
 	},
 	{
 		id: "gpt-6-3-astra-default",

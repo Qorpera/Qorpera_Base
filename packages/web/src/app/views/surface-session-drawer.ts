@@ -417,7 +417,15 @@ export class SurfaceSessionDrawer {
 		hidden: true,
 		"aria-label": t("Teammates to write to"),
 	});
-	readonly #form = h("form", { class: "surface-drawer-foot" }, this.#picker, this.#replyStrip, this.#compose);
+	readonly #recipient = h("span", { class: "surface-note-recipient", role: "status", hidden: true });
+	readonly #form = h(
+		"form",
+		{ class: "surface-drawer-foot" },
+		this.#picker,
+		this.#replyStrip,
+		this.#recipient,
+		this.#compose,
+	);
 	readonly #images: SurfaceComposerImages;
 	readonly #media = new PendingImageStore();
 	readonly #store: SurfacesStore;
@@ -660,8 +668,12 @@ export class SurfaceSessionDrawer {
 
 	#syncNoteMode(): void {
 		const sessionId = this.#store.state.drawer?.sessionId;
-		const note =
-			this.#noteTo(this.#quotedChange?.sessionId === sessionId ? this.#quotedChange : undefined).length > 0;
+		const recipients = this.#noteTo(this.#quotedChange?.sessionId === sessionId ? this.#quotedChange : undefined);
+		const note = recipients.length > 0;
+		this.#recipient.hidden = !note || !this.#store.state.layered[this.#surfaceId];
+		this.#recipient.textContent = this.#recipient.hidden
+			? ""
+			: t("Note to {names}", { names: recipients.map((person) => person.name).join(", ") });
 		this.#form.classList.toggle("is-note", note);
 		this.#images.button.hidden = note || !this.#store.canAttachImages;
 	}
