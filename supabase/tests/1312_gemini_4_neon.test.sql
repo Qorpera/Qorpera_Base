@@ -144,7 +144,7 @@ begin
 	v_menu := pg_temp.gm_get(v_bob);
 	perform pg_temp.base_assert(position('gemini-4-neon' in pg_temp.gm_models(v_menu)) > 0
 		and v_menu -> 'efforts' -> 'gemini-4-neon' = '["low","medium","high","xhigh"]'::jsonb
-		and v_menu ->> 'model_id' = 'gpt-6.2-sol',
+		and v_menu ->> 'model_id' = 'gpt-6.3-astra',
 		'3: menu lists Gemini 4 Neon when configured: ' || v_menu::text);
 
 	v_menu := pg_temp.gm_set(v_bob, 'gemini-4-neon', 'max');

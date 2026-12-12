@@ -532,13 +532,10 @@ export class CloudCodexHome {
 	cause?: string;
 	#failure?: string;
 
-	readonly program?: string;
-
 	constructor(options: {
 		channel: CloudCodexHomeChannel;
 		sessionId: string;
 		machine: CloudCodexHomeMachine;
-		program?: string;
 		review?: CloudCodexHomeReview;
 		steps?: CloudCodexHomeSteps;
 		endSession?: (sessionId: string, reason: "ended" | "stopped") => Promise<void>;
@@ -551,7 +548,6 @@ export class CloudCodexHome {
 		this.#steps = options.steps;
 		this.#signal = options.signal;
 		this.#endSession = options.endSession;
-		this.program = options.program;
 	}
 
 	get steps(): CloudCodexHomeSteps | undefined {
@@ -1021,8 +1017,16 @@ export class CloudCodexHome {
 	}
 }
 
-export function cloudHomeEnvironmentsToml(codexBinary: string, socketPath: string): string {
-	if (!/^\/[A-Za-z0-9._/-]{1,400}$/.test(codexBinary) || !/^\/[A-Za-z0-9._/-]{1,400}$/.test(socketPath))
+// WHY: Codex 0.177.3 removed stdio-to-uds. The isolated runtime already includes Node and the run's private socket.
+const HOME_RELAY = [
+	"const socket = require('node:net').createConnection(process.argv[1]);",
+	"socket.on('error', () => process.exit(1));",
+	"socket.on('close', () => process.stdin.destroy());",
+	"process.stdin.pipe(socket).pipe(process.stdout);",
+].join(" ");
+
+export function cloudHomeEnvironmentsToml(nodeBinary: string, socketPath: string): string {
+	if (!/^\/[A-Za-z0-9._/-]{1,400}$/.test(nodeBinary) || !/^\/[A-Za-z0-9._/-]{1,400}$/.test(socketPath))
 		throw new Error("Invalid home environment paths");
 	return [
 		"# Written by the Qorpera runtime for this run alone (cloud-codex-home.ts). Its socket is the run's own.",
@@ -1031,8 +1035,8 @@ export function cloudHomeEnvironmentsToml(codexBinary: string, socketPath: strin
 		"",
 		"[[environments]]",
 		`id = "${CLOUD_HOME_ENVIRONMENT_ID}"`,
-		`program = "${codexBinary}"`,
-		`args = ["stdio-to-uds", "${socketPath}"]`,
+		`program = "${nodeBinary}"`,
+		`args = ${JSON.stringify(["--input-type=commonjs", "-e", HOME_RELAY, socketPath])}`,
 		"",
 	].join("\n");
 }

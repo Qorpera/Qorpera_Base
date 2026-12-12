@@ -720,6 +720,13 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		title: "Connect external sites, Cloudflare, and GitHub publish",
 		text: "Code-backed websites and apps can now record their existing external live URL (such as a Cloudflare-proxied domain) and choose whether Publish updates Qorpera Edge, opens a GitHub pull request, or pushes directly to the tracked branch. Companies can also connect a scoped Cloudflare API token so agents can inspect zones, read or update DNS records, check edge traffic analytics, and purge cache, and custom domains proxied behind Cloudflare verify cleanly via TXT ownership.",
 	},
+	{
+		id: "gpt-6-3-astra-default",
+		kind: "model",
+		date: "2026-12-12",
+		title: "GPT-6.3 Astra is the new GPT default",
+		text: "Your agents, conversations and coding sessions now use GPT-6.3 Astra (gpt-6.3-astra) by default on OpenAI. Earlier Astra choices move to this model. Members can still choose GPT-6.2 Sol (gpt-6.2-sol) in a conversation or in Settings. Existing Sol choices stay in effect.",
+	},
 ]);
 
 export const REFLECTION_DECISIONS = ["use", "later", "not", "reviewed"] as const;

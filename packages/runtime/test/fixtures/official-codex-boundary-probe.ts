@@ -20,7 +20,7 @@ import {
 } from "@qorpera/runtime/cloud-native-tool-boundary";
 import { nativeCodexFixtureCommand } from "./native-codex-fixture-command.ts";
 
-const RESPONSES_LITE_MODELS = new Set(["gpt-6.2-sol", "gpt-6-astra", "gpt-6-luna", "gpt-5.6-sol"]);
+const RESPONSES_LITE_MODELS = new Set(["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6-astra", "gpt-6-luna", "gpt-5.6-sol"]);
 
 export interface CodexBoundaryProof {
 	platform: string;
@@ -120,8 +120,7 @@ export async function runOfficialCodexBoundaryProbe(
 				input: Array<Record<string, unknown>>;
 				reasoning?: { effort?: string };
 			};
-			// WHY: provider-default sends no model name; Codex 0.170.0's own default is GPT-6.2 Sol.
-			assert.equal(parsed.model, model === "provider-default" ? "gpt-6.2-sol" : model);
+			assert.equal(parsed.model, model === "provider-default" ? "gpt-6.3-astra" : model);
 			if (providerModel) assert.equal(parsed.model, providerModel);
 			providerModel = parsed.model;
 			assert.equal(parsed.reasoning?.effort, "low");

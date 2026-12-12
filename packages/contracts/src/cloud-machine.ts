@@ -240,7 +240,7 @@ export const CLOUD_MACHINE_GUEST_PATHS = /* @__PURE__ */ Object.freeze({
 
 export const CLOUD_MACHINE_HOME = /* @__PURE__ */ Object.freeze({
 	codex: "/opt/qorpera-machine/codex",
-	codexSha256: "9d6a86ec6e280e43d76653d9514aa92769ec67ec157e4ff3bb598fb4a4b48211",
+	codexSha256: "1ecbc9377a0421604f2bb354ec92cda8d028527fd3997e26204c8fe1f1036e42",
 	sftpServer: "/usr/lib/openssh/sftp-server",
 	unitPrefix: "qorpera-machine-home-",
 	cwd: "/company",
