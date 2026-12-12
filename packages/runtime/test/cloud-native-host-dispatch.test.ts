@@ -152,7 +152,10 @@ it("lists exactly the calls the host makes inside a job, with the long budget fo
 			.filter(([, name, scope]) => scope !== "identity" && !removed.has(name))
 			.map(([, name]) => [name, long.has(name) ? "long" : "standard"]),
 	);
-	expect(rows).toHaveLength(191);
+	expect(rows).toHaveLength(192);
+	expect(rows.filter(([, name]) => name === "qorpera_native_surface_review_turn").map(([, , scope]) => scope)).toEqual(
+		["binding"],
+	);
 	expect([...removed]).toEqual([
 		"qorpera_native_mail_attachment",
 		"qorpera_manage_agent_todo",
