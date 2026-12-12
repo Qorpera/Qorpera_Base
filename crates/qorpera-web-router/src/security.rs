@@ -1417,6 +1417,7 @@ pub fn render_preview_inspector_script(origins: &[String]) -> String {
 					totalFiles,
 					preservedState: true,
 				}});
+				void sendFavicon();
 				return;
 			}}
 			const nextPath = typeof payload.nextPath === "string" && payload.nextPath.startsWith("/") ? payload.nextPath : path;
@@ -1466,6 +1467,39 @@ pub fn render_preview_inspector_script(origins: &[String]) -> String {
 	}});
 	window.addEventListener("mousemove", onMove, true);
 	window.addEventListener("click", onClick, true);
+	let iconAttempt = 0;
+	const sendFavicon = async () => {{
+		const attempt = ++iconAttempt;
+		const icons = Array.from(document.querySelectorAll('link[rel~="icon" i][href],link[rel="apple-touch-icon" i][href]'))
+			.filter(link => !link.media || matchMedia(link.media).matches)
+			.map(link => link.href);
+		for (const src of [...new Set(icons)].slice(0, 5).concat("/favicon.ico")) {{
+			if (attempt !== iconAttempt) return;
+			try {{
+				const url = new URL(src, location.origin);
+				if (url.origin !== location.origin && !(src.length <= 131072 && /^data:image\//i.test(src))) continue;
+				const image = new Image();
+				image.referrerPolicy = "no-referrer";
+				image.crossOrigin = "anonymous";
+				image.src = url.href;
+				await image.decode();
+				if (attempt !== iconAttempt) return;
+				const canvas = document.createElement("canvas");
+				canvas.width = canvas.height = 40;
+				const ctx = canvas.getContext("2d");
+				if (!ctx) return;
+				const scale = 40 / Math.max(image.naturalWidth, image.naturalHeight);
+				const w = image.naturalWidth * scale, h = image.naturalHeight * scale;
+				ctx.drawImage(image, (40 - w) / 2, (40 - h) / 2, w, h);
+				const pixels = ctx.getImageData(0, 0, 40, 40).data;
+				if (!pixels.some((v, i) => i % 4 === 3 && v)) continue;
+				for (const origin of allowed) {{
+					window.parent.postMessage({{ type: "qorpera-preview-favicon", pixels }}, origin);
+				}}
+				return;
+			}} catch {{}}
+		}}
+	}};
 	let announced = false;
 	const announceReady = () => {{
 		if (announced || !window.parent || window.parent === window) return;
@@ -1473,6 +1507,7 @@ pub fn render_preview_inspector_script(origins: &[String]) -> String {
 		for (const origin of allowed) {{
 			try {{ window.parent.postMessage({{ type: "qorpera-preview-ready", layered: true }}, origin); }} catch {{}}
 		}}
+		void sendFavicon();
 	}};
 	const scheduleReady = () => {{
 		const fallback = setTimeout(announceReady, 120);
@@ -1528,6 +1563,8 @@ mod tests {
         );
         let script = render_preview_inspector_script(&origins);
         assert!(script.contains("qorpera-inspector-pick"));
+        assert!(script.contains("qorpera-preview-favicon"));
+        assert!(script.contains("getImageData(0, 0, 40, 40)"));
         assert!(script.contains("qorpera:identity-tokens-css"));
         assert!(script.contains("https://app.qorpera.com"));
         let injected = String::from_utf8(inject_preview_inspector(b"<html></html>")).unwrap();

@@ -935,6 +935,29 @@ describe("the site door", () => {
 		expect(submitted).toEqual([{ action, target: "qorpera-site", fields: { pass: pass().pass, path: "/" } }]);
 	});
 
+	it("forwards only fixed-size favicon pixels from the current preview window and origin", () => {
+		const { parent, say, site } = runDoor();
+		const here = "https://nordic-shop--p6.qorpera.site";
+		const child = site.contentWindow;
+		const icon = { type: "qorpera-preview-favicon", pixels: new Uint8ClampedArray(6400) };
+		say(icon, child, here);
+		say({ type: SITE_DOOR_PASS, action: `${here}/__qorpera/member`, pass: pass().pass, path: "/" });
+		say(icon, {}, here);
+		say(icon, child, "https://other--p6.qorpera.site");
+		for (const pixels of [
+			"https://example.test/track",
+			new Uint8Array(6400),
+			new Uint8ClampedArray(6399),
+			new Uint8ClampedArray(7000).subarray(0, 6400),
+		]) {
+			say({ ...icon, pixels }, child, here);
+		}
+		expect(parent.postMessage).toHaveBeenCalledTimes(1);
+		say({ ...icon, extra: "untrusted" }, child, here);
+		expect(parent.postMessage).toHaveBeenCalledTimes(2);
+		expect(parent.postMessage).toHaveBeenLastCalledWith(icon, "https://app.qorpera.com");
+	});
+
 	it("forwards trusted qorpera-preview-ready and load in either order across navigations", () => {
 		const { parent, say, site } = runDoor();
 		const previewOrigin = "https://nordic-shop--p0.qorpera.site";

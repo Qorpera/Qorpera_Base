@@ -194,7 +194,7 @@ export function workspace(
 		recentHistory: [],
 		explorations: [],
 		previewState: {
-			surfaceId: SURFACE,
+			surfaceId: overrides.surface?.id ?? SURFACE,
 			mode: "single",
 			primary: {
 				previewId: null,

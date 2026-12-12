@@ -6,7 +6,13 @@ import { type ConnectorResponse, connectorRequest } from "./cloud-connector-http
 import { EVENT_HOOK_SECRET_FIELD } from "./cloud-event-verification.ts";
 import type { CloudSecretKeyring } from "./cloud-secret-crypto.ts";
 
-export const GITHUB_AUTOSYNC_EVENTS = ["push", "pull_request", "pull_request_review", "check_run"] as const;
+export const GITHUB_AUTOSYNC_EVENTS = [
+	"push",
+	"pull_request",
+	"pull_request_review",
+	"check_run",
+	"deployment_status",
+] as const;
 export type GitHubAutosyncRefusal = "not_repo_admin" | "org_restricted" | "needs_github";
 export type GitHubAutosyncAnswer =
 	| { outcome: "installed"; githubHookId: number; refusal: null }

@@ -9,6 +9,7 @@
 	const PASS = "qorpera-site-door";
 	const SHOWN = "qorpera-site-door-shown";
 	const PREVIEW_READY = "qorpera-preview-ready";
+	const PREVIEW_FAVICON = "qorpera-preview-favicon";
 	const PREVIEW_SWITCH = "qorpera-preview-switch";
 	const PREVIEW_SWITCHED = "qorpera-preview-switched";
 	const INSPECTOR_MODE = "qorpera-inspector-mode";
@@ -64,6 +65,13 @@
 			}
 			if (event.source === frame.contentWindow && event.origin === targetOrigin && data.type === PREVIEW_READY) {
 				app.postMessage(data.layered === true ? { type: SHOWN, layered: true } : { type: SHOWN }, location.origin);
+				return;
+			}
+			if (event.source === frame.contentWindow && event.origin === targetOrigin && data.type === PREVIEW_FAVICON) {
+				const { pixels } = data;
+				if (pixels instanceof Uint8ClampedArray && pixels.length === 6400 && pixels.buffer.byteLength === 6400) {
+					app.postMessage({ type: PREVIEW_FAVICON, pixels }, location.origin);
+				}
 				return;
 			}
 			if (event.source === frame.contentWindow && event.origin === targetOrigin && data.type === PREVIEW_SWITCHED) {

@@ -413,6 +413,8 @@ export interface CodingSessionClaim {
 
 export interface CodingPreviewBuild {
 	readonly buildId: string;
+	readonly repositoryKey?: string;
+	readonly isolatedCheckout?: boolean;
 	readonly commitSha: string;
 	readonly treeSha: string;
 	readonly recipe: SurfacePreviewRecipe;
@@ -427,6 +429,10 @@ export function parseCodingPreviewBuild(value: unknown): CodingPreviewBuild {
 	if (
 		typeof item.buildId !== "string" ||
 		!UUID_PATTERN.test(item.buildId) ||
+		(item.repositoryKey !== undefined &&
+			(typeof item.repositoryKey !== "string" || !item.repositoryKey.trim() || item.repositoryKey.length > 200)) ||
+		(item.isolatedCheckout !== undefined && typeof item.isolatedCheckout !== "boolean") ||
+		(item.isolatedCheckout === true && !item.repositoryKey) ||
 		typeof item.commitSha !== "string" ||
 		!SHA40.test(item.commitSha) ||
 		typeof item.treeSha !== "string" ||
@@ -457,6 +463,8 @@ export function parseCodingPreviewBuild(value: unknown): CodingPreviewBuild {
 	return {
 		buildId: item.buildId,
 		commitSha: item.commitSha,
+		...(typeof item.repositoryKey === "string" ? { repositoryKey: item.repositoryKey } : {}),
+		...(item.isolatedCheckout === true ? { isolatedCheckout: true } : {}),
 		treeSha: item.treeSha,
 		recipe: {
 			run: recipe.run,

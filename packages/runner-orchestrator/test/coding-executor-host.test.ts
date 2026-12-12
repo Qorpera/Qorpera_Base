@@ -9758,67 +9758,98 @@ describe("a run of a repository's checks in the session's machine (own code stor
 			expect(uploadedBlobs).toEqual([`http://127.0.0.1:8088/_internal/blobs/${htmlHash}`]);
 		});
 
-		it("falls back to clean per-run copy when preview recipe folder is root (.) while still uploading natively to edge", async () => {
-			const html = Buffer.from("<!doctype html><h1>Root</h1>");
-			const htmlHash = createHash("sha256").update(html).digest("hex");
-			const scannedDirs: string[] = [];
-			const execInstancePipe = vi.fn<NonNullable<LxdCodingExecutorHostOptions["client"]["execInstancePipe"]>>(
-				async (_project, _instance, request) => {
-					const rawStdin =
-						request.stdin instanceof Uint8Array ? Buffer.from(request.stdin).toString("utf8") : "{}";
-					const cfg = JSON.parse(rawStdin) as { outputDir?: string; files?: readonly unknown[] };
-					if (cfg.outputDir && !cfg.files) {
-						scannedDirs.push(cfg.outputDir);
+		it.each([
+			{ folder: ".", isolatedCheckout: false },
+			{ folder: "web/dist", isolatedCheckout: true },
+		])(
+			"uses a clean checkout for $folder (isolated=$isolatedCheckout) and uploads natively to edge",
+			async ({ folder, isolatedCheckout }) => {
+				const html = Buffer.from("<!doctype html><h1>Root</h1>");
+				const htmlHash = createHash("sha256").update(html).digest("hex");
+				const scannedDirs: string[] = [];
+				const execInstancePipe = vi.fn<NonNullable<LxdCodingExecutorHostOptions["client"]["execInstancePipe"]>>(
+					async (_project, _instance, request) => {
+						const rawStdin =
+							request.stdin instanceof Uint8Array ? Buffer.from(request.stdin).toString("utf8") : "{}";
+						const cfg = JSON.parse(rawStdin) as { outputDir?: string; files?: readonly unknown[] };
+						if (cfg.outputDir && !cfg.files) {
+							scannedDirs.push(cfg.outputDir);
+							return {
+								exitCode: 0,
+								stdout: Buffer.from(
+									JSON.stringify({
+										files: [{ path: "index.html", bytes: html.byteLength, sha256: htmlHash }],
+										redirects: null,
+										headers: null,
+										hasCredentialInputs: false,
+										shared: {},
+									}),
+								),
+								stderrTail: Buffer.alloc(0),
+							};
+						}
 						return {
 							exitCode: 0,
-							stdout: Buffer.from(
-								JSON.stringify({
-									files: [{ path: "index.html", bytes: html.byteLength, sha256: htmlHash }],
-									redirects: null,
-									headers: null,
-									hasCredentialInputs: false,
-									shared: {},
-								}),
-							),
+							stdout: Buffer.concat([Buffer.from(`${htmlHash} ${html.byteLength}\n`), html]),
 							stderrTail: Buffer.alloc(0),
 						};
-					}
-					return {
-						exitCode: 0,
-						stdout: Buffer.concat([Buffer.from(`${htmlHash} ${html.byteLength}\n`), html]),
-						stderrTail: Buffer.alloc(0),
-					};
-				},
-			);
-			const fetchImpl = vi.fn(async (url: string) =>
-				url.endsWith("/_internal/blobs/exists")
-					? { ok: true, status: 200, json: async () => ({ existing: [htmlHash] }) }
-					: { ok: true, status: 201 },
-			);
-			const f = await checksFixture({
-				previewBuilder: true,
-				nativeEdge: { routerInternalUrl: "http://127.0.0.1:8088", controlToken: "tok", fetchImpl },
-				execInstancePipe,
-			});
+					},
+				);
+				const fetchImpl = vi.fn(async (url: string) =>
+					url.endsWith("/_internal/blobs/exists")
+						? { ok: true, status: 200, json: async () => ({ existing: [htmlHash] }) }
+						: { ok: true, status: 201 },
+				);
+				const f = await checksFixture({
+					previewBuilder: true,
+					nativeEdge: { routerInternalUrl: "http://127.0.0.1:8088", controlToken: "tok", fetchImpl },
+					execInstancePipe,
+				});
+				const result = await f.host.buildPreview(
+					f.claim,
+					{
+						buildId: randomUUID(),
+						repositoryKey: "acme/shop",
+						isolatedCheckout,
+						commitSha: COMMIT,
+						treeSha: "d".repeat(40),
+						recipe: { run: "npm ci && npm run build", cwd: ".", folder, timeoutSeconds: 120 },
+						attempt: 1,
+					},
+					f.signal,
+				);
+				expect(result).toMatchObject({ outcome: "built" });
+				const syncRun = f.ran().find((run) => run.environment.QORPERA_CHECKS_COMMIT === COMMIT);
+				expect(syncRun?.command).not.toBe(PREVIEW_WORKSPACE_SYNC);
+				if (isolatedCheckout) expect(syncRun?.environment.QORPERA_CHECKS_BLESSED_CACHES_BRANCH).toBeUndefined();
+				const buildRun = f.ran().find((run) => run.environment.QORPERA_CHECK_RUN === "npm ci && npm run build");
+				expect(buildRun?.command).not.toBe(PREVIEW_WORKSPACE_CHECK);
+				expect(scannedDirs).toEqual([
+					`/home/qorpera-${f.state.guestUid as number}/.qorpera-checks/${runName(f.claim.sequence, 1)}/src${folder === "." ? "" : `/${folder}`}`,
+				]);
+			},
+		);
+
+		it("refuses a build from a stale repository before preparing any files", async () => {
+			const f = await checksFixture({ previewBuilder: true });
 			const result = await f.host.buildPreview(
 				f.claim,
 				{
 					buildId: randomUUID(),
+					repositoryKey: "acme/previous",
+					isolatedCheckout: true,
 					commitSha: COMMIT,
 					treeSha: "d".repeat(40),
-					recipe: { run: "npm ci && npm run build", cwd: ".", folder: ".", timeoutSeconds: 120 },
+					recipe: { run: "npm ci && npm run build", cwd: ".", folder: "dist", timeoutSeconds: 120 },
 					attempt: 1,
 				},
 				f.signal,
 			);
-			expect(result).toMatchObject({ outcome: "built" });
-			const syncRun = f.ran().find((run) => run.environment.QORPERA_CHECKS_COMMIT === COMMIT);
-			expect(syncRun?.command).not.toBe(PREVIEW_WORKSPACE_SYNC);
-			const buildRun = f.ran().find((run) => run.environment.QORPERA_CHECK_RUN === "npm ci && npm run build");
-			expect(buildRun?.command).not.toBe(PREVIEW_WORKSPACE_CHECK);
-			expect(scannedDirs).toEqual([
-				`/home/qorpera-${f.state.guestUid as number}/.qorpera-checks/${runName(f.claim.sequence, 1)}/src`,
-			]);
+			expect(result).toMatchObject({
+				outcome: "failed",
+				errorDetail: expect.stringContaining("repository changed"),
+			});
+			expect(f.ran().some((run) => run.environment.QORPERA_CHECKS_COMMIT === COMMIT)).toBe(false);
 		});
 
 		it("preserves repository setup discovery, planning digest, worktree, and lifecycle for previewBuilder when environment.json defines install steps", async () => {

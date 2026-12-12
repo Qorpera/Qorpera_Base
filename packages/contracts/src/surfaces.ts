@@ -594,7 +594,21 @@ export interface SurfacePreviewFrameState {
 	readonly fixing?: boolean;
 }
 
+export interface SurfaceWebsiteRevision {
+	readonly commitSha: string;
+	readonly frame: SurfacePreviewFrameState | null;
+}
+
+export interface SurfaceWebsitePreview extends SurfaceWebsiteRevision {
+	readonly repositoryKey: string;
+	readonly repositorySubpath: string | null;
+	readonly defaultBranch: string;
+	readonly address: string;
+	readonly deployed: (SurfaceWebsiteRevision & { readonly deployedAt: string }) | null;
+}
+
 export interface SurfacePreviewCompositionState {
+	readonly website?: SurfaceWebsitePreview;
 	readonly surfaceId: string;
 	readonly mode: "single" | "compare";
 	readonly selectedSessionId?: string | null;
@@ -1701,6 +1715,46 @@ export function parseSurfacePreviewFrameState(value: unknown, label = "previewFr
 	};
 }
 
+function parseWebsiteRevision(raw: Record<string, unknown>, label: string): SurfaceWebsiteRevision {
+	const { commitSha } = raw;
+	if (typeof commitSha !== "string" || !/^[0-9a-f]{40}$/.test(commitSha) || /^0+$/.test(commitSha)) {
+		throw new WireValueError(`${label}.commitSha`);
+	}
+	if (raw.frame === null) return { commitSha, frame: null };
+	const input = parseClosedRecord(raw.frame, `${label}.frame`, ["previewId", "status"]);
+	const frame = parseSurfacePreviewFrameState(input, `${label}.frame`);
+	if (!frame.previewId || frame.status === "live_baseline") throw new WireValueError(`${label}.frame`);
+	return { commitSha, frame };
+}
+
+function parseWebsitePreview(value: unknown, label: string): SurfaceWebsitePreview {
+	const raw = parseRecord(value, label);
+	const { repositoryKey, repositorySubpath, defaultBranch, address } = raw;
+	if (!isSurfaceRepositoryKey(repositoryKey)) throw new WireValueError(`${label}.repositoryKey`);
+	if (repositorySubpath !== null && !isSurfaceRepositorySubpath(repositorySubpath)) {
+		throw new WireValueError(`${label}.repositorySubpath`);
+	}
+	if (!isSurfaceDefaultBranch(defaultBranch)) throw new WireValueError(`${label}.defaultBranch`);
+	if (!isSurfaceExternalHostUrl(address)) throw new WireValueError(`${label}.address`);
+	const repository = parseWebsiteRevision(raw, label);
+	let deployed: SurfaceWebsitePreview["deployed"] = null;
+	if (raw.deployed !== null) {
+		const receipt = parseRecord(raw.deployed, `${label}.deployed`);
+		deployed = {
+			...parseWebsiteRevision(receipt, `${label}.deployed`),
+			deployedAt: parseTimestamp(receipt.deployedAt, `${label}.deployed.deployedAt`).text,
+		};
+		if (
+			deployed.frame &&
+			deployed.frame.previewId === repository.frame?.previewId &&
+			deployed.commitSha !== repository.commitSha
+		) {
+			throw new WireValueError(`${label}.deployed.frame.previewId`);
+		}
+	}
+	return { repositoryKey, repositorySubpath, defaultBranch, address, ...repository, deployed };
+}
+
 export function parseSurfacePreviewCompositionState(
 	value: unknown,
 	label = "previewState",
@@ -1723,6 +1777,7 @@ export function parseSurfacePreviewCompositionState(
 		mode,
 		...(selectedSessionId !== undefined ? { selectedSessionId } : {}),
 		...(previewScope !== undefined ? { previewScope } : {}),
+		...(raw.website != null ? { website: parseWebsitePreview(raw.website, `${label}.website`) } : {}),
 		primary: parseSurfacePreviewFrameState(raw.primary, `${label}.primary`),
 		compareFrames: raw.compareFrames.map((item, index) => {
 			const entry = parseRecord(item, `${label}.compareFrames[${index}]`);

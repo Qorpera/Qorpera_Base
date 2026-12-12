@@ -143,6 +143,7 @@ interface PendingSwitch {
 export interface SurfaceDoorOptions {
 	readonly onPick?: (target: PointToChangeTarget) => void;
 	readonly onShownChange?: () => void;
+	readonly onFavicon?: (previewId: string, pixels: Uint8ClampedArray) => void;
 	readonly onRetry?: () => void;
 	readonly onProjectionMetric?: (metric: SurfaceProjectionMetric) => void;
 	readonly handshakeTimeoutMs?: number;
@@ -895,6 +896,19 @@ export class SurfaceDoorStage {
 		const active = this.#active;
 		const activeWindow = active?.iframe.contentWindow ?? null;
 		if (!active || activeWindow === null || event.source !== activeWindow) return;
+		if (data.type === "qorpera-preview-favicon") {
+			const { pixels } = data;
+			if (
+				active.previewId &&
+				!this.#switching &&
+				!this.#staging &&
+				pixels instanceof Uint8ClampedArray &&
+				pixels.length === 6400 &&
+				pixels.buffer.byteLength === 6400
+			)
+				this.#options.onFavicon?.(active.previewId, pixels);
+			return;
+		}
 		if (data.type === SITE_DOOR_READY) {
 			this.#recoverReloadedSlot(active);
 			return;

@@ -39,6 +39,7 @@ import {
 	type SurfaceImageRef,
 	type SurfaceMigrationChecklist,
 	type SurfacePreviewCompositionState,
+	type SurfacePreviewFrameState,
 	type SurfacePublishTarget,
 	type SurfaceReconciliation,
 	type SurfaceSession,
@@ -56,6 +57,7 @@ import { Store } from "./state.ts";
 import {
 	isAppWorkbenchSurface,
 	isDirectApplySurface,
+	isExternallyHostedWebsite,
 	isOpsKind,
 	isThetabandCompany,
 	type SurfaceKind,
@@ -1902,6 +1904,60 @@ function replaceSession(
 	return { ...workspace, activeSessions: next, recentHistory: history };
 }
 
+function previewMatchesSurface(surface: SurfaceSummary, state: SurfacePreviewCompositionState): boolean {
+	const { website } = state;
+	return (
+		state.surfaceId === surface.id &&
+		(!website ||
+			(isExternallyHostedWebsite(surface) &&
+				website.address === surface.externalHostUrl &&
+				website.repositoryKey === surface.repositoryKey &&
+				website.repositorySubpath === (surface.repositorySubpath ?? null) &&
+				website.defaultBranch === (surface.defaultBranch ?? "main")))
+	);
+}
+
+function previewFrames(state: SurfacePreviewCompositionState): SurfacePreviewFrameState[] {
+	const frames = [state.primary, ...state.compareFrames.map((entry) => entry.frame)];
+	if (state.website?.frame) frames.push(state.website.frame);
+	if (state.website?.deployed?.frame) frames.push(state.website.deployed.frame);
+	return frames;
+}
+
+function mapPreviewFrames(
+	state: SurfacePreviewCompositionState,
+	map: (frame: SurfacePreviewFrameState) => SurfacePreviewFrameState,
+): SurfacePreviewCompositionState {
+	const { website } = state;
+	return {
+		...state,
+		primary: map(state.primary),
+		compareFrames: state.compareFrames.map((entry) => ({ ...entry, frame: map(entry.frame) })),
+		...(website && {
+			website: {
+				...website,
+				frame: website.frame && map(website.frame),
+				deployed: website.deployed && {
+					...website.deployed,
+					frame: website.deployed.frame && map(website.deployed.frame),
+				},
+			},
+		}),
+	};
+}
+
+function workspaceNeedsFastPoll(workspace: SurfaceWorkspace): boolean {
+	return (
+		workspace.surface.publishStatus === "publishing" ||
+		workspace.surface.history?.busy === true ||
+		previewFrames(workspace.previewState).some(
+			(frame) => frame.status === "composing" || frame.status === "reconciling" || frame.status === "building",
+		) ||
+		(workspace.reconciliations ?? []).some((rec) => rec.status === "queued" || rec.status === "running") ||
+		workspace.activeSessions.some((session) => session.changes.some((change) => change.status === "merging"))
+	);
+}
+
 function emptyPreview(surfaceId: string): SurfacePreviewCompositionState {
 	return {
 		surfaceId,
@@ -2036,6 +2092,7 @@ export class SurfacesStore {
 	readonly #previewSyncDebounceWaiters = new Map<string, (() => void)[]>();
 	readonly #lastPreviewSyncKey = new Map<string, string>();
 	readonly #previewSyncSettledBaselineKey = new Map<string, string>();
+	readonly #requestedWebsiteBuild = new Map<string, string>();
 	#followedDrawer: SurfacesState["drawer"];
 	readonly #previewSyncRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
 	readonly #previewSyncRetryCounts = new Map<string, { readonly key: string; readonly count: number }>();
@@ -2533,6 +2590,7 @@ export class SurfacesStore {
 		this.#previewSyncOnResume.clear();
 		this.#lastPreviewSyncKey.clear();
 		this.#previewSyncSettledBaselineKey.clear();
+		this.#requestedWebsiteBuild.clear();
 		for (const timer of this.#previewSyncRetryTimers.values()) clearTimeout(timer);
 		this.#previewSyncRetryTimers.clear();
 		this.#previewSyncRetryCounts.clear();
@@ -3312,6 +3370,7 @@ export class SurfacesStore {
 		if (!surface) return undefined;
 		this.#activeSurfaceId = surface.id;
 		this.#hydratedAttempted.delete(surface.id);
+		this.#requestedWebsiteBuild.delete(surface.id);
 		this.#previewSyncSettledBaselineKey.delete(surface.id);
 		this.#clearPreviewSyncRetry(surface.id);
 		if (isLocalSurfaceId(surface.id) || !this.#options.client) {
@@ -3411,6 +3470,13 @@ export class SurfacesStore {
 		this.#previewPassMeta.set(previewId, { pass, mintedAt: Date.now(), consumed: true });
 	}
 
+	websitePreview(surface: SurfaceSummary): SurfacePreviewCompositionState["website"] {
+		const state = this.workspace(surface.id)?.previewState;
+		return this.state.source === "cloud" && state && previewMatchesSurface(surface, state)
+			? state.website
+			: undefined;
+	}
+
 	remintPreviewPass(surfaceId: string, previewId: string, stalePass?: string): Promise<boolean> {
 		if (stalePass) this.markPreviewPassConsumed(previewId, stalePass);
 		return this.#ensurePreviewPass(surfaceId, previewId);
@@ -3421,6 +3487,10 @@ export class SurfacesStore {
 		bumpEpoch = true,
 		options?: { readonly background?: boolean; readonly fromPreviewSync?: boolean },
 	): void {
+		if (!previewMatchesSurface(workspace.surface, workspace.previewState)) {
+			const preview = emptyPreview(workspace.surface.id);
+			workspace = { ...workspace, previewState: { ...preview, primary: { ...preview.primary, status: "failed" } } };
+		}
 		const surfaceId = workspace.surface.id;
 		const background =
 			options?.background === true &&
@@ -3430,7 +3500,7 @@ export class SurfacesStore {
 		const prevSurface = prevWorkspace?.surface ?? this.state.surfaces.find((surface) => surface.id === surfaceId);
 		const recPrefix = `${surfaceId}:`;
 		const recRevision = workspace.surface.folderRevision ?? 0;
-		const recHead = workspace.surface.liveHeadSha ?? "";
+		const recHead = workspace.previewState.website?.commitSha ?? workspace.surface.liveHeadSha ?? "";
 		const recCurrentPrefix = `${surfaceId}:${recRevision}:${recHead}:`;
 		const presentRecKeys = new Set<string>();
 		for (const rec of workspace.reconciliations ?? []) {
@@ -3471,8 +3541,7 @@ export class SurfacesStore {
 				}
 			}
 		};
-		trackIncomingPass(workspace.previewState.primary);
-		for (const entry of workspace.previewState.compareFrames) trackIncomingPass(entry.frame);
+		for (const frame of previewFrames(workspace.previewState)) trackIncomingPass(frame);
 		const sessions = [...workspace.activeSessions, ...workspace.recentHistory];
 		const extractedPatches: Record<string, readonly StudioPatchOp[]> = {};
 		for (const session of sessions) {
@@ -3541,30 +3610,11 @@ export class SurfacesStore {
 		this.store.set((state) => {
 			const prevState = state.workspaces[surfaceId]?.previewState;
 			const prevPasses = new Map<string, { readonly doorActionUrl: string | null; readonly memberPass: string }>();
-			if (prevState?.primary.previewId && prevState.primary.memberPass) {
-				prevPasses.set(prevState.primary.previewId, {
-					doorActionUrl: prevState.primary.doorActionUrl,
-					memberPass: prevState.primary.memberPass,
-				});
-			}
-			if (prevState?.primary.kept?.memberPass) {
-				prevPasses.set(prevState.primary.kept.previewId, {
-					doorActionUrl: prevState.primary.kept.doorActionUrl,
-					memberPass: prevState.primary.kept.memberPass,
-				});
-			}
-			for (const entry of prevState?.compareFrames ?? []) {
-				if (entry.frame.previewId && entry.frame.memberPass) {
-					prevPasses.set(entry.frame.previewId, {
-						doorActionUrl: entry.frame.doorActionUrl,
-						memberPass: entry.frame.memberPass,
-					});
-				}
-				if (entry.frame.kept?.memberPass) {
-					prevPasses.set(entry.frame.kept.previewId, {
-						doorActionUrl: entry.frame.kept.doorActionUrl,
-						memberPass: entry.frame.kept.memberPass,
-					});
+			for (const frame of prevState ? previewFrames(prevState) : []) {
+				for (const item of [frame, frame.kept]) {
+					if (item?.previewId && item.memberPass) {
+						prevPasses.set(item.previewId, { doorActionUrl: item.doorActionUrl, memberPass: item.memberPass });
+					}
 				}
 			}
 			const usablePrevPass = (
@@ -3606,18 +3656,9 @@ export class SurfacesStore {
 				}
 				return next;
 			};
-			const nextPrimary = keepPass(workspace.previewState.primary);
-			const nextCompare = workspace.previewState.compareFrames.map((entry) => ({
-				...entry,
-				frame: keepPass(entry.frame),
-			}));
 			const mergedWorkspace: SurfaceWorkspace = {
 				...workspace,
-				previewState: {
-					...workspace.previewState,
-					primary: nextPrimary,
-					compareFrames: nextCompare,
-				},
+				previewState: mapPreviewFrames(workspace.previewState, keepPass),
 			};
 			const notes = reconcileNotes(state.notes, sessions);
 			let patchesChanged = false;
@@ -3757,6 +3798,17 @@ export class SurfacesStore {
 		if (this.state.mode === "compare" && (info.selection.compareSessionIds?.length ?? 0) >= 2) {
 			return;
 		}
+		const website = this.websitePreview(stored.surface);
+		if (!website || (website.frame && website.deployed?.frame !== null)) {
+			this.#requestedWebsiteBuild.delete(surfaceId);
+		} else if (this.state.layered[surfaceId] && !options?.fromPreviewSync) {
+			const key = JSON.stringify([info.selectionKey, website.deployed?.commitSha]);
+			if (this.#requestedWebsiteBuild.get(surfaceId) !== key && !this.isPreviewSyncing(surfaceId)) {
+				this.#requestedWebsiteBuild.set(surfaceId, key);
+				void this.#syncPreview(surfaceId, { background: true });
+				return;
+			}
+		}
 		const primary = stored.previewState.primary;
 		if (info.hasOpenChanges) {
 			const primaryIds = [...new Set(primary.toggledChangeIds)].sort().join(",");
@@ -3825,6 +3877,15 @@ export class SurfacesStore {
 	}
 
 	#ensurePreviewPass(surfaceId: string, previewId: string): Promise<boolean> {
+		const workspace = this.workspace(surfaceId);
+		if (
+			!workspace ||
+			!previewFrames(workspace.previewState).some(
+				(frame) =>
+					(frame.status === "ready" && frame.previewId === previewId) || frame.kept?.previewId === previewId,
+			)
+		)
+			return Promise.resolve(false);
 		const mint = this.#options.client?.mintPreviewPass;
 		if (!mint || isLocalSurfaceId(surfaceId)) return Promise.resolve(false);
 		const inFlight = this.#mintingPreviewPasses.get(previewId);
@@ -3862,26 +3923,10 @@ export class SurfacesStore {
 						}
 						return next;
 					};
-					const primary = patchFrame(workspace.previewState.primary);
-					const compareFrames = workspace.previewState.compareFrames.map((entry) => ({
-						...entry,
-						frame: patchFrame(entry.frame),
-					}));
+					const previewState = mapPreviewFrames(workspace.previewState, patchFrame);
 					if (!changed) return {};
 					applied = true;
-					return {
-						workspaces: {
-							...state.workspaces,
-							[surfaceId]: {
-								...workspace,
-								previewState: {
-									...workspace.previewState,
-									primary,
-									compareFrames,
-								},
-							},
-						},
-					};
+					return { workspaces: { ...state.workspaces, [surfaceId]: { ...workspace, previewState } } };
 				});
 				return applied;
 			} catch {
@@ -4145,23 +4190,7 @@ export class SurfacesStore {
 	}
 
 	#workspaceNeedsPoll(workspace: SurfaceWorkspace): boolean {
-		return (
-			workspace.surface.publishStatus === "publishing" ||
-			workspace.surface.history?.busy === true ||
-			workspace.previewState.primary.status === "composing" ||
-			workspace.previewState.primary.status === "reconciling" ||
-			workspace.previewState.primary.status === "building" ||
-			workspace.previewState.compareFrames.some(
-				(entry) =>
-					entry.frame.status === "composing" ||
-					entry.frame.status === "reconciling" ||
-					entry.frame.status === "building",
-			) ||
-			(workspace.reconciliations ?? []).some((rec) => rec.status === "queued" || rec.status === "running") ||
-			workspace.activeSessions.some(
-				(session) => isRunningSession(session) || session.changes.some((change) => change.status === "merging"),
-			)
-		);
+		return workspaceNeedsFastPoll(workspace) || workspace.activeSessions.some(isRunningSession);
 	}
 
 	#pollDueWorkspaces(): void {
@@ -4188,22 +4217,7 @@ export class SurfacesStore {
 			return;
 		}
 		const workspaces = Object.values(this.state.workspaces);
-		const fast = workspaces.some(
-			(workspace) =>
-				workspace.surface.publishStatus === "publishing" ||
-				workspace.surface.history?.busy === true ||
-				workspace.previewState.primary.status === "composing" ||
-				workspace.previewState.primary.status === "reconciling" ||
-				workspace.previewState.primary.status === "building" ||
-				workspace.previewState.compareFrames.some(
-					(entry) =>
-						entry.frame.status === "composing" ||
-						entry.frame.status === "reconciling" ||
-						entry.frame.status === "building",
-				) ||
-				(workspace.reconciliations ?? []).some((rec) => rec.status === "queued" || rec.status === "running") ||
-				workspace.activeSessions.some((session) => session.changes.some((change) => change.status === "merging")),
-		);
+		const fast = workspaces.some(workspaceNeedsFastPoll);
 		const running = fast || workspaces.some((workspace) => this.#workspaceNeedsPoll(workspace));
 		const realtimeConnected = this.#options.realtimeLive?.() === true;
 		const hidden = typeof document !== "undefined" && document.visibilityState === "hidden";
@@ -4419,6 +4433,10 @@ export class SurfacesStore {
 			...(mode !== "compare" ? { compareFocusSessionId: undefined } : {}),
 			...(mode !== "report" ? { activeReportSlug: undefined } : {}),
 		});
+		if (mode === "live" && this.#activeSurfaceId) {
+			const current = this.workspace(this.#activeSurfaceId);
+			if (current && this.websitePreview(current.surface)) void this.refreshWorkspace(current.surface.id);
+		}
 		if (mode !== "compare" && mode !== "live" && this.#activeSurfaceId) {
 			const ws = this.workspace(this.#activeSurfaceId);
 			if (
@@ -4814,7 +4832,8 @@ export class SurfacesStore {
 			const now = new Date().toISOString();
 			const id = `local-session-${++this.#localSeq}`;
 			const cleanTitle = text.split(/[.!?\n]/)[0]?.trim() || text;
-			const title = cleanTitle.length <= 42 ? cleanTitle : `${cleanTitle.slice(0, 39).trimEnd()}…`;
+			const title =
+				options.title?.trim() || (cleanTitle.length <= 42 ? cleanTitle : `${cleanTitle.slice(0, 39).trimEnd()}…`);
 			const local: SurfaceSession = {
 				id,
 				surfaceId,
@@ -6358,7 +6377,7 @@ export class SurfacesStore {
 		if (!ids.length) return null;
 		const workspace = this.workspace(surfaceId);
 		const revision = workspace?.surface.folderRevision ?? 0;
-		const head = workspace?.surface.liveHeadSha ?? "";
+		const head = workspace?.previewState.website?.commitSha ?? workspace?.surface.liveHeadSha ?? "";
 		return `${surfaceId}:${revision}:${head}:${ids.sort().join(",")}`;
 	}
 
@@ -6403,7 +6422,7 @@ export class SurfacesStore {
 			if (this.#options.signal.aborted) return record;
 			this.#clearReconciliationRequest(key);
 			const current = this.workspace(surfaceId);
-			if (current) {
+			if (current && this.#reconciliationRequestKey(surfaceId, ids) === key) {
 				const prior = current.reconciliations ?? [];
 				const nextReconciliations = [record, ...prior.filter((item) => item.id !== record.id)];
 				const flipPreview =
@@ -6431,7 +6450,10 @@ export class SurfacesStore {
 			}
 			return record;
 		} catch (error) {
-			if (!this.#options.signal.aborted) {
+			if (this.#reconciliationRequestKey(surfaceId, ids) !== key) {
+				this.#clearReconciliationRequest(key);
+				this.#reconciliationRequested.delete(key);
+			} else if (!this.#options.signal.aborted) {
 				this.store.set((state) => ({
 					reconciliationRequests: { ...state.reconciliationRequests, [key]: "failed" },
 					...(retry ? { error: describe(error) } : {}),
@@ -6552,7 +6574,10 @@ export class SurfacesStore {
 		return { toggledChangeIds, explorationSessionId };
 	}
 
-	#previewSelectionInfo(surfaceId: string): {
+	#previewSelectionInfo(
+		surfaceId: string,
+		response?: SurfacePreviewCompositionState,
+	): {
 		readonly selection: {
 			toggledChangeIds: string[];
 			explorationSessionId: string | null;
@@ -6599,7 +6624,18 @@ export class SurfacesStore {
 				return `${sid}:${sess?.branchHeadSha ?? ""}`;
 			})
 			.join(",");
-		const surfaceStamp = `${workspace?.surface.liveHeadSha ?? ""}:${workspace?.surface.unpublishedChangeCount ?? 0}`;
+		const surface = workspace?.surface;
+		const website = (response ?? workspace?.previewState)?.website;
+		const surfaceStamp = JSON.stringify([
+			surface?.liveHeadSha,
+			surface?.unpublishedChangeCount,
+			surface?.repositoryKey,
+			surface?.repositorySubpath,
+			surface?.defaultBranch,
+			surface?.externalHostUrl,
+			surface?.publishTarget,
+			website?.commitSha,
+		]);
 		return {
 			selection,
 			toggledKey,
@@ -7013,17 +7049,28 @@ export class SurfacesStore {
 					if ((this.#previewSyncGen.get(surfaceId) ?? 0) !== gen) continue;
 					if (
 						this.state.layered[surfaceId] &&
-						this.#previewSelectionInfo(surfaceId).selectionKey !== info.selectionKey
+						(this.#previewSelectionInfo(surfaceId).selectionKey !== info.selectionKey ||
+							currentWorkspace?.previewState.website?.deployed?.deployedAt !==
+								this.workspace(surfaceId)?.previewState.website?.deployed?.deployedAt ||
+							currentWorkspace?.previewState.website?.deployed?.commitSha !==
+								this.workspace(surfaceId)?.previewState.website?.deployed?.commitSha)
 					) {
 						this.#previewSyncDirty.add(surfaceId);
 						continue;
 					}
 					if (previewState?.primary.previewId) {
 						const { previewId, toggledChangeIds } = previewState.primary;
-						if (this.state.layered[surfaceId] && [...toggledChangeIds].sort().join(",") !== info.toggledKey) {
+						if (
+							!currentWorkspace ||
+							!previewMatchesSurface(currentWorkspace.surface, previewState) ||
+							(this.state.layered[surfaceId] && [...toggledChangeIds].sort().join(",") !== info.toggledKey)
+						) {
 							this.#previewIdSelectionKey.delete(previewId);
 						} else {
-							this.#previewIdSelectionKey.set(previewId, info.selectionKey);
+							this.#previewIdSelectionKey.set(
+								previewId,
+								this.#previewSelectionInfo(surfaceId, previewState).selectionKey,
+							);
 						}
 					}
 					if (previewState && (previewState.primary.status !== "live_baseline" || !info.hasOpenChanges)) {
@@ -7119,10 +7166,25 @@ export class SurfacesStore {
 
 	layerPreviewReady(surfaceId: string): boolean {
 		if (isLocalSurfaceId(surfaceId)) return true;
-		const primary = this.workspace(surfaceId)?.previewState.primary;
-		if (!primary || this.isPreviewSyncing(surfaceId)) return false;
+		const workspace = this.workspace(surfaceId);
+		if (
+			!workspace ||
+			!previewMatchesSurface(workspace.surface, workspace.previewState) ||
+			this.isPreviewSyncing(surfaceId)
+		)
+			return false;
+		const { primary, website } = workspace.previewState;
+		if (
+			website &&
+			this.hasPendingWebsiteChanges(workspace.surface) &&
+			website.commitSha !== workspace.surface.liveHeadSha
+		)
+			return false;
 		const info = this.#previewSelectionInfo(surfaceId);
-		if (!info.hasOpenChanges) return primary.status === "live_baseline";
+		if (!info.hasOpenChanges) {
+			if (primary.status !== "live_baseline") return false;
+			return !website || Boolean(website.frame?.status === "ready" && website.frame.previewId);
+		}
 		return Boolean(
 			primary.status === "ready" &&
 				!primary.conflictReport &&
@@ -7132,9 +7194,18 @@ export class SurfacesStore {
 		);
 	}
 
-	layerPreviewIssue(surfaceId: string): "failed" | "conflicted" | undefined {
+	layerPreviewIssue(surfaceId: string): "failed" | "conflicted" | "changed" | undefined {
 		if (this.isPreviewSyncing(surfaceId) || this.layerPreviewReady(surfaceId)) return undefined;
-		const primary = this.workspace(surfaceId)?.previewState.primary;
+		const workspace = this.workspace(surfaceId);
+		const state = workspace?.previewState;
+		if (
+			state?.website &&
+			workspace &&
+			this.hasPendingWebsiteChanges(workspace.surface) &&
+			state.website.commitSha !== workspace.surface.liveHeadSha
+		)
+			return "changed";
+		const primary = state?.primary.status === "live_baseline" && state.website ? state.website.frame : state?.primary;
 		if (primary?.status === "conflicted" || primary?.conflictReport) return "conflicted";
 		if (!primary || primary.status === "failed" || primary.status === "ready" || primary.status === "live_baseline")
 			return "failed";
@@ -7190,6 +7261,15 @@ export class SurfacesStore {
 			}));
 	}
 
+	hasPendingWebsiteChanges(surface: SurfaceSummary): boolean {
+		return (
+			surface.unpublishedChangeCount > 0 ||
+			(isExternallyHostedWebsite(surface)
+				? unpublishedChanges(this.state, surface.id).length > 0
+				: surface.hasUnpublishedChanges)
+		);
+	}
+
 	layerPublishKey(surface: SurfaceSummary): string {
 		return JSON.stringify([
 			surface.publishTarget,
@@ -7200,6 +7280,8 @@ export class SurfacesStore {
 			surface.liveHeadSha,
 			surface.unpublishedChangeCount,
 			surface.hasUnpublishedChanges,
+			this.websitePreview(surface)?.commitSha,
+			this.websitePreview(surface)?.frame?.previewId,
 			surface.autoPublish,
 			surface.publishAsk,
 			unpublishedChanges(this.state, surface.id).map(({ change }) => [change.id, change.headSha]),
@@ -7222,8 +7304,7 @@ export class SurfacesStore {
 		const sessionIds = selected.map((session) => session.id);
 		if (sessionIds.some((sessionId) => this.#approvalBlocked(sessionId))) return false;
 		if (surface.publishStatus === "publishing" || this.isSurfaceMerging(surfaceId)) return false;
-		if (sessionIds.length === 0 && !surface.hasUnpublishedChanges && surface.unpublishedChangeCount === 0)
-			return false;
+		if (sessionIds.length === 0 && !this.hasPendingWebsiteChanges(surface)) return false;
 		const target = surface.publishTarget ?? "qorpera_edge";
 		const put = (step: LayerPublishStep, error?: string, prNumber?: number) =>
 			this.store.set((state) => ({
@@ -7304,6 +7385,7 @@ export class SurfacesStore {
 		const before = review.surface;
 		if (
 			before.publishStatus === "publishing" ||
+			(review.previewState.website && review.previewState.website.commitSha !== before.liveHeadSha) ||
 			merged.size !== confirmed.length ||
 			confirmed.some(({ id, headSha, parentSha }) => {
 				const landed = merged.get(id);

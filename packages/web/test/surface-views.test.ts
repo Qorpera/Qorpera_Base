@@ -1058,6 +1058,29 @@ describe("the surface page", () => {
 		store.dispose();
 	});
 
+	it("shows favicon pixels only for the active preview and drops late updates during a switch", () => {
+		const controller = new AbortController();
+		const onFavicon = vi.fn();
+		const stage = new SurfaceDoorStage(controller.signal, { onFavicon });
+		document.body.append(stage.el);
+		stage.sync(previewFrame({ previewId: PREVIEW_IDS[0], memberPass: VALID_PASS }), "Preview");
+		const first = stage.el.querySelector<HTMLIFrameElement>("iframe.is-staging")!;
+		spyFrameMessages(first);
+		const icon = { type: "qorpera-preview-favicon", pixels: new Uint8ClampedArray(6400) };
+		sendFromFrame(first, icon);
+		sendFromFrame(first, { type: SITE_DOOR_READY });
+		sendFromFrame(first, { type: SITE_DOOR_SHOWN });
+		sendFromFrame(first, icon, "https://other.example.test");
+		sendFromFrame(first, { ...icon, pixels: new Uint8ClampedArray(6410) });
+		expect(onFavicon).not.toHaveBeenCalled();
+		sendFromFrame(first, icon);
+		expect(onFavicon).toHaveBeenCalledWith(PREVIEW_IDS[0], icon.pixels);
+		stage.sync(previewFrame({ previewId: PREVIEW_IDS[1], memberPass: `${VALID_PASS.slice(0, -1)}2` }), "Next");
+		sendFromFrame(first, icon);
+		expect(onFavicon).toHaveBeenCalledTimes(1);
+		controller.abort();
+	});
+
 	it("times out hung preview handshakes with one auto-remint retry and never submits consumed passes", async () => {
 		vi.useFakeTimers();
 		const consumed = new Set<string>();
