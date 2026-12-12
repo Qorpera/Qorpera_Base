@@ -277,6 +277,26 @@ begin
 	update public.qorpera_surface_changes set head_sha = repeat('b', 40)
 	where session_id = v_web_sess and status = 'staged';
 	set local role authenticated;
+	begin
+		reset role;
+		insert into public.qorpera_profile_members(profile_id, user_id, email, display_name, role)
+		values (v_company, '85600000-0000-4000-8000-000000000003', 'cy@example.test', 'Cy', 'contributor');
+		perform pg_temp.sp3_as('85600000-0000-4000-8000-000000000003');
+		set local role authenticated;
+		perform public.qorpera_ship_mission(v_mission_id, v_token);
+		reset role;
+		update public.qorpera_profile_members set role = 'viewer'
+		where profile_id = v_company and user_id = '85600000-0000-4000-8000-000000000003';
+		perform set_config('request.jwt.claims', '{"role":"service_role"}', true);
+		set local role service_role;
+		v_claimed := public.qorpera_surface_claim_pending_jobs_for_lane(16, 'code_repo');
+		v_mission := public.qorpera_native_mission_inspect(v_company, v_mission_id) -> 'mission';
+		perform pg_temp.sp3_assert(jsonb_array_length(v_claimed -> 'merges') = 0
+			and v_mission ->> 'status' = 'ready' and v_mission ->> 'shipError' is not null,
+			'an approver who lost editor access cannot authorize the next merge');
+		raise sqlstate 'PT001' using message = 'Restore the original membership';
+	exception when sqlstate 'PT001' then null;
+	end;
 	v_shipped := public.qorpera_ship_mission(v_mission_id, v_token);
 	perform pg_temp.sp3_assert(
 		v_shipped ->> 'status' = 'shipping' and v_shipped ->> 'shipSummary' is null
@@ -292,6 +312,19 @@ begin
 	perform pg_temp.sp3_assert(v_errcode = '55000', 'mission cannot be cancelled mid-merge');
 	reset role;
 
+	begin
+		update public.qorpera_surfaces set auto_publish = true where id = v_api_surface;
+		perform set_config('request.jwt.claims', '{"role":"service_role"}', true);
+		set local role service_role;
+		v_claimed := public.qorpera_surface_claim_pending_jobs_for_lane(16, 'code_repo');
+		v_mission := public.qorpera_native_mission_inspect(v_company, v_mission_id) -> 'mission';
+		perform pg_temp.sp3_assert(jsonb_array_length(v_claimed -> 'merges') = 0
+			and v_mission ->> 'status' = 'ready' and v_mission ->> 'shipError' is not null,
+			'publishing settings changed between approval and claim keep the stale job out of the worker response');
+		raise sqlstate 'PT001' using message = 'Restore the approved job';
+	exception when sqlstate 'PT001' then null;
+	end;
+
 	perform set_config('request.jwt.claims', '{"role":"service_role"}', true);
 	set local role service_role;
 	v_claimed := public.qorpera_surface_claim_pending_jobs_for_lane(16, 'code_repo');
@@ -300,6 +333,76 @@ begin
 		jsonb_array_length(v_claimed -> 'merges') = 1 and (v_job ->> 'sessionId')::uuid = v_api_sess,
 		'only the upstream merge can start'
 	);
+	begin
+		reset role;
+		update public.qorpera_surface_jobs set attempts = 3, lease_expires_at = clock_timestamp() - interval '1 minute'
+		where id = (v_job ->> 'jobId')::uuid;
+		set local role service_role;
+		v_claimed := public.qorpera_surface_claim_pending_jobs_for_lane(16, 'code_repo');
+		v_mission := public.qorpera_native_mission_inspect(v_company, v_mission_id) -> 'mission';
+		perform pg_temp.sp3_assert(v_mission ->> 'status' = 'ready' and v_mission ->> 'shipError' is not null
+			and jsonb_array_length(v_claimed -> 'merges') = 0,
+			'an exhausted lease returns to review even when the job fails before its staged changes are restored');
+		reset role;
+		perform pg_temp.sp3_as(v_owner);
+		set local role authenticated;
+		perform pg_temp.sp3_assert(public.qorpera_get_mission(v_mission_id) ->> 'reviewToken' <> v_token,
+			'a timed out job can be retried with a fresh review');
+		raise sqlstate 'PT001' using message = 'Restore the active lease';
+	exception when sqlstate 'PT001' then null;
+	end;
+
+	begin
+		perform public.qorpera_surface_complete_merge(
+			(v_job ->> 'jobId')::uuid, 'conflicted', p_conflict_paths => array['src/api/checkout.ts'],
+			p_lease_token => (v_job ->> 'leaseToken')::uuid
+		);
+		reset role;
+		update public.qorpera_surfaces set auto_publish = true where id = v_api_surface;
+		set local role service_role;
+		v_claimed := public.qorpera_surface_claim_pending_jobs_for_lane(16, 'sessions');
+		select (elem ->> 'sessionId')::uuid, (elem ->> 'leaseToken')::uuid into strict v_change_session, v_lease
+		from jsonb_array_elements(v_claimed -> 'sessions') elem where elem ->> 'state' = 'reconciling';
+		perform public.qorpera_record_surface_change(
+			v_change_session, 'Resolved conflict', 'Resolved checkout conflict', 'git_range', repeat('a', 40), repeat('e', 40),
+			'{}'::uuid[], array['src/api/checkout.ts']
+		);
+		perform public.qorpera_surface_complete_session_turn(
+			v_change_session, 'ready', 'Reconciled.', null, array['src/api/checkout.ts'], null, v_lease
+		);
+		reset role;
+		set constraints qorpera_mission_on_reconcile immediate;
+		perform pg_temp.sp3_assert(not exists (
+			select 1 from public.qorpera_surface_jobs where surface_id in (v_api_surface, v_web_surface)
+			and kind in ('land_change','publish_surface') and status in ('queued','running')
+		), 'a silent resolution cannot auto-merge or publish under the original approval');
+		perform pg_temp.sp3_as(v_owner);
+		set local role authenticated;
+		v_mission := public.qorpera_get_mission(v_mission_id);
+		perform pg_temp.sp3_assert(v_mission ->> 'status' = 'ready' and v_mission ->> 'shipError' like '%Review%'
+			and v_mission ->> 'reviewToken' <> v_token, 'a resolved conflict returns to review');
+		reset role;
+		update public.qorpera_surface_reconciliations set reconciled_commit_sha = repeat('f', 40)
+		where session_id = v_change_session;
+		set local role authenticated;
+		begin
+			perform public.qorpera_ship_mission(v_mission_id, v_mission ->> 'reviewToken');
+			raise exception 'An edited resolution cannot ship under the earlier review';
+		exception when sqlstate '55000' then null;
+		end;
+		perform public.qorpera_ship_mission(v_mission_id, public.qorpera_get_mission(v_mission_id) ->> 'reviewToken');
+		reset role;
+		perform set_config('request.jwt.claims', '{"role":"service_role"}', true);
+		set local role service_role;
+		v_claimed := public.qorpera_surface_claim_pending_jobs_for_lane(16, 'code_repo');
+		perform pg_temp.sp3_assert(jsonb_array_length(v_claimed -> 'merges') = 1
+			and v_claimed #>> '{merges,0,reconciledCommitSha}' = repeat('f', 40)
+			and v_claimed #>> '{merges,0,payload,autoPublish}' = 'true',
+			'only the newly approved resolution and publishing preference reach the worker');
+		raise sqlstate 'PT001' using message = 'Restore the original merge';
+	exception when sqlstate 'PT001' then null;
+	end;
+
 	perform public.qorpera_surface_complete_merge(
 		(v_job ->> 'jobId')::uuid, 'failed', p_error_detail => 'Temporary failure', p_lease_token => (v_job ->> 'leaseToken')::uuid
 	);

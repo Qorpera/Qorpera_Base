@@ -337,11 +337,23 @@ returns text language sql stable security definer set search_path = '' as $$
 		sf.id, sf.repository_key, sf.repository_subpath, sf.default_branch, sf.folder_root,
 		sf.site_id, sf.auto_publish, sf.publish_target,
 		(select jsonb_agg(jsonb_build_array(
-			c.id, c.seq, c.kind, c.parent_sha, c.head_sha, c.patch_manifest, c.depends_on_change_ids,
-			c.preview_base_change_ids, c.option_group_key, c.title, c.summary, c.affected_paths, c.status
+			c.id, c.seq, c.kind, c.parent_sha, c.head_sha, c.patch_manifest, c.base_files, c.depends_on_change_ids,
+			c.preview_base_change_ids, c.option_group_key, c.title, c.summary, c.affected_paths,
+			case when c.status = 'merging' then 'staged' else c.status end
 		) order by c.seq, c.id)
 		from public.qorpera_surface_changes c
-		where c.session_id = s.id and c.status in ('staged','merging','conflicted'))
+		where c.session_id = s.id and c.status in ('staged','merging','conflicted')),
+		(select jsonb_agg(jsonb_build_array(
+			r.id, r.composition_key, r.conflict_paths, r.reconciled_commit_sha, r.reconciled_tree_sha,
+			encode(extensions.digest(coalesce(r.reconciled_patch_manifest::text, ''), 'sha256'), 'hex')
+		) order by r.updated_at desc, r.id)
+		from public.qorpera_surface_reconciliations r
+		where r.surface_id = s.surface_id and r.status = 'ready' and r.expires_at > statement_timestamp()
+			and r.base_fingerprint = public.qorpera_surface_base_fingerprint(sf)
+			and r.selected_change_ids && array(
+				select c.id from public.qorpera_surface_changes c
+				where c.session_id = s.id and c.status in ('staged','merging','conflicted')
+			))
 	)::text, 'utf8'), 'sha256'), 'hex')
 	from public.qorpera_surface_sessions s join public.qorpera_surfaces sf on sf.id = s.surface_id
 	where s.id = p_session_id
@@ -1412,6 +1424,76 @@ create trigger qorpera_surface_guard_track_approval before update of status on p
 	for each row when (old.status in ('staged','conflicted') and new.status in ('merging','merged'))
 	execute function public.qorpera_surface_guard_track_approval();
 
+create function public.qorpera_mission_review_resolution()
+returns trigger language plpgsql security definer set search_path = '' as $$
+begin
+	if exists (
+		select 1 from public.qorpera_surface_changes c
+		join public.qorpera_swarm_tasks t on t.surface_session_id = c.session_id
+		join public.qorpera_missions m on m.id = t.mission_id
+		where c.id = any(new.selected_change_ids) and m.status not in ('completed','cancelled')
+	) then
+		new.auto_approve_after := false;
+		new.auto_publish_after := false;
+	end if;
+	return new;
+end $$;
+revoke all on function public.qorpera_mission_review_resolution()
+	from public, anon, authenticated, service_role, qorpera_secret_broker;
+create trigger qorpera_mission_review_resolution before update of status on public.qorpera_surface_reconciliations
+	for each row when (new.status = 'ready' and new.auto_approve_after)
+	execute function public.qorpera_mission_review_resolution();
+
+create function public.qorpera_mission_check_claim()
+returns trigger language plpgsql security definer set search_path = '' as $$
+declare
+	v_task record;
+begin
+	select t.*, m.ship_requested_by into v_task
+	from public.qorpera_swarm_tasks t join public.qorpera_missions m on m.id = t.mission_id
+	where t.surface_session_id = new.session_id and m.status = 'shipping';
+	if not found then return new; end if;
+	if v_task.status = 'running' and v_task.surface_id = new.surface_id
+		and v_task.ship_requested_by = new.requested_by_user_id
+		and new.payload ->> 'trackSessionId' = new.session_id::text
+		and new.payload -> 'changeIds' = to_jsonb(v_task.approved_change_ids)
+		and exists (
+			select 1 from public.qorpera_profile_members pm join public.qorpera_surfaces sf on sf.profile_id = pm.profile_id
+			where pm.profile_id = new.profile_id and pm.user_id = v_task.ship_requested_by and pm.role <> 'viewer'
+				and sf.id = new.surface_id and sf.status = 'active' and to_jsonb(sf.auto_publish) = new.payload -> 'autoPublish'
+		)
+		and v_task.approved_change_ids = array(
+			select c.id from public.qorpera_surface_changes c where c.session_id = new.session_id and c.status = 'merging'
+			order by c.seq, c.id
+		)
+		and v_task.approval_fingerprint = public.qorpera_mission_track_fingerprint(new.session_id) then
+		return new;
+	end if;
+
+	update public.qorpera_surface_changes set status = 'staged'
+	where session_id = new.session_id and id = any(v_task.approved_change_ids) and status = 'merging';
+	new.status := 'failed';
+	new.error_detail := 'Mission approval changed before the merge. Review the track again.';
+	new.lease_token := null;
+	new.lease_expires_at := null;
+	new.completed_at := clock_timestamp();
+	return new;
+end $$;
+revoke all on function public.qorpera_mission_check_claim()
+	from public, anon, authenticated, service_role, qorpera_secret_broker;
+create trigger qorpera_mission_check_claim before update of status on public.qorpera_surface_jobs
+	for each row when (new.kind = 'land_change' and old.status = 'queued' and new.status = 'running' and new.session_id is not null)
+	execute function public.qorpera_mission_check_claim();
+
+select pg_temp.sp3_patch(
+	'public.qorpera_surface_claim_pending_jobs_for_lane(integer,text)'::regprocedure,
+	array[
+		$old$	left join public.qorpera_surface_sessions sess on sess.id = j.session_id;$old$,
+		$new$	left join public.qorpera_surface_sessions sess on sess.id = j.session_id
+	where j.status = 'running';$new$
+	]
+);
+
 create function public.qorpera_mission_advance_shipping(p_mission_id uuid, p_initial boolean)
 returns void language plpgsql security definer set search_path = '' as $$
 declare
@@ -1446,8 +1528,9 @@ begin
 			end if;
 
 			if exists (
-				select 1 from public.qorpera_surface_changes c
-				where c.id = any(v_task.approved_change_ids) and c.status = 'merging'
+				select 1 from public.qorpera_surface_jobs j
+				where j.session_id = v_task.surface_session_id and j.kind = 'land_change'
+					and j.status in ('queued','running') and j.payload -> 'changeIds' = to_jsonb(v_task.approved_change_ids)
 			) or exists (
 				select 1 from public.qorpera_surface_reconciliations r
 				where r.surface_id = v_task.surface_id and r.selected_change_ids && v_task.approved_change_ids
@@ -1463,6 +1546,9 @@ begin
 					where c.session_id = v_task.surface_session_id and c.id = id.id and c.status = 'merged'
 				)
 			) then
+				if public.qorpera_mission_track_fingerprint(v_session.id) is distinct from v_task.approval_fingerprint then
+					raise exception 'Track changed during shipping. Review the latest revision and settings.' using errcode = '55000';
+				end if;
 				raise exception 'The merge did not land. Review the track and retry.' using errcode = '55000';
 			end if;
 			update public.qorpera_swarm_tasks set status = 'completed', updated_at = clock_timestamp() where id = v_task.id;

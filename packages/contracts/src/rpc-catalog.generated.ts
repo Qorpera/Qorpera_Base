@@ -11,8 +11,8 @@ export interface RpcCatalogEntry {
 export const RPC_CATALOG_META = {
 	migrationCount: 1003,
 	lastMigration: "20260930985000_swarm_gemini_coding_admission.sql",
-	migrationsSha256: "b15eab9549428548a0febd08ba9b2a6ce88fbd497c8be301cae6212578192fe4",
-	rpcCount: 3155,
+	migrationsSha256: "09c90ee1442331c24c6ab2de155602937615e38d39a7a41923236fef30b89955",
+	rpcCount: 3157,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -1956,12 +1956,14 @@ export const RPC_CATALOG = {
 	qorpera_mirror_profile_object: { overloads: [{ r: [], o: [] }], roles: ["service_role"] },
 	qorpera_mission_advance_shipping: { overloads: [{ r: ["p_mission_id","p_initial"], o: [] }], roles: [] },
 	qorpera_mission_attach_session: { overloads: [{ r: [], o: [] }], roles: [] },
+	qorpera_mission_check_claim: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_mission_dispatch_ready_tasks: { overloads: [{ r: ["p_mission_id"], o: [] }], roles: [] },
 	qorpera_mission_has_cycle: { overloads: [{ r: ["p_mission_id"], o: [] }], roles: [] },
 	qorpera_mission_insert_tasks: { overloads: [{ r: ["p_profile_id","p_mission_id","p_tasks"], o: [] }], roles: [] },
 	qorpera_mission_json: { overloads: [{ r: ["p_mission"], o: ["p_view"] }], roles: [] },
 	qorpera_mission_on_land: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_mission_record_lessons: { overloads: [{ r: [], o: [] }], roles: [] },
+	qorpera_mission_review_resolution: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_mission_review_token: { overloads: [{ r: ["p_mission_id"], o: [] }], roles: [] },
 	qorpera_mission_sync_session_turn: { overloads: [{ r: ["p_session"], o: ["p_summary"] }], roles: [] },
 	qorpera_mission_track_fingerprint: { overloads: [{ r: ["p_session_id"], o: [] }], roles: [] },
