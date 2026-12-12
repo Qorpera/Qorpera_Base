@@ -6,7 +6,7 @@ import { mountApplication } from "../src/app/application.ts";
 import { AuthController } from "../src/app/auth.ts";
 import { CompanyController } from "../src/app/company.ts";
 import { HubController } from "../src/app/views/hub.ts";
-import { SettingsView } from "../src/app/views/settings.ts";
+import { SettingsView, settingsPlaces } from "../src/app/views/settings.ts";
 import { type Cloud, CloudRpcError } from "../src/cloud/client.ts";
 import { WebCompanyFiles } from "../src/cloud/company-files.ts";
 import { GoodWillCardError } from "../src/cloud/good-will.ts";
@@ -121,8 +121,8 @@ function navTabs(root: Element): string[] {
 function selectedTab(root: Element): string | undefined {
 	return root.querySelector('.settings-nav [role="tab"][aria-selected="true"]')?.id.replace("settings-tab-", "");
 }
-const ACCOUNT_TABS = ["general", "leaderboard", "ai-subscriptions", "diagnostics"];
-const ALL_TABS = ["general", "company", "leaderboard", "ai-subscriptions", "company-connections", "diagnostics"];
+const ACCOUNT_TABS = ["general", "ai-subscriptions", "diagnostics"];
+const ALL_TABS = ["general", "company", "ai-subscriptions", "company-connections", "diagnostics"];
 
 /** Read-only folder data for the real browser embedded in Settings. */
 function storageFixture() {
@@ -439,12 +439,11 @@ describe("settings session lifecycle", () => {
 		await draw();
 		expect(navTabs(f.root)).toEqual(ACCOUNT_TABS);
 		expect(selectedTab(f.root)).toBe("general");
-		// A search never brings a company page back (inside a company, "agents" finds Company and Leaderboard too).
 		const search = f.root.querySelector<HTMLInputElement>('.settings-header input[aria-label="Search settings"]')!;
-		search.value = "ranking";
+		search.value = "connections";
 		search.dispatchEvent(new Event("input"));
-		expect(navTabs(f.root)).toEqual(["leaderboard"]);
-		expect(selectedTab(f.root)).toBe("leaderboard");
+		expect(navTabs(f.root)).toEqual(["ai-subscriptions"]);
+		expect(selectedTab(f.root)).toBe("ai-subscriptions");
 		click(f.root, ".settings-close");
 		location.hash = `#/c/${profileA.profileId}/chat/${session.sessionId}`;
 		await draw();
@@ -604,7 +603,7 @@ describe("settings session lifecycle", () => {
 		expect(f.root.querySelector(".settings-overlay")).not.toBeNull();
 		expect(document.activeElement).toBe(friends);
 	});
-	it("opens all eight tabs over the same conversation and restores the profile button", async () => {
+	it("lists the settings tabs over the same conversation and restores the profile button", async () => {
 		const f = await setup(),
 			composer = f.root.querySelector<HTMLTextAreaElement>("textarea")!;
 		composer.value = "Keep my conversation draft";
@@ -614,7 +613,6 @@ describe("settings session lifecycle", () => {
 		expect([...f.root.querySelectorAll('.settings-nav [role="tab"]')].map((tab) => tab.textContent)).toEqual([
 			"General",
 			"Company",
-			"Leaderboard",
 			"AI subscriptions",
 			"Company connections",
 			"Diagnostics",
@@ -791,60 +789,29 @@ describe("settings session lifecycle", () => {
 		open(f.root);
 		await draw();
 		const search = f.root.querySelector<HTMLInputElement>('.settings-header input[aria-label="Search settings"]')!;
-		// Company holds the good will counted on sales, Leaderboard ranks friends by them; General has neither.
+		search.value = "connections";
+		search.dispatchEvent(new Event("input"));
+		expect(navTabs(f.root)).toEqual(["ai-subscriptions", "company-connections"]);
+		expect(selectedTab(f.root)).toBe("ai-subscriptions");
 		search.value = "sales";
 		search.dispatchEvent(new Event("input"));
-		const shown = [...f.root.querySelectorAll<HTMLElement>('.settings-nav [role="tab"]')].filter(
-			(tab) => !tab.hidden,
-		);
-		expect(shown.map((tab) => tab.id)).toEqual(["settings-tab-company", "settings-tab-leaderboard"]);
-		expect(f.root.querySelector("#settings-tab-company")?.getAttribute("aria-selected")).toBe("true");
+		expect(navTabs(f.root)).toEqual(["company"]);
+		expect(selectedTab(f.root)).toBe("company");
 	});
-	it("reads the Leaderboard once its tab opens: busiest friends, then top earners", async () => {
+	it("keeps rankings out of settings and global search", async () => {
 		const f = await setup();
-		const person = (id: string, name: string, me: boolean, tasks: number, revenueOre: number) => ({
-			user_id: id,
-			display_name: name,
-			me,
-			last_seen_at: me ? null : timestamp,
-			companies: 1,
-			tasks,
-			last_week_tasks: 0,
-			revenue_ore: revenueOre,
-			main_profile_id: null,
-		});
-		vi.mocked(f.cloud.rpc).mockImplementation(async (name: string) => {
-			if (name === "qorpera_friends_leaderboard")
-				return {
-					since: "2026-11-02T00:00:00Z",
-					until: "2026-11-09T00:00:00Z",
-					week: 45,
-					hidden: false,
-					people: [person(userA.id, "Account A", true, 10, 500000), person(userB.id, "Account B", false, 20, 0)],
-					companies: [],
-				};
-			if (name === "qorpera_list_review_rules") return [];
-			throw new Error("Unexpected RPC");
-		});
-		const leaderboardCalls = () =>
-			vi.mocked(f.cloud.rpc).mock.calls.filter(([name]) => name === "qorpera_friends_leaderboard");
 		open(f.root);
 		await draw();
-		expect(leaderboardCalls()).toEqual([]);
-		click(f.root, "#settings-tab-leaderboard");
-		await draw();
-		expect(leaderboardCalls()).toEqual([["qorpera_friends_leaderboard", {}]]);
-		const content = f.root.querySelector<HTMLElement>("#settings-content")!;
-		expect(content.querySelector("h1")?.textContent).toBe("Leaderboard");
-		const rows = () => [...content.querySelectorAll(".leaderboard-row")].map((row) => row.textContent ?? "");
-		expect(rows()).toHaveLength(2);
-		expect(rows()[0]).toContain("Account B");
-		expect(content.querySelector(".leaderboard-row.is-me")?.textContent).toContain("Account A");
-		click(content, '[data-board="earning-friends"]');
-		expect(rows()[0]).toContain("Account A");
-		// The categories switch on the page; the board is read once.
-		expect(leaderboardCalls()).toHaveLength(1);
-		expect(content.querySelector('.leaderboard-visible [role="switch"]')?.getAttribute("aria-checked")).toBe("true");
+		const search = f.root.querySelector<HTMLInputElement>('.settings-header input[aria-label="Search settings"]')!;
+		for (const word of ["leaderboard", "ranking", "rangliste"]) {
+			search.value = word;
+			search.dispatchEvent(new Event("input"));
+			expect(navTabs(f.root)).toEqual([]);
+		}
+		for (const place of settingsPlaces(true)) {
+			expect(ALL_TABS).toContain(place.tab);
+			expect(`${place.label} ${place.words}`).not.toMatch(/leaderboard|ranking|rangliste/i);
+		}
 	});
 	it("finds AI subscriptions and Company connections by their English and Danish keywords", async () => {
 		const f = await setup();

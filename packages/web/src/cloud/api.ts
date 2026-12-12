@@ -111,7 +111,6 @@ import {
 } from "./room-drafts.ts";
 import { listScreensInUse, type ScreensInUse } from "./screens-in-use.ts";
 import { type CompanySidebar, parseCompanySidebar, type SidebarRequest } from "./sidebar.ts";
-import { type Leaderboard, markOnline, readLeaderboard, setLeaderboardHidden } from "./social.ts";
 import {
 	parseSurfaceRailLayoutRead,
 	type SurfaceRailLayout,
@@ -248,16 +247,8 @@ export class CloudApi {
 		await this.cloud.rpc("qorpera_remove_friend", { p_user_id: requiredUuid(userId, "Account id") });
 	}
 
-	markOnline(): Promise<void> {
-		return markOnline(this.cloud);
-	}
-
-	getFriendsLeaderboard(): Promise<Leaderboard> {
-		return readLeaderboard(this.cloud);
-	}
-
-	setLeaderboardHidden(hidden: boolean): Promise<void> {
-		return setLeaderboardHidden(this.cloud, hidden);
+	async markOnline(): Promise<void> {
+		await this.cloud.rpc("qorpera_mark_online", {});
 	}
 
 	listMemberPictures(userIds: readonly string[]): Promise<MemberPicture[]> {
