@@ -14,7 +14,8 @@ export interface SiteViewHost {
 	readonly handshakeTimeoutMs?: number;
 }
 
-export const SITE_DOOR_URL = "./site-door/";
+declare const __QORPERA_SITE_DOOR_URL__: string | undefined;
+export const SITE_DOOR_URL = typeof __QORPERA_SITE_DOOR_URL__ === "string" ? __QORPERA_SITE_DOOR_URL__ : "./site-door/";
 export const SITE_DOOR_READY = "qorpera-site-door-ready";
 export const SITE_DOOR_PASS = "qorpera-site-door";
 export const SITE_DOOR_SHOWN = "qorpera-site-door-shown";

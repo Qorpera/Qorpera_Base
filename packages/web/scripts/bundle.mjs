@@ -42,8 +42,20 @@ export function explainerAsset({ root, serve = false }) {
 	return { bytes, name, file: serve ? name : `build/${name}` };
 }
 
+export function siteDoorAssets({ root, serve = false }) {
+	const shell = "site-door/index.html";
+	const script = "site-door/door.js";
+	const template = readFileSync(join(root, "public", shell), "utf8");
+	const src = 'src="./door.js"';
+	if (template.split(src).length !== 2) throw new Error(`${shell} must contain ${src} exactly once`);
+	const version = (bytes) => serve ? "" : `?v=${createHash("sha256").update(bytes).digest("hex").slice(0, 12)}`;
+	const js = readFileSync(join(root, "public", script));
+	const html = template.replace(src, `src="./door.js${version(js)}"`);
+	return { url: `./site-door/${version(html)}`, shell, script, html };
+}
+
 /** esbuild options for the app (main.js, its chunks, app.css) and the head script. */
-export function bundleOptions({ root, outdir, serve = false, define }) {
+export function bundleOptions({ root, outdir, serve = false, define, siteDoor = siteDoorAssets({ root, serve }) }) {
 	// Production files carry a content hash so a browser can never keep a
 	// stale one across deploys; index.html is rewritten to point at them.
 	const entryNames = serve ? "[name]" : "build/[name]-[hash]";
@@ -93,6 +105,7 @@ export function bundleOptions({ root, outdir, serve = false, define }) {
 			logLevel: "info",
 			define: {
 				...define,
+				__QORPERA_SITE_DOOR_URL__: JSON.stringify(siteDoor.url),
 				__QORPERA_THREE_SRC__: JSON.stringify(threeAsset({ root, serve }).name),
 				__QORPERA_EXPLAINER_SRC__: JSON.stringify(explainerAsset({ root, serve }).name),
 			},
