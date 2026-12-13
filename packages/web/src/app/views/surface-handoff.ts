@@ -23,7 +23,7 @@ export class SurfaceHandoff {
 		{ type: "submit", class: "btn btn-small btn-primary", "data-act": "submit-handoff" },
 		t("Send handoff"),
 	);
-	readonly #error = h("div", { role: "alert", class: "mission-action-error", hidden: true });
+	readonly #error = h("div", { role: "alert", class: "surface-action-error", hidden: true });
 	readonly #form = h(
 		"form",
 		{ class: "surface-handoff-form", "aria-label": t("Handoff to another surface"), hidden: true },

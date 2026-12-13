@@ -5329,7 +5329,7 @@ export class SurfacesStore {
 		this.store.set({
 			error:
 				block === "mission"
-					? t("Approve this work in Mission Control.")
+					? t("Related changes are reviewed together in the Co-Founder chat.")
 					: t("Finish verification before approving this work."),
 		});
 		return true;
@@ -6016,6 +6016,13 @@ export class SurfacesStore {
 		if (this.state.workspaces[updated.surfaceId]) this.#applySession(updated, "open");
 		else this.store.set((state) => ({ notes: reconcileNotes(state.notes, [updated]) }));
 		return true;
+	}
+
+	openSessionReview(slug: string, sessionId: string): void {
+		const surface = surfaceBySlug(this.state, slug);
+		if (!surface) return;
+		if (this.isWorkbenchSurface(surface)) this.selectTrack(surface.id, sessionId);
+		else this.openDrawer(surface.id, sessionId);
 	}
 
 	openDrawer(surfaceId: string, sessionId: string, changeId?: string): void {

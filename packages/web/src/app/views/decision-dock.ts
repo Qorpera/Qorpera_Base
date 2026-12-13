@@ -16,7 +16,6 @@ import { agentFigure } from "../../ui/avatar.ts";
 import { h, personAvatar, replace } from "../../ui/dom.ts";
 import { renderInteractionCard } from "../../ui/interaction-card.ts";
 import type { MailAddressCalls } from "../../ui/mail-address.ts";
-import { canShipMission, missionPublishNotice } from "../../ui/mission-brief-card.ts";
 import { presentationLocale, t } from "../../ui/preferences.ts";
 import type { OpenQuestions } from "../open-questions.ts";
 import type { QuestionDockHost } from "./question-dock.ts";
@@ -217,7 +216,7 @@ export class DecisionDock {
 		this.#stopWatch = host.questions.watch();
 		this.#lifetime.signal.addEventListener("abort", unsubscribe, { once: true });
 		if (host.missions) {
-			const stopMissions = host.missions.store.subscribe(() => this.#draw());
+			const stopMissions = host.missions.watch(() => this.#draw());
 			this.#lifetime.signal.addEventListener("abort", stopMissions, { once: true });
 		}
 		if (host.surfaces) {
@@ -542,9 +541,10 @@ export class DecisionDock {
 	#drawSurfaceStrip(): number {
 		const surfaces = this.#host.surfaces;
 		const missions = this.#host.missions;
-		const writable = missions?.store.get().writable;
-		const readyMissions = (missions?.missions ?? []).filter(canShipMission);
-		if (!surfaces && readyMissions.length === 0) {
+		const access = missions?.store.get();
+		const writable = access?.writable;
+		const approvals = missions?.approvals ?? [];
+		if (!surfaces && !approvals.length) {
 			if (this.#surfaceKey) replace(this.#surfaceStrip);
 			this.#surfaceStrip.hidden = true;
 			this.#surfaceKey = "";
@@ -553,14 +553,13 @@ export class DecisionDock {
 		const items: Array<{
 			readonly key: string;
 			readonly surfaceTitle: string;
-			readonly surfaceSlug: string;
-			readonly surfaceId: string;
+			readonly surfaceSlug?: string;
 			readonly title: string;
-			readonly kind: "question" | "exploration" | "ready" | "mission";
+			readonly kind: "question" | "exploration" | "ready" | "linked";
 			readonly sessionId?: string;
 			readonly explorationId?: string;
-			readonly missionId?: string;
-			readonly reviewToken?: string;
+			readonly related?: readonly { title: string; slug: string; sessionId: string }[];
+			readonly approve?: () => void;
 			readonly review?: SurfaceSession;
 			readonly busy?: boolean;
 			readonly error?: string;
@@ -568,43 +567,59 @@ export class DecisionDock {
 			readonly publishNotice?: string | null;
 			readonly options?: readonly string[];
 		}> = [];
-		for (const mission of readyMissions) {
-			const surfaceNames = [...new Set(mission.tasks.map((task) => task.surfaceTitle))].join(" + ");
+		for (const { mission, busy, error } of approvals) {
+			const reviewToken = mission.reviewToken;
+			if (!reviewToken || !missions) continue;
+			const changes = mission.tasks.filter((task) => task.status === "ready" && task.openChangeCount > 0);
+			const publishing = new Set(
+				changes.filter((change) => change.autoPublish).map((change) => change.surfaceTitle),
+			);
+			const related = changes.map((change) => ({
+				title: changes.some((other) => other.id !== change.id && other.surfaceTitle === change.surfaceTitle)
+					? `${change.surfaceTitle} · ${change.title}`
+					: change.surfaceTitle,
+				slug: change.surfaceSlug,
+				sessionId: change.surfaceSessionId!,
+			}));
+			const issue = mission.shipError
+				? mission.tasks.some((task) => task.status === "completed")
+					? t("Some changes were applied. Review the remaining changes before trying again.")
+					: t("These changes could not be applied. Review them and try again.")
+				: undefined;
 			items.push({
 				key: JSON.stringify([
-					"mission",
+					"linked",
 					mission.id,
 					mission.updatedAt,
-					mission.reviewToken,
-					writable,
-					missions?.entry(mission.id)?.busy,
-					missions?.entry(mission.id)?.error,
-					mission.shipError,
+					reviewToken,
+					related,
+					busy,
+					error,
+					issue,
+					access?.stale,
 				]),
-				busy: missions?.entry(mission.id)?.busy,
-				error: missions?.entry(mission.id)?.error ?? mission.shipError ?? undefined,
-				surfaceTitle: surfaceNames || t("Mission Control"),
-				surfaceSlug: mission.tasks[0]?.surfaceSlug ?? "",
-				surfaceId: mission.id,
+				busy: busy || access?.stale,
+				error: access?.stale ? t("Checking for the latest changes…") : (error ?? issue),
+				surfaceTitle: related.map((change) => change.title).join(" · "),
+				related,
 				title: mission.title,
-				kind: "mission",
-				missionId: mission.id,
-				reviewToken: mission.reviewToken ?? undefined,
+				kind: "linked",
+				approve: () => void missions.ship(mission.id, reviewToken),
 				questionText: mission.goal,
-				publishNotice: missionPublishNotice(mission),
+				publishNotice: publishing.size
+					? t("Approval also publishes changes on {surfaces}.", { surfaces: [...publishing].join(", ") })
+					: null,
 			});
 		}
 		for (const workspace of Object.values(surfaces?.state.workspaces ?? {})) {
 			const surfaceTitle = workspace.surface.title;
 			const surfaceSlug = workspace.surface.slug;
-			const surfaceId = workspace.surface.id;
 			for (const session of workspace.activeSessions) {
 				if (session.state === "needs_input" && session.question) {
 					items.push({
 						key: `q:${session.id}:${session.updatedAt}`,
 						surfaceTitle,
 						surfaceSlug,
-						surfaceId,
 						title: session.title,
 						kind: "question",
 						sessionId: session.id,
@@ -624,7 +639,6 @@ export class DecisionDock {
 						key: `e:${exploration.id}:${readyCount}`,
 						surfaceTitle,
 						surfaceSlug,
-						surfaceId,
 						title: exploration.title,
 						kind: "exploration",
 						explorationId: exploration.id,
@@ -664,7 +678,6 @@ export class DecisionDock {
 								: session,
 						surfaceTitle,
 						surfaceSlug,
-						surfaceId,
 						title: session.title,
 						kind: "ready",
 						sessionId: session.id,
@@ -672,7 +685,7 @@ export class DecisionDock {
 				}
 			}
 		}
-		const limited = items.slice(0, 6);
+		const limited = items.slice(0, approvals.length + 6);
 		const nextKey = `${presentationLocale()}|${writable}|${items.length}|${limited.map((item) => item.key).join(",")}`;
 		this.#surfaceStrip.hidden = limited.length === 0;
 		if (nextKey === this.#surfaceKey) return limited.length;
@@ -688,18 +701,36 @@ export class DecisionDock {
 				{ class: "decision-surface-head" },
 				h("span", null, t("Surface updates ready ({count})", { count: String(items.length) })),
 			),
-			...limited.map((item) =>
+			...limited.map(({ surfaceSlug, ...item }) =>
 				h(
 					"div",
-					{ class: `decision-surface-item is-${item.kind}`, "data-surface-decision": item.key },
+					{ class: `decision-surface-item is-${item.kind}` },
 					h(
 						"div",
 						{ class: "decision-surface-copy" },
-						h("span", { class: "decision-surface-surface" }, item.surfaceTitle),
+						item.related && this.#host.openSurface
+							? h(
+									"div",
+									{ class: "decision-surface-links" },
+									item.related.map((change) =>
+										h(
+											"button",
+											{
+												type: "button",
+												class: "decision-surface-link",
+												"data-act": "surface-open",
+												"aria-label": t("Review {surface}", { surface: change.title }),
+												onclick: () => this.#host.openSurface?.(change.slug, change.sessionId),
+											},
+											change.title,
+										),
+									),
+								)
+							: h("span", { class: "decision-surface-surface" }, item.surfaceTitle),
 						h("strong", { class: "decision-surface-title" }, item.title),
 						item.questionText ? h("p", { class: "decision-surface-question" }, item.questionText) : null,
 						item.publishNotice ? h("strong", { class: "decision-surface-title" }, item.publishNotice) : null,
-						item.error ? h("p", { class: "mission-action-error", role: "alert" }, item.error) : null,
+						item.error ? h("p", { class: "surface-action-error", role: "alert" }, item.error) : null,
 					),
 					h(
 						"div",
@@ -722,20 +753,20 @@ export class DecisionDock {
 									),
 								)
 							: []),
-						item.kind === "mission" && item.missionId && item.reviewToken && missions && writable
+						item.approve && writable
 							? h(
 									"button",
 									{
 										type: "button",
 										class: "btn btn-small btn-primary",
-										"data-act": "mission-ship",
+										"data-act": "approve-linked-changes",
 										disabled: item.busy === true,
-										onclick: () => void missions.ship(item.missionId!, item.reviewToken!),
+										onclick: item.approve,
 									},
-									t("Approve & Ship Mission"),
+									item.publishNotice ? t("Approve and publish") : t("Approve changes"),
 								)
 							: null,
-						item.kind === "exploration" && surfaces && item.explorationId
+						item.kind === "exploration" && surfaces && item.explorationId && surfaceSlug
 							? h(
 									"button",
 									{
@@ -744,7 +775,7 @@ export class DecisionDock {
 										"data-act": "surface-compare",
 										onclick: () => {
 											surfaces.compareExploration(item.explorationId!);
-											this.#host.openSurface?.(item.surfaceSlug);
+											this.#host.openSurface?.(surfaceSlug);
 										},
 									},
 									t("Compare"),
@@ -763,29 +794,18 @@ export class DecisionDock {
 									t("Approve"),
 								)
 							: null,
-						item.kind === "mission" && this.#host.openMissions
+						this.#host.openSurface && surfaceSlug
 							? h(
 									"button",
 									{
 										type: "button",
 										class: "btn btn-small",
-										"data-act": "mission-open",
-										onclick: this.#host.openMissions,
+										"data-act": "surface-open",
+										onclick: () => this.#host.openSurface?.(surfaceSlug, item.sessionId),
 									},
-									t("Mission Control"),
+									t("Open"),
 								)
-							: this.#host.openSurface && item.surfaceSlug
-								? h(
-										"button",
-										{
-											type: "button",
-											class: "btn btn-small",
-											"data-act": "surface-open",
-											onclick: () => this.#host.openSurface?.(item.surfaceSlug, item.sessionId),
-										},
-										t("Open"),
-									)
-								: null,
+							: null,
 					),
 				),
 			),

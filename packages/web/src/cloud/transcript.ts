@@ -508,11 +508,15 @@ function messageFromEntry(entry: Entry, event: HostedSessionEvent, legacy: boole
 			return undefined;
 		const phase = entry.delivery.phase;
 		const runId = event.execution.id;
+		const words = text.replace(/[ \t]?\[mission:\s*([a-f0-9-]{36})\s*\]/gi, (tag, id: string) =>
+			UUID.test(id) ? "" : tag,
+		);
+		if (words !== text && !words.trim() && !attachments.length) return undefined;
 		return {
 			kind: "agent",
 			id: event.eventId,
 			sequence: event.sequence,
-			text,
+			text: words === text ? text : words.trim(),
 			attachmentCount: attachments.length,
 			...(attachments.length ? { attachments } : {}),
 			phase,

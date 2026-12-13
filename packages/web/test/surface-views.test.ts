@@ -813,6 +813,33 @@ describe("the surface page", () => {
 		store.dispose();
 	});
 
+	it("routes linked changes to the Co-Founder conversation and prevents a partial approval", async () => {
+		const client = fakeClient({
+			getSurfaceWorkspace: vi.fn(async () => workspace([session(["staged"], { approvalBlock: "mission" })])),
+		});
+		const store = storeWith(client);
+		await store.load();
+		const view = new SurfaceView({ store, mount: () => undefined, openMigration: () => undefined }, "website");
+		document.body.append(view.el);
+		try {
+			await flush();
+			store.openSessionReview("website", SESSION);
+			view.update();
+			const drawer = view.el.querySelector(".surface-drawer")!;
+			expect(drawer.querySelector(`a[data-href="#/c/${store.companyId}"]`)?.textContent).toBe(
+				"Open Co-Founder chat",
+			);
+			expect(drawer.querySelector('[data-act="approve-all"], [data-href$="/missions"]')).toBeNull();
+			const blocked = store.approveAll(SESSION);
+			expect(store.state.error).toContain("Co-Founder chat");
+			expect(await blocked).toBe(false);
+			expect(client.approveSessionAll).not.toHaveBeenCalled();
+		} finally {
+			view.dispose();
+			store.dispose();
+		}
+	});
+
 	it("holds a session's Approve and Discard until it stops working, arms one at a time, and approves it all on the second press", async () => {
 		const approved = deferred<SurfaceSession>();
 		const approveSessionAll = vi.fn(() => approved.promise);

@@ -1967,7 +1967,7 @@ describe("AppWorkbenchView", () => {
 		store.dispose();
 	});
 
-	it("keeps mission approvals out of track actions and exposes handoffs only to writers", async () => {
+	it("opens the related app change from chat, keeps approval together and exposes handoffs only to writers", async () => {
 		const webApp = appSummary();
 		const destination = summary({ id: HOSTED_SITE, title: "Brand", slug: "brand" });
 		const mission = session(["staged"], { id: SESSION, surfaceId: webApp.id, approvalBlock: "mission" });
@@ -1982,12 +1982,15 @@ describe("AppWorkbenchView", () => {
 		});
 		const store = storeWith(client);
 		await store.load();
+		store.openSessionReview(webApp.slug, SESSION);
 		let canWrite = true;
 		const view = await mountApp(store, { canWrite: () => canWrite });
 		expect(view.el.querySelector('[data-act="toggle-combine-track"]')).toBeNull();
-		await openSession(view, SESSION);
+		expect(store.selectedTrackOf(webApp.id)).toBe(SESSION);
+		expect(store.state.drawer).toBeUndefined();
 		expect(view.el.querySelector('[data-act="approve-session"]')).toBeNull();
-		expect(q(view, 'a[data-href$="/missions"]').textContent).toBe("Review in Mission Control");
+		expect(view.el.querySelector('a[data-href$="/missions"]')).toBeNull();
+		expect(q(view, `a[data-href="#/c/${store.companyId}"]`).textContent).toBe("Open Co-Founder chat");
 		press(view, '[data-act="toggle-handoff"]');
 		expect(q<HTMLSelectElement>(view, ".surface-handoff-target").value).toBe("brand");
 		canWrite = false;

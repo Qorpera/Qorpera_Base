@@ -998,9 +998,11 @@ describe("the website site panel", () => {
 			sessions: [{ ...layer(HERO, "Hero", HERO_CHANGE), approvalBlock: "mission" }],
 			shown: { autoPublish: true },
 		});
-		expect(panel().querySelector('[data-key="open-missions"]')?.getAttribute("data-href")).toBe(
-			`#/c/${store.companyId}/missions`,
+		expect(panel().querySelector('[data-key="open-cofounder"]')?.getAttribute("data-href")).toBe(
+			`#/c/${store.companyId}`,
 		);
+		expect(panel().textContent).not.toContain("Mission");
+		expect(panel().textContent).toContain("reviewed together");
 		expect(panel().querySelector('[data-key="publish"]')).toBeNull();
 		expect(await store.publishLayers(SURFACE)).toBe(false);
 		expect(await store.approveAll(HERO)).toBe(false);
