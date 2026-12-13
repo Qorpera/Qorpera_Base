@@ -622,6 +622,7 @@
 - The "Ready to go live" card in a thread keeps its three buttons on one row (seen live 15 Nov 2026 in a window of about 1000 px: beside the rail the card is as narrow as on a phone, and "Not yet" fell to a row of its own). The buttons now tighten by the width of their own row, not by the window's, and in a thread they always say the same short words: "Put it live" for a project's first version too (What's new's page still names the first version), and no other words while a press is on its way (the pressed button is marked busy and all three are off), so the row never changes width.
 - Website setup keeps the current host and repository together when a connection fails. Completed, edit-free conversations move to history on a successful switch. The guide supports a repository subfolder and offers GitHub setup from the domain field. The website header now keeps navigation, viewport and zoom above the page, with a compact company sidebar that preserves other pages’ settings.
 - Live now shows externally hosted websites in the canvas. Preview starts on the same page and switches to the selected layers. The sidebar toggle stays in the same place when the website sidebar changes size or hides.
+- Website refreshes its preview frame and script together after a release so a cached viewer can’t leave the globe in place of the site’s favicon.
 
 ### Added
 

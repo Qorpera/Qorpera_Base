@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
 import { build } from "esbuild";
-import { bundleLayout, bundleOptions, rewriteIndex, VENDORED_SCRIPTS } from "./bundle.mjs";
+import { bundleLayout, bundleOptions, rewriteIndex, siteDoorAssets, VENDORED_SCRIPTS } from "./bundle.mjs";
 import { prepareDeployment } from "./deployment.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -26,7 +27,7 @@ async function bundle(plugins = []) {
 		{ root, outdir },
 	);
 	const text = Object.fromEntries(
-		[...appResult.outputFiles, ...themeResult.outputFiles].map((file) => [file.path.slice(outdir.length + 1), file.text]),
+		[...appResult.outputFiles, ...themeResult.outputFiles].map((file) => [file.path.slice(outdir.length + 1).split(sep).join("/"), file.text]),
 	);
 	return { layout, text };
 }
@@ -232,6 +233,20 @@ test("index.html points at the hashed files and preloads what main.js imports", 
 	assert.ok(html.indexOf("light-field.js") < html.indexOf("avatar-appearance.js"));
 	assert.throws(() => rewriteIndex(template.replace('src="./main.js"', ""), layout, versions, api), /main\.js/);
 	assert.throws(() => rewriteIndex(template, layout, { ...versions, [VENDORED_SCRIPTS[2]]: undefined }, api), /avatar-appearance\.js/);
+});
+
+test("the app requests the current site door and the door requests the current preview script", async () => {
+	const { layout, text } = await built;
+	const { shell, script, url, html } = siteDoorAssets({ root });
+	const version = (bytes) => createHash("sha256").update(bytes).digest("hex").slice(0, 12);
+	const js = readFileSync(join(root, "public", script));
+	const template = readFileSync(join(root, "public", shell), "utf8");
+	assert.equal(html, template.replace("./door.js", `./door.js?v=${version(js)}`));
+	assert.equal(url, `./site-door/?v=${version(html)}`);
+	assert.ok(layout.files.some((file) => file.endsWith(".js") && text[file].includes(url)));
+	const dev = siteDoorAssets({ root, serve: true });
+	assert.equal(dev.url, "./site-door/");
+	assert.equal(dev.html, template);
 });
 
 test("the deployment manifest checksums every script and stylesheet the build made", async () => {
