@@ -9,6 +9,7 @@ import type {
 } from "@qorpera/contracts";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { layerProposals, shownSessionIds, surfaceLayers } from "../src/app/surfaces-store.ts";
+import { SITE_DOOR_READY, SITE_DOOR_SHOWN } from "../src/app/views/site-view.ts";
 import { SurfaceDoorStage } from "../src/app/views/surface-door.ts";
 import { SITE_PANEL_ARM_MS, siteDomainRecords } from "../src/app/views/surface-site-panel.ts";
 import { SurfaceView } from "../src/app/views/surface-view.ts";
@@ -122,6 +123,7 @@ interface Setup {
 	readonly explorations?: SurfaceExplorationSet[];
 	readonly canWrite?: () => boolean;
 	readonly shownPreview?: () => string | undefined;
+	readonly realDoor?: boolean;
 	readonly website?: () => SurfaceWebsitePreview;
 	readonly shown?: Partial<SurfaceSummary>;
 	readonly failFirstPass?: boolean;
@@ -140,15 +142,17 @@ async function sitePanel(setup: Setup = {}) {
 		...(setup.website ? { website: setup.website() } : {}),
 	});
 	let previewState = preview([]);
-	vi.spyOn(SurfaceDoorStage.prototype, "hasShown", "get").mockReturnValue(true);
-	vi.spyOn(SurfaceDoorStage.prototype, "lastMetric", "get").mockImplementation(() => ({
-		previewId: (setup.shownPreview ? setup.shownPreview() : previewState.primary.previewId) ?? "",
-		path: "/",
-		mode: "door",
-		elapsedMs: 1,
-		preservedState: false,
-		fallback: false,
-	}));
+	if (!setup.realDoor) {
+		vi.spyOn(SurfaceDoorStage.prototype, "hasShown", "get").mockReturnValue(true);
+		vi.spyOn(SurfaceDoorStage.prototype, "lastMetric", "get").mockImplementation(() => ({
+			previewId: (setup.shownPreview ? setup.shownPreview() : previewState.primary.previewId) ?? "",
+			path: "/",
+			mode: "door",
+			elapsedMs: 1,
+			preservedState: false,
+			fallback: false,
+		}));
+	}
 	let sessions: SurfaceSession[] = setup.sessions ?? [
 		layer(HERO, "New hero headline", HERO_CHANGE),
 		layer(SUMMIT, "Summit plan stands out", SUMMIT_CHANGE),
@@ -701,6 +705,128 @@ describe("reviewing website proposals", () => {
 		expect(client.setPreviewSelection).not.toHaveBeenCalled();
 		expect(client.mintPreviewPass).not.toHaveBeenCalled();
 		expect(client.getSurfaceWorkspace).not.toHaveBeenCalled();
+		done();
+	});
+
+	it("waits for the website workspace before saving a selection", async () => {
+		const client = fakeClient({
+			getSurfaceWorkspace: vi.fn(async () => workspace([layer(HERO, "Homepage", HERO_CHANGE)])),
+			setPreviewSelection: vi.fn(async () => readyPreview([HERO_CHANGE])),
+		});
+		const store = storeWith(client);
+		await store.load();
+		store.useLayers(SURFACE, true);
+		expect(client.setPreviewSelection).not.toHaveBeenCalled();
+		await store.openSurface("website");
+		expect(client.setPreviewSelection).toHaveBeenCalledExactlyOnceWith(SURFACE, {
+			toggledChangeIds: [HERO_CHANGE],
+			explorationSessionId: null,
+		});
+		store.dispose();
+	});
+
+	it("keeps a displayed document while a chat refresh rechecks this tab's selection", async () => {
+		const hero = layer(HERO, "Homepage", HERO_CHANGE);
+		const pricing = layer(SUMMIT, "Pricing", SUMMIT_CHANGE);
+		const { store, client, panel, view, press, settle, done, current } = await sitePanel({
+			shown: externalWebsite,
+			website: websitePreview,
+			sessions: [hero, pricing],
+			realDoor: true,
+		});
+		await press(`layer:${SUMMIT}`);
+		const frame = view.el.querySelector<HTMLIFrameElement>("iframe.surface-frame")!;
+		const sent = vi.spyOn(frame.contentWindow!, "postMessage").mockImplementation(() => {});
+		for (const type of [SITE_DOOR_READY, SITE_DOOR_SHOWN]) {
+			const event = new MessageEvent("message", { data: { type }, origin: location.origin });
+			Object.defineProperty(event, "source", { value: frame.contentWindow });
+			window.dispatchEvent(event);
+		}
+		await settle();
+		expect(frame.classList.contains("is-shown")).toBe(true);
+		const page = frame.contentWindow;
+		const titles = () => [...panel().querySelectorAll(".surface-site-layer-open")].map((row) => row.textContent);
+		const original = titles();
+		const confirmed = store.workspace(SURFACE)!.previewState;
+		const sync = vi.mocked(client.setPreviewSelection).mockClear();
+		vi.mocked(client.mintPreviewPass!).mockClear();
+		sent.mockClear();
+		for (const open of [true, false]) {
+			await press(`open:${SUMMIT}`);
+			expect(client.setSessionChatOpen).toHaveBeenLastCalledWith(SUMMIT, open);
+			const updated = { ...pricing, hasActiveChat: open, updatedAt: "2026-12-13T04:30:00Z" };
+			vi.mocked(client.getSurfaceWorkspace).mockResolvedValueOnce(
+				workspace([updated, hero], {
+					surface: current(),
+					previewState: { ...readyPreview([]), website: websitePreview() },
+				}),
+			);
+			const pending = deferred<SurfacePreviewCompositionState>();
+			sync.mockReturnValueOnce(pending.promise);
+			store.onRealtimeHint("surfaces");
+			await vi.waitFor(() => expect(store.isPreviewSyncing(SURFACE)).toBe(true));
+			await settle();
+			expect(store.session(SUMMIT)?.hasActiveChat).toBe(open);
+			expect(titles()).toEqual(original);
+			expect(view.el.querySelector("iframe.surface-frame.is-shown")).toBe(frame);
+			expect(store.layerPreviewReady(SURFACE)).toBe(false);
+			expect(await store.publishLayers(SURFACE)).toBe(false);
+			expect(sync).toHaveBeenLastCalledWith(SURFACE, {
+				toggledChangeIds: [HERO_CHANGE],
+				explorationSessionId: null,
+			});
+			pending.resolve({ ...confirmed, primary: { ...confirmed.primary, memberPass: "C".repeat(43) } });
+			await settle();
+			expect(store.layerPreviewReady(SURFACE)).toBe(true);
+			expect(view.el.querySelector("iframe.surface-frame.is-shown")).toBe(frame);
+			expect(frame.contentWindow).toBe(page);
+			expect(client.mintPreviewPass).not.toHaveBeenCalled();
+			expect(sent).not.toHaveBeenCalled();
+		}
+		const changed = { ...hero, changes: [{ ...hero.changes[0]!, headSha: "d".repeat(40) }] };
+		vi.mocked(client.getSurfaceWorkspace).mockResolvedValueOnce(
+			workspace([changed, pricing], { surface: current(), previewState: confirmed }),
+		);
+		const replacement = deferred<SurfacePreviewCompositionState>();
+		sync.mockReturnValueOnce(replacement.promise);
+		await store.refreshWorkspace(SURFACE);
+		await settle();
+		expect(store.isPreviewSyncing(SURFACE)).toBe(true);
+		expect(frame.isConnected).toBe(false);
+		expect(store.layerPreviewReady(SURFACE)).toBe(false);
+		replacement.resolve({ ...readyPreview([HERO_CHANGE], "replacement"), website: websitePreview() });
+		await settle();
+		expect(view.el.querySelector("iframe.surface-frame")).not.toBe(frame);
+		done();
+	});
+
+	it("defers a hidden website's realtime refresh until the tab becomes visible", async () => {
+		const { client, press, done, current, store, settle } = await sitePanel({
+			shown: externalWebsite,
+			website: websitePreview,
+			sessions: [layer(HERO, "Homepage", HERO_CHANGE)],
+		});
+		await press(`layer:${HERO}`);
+		const read = vi.mocked(client.getSurfaceWorkspace).mockClear();
+		const save = vi.mocked(client.setPreviewSelection).mockClear();
+		read.mockResolvedValueOnce(
+			workspace([layer(HERO, "Homepage", HERO_CHANGE)], {
+				surface: current(),
+				previewState: { ...readyPreview([HERO_CHANGE]), website: websitePreview() },
+			}),
+		);
+		const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+		vi.useFakeTimers();
+		store.onRealtimeHint("surfaces");
+		await vi.advanceTimersByTimeAsync(200);
+		vi.useRealTimers();
+		expect(read).not.toHaveBeenCalled();
+		expect(save).not.toHaveBeenCalled();
+		visibility.mockReturnValue("visible");
+		document.dispatchEvent(new Event("visibilitychange"));
+		await settle();
+		expect(read).toHaveBeenCalledOnce();
+		expect(save).toHaveBeenCalledExactlyOnceWith(SURFACE, { toggledChangeIds: [], explorationSessionId: null });
 		done();
 	});
 

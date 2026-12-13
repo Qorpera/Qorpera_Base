@@ -1287,6 +1287,13 @@ export class SurfaceView {
 					? (explorations.find((item) => item.id === state.compareTargetId) ?? explorations[0])
 					: undefined;
 			const remoteCompare = Boolean(!directApply && !reportMode && targetExploration && preview && workspace);
+			const keepShownPreview =
+				state.mode === "preview" &&
+				this.#framesMode === "primary" &&
+				this.#primaryDoor.hasShown &&
+				store.isPreviewSyncing(surface.id) &&
+				this.#isLayered(surface) &&
+				store.previewMatchesLayers(surface.id, this.#primaryDoor.lastMetric?.previewId);
 			const showPrimary =
 				!directApply &&
 				!reportMode &&
@@ -1343,12 +1350,12 @@ export class SurfaceView {
 					this.#attachedReport.activate();
 				}
 				this.#attachedReport.update();
-			} else if (remoteCompare || showPrimary) {
+			} else if (remoteCompare || showPrimary || keepShownPreview) {
 				this.#disposeAttachedReport();
 				this.#reportSlot.hidden = true;
 				if (surface.archetype === "live_build") this.#disposeMount();
 				this.#hideLoading(this.#frames);
-				this.#drawFrames(surface);
+				if (!keepShownPreview) this.#drawFrames(surface);
 				const identityTokens = store.companyIdentityTokens();
 				this.#primaryDoor.setIdentityTokens(identityTokens);
 				for (const entry of this.#compareDoors.values()) entry.stage.setIdentityTokens(identityTokens);
@@ -1718,7 +1725,7 @@ export class SurfaceView {
 		if (selected && syncing) return;
 		if (selected && primary.status !== "live_baseline") {
 			if (primary.status === "failed" && primary.kept) {
-				if (store.keptPreviewMatchesLayers(surface.id)) return primary;
+				if (store.previewMatchesLayers(surface.id, primary.kept.previewId)) return primary;
 			} else if (primary.status !== "ready" || store.layerFrameReady(surface.id)) return primary;
 		}
 		if (!website) return;

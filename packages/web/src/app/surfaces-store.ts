@@ -2124,6 +2124,7 @@ export class SurfacesStore {
 	#suspended = false;
 	#visitAbort = new AbortController();
 	#pendingHintFiles = false;
+	#hiddenWebsiteHint: string | undefined;
 	#undoSeq = 0;
 	#noteSeq = 0;
 	#localSeq = 0;
@@ -2193,6 +2194,11 @@ export class SurfacesStore {
 				() => {
 					if (this.#options.signal.aborted || this.#suspended) return;
 					this.#syncPolling();
+					if (document.visibilityState !== "hidden" && this.#hiddenWebsiteHint) {
+						const surfaceId = this.#hiddenWebsiteHint;
+						this.#hiddenWebsiteHint = undefined;
+						if (surfaceId === this.#activeSurfaceId) void this.refreshWorkspace(surfaceId);
+					}
 					if (
 						document.visibilityState !== "hidden" &&
 						this.state.source === "cloud" &&
@@ -2446,6 +2452,7 @@ export class SurfacesStore {
 	suspend(): void {
 		if (this.#options.signal.aborted || this.#suspended) return;
 		this.#suspended = true;
+		this.#hiddenWebsiteHint = undefined;
 		this.#visitAbort.abort();
 		if (this.state.source === "loading") this.#loaded = undefined;
 		this.#activeSurfaceId = undefined;
@@ -4179,7 +4186,18 @@ export class SurfacesStore {
 					const hasCrew = workspace.activeSessions.length > 0 || openExplorations(workspace).length > 0;
 					if (!activePoll && !hasCrew) continue;
 					refreshed.add(workspace.surface.id);
-					void this.refreshWorkspace(workspace.surface.id, 0, { background: !foreground });
+					if (
+						workspace.surface.id === this.#activeSurfaceId &&
+						this.state.layered[workspace.surface.id] &&
+						typeof document !== "undefined" &&
+						document.visibilityState === "hidden" &&
+						!this.#workspaceNeedsPoll(workspace) &&
+						!this.isSurfaceUpdating(workspace.surface.id)
+					) {
+						this.#hiddenWebsiteHint = workspace.surface.id;
+					} else {
+						void this.refreshWorkspace(workspace.surface.id, 0, { background: !foreground });
+					}
 					if (reloadFiles && activePoll) void this.refreshCloudFiles(workspace.surface);
 				}
 				if (reloadFiles) {
@@ -6641,6 +6659,8 @@ export class SurfacesStore {
 		const surface = workspace?.surface;
 		const website = (response ?? workspace?.previewState)?.website;
 		const surfaceStamp = JSON.stringify([
+			surfaceId,
+			surface?.siteSlug,
 			surface?.liveHeadSha,
 			surface?.unpublishedChangeCount,
 			surface?.repositoryKey,
@@ -7153,7 +7173,7 @@ export class SurfacesStore {
 			this.openLayerProposal(surfaceId, `exploration:${drawer.explorationId}`);
 			return;
 		}
-		void this.#syncPreview(surfaceId);
+		if (this.workspace(surfaceId)) void this.#syncPreview(surfaceId);
 	}
 
 	tryLayerVersion(surfaceId: string, proposalId?: string, versionId?: string): void {
@@ -7170,11 +7190,10 @@ export class SurfacesStore {
 		if (state.layerTrial?.versionId !== versionId) void this.#syncPreview(surfaceId);
 	}
 
-	keptPreviewMatchesLayers(surfaceId: string): boolean {
-		const kept = this.workspace(surfaceId)?.previewState.primary.kept;
+	previewMatchesLayers(surfaceId: string, previewId: string | undefined): boolean {
 		return (
-			!!kept &&
-			this.#previewIdSelectionKey.get(kept.previewId) === this.#previewSelectionInfo(surfaceId).selectionKey
+			!!previewId &&
+			this.#previewIdSelectionKey.get(previewId) === this.#previewSelectionInfo(surfaceId).selectionKey
 		);
 	}
 
