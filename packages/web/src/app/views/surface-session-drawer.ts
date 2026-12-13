@@ -21,6 +21,7 @@ import {
 	isOpenChange,
 	isOpenVariant,
 	isRunningSession,
+	isVerifyingSession,
 	layerProposals,
 	openExplorations,
 	optionGroupId,
@@ -36,7 +37,6 @@ import {
 import { SurfaceComposerImages } from "./surface-composer-images.ts";
 import { CrewFigures } from "./surface-crew.ts";
 import { decorateSurfaceFigures } from "./surface-figure-row.ts";
-import { SurfaceHandoff } from "./surface-handoff.ts";
 import { openPublishSheet } from "./surface-publish-sheet.ts";
 import { isActionChange } from "./surface-rail.ts";
 import {
@@ -316,6 +316,7 @@ function lastStagedNotes(session: SurfaceSession): ReadonlyMap<string, string> {
 
 export function sessionMark(session: SurfaceSession): { readonly mark: string; readonly label: string } {
 	if (session.state === "failed") return { mark: "is-failed", label: t("Failed") };
+	if (isVerifyingSession(session)) return { mark: "is-running", label: t("Verifying") };
 	if (session.state === "needs_input" || session.question) return { mark: "is-asking", label: t("Needs you") };
 	if (isRunningSession(session)) return { mark: "is-running", label: "" };
 	if (hasConflictedChange(session)) return { mark: "is-failed", label: t("Needs a fix") };
@@ -336,7 +337,7 @@ function failedSessionDetail(session: SurfaceSession): string {
 
 function rankSessions(sessions: readonly SurfaceSession[]): SurfaceSession[] {
 	const score = (session: SurfaceSession): number =>
-		session.state === "needs_input"
+		session.state === "needs_input" && !isVerifyingSession(session)
 			? 0
 			: session.state === "failed"
 				? 1
@@ -386,7 +387,6 @@ export class SurfaceSessionDrawer {
 	readonly #head = h("div", { class: "surface-drawer-head" });
 	readonly #body = h("div", { class: "surface-drawer-body" });
 	readonly #tail = h("div", { class: "surface-drawer-tail", hidden: true });
-	readonly #handoff = new SurfaceHandoff();
 	readonly #detailItems = h("div", { class: "surface-site-detail-items" });
 	readonly #details = h(
 		"details",
@@ -1209,10 +1209,6 @@ export class SurfaceSessionDrawer {
 		const overviewOpen = Boolean(
 			!focusedExploration && !focusedSession && targetSurface && store.isPreviewPanelOpen(targetSurface.id),
 		);
-		this.#handoff.update(store, focusedSession, this.#canWrite());
-		const handoffParent = layered ? this.#details : this.#scroll;
-		if (this.#handoff.el.hidden) this.#handoff.el.remove();
-		else if (this.#handoff.el.parentNode !== handoffParent) handoffParent.append(this.#handoff.el);
 		if (!layered || !focusedSession) this.#details.remove();
 		const open = Boolean(focusedExploration || focusedSession) || overviewOpen;
 		this.el.classList.toggle("is-open", open);
@@ -1617,7 +1613,6 @@ export class SurfaceSessionDrawer {
 		const deps: readonly unknown[] = [
 			"focused",
 			state.layered[session.surfaceId],
-			this.#handoff.el.hidden,
 			this.#canWrite(),
 			session,
 			resolvedSurface,
@@ -1691,6 +1686,7 @@ export class SurfaceSessionDrawer {
 			session.id,
 			session.state,
 			session.approvalBlock,
+			session.openChangeCount,
 			session.changes,
 			[...lastStagedNotes(session).keys()].join(" "),
 			session.state === "failed" ? session.messages[session.messages.length - 1]?.text : undefined,
@@ -1714,7 +1710,7 @@ export class SurfaceSessionDrawer {
 			this.#focusedTailDeps = tailDeps;
 			this.#setTail(this.#content(session, resolvedSurface, look, ownedNotes));
 		}
-		if (layered && (this.#detailItems.childElementCount || !this.#handoff.el.hidden)) {
+		if (layered && this.#detailItems.childElementCount) {
 			if (!this.#details.parentNode) this.#scroll.append(this.#details);
 		} else this.#details.remove();
 		this.#reconcileThread(session, notes, resolvedSurface, look);
@@ -1859,9 +1855,15 @@ export class SurfaceSessionDrawer {
 					),
 				),
 			);
-		if (session.approvalBlock === "mission" && !sessionHeld(session) && session.openChangeCount > 0)
+		if (
+			this.#canWrite() &&
+			session.approvalBlock === "mission" &&
+			session.state === "ready" &&
+			!sessionHeld(session) &&
+			session.openChangeCount > 0
+		)
 			parts.push(h("a", { href: `#/c/${store.companyId}`, class: "btn btn-small" }, t("Open Co-Founder chat")));
-		if (session.state === "needs_input" && !session.question && session.approvalBlock === "verification")
+		if (isVerifyingSession(session))
 			parts.push(h("p", { class: "surface-drawer-working", role: "status" }, t("Verifying")));
 		if (layered && !actionSession && !sessionHeld(session)) {
 			parts.push(...this.#layerReview(session));

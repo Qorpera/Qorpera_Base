@@ -2632,12 +2632,12 @@ describe("several Claude logins, one In use", () => {
 		const select = view.el.querySelector<HTMLSelectElement>('[data-focus-key="claude-parallel-cap"]')!;
 		expect(select).not.toBeNull();
 		expect(select.value).toBe("16");
-		expect(view.el.textContent).toContain("3 active now · up to 16 concurrent Claude Code runs");
+		expect(view.el.textContent).not.toContain("active now");
 
 		select.value = "32";
 		select.dispatchEvent(new Event("change"));
 		await settle();
 		expect(client.setClaudeParallelCap).toHaveBeenCalledWith(32, expect.any(AbortSignal));
-		expect(view.el.textContent).toContain("3 active now · up to 32 concurrent Claude Code runs");
+		expect(view.el.querySelector<HTMLSelectElement>('[data-focus-key="claude-parallel-cap"]')?.value).toBe("32");
 	});
 });

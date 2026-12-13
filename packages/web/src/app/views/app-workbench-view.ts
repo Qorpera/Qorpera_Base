@@ -12,7 +12,7 @@ import type {
 } from "@qorpera/contracts";
 import { AppFrame } from "../../ui/app-frame.ts";
 import { SurfaceDialog } from "../../ui/dialog.ts";
-import { confirmDiscardDialog, fmtTime, growToText, h, icon, personAvatar, replace } from "../../ui/dom.ts";
+import { confirmDialog, fmtTime, growToText, h, icon, personAvatar, replace } from "../../ui/dom.ts";
 import { gitHubAutosyncPieceLine } from "../../ui/github-autosync-card.ts";
 import { framePage, htmlScriptSignature } from "../../ui/page-frame.ts";
 import { t } from "../../ui/preferences.ts";
@@ -23,6 +23,7 @@ import {
 	groupSessionChanges,
 	isOpenChange,
 	isRunningSession,
+	isVerifyingSession,
 	optionGroupId,
 	type SurfaceNote,
 	type SurfaceTeammate,
@@ -30,7 +31,6 @@ import {
 import { SurfaceAddress, surfaceAddressBindings } from "./surface-address-sheet.ts";
 import { SurfaceComposerImages } from "./surface-composer-images.ts";
 import { buildFailureCode, publishFailureDetail, publishFailureText, SurfaceDoorStage } from "./surface-door.ts";
-import { SurfaceHandoff } from "./surface-handoff.ts";
 import { openPublishSheet } from "./surface-publish-sheet.ts";
 import { APPROVE_ARM_MS, approveLabel } from "./surface-session-drawer.ts";
 import {
@@ -112,8 +112,7 @@ function isClosedSession(session: Pick<SurfaceSession, "state">): boolean {
 
 function trackStateMeta(session: SurfaceSession): { readonly label: string; readonly tone: string } {
 	if (isWorkingSession(session)) return { label: t("Working"), tone: "running" };
-	if (session.state === "needs_input" && !session.question && session.approvalBlock === "verification")
-		return { label: t("Verifying"), tone: "running" };
+	if (isVerifyingSession(session)) return { label: t("Verifying"), tone: "running" };
 	if (session.state === "needs_input") return { label: t("Needs you"), tone: "attention" };
 	if (session.state === "failed") return { label: t("Failed"), tone: "danger" };
 	if (session.state === "completed") return { label: t("Approved"), tone: "done" };
@@ -220,7 +219,6 @@ export class AppWorkbenchView {
 	readonly #sheetHead = h("header", { class: "workbench-sheet-head" });
 	readonly #sheetBody = h("div", { class: "workbench-sheet-body" });
 	readonly #thread = h("main", { class: "workbench-thread" });
-	readonly #handoff = new SurfaceHandoff();
 	readonly #threadScroll = h("div", { class: "workbench-thread-scroll" });
 	readonly #progressSlot = h("div", { class: "workbench-progress-slot", hidden: true });
 	readonly #messagesSlot = h("div", { class: "workbench-messages" });
@@ -307,7 +305,6 @@ export class AppWorkbenchView {
 	#selectedFileId: string | null = null;
 	#armedKey: string | null = null;
 	#armTimer: ReturnType<typeof setTimeout> | undefined;
-	readonly #combineSelected = new Set<string>();
 	#parked = false;
 	#deactivated = false;
 	#disposed = false;
@@ -377,7 +374,7 @@ export class AppWorkbenchView {
 			this.#pageComposerSlot,
 		);
 		this.#page.append(this.#pageColumn);
-		this.#threadScroll.append(this.#messagesSlot, this.#progressSlot, this.#handoff.el);
+		this.#threadScroll.append(this.#messagesSlot, this.#progressSlot);
 		this.#thread.append(this.#threadScroll);
 		this.#sheetBody.append(this.#thread, this.#panel);
 		this.#sheet.append(this.#sheetHead, this.#sheetBody);
@@ -558,7 +555,6 @@ export class AppWorkbenchView {
 		if (switchingSurface) {
 			this.#lastTrackAutoSyncKey = "";
 			this.#lastInitialTrackSyncKey = "";
-			this.#combineSelected.clear();
 			this.#selectedDesignId = null;
 			this.#selectedFileId = null;
 			this.#historyOpen = false;
@@ -1112,62 +1108,22 @@ export class AppWorkbenchView {
 	}
 
 	#drawSessions(surface: SurfaceSummary, workspace: SurfaceWorkspace | undefined, openId: string | null): void {
-		const store = this.#host.store;
 		const active = workspace?.activeSessions ?? [];
 		const history = workspace?.recentHistory ?? [];
 		this.#page.inert = openId !== null;
-		const combinableIds = new Set(
-			active
-				.filter(
-					(session) =>
-						this.#host.canWrite?.() !== false &&
-						sessionSection(session) === "ready" &&
-						canApproveSession(session),
-				)
-				.map((s) => s.id),
-		);
-		for (const id of [...this.#combineSelected]) {
-			if (!combinableIds.has(id)) this.#combineSelected.delete(id);
-		}
-		const canCombine = combinableIds.size >= 2;
-		const combineSelected = [...this.#combineSelected].sort();
-		const combineChangeIds = active
-			.filter((session) => this.#combineSelected.has(session.id))
-			.flatMap((session) =>
-				session.changes
-					.filter((change) => change.status === "staged" || change.status === "conflicted")
-					.map((change) => change.id),
-			);
-		const combineBusy = Boolean(
-			store.state.busy[`combine-tracks:${surface.id}`] || store.state.busy[`reconcile:${surface.id}`],
-		);
-		const combineArmed = this.#armedKey === "combine-ship";
 		const key = JSON.stringify([
 			surface.id,
 			this.#historyOpen,
-			canCombine,
-			combineSelected,
-			combineChangeIds,
-			combineBusy,
-			combineArmed,
-			active.map((s) => [
-				s.id,
-				formatTrackTitle(s),
-				trackStateMeta(s).label,
-				s.approvalBlock,
-				s.checksSummary?.status ?? null,
-				fmtTime(s.updatedAt),
-			]),
+			active.map((s) => [s.id, formatTrackTitle(s), trackStateMeta(s).label, fmtTime(s.updatedAt)]),
 			history.map((s) => [s.id, formatTrackTitle(s), s.state]),
 		]);
 		if (key === this.#sessionsKey) return;
 		this.#sessionsKey = key;
 
-		const row = (session: SurfaceSession, allowCombine = false): HTMLElement => {
+		const row = (session: SurfaceSession): HTMLElement => {
 			const meta = trackStateMeta(session);
 			const closed = isClosedSession(session);
-			const checks = !closed && session.checksSummary ? checksMeta(session.checksSummary) : null;
-			const btn = h(
+			return h(
 				"button",
 				{
 					type: "button",
@@ -1176,7 +1132,6 @@ export class AppWorkbenchView {
 					"data-session": session.id,
 				},
 				h("span", { class: "workbench-session-title" }, formatTrackTitle(session)),
-				checks ? h("span", { class: `workbench-pill is-${checks.tone}` }, checks.label) : null,
 				closed || meta.tone === "danger"
 					? h("span", { class: "workbench-session-state" }, meta.label)
 					: h(
@@ -1185,28 +1140,11 @@ export class AppWorkbenchView {
 							fmtTime(session.updatedAt),
 						),
 			);
-			if (!allowCombine) return btn;
-			const checked = this.#combineSelected.has(session.id);
-			return h(
-				"div",
-				{ class: `workbench-session-item${checked ? " is-selected" : ""}` },
-				h("input", {
-					type: "checkbox",
-					class: "workbench-combine-check",
-					checked,
-					disabled: combineBusy,
-					"aria-label": t("Select {title} to combine", { title: formatTrackTitle(session) }),
-					"data-act": "toggle-combine-track",
-					"data-session": session.id,
-				}),
-				btn,
-			);
 		};
 		const sections = SESSION_SECTIONS.flatMap((section) => {
 			const members = active.filter((session) => sessionSection(session) === section);
 			if (members.length === 0) return [];
 			const label = sessionSectionLabel(section);
-			const showCombineBar = section === "ready" && canCombine && combineSelected.length >= 2;
 			return [
 				h(
 					"section",
@@ -1217,60 +1155,7 @@ export class AppWorkbenchView {
 						h("span", null, label),
 						h("span", { class: "workbench-section-count" }, String(members.length)),
 					),
-					showCombineBar
-						? h(
-								"div",
-								{ class: "workbench-combine-bar", role: "region", "aria-label": t("Combine tracks") },
-								h(
-									"button",
-									{
-										type: "button",
-										class: "btn btn-small",
-										disabled: combineBusy,
-										"data-act": "combine-preview",
-									},
-									t("Preview combined ({count})", { count: combineSelected.length }),
-								),
-								h(
-									"button",
-									{
-										type: "button",
-										class: `btn btn-small btn-primary workbench-approve-btn${combineArmed ? " is-confirming" : ""}`,
-										disabled: combineBusy,
-										"data-act": "combine-ship",
-									},
-									approveLabel(
-										t("Combine & approve ({count})", { count: combineSelected.length }),
-										combineArmed,
-									),
-								),
-								combineChangeIds.length >= 2
-									? h(
-											"button",
-											{
-												type: "button",
-												class: "btn btn-small",
-												disabled: combineBusy,
-												"data-act": "combine-reconcile",
-											},
-											t("Reconcile ({count})", { count: combineChangeIds.length }),
-										)
-									: null,
-								h(
-									"button",
-									{
-										type: "button",
-										class: "workbench-text-btn",
-										disabled: combineBusy,
-										"data-act": "combine-clear",
-									},
-									t("Clear selection"),
-								),
-							)
-						: null,
-					...members.map((session) =>
-						row(session, section === "ready" && canCombine && combinableIds.has(session.id)),
-					),
+					...members.map(row),
 				),
 			];
 		});
@@ -1286,7 +1171,7 @@ export class AppWorkbenchView {
 							icon("chevron"),
 							h("span", null, t("Approved and closed ({count})", { count: history.length })),
 						),
-						h("div", { class: "workbench-history-list" }, ...history.map((session) => row(session))),
+						h("div", { class: "workbench-history-list" }, ...history.map(row)),
 					) as HTMLDetailsElement)
 				: null;
 		historyEl?.addEventListener("toggle", () => {
@@ -1309,7 +1194,6 @@ export class AppWorkbenchView {
 	}
 
 	#drawSheet(surface: SurfaceSummary, selected: SurfaceSession | undefined): void {
-		this.#handoff.update(this.#host.store, selected, this.#host.canWrite?.() !== false);
 		if (!selected) {
 			this.#sheet.hidden = true;
 			this.#panelOpen = false;
@@ -1351,6 +1235,7 @@ export class AppWorkbenchView {
 			selected.externalPr?.number ?? null,
 			writable,
 			selected.approvalBlock,
+			selected.openChangeCount,
 			approvable,
 			approveBusy,
 			discardBusy,
@@ -1463,7 +1348,7 @@ export class AppWorkbenchView {
 						t("Discard"),
 					)
 				: null,
-			selected.approvalBlock === "mission" && !closed && selected.openChangeCount > 0
+			writable && selected.approvalBlock === "mission" && selected.state === "ready" && selected.openChangeCount > 0
 				? h("a", { class: "btn btn-small", href: `#/c/${store.companyId}` }, t("Open Co-Founder chat"))
 				: null,
 			approvable
@@ -2496,7 +2381,7 @@ export class AppWorkbenchView {
 		const canWrite = this.#host.canWrite?.() !== false;
 		const running = Boolean(resolved && isWorkingSession(resolved));
 		const discarded = resolved?.state === "discarded";
-		const needsInput = resolved?.state === "needs_input";
+		const needsInput = resolved?.state === "needs_input" && !isVerifyingSession(resolved);
 		const completed = resolved?.state === "completed";
 		const busy = Boolean(resolved && store.state.busy[`reply:${resolved.id}`]);
 		const stopBusy = Boolean(resolved && store.state.busy[`stop-turn:${resolved.id}`]);
@@ -2518,8 +2403,8 @@ export class AppWorkbenchView {
 			? t("Describe a change…")
 			: running
 				? resolved.pendingSteer
-					? t("Guidance queued for next turn…")
-					: t("Send guidance while working…")
+					? t("Reply queued…")
+					: t("Reply…")
 				: discarded
 					? t("This session was discarded. Start a new one from the sessions page.")
 					: needsInput
@@ -2529,48 +2414,34 @@ export class AppWorkbenchView {
 							: t("Reply…");
 		if (!this.#composerInput.value) this.#composerInput.style.height = "";
 
-		if (running && resolved) {
-			replace(
-				this.#composerAction,
-				h(
-					"button",
-					{
-						type: "submit",
-						class: `surface-send workbench-send${textReady && !busy && canWrite ? " is-ready" : ""}`,
-						disabled: !textReady || busy || !canWrite,
-						"aria-label": t("Queue guidance"),
-						title: t("Queue guidance for the next turn"),
-					},
-					icon("send"),
-				),
-				h(
-					"button",
-					{
-						type: "button",
-						class: "btn btn-small btn-danger workbench-composer-stop",
-						disabled: stopBusy,
-						"data-act": "stop-turn",
-						"data-session": resolved.id,
-					},
-					icon("stop"),
-					h("span", null, stopBusy ? t("Stopping…") : t("Stop")),
-				),
-			);
-		} else {
-			replace(
-				this.#composerAction,
-				h(
-					"button",
-					{
-						type: "submit",
-						class: `surface-send workbench-send${textReady && !busy && canWrite && !discarded ? " is-ready" : ""}`,
-						disabled: !textReady || busy || !canWrite || Boolean(discarded),
-						"aria-label": resolved ? t("Send reply") : t("Start session"),
-					},
-					icon("send"),
-				),
-			);
-		}
+		const disabled = !textReady || busy || this.#composerInput.disabled;
+		replace(
+			this.#composerAction,
+			h(
+				"button",
+				{
+					type: "submit",
+					class: `surface-send workbench-send${disabled ? "" : " is-ready"}`,
+					disabled,
+					"aria-label": resolved ? t("Send reply") : t("Start session"),
+				},
+				icon("send"),
+			),
+			running && resolved && canWrite
+				? h(
+						"button",
+						{
+							type: "button",
+							class: "btn btn-small btn-danger workbench-composer-stop",
+							disabled: stopBusy,
+							"data-act": "stop-turn",
+							"data-session": resolved.id,
+						},
+						icon("stop"),
+						h("span", null, stopBusy ? t("Stopping…") : t("Stop")),
+					)
+				: null,
+		);
 	}
 
 	async #submitComposer(): Promise<void> {
@@ -2687,55 +2558,6 @@ export class AppWorkbenchView {
 				this.#sheetHead.querySelector<HTMLElement>('[data-act="close-session"]')?.focus({ preventScroll: true });
 				return;
 			}
-			case "toggle-combine-track": {
-				const sessionId = target.dataset.session;
-				if (!sessionId) return;
-				const checked = target instanceof HTMLInputElement ? target.checked : !this.#combineSelected.has(sessionId);
-				if (checked) this.#combineSelected.add(sessionId);
-				else this.#combineSelected.delete(sessionId);
-				this.#disarm();
-				this.update(surface);
-				return;
-			}
-			case "combine-clear":
-				this.#combineSelected.clear();
-				this.#disarm();
-				this.update(surface);
-				return;
-			case "combine-preview": {
-				const ids = [...this.#combineSelected];
-				if (ids.length < 2) return;
-				const result = await store.combineTracks(surface.id, ids, false);
-				if (!result || !this.#isActiveSurface(surface.id)) return;
-				store.setMode("preview");
-				this.#options.onFullPreview?.();
-				return;
-			}
-			case "combine-reconcile": {
-				const workspace = store.workspace(surface.id);
-				const changeIds = (workspace?.activeSessions ?? [])
-					.filter((session) => this.#combineSelected.has(session.id))
-					.flatMap((session) =>
-						session.changes
-							.filter((change) => change.status === "staged" || change.status === "conflicted")
-							.map((change) => change.id),
-					);
-				if (changeIds.length < 2) return;
-				const reconciled = await store.reconcileChanges(surface.id, changeIds);
-				if (!this.#isActiveSurface(surface.id)) return;
-				if (reconciled) this.#combineSelected.clear();
-				this.update(this.#surface!);
-				return;
-			}
-			case "combine-ship": {
-				const ids = [...this.#combineSelected];
-				if (ids.length < 2 || event.detail > 1 || !this.#arm("combine-ship")) return;
-				const result = await store.combineTracks(surface.id, ids, true);
-				if (!this.#isActiveSurface(surface.id)) return;
-				if (result) this.#combineSelected.clear();
-				this.update(this.#surface!);
-				return;
-			}
 			case "close-session":
 				this.#closeSession(surface);
 				this.update(surface);
@@ -2814,16 +2636,9 @@ export class AppWorkbenchView {
 							title: formatTrackTitle(session),
 						})
 					: t("This will discard the track and remove its unmerged changes.");
-				const choice = await confirmDiscardDialog(message, t("Discard"), this.#lifetime.signal);
-				if (!choice.confirmed || !this.#isActiveSurface(surface.id)) return;
-				const discardOpts =
-					choice.category || choice.reason
-						? {
-								...(choice.category ? { category: choice.category } : {}),
-								...(choice.reason ? { reason: choice.reason } : {}),
-							}
-						: undefined;
-				if (await store.discardSession(sessionId, discardOpts)) {
+				const confirmed = await confirmDialog(message, t("Discard"), true, undefined, this.#lifetime.signal);
+				if (!confirmed || !this.#isActiveSurface(surface.id)) return;
+				if (await store.discardSession(sessionId)) {
 					if (!this.#isActiveSurface(surface.id)) return;
 					const current = this.#surface!;
 					this.#closeSession(current);

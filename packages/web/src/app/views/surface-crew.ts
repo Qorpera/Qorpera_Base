@@ -5,7 +5,7 @@ import { FIGURE_IDS, type FigureId, figureElement } from "../../ui/avatar.ts";
 import { h, icon, personAvatar } from "../../ui/dom.ts";
 import type { Activity, Ask } from "../../ui/figure-motion.ts";
 import { t } from "../../ui/preferences.ts";
-import { isRunningSession, type SurfaceTeammate, sessionHeld } from "../surfaces-store.ts";
+import { isRunningSession, isVerifyingSession, type SurfaceTeammate, sessionHeld } from "../surfaces-store.ts";
 
 // WHY: The Crown is the Co-Founder's alone, so sessions draw only from the staff crew.
 const CREW: readonly FigureId[] = FIGURE_IDS.filter((figure) => figure !== "crown");
@@ -37,7 +37,8 @@ export function sessionCrew(sessionId: string): { readonly figure: FigureId; rea
 }
 
 export function crewLook(session: SurfaceSession): CrewLook {
-	if (session.state === "needs_input") return { tone: "waiting", activity: "Idle", alive: true, label: t("Paused") };
+	if (session.state === "needs_input" && !isVerifyingSession(session))
+		return { tone: "waiting", activity: "Idle", alive: true, label: t("Paused") };
 	if (isRunningSession(session)) return { tone: "working", activity: "Working", alive: true, label: t("Working") };
 	if (session.state === "failed") return { tone: "attention", activity: "Idle", alive: true, label: t("Failed") };
 	if (sessionHeld(session) || session.state === "completed")
@@ -46,7 +47,11 @@ export function crewLook(session: SurfaceSession): CrewLook {
 }
 
 export function explorationCrewLook(variants: readonly SurfaceSession[]): CrewLook {
-	if (variants.some((variant) => isRunningSession(variant) && variant.state !== "needs_input"))
+	if (
+		variants.some(
+			(variant) => isRunningSession(variant) && (variant.state !== "needs_input" || isVerifyingSession(variant)),
+		)
+	)
 		return { tone: "working", activity: "Working", alive: true, label: t("Working") };
 	if (variants.some((variant) => variant.state === "needs_input"))
 		return { tone: "waiting", activity: "Idle", alive: true, label: t("Paused") };

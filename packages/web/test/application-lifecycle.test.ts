@@ -42,6 +42,7 @@ import {
 	visibleText,
 } from "./fixtures.ts";
 import { folderFake } from "./folder-fake.ts";
+import { makeMission } from "./helpers/mission.ts";
 import {
 	PREVIEW_IDS,
 	previewFrame,
@@ -537,6 +538,121 @@ describe("account and route ownership", () => {
 		await draw();
 		expect(create).toHaveBeenCalledTimes(1);
 		expect(location.hash).toBe(`#/c/${profileA.profileId}/chat/${session.sessionId}`);
+	});
+
+	it("keeps a dozen loaded website and app updates out of the Co-Founder composer", async () => {
+		surfacesOn();
+		const website = surfaceSummary({ activeSessionCount: 1 });
+		const webApp = surfaceSummary({
+			id: id(820),
+			slug: "web-app",
+			title: "Web App",
+			siteSlug: null,
+			liveUrl: null,
+			kind: "web_app",
+			previewMode: "app_proxy",
+			activeSessionCount: 11,
+		});
+		const sessions = Array.from({ length: 11 }, (_, i) =>
+			surfaceSession(["staged"], { id: id(830 + i), surfaceId: webApp.id, title: `Preview update ${i + 1}` }),
+		);
+		const siteSession = surfaceSession(["staged"], { title: "New website design", surfaceId: website.id });
+		vi.spyOn(CloudSurfacesClient.prototype, "listSurfaces").mockResolvedValue([website, webApp]);
+		const loaded = vi
+			.spyOn(CloudSurfacesClient.prototype, "getSurfaceWorkspace")
+			.mockImplementation(async (surfaceId: string) =>
+				surfaceId === webApp.id
+					? surfaceWorkspace(sessions, { surface: webApp })
+					: surfaceWorkspace([siteSession], { surface: website }),
+			);
+		vi.spyOn(CloudSurfacesClient.prototype, "unseenSurfaceNotes").mockResolvedValue([]);
+		const f = mounted(`#/c/${profileA.profileId}/s/website`);
+		vi.mocked(f.api.listStaff).mockResolvedValue([{ ...staff, templateId: "co-founder" }]);
+		vi.mocked(f.api.listSessions).mockResolvedValue([{ ...session, staffAgentId: staff.id }]);
+		vi.spyOn(f.api, "listCompanyOpenDecisions").mockResolvedValue([]);
+		vi.mocked(f.cloud.rpc).mockImplementation(async (name: string) => {
+			if (name === "qorpera_list_missions") return [];
+			throw new Error(`Unexpected RPC ${name}`);
+		});
+		await draw();
+		await draw();
+		location.hash = `#/c/${profileA.profileId}/s/web-app`;
+		await draw();
+		await draw();
+		expect(loaded.mock.calls.map(([surfaceId]) => surfaceId)).toEqual(
+			expect.arrayContaining([website.id, webApp.id]),
+		);
+		expect(f.root.querySelector("main .workbench-session-list")?.textContent).toContain("Preview update 11");
+		location.hash = `#/c/${profileA.profileId}/chat/${session.sessionId}`;
+		await draw();
+		await draw();
+		const foot = f.root.querySelector(".thread-foot")!;
+		expect(foot.querySelector(".composer")).not.toBeNull();
+		expect(foot.querySelector<HTMLElement>(".decision-dock")?.hidden).toBe(true);
+		expect(foot.querySelector(".decision-surface-strip, [data-act='surface-approve']")).toBeNull();
+		expect(foot.textContent).not.toMatch(/Surface updates ready|Preview update|New website design/);
+		expect(f.root.querySelector('.rail-missions-link, [data-href$="/missions"]')).toBeNull();
+	});
+
+	it("lets an editor return to a deferred decision and open the affected app without approving", async () => {
+		surfacesOn();
+		const ready = makeMission({ profileId: profileA.profileId, ownerAgentId: staff.id });
+		const apps = ready.tasks.map((task) =>
+			surfaceSummary({
+				id: task.surfaceId,
+				slug: task.surfaceSlug,
+				title: task.surfaceTitle,
+				kind: "web_app",
+				previewMode: "app_proxy",
+				siteSlug: null,
+				liveUrl: null,
+			}),
+		);
+		vi.spyOn(CloudSurfacesClient.prototype, "listSurfaces").mockResolvedValue(apps);
+		vi.spyOn(CloudSurfacesClient.prototype, "getSurfaceWorkspace").mockImplementation(async (surfaceId: string) => {
+			const task = ready.tasks.find((item) => item.surfaceId === surfaceId)!;
+			const change = surfaceSession(["staged"], {
+				id: task.surfaceSessionId!,
+				title: task.title,
+				surfaceId,
+				missionId: ready.id,
+				approvalBlock: "mission",
+			});
+			return surfaceWorkspace([change], { surface: apps.find((app) => app.id === surfaceId)! });
+		});
+		vi.spyOn(CloudSurfacesClient.prototype, "unseenSurfaceNotes").mockResolvedValue([]);
+		const chat = `#/c/${profileA.profileId}/chat/${session.sessionId}`;
+		const f = mounted(chat);
+		vi.mocked(f.api.listStaff).mockResolvedValue([{ ...staff, templateId: "co-founder" }]);
+		vi.mocked(f.api.listSessions).mockResolvedValue([{ ...session, staffAgentId: staff.id }]);
+		vi.spyOn(f.api, "listCompanyOpenDecisions").mockResolvedValue([]);
+		const rpc = vi.mocked(f.cloud.rpc).mockImplementation(async (name: string) => {
+			if (name === "qorpera_list_missions") return [ready];
+			throw new Error(`Unexpected RPC ${name}`);
+		});
+		const show = async () => {
+			await draw();
+			await vi.advanceTimersByTimeAsync(1000);
+			await draw();
+		};
+		await show();
+		const dock = () => f.root.querySelector<HTMLElement>(".thread-foot .decision-dock")!;
+		expect(dock().querySelector(".review-headline")?.textContent).toBe(ready.title);
+		dock().querySelector<HTMLButtonElement>(".decision-actions .btn")!.click();
+		expect(dock().hidden).toBe(true);
+		location.hash = `#/c/${profileA.profileId}/s/customer-web`;
+		await show();
+		location.hash = chat;
+		await show();
+		expect(dock().hidden).toBe(false);
+		dock().querySelector<HTMLButtonElement>(".decision-actions .btn-primary")!.click();
+		await vi.advanceTimersByTimeAsync(1000);
+		dock().querySelector<HTMLButtonElement>('[aria-label="Review Customer Web"]')!.click();
+		await show();
+		expect(location.hash).toBe(`#/c/${profileA.profileId}/s/customer-web`);
+		expect(f.root.querySelector(".workbench-sheet-title")?.textContent).toBe(ready.tasks[1]!.title);
+		expect(f.root.querySelector('[data-act="approve-session"], [data-act="toggle-handoff"]')).toBeNull();
+		expect(rpc.mock.calls.some(([name]) => name === "qorpera_ship_mission")).toBe(false);
 	});
 
 	it("counts the member's open decisions on the Co-Founder's card on a page with no dock", async () => {
