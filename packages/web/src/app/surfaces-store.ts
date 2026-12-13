@@ -542,6 +542,10 @@ export function isRunningSession(session: Pick<SurfaceSession, "state">): boolea
 	return RUNNING_SURFACE_SESSION_STATES.has(session.state);
 }
 
+export function isVerifyingSession(session: SurfaceSession): boolean {
+	return session.state === "needs_input" && !session.question && session.approvalBlock === "verification";
+}
+
 export function formatTrackTitle(session: Pick<SurfaceSession, "title" | "prompt" | "changes">): string {
 	const raw = session.title.trim();
 	const prompt = session.prompt.trim();
@@ -883,7 +887,9 @@ export function layerProposals(workspace: SurfaceWorkspace | undefined): LayerPr
 }
 
 export function isLayerUpdating(session: SurfaceSession): boolean {
-	return isRunningSession(session) && session.state !== "needs_input" && !session.question;
+	return (
+		isVerifyingSession(session) || (isRunningSession(session) && session.state !== "needs_input" && !session.question)
+	);
 }
 
 export function isLayerReady(session: SurfaceSession): boolean {
@@ -2281,7 +2287,7 @@ export class SurfacesStore {
 	}
 
 	turnHolder(session: SurfaceSession): SurfaceTeammate | undefined {
-		if (!this.teammates().length || !(isRunningSession(session) || session.state === "needs_input")) return undefined;
+		if (!this.teammates().length || !isRunningSession(session) || isVerifyingSession(session)) return undefined;
 		const userId = session.turnRequestedByUserId;
 		const name = this.memberName(userId);
 		return userId && name ? { userId, name } : undefined;
@@ -5330,7 +5336,7 @@ export class SurfacesStore {
 			error:
 				block === "mission"
 					? t("Related changes are reviewed together in the Co-Founder chat.")
-					: t("Finish verification before approving this work."),
+					: t("These changes must pass checks before approval."),
 		});
 		return true;
 	}

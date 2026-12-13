@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import { canShipMission, MissionsStore } from "../src/app/missions-store.ts";
 import type { Cloud } from "../src/cloud/client.ts";
 import { createWebMissions } from "../src/cloud/missions.ts";
+import { t } from "../src/ui/preferences.ts";
 import { makeMission, missionClient } from "./helpers/mission.ts";
 
 describe("linked surface approvals", () => {
@@ -27,6 +28,43 @@ describe("linked surface approvals", () => {
 		expect(
 			canShipMission({ ...mission, tasks: mission.tasks.map((task) => ({ ...task, openChangeCount: 0 })) }),
 		).toBe(false);
+	});
+
+	it("only offers the work left after a partial merge and keeps internal notes out of the decision", async () => {
+		const ready = makeMission();
+		const partial = {
+			...ready,
+			shipError: "internal merge details",
+			tasks: [
+				{
+					...ready.tasks[0]!,
+					status: "completed" as const,
+					sessionState: "completed",
+					autoPublish: true,
+					openChangeCount: 0,
+				},
+				ready.tasks[1]!,
+			],
+		};
+		const client = missionClient(partial);
+		const ac = new AbortController();
+		const store = new MissionsStore(ready.profileId, client, ac.signal);
+		try {
+			store.setAccess(true, true);
+			store.watch(vi.fn());
+			await vi.waitFor(() => expect(store.approvals).toHaveLength(1));
+			const approval = store.approvals[0]!;
+			expect(approval.changes).toEqual([
+				{ label: "Customer Web", slug: "customer-web", sessionId: ready.tasks[1]!.surfaceSessionId },
+			]);
+			expect(approval.publishNotice).toBeUndefined();
+			expect(approval.error).toBe(t("Some changes were applied. Review the remaining changes before trying again."));
+			expect(JSON.stringify(approval)).not.toMatch(
+				/internal merge details|orderId|contractsPath|boardNotes|Backend API/,
+			);
+		} finally {
+			ac.abort();
+		}
 	});
 
 	it("only reads for an editor with the decision dock open, and forgets work on access loss", async () => {
@@ -107,7 +145,7 @@ describe("linked surface approvals", () => {
 		expect(store.approvals).toEqual([]);
 		client.listMissions.mockResolvedValue([{ ...ready, shipError: "The merge did not land" }]);
 		await store.refresh();
-		expect(store.approvals[0]?.mission.shipError).toBeTruthy();
+		expect(store.approvals[0]?.error).toBe(t("These changes could not be applied. Review them and try again."));
 		client.listMissions.mockResolvedValue([]);
 		await store.refresh();
 		await store.ship(ready.id, ready.reviewToken!);
@@ -127,7 +165,7 @@ describe("linked surface approvals", () => {
 		client.getMission.mockResolvedValueOnce(latest);
 		client.shipMission.mockRejectedValueOnce(new Error("This mission changed."));
 		await store.ship(ready.id, ready.reviewToken!);
-		expect(store.approvals[0]?.mission.reviewToken).toBe(latest.reviewToken);
+		expect(store.approvals[0]?.revision).toBe(latest.reviewToken);
 		await store.ship(ready.id, ready.reviewToken!);
 		expect(client.shipMission).toHaveBeenCalledTimes(1);
 		client.shipMission.mockRejectedValueOnce(new Error("Connection lost"));

@@ -46,6 +46,7 @@ import {
 import {
 	askedToPublish,
 	isOpenVariant,
+	isVerifyingSession,
 	openExplorations,
 	type SurfacesState,
 	type SurfacesStore,
@@ -771,7 +772,13 @@ export class SurfaceRail {
 		const item = (listed: SurfaceSummary): HTMLElement => {
 			const asksMe = askedToPublish(listed, this.#store.userId);
 			const look = surfaceLookOf(listed, looks);
-			const workbenchAttention = isAppWorkbenchSurface(listed, look) ? listed.needsAttentionCount : 0;
+			const workbenchAttention = isAppWorkbenchSurface(listed, look)
+				? Math.max(
+						0,
+						listed.needsAttentionCount -
+							(state.workspaces[listed.id]?.activeSessions.filter(isVerifyingSession).length ?? 0),
+					)
+				: 0;
 			const surface = { ...listed, needsAttentionCount: workbenchAttention + (asksMe ? 1 : 0) };
 			seenActive.add(surface.id);
 			if (surface.activeSessionCount > 0 && !state.workspaces[surface.id]) {

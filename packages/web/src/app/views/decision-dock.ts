@@ -1,4 +1,3 @@
-import type { SurfaceSession } from "@qorpera/contracts";
 import type { EmailDraftAction, EmailDraftContent, EmailDraftState } from "../../cloud/email-drafts.ts";
 import { type InteractionOutcome, questionInput, questionOptions, typedNote } from "../../cloud/interactions.ts";
 import {
@@ -17,6 +16,7 @@ import { h, personAvatar, replace } from "../../ui/dom.ts";
 import { renderInteractionCard } from "../../ui/interaction-card.ts";
 import type { MailAddressCalls } from "../../ui/mail-address.ts";
 import { presentationLocale, t } from "../../ui/preferences.ts";
+import type { ChangeApproval } from "../missions-store.ts";
 import type { OpenQuestions } from "../open-questions.ts";
 import type { QuestionDockHost } from "./question-dock.ts";
 
@@ -27,6 +27,8 @@ const MAX_TIMER_MS = 2 ** 31 - 1;
 const MAX_SENT_DECIDED = 50;
 export const UNDO_MS = 5_000;
 export const SETTLE_MS = 600;
+
+type DockDecision = OpenDecision | ChangeApproval;
 
 interface ProjectionIndex {
 	readonly failed: ReadonlySet<string>;
@@ -157,9 +159,8 @@ export class DecisionDock {
 	readonly #listeners = new Set<() => void>();
 	readonly #stage = h("div", { class: "decision-stage" });
 	readonly #tabs = h("div", { class: "decision-tabs", role: "tablist" });
-	readonly #surfaceStrip = h("div", { class: "decision-surface-strip", hidden: true });
 	readonly #stopWatch: () => void;
-	#surfaceKey = "";
+	readonly #deferred = new Map<string, string>();
 	readonly #sizes: ResizeObserver | undefined;
 	#current: string | undefined;
 	#watched: { sessionId: string; stop: () => void } | undefined;
@@ -211,17 +212,13 @@ export class DecisionDock {
 			},
 			true,
 		);
-		this.el.append(this.#stage, this.#tabs, this.#surfaceStrip);
+		this.el.append(this.#stage, this.#tabs);
 		const unsubscribe = host.questions.store.subscribe(() => this.#draw());
 		this.#stopWatch = host.questions.watch();
 		this.#lifetime.signal.addEventListener("abort", unsubscribe, { once: true });
 		if (host.missions) {
 			const stopMissions = host.missions.watch(() => this.#draw());
 			this.#lifetime.signal.addEventListener("abort", stopMissions, { once: true });
-		}
-		if (host.surfaces) {
-			const unsubSurfaces = host.surfaces.store.subscribe(() => this.#draw());
-			this.#lifetime.signal.addEventListener("abort", unsubSurfaces, { once: true });
 		}
 		if (typeof window !== "undefined") {
 			const signal = this.#lifetime.signal;
@@ -455,10 +452,10 @@ export class DecisionDock {
 		);
 	}
 
-	#cards(): OpenDecision[] {
+	#cards(): DockDecision[] {
 		const now = Date.now();
-		const { questions } = this.#host;
-		return [
+		const { questions, missions } = this.#host;
+		const cards = [
 			...questions.store
 				.get()
 				.decisions.filter(
@@ -472,6 +469,11 @@ export class DecisionDock {
 				),
 			...questions.unsettledDrafts(),
 		].sort(decisionOrder);
+		if (!missions) return cards;
+		return [
+			...cards,
+			...missions.approvals.filter((item) => this.#deferred.get(item.interactionId) !== item.revision),
+		];
 	}
 
 	#untilNextExpiry(cards: OpenDecision[]): void {
@@ -493,7 +495,8 @@ export class DecisionDock {
 		if (this.#lifetime.signal.aborted) return;
 		this.#dropUndelivered();
 		const cards = this.#cards();
-		this.#untilNextExpiry(cards);
+		const threadCards = cards.filter((card) => card.kind !== "changes");
+		this.#untilNextExpiry(threadCards);
 		const current =
 			cards.find((card) => card.interactionId === this.#current) ??
 			(this.#shownOthers ? cards.find((card) => card.othersAnswer) : undefined) ??
@@ -513,14 +516,16 @@ export class DecisionDock {
 		this.#shownVoting = current !== undefined && (current.othersAnswer === true || this.#picksOwn(current));
 		this.#current = current?.interactionId;
 		this.#watch(current?.sessionId);
-		this.#syncKeys(cards);
+		this.#syncKeys(threadCards);
 		this.#watchDecided();
-		const surfaceCount = this.#drawSurfaceStrip();
-		this.el.hidden = !current && surfaceCount === 0;
+		this.el.hidden = !current;
 		this.el.classList.toggle("is-narrow", this.#narrow);
 		if (current) {
-			this.#drawStage(current);
-			this.#paintVotes(current);
+			if (current.kind === "changes") this.#drawChanges(current);
+			else {
+				this.#drawStage(current);
+				this.#paintVotes(current);
+			}
 			this.#drawTabs(cards, current);
 		} else {
 			this.#stageKey = "";
@@ -532,285 +537,95 @@ export class DecisionDock {
 			replace(this.#stage);
 			replace(this.#tabs);
 		}
-		const told = `${this.#waiting}|${this.#decidedKey}|${this.#surfaceKey}`;
+		const told = `${this.#waiting}|${this.#decidedKey}`;
 		if (told === this.#told) return;
 		this.#told = told;
 		for (const listener of this.#listeners) listener();
 	}
 
-	#drawSurfaceStrip(): number {
-		const surfaces = this.#host.surfaces;
-		const missions = this.#host.missions;
-		const access = missions?.store.get();
-		const writable = access?.writable;
-		const approvals = missions?.approvals ?? [];
-		if (!surfaces && !approvals.length) {
-			if (this.#surfaceKey) replace(this.#surfaceStrip);
-			this.#surfaceStrip.hidden = true;
-			this.#surfaceKey = "";
-			return 0;
-		}
-		const items: Array<{
-			readonly key: string;
-			readonly surfaceTitle: string;
-			readonly surfaceSlug?: string;
-			readonly title: string;
-			readonly kind: "question" | "exploration" | "ready" | "linked";
-			readonly sessionId?: string;
-			readonly explorationId?: string;
-			readonly related?: readonly { title: string; slug: string; sessionId: string }[];
-			readonly approve?: () => void;
-			readonly review?: SurfaceSession;
-			readonly busy?: boolean;
-			readonly error?: string;
-			readonly questionText?: string;
-			readonly publishNotice?: string | null;
-			readonly options?: readonly string[];
-		}> = [];
-		for (const { mission, busy, error } of approvals) {
-			const reviewToken = mission.reviewToken;
-			if (!reviewToken || !missions) continue;
-			const changes = mission.tasks.filter((task) => task.status === "ready" && task.openChangeCount > 0);
-			const publishing = new Set(
-				changes.filter((change) => change.autoPublish).map((change) => change.surfaceTitle),
-			);
-			const related = changes.map((change) => ({
-				title: changes.some((other) => other.id !== change.id && other.surfaceTitle === change.surfaceTitle)
-					? `${change.surfaceTitle} · ${change.title}`
-					: change.surfaceTitle,
-				slug: change.surfaceSlug,
-				sessionId: change.surfaceSessionId!,
-			}));
-			const issue = mission.shipError
-				? mission.tasks.some((task) => task.status === "completed")
-					? t("Some changes were applied. Review the remaining changes before trying again.")
-					: t("These changes could not be applied. Review them and try again.")
-				: undefined;
-			items.push({
-				key: JSON.stringify([
-					"linked",
-					mission.id,
-					mission.updatedAt,
-					reviewToken,
-					related,
-					busy,
-					error,
-					issue,
-					access?.stale,
-				]),
-				busy: busy || access?.stale,
-				error: access?.stale ? t("Checking for the latest changes…") : (error ?? issue),
-				surfaceTitle: related.map((change) => change.title).join(" · "),
-				related,
-				title: mission.title,
-				kind: "linked",
-				approve: () => void missions.ship(mission.id, reviewToken),
-				questionText: mission.goal,
-				publishNotice: publishing.size
-					? t("Approval also publishes changes on {surfaces}.", { surfaces: [...publishing].join(", ") })
-					: null,
-			});
-		}
-		for (const workspace of Object.values(surfaces?.state.workspaces ?? {})) {
-			const surfaceTitle = workspace.surface.title;
-			const surfaceSlug = workspace.surface.slug;
-			for (const session of workspace.activeSessions) {
-				if (session.state === "needs_input" && session.question) {
-					items.push({
-						key: `q:${session.id}:${session.updatedAt}`,
-						surfaceTitle,
-						surfaceSlug,
-						title: session.title,
-						kind: "question",
-						sessionId: session.id,
-						questionText: session.question.text,
-						options: session.question.options,
-					});
-				}
-			}
-			for (const exploration of workspace.explorations) {
-				if (exploration.status !== "open") continue;
-				const readyCount = exploration.variantSessionIds.filter((id) => {
-					const found = workspace.activeSessions.find((s) => s.id === id);
-					return found && found.state === "ready";
-				}).length;
-				if (readyCount > 0) {
-					items.push({
-						key: `e:${exploration.id}:${readyCount}`,
-						surfaceTitle,
-						surfaceSlug,
-						title: exploration.title,
-						kind: "exploration",
-						explorationId: exploration.id,
-					});
-				}
-			}
-			for (const session of workspace.activeSessions) {
-				if (
-					session.state === "ready" &&
-					session.openChangeCount > 0 &&
-					!session.explorationId &&
-					!session.question &&
-					!session.pendingSteer &&
-					!session.approvalBlock &&
-					!(session.approvalBlock === undefined && session.missionId)
-				) {
-					items.push({
-						key: JSON.stringify([
-							"ready",
-							session.id,
-							session.updatedAt,
-							session.branchHeadSha,
-							workspace.surface.autoPublish,
-							session.changes.map((c) => [c.id, c.status, c.parentSha, c.headSha, c.optionGroupKey]),
-							surfaces?.state.busy[`session:${session.id}`],
-						]),
-						busy: Boolean(surfaces?.state.busy[`session:${session.id}`]),
-						review:
-							workspace.surface.autoPublish ||
-							session.changes.some(
-								(c) =>
-									c.status === "merging" ||
-									c.status === "conflicted" ||
-									(c.optionGroupKey && c.status === "staged"),
-							)
-								? undefined
-								: session,
-						surfaceTitle,
-						surfaceSlug,
-						title: session.title,
-						kind: "ready",
-						sessionId: session.id,
-					});
-				}
-			}
-		}
-		const limited = items.slice(0, approvals.length + 6);
-		const nextKey = `${presentationLocale()}|${writable}|${items.length}|${limited.map((item) => item.key).join(",")}`;
-		this.#surfaceStrip.hidden = limited.length === 0;
-		if (nextKey === this.#surfaceKey) return limited.length;
-		this.#surfaceKey = nextKey;
-		if (limited.length === 0) {
-			replace(this.#surfaceStrip);
-			return 0;
-		}
-		replace(
-			this.#surfaceStrip,
-			h(
-				"div",
-				{ class: "decision-surface-head" },
-				h("span", null, t("Surface updates ready ({count})", { count: String(items.length) })),
-			),
-			...limited.map(({ surfaceSlug, ...item }) =>
+	#figure(current: DockDecision): HTMLElement {
+		const agent = this.#host.agent(current.staffAgentId ?? this.#host.cofounderId ?? "");
+		const name = agent?.displayName ?? t("The agent");
+		return h(
+			"div",
+			{ class: "decision-figure" },
+			agentFigure(agent, name, {
+				size: this.#narrow ? FIGURE_ABOVE : FIGURE_BESIDE,
+				activity: "Waiting",
+				ask: current.kind === "question" ? "question" : "bang",
+			}),
+		);
+	}
+
+	#drawChanges(current: ChangeApproval): void {
+		const key = JSON.stringify([current, this.#narrow, presentationLocale()]);
+		if (key === this.#stageKey) return;
+		this.#stageKey = key;
+		this.#stageAbort?.abort();
+		this.#stageAbort = new AbortController();
+		const { signal } = this.#stageAbort;
+		const actions = h("div", { class: "decision-actions" });
+		const later = h(
+			"button",
+			{
+				type: "button",
+				class: "btn",
+				onclick: () => {
+					if (signal.aborted) return;
+					this.#deferred.set(current.interactionId, current.revision);
+					this.#draw();
+				},
+			},
+			t("Not now"),
+		);
+		const review = () => {
+			if (signal.aborted || current.busy) return;
+			const links = current.changes.map(({ label, slug, sessionId }) =>
 				h(
-					"div",
-					{ class: `decision-surface-item is-${item.kind}` },
-					h(
-						"div",
-						{ class: "decision-surface-copy" },
-						item.related && this.#host.openSurface
-							? h(
-									"div",
-									{ class: "decision-surface-links" },
-									item.related.map((change) =>
-										h(
-											"button",
-											{
-												type: "button",
-												class: "decision-surface-link",
-												"data-act": "surface-open",
-												"aria-label": t("Review {surface}", { surface: change.title }),
-												onclick: () => this.#host.openSurface?.(change.slug, change.sessionId),
-											},
-											change.title,
-										),
-									),
-								)
-							: h("span", { class: "decision-surface-surface" }, item.surfaceTitle),
-						h("strong", { class: "decision-surface-title" }, item.title),
-						item.questionText ? h("p", { class: "decision-surface-question" }, item.questionText) : null,
-						item.publishNotice ? h("strong", { class: "decision-surface-title" }, item.publishNotice) : null,
-						item.error ? h("p", { class: "surface-action-error", role: "alert" }, item.error) : null,
-					),
-					h(
-						"div",
-						{ class: "decision-surface-actions" },
-						...(item.kind === "question" &&
-						surfaces &&
-						writable !== false &&
-						item.sessionId &&
-						item.options?.length
-							? item.options.slice(0, 4).map((option) =>
-									h(
-										"button",
-										{
-											type: "button",
-											class: "btn btn-small",
-											"data-act": "surface-answer",
-											onclick: () => void surfaces.reply(item.sessionId!, option),
-										},
-										option,
-									),
-								)
-							: []),
-						item.approve && writable
-							? h(
-									"button",
-									{
-										type: "button",
-										class: "btn btn-small btn-primary",
-										"data-act": "approve-linked-changes",
-										disabled: item.busy === true,
-										onclick: item.approve,
-									},
-									item.publishNotice ? t("Approve and publish") : t("Approve changes"),
-								)
-							: null,
-						item.kind === "exploration" && surfaces && item.explorationId && surfaceSlug
-							? h(
-									"button",
-									{
-										type: "button",
-										class: "btn btn-small btn-primary",
-										"data-act": "surface-compare",
-										onclick: () => {
-											surfaces.compareExploration(item.explorationId!);
-											this.#host.openSurface?.(surfaceSlug);
-										},
-									},
-									t("Compare"),
-								)
-							: null,
-						item.kind === "ready" && surfaces && writable !== false && item.review
-							? h(
-									"button",
-									{
-										type: "button",
-										class: "btn btn-small btn-primary",
-										"data-act": "surface-approve",
-										disabled: item.busy === true,
-										onclick: () => void surfaces.approveAll(item.review!.id, { review: item.review! }),
-									},
-									t("Approve"),
-								)
-							: null,
-						this.#host.openSurface && surfaceSlug
-							? h(
-									"button",
-									{
-										type: "button",
-										class: "btn btn-small",
-										"data-act": "surface-open",
-										onclick: () => this.#host.openSurface?.(surfaceSlug, item.sessionId),
-									},
-									t("Open"),
-								)
-							: null,
-					),
+					"button",
+					{
+						type: "button",
+						class: "btn btn-small",
+						"aria-label": t("Review {surface}", { surface: label }),
+						onclick: () => !signal.aborted && this.#host.openSurface?.(slug, sessionId),
+					},
+					label,
 				),
+			);
+			const approve = h(
+				"button",
+				{
+					type: "button",
+					class: "btn btn-primary",
+					onclick: (event: MouseEvent) => {
+						if (!signal.aborted && event.detail < 2) current.approve();
+					},
+				},
+				current.publishNotice ? t("Approve and publish") : t("Approve changes"),
+			);
+			this.#settlesAt = Date.now() + SETTLE_MS;
+			actions.before(h("div", { class: "interaction-options" }, ...links));
+			replace(actions, later, approve);
+			links[0]?.focus({ preventScroll: true });
+		};
+		const card = h(
+			"section",
+			{ class: "auth-card action-review-card" },
+			h("h3", { class: "review-headline" }, current.title),
+			current.publishNotice ? h("p", null, current.publishNotice) : null,
+			current.error ? h("p", { class: "review-failed", role: "alert" }, current.error) : null,
+			actions,
+		);
+		actions.append(
+			later,
+			h(
+				"button",
+				{ type: "button", class: "btn btn-primary", disabled: current.busy, onclick: review },
+				t("Review changes"),
 			),
 		);
-		return limited.length;
+		this.#markCut(card);
+		replace(this.#stage, h("div", { class: "decision-card" }, card), this.#figure(current));
 	}
 
 	#drawStage(current: OpenDecision): void {
@@ -927,15 +742,7 @@ export class DecisionDock {
 				),
 				error ? h("p", { class: "decision-error", role: "alert" }, error) : null,
 			),
-			h(
-				"div",
-				{ class: "decision-figure" },
-				agentFigure(agent, name, {
-					size: this.#narrow ? FIGURE_ABOVE : FIGURE_BESIDE,
-					activity: "Waiting",
-					ask: current.kind === "question" ? "question" : "bang",
-				}),
-			),
+			this.#figure(current),
 		);
 		if (typing) note?.focus({ preventScroll: true });
 	}
@@ -1030,7 +837,7 @@ export class DecisionDock {
 			);
 	}
 
-	#picksOwn(current: OpenDecision): boolean {
+	#picksOwn(current: DockDecision): boolean {
 		return (
 			current.kind === "question" &&
 			!current.othersAnswer &&
@@ -1234,10 +1041,14 @@ export class DecisionDock {
 		};
 	}
 
-	#drawTabs(cards: OpenDecision[], current: OpenDecision): void {
+	#drawTabs(cards: DockDecision[], current: DockDecision): void {
 		this.#tabs.hidden = cards.length < 2;
 		const key = JSON.stringify([
-			cards.map((card) => [card.interactionId, card.othersAnswer === true]),
+			cards.map((card) => [
+				card.interactionId,
+				card.othersAnswer === true,
+				card.kind === "changes" ? card.title : null,
+			]),
 			presentationLocale(),
 		]);
 		if (key !== this.#tabsKey) {
@@ -1245,20 +1056,21 @@ export class DecisionDock {
 			replace(
 				this.#tabs,
 				...cards.map((card) => {
-					const agent = this.#host.agent(card.staffAgentId);
+					const agent = this.#host.agent(card.staffAgentId ?? this.#host.cofounderId ?? "");
 					const name = agent?.displayName ?? t("The agent");
+					const title = card.kind === "changes" ? card.title : decisionTitle(card);
 					return h(
 						"button",
 						{
 							type: "button",
 							role: "tab",
 							class: card.othersAnswer ? "decision-tab is-others" : "decision-tab",
-							title: `${name}: ${decisionTitle(card)}`,
+							title: `${name}: ${title}`,
 							dataset: { decision: card.interactionId },
 							onclick: () => this.#select(card.interactionId),
 						},
 						h("span", { class: "decision-tab-figure" }, agentFigure(agent, name, { size: 28, still: true })),
-						h("span", { class: "decision-tab-label" }, decisionTitle(card)),
+						h("span", { class: "decision-tab-label" }, title),
 					);
 				}),
 			);

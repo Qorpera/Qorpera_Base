@@ -9,6 +9,21 @@ interface Approval {
 	readonly error?: string;
 }
 
+export interface ChangeApproval {
+	readonly kind: "changes";
+	readonly interactionId: string;
+	readonly revision: string;
+	readonly staffAgentId: string | null;
+	readonly sessionId?: never;
+	readonly othersAnswer?: never;
+	readonly title: string;
+	readonly changes: readonly { label: string; slug: string; sessionId: string }[];
+	readonly publishNotice?: string;
+	readonly busy: boolean;
+	readonly error?: string;
+	readonly approve: () => void;
+}
+
 interface ApprovalState {
 	readonly entries: ReadonlyMap<string, Approval>;
 	readonly writable: boolean;
@@ -55,8 +70,42 @@ export class MissionsStore {
 		else signal.addEventListener("abort", () => this.dispose(), { once: true });
 	}
 
-	get approvals(): readonly Approval[] {
-		return [...this.store.get().entries.values()].filter(({ mission }) => canShipMission(mission));
+	get approvals(): ChangeApproval[] {
+		const { entries, writable, stale } = this.store.get();
+		const approvals: ChangeApproval[] = [];
+		if (!writable) return approvals;
+		for (const { mission, busy, error } of entries.values()) {
+			const token = mission.reviewToken;
+			if (!token || !canShipMission(mission)) continue;
+			const remaining = mission.tasks.filter((task) => task.status === "ready" && task.openChangeCount > 0);
+			const publishing = new Set(remaining.filter((task) => task.autoPublish).map((task) => task.surfaceTitle));
+			const issue = mission.shipError
+				? mission.tasks.some((task) => task.status === "completed")
+					? t("Some changes were applied. Review the remaining changes before trying again.")
+					: t("These changes could not be applied. Review them and try again.")
+				: undefined;
+			approvals.push({
+				kind: "changes",
+				interactionId: `changes:${mission.id}`,
+				revision: token,
+				staffAgentId: mission.ownerAgentId,
+				title: mission.title,
+				changes: remaining.map((task) => ({
+					label: remaining.some((other) => other.id !== task.id && other.surfaceTitle === task.surfaceTitle)
+						? `${task.surfaceTitle} · ${task.title}`
+						: task.surfaceTitle,
+					slug: task.surfaceSlug,
+					sessionId: task.surfaceSessionId!,
+				})),
+				publishNotice: publishing.size
+					? t("Approval also publishes changes on {surfaces}.", { surfaces: [...publishing].join(", ") })
+					: undefined,
+				busy: !!busy || stale,
+				error: stale ? t("Checking for the latest changes…") : (error ?? issue),
+				approve: () => void this.ship(mission.id, token),
+			});
+		}
+		return approvals;
 	}
 
 	watch(listener: () => void): () => void {

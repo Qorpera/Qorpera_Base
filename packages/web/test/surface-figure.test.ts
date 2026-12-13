@@ -133,6 +133,36 @@ describe("a surface's figure in the rail", () => {
 		store.dispose();
 	});
 
+	it("leaves the app quiet during an automatic review and flags a genuine question", async () => {
+		const app = summary({
+			kind: "web_app",
+			slug: "web-app",
+			title: "Web App",
+			siteSlug: null,
+			liveUrl: null,
+			previewMode: "app_proxy",
+			activeSessionCount: 1,
+			needsAttentionCount: 1,
+		});
+		const checking = session(["staged"], { state: "needs_input", approvalBlock: "verification" });
+		const load = vi.fn(async () => workspace([checking], { surface: app }));
+		const store = storeWith(fakeClient({ listSurfaces: vi.fn(async () => [app]), getSurfaceWorkspace: load }));
+		await store.load();
+		await store.refreshWorkspace(app.id);
+		const rail = new SurfaceRail(store, COMPANY, new AbortController().signal);
+		document.body.append(rail.el);
+		rail.update("web-app");
+		const row = rail.el.querySelector<HTMLElement>('.rail-surface[data-surface-slug="web-app"]')!;
+		expect(row.textContent).not.toContain("Needs your attention");
+		load.mockResolvedValueOnce(
+			workspace([{ ...checking, question: { text: "Use the new logo?", options: [] } }], { surface: app }),
+		);
+		await store.refreshWorkspace(app.id);
+		rail.update("web-app");
+		expect(row.textContent).toContain("Needs your attention");
+		store.dispose();
+	});
+
 	it("opens the figures from a right-click on the rail and saves the one picked", async () => {
 		const setSurfaceFigure = vi.fn(async (_id: string, figure: string) => summary({ icon: `figure:${figure}` }));
 		const store = storeWith(fakeClient({ setSurfaceFigure }));

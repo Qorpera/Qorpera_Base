@@ -3954,7 +3954,7 @@ describe("removing a session from the Sessions list", () => {
 		store.dispose();
 	});
 
-	it("hands off work to another surface from the session drawer", async () => {
+	it("keeps cross-area handoffs out of the session drawer", async () => {
 		const site = summary();
 		const brand = summary({
 			id: "99999999-9999-4999-8999-999999999902",
@@ -3963,19 +3963,9 @@ describe("removing a session from the Sessions list", () => {
 			archetype: "studio",
 		});
 		const active = session(["staged"], { id: SESSION, surfaceId: site.id, state: "ready" });
-		const spawned = session(["staged"], {
-			id: "33333333-3333-4333-8333-333333333399",
-			surfaceId: brand.id,
-			state: "running",
-			title: "Refresh palette",
-		});
-		const spawnCrossSurfaceSession = vi
-			.fn(async () => spawned)
-			.mockRejectedValueOnce(new Error("Connection interrupted"));
 		const client = fakeClient({
 			listSurfaces: vi.fn(async () => [site, brand]),
 			getSurfaceWorkspace: vi.fn(async () => workspace([active], { surface: site })),
-			spawnCrossSurfaceSession,
 		});
 		const store = storeWith(client);
 		await store.load();
@@ -3986,42 +3976,8 @@ describe("removing a session from the Sessions list", () => {
 		await flush();
 		view.update();
 
-		const toggle = view.el.querySelector<HTMLButtonElement>('[data-act="toggle-handoff"]')!;
-		expect(toggle).not.toBeNull();
-		toggle.click();
-		await flush();
-		view.update();
-
-		const select = view.el.querySelector<HTMLSelectElement>(".surface-handoff-target")!;
-		expect(select.value).toBe(brand.slug);
-		const input = view.el.querySelector<HTMLInputElement>(".surface-handoff-prompt")!;
-		input.value = "Sync hero palette with new landing page";
-		const submit = view.el.querySelector<HTMLButtonElement>('[data-act="submit-handoff"]')!;
-		submit.click();
-		submit.click();
-		expect(submit.disabled).toBe(true);
-		await flush();
-		view.update();
-		expect(spawnCrossSurfaceSession).toHaveBeenCalledTimes(1);
-		expect(view.el.querySelector(".surface-handoff-prompt")).toBe(input);
-		expect(input.value).toBe("Sync hero palette with new landing page");
-		expect(select.value).toBe(brand.slug);
-		expect(view.el.querySelector(".surface-handoff-form [role=alert]")?.textContent).toContain(
-			"Connection interrupted",
-		);
-		expect(submit.disabled).toBe(false);
-		submit.click();
-		await flush();
-		expect(spawnCrossSurfaceSession).toHaveBeenCalledTimes(2);
-		expect(input.value).toBe("");
-
-		expect(spawnCrossSurfaceSession).toHaveBeenCalledWith({
-			sourceSurfaceId: site.id,
-			targetSurfaceSlug: brand.slug,
-			prompt: "Sync hero palette with new landing page",
-			sourceRef: { sessionId: active.id },
-		});
-
+		expect(view.el.querySelector(".surface-drawer.is-open")).not.toBeNull();
+		expect(view.el.querySelector('[data-act="toggle-handoff"], .surface-handoff-form')).toBeNull();
 		view.dispose();
 		store.dispose();
 	});

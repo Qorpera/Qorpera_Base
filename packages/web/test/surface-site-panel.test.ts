@@ -722,6 +722,29 @@ describe("reviewing website proposals", () => {
 		done();
 	});
 
+	it("keeps background checks out of the website's requests for input", async () => {
+		const verifying = { state: "needs_input", approvalBlock: "verification", question: null } as const;
+		const { sessions, exploration } = directions("home", "Homepage");
+		const { store, panel, press, settle, done } = await sitePanel({
+			sessions: [
+				{ ...layer(HERO, "Hero", HERO_CHANGE), ...verifying },
+				sessions[0]!,
+				{ ...sessions[1]!, ...verifying },
+				sessions[2]!,
+			],
+			explorations: [exploration],
+		});
+		expect(panel().querySelector(`[data-key="open:${HERO}"]`)?.textContent).toContain("Verifying");
+		store.openExplorationDrawer(SURFACE, exploration.id);
+		await settle();
+		await press("try:home-1");
+		expect(panel().querySelector('[data-key="try:home-1"] .surface-proposal-status')?.textContent).toBe("Verifying");
+		expect(panel().textContent).not.toMatch(/Needs you|Needs your input/);
+		expect(panel().querySelector('[data-key="review-version"]')).toBeNull();
+		expect(panel().querySelector<HTMLButtonElement>('[data-key="use-version"]')?.disabled).toBe(true);
+		done();
+	});
+
 	it("keeps a trial visible while answering a question and returns to the same decision", async () => {
 		const { sessions, exploration } = directions("home", "Homepage");
 		const asking = {
@@ -1009,6 +1032,15 @@ describe("the website site panel", () => {
 		expect(client.setSurfaceAutoPublish).not.toHaveBeenCalled();
 		expect(client.approveSessionAll).not.toHaveBeenCalled();
 		expect(client.publishSurface).not.toHaveBeenCalled();
+		done();
+	});
+
+	it("does not send a viewer to an approval they cannot give", async () => {
+		const { panel, done } = await sitePanel({
+			sessions: [{ ...layer(HERO, "Hero", HERO_CHANGE), approvalBlock: "mission" }],
+			canWrite: () => false,
+		});
+		expect(panel().querySelector('[data-key="open-cofounder"], [data-key="publish"]')).toBeNull();
 		done();
 	});
 

@@ -1096,19 +1096,7 @@ export class ConnectionsView {
 		return h(
 			"div",
 			{ class: "connection-away" },
-			h(
-				"div",
-				{ class: "settings-copy" },
-				h("strong", null, t("Parallel Claude sessions")),
-				h(
-					"small",
-					null,
-					t("{active} active now · up to {cap} concurrent Claude Code runs", {
-						active: cap.activeCount,
-						cap: cap.effectiveCap,
-					}),
-				),
-			),
+			h("div", { class: "settings-copy" }, h("strong", null, t("Parallel Claude sessions"))),
 			select,
 		);
 	}

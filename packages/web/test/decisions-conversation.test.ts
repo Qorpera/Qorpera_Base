@@ -361,7 +361,8 @@ describe("open decisions in the Co-Founder's chat", () => {
 		wokenBy: "agent",
 		createdAt: `2026-09-05T10:0${n}:00Z`,
 	});
-	it("keeps background work out of the conversation and asks once for the resulting changes", async () => {
+	it("asks once for a verified outcome, binds approval to the review and warns before publishing", async () => {
+		vi.useFakeTimers();
 		const ac = new AbortController();
 		const ready = makeMission({ profileId: profileA.profileId });
 		const updated = {
@@ -378,23 +379,28 @@ describe("open decisions in the Co-Founder's chat", () => {
 			f.store.set({ questions: [], decisions: [] });
 			f.show([update(2, "Checkout is being updated.")]);
 			await settle();
-			const strip = () => f.view.el.querySelector<HTMLElement>(".decision-surface-strip");
-			const approve = () => strip()?.querySelector<HTMLButtonElement>("[data-act=approve-linked-changes]");
-			expect(approve()).toBeFalsy();
+			const dock = f.view.el.querySelector<HTMLElement>(".decision-dock")!;
+			const primary = () => dock.querySelector<HTMLButtonElement>(".decision-actions .btn-primary");
+			expect(dock.hidden).toBe(true);
 			expect(f.view.el.textContent).not.toContain(ready.title);
 			await missions.refresh();
-			await settle();
-			expect(f.view.el.querySelectorAll("[data-act=approve-linked-changes]")).toHaveLength(1);
+			await vi.advanceTimersByTimeAsync(SETTLE_MS + 1);
+			expect(dock.querySelectorAll(".decision-stage .auth-card")).toHaveLength(1);
+			expect(dock.querySelector(".decision-surface-strip")).toBeNull();
 			expect(f.view.el.querySelector(".messages")?.textContent).not.toContain(ready.title);
-			expect(strip()?.textContent).toContain(ready.title);
-			expect(strip()?.textContent).not.toMatch(/mission|agent|tasks|orderId|checkout endpoint/i);
-			const links = [
-				...strip()!.querySelectorAll<HTMLButtonElement>(".decision-surface-links [data-act=surface-open]"),
-			];
+			expect(dock.textContent).toContain(ready.title);
+			expect(dock.textContent).not.toMatch(/mission|agent|tasks|orderId|checkout endpoint/i);
+			expect(primary()?.textContent).toBe("Review changes");
+			primary()!.click();
+			const links = [...dock.querySelectorAll<HTMLButtonElement>(".interaction-options [aria-label^=Review]")];
 			expect(links.map((link) => link.textContent)).toEqual(["Backend API", "Customer Web"]);
+			primary()!.click();
+			expect(client.shipMission).not.toHaveBeenCalled();
+			await vi.advanceTimersByTimeAsync(SETTLE_MS + 1);
 			links[1]!.click();
 			expect(f.openSurface).toHaveBeenCalledWith("customer-web", "99999999-9999-4999-8999-999999999999");
-			const prior = approve()!;
+			expect(client.shipMission).not.toHaveBeenCalled();
+			const prior = primary()!;
 			expect(prior.textContent).toBe("Approve changes");
 			client.shipMission.mockRejectedValueOnce(new Error("Mission approval changed"));
 			client.getMission.mockResolvedValueOnce(updated);
@@ -403,18 +409,62 @@ describe("open decisions in the Co-Founder's chat", () => {
 			await settle();
 			expect(client.shipMission).toHaveBeenCalledTimes(1);
 			expect(client.shipMission).toHaveBeenCalledWith(ready.id, ready.reviewToken, expect.any(AbortSignal));
-			expect(strip()?.querySelector("[role=alert]")?.textContent).toContain("Review them again");
-			expect(strip()?.textContent).not.toContain("Mission");
-			expect(strip()?.textContent).toContain("Approval also publishes changes on Customer Web.");
-			expect(approve()?.textContent).toBe("Approve and publish");
+			expect(dock.querySelector("[role=alert]")?.textContent).toContain("Review them again");
+			expect(dock.textContent).not.toContain("Mission");
+			expect(dock.textContent).toContain("Approval also publishes changes on Customer Web.");
+			expect(primary()?.textContent).toBe("Review changes");
 			prior.click();
+			primary()!.click();
 			expect(client.shipMission).toHaveBeenCalledTimes(1);
-			approve()!.click();
+			expect(primary()?.textContent).toBe("Approve and publish");
+			await vi.advanceTimersByTimeAsync(SETTLE_MS + 1);
+			primary()!.click();
 			await settle();
 			expect(client.shipMission).toHaveBeenCalledTimes(2);
 			expect(client.shipMission).toHaveBeenLastCalledWith(ready.id, updated.reviewToken, expect.any(AbortSignal));
-			expect(approve()).toBeFalsy();
+			expect(dock.hidden).toBe(true);
 			expect(f.view.el.textContent).not.toContain(ready.title);
+		} finally {
+			ac.abort();
+			vi.useRealTimers();
+		}
+	});
+
+	it("uses the same decision tabs as questions and lets the member defer without approving", async () => {
+		const ac = new AbortController();
+		const ready = makeMission({ profileId: profileA.profileId });
+		const client = missionClient(ready);
+		const missions = new MissionsStore(ready.profileId, client, ac.signal);
+		missions.setAccess(true, true);
+		try {
+			const f = setup(true, missions);
+			await settle();
+			const dock = f.view.el.querySelector<HTMLElement>(".decision-dock")!;
+			const stage = dock.querySelector(".decision-stage")!;
+			const tabs = dock.querySelector(".decision-tabs")!;
+			expect(stage.querySelector(".interaction-title")?.textContent).toBe(card.request.title);
+			expect(stage.textContent).not.toContain(ready.title);
+			expect(tabs.querySelectorAll("[role=tab]")).toHaveLength(2);
+			tabs.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+			expect(stage.querySelectorAll(".decision-card")).toHaveLength(1);
+			expect(stage.querySelector(".review-headline")?.textContent).toBe(ready.title);
+			const later = stage.querySelector<HTMLButtonElement>(".decision-actions .btn")!;
+			expect(later.textContent).toBe("Not now");
+			later.click();
+			await missions.refresh();
+			expect(stage.querySelector(".interaction-title")?.textContent).toBe(card.request.title);
+			expect(dock.textContent).not.toContain(ready.title);
+			f.store.set({ questions: [], decisions: [] });
+			await settle();
+			expect(dock.hidden).toBe(true);
+			client.listMissions.mockResolvedValueOnce([{ ...ready, reviewToken: "c".repeat(64) }]);
+			await missions.refresh();
+			expect(stage.querySelector(".review-headline")?.textContent).toBe(ready.title);
+			missions.setAccess(true, false);
+			await settle();
+			expect(dock.hidden).toBe(true);
+			expect(f.answered).not.toHaveBeenCalled();
+			expect(client.shipMission).not.toHaveBeenCalled();
 		} finally {
 			ac.abort();
 		}

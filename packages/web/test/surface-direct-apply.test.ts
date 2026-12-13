@@ -317,8 +317,27 @@ describe("Direct-Apply simple surfaces UX", () => {
 		card.querySelector<HTMLButtonElement>(".surface-agents-collapse")!.click();
 		expect(card.hidden).toBe(true);
 
+		const checking = session([], {
+			surfaceId: DASHBOARD_ID,
+			state: "needs_input",
+			approvalBlock: "verification",
+		});
+		const delegated = session([], {
+			surfaceId: DASHBOARD_ID,
+			state: "running",
+			id: "00000000-0000-4000-8000-000000000033",
+			missionId: "00000000-0000-4000-8000-000000000043",
+			approvalBlock: "mission",
+		});
+		currentWs = workspace([checking, delegated], { surface: dash });
+		await store.refreshWorkspace(DASHBOARD_ID);
+		view.update();
+		expect(win.hidden).toBe(true);
+
 		const askingSession = session([], {
 			surfaceId: DASHBOARD_ID,
+			approvalBlock: "verification",
+			missionId: delegated.missionId,
 			title: "Choose refresh cadence",
 			state: "needs_input",
 			updatedAt: "2026-12-03T11:05:00.000Z",
