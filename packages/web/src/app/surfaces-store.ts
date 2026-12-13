@@ -2082,6 +2082,7 @@ export class SurfacesStore {
 	>();
 	readonly #workspaceEpoch = new Map<string, number>();
 	readonly #latestWorkspaceReq = new Map<string, number>();
+	readonly #websiteRefreshAfter = new Map<string, number>();
 	readonly #inFlightWorkspaceRefreshes = new Set<string>();
 	readonly #hydratedAttempted = new Set<string>();
 	readonly #previewSyncInFlight = new Set<string>();
@@ -2193,6 +2194,11 @@ export class SurfacesStore {
 				() => {
 					if (this.#options.signal.aborted || this.#suspended) return;
 					this.#syncPolling();
+					if (document.visibilityState !== "hidden" && this.#activeSurfaceId) {
+						const id = this.#activeSurfaceId;
+						if (this.#websiteRefreshAfter.has(id)) void this.refreshWorkspace(id);
+						else if (this.state.layered[id] && this.unseenNotesOn(id)) this.store.notify();
+					}
 					if (
 						document.visibilityState !== "hidden" &&
 						this.state.source === "cloud" &&
@@ -2297,7 +2303,15 @@ export class SurfacesStore {
 	}
 
 	seeNotes(sessionId: string): void {
-		if (!this.state.unseenNotes[sessionId]) return;
+		const note = this.state.unseenNotes[sessionId];
+		if (!note) return;
+		if (
+			this.state.layered[note.surfaceId] &&
+			(this.#websiteRefreshAfter.has(note.surfaceId) ||
+				this.isWorkspaceLoading(note.surfaceId) ||
+				(typeof document !== "undefined" && document.visibilityState === "hidden"))
+		)
+			return;
 		this.store.set((state) => {
 			const { [sessionId]: _seen, ...rest } = state.unseenNotes;
 			return { unseenNotes: rest };
@@ -2458,8 +2472,7 @@ export class SurfacesStore {
 		this.#hintTimer = undefined;
 		this.#folderHintTimer = undefined;
 		this.#retryLoadTimer = undefined;
-		for (const timer of this.#previewSyncRetryTimers.values()) clearTimeout(timer);
-		this.#previewSyncRetryTimers.clear();
+		for (const id of this.#previewSyncRetryTimers.keys()) this.#clearPreviewSyncRetry(id, false);
 		const clearedDebounceIds = [...this.#previewSyncDebounceTimers.keys()];
 		for (const timer of this.#previewSyncDebounceTimers.values()) clearTimeout(timer);
 		this.#previewSyncDebounceTimers.clear();
@@ -3428,6 +3441,9 @@ export class SurfacesStore {
 				result = this.workspace(surfaceId);
 			} else {
 				this.#putWorkspace(workspace, false, options);
+				const hint = this.#websiteRefreshAfter.get(surfaceId);
+				if (hint !== undefined && reqId > hint) this.#websiteRefreshAfter.delete(surfaceId);
+				if (this.state.layered[surfaceId] && this.unseenNotesOn(surfaceId)) this.store.notify();
 				result = workspace;
 			}
 		} catch (error) {
@@ -4179,7 +4195,17 @@ export class SurfacesStore {
 					const hasCrew = workspace.activeSessions.length > 0 || openExplorations(workspace).length > 0;
 					if (!activePoll && !hasCrew) continue;
 					refreshed.add(workspace.surface.id);
-					void this.refreshWorkspace(workspace.surface.id, 0, { background: !foreground });
+					const website = foreground && this.state.layered[workspace.surface.id];
+					if (website) this.#websiteRefreshAfter.set(workspace.surface.id, this.#workspaceReqSeq);
+					if (
+						!website ||
+						typeof document === "undefined" ||
+						document.visibilityState !== "hidden" ||
+						this.#workspaceNeedsPoll(workspace) ||
+						this.isSurfaceUpdating(workspace.surface.id)
+					) {
+						void this.refreshWorkspace(workspace.surface.id, 0, { background: !foreground });
+					}
 					if (reloadFiles && activePoll) void this.refreshCloudFiles(workspace.surface);
 				}
 				if (reloadFiles) {
@@ -6641,6 +6667,8 @@ export class SurfacesStore {
 		const surface = workspace?.surface;
 		const website = (response ?? workspace?.previewState)?.website;
 		const surfaceStamp = JSON.stringify([
+			surfaceId,
+			surface?.siteSlug,
 			surface?.liveHeadSha,
 			surface?.unpublishedChangeCount,
 			surface?.repositoryKey,
@@ -6697,7 +6725,7 @@ export class SurfacesStore {
 		const existing = this.#previewSyncRetryTimers.get(surfaceId);
 		if (existing) clearTimeout(existing);
 		const timer = setTimeout(() => {
-			this.#previewSyncRetryTimers.delete(surfaceId);
+			this.#clearPreviewSyncRetry(surfaceId, false);
 			if (this.#options.signal.aborted) return;
 			const stillActive = surfaceId === this.#activeSurfaceId || surfaceId === this.state.drawer?.surfaceId;
 			if (stillActive) this.#maybeAutoSyncPreview(surfaceId);
@@ -7123,10 +7151,14 @@ export class SurfacesStore {
 					return { busy };
 				});
 			}
-			this.#setPreviewSyncing(surfaceId, this.#previewSyncDebounceTimers.has(surfaceId));
 			if (retryKey && !wasForeground && !this.#previewSyncDirty.has(surfaceId)) {
 				this.#schedulePreviewSyncRetry(surfaceId, retryKey);
 			}
+			this.#setPreviewSyncing(
+				surfaceId,
+				this.#previewSyncDebounceTimers.has(surfaceId) ||
+					(this.state.layered[surfaceId] === true && this.#previewSyncRetryTimers.has(surfaceId)),
+			);
 			const waiters = this.#previewSyncWaiters.get(surfaceId);
 			if (waiters) {
 				this.#previewSyncWaiters.delete(surfaceId);
@@ -7153,7 +7185,7 @@ export class SurfacesStore {
 			this.openLayerProposal(surfaceId, `exploration:${drawer.explorationId}`);
 			return;
 		}
-		void this.#syncPreview(surfaceId);
+		if (this.workspace(surfaceId)) void this.#syncPreview(surfaceId);
 	}
 
 	tryLayerVersion(surfaceId: string, proposalId?: string, versionId?: string): void {
@@ -7170,12 +7202,21 @@ export class SurfacesStore {
 		if (state.layerTrial?.versionId !== versionId) void this.#syncPreview(surfaceId);
 	}
 
-	keptPreviewMatchesLayers(surfaceId: string): boolean {
-		const kept = this.workspace(surfaceId)?.previewState.primary.kept;
+	previewMatchesLayers(surfaceId: string, previewId: string | undefined): boolean {
 		return (
-			!!kept &&
-			this.#previewIdSelectionKey.get(kept.previewId) === this.#previewSelectionInfo(surfaceId).selectionKey
+			!!previewId &&
+			this.#previewIdSelectionKey.get(previewId) === this.#previewSelectionInfo(surfaceId).selectionKey
 		);
+	}
+
+	canShowEdgePreview(surfaceId: string, frame: SurfacePreviewFrameState): boolean {
+		const info = this.#previewSelectionInfo(surfaceId);
+		if (!info.hasOpenChanges) return false;
+		if (frame.status === "failed" && frame.kept) return this.previewMatchesLayers(surfaceId, frame.kept.previewId);
+		if (frame.status !== "ready") return true;
+		if (!frame.previewId || [...frame.toggledChangeIds].sort().join(",") !== info.toggledKey) return false;
+		const known = this.#previewIdSelectionKey.get(frame.previewId);
+		return known === undefined || known === info.selectionKey;
 	}
 
 	#websiteHeadChanged(surfaceId: string): boolean {
@@ -7298,8 +7339,10 @@ export class SurfacesStore {
 			this.websitePreview(surface)?.frame?.previewId,
 			surface.autoPublish,
 			surface.publishAsk,
-			unpublishedChanges(this.state, surface.id).map(({ change }) => [change.id, change.headSha]),
-			this.layerSelection(surface.id),
+			unpublishedChanges(this.state, surface.id)
+				.sort((a, b) => a.change.id.localeCompare(b.change.id))
+				.map(({ change }) => [change.id, change.headSha]),
+			this.layerSelection(surface.id).sort((a, b) => a.id.localeCompare(b.id)),
 		]);
 	}
 

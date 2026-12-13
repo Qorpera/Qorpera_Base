@@ -624,6 +624,7 @@
 - Live now shows externally hosted websites in the canvas. Preview starts on the same page and switches to the selected layers. The sidebar toggle stays in the same place when the website sidebar changes size or hides.
 - Website refreshes its preview frame and script together after a release so a cached viewer can’t leave the globe in place of the site’s favicon.
 - Opening a website conversation keeps the current page and selected changes intact. Click Preview again to expand the page across the canvas, then click it again or press Escape to bring the panel back.
+- Website preserves your scroll position when a conversation refreshes with another tab’s preview selection. Reading a change keeps its date and position in the list. Mentions stay unread until the conversation is visible and up to date.
 
 ### Added
 

@@ -98,6 +98,13 @@ function wordOf(target: SurfacePublishTarget): PublishWord {
 	return target === "github_pr" ? "pr" : target === "github_push" ? "push" : "edge";
 }
 
+function layerTime({ session }: SurfaceLayer): number {
+	return session.changes.reduce(
+		(latest, change) => Math.max(latest, Date.parse(change.createdAt)),
+		Date.parse(session.createdAt),
+	);
+}
+
 function hostName(provider: SurfaceExternalHostProvider | null | undefined): string {
 	return provider === "cloudflare" ? "Cloudflare" : provider === "vercel" ? "Vercel" : t("your host");
 }
@@ -882,7 +889,9 @@ export class SurfaceSitePanel {
 
 	#layersView(surface: SurfaceSummary): HTMLElement {
 		const store = this.#host.store;
-		const layers = store.layers(surface.id);
+		const layers = store
+			.layers(surface.id)
+			.sort((a, b) => layerTime(b) - layerTime(a) || a.session.id.localeCompare(b.session.id));
 		const run = store.layerPublish(surface.id);
 		const busy = Boolean(run && run.step !== "done" && run.step !== "failed");
 		const proposals = layerProposals(store.workspace(surface.id));
@@ -926,7 +935,7 @@ export class SurfaceSitePanel {
 				? mark.label || session.currentActivity?.trim() || t("Building")
 				: mark.mark === "is-failed" || mark.mark === "is-asking"
 					? mark.label
-					: conversationTimestampLabel(new Date(session.updatedAt));
+					: conversationTimestampLabel(new Date(layerTime(layer)));
 		const title = session.title || session.prompt;
 		const reading = this.#conversationId === session.id;
 		const row = h(
