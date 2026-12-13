@@ -1384,13 +1384,15 @@ export class SurfaceView {
 		this.#drawChrome(surface);
 		const layered = this.#isLayered(surface);
 		const sessionShown = layered && state.drawer?.surfaceId === surface.id;
+		if (layered) this.#sitePanel.adoptConversation(this.#drawer.el);
+		else if (this.#drawer.el.parentElement !== this.#stage) this.#sitePanel.el.before(this.#drawer.el);
 		this.#drawer.el.hidden = directApply || (layered && !sessionShown);
-		this.#drawer.update(directApply || (layered && !sessionShown) ? undefined : surface);
 		this.#agentsWindow.update(directApply ? surface : undefined);
 		this.#drawToast();
-		const panelOpen = !directApply && (layered ? sessionShown : store.isPreviewPanelOpen(surface.id));
+		const panelOpen = !directApply && !layered && store.isPreviewPanelOpen(surface.id);
 		this.el.classList.toggle("has-drawer", panelOpen);
 		this.#drawSitePanel(surface);
+		this.#drawer.update(this.#drawer.el.hidden ? undefined : surface);
 		const effectiveDevice =
 			reportMode || surface.archetype !== "live_build"
 				? "desktop"
@@ -1745,11 +1747,9 @@ export class SurfaceView {
 			const surfaceId = surface.id;
 			queueMicrotask(() => store.useLayers(surfaceId, layered));
 		}
-		const sessionShown = layered && store.state.drawer?.surfaceId === surface.id;
-		const shown = layered && !sessionShown;
-		this.#sitePanel.el.hidden = !shown;
+		this.#sitePanel.el.hidden = !layered;
 		this.el.classList.toggle("is-website", layered);
-		this.el.classList.toggle("has-site-panel", shown);
+		this.el.classList.toggle("has-site-panel", layered);
 		if (layered) {
 			this.#sitePanel.adoptComposer(this.#composer);
 			this.#sitePanel.update(surface);
@@ -1758,8 +1758,8 @@ export class SurfaceView {
 				this.#canvas.insertBefore(this.#composer, this.#agentsWindow.el);
 			this.#sitePanel.update(undefined);
 		}
-		this.el.classList.toggle("is-site-tall", shown && this.#sitePanel.tall);
-		const gate = shown ? this.#sitePanel.gate() : undefined;
+		this.el.classList.toggle("is-site-tall", layered && this.#sitePanel.tall);
+		const gate = layered ? this.#sitePanel.gate() : undefined;
 		this.el.classList.toggle("is-site-preview", layered && store.state.mode === "preview" && !gate);
 		const trial = store.state.layerTrial;
 		this.#trialLabel.hidden =
@@ -2992,7 +2992,7 @@ export class SurfaceView {
 			return;
 		}
 		if (event.key === "Escape") {
-			if (!document.querySelector("dialog[open], .settings-overlay") && this.#sitePanel.escapeProposal()) {
+			if (!document.querySelector("dialog[open], .settings-overlay") && this.#sitePanel.escape()) {
 				event.preventDefault();
 				return;
 			}

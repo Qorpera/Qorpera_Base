@@ -185,8 +185,47 @@ export class SurfaceSitePanel {
 	readonly #host: SurfaceSitePanelHost;
 	readonly #picker: LayerProposalPicker;
 	readonly #top = h("div", { class: "surface-site-top" });
-	readonly #body = h("div", { class: "surface-site-body" });
+	readonly #count = h("span", { class: "surface-site-count" });
+	readonly #live = h(
+		"button",
+		{
+			type: "button",
+			class: "surface-site-seg-btn",
+			"data-key": "show-live",
+			onClick: () => {
+				const store = this.#host.store;
+				if (store.state.mode === "live") return;
+				if (this.#conversationId) store.closeDrawer();
+				store.setMode("live");
+			},
+		},
+		h("span", { class: "surface-site-live-dot", "aria-hidden": "true" }),
+		t("Live now"),
+	);
+	readonly #preview = h(
+		"button",
+		{
+			type: "button",
+			class: "surface-site-seg-btn",
+			"data-key": "show-preview",
+			onClick: () => this.#togglePreview(),
+		},
+		t("Preview"),
+		this.#count,
+	);
+	readonly #modes = h(
+		"div",
+		{ class: "surface-site-seg", role: "group", "aria-label": t("Show on the page") },
+		this.#live,
+		this.#preview,
+	);
+	readonly #items = h("div", { class: "surface-site-items" });
+	readonly #current = h("div", { class: "surface-site-current" });
+	readonly #conversation = h("div", { class: "surface-site-conversation", hidden: true }, this.#current);
+	readonly #following = h("div", { class: "surface-site-layer-list" });
+	readonly #body = h("div", { class: "surface-site-body" }, this.#items, this.#conversation, this.#following);
 	readonly #foot = h("div", { class: "surface-site-foot" });
+	readonly #content = h("div", { class: "surface-site-content" }, this.#body, this.#foot);
 	readonly #askSlot = h("div", { class: "surface-site-ask" });
 	readonly #publishSlot = h("div", { class: "surface-site-publish-slot" });
 	readonly #passwordInput = h("input", {
@@ -236,6 +275,8 @@ export class SurfaceSitePanel {
 	#password: string | undefined;
 	#passwordRead: AbortController | undefined;
 	#siteOpen = false;
+	#folded = false;
+	#conversationId?: string;
 	#pending: SiteAccess | null = null;
 	#accessStep: "idle" | "applying" | "done" = "idle";
 	#accessProblem: string | undefined;
@@ -284,7 +325,7 @@ export class SurfaceSitePanel {
 				this.#host.changed();
 			},
 		});
-		this.el.append(this.#top, this.#body, this.#foot);
+		this.el.append(this.#top, this.#content);
 		this.#foot.append(this.#askSlot, this.#publishSlot);
 		this.#domainInput.addEventListener("keydown", (event) => {
 			if (event.key !== "Enter") return;
@@ -313,8 +354,14 @@ export class SurfaceSitePanel {
 		host.signal.addEventListener("abort", () => this.#reset());
 	}
 
-	escapeProposal(): boolean {
-		return Boolean(this.#surface && !this.el.hidden && this.#picker.escape(this.#surface.id));
+	escape(): boolean {
+		if (!this.#surface || this.el.hidden) return false;
+		if (this.#folded) {
+			this.#togglePreview();
+			this.#preview.focus({ preventScroll: true });
+			return true;
+		}
+		return !this.#conversationId && this.#picker.escape(this.#surface.id);
 	}
 
 	get siteOpen(): boolean {
@@ -322,7 +369,35 @@ export class SurfaceSitePanel {
 	}
 
 	get tall(): boolean {
-		return this.#siteOpen || this.#host.store.state.mode !== "live";
+		return this.#siteOpen || (!this.#folded && this.#host.store.state.mode !== "live");
+	}
+
+	adoptConversation(conversation: HTMLElement): void {
+		if (conversation.parentElement !== this.#conversation) this.#conversation.append(conversation);
+	}
+
+	#togglePreview(): void {
+		const store = this.#host.store;
+		if (store.state.mode !== "preview") {
+			store.setMode("preview");
+			return;
+		}
+		this.#folded = !this.#folded;
+		this.#disarm();
+		if (this.#confirmUndo) {
+			this.#confirmUndo = undefined;
+			this.#paint(true);
+		}
+		this.#syncSize();
+		this.#host.changed();
+	}
+
+	#syncSize(): void {
+		const tall = this.tall;
+		this.el.classList.toggle("is-tall", tall);
+		this.#content.inert = !tall;
+		this.#preview.setAttribute("aria-expanded", String(tall));
+		this.#preview.title = tall && this.#host.store.state.mode === "preview" ? t("Hide changes") : t("Show changes");
 	}
 
 	adoptComposer(composer: HTMLElement): void {
@@ -425,6 +500,8 @@ export class SurfaceSitePanel {
 
 	#reset(): void {
 		this.#picker.reset();
+		this.#folded = false;
+		this.#conversationId = undefined;
 		this.#reviewOpen = false;
 		this.#askOpen = false;
 		this.#reviewBusy = false;
@@ -647,22 +724,39 @@ export class SurfaceSitePanel {
 		const height = before?.parentElement?.offsetHeight;
 		const byKey = (key: string) =>
 			[...this.el.querySelectorAll<HTMLElement>("[data-key]")].find((item) => item.dataset.key === key);
-		const tall = this.tall;
-		this.el.classList.toggle("is-tall", tall);
+		const drawer = store.state.drawer;
+		const reading =
+			!this.#siteOpen && drawer?.surfaceId === surface.id && store.session(drawer.sessionId)
+				? drawer.sessionId
+				: undefined;
+		const changedThread = reading !== this.#conversationId;
+		const previousThread = this.#conversationId;
+		this.#conversationId = reading;
+		if (this.#siteOpen || store.state.mode !== "preview" || (changedThread && reading)) this.#folded = false;
 		this.el.classList.toggle("is-site-open", this.#siteOpen);
-		this.#top.replaceChildren(...this.#topRow(surface));
-		const showLayers = !this.#siteOpen && this.#host.store.state.mode !== "live";
-		this.#body.hidden = !tall;
+		this.#drawTop(surface);
+		this.#syncSize();
+		const showLayers = !this.#siteOpen && !reading;
 		this.#foot.hidden = !showLayers || this.#picker.editing;
-		this.el.classList.toggle("is-picking", picking);
-		if (this.#siteOpen)
-			this.#body.replaceChildren(this.#wizard > 0 ? this.#wizardView(surface) : this.#siteView(surface));
-		else if (showLayers) this.#body.replaceChildren(this.#layersView(surface));
-		else this.#body.replaceChildren();
+		this.el.classList.toggle("is-picking", picking && !reading);
+		this.#conversation.hidden = !reading;
+		this.#current.replaceChildren();
+		this.#following.replaceChildren();
+		this.#items.replaceChildren(
+			this.#siteOpen
+				? this.#wizard > 0
+					? this.#wizardView(surface)
+					: this.#siteView(surface)
+				: this.#layersView(surface),
+		);
 		if (showLayers && !picking) this.#publishSlot.replaceChildren(this.#publishView(surface));
 		else this.#publishSlot.replaceChildren();
 		this.#publishSlot.hidden = picking;
 		this.#body.scrollTop = top;
+		if (changedThread && !this.#siteOpen) {
+			if (reading) this.#conversation.scrollIntoView?.({ block: "nearest" });
+			else if (previousThread && this.tall) byKey(`open:${previousThread}`)?.focus({ preventScroll: true });
+		}
 		const expanded = this.#body.querySelector<HTMLElement>(".surface-proposal.is-open .surface-proposal-head");
 		if (previousKey !== expanded?.dataset.key) {
 			const motion = !window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
@@ -707,7 +801,7 @@ export class SurfaceSitePanel {
 		return { tone: "is-live", short: t("Live for everyone") };
 	}
 
-	#topRow(surface: SurfaceSummary): HTMLElement[] {
+	#drawTop(surface: SurfaceSummary): void {
 		const store = this.#host.store;
 		const name = this.#siteName();
 		const status = this.#status();
@@ -741,7 +835,7 @@ export class SurfaceSitePanel {
 			),
 		);
 		if (this.#siteOpen) {
-			return [
+			this.#top.replaceChildren(
 				address,
 				h(
 					"button",
@@ -754,41 +848,17 @@ export class SurfaceSitePanel {
 					},
 					t("Done"),
 				),
-			];
+			);
+			return;
 		}
 		const preview = store.state.mode !== "live";
 		const ready = store.layers(surface.id).filter((layer) => layer.ready).length;
-		return [
-			address,
-			h(
-				"div",
-				{ class: "surface-site-seg", role: "group", "aria-label": t("Show on the page") },
-				h(
-					"button",
-					{
-						type: "button",
-						class: "surface-site-seg-btn",
-						"aria-pressed": String(!preview),
-						"data-key": "show-live",
-						onClick: () => store.setMode("live"),
-					},
-					h("span", { class: "surface-site-live-dot", "aria-hidden": "true" }),
-					t("Live now"),
-				),
-				h(
-					"button",
-					{
-						type: "button",
-						class: "surface-site-seg-btn",
-						"aria-pressed": String(preview),
-						"data-key": "show-preview",
-						onClick: () => store.setMode("preview"),
-					},
-					t("Preview"),
-					h("span", { class: `surface-site-count${ready > 0 ? " has-layers" : ""}` }, String(ready)),
-				),
-			),
-		];
+		this.#live.setAttribute("aria-pressed", String(!preview));
+		this.#preview.setAttribute("aria-pressed", String(preview));
+		this.#count.textContent = String(ready);
+		this.#count.classList.toggle("has-layers", ready > 0);
+		if (this.#modes.parentElement === this.#top) this.#top.firstElementChild?.replaceWith(address);
+		else this.#top.replaceChildren(address, this.#modes);
 	}
 
 	#toggleSite(): void {
@@ -822,6 +892,13 @@ export class SurfaceSitePanel {
 		const proposalRows = proposals
 			.filter((proposal) => !proposal.parentId)
 			.map((proposal) => this.#picker.row(surface, nested?.parentId === proposal.id ? nested : proposal, busy));
+		if (this.#conversationId) {
+			const index = layers.findIndex((layer) => layer.session.id === this.#conversationId);
+			if (index < 0) return h("div");
+			this.#current.replaceChildren(rows[index]!);
+			this.#following.replaceChildren(...rows.slice(index + 1), ...proposalRows);
+			return h("div", { class: "surface-site-layer-list" }, ...rows.slice(0, index));
+		}
 		return h(
 			"div",
 			{ class: "surface-site-layers" },
@@ -848,6 +925,7 @@ export class SurfaceSitePanel {
 					? mark.label
 					: conversationTimestampLabel(new Date(session.updatedAt));
 		const title = session.title || session.prompt;
+		const reading = this.#conversationId === session.id;
 		const row = h(
 			"div",
 			{ class: `surface-site-layer${layer.on ? " is-on" : ""}${working ? " is-working" : ""}` },
@@ -857,8 +935,9 @@ export class SurfaceSitePanel {
 					type: "button",
 					class: "surface-site-layer-open",
 					"data-key": `open:${session.id}`,
-					title: t("Open {title}", { title }),
-					onClick: () => store.openDrawer(surface.id, session.id),
+					title: reading ? t("Close conversation") : t("Open {title}", { title }),
+					"aria-expanded": String(reading),
+					onClick: () => (reading ? store.closeDrawer() : store.openDrawer(surface.id, session.id)),
 				},
 				h(
 					"span",
@@ -866,6 +945,7 @@ export class SurfaceSitePanel {
 					n > 0 ? String(n) : "",
 				),
 				h("span", { class: "surface-site-layer-copy" }, h("b", null, title), h("span", { class: mark.mark }, meta)),
+				icon("chevron-down"),
 			),
 		);
 		if (layer.ready) {
@@ -1144,6 +1224,7 @@ export class SurfaceSitePanel {
 
 	#publishClick(surface: SurfaceSummary): void {
 		const store = this.#host.store;
+		if (!this.tall || this.#conversationId || this.#siteOpen || store.state.mode !== "preview") return;
 		if (store.layerPublish(surface.id)?.step === "failed") store.clearLayerPublish(surface.id);
 		if (
 			this.#reviewBusy ||

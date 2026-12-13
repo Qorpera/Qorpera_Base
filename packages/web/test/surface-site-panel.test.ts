@@ -671,6 +671,95 @@ describe("reviewing website proposals", () => {
 		done();
 	});
 
+	it("opens conversations inline without recomposing the preview, even for a change that is off", async () => {
+		const { store, client, panel, view, press, done } = await sitePanel({
+			shown: externalWebsite,
+			website: websitePreview,
+			sessions: [layer(HERO, "Homepage", HERO_CHANGE), layer(SUMMIT, "Pricing", SUMMIT_CHANGE)],
+		});
+		await press(`layer:${SUMMIT}`);
+		const frame = view.el.querySelector("iframe.surface-frame");
+		expect(frame).not.toBeNull();
+		vi.mocked(client.setPreviewSelection).mockClear();
+		vi.mocked(client.mintPreviewPass)?.mockClear();
+		vi.mocked(client.getSurfaceWorkspace).mockClear();
+		for (const id of [HERO, SUMMIT]) {
+			await press(`open:${id}`);
+			expect(panel().hidden).toBe(false);
+			expect(view.el.classList.contains("has-drawer")).toBe(false);
+			expect(panel().querySelector(".surface-site-conversation .surface-drawer.is-open")).not.toBeNull();
+			expect(panel().querySelector(`[data-key="open:${id}"]`)?.getAttribute("aria-expanded")).toBe("true");
+			expect(store.previewSelection(SURFACE).toggledChangeIds).toEqual([HERO_CHANGE]);
+			expect(store.isPreviewSyncing(SURFACE)).toBe(false);
+			expect(view.el.querySelector("iframe.surface-frame")).toBe(frame);
+		}
+		await press(`open:${SUMMIT}`);
+		expect(store.state.drawer).toBeUndefined();
+		expect(panel().querySelector(".surface-site-conversation:not([hidden])")).toBeNull();
+		expect(view.el.querySelector("iframe.surface-frame")).toBe(frame);
+		expect(client.setPreviewSelection).not.toHaveBeenCalled();
+		expect(client.mintPreviewPass).not.toHaveBeenCalled();
+		expect(client.getSurfaceWorkspace).not.toHaveBeenCalled();
+		done();
+	});
+
+	it("uses Preview again to hide and restore a conversation without losing the page, trial or draft", async () => {
+		const { sessions, exploration } = directions("home", "Homepage");
+		const { store, client, panel, view, press, type, settle, done } = await sitePanel({
+			shown: externalWebsite,
+			website: websitePreview,
+			sessions: [layer(HERO, "Reminder", HERO_CHANGE), ...sessions],
+			explorations: [exploration],
+		});
+		await press("exploration:home");
+		await press("try:home-1");
+		const selection = store.previewSelection(SURFACE);
+		const frame = view.el.querySelector("iframe.surface-frame");
+		expect(frame).not.toBeNull();
+		await press(`open:${HERO}`);
+		const input = panel().querySelector<HTMLInputElement>(".surface-drawer-input")!;
+		await type(input, "Keep the heading");
+		const preview = () => panel().querySelector<HTMLButtonElement>('[data-key="show-preview"]')!;
+		const content = panel().querySelector<HTMLElement>(".surface-site-content")!;
+		vi.mocked(client.setPreviewSelection).mockClear();
+		vi.mocked(client.getSurfaceWorkspace).mockClear();
+		await press("show-preview");
+		expect(store.state.mode).toBe("preview");
+		expect(preview().getAttribute("aria-pressed")).toBe("true");
+		expect(preview().getAttribute("aria-expanded")).toBe("false");
+		expect(content.inert).toBe(true);
+		expect(view.el.classList.contains("is-site-tall")).toBe(false);
+		await press("show-preview");
+		expect(preview().getAttribute("aria-expanded")).toBe("true");
+		expect(content.inert).toBe(false);
+		await press("show-preview");
+		window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+		await settle();
+		expect(view.el.classList.contains("is-site-tall")).toBe(true);
+		expect(store.state.drawer?.sessionId).toBe(HERO);
+		expect(panel().querySelector(".surface-drawer-input")).toBe(input);
+		expect(input.value).toBe("Keep the heading");
+		expect(store.state.layerTrial?.sessionId).toBe("home-1");
+		expect(store.previewSelection(SURFACE)).toEqual(selection);
+		expect(view.el.querySelector("iframe.surface-frame")).toBe(frame);
+		expect(client.setPreviewSelection).not.toHaveBeenCalled();
+		expect(client.getSurfaceWorkspace).not.toHaveBeenCalled();
+		done();
+	});
+
+	it("disarms publishing when the preview fills the canvas", async () => {
+		const { client, press, text, done } = await sitePanel();
+		await press("publish");
+		expect(text('[data-key="publish"]')).toBe("Confirm publish");
+		await press("show-preview");
+		await press("show-preview");
+		await press("publish");
+		expect(text('[data-key="publish"]')).toBe("Confirm publish");
+		expect(client.approveSessionAll).not.toHaveBeenCalled();
+		expect(client.publishSurface).not.toHaveBeenCalled();
+		done();
+	});
+
 	it("keeps revisions in the layer conversation without offering a second approval or changing its switch", async () => {
 		const { store, client, view, press, type, settle, done } = await sitePanel();
 		const drawer = view.el.querySelector<HTMLElement>(".surface-drawer")!;
@@ -684,13 +773,18 @@ describe("reviewing website proposals", () => {
 		expect(
 			drawer.querySelector('[data-act="approve-all"], [data-act="approve"], [data-act="open-publish"]'),
 		).toBeNull();
+		const details = drawer.querySelector<HTMLDetailsElement>(".surface-site-details")!;
+		expect(details.open).toBe(false);
+		expect(details.querySelector('[data-act="quote-change"]')).not.toBeNull();
+		details.querySelector("summary")!.click();
 		await click("quote-change");
 		await type(input(), "Shorten the headline");
-		await click("close");
+		await press(`open:${HERO}`);
 		await press(`open:${SUMMIT}`);
+		expect(details.open).toBe(false);
 		expect(input().value).toBe("");
 		await type(input(), "Draft on another layer");
-		await click("close");
+		await press(`open:${SUMMIT}`);
 		await press(`open:${HERO}`);
 		expect(input().value).toBe("Shorten the headline");
 		const reply = vi.mocked(client.replySurfaceSession);
@@ -708,11 +802,12 @@ describe("reviewing website proposals", () => {
 			HERO_CHANGE,
 		);
 		expect(input().value).toBe("");
-		await click("close");
+		await press(`open:${HERO}`);
 		expect(store.layers(SURFACE).find((item) => item.session.id === HERO)?.on).toBe(false);
 		expect(store.previewSelection(SURFACE).toggledChangeIds).toEqual([SUMMIT_CHANGE]);
 		await press(`open:${SUMMIT}`);
 		expect(input().value).toBe("Draft on another layer");
+		details.querySelector("summary")!.click();
 		await click("discard-session-armed");
 		expect(client.discardSurfaceSession).not.toHaveBeenCalled();
 		await click("discard-session-armed");
