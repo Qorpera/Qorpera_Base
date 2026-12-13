@@ -127,6 +127,7 @@ interface Setup {
 	readonly shownPreview?: () => string | undefined;
 	readonly realDoor?: boolean;
 	readonly mount?: SurfaceViewHost["mount"];
+	readonly realtimeLive?: () => boolean;
 	readonly website?: () => SurfaceWebsitePreview;
 	readonly shown?: Partial<SurfaceSummary>;
 	readonly failFirstPass?: boolean;
@@ -276,6 +277,7 @@ async function sitePanel(setup: Setup = {}) {
 	});
 	const store = storeWith(client, {
 		userId: "me",
+		realtimeLive: setup.realtimeLive,
 		memberName: (id) => (id === "alex" ? "Alex" : undefined),
 		publishers: () => [
 			{ userId: "alex", name: "Alex" },
@@ -845,56 +847,73 @@ describe("reviewing website proposals", () => {
 		done();
 	});
 
-	it("waits for a visible website's deferred workspace before acknowledging a mention", async () => {
-		const hero = layer(HERO, "Homepage", HERO_CHANGE);
-		const { client, press, done, current, store, settle, panel } = await sitePanel({
-			shown: externalWebsite,
-			website: websitePreview,
-			sessions: [hero],
-			teammates: true,
-		});
-		await press(`layer:${HERO}`);
-		await press(`open:${HERO}`);
-		const read = vi.mocked(client.getSurfaceWorkspace).mockClear();
-		const save = vi.mocked(client.setPreviewSelection).mockClear();
-		const pending = deferred<SurfaceWorkspace>();
-		read.mockReturnValueOnce(pending.promise);
-		Object.assign(client, {
-			unseenSurfaceNotes: vi.fn(async () => [{ sessionId: HERO, surfaceId: SURFACE, count: 1 }]),
-		});
-		const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
-		vi.useFakeTimers();
-		store.onRealtimeHint("surfaces");
-		await vi.advanceTimersByTimeAsync(200);
-		vi.useRealTimers();
-		await settle();
-		expect(store.unseenNotesOn(SURFACE)).toBe(1);
-		expect(client.markSurfaceNotesSeen).not.toHaveBeenCalled();
-		expect(read).not.toHaveBeenCalled();
-		expect(save).not.toHaveBeenCalled();
-		visibility.mockReturnValue("visible");
-		document.dispatchEvent(new Event("visibilitychange"));
-		await settle();
-		expect(read).toHaveBeenCalledOnce();
-		expect(client.markSurfaceNotesSeen).not.toHaveBeenCalled();
-		pending.reject(new Error("offline"));
-		await settle();
-		expect(client.markSurfaceNotesSeen).not.toHaveBeenCalled();
-		const note = sessionMessage("mention", "note", "Check the headline", { sessionId: HERO, authorUserId: "alex" });
-		read.mockResolvedValueOnce(
-			workspace([{ ...hero, messages: [note] }], {
-				surface: current(),
-				previewState: { ...readyPreview([HERO_CHANGE]), website: websitePreview() },
-			}),
-		);
-		await store.refreshWorkspace(SURFACE);
-		await settle();
-		expect(panel().textContent).toContain(note.text);
-		expect(client.markSurfaceNotesSeen).toHaveBeenCalledExactlyOnceWith(HERO);
-		expect(store.unseenNotesOn(SURFACE)).toBe(0);
-		expect(save).toHaveBeenCalledExactlyOnceWith(SURFACE, { toggledChangeIds: [], explorationSessionId: null });
-		done();
-	});
+	it.each(["idle hidden", "running hidden", "visible"])(
+		"waits for a fresh conversation before acknowledging a mention on a %s website",
+		async (mode) => {
+			const hero = layer(HERO, "Homepage", HERO_CHANGE);
+			const running = session([], { id: BADGES, state: "running" });
+			const { client, press, done, current, store, settle, panel } = await sitePanel({
+				shown: externalWebsite,
+				website: websitePreview,
+				sessions: mode === "running hidden" ? [hero, running] : [hero],
+				teammates: true,
+				realtimeLive: () => true,
+			});
+			await press(`layer:${HERO}`);
+			await press(`open:${HERO}`);
+			const read = vi.mocked(client.getSurfaceWorkspace).mockClear();
+			const save = vi.mocked(client.setPreviewSelection).mockClear();
+			const pending = deferred<SurfaceWorkspace>();
+			read.mockReturnValueOnce(pending.promise);
+			Object.assign(client, {
+				unseenSurfaceNotes: vi.fn(async () => [{ sessionId: HERO, surfaceId: SURFACE, count: 1 }]),
+			});
+			const visibility = vi
+				.spyOn(document, "visibilityState", "get")
+				.mockReturnValue(mode === "visible" ? "visible" : "hidden");
+			const show = () => {
+				visibility.mockReturnValue("visible");
+				document.dispatchEvent(new Event("visibilitychange"));
+			};
+			vi.useFakeTimers();
+			store.onRealtimeHint("surfaces");
+			await vi.advanceTimersByTimeAsync(200);
+			vi.useRealTimers();
+			await settle();
+			expect(store.unseenNotesOn(SURFACE)).toBe(1);
+			expect(client.markSurfaceNotesSeen).not.toHaveBeenCalled();
+			expect(save).not.toHaveBeenCalled();
+			if (mode === "idle hidden") {
+				expect(read).not.toHaveBeenCalled();
+				show();
+				await settle();
+			}
+			expect(read).toHaveBeenCalledOnce();
+			expect(client.markSurfaceNotesSeen).not.toHaveBeenCalled();
+			pending.reject(new Error("offline"));
+			await settle();
+			expect(client.markSurfaceNotesSeen).not.toHaveBeenCalled();
+			const note = sessionMessage("mention", "note", "Check the headline", {
+				sessionId: HERO,
+				authorUserId: "alex",
+			});
+			read.mockResolvedValueOnce(
+				workspace([{ ...hero, messages: [note] }], {
+					surface: current(),
+					previewState: { ...readyPreview([HERO_CHANGE]), website: websitePreview() },
+				}),
+			);
+			if (mode === "running hidden") show();
+			else await store.refreshWorkspace(SURFACE);
+			await settle();
+			expect(read).toHaveBeenCalledTimes(2);
+			expect(panel().textContent).toContain(note.text);
+			expect(client.markSurfaceNotesSeen).toHaveBeenCalledExactlyOnceWith(HERO);
+			expect(store.unseenNotesOn(SURFACE)).toBe(0);
+			expect(save).toHaveBeenCalledExactlyOnceWith(SURFACE, { toggledChangeIds: [], explorationSessionId: null });
+			done();
+		},
+	);
 
 	it("keeps Publish armed when chat activity only reorders the same changes", async () => {
 		const sessions = [layer(HERO, "Homepage", HERO_CHANGE), layer(SUMMIT, "Pricing", SUMMIT_CHANGE)];

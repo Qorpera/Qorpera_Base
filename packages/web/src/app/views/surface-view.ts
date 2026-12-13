@@ -1719,8 +1719,11 @@ export class SurfaceView {
 			return frame?.status === "ready" && frame.previewId === this.#deployedPreviewId ? frame : undefined;
 		}
 		const { primary } = preview;
-		if (!external && !store.state.layered[surface.id])
-			return primary.status === "live_baseline" ? undefined : primary;
+		if (!external) {
+			if (primary.status === "live_baseline") return;
+			if (store.state.layered[surface.id] && !store.canShowEdgePreview(surface.id, primary)) return;
+			return primary;
+		}
 		const selected = store.shownPreviewChangeCount(surface.id) > 0;
 		const syncing = store.isPreviewSyncing(surface.id);
 		if (selected && syncing) return;

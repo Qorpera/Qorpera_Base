@@ -2082,6 +2082,7 @@ export class SurfacesStore {
 	>();
 	readonly #workspaceEpoch = new Map<string, number>();
 	readonly #latestWorkspaceReq = new Map<string, number>();
+	readonly #websiteRefreshAfter = new Map<string, number>();
 	readonly #inFlightWorkspaceRefreshes = new Set<string>();
 	readonly #hydratedAttempted = new Set<string>();
 	readonly #previewSyncInFlight = new Set<string>();
@@ -2124,7 +2125,6 @@ export class SurfacesStore {
 	#suspended = false;
 	#visitAbort = new AbortController();
 	#pendingHintFiles = false;
-	#hiddenWebsiteHint: { surfaceId: string; afterRequest: number } | undefined;
 	#undoSeq = 0;
 	#noteSeq = 0;
 	#localSeq = 0;
@@ -2196,7 +2196,7 @@ export class SurfacesStore {
 					this.#syncPolling();
 					if (document.visibilityState !== "hidden" && this.#activeSurfaceId) {
 						const id = this.#activeSurfaceId;
-						if (this.#hiddenWebsiteHint?.surfaceId === id) void this.refreshWorkspace(id);
+						if (this.#websiteRefreshAfter.has(id)) void this.refreshWorkspace(id);
 						else if (this.state.layered[id] && this.unseenNotesOn(id)) this.store.notify();
 					}
 					if (
@@ -2307,7 +2307,7 @@ export class SurfacesStore {
 		if (!note) return;
 		if (
 			this.state.layered[note.surfaceId] &&
-			(this.#hiddenWebsiteHint?.surfaceId === note.surfaceId ||
+			(this.#websiteRefreshAfter.has(note.surfaceId) ||
 				this.isWorkspaceLoading(note.surfaceId) ||
 				(typeof document !== "undefined" && document.visibilityState === "hidden"))
 		)
@@ -2460,7 +2460,6 @@ export class SurfacesStore {
 	suspend(): void {
 		if (this.#options.signal.aborted || this.#suspended) return;
 		this.#suspended = true;
-		this.#hiddenWebsiteHint = undefined;
 		this.#visitAbort.abort();
 		if (this.state.source === "loading") this.#loaded = undefined;
 		this.#activeSurfaceId = undefined;
@@ -3442,14 +3441,8 @@ export class SurfacesStore {
 				result = this.workspace(surfaceId);
 			} else {
 				this.#putWorkspace(workspace, false, options);
-				if (
-					this.#hiddenWebsiteHint?.surfaceId === surfaceId &&
-					reqId > this.#hiddenWebsiteHint.afterRequest &&
-					typeof document !== "undefined" &&
-					document.visibilityState !== "hidden"
-				) {
-					this.#hiddenWebsiteHint = undefined;
-				}
+				const hint = this.#websiteRefreshAfter.get(surfaceId);
+				if (hint !== undefined && reqId > hint) this.#websiteRefreshAfter.delete(surfaceId);
 				if (this.state.layered[surfaceId] && this.unseenNotesOn(surfaceId)) this.store.notify();
 				result = workspace;
 			}
@@ -4202,16 +4195,15 @@ export class SurfacesStore {
 					const hasCrew = workspace.activeSessions.length > 0 || openExplorations(workspace).length > 0;
 					if (!activePoll && !hasCrew) continue;
 					refreshed.add(workspace.surface.id);
+					const website = foreground && this.state.layered[workspace.surface.id];
+					if (website) this.#websiteRefreshAfter.set(workspace.surface.id, this.#workspaceReqSeq);
 					if (
-						workspace.surface.id === this.#activeSurfaceId &&
-						this.state.layered[workspace.surface.id] &&
-						typeof document !== "undefined" &&
-						document.visibilityState === "hidden" &&
-						!this.#workspaceNeedsPoll(workspace) &&
-						!this.isSurfaceUpdating(workspace.surface.id)
+						!website ||
+						typeof document === "undefined" ||
+						document.visibilityState !== "hidden" ||
+						this.#workspaceNeedsPoll(workspace) ||
+						this.isSurfaceUpdating(workspace.surface.id)
 					) {
-						this.#hiddenWebsiteHint = { surfaceId: workspace.surface.id, afterRequest: this.#workspaceReqSeq };
-					} else {
 						void this.refreshWorkspace(workspace.surface.id, 0, { background: !foreground });
 					}
 					if (reloadFiles && activePoll) void this.refreshCloudFiles(workspace.surface);
@@ -7215,6 +7207,16 @@ export class SurfacesStore {
 			!!previewId &&
 			this.#previewIdSelectionKey.get(previewId) === this.#previewSelectionInfo(surfaceId).selectionKey
 		);
+	}
+
+	canShowEdgePreview(surfaceId: string, frame: SurfacePreviewFrameState): boolean {
+		const info = this.#previewSelectionInfo(surfaceId);
+		if (!info.hasOpenChanges) return false;
+		if (frame.status === "failed" && frame.kept) return this.previewMatchesLayers(surfaceId, frame.kept.previewId);
+		if (frame.status !== "ready") return true;
+		if (!frame.previewId || [...frame.toggledChangeIds].sort().join(",") !== info.toggledKey) return false;
+		const known = this.#previewIdSelectionKey.get(frame.previewId);
+		return known === undefined || known === info.selectionKey;
 	}
 
 	#websiteHeadChanged(surfaceId: string): boolean {
