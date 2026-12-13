@@ -487,6 +487,7 @@ export class SurfaceSitePanel {
 			this.#doneTimer = setTimeout(() => this.#host.store.clearLayerPublish(surface.id), SITE_PANEL_DONE_MS);
 		}
 		this.#paint(false);
+		if (this.#conversationId && this.tall) this.#host.store.seeNotes(this.#conversationId);
 	}
 
 	#clearSecrets(): void {
@@ -866,8 +867,10 @@ export class SurfaceSitePanel {
 			this.close();
 			return;
 		}
-		if (this.#surface && this.#host.store.state.layerTrial) this.#host.store.tryLayerVersion(this.#surface.id);
 		this.#siteOpen = true;
+		const store = this.#host.store;
+		if (this.#conversationId) store.closeDrawer();
+		if (this.#surface && store.state.layerTrial) store.tryLayerVersion(this.#surface.id);
 		this.#accessProblem = undefined;
 		this.#wizard = 0;
 		this.#copied = "";

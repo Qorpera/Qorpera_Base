@@ -4226,6 +4226,8 @@ button.workbench-repo-chip:hover { background: var(--hover); border-color: var(-
 .surface-site-details > summary .icon { width: 13px; height: 13px; }
 .surface-site-detail-items { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
 .surface-site-detail-items :is(.surface-drawer-deliverables, .surface-drawer-changes) { margin: 0; }
+.surface-site-files { display: grid; gap: 3px; margin: 0; padding: 0; list-style: none; }
+.surface-site-files li { font-size: 11.5px; color: var(--text-muted); overflow-wrap: anywhere; }
 .surface-site-detail-items .surface-session-discard { justify-self: start; font-size: 12px; }
 .surface-site-detail-items .surface-session-discard:not(.is-confirming) { color: var(--danger-solid); }
 .surface-site-details .surface-handoff-wrap > button {

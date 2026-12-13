@@ -219,6 +219,7 @@ async function sitePanel(setup: Setup = {}) {
 			return restored;
 		}),
 		noteSurfaceSession: vi.fn(async (id: string) => sessions.find((session) => session.id === id)!),
+		markSurfaceNotesSeen: vi.fn(async () => undefined),
 		askSurfacePublish: vi.fn(async (_id: string, userId: string) => {
 			current = {
 				...current,
@@ -744,6 +745,70 @@ describe("reviewing website proposals", () => {
 		expect(view.el.querySelector("iframe.surface-frame")).toBe(frame);
 		expect(client.setPreviewSelection).not.toHaveBeenCalled();
 		expect(client.getSurfaceWorkspace).not.toHaveBeenCalled();
+		done();
+	});
+
+	it("resumes a proposal from a conversation and chooses the same version without changing the trial", async () => {
+		const { sessions: versions, exploration } = directions("home", "Homepage");
+		const winner = versions[1]!;
+		const sessions = [layer(HERO, "Reminder", HERO_CHANGE), ...versions];
+		const explorations = [exploration];
+		const { store, client, panel, press, done } = await sitePanel({ sessions, explorations });
+		vi.mocked(client.chooseExploration).mockImplementation(async () => {
+			sessions.splice(1, versions.length, winner);
+			explorations[0] = { ...exploration, status: "chosen", chosenSessionId: winner.id };
+			return winner;
+		});
+		await press(`open:${HERO}`);
+		await press("exploration:home");
+		expect(store.state.drawer).toBeUndefined();
+		await press("try:home-1");
+		const selected = store.previewSelection(SURFACE);
+		vi.mocked(client.setPreviewSelection).mockClear();
+		await press(`open:${HERO}`);
+		expect(panel().querySelector('[data-key="use-version"], [data-key="modify"]')).toBeNull();
+		await press("exploration:home");
+		expect(store.state.drawer).toBeUndefined();
+		expect(store.previewSelection(SURFACE)).toEqual(selected);
+		expect(client.setPreviewSelection).not.toHaveBeenCalled();
+		expect(panel().querySelector('[data-key="try:home-1"]')?.getAttribute("aria-pressed")).toBe("true");
+		await press("use-version");
+		expect(client.chooseExploration).toHaveBeenCalledWith("home", "home-1", undefined, winner);
+		expect(store.state.layerTrial).toBeUndefined();
+		done();
+	});
+
+	it("only acknowledges new teammate notes once a folded conversation is visible again", async () => {
+		const { store, client, press, settle, done } = await sitePanel({ teammates: true });
+		const unseenNotes = { [HERO]: { sessionId: HERO, surfaceId: SURFACE, count: 1 } };
+		await press(`open:${HERO}`);
+		await press("show-preview");
+		store.store.set({ unseenNotes });
+		await settle();
+		expect(store.unseenNotesOn(SURFACE)).toBe(1);
+		expect(client.markSurfaceNotesSeen).not.toHaveBeenCalled();
+		await press("show-preview");
+		expect(store.unseenNotesOn(SURFACE)).toBe(0);
+		expect(client.markSurfaceNotesSeen).toHaveBeenCalledWith(HERO);
+		await press("address");
+		store.store.set({ unseenNotes });
+		await settle();
+		expect(client.markSurfaceNotesSeen).toHaveBeenCalledTimes(1);
+		expect(store.unseenNotesOn(SURFACE)).toBe(1);
+		done();
+	});
+
+	it("lists changed Git files without offering to switch to a missing report", async () => {
+		const files = ["index.html", "pages/help.html", "styles.css"];
+		const homepage = layer(HERO, "Homepage", HERO_CHANGE);
+		const { store, panel, press, done } = await sitePanel({
+			sessions: [{ ...homepage, changes: [{ ...homepage.changes[0]!, affectedPaths: files }] }],
+		});
+		await press(`open:${HERO}`);
+		panel().querySelector<HTMLElement>(".surface-site-details summary")!.click();
+		expect([...panel().querySelectorAll(".surface-site-files li")].map((item) => item.textContent)).toEqual(files);
+		expect(panel().querySelector('[data-act="open-deliverable"]')).toBeNull();
+		expect(store.state.mode).toBe("preview");
 		done();
 	});
 
@@ -1869,8 +1934,17 @@ describe("the website site panel", () => {
 	});
 
 	it("takes the site offline with a message, then puts it live again and publishes the layers that are on", async () => {
-		const { view, press, text, type, field, hosting, client, done } = await sitePanel();
+		const { store, view, panel, press, text, type, field, hosting, client, done } = await sitePanel();
+		await press(`open:${HERO}`);
+		const input = panel().querySelector<HTMLInputElement>(".surface-drawer-input")!;
+		await type(input, "Revisit the hero");
 		await press("address");
+		expect(store.state.drawer).toBeUndefined();
+		await press("site-done");
+		await press(`open:${HERO}`);
+		expect(input.value).toBe("Revisit the hero");
+		await press("address");
+		expect(store.state.drawer).toBeUndefined();
 		await press("access:offline");
 		const message = field("Message for visitors")!;
 		expect(message.value).toBe("We are making some changes. Back soon.");

@@ -1066,6 +1066,7 @@ export const SURFACES: Record<string, string> = {
 	"Show changes": "Vis ændringer",
 	"Close conversation": "Luk samtalen",
 	"Change details": "Detaljer om ændringen",
+	"Changed files": "Ændrede filer",
 	"Ask for a revision…": "Bed om en rettelse…",
 	"Pick one of {count} versions": "Vælg én af {count} versioner",
 	"Needs your input": "Venter på dit svar",

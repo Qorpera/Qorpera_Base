@@ -1637,7 +1637,7 @@ export class SurfaceSessionDrawer {
 			this.#armedApprove,
 			ownedNotes,
 		];
-		if (state.unseenNotes[session.id]) store.seeNotes(session.id);
+		if (!state.layered[session.surfaceId] && state.unseenNotes[session.id]) store.seeNotes(session.id);
 		if (sameDeps(this.#shown, deps)) return;
 		this.#shown = deps;
 		this.#input.placeholder = state.layered[session.surfaceId]
@@ -1747,7 +1747,8 @@ export class SurfaceSessionDrawer {
 		);
 		if (layered) {
 			this.#detailItems.replaceChildren(...this.#noteButtons(standaloneNotes));
-			if (deliverables.length) this.#detailItems.append(this.#deliverableButtons(look, deliverables));
+			const viewable = deliverables.filter(({ change }) => change.kind !== "git_range");
+			if (viewable.length) this.#detailItems.append(this.#deliverableButtons(look, viewable));
 		} else {
 			if (surface && standaloneNotes.length > 0) parts.push(...this.#noteButtons(standaloneNotes));
 			if (unplaced.length > 0) parts.push(this.#deliverableButtons(look, unplaced));
@@ -2117,6 +2118,13 @@ export class SurfaceSessionDrawer {
 									)
 								: null,
 							change.summary ? h("span", { class: "surface-site-note" }, change.summary) : null,
+							change.kind === "git_range" && change.affectedPaths.length
+								? h(
+										"ul",
+										{ class: "surface-site-files", "aria-label": t("Changed files") },
+										...change.affectedPaths.map((path) => h("li", null, path)),
+									)
+								: null,
 						);
 					}),
 				),
