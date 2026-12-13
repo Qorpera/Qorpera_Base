@@ -21,6 +21,7 @@ import {
 	isOpenChange,
 	isOpenVariant,
 	isRunningSession,
+	isVerifyingSession,
 	layerProposals,
 	openExplorations,
 	optionGroupId,
@@ -36,7 +37,6 @@ import {
 import { SurfaceComposerImages } from "./surface-composer-images.ts";
 import { CrewFigures } from "./surface-crew.ts";
 import { decorateSurfaceFigures } from "./surface-figure-row.ts";
-import { SurfaceHandoff } from "./surface-handoff.ts";
 import { openPublishSheet } from "./surface-publish-sheet.ts";
 import { isActionChange } from "./surface-rail.ts";
 import {
@@ -316,6 +316,7 @@ function lastStagedNotes(session: SurfaceSession): ReadonlyMap<string, string> {
 
 export function sessionMark(session: SurfaceSession): { readonly mark: string; readonly label: string } {
 	if (session.state === "failed") return { mark: "is-failed", label: t("Failed") };
+	if (isVerifyingSession(session)) return { mark: "is-running", label: t("Verifying") };
 	if (session.state === "needs_input" || session.question) return { mark: "is-asking", label: t("Needs you") };
 	if (isRunningSession(session)) return { mark: "is-running", label: "" };
 	if (hasConflictedChange(session)) return { mark: "is-failed", label: t("Needs a fix") };
@@ -336,7 +337,7 @@ function failedSessionDetail(session: SurfaceSession): string {
 
 function rankSessions(sessions: readonly SurfaceSession[]): SurfaceSession[] {
 	const score = (session: SurfaceSession): number =>
-		session.state === "needs_input"
+		session.state === "needs_input" && !isVerifyingSession(session)
 			? 0
 			: session.state === "failed"
 				? 1
@@ -386,7 +387,6 @@ export class SurfaceSessionDrawer {
 	readonly #head = h("div", { class: "surface-drawer-head" });
 	readonly #body = h("div", { class: "surface-drawer-body" });
 	readonly #tail = h("div", { class: "surface-drawer-tail", hidden: true });
-	readonly #handoff = new SurfaceHandoff();
 	readonly #scroll = h("div", { class: "surface-drawer-scroll" }, this.#body, this.#tail);
 	readonly #replyTitle = h("span", { class: "surface-drawer-reply-title" });
 	readonly #replyStrip = h(
@@ -1188,9 +1188,6 @@ export class SurfaceSessionDrawer {
 		const overviewOpen = Boolean(
 			!focusedExploration && !focusedSession && targetSurface && store.isPreviewPanelOpen(targetSurface.id),
 		);
-		this.#handoff.update(store, focusedSession, this.#canWrite());
-		if (this.#handoff.el.hidden) this.#handoff.el.remove();
-		else if (!this.#handoff.el.parentNode) this.#scroll.append(this.#handoff.el);
 		const open = Boolean(focusedExploration || focusedSession) || overviewOpen;
 		this.el.classList.toggle("is-open", open);
 		this.el.classList.toggle("is-overview", overviewOpen);
@@ -1667,6 +1664,7 @@ export class SurfaceSessionDrawer {
 			session.id,
 			session.state,
 			session.approvalBlock,
+			session.openChangeCount,
 			session.changes,
 			[...lastStagedNotes(session).keys()].join(" "),
 			session.state === "failed" ? session.messages[session.messages.length - 1]?.text : undefined,
@@ -1826,9 +1824,15 @@ export class SurfaceSessionDrawer {
 					),
 				),
 			);
-		if (session.approvalBlock === "mission" && !sessionHeld(session) && session.openChangeCount > 0)
+		if (
+			this.#canWrite() &&
+			session.approvalBlock === "mission" &&
+			session.state === "ready" &&
+			!sessionHeld(session) &&
+			session.openChangeCount > 0
+		)
 			parts.push(h("a", { href: `#/c/${store.companyId}`, class: "btn btn-small" }, t("Open Co-Founder chat")));
-		if (session.state === "needs_input" && !session.question && session.approvalBlock === "verification")
+		if (isVerifyingSession(session))
 			parts.push(h("p", { class: "surface-drawer-working", role: "status" }, t("Verifying")));
 		if (layered && !actionSession && !sessionHeld(session)) {
 			parts.push(...this.#layerReview(session));

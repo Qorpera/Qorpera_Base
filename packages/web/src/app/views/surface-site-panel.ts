@@ -843,7 +843,7 @@ export class SurfaceSitePanel {
 		const meta = hasConflictedChange(session)
 			? t("Needs a fix")
 			: working
-				? session.currentActivity?.trim() || t("Building")
+				? mark.label || session.currentActivity?.trim() || t("Building")
 				: mark.mark === "is-failed" || mark.mark === "is-asking"
 					? mark.label
 					: conversationTimestampLabel(new Date(session.updatedAt));
@@ -998,7 +998,7 @@ export class SurfaceSitePanel {
 			return h(
 				"div",
 				{ class: "surface-site-publish-idle" },
-				block === "mission"
+				block === "mission" && this.#host.canWrite?.() !== false
 					? h(
 							"a",
 							{
@@ -1013,10 +1013,8 @@ export class SurfaceSitePanel {
 					"span",
 					{ class: "surface-site-note", role: "status" },
 					block === "mission"
-						? t(
-								"Related changes are reviewed together in the Co-Founder chat. Turn off those layers to publish the rest.",
-							)
-						: t("Finish verification before approving this work."),
+						? t("Related changes are reviewed together in the Co-Founder chat.")
+						: t("These changes must pass checks before approval."),
 				),
 			);
 		const on = store.layers(surface.id).filter((layer) => layer.on).length;

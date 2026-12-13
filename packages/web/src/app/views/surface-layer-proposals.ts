@@ -4,6 +4,7 @@ import { t } from "../../ui/preferences.ts";
 import {
 	isLayerUpdating,
 	isOpenChange,
+	isVerifyingSession,
 	type LayerProposal,
 	type LayerVersion,
 	layerProposals,
@@ -21,6 +22,7 @@ interface ProposalHost {
 
 function reviewStatus(proposal: LayerProposal, version: LayerVersion): string | undefined {
 	const { session } = version;
+	if (isVerifyingSession(session)) return t("Verifying");
 	if (session.question || session.state === "needs_input") return session.question?.text || t("Needs your input");
 	if (session.state === "failed") return t("Build failed");
 	if (isLayerUpdating(session)) return session.currentActivity?.trim() || t("Building");

@@ -39,6 +39,7 @@ describe("Settings Diagnostics view", () => {
 		const view = new DiagnosticsView(recorder);
 		document.body.append(view.el);
 		try {
+			expect(view.el.querySelector('[data-diag-tab="swarm"], .diagnostics-swarm-panel')).toBeNull();
 			expect(view.el.querySelectorAll(".diagnostics-row")).toHaveLength(3);
 			expect(view.el.textContent).toContain("rpc:qorpera_slow");
 			expect(view.el.textContent).toContain("edge 410ms");

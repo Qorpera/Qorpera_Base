@@ -1,7 +1,7 @@
 import type { SurfaceSession, SurfaceSummary } from "@qorpera/contracts";
 import { h, icon } from "../../ui/dom.ts";
 import { t } from "../../ui/preferences.ts";
-import { isRunningSession, type SurfacesStore } from "../surfaces-store.ts";
+import { isRunningSession, isVerifyingSession, type SurfacesStore } from "../surfaces-store.ts";
 
 type AgentDisplayStatus = "working" | "applying" | "needs_input" | "failed" | "replied";
 
@@ -160,7 +160,10 @@ export class SurfaceAgentsWindow {
 		}
 		const state = this.#store.state;
 		const workspace = state.workspaces[surface.id];
-		const sessions = workspace?.activeSessions ?? [];
+		const sessions = (workspace?.activeSessions ?? []).filter(
+			(session) =>
+				!isVerifyingSession(session) && (!session.missionId || session.question || session.state === "failed"),
+		);
 		const canReply = this.#store.canStartSessions(surface) && this.#canWrite?.() !== false;
 		const historyBusy = Boolean(state.busy[`history:${surface.id}`] || surface.history?.busy);
 		const historyError = !historyBusy ? surface.history?.lastError?.trim() || null : null;
