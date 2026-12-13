@@ -2124,7 +2124,7 @@ export class SurfacesStore {
 	#suspended = false;
 	#visitAbort = new AbortController();
 	#pendingHintFiles = false;
-	#hiddenWebsiteHint: string | undefined;
+	#hiddenWebsiteHint: { surfaceId: string; afterRequest: number } | undefined;
 	#undoSeq = 0;
 	#noteSeq = 0;
 	#localSeq = 0;
@@ -2194,10 +2194,10 @@ export class SurfacesStore {
 				() => {
 					if (this.#options.signal.aborted || this.#suspended) return;
 					this.#syncPolling();
-					if (document.visibilityState !== "hidden" && this.#hiddenWebsiteHint) {
-						const surfaceId = this.#hiddenWebsiteHint;
-						this.#hiddenWebsiteHint = undefined;
-						if (surfaceId === this.#activeSurfaceId) void this.refreshWorkspace(surfaceId);
+					if (document.visibilityState !== "hidden" && this.#activeSurfaceId) {
+						const id = this.#activeSurfaceId;
+						if (this.#hiddenWebsiteHint?.surfaceId === id) void this.refreshWorkspace(id);
+						else if (this.state.layered[id] && this.unseenNotesOn(id)) this.store.notify();
 					}
 					if (
 						document.visibilityState !== "hidden" &&
@@ -2303,7 +2303,15 @@ export class SurfacesStore {
 	}
 
 	seeNotes(sessionId: string): void {
-		if (!this.state.unseenNotes[sessionId]) return;
+		const note = this.state.unseenNotes[sessionId];
+		if (!note) return;
+		if (
+			this.state.layered[note.surfaceId] &&
+			(this.#hiddenWebsiteHint?.surfaceId === note.surfaceId ||
+				this.isWorkspaceLoading(note.surfaceId) ||
+				(typeof document !== "undefined" && document.visibilityState === "hidden"))
+		)
+			return;
 		this.store.set((state) => {
 			const { [sessionId]: _seen, ...rest } = state.unseenNotes;
 			return { unseenNotes: rest };
@@ -2465,8 +2473,7 @@ export class SurfacesStore {
 		this.#hintTimer = undefined;
 		this.#folderHintTimer = undefined;
 		this.#retryLoadTimer = undefined;
-		for (const timer of this.#previewSyncRetryTimers.values()) clearTimeout(timer);
-		this.#previewSyncRetryTimers.clear();
+		for (const id of this.#previewSyncRetryTimers.keys()) this.#clearPreviewSyncRetry(id, false);
 		const clearedDebounceIds = [...this.#previewSyncDebounceTimers.keys()];
 		for (const timer of this.#previewSyncDebounceTimers.values()) clearTimeout(timer);
 		this.#previewSyncDebounceTimers.clear();
@@ -3435,6 +3442,15 @@ export class SurfacesStore {
 				result = this.workspace(surfaceId);
 			} else {
 				this.#putWorkspace(workspace, false, options);
+				if (
+					this.#hiddenWebsiteHint?.surfaceId === surfaceId &&
+					reqId > this.#hiddenWebsiteHint.afterRequest &&
+					typeof document !== "undefined" &&
+					document.visibilityState !== "hidden"
+				) {
+					this.#hiddenWebsiteHint = undefined;
+				}
+				if (this.state.layered[surfaceId] && this.unseenNotesOn(surfaceId)) this.store.notify();
 				result = workspace;
 			}
 		} catch (error) {
@@ -4194,7 +4210,7 @@ export class SurfacesStore {
 						!this.#workspaceNeedsPoll(workspace) &&
 						!this.isSurfaceUpdating(workspace.surface.id)
 					) {
-						this.#hiddenWebsiteHint = workspace.surface.id;
+						this.#hiddenWebsiteHint = { surfaceId: workspace.surface.id, afterRequest: this.#workspaceReqSeq };
 					} else {
 						void this.refreshWorkspace(workspace.surface.id, 0, { background: !foreground });
 					}
@@ -6717,7 +6733,7 @@ export class SurfacesStore {
 		const existing = this.#previewSyncRetryTimers.get(surfaceId);
 		if (existing) clearTimeout(existing);
 		const timer = setTimeout(() => {
-			this.#previewSyncRetryTimers.delete(surfaceId);
+			this.#clearPreviewSyncRetry(surfaceId, false);
 			if (this.#options.signal.aborted) return;
 			const stillActive = surfaceId === this.#activeSurfaceId || surfaceId === this.state.drawer?.surfaceId;
 			if (stillActive) this.#maybeAutoSyncPreview(surfaceId);
@@ -7143,10 +7159,14 @@ export class SurfacesStore {
 					return { busy };
 				});
 			}
-			this.#setPreviewSyncing(surfaceId, this.#previewSyncDebounceTimers.has(surfaceId));
 			if (retryKey && !wasForeground && !this.#previewSyncDirty.has(surfaceId)) {
 				this.#schedulePreviewSyncRetry(surfaceId, retryKey);
 			}
+			this.#setPreviewSyncing(
+				surfaceId,
+				this.#previewSyncDebounceTimers.has(surfaceId) ||
+					(this.state.layered[surfaceId] === true && this.#previewSyncRetryTimers.has(surfaceId)),
+			);
 			const waiters = this.#previewSyncWaiters.get(surfaceId);
 			if (waiters) {
 				this.#previewSyncWaiters.delete(surfaceId);
@@ -7317,8 +7337,10 @@ export class SurfacesStore {
 			this.websitePreview(surface)?.frame?.previewId,
 			surface.autoPublish,
 			surface.publishAsk,
-			unpublishedChanges(this.state, surface.id).map(({ change }) => [change.id, change.headSha]),
-			this.layerSelection(surface.id),
+			unpublishedChanges(this.state, surface.id)
+				.sort((a, b) => a.change.id.localeCompare(b.change.id))
+				.map(({ change }) => [change.id, change.headSha]),
+			this.layerSelection(surface.id).sort((a, b) => a.id.localeCompare(b.id)),
 		]);
 	}
 

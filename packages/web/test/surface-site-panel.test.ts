@@ -6,13 +6,14 @@ import type {
 	SurfaceSession,
 	SurfaceSummary,
 	SurfaceWebsitePreview,
+	SurfaceWorkspace,
 } from "@qorpera/contracts";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { layerProposals, shownSessionIds, surfaceLayers } from "../src/app/surfaces-store.ts";
 import { SITE_DOOR_READY, SITE_DOOR_SHOWN } from "../src/app/views/site-view.ts";
 import { SurfaceDoorStage } from "../src/app/views/surface-door.ts";
 import { SITE_PANEL_ARM_MS, siteDomainRecords } from "../src/app/views/surface-site-panel.ts";
-import { SurfaceView } from "../src/app/views/surface-view.ts";
+import { SurfaceView, type SurfaceViewHost } from "../src/app/views/surface-view.ts";
 import type { SiteAccessChange } from "../src/cloud/site-hosting.ts";
 import { setLanguagePreference } from "../src/ui/preferences.ts";
 import { deferred } from "./fixtures.ts";
@@ -25,6 +26,7 @@ import {
 	PREVIEW_IDS,
 	SURFACE,
 	session,
+	sessionMessage,
 	siteDomain,
 	storeWith,
 	summary,
@@ -124,6 +126,7 @@ interface Setup {
 	readonly canWrite?: () => boolean;
 	readonly shownPreview?: () => string | undefined;
 	readonly realDoor?: boolean;
+	readonly mount?: SurfaceViewHost["mount"];
 	readonly website?: () => SurfaceWebsitePreview;
 	readonly shown?: Partial<SurfaceSummary>;
 	readonly failFirstPass?: boolean;
@@ -286,7 +289,7 @@ async function sitePanel(setup: Setup = {}) {
 	const view = new SurfaceView(
 		{
 			store,
-			mount: () => undefined,
+			mount: setup.mount ?? (() => undefined),
 			openMigration: () => undefined,
 			isSiteLive: () => true,
 			siteHosting: () => ({ siteId: HOSTED_SITE, client: hosting.client }),
@@ -775,7 +778,23 @@ describe("reviewing website proposals", () => {
 				toggledChangeIds: [HERO_CHANGE],
 				explorationSessionId: null,
 			});
-			pending.resolve({ ...confirmed, primary: { ...confirmed.primary, memberPass: "C".repeat(43) } });
+			const response = { ...confirmed, primary: { ...confirmed.primary, memberPass: "C".repeat(43) } };
+			if (open) {
+				pending.resolve(response);
+			} else {
+				vi.useFakeTimers();
+				const retry = deferred<SurfacePreviewCompositionState>();
+				sync.mockReturnValueOnce(retry.promise);
+				pending.reject(new Error("offline"));
+				await vi.advanceTimersByTimeAsync(500);
+				view.update();
+				expect(view.el.querySelector("iframe.surface-frame.is-shown")).toBe(frame);
+				expect(store.layerPreviewReady(SURFACE)).toBe(false);
+				await vi.advanceTimersByTimeAsync(1000);
+				expect(sync).toHaveBeenCalledTimes(3);
+				vi.useRealTimers();
+				retry.resolve(response);
+			}
 			await settle();
 			expect(store.layerPreviewReady(SURFACE)).toBe(true);
 			expect(view.el.querySelector("iframe.surface-frame.is-shown")).toBe(frame);
@@ -800,33 +819,96 @@ describe("reviewing website proposals", () => {
 		done();
 	});
 
-	it("defers a hidden website's realtime refresh until the tab becomes visible", async () => {
-		const { client, press, done, current, store, settle } = await sitePanel({
-			shown: externalWebsite,
-			website: websitePreview,
-			sessions: [layer(HERO, "Homepage", HERO_CHANGE)],
+	it("keeps the clean Edge site when another tab saved a different selection", async () => {
+		const hero = layer(HERO, "Homepage", HERO_CHANGE);
+		const { client, press, done, current, store, settle, view } = await sitePanel({
+			sessions: [hero],
+			mount: () => ({ el: document.createElement("iframe"), update: vi.fn(), dispose: vi.fn() }),
 		});
 		await press(`layer:${HERO}`);
+		const frame = view.el.querySelector(".surface-mount iframe");
+		expect(frame).not.toBeNull();
+		await press(`open:${HERO}`);
+		vi.mocked(client.getSurfaceWorkspace).mockResolvedValueOnce(
+			workspace([hero], { surface: current(), previewState: readyPreview([HERO_CHANGE]) }),
+		);
+		const pending = deferred<SurfacePreviewCompositionState>();
+		vi.mocked(client.setPreviewSelection).mockReturnValueOnce(pending.promise);
+		await store.refreshWorkspace(SURFACE);
+		await settle();
+		expect(store.isPreviewSyncing(SURFACE)).toBe(true);
+		expect(view.el.querySelector(".surface-mount iframe")).toBe(frame);
+		expect(view.el.querySelector("iframe.surface-frame")).toBeNull();
+		pending.resolve(readyPreview([]));
+		await settle();
+		expect(view.el.querySelector(".surface-mount iframe")).toBe(frame);
+		done();
+	});
+
+	it("waits for a visible website's deferred workspace before acknowledging a mention", async () => {
+		const hero = layer(HERO, "Homepage", HERO_CHANGE);
+		const { client, press, done, current, store, settle, panel } = await sitePanel({
+			shown: externalWebsite,
+			website: websitePreview,
+			sessions: [hero],
+			teammates: true,
+		});
+		await press(`layer:${HERO}`);
+		await press(`open:${HERO}`);
 		const read = vi.mocked(client.getSurfaceWorkspace).mockClear();
 		const save = vi.mocked(client.setPreviewSelection).mockClear();
-		read.mockResolvedValueOnce(
-			workspace([layer(HERO, "Homepage", HERO_CHANGE)], {
-				surface: current(),
-				previewState: { ...readyPreview([HERO_CHANGE]), website: websitePreview() },
-			}),
-		);
+		const pending = deferred<SurfaceWorkspace>();
+		read.mockReturnValueOnce(pending.promise);
+		Object.assign(client, {
+			unseenSurfaceNotes: vi.fn(async () => [{ sessionId: HERO, surfaceId: SURFACE, count: 1 }]),
+		});
 		const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
 		vi.useFakeTimers();
 		store.onRealtimeHint("surfaces");
 		await vi.advanceTimersByTimeAsync(200);
 		vi.useRealTimers();
+		await settle();
+		expect(store.unseenNotesOn(SURFACE)).toBe(1);
+		expect(client.markSurfaceNotesSeen).not.toHaveBeenCalled();
 		expect(read).not.toHaveBeenCalled();
 		expect(save).not.toHaveBeenCalled();
 		visibility.mockReturnValue("visible");
 		document.dispatchEvent(new Event("visibilitychange"));
 		await settle();
 		expect(read).toHaveBeenCalledOnce();
+		expect(client.markSurfaceNotesSeen).not.toHaveBeenCalled();
+		pending.reject(new Error("offline"));
+		await settle();
+		expect(client.markSurfaceNotesSeen).not.toHaveBeenCalled();
+		const note = sessionMessage("mention", "note", "Check the headline", { sessionId: HERO, authorUserId: "alex" });
+		read.mockResolvedValueOnce(
+			workspace([{ ...hero, messages: [note] }], {
+				surface: current(),
+				previewState: { ...readyPreview([HERO_CHANGE]), website: websitePreview() },
+			}),
+		);
+		await store.refreshWorkspace(SURFACE);
+		await settle();
+		expect(panel().textContent).toContain(note.text);
+		expect(client.markSurfaceNotesSeen).toHaveBeenCalledExactlyOnceWith(HERO);
+		expect(store.unseenNotesOn(SURFACE)).toBe(0);
 		expect(save).toHaveBeenCalledExactlyOnceWith(SURFACE, { toggledChangeIds: [], explorationSessionId: null });
+		done();
+	});
+
+	it("keeps Publish armed when chat activity only reorders the same changes", async () => {
+		const sessions = [layer(HERO, "Homepage", HERO_CHANGE), layer(SUMMIT, "Pricing", SUMMIT_CHANGE)];
+		const { store, press, settle, text, done } = await sitePanel({ sessions });
+		await press(`open:${SUMMIT}`);
+		await press(`open:${SUMMIT}`);
+		await press("publish");
+		expect(text('[data-key="publish"]')).toBe("Confirm publish");
+		sessions.reverse();
+		await store.refreshWorkspace(SURFACE);
+		await settle();
+		expect(text('[data-key="publish"]')).toBe("Confirm publish");
+		await press(`layer:${HERO}`);
+		expect(text('[data-key="publish"]')).toBe("Publish");
 		done();
 	});
 
