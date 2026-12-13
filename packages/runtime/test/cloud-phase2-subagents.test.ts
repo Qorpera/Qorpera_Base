@@ -203,6 +203,16 @@ describe("Phase 2 unified Tier 1 subagents", () => {
 		manager.dispose();
 	});
 
+	it("keeps the parent responsible for coordinating and checking delegated work", () => {
+		const manager = new CloudSubagentManager({ signal: new AbortController().signal, executor: vi.fn() });
+		for (const allowEditor of [false, true]) {
+			const [spawn] = createCloudSubagentTools(manager, { allowEditor });
+			expect(spawn?.description).toContain("Coordinate them in the background");
+			expect(spawn?.description).toContain("verify their findings");
+		}
+		manager.dispose();
+	});
+
 	it("rejects ambiguous editor paths, including two unscoped writers in the same worktree", async () => {
 		const executor = vi.fn().mockResolvedValue({ summary: "ok" });
 		const manager = new CloudSubagentManager({ signal: new AbortController().signal, executor });

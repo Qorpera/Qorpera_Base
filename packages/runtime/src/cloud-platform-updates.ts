@@ -732,7 +732,7 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		kind: "capability",
 		date: "2026-12-12",
 		title: "Coordinate parallel work across surfaces",
-		text: "Use manage_mission to split a goal across surfaces. Set dependencies only where needed, claim files with claimedPaths, and share decisions on the mission board. Choose reviewPolicy and notifyOnReady for checks and a callback. Use separate worktrees for parallel edits by subagents. Enable allowSubworkers only for a Codex worker with write access on its assigned todo. Claude defaults to 16 parallel runs. Members can change the limit and opt into Gemini coding with a key and a compatible executor. A member approves the reviewed work in Mission Control. Merges run in order and stop on failure. Check what already landed before retrying. Save reusable lessons on the board.",
+		text: "Use manage_mission to split a goal across surfaces. Set dependencies only where needed, claim files with claimedPaths, and share decisions on the internal board. Choose reviewPolicy and notifyOnReady for checks and a callback. Use separate worktrees for parallel edits by subagents. Enable allowSubworkers only for a Codex worker with write access on its assigned todo. Claude defaults to 16 parallel runs. Members can change the limit and opt into Gemini coding with a key and a compatible executor. Members approve linked changes together in the Co-Founder chat. Merges run in order and stop on failure. Check what already landed before retrying. Save reusable lessons on the board.",
 	},
 	{
 		id: "website-repository-preview",
@@ -740,6 +740,13 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		date: "2026-12-12",
 		title: "Website previews and production deployments",
 		text: "Give each website change a short name in the member’s language. Keep the same subject when revising a proposal and give alternatives distinct names. Preview builds the connected repository with the selected edits. Live now opens the public site and can show a rebuilt copy of a production revision that GitHub reported for that address. A pull request or push alone does not confirm deployment. Check the public site before saying a change is live.",
+	},
+	{
+		id: "background-agent-coordination",
+		kind: "behaviour",
+		date: "2026-12-12",
+		title: "Coordinate work in the background",
+		text: "Use subagents when dividing the work helps. For related changes across surfaces, use manage_mission to coordinate dependencies, checks and handoffs yourself. Follow up on failures and verify the combined result. Keep the task board and internal IDs between agents. In the member’s conversation, explain the outcome and raise only decisions that need their input. The Co-Founder chat asks for one approval when linked changes are ready and shows what will publish. Never ask a member to supervise agents or send a separate approval request for the same changes.",
 	},
 ]);
 

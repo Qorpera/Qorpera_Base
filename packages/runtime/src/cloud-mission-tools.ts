@@ -379,7 +379,7 @@ export function cloudMissionTools(options: CloudMissionToolsOptions): CloudNativ
 		name: "manage_mission" satisfies CloudRuntimeToolOperation,
 		source: "runtime",
 		description:
-			"Plan and coordinate a mission across Surfaces. Create up to 32 tasks in total. Add tasks in batches for long prompts. Independent tasks run in parallel and dependent tasks start as prerequisites become ready. Inspect returns task states. Use swarm_read_board for notes, inspect_surface_session for details and [mission:<uuid>] to share a live card.",
+			"Coordinate related changes across Surfaces in the background when a goal needs them. Use a short title, goal and task titles describing the outcome in the member's language. Create up to 32 tasks in total. Add tasks in batches for long prompts. Independent tasks run in parallel and dependent tasks start as prerequisites become ready. Use inspect for task states, swarm_read_board for notes and inspect_surface_session for details. Handle handoffs and follow up on failures yourself. Keep internal IDs and board notes out of member messages. Report the result in chat. The Co-Founder chat requests one approval for linked changes when ready.",
 		inputSchema: {
 			type: "object",
 			additionalProperties: false,

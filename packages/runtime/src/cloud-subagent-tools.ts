@@ -181,6 +181,7 @@ export function createCloudSubagentTools(
 		parallelIsolated: true,
 		description: [
 			"Spawn up to six parallel subagents sharing this run's authority. Use a scout to explore, a verifier to audit, or an analyst to synthesize evidence.",
+			"Use subagents when independent work can run in parallel or a second check would help. Coordinate them in the background and verify their findings before giving the member one answer.",
 			...(allowEditor
 				? ["Editors may write only in disjoint claimedPaths or a worktreePath from coding_subworktree_create."]
 				: []),
