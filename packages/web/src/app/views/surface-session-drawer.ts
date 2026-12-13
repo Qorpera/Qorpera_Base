@@ -387,6 +387,13 @@ export class SurfaceSessionDrawer {
 	readonly #head = h("div", { class: "surface-drawer-head" });
 	readonly #body = h("div", { class: "surface-drawer-body" });
 	readonly #tail = h("div", { class: "surface-drawer-tail", hidden: true });
+	readonly #detailItems = h("div", { class: "surface-site-detail-items" });
+	readonly #details = h(
+		"details",
+		{ class: "surface-site-details" },
+		h("summary", null, t("Change details"), icon("chevron-down")),
+		this.#detailItems,
+	);
 	readonly #scroll = h("div", { class: "surface-drawer-scroll" }, this.#body, this.#tail);
 	readonly #replyTitle = h("span", { class: "surface-drawer-reply-title" });
 	readonly #replyStrip = h(
@@ -481,6 +488,13 @@ export class SurfaceSessionDrawer {
 		this.#form.insertBefore(this.#images.tray.el, this.#compose);
 		this.#form.append(this.#images.tray.status);
 		this.#images.setAvailable(store.canAttachImages);
+		this.#details.addEventListener(
+			"toggle",
+			() => {
+				if (this.#details.open && this.#details.isConnected) this.#details.scrollIntoView?.({ block: "nearest" });
+			},
+			{ signal },
+		);
 		signal.addEventListener(
 			"abort",
 			() => {
@@ -513,10 +527,12 @@ export class SurfaceSessionDrawer {
 					store.state.layered[this.#surfaceId] &&
 					this.el.isConnected &&
 					!this.el.hidden &&
+					!this.el.closest(".surface-site-panel:not(.is-tall), [hidden]") &&
 					!document.querySelector("dialog[open], .settings-overlay")
 				) {
 					event.preventDefault();
-					store.closePanel(this.#surfaceId);
+					if (this.#details.open) this.#details.open = false;
+					else store.closeDrawer();
 				}
 			},
 			{ signal },
@@ -931,6 +947,7 @@ export class SurfaceSessionDrawer {
 	}
 
 	#applyWidth(measure = true): void {
+		if (this.el.closest(".surface-site-conversation")) return;
 		const stage = this.el.parentElement;
 		const stagePx = this.#stageWidth(measure);
 		const scale = this.#cachedUiScale;
@@ -1165,6 +1182,10 @@ export class SurfaceSessionDrawer {
 				? JSON.stringify([state.drawer.sessionId, state.drawer.changeId])
 				: undefined;
 		if (draftKey !== this.#draftKey) {
+			this.#details.open = Boolean(
+				layered && focusedSession?.changes.some((change) => change.status === "conflicted"),
+			);
+			this.#disarm(false);
 			if (this.#draftKey && (this.#input.value || this.#images.files.length))
 				this.#drafts.set(this.#draftKey, {
 					text: this.#input.value,
@@ -1188,12 +1209,13 @@ export class SurfaceSessionDrawer {
 		const overviewOpen = Boolean(
 			!focusedExploration && !focusedSession && targetSurface && store.isPreviewPanelOpen(targetSurface.id),
 		);
+		if (!layered || !focusedSession) this.#details.remove();
 		const open = Boolean(focusedExploration || focusedSession) || overviewOpen;
 		this.el.classList.toggle("is-open", open);
 		this.el.classList.toggle("is-overview", overviewOpen);
 		this.el.setAttribute("aria-hidden", String(!open));
 		this.el.inert = !open;
-		if (open) {
+		if (open && !layered) {
 			this.#ensureStageObserver();
 			this.#applyWidth(false);
 		}
@@ -1610,13 +1632,13 @@ export class SurfaceSessionDrawer {
 			this.#armedApprove,
 			ownedNotes,
 		];
-		if (state.unseenNotes[session.id]) store.seeNotes(session.id);
+		if (!state.layered[session.surfaceId] && state.unseenNotes[session.id]) store.seeNotes(session.id);
 		if (sameDeps(this.#shown, deps)) return;
 		this.#shown = deps;
 		this.#input.placeholder = state.layered[session.surfaceId]
 			? store.teammates().length
-				? t("Ask for a change or @ a teammate…")
-				: t("Ask for a change to this layer…")
+				? t("Ask for a revision or @ a teammate…")
+				: t("Ask for a revision…")
 			: t("Steer this session…");
 		this.#input.setAttribute("aria-label", this.#input.placeholder);
 		this.#send.setAttribute("aria-label", t("Send"));
@@ -1632,14 +1654,14 @@ export class SurfaceSessionDrawer {
 					{
 						type: "button",
 						class: "icon-button surface-drawer-back",
-						"aria-label": layered ? t("Back to layers") : t("All sessions"),
-						title: layered ? t("Back to layers") : t("All sessions"),
+						"aria-label": layered ? t("Close conversation") : t("All sessions"),
+						title: layered ? t("Close conversation") : t("All sessions"),
 						"data-act": layered ? "close" : "back-overview",
 					},
 					icon("back"),
 				),
 				h("div", { class: "surface-drawer-title" }, h("h2", null, session.title)),
-				...(hasOutputs
+				...(hasOutputs && !layered
 					? [
 							h(
 								"button",
@@ -1688,6 +1710,9 @@ export class SurfaceSessionDrawer {
 			this.#focusedTailDeps = tailDeps;
 			this.#setTail(this.#content(session, resolvedSurface, look, ownedNotes));
 		}
+		if (layered && this.#detailItems.childElementCount) {
+			if (!this.#details.parentNode) this.#scroll.append(this.#details);
+		} else this.#details.remove();
 		this.#reconcileThread(session, notes, resolvedSurface, look);
 		const count = (session.messages.length || (session.prompt ? 1 : 0)) + notes.length;
 		if (session.id !== this.#sessionId || count !== this.#messages) {
@@ -1716,8 +1741,14 @@ export class SurfaceSessionDrawer {
 				(surface.archetype === "ops" ||
 					(listed.length > 0 && listed.every((change) => isActionChange(change, surface)))),
 		);
-		if (surface && standaloneNotes.length > 0) parts.push(...this.#noteButtons(standaloneNotes));
-		if (unplaced.length > 0) parts.push(this.#deliverableButtons(look, unplaced));
+		if (layered) {
+			this.#detailItems.replaceChildren(...this.#noteButtons(standaloneNotes));
+			const viewable = deliverables.filter(({ change }) => change.kind !== "git_range");
+			if (viewable.length) this.#detailItems.append(this.#deliverableButtons(look, viewable));
+		} else {
+			if (surface && standaloneNotes.length > 0) parts.push(...this.#noteButtons(standaloneNotes));
+			if (unplaced.length > 0) parts.push(this.#deliverableButtons(look, unplaced));
+		}
 		if (isRunningSession(session) && session.state !== "needs_input")
 			parts.push(
 				h(
@@ -2052,7 +2083,7 @@ export class SurfaceSessionDrawer {
 		const armed = this.#armedApprove === `discard-session:${session.id}`;
 		const parts: HTMLElement[] = [];
 		if (active.length > 0) {
-			parts.push(
+			this.#detailItems.prepend(
 				h(
 					"div",
 					{ class: "surface-drawer-changes" },
@@ -2089,6 +2120,13 @@ export class SurfaceSessionDrawer {
 									)
 								: null,
 							change.summary ? h("span", { class: "surface-site-note" }, change.summary) : null,
+							change.kind === "git_range" && change.affectedPaths.length
+								? h(
+										"ul",
+										{ class: "surface-site-files", "aria-label": t("Changed files") },
+										...change.affectedPaths.map((path) => h("li", null, path)),
+									)
+								: null,
 						);
 					}),
 				),
@@ -2109,30 +2147,19 @@ export class SurfaceSessionDrawer {
 						t("Review versions of {title}", { title: proposal.title }),
 					),
 				);
-		} else if (active.length) {
-			parts.push(
+		} else if (active.length && mutable) {
+			this.#detailItems.append(
 				h(
-					"div",
-					{ class: "surface-session-acts" },
-					h(
-						"button",
-						{ type: "button", class: "surface-session-approve", "data-act": "close" },
-						t("Back to layers"),
-					),
-					mutable
-						? h(
-								"button",
-								{
-									type: "button",
-									class: `surface-session-discard surface-discard-btn${armed ? " is-confirming" : ""}`,
-									"aria-label": approveName(t("Discard"), armed),
-									"data-act": "discard-session-armed",
-									disabled: Boolean(store.state.busy[`discard-session:${session.id}`]),
-									...(armed ? { "data-armed": "true" } : {}),
-								},
-								approveLabel(t("Discard"), armed),
-							)
-						: null,
+					"button",
+					{
+						type: "button",
+						class: `surface-session-discard surface-discard-btn${armed ? " is-confirming" : ""}`,
+						"aria-label": approveName(t("Discard"), armed),
+						"data-act": "discard-session-armed",
+						disabled: Boolean(store.state.busy[`discard-session:${session.id}`]),
+						...(armed ? { "data-armed": "true" } : {}),
+					},
+					approveLabel(t("Discard"), armed),
 				),
 			);
 		}
@@ -2169,6 +2196,7 @@ export class SurfaceSessionDrawer {
 		if (session.messages.length > 0) {
 			for (const message of session.messages) {
 				if (isStagedNote(message)) {
+					if (store.state.layered[session.surfaceId]) continue;
 					const items = written.get(message.changeId ?? "");
 					if (items && writtenAt.get(message.changeId ?? "") === message.id)
 						specs.push({
@@ -2275,7 +2303,8 @@ export class SurfaceSessionDrawer {
 				return;
 			case "close":
 			case "close-panel":
-				store.closePanel(surfaceId);
+				if (layered) store.closeDrawer();
+				else store.closePanel(surfaceId);
 				return;
 			case "back-overview":
 				store.returnToOverview(surfaceId);

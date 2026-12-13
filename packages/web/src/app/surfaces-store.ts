@@ -928,20 +928,16 @@ export function shownSessionIds(
 	workspace: SurfaceWorkspace | undefined,
 ): ReadonlySet<string> {
 	if (!workspace) return new Set();
-	const drawer = state.drawer;
-	const focused =
-		drawer && drawer.surfaceId === workspace.surface.id && !drawer.explorationId ? drawer.sessionId : null;
 	const layersOff = state.layersOff;
 	if (layersOff && state.layered?.[workspace.surface.id]) {
 		const shown = new Set<string>();
-		const focus = focused && workspace.activeSessions.find((session) => session.id === focused);
-		if (focus && !isOpenVariant(focus, workspace) && !hasOptions(focus)) shown.add(focus.id);
 		for (const layer of surfaceLayers({ layersOff }, workspace)) if (layer.on) shown.add(layer.session.id);
 		const trial = state.layerTrial;
 		if (trial?.surfaceId === workspace.surface.id && trial.sessionId) shown.add(trial.sessionId);
 		return shown;
 	}
-	if (focused) return new Set([focused]);
+	const drawer = state.drawer;
+	if (drawer?.surfaceId === workspace.surface.id && !drawer.explorationId) return new Set([drawer.sessionId]);
 	return new Set(
 		openExplorations(workspace)
 			.map((exploration) => state.variantPick[exploration.id] ?? exploration.variantSessionIds[0])
@@ -2222,8 +2218,9 @@ export class SurfacesStore {
 		if (previous?.surfaceId === drawer?.surfaceId && previous?.sessionId === drawer?.sessionId) return;
 		this.#followedDrawer = drawer;
 		for (const surfaceId of new Set([previous?.surfaceId, drawer?.surfaceId])) {
+			if (!surfaceId || this.state.layered[surfaceId]) continue;
 			const surface = this.state.surfaces.find((item) => item.id === surfaceId);
-			if (!surfaceId || !surface || surface.archetype === "ops") continue;
+			if (!surface || surface.archetype === "ops") continue;
 			this.#previewSyncSettledBaselineKey.delete(surfaceId);
 			this.#clearPreviewSyncRetry(surfaceId);
 			void this.#syncPreview(surfaceId, { debounceMs: PREVIEW_SELECTION_DEBOUNCE_MS });
@@ -6039,7 +6036,8 @@ export class SurfacesStore {
 		const surface = this.state.surfaces.find((item) => item.id === surfaceId);
 		this.store.set((state) => ({
 			layerTrial:
-				state.layerTrial?.surfaceId === surfaceId && state.layerTrial.sessionId === sessionId
+				state.layerTrial?.surfaceId === surfaceId &&
+				(state.layered[surfaceId] || state.layerTrial.sessionId === sessionId)
 					? state.layerTrial
 					: undefined,
 			drawer: { surfaceId, sessionId, ...(changeId ? { changeId } : {}) },

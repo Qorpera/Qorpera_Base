@@ -181,7 +181,8 @@ export class LayerProposalPicker {
 	row(surface: SurfaceSummary, proposal: LayerProposal, busy: boolean): HTMLElement {
 		const store = this.#host.store;
 		const trial = store.state.layerTrial;
-		const open = trial?.surfaceId === surface.id && trial.proposalId === proposal.id;
+		const reading = store.state.drawer?.surfaceId === surface.id;
+		const open = !reading && trial?.surfaceId === surface.id && trial.proposalId === proposal.id;
 		const version = open ? proposal.versions.find((item) => item.id === trial.versionId) : undefined;
 		const count = proposal.versions.length;
 		const disabled = busy || Boolean(this.#pending);
@@ -193,7 +194,10 @@ export class LayerProposalPicker {
 				"data-key": proposal.id,
 				"aria-expanded": String(open),
 				disabled,
-				onClick: () => this.#toggle(surface.id, open ? undefined : proposal.id),
+				onClick: () => {
+					if (reading) store.openLayerProposal(surface.id, proposal.id);
+					else this.#toggle(surface.id, open ? undefined : proposal.id);
+				},
 			},
 			open
 				? null
