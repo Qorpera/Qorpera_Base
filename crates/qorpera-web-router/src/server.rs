@@ -3581,7 +3581,11 @@ async fn serve_static_file(
     }
 
     if let Some(range_hdr) = req.headers().get("range").and_then(|v| v.to_str().ok()) {
-        if status == 200 && allow_range {
+        let same_file = req
+            .headers()
+            .get("if-range")
+            .is_none_or(|validator| effective_etag.as_ref() == Some(validator));
+        if status == 200 && allow_range && same_file {
             if let Some(range) = parse_single_range(range_hdr, file.bytes) {
                 match range {
                     RangeSpec::Valid(start, end) => {
