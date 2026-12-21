@@ -936,15 +936,18 @@ mod tests {
 
 	#[test]
 	fn a_deep_tree_of_listings_goes_without_recursion() {
-		let mut t = Tree::new();
-		let mut dir = ROOT;
-		for _ in 0..2_000 {
-			let (kids, _) = t.install(dir, vec![folder("d")], t.changes(), true, None);
-			dir = kids[0].ino;
-		}
-		assert_eq!(t.known(), 2_001);
-		t.invalidate([""]);
-		assert_eq!(t.known(), 1);
+		let drop_deep_tree = || {
+			let mut t = Tree::new();
+			let mut dir = ROOT;
+			for _ in 0..2_000 {
+				let (kids, _) = t.install(dir, vec![folder("d")], t.changes(), true, None);
+				dir = kids[0].ino;
+			}
+			assert_eq!(t.known(), 2_001);
+			t.invalidate([""]);
+			assert_eq!(t.known(), 1);
+		};
+		std::thread::Builder::new().stack_size(64 * 1024).spawn(drop_deep_tree).unwrap().join().unwrap();
 	}
 
 	#[test]
