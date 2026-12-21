@@ -1,5 +1,6 @@
 use crate::proto::{join, split, Authority, Entry, EntryKind};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Bound;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -16,9 +17,6 @@ pub struct Attr {
 }
 
 impl Attr {
-	fn of(e: &Entry) -> Attr {
-		Attr { kind: e.kind, size: e.size, mtime_ms: e.mtime_ms, executable: e.executable, version: e.version.clone(), authority: e.authority.clone() }
-	}
 	pub fn root() -> Attr {
 		Attr { kind: EntryKind::Folder, size: 0, mtime_ms: 0, executable: false, version: String::new(), authority: None }
 	}
@@ -35,8 +33,8 @@ impl Attr {
 struct Node {
 	path: String,
 	parent: u64,
-	attr: Option<Attr>,
-	seen: Attr,
+	attr: Option<Arc<Attr>>,
+	seen: Arc<Attr>,
 	// WHY: AtomicU64 lets cached lookup and readdirplus increment refcounts under shared Tree read locks instead of write locks.
 	lookups: AtomicU64,
 	listed: bool,
@@ -50,7 +48,7 @@ struct Node {
 pub struct Child {
 	pub name: String,
 	pub ino: u64,
-	pub attr: Attr,
+	pub attr: Arc<Attr>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,13 +80,14 @@ impl Default for Tree {
 impl Tree {
 	pub fn new() -> Tree {
 		let mut nodes = HashMap::new();
+		let root = Arc::new(Attr::root());
 		nodes.insert(
 			ROOT,
 			Node {
 				path: String::new(),
 				parent: ROOT,
-				attr: Some(Attr::root()),
-				seen: Attr::root(),
+				attr: Some(Arc::clone(&root)),
+				seen: root,
 				lookups: AtomicU64::new(1),
 				listed: false,
 				detached: false,
@@ -124,12 +123,12 @@ impl Tree {
 		self.nodes.get(&ino).map(|n| n.parent)
 	}
 
-	pub fn attr(&self, ino: u64) -> Option<Attr> {
+	pub fn attr(&self, ino: u64) -> Option<Arc<Attr>> {
 		self.nodes.get(&ino).and_then(|n| n.attr.clone())
 	}
 
-	pub fn last_seen(&self, ino: u64) -> Option<Attr> {
-		self.nodes.get(&ino).map(|n| n.seen.clone())
+	pub fn last_seen(&self, ino: u64) -> Option<Arc<Attr>> {
+		self.nodes.get(&ino).map(|n| Arc::clone(&n.seen))
 	}
 
 	#[cfg(test)]
@@ -202,11 +201,18 @@ impl Tree {
 		let mut detached = false;
 		let mut children = Vec::with_capacity(entries.len());
 		for e in entries {
-			let path = join(&dir_path, &e.name);
-			let attr = Attr::of(&e);
+			let Entry { name, kind, size, mtime_ms, executable, version, authority } = e;
+			let path = join(&dir_path, &name);
+			let mut attr = Arc::new(Attr { kind, size, mtime_ms, executable, version, authority });
 			let existing = self.by_path.get(&path).copied();
 			let ino = match existing {
-				Some(ino) if !self.nodes[&ino].seen.replaced_by(&attr) => ino,
+				Some(ino) if !self.nodes[&ino].seen.replaced_by(&attr) => {
+					let seen = &self.nodes[&ino].seen;
+					if *seen == attr {
+						attr = Arc::clone(seen);
+					}
+					ino
+				}
 				_ => {
 					if let Some(old) = existing {
 						self.detach(old);
@@ -220,7 +226,7 @@ impl Tree {
 							path: path.clone(),
 							parent: dir,
 							attr: None,
-							seen: attr.clone(),
+							seen: Arc::clone(&attr),
 							lookups: AtomicU64::new(0),
 							listed: false,
 							detached: false,
@@ -235,10 +241,10 @@ impl Tree {
 			};
 			let node = self.nodes.get_mut(&ino).expect("node of a known path");
 			if current {
-				node.attr = Some(attr.clone());
-				node.seen = attr.clone();
+				node.attr = Some(Arc::clone(&attr));
+				node.seen = Arc::clone(&attr);
 			}
-			children.push(Child { name: e.name, ino, attr });
+			children.push(Child { name, ino, attr });
 		}
 		children.sort_by(|a, b| a.name.cmp(&b.name));
 		children.dedup_by(|a, b| a.name == b.name);
@@ -344,17 +350,15 @@ impl Tree {
 		out
 	}
 
-	fn paths_under(&self, path: &str) -> Vec<(String, u64)> {
+	fn inos_under(&self, path: &str) -> Vec<u64> {
 		let mut out = Vec::new();
-		if let Some(&ino) = self.by_path.get(path) {
-			out.push((path.to_string(), ino));
-		}
+		out.extend(self.by_path.get(path));
 		let prefix = format!("{path}/");
-		for (p, &ino) in self.by_path.range(prefix.clone()..) {
+		for (p, &ino) in self.by_path.range::<str, _>((Bound::Included(prefix.as_str()), Bound::Unbounded)) {
 			if !p.starts_with(&prefix) {
 				break;
 			}
-			out.push((p.clone(), ino));
+			out.push(ino);
 		}
 		out
 	}
@@ -369,7 +373,7 @@ impl Tree {
 			}
 			return;
 		}
-		let under: Vec<u64> = self.paths_under(path).into_iter().map(|(_, ino)| ino).collect();
+		let under = self.inos_under(path);
 		for ino in &under {
 			self.touch_dir(*ino);
 		}
@@ -404,6 +408,7 @@ impl Tree {
 	}
 
 	pub fn add_local(&mut self, dir: u64, name: &str, attr: Attr) -> u64 {
+		let attr = Arc::new(attr);
 		self.changes += 1;
 		self.touch_dir(dir);
 		let Some(dir_path) = self.nodes.get(&dir).map(|n| n.path.clone()) else { return 0 };
@@ -421,7 +426,7 @@ impl Tree {
 			Node {
 				path: path.clone(),
 				parent: dir,
-				attr: Some(attr.clone()),
+				attr: Some(Arc::clone(&attr)),
 				seen: attr,
 				lookups: AtomicU64::new(1),
 				listed: false,
@@ -436,10 +441,11 @@ impl Tree {
 	}
 
 	pub fn set_local(&mut self, ino: u64, attr: Attr) {
+		let attr = Arc::new(attr);
 		self.changes += 1;
 		let Some(n) = self.nodes.get_mut(&ino).filter(|n| !n.detached) else { return };
-		n.attr = Some(attr.clone());
-		n.seen = attr.clone();
+		n.attr = Some(Arc::clone(&attr));
+		n.seen = Arc::clone(&attr);
 		n.dir_gen = self.changes;
 		let parent = n.parent;
 		let name = split(&n.path).1.to_string();
@@ -455,7 +461,7 @@ impl Tree {
 
 	pub fn removed_local(&mut self, path: &str) {
 		self.invalidate([path]);
-		for (_, ino) in self.paths_under(path) {
+		for ino in self.inos_under(path) {
 			self.remove_here(ino);
 		}
 	}
@@ -468,19 +474,17 @@ impl Tree {
 		self.touch_dir(to_dir);
 		let from_parent = self.by_path.get(split(from).0).copied();
 		let to_parent = self.by_path.get(split(to).0).copied();
-		for (_, old) in self.paths_under(to) {
+		for old in self.inos_under(to) {
 			self.remove_here(old);
 		}
 		// WHY: Rewrite all descendant paths before dropping parent listings so an unheld parent being pruned never orphans held descendants.
 		let moved = self.by_path.get(from).copied();
-		let under = self.paths_under(from);
-		for (path, ino) in under {
-			let next = format!("{to}{}", &path[from.len()..]);
-			self.by_path.remove(&path);
-			if let Some(n) = self.nodes.get_mut(&ino) {
-				n.path = next.clone();
-				n.dir_gen = self.changes;
-			}
+		for ino in self.inos_under(from) {
+			let Some(n) = self.nodes.get_mut(&ino) else { continue };
+			let next = format!("{to}{}", &n.path[from.len()..]);
+			self.by_path.remove(&n.path);
+			n.path = next.clone();
+			n.dir_gen = self.changes;
 			self.by_path.insert(next, ino);
 		}
 		if let Some(moved) = moved {
@@ -507,7 +511,7 @@ impl Tree {
 	fn detach(&mut self, ino: u64) {
 		let Some(n) = self.nodes.get_mut(&ino) else { return };
 		n.detached = true;
-		n.attr = Some(n.seen.clone());
+		n.attr = Some(Arc::clone(&n.seen));
 		let path = n.path.clone();
 		if self.by_path.get(&path) == Some(&ino) {
 			self.by_path.remove(&path);
@@ -522,28 +526,41 @@ impl Tree {
 	}
 
 	fn drop_listing(&mut self, dir: u64) {
+		let mut pending = Vec::new();
+		self.unlist(dir, &mut pending);
+		self.prune_all(pending);
+	}
+
+	fn prune(&mut self, ino: u64) {
+		self.prune_all(vec![ino]);
+	}
+
+	fn unlist(&mut self, dir: u64, pending: &mut Vec<u64>) {
 		let Some(children) = self.dirs.remove(&dir) else { return };
 		for c in children.iter() {
 			if let Some(n) = self.nodes.get_mut(&c.ino) {
 				n.listed = false;
 			}
-			self.prune(c.ino);
+			pending.push(c.ino);
 		}
 	}
 
-	fn prune(&mut self, ino: u64) {
-		if ino == ROOT {
-			return;
+	// WHY: a list and not recursion, so dropping a deep folder tree cannot overflow the stack.
+	fn prune_all(&mut self, mut pending: Vec<u64>) {
+		while let Some(ino) = pending.pop() {
+			if ino == ROOT {
+				continue;
+			}
+			let Some(n) = self.nodes.get_mut(&ino) else { continue };
+			if *n.lookups.get_mut() > 0 || n.listed {
+				continue;
+			}
+			if self.by_path.get(&n.path) == Some(&ino) {
+				self.by_path.remove(&n.path);
+			}
+			self.nodes.remove(&ino);
+			self.unlist(ino, &mut pending);
 		}
-		let Some(n) = self.nodes.get_mut(&ino) else { return };
-		if *n.lookups.get_mut() > 0 || n.listed {
-			return;
-		}
-		let n = self.nodes.remove(&ino).expect("checked above");
-		if self.by_path.get(&n.path) == Some(&ino) {
-			self.by_path.remove(&n.path);
-		}
-		self.drop_listing(ino);
 	}
 
 	#[cfg(test)]
@@ -755,7 +772,7 @@ mod tests {
 		assert!(t.listing(ROOT).is_none() && t.listing(d).is_none());
 		assert!(t.knows(d) && !t.knows(f));
 		assert_eq!(t.attr(d), None);
-		assert_eq!(t.attr(ROOT), Some(Attr::root()));
+		assert_eq!(t.attr(ROOT).as_deref(), Some(&Attr::root()));
 		assert!(inval.contains(&Inval::Inode(ROOT)));
 		assert!(inval.contains(&Inval::Inode(d)));
 		assert!(inval.contains(&Inval::Entry(ROOT, "d".into())));
@@ -784,10 +801,10 @@ mod tests {
 		let new = Attr { kind: EntryKind::File, size: 0, mtime_ms: 5, executable: false, version: "p0".into(), authority: None };
 		let n = t.add_local(d, "new.md", new);
 		assert_eq!(t.path(n), Some("d/new.md"));
-		t.set_local(n, Attr { size: 3, version: "p1".into(), ..t.attr(n).unwrap() });
+		t.set_local(n, Attr { size: 3, version: "p1".into(), ..Attr::clone(&t.attr(n).unwrap()) });
 		let (kids, _) = t.install(d, vec![file("new.md", 3, "p1")], t.changes(), true, Some("new.md"));
 		assert_eq!(ino_of(&kids, "new.md"), n);
-		t.set_local(n, Attr { size: 9, version: "p2".into(), ..t.attr(n).unwrap() });
+		t.set_local(n, Attr { size: 9, version: "p2".into(), ..Attr::clone(&t.attr(n).unwrap()) });
 		let list = t.listing(d).unwrap();
 		let listed = list.iter().find(|c| c.ino == n).unwrap();
 		assert_eq!((listed.attr.size, listed.attr.version.as_str()), (9, "p2"));
@@ -859,7 +876,7 @@ mod tests {
 		let target = find_child(&cached, "f032.txt").unwrap();
 		assert_eq!(target.attr.size, 32);
 		assert!(find_child(&cached, "missing.txt").is_none());
-		t.set_local(target.ino, Attr { size: 99, version: "v99".into(), ..target.attr.clone() });
+		t.set_local(target.ino, Attr { size: 99, version: "v99".into(), ..Attr::clone(&target.attr) });
 		assert_eq!(find_child(&cached, "f032.txt").unwrap().attr.size, 32);
 		assert_eq!(find_child(&t.listing(ROOT).unwrap(), "f032.txt").unwrap().attr.size, 99);
 		let (dirs, _) = t.install(ROOT, vec![folder("a"), folder("a-other")], t.changes(), true, None);
@@ -915,5 +932,27 @@ mod tests {
 		assert!(t.forget(b, 1));
 		assert!(!t.hold(b));
 		assert!(!t.forget(ROOT, 1));
+	}
+
+	#[test]
+	fn a_deep_tree_of_listings_goes_without_recursion() {
+		let mut t = Tree::new();
+		let mut dir = ROOT;
+		for _ in 0..2_000 {
+			let (kids, _) = t.install(dir, vec![folder("d")], t.changes(), true, None);
+			dir = kids[0].ino;
+		}
+		assert_eq!(t.known(), 2_001);
+		t.invalidate([""]);
+		assert_eq!(t.known(), 1);
+	}
+
+	#[test]
+	fn an_unchanged_entry_shares_its_attributes_across_listings() {
+		let mut t = Tree::new();
+		let (first, _) = t.install(ROOT, vec![file("a", 1, "v1")], t.changes(), true, None);
+		let (again, _) = t.install(ROOT, vec![file("a", 1, "v1")], t.changes(), true, None);
+		assert!(Arc::ptr_eq(&first[0].attr, &again[0].attr));
+		assert!(Arc::ptr_eq(&first[0].attr, &t.attr(first[0].ino).unwrap()));
 	}
 }

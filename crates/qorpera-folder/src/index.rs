@@ -43,7 +43,7 @@ pub fn paths(data: &[u8]) -> Result<Vec<String>, Unread> {
 fn entries(data: &[u8], version: u32, count: usize, hash: usize) -> Result<(Vec<String>, usize), Unread> {
 	let bad = |why| Unread::Malformed(why);
 	let mut at = 12;
-	let mut out = Vec::with_capacity(count.min(1 << 20));
+	let mut out = Vec::with_capacity(count.min(data.len() / (FIXED + hash + 3)));
 	let mut previous: Vec<u8> = Vec::new();
 	for _ in 0..count {
 		let start = at;
@@ -58,33 +58,31 @@ fn entries(data: &[u8], version: u32, count: usize, hash: usize) -> Result<(Vec<
 			at += 2;
 		}
 		let length = (flags & NAME_MASK) as usize;
-		let name = if version == 4 {
+		let name: &[u8] = if version == 4 {
 			let tail = data.get(at..).ok_or(bad("an entry past the end"))?;
 			let (strip, used) = varint(tail).ok_or(bad("a bad prefix length"))?;
 			at += used;
 			let tail = data.get(at..).ok_or(bad("an entry past the end"))?;
 			let end = tail.iter().position(|b| *b == 0).ok_or(bad("a name past the end"))?;
 			let keep = previous.len().checked_sub(strip).ok_or(bad("a prefix longer than the path before"))?;
-			let mut name = previous[..keep].to_vec();
-			name.extend_from_slice(&tail[..end]);
+			previous.truncate(keep);
+			previous.extend_from_slice(&tail[..end]);
 			at += end + 1;
-			name
+			&previous
 		} else {
 			let tail = data.get(at..).ok_or(bad("an entry past the end"))?;
 			let end = tail.iter().position(|b| *b == 0).ok_or(bad("a name past the end"))?;
-			let name = tail[..end].to_vec();
 			// One to eight NULs: the entry is padded to a multiple of 8 bytes.
 			at = start + (at - start + end + 8) / 8 * 8;
 			if at > data.len() {
 				return Err(bad("an entry past the end"));
 			}
-			name
+			&tail[..end]
 		};
 		if length != NAME_MASK as usize && length != name.len() {
 			return Err(bad("a name length that does not meet the name's end"));
 		}
-		out.push(String::from_utf8_lossy(&name).into_owned());
-		previous = name;
+		out.push(String::from_utf8_lossy(name).into_owned());
 	}
 	Ok((out, at))
 }
@@ -121,13 +119,11 @@ fn extensions(mut data: &[u8]) -> impl Iterator<Item = [u8; 4]> + '_ {
 
 /// The folder names on a path (all its names but the last; every one for a sparse index's folder, which ends with `/`).
 pub fn folders(path: &str) -> impl Iterator<Item = &str> {
-	let folder = path.strip_suffix('/');
-	let path = folder.unwrap_or(path);
-	let mut names: Vec<&str> = path.split('/').collect();
-	if folder.is_none() {
-		names.pop();
-	}
-	names.into_iter()
+	let folder = match path.strip_suffix('/') {
+		Some(folder) => Some(folder),
+		None => path.rsplit_once('/').map(|(folder, _)| folder),
+	};
+	folder.into_iter().flat_map(|folder| folder.split('/'))
 }
 
 #[cfg(test)]
@@ -231,5 +227,13 @@ pub(crate) mod tests {
 		assert_eq!(folders("a/b/c").collect::<Vec<_>>(), ["a", "b"]);
 		assert_eq!(folders("c").count(), 0);
 		assert_eq!(folders("a/b/").collect::<Vec<_>>(), ["a", "b"]);
+		assert_eq!(folders("").count(), 0);
+	}
+
+	#[test]
+	fn a_short_file_that_claims_many_entries_is_refused() {
+		let mut data = index(2, 20, &PATHS, false, &[]);
+		data[8..12].copy_from_slice(&u32::MAX.to_be_bytes());
+		assert!(matches!(paths(&data), Err(Unread::Malformed(_))));
 	}
 }

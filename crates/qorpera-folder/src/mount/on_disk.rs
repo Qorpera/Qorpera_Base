@@ -184,7 +184,7 @@ impl Shared {
 	fn gitignore(&self, local: &Local, dir: u64, path: &str) -> Option<Arc<Patterns>> {
 		let file = join(path, ".gitignore");
 		let (version, size, disk) = match self.child(dir, ".gitignore") {
-			Ok(child) if child.attr.kind == EntryKind::File => (child.attr.version, child.attr.size, None),
+			Ok(child) if child.attr.kind == EntryKind::File => (child.attr.version.clone(), child.attr.size, None),
 			Err(libc::ENOENT) => {
 				if !local.may_have_cache_room(path) {
 					return None;

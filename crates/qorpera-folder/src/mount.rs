@@ -108,7 +108,7 @@ pub enum Stop {
 
 pub(super) enum DirPlus {
 	Dot,
-	Node { attr: Attr, kept: bool },
+	Node { attr: Arc<Attr>, kept: bool },
 	Local(FileAttr),
 }
 
@@ -485,7 +485,7 @@ impl Shared {
 		}
 	}
 
-	fn attr(&self, ino: u64) -> Result<(Attr, bool), i32> {
+	fn attr(&self, ino: u64) -> Result<(Arc<Attr>, bool), i32> {
 		let (parent, name) = {
 			let tree = self.tree.read().unwrap();
 			if let Some(a) = tree.attr(ino) {
@@ -525,10 +525,10 @@ impl Shared {
 		self.tree.read().unwrap().path(ino).map(str::to_string).ok_or(libc::ENOENT)
 	}
 
-	fn shown(&self, ino: u64, mut attr: Attr) -> Attr {
+	fn shown(&self, ino: u64, mut attr: Arc<Attr>) -> Arc<Attr> {
 		let open = self.writing.read().unwrap().get(&ino).cloned();
 		if let Some(writer) = open.as_ref().and_then(|o| o.lock().unwrap().writer.as_ref().map(Writer::size)) {
-			attr.size = writer;
+			Arc::make_mut(&mut attr).size = writer;
 		}
 		attr
 	}
@@ -666,7 +666,7 @@ impl Shared {
 			if tree.current(ino) {
 				let path = tree.path(ino).map(str::to_string);
 				if let Some(attr) = tree.last_seen(ino) {
-					tree.set_local(ino, Attr { size, version: version.clone(), mtime_ms: now_ms(), ..attr });
+					tree.set_local(ino, Attr { size, version: version.clone(), mtime_ms: now_ms(), ..Attr::clone(&attr) });
 				}
 				path
 			} else {
@@ -1074,7 +1074,7 @@ impl Filesystem for FolderFs {
 		enum Prepared<'a> {
 			Dot,
 			Local(&'a FileAttr),
-			Node { held: bool, attr: Attr, ttl: Duration },
+			Node { held: bool, attr: Arc<Attr>, ttl: Duration },
 		}
 
 		let Some(mut reply) = self.served(reply) else { return };
@@ -1166,7 +1166,7 @@ impl Filesystem for FolderFs {
 				for (j, open) in open_writers {
 					if let Some(size) = open.lock().unwrap().writer.as_ref().map(Writer::size) {
 						if let Prepared::Node { attr, .. } = &mut prepared[j] {
-							attr.size = size;
+							Arc::make_mut(attr).size = size;
 						}
 					}
 				}
@@ -1290,7 +1290,7 @@ impl Filesystem for FolderFs {
 		}
 		let fresh = self.s.ttl(kept).is_zero() || self.s.fresh(ino.0);
 		let flags = if fresh || writing { FopenFlags::empty() } else { FopenFlags::FOPEN_KEEP_CACHE };
-		reply.opened(self.s.handle(Handle::File { ino: ino.0, path, version: attr.version, size: attr.size }), flags);
+		reply.opened(self.s.handle(Handle::File { ino: ino.0, path, version: attr.version.clone(), size: attr.size }), flags);
 	}
 
 	fn create(&self, req: &Request, parent: INodeNo, name: &OsStr, mode: u32, umask: u32, flags: i32, reply: ReplyCreate) {
@@ -1401,7 +1401,7 @@ impl Filesystem for FolderFs {
 		let current = {
 			let tree = self.s.tree.read().unwrap();
 			match (tree.path(ino), tree.attr(ino)) {
-				(Some(p), Some(a)) if a.kind == EntryKind::File => Some((p.to_string(), a.version, a.size)),
+				(Some(p), Some(a)) if a.kind == EntryKind::File => Some((p.to_string(), a.version.clone(), a.size)),
 				_ => None,
 			}
 		};
@@ -1409,7 +1409,7 @@ impl Filesystem for FolderFs {
 			Some(f) => f,
 			None => match self.s.attr(ino) {
 				Ok((a, _)) if a.kind == EntryKind::File => match self.s.path_of(ino) {
-					Ok(path) => (path, a.version, a.size),
+					Ok(path) => (path, a.version.clone(), a.size),
 					Err(e) => return reply.error(Errno::from_i32(e)),
 				},
 				Ok(_) => return reply.error(Errno::EISDIR),
@@ -1582,7 +1582,7 @@ impl Filesystem for FolderFs {
 				match self.s.link.set_executable(&path, base, executable) {
 					Ok(version) => {
 						self.s.versions.lock().unwrap().saved(&path, &version);
-						self.s.tree.write().unwrap().set_local(ino.0, Attr { executable, version, ..current });
+						self.s.tree.write().unwrap().set_local(ino.0, Attr { executable, version, ..Attr::clone(&current) });
 					}
 					Err(f) => return reply.error(errno(f)),
 				}
@@ -1768,7 +1768,7 @@ impl Filesystem for FolderFs {
 		};
 		self.s.read_version(ino.0, &from, &attr.version);
 		self.s.versions.lock().unwrap().saved(&to, &version);
-		let attr = Attr { version, mtime_ms: now_ms(), authority: None, ..attr };
+		let attr = Attr { version, mtime_ms: now_ms(), authority: None, ..Attr::clone(&attr) };
 		let new = self.s.tree.write().unwrap().add_local(newparent.0, &name, attr.clone());
 		reply.entry(&self.s.ttl(true), &self.s.file_attr(new, &attr), Generation(0));
 	}
@@ -1792,7 +1792,7 @@ impl FolderFs {
 		let base = match self.s.child(parent.0, &name) {
 			Ok(c) if folder && c.attr.kind != EntryKind::Folder => return reply.error(Errno::ENOTDIR),
 			Ok(c) if !folder && c.attr.kind == EntryKind::Folder => return reply.error(Errno::EISDIR),
-			Ok(c) => (!c.attr.version.is_empty()).then_some(c.attr.version),
+			Ok(c) => (!c.attr.version.is_empty()).then(|| c.attr.version.clone()),
 			Err(e) => return reply.error(Errno::from_i32(e)),
 		};
 		let result = if folder { self.s.link.rmdir(&path, base) } else { self.s.link.unlink(&path, base) };
