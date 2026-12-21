@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 pub const FEED_TIMEOUT: Duration = Duration::from_secs(45);
+const ASK_BEFORE_READS: u64 = 64;
 const REFRESH_INTERVAL_NS: u64 = 250_000_000;
 
 #[derive(Debug)]
@@ -493,7 +494,9 @@ impl Link {
 				if after >= log.last() && s.intake_lost == Some(log.lost()) {
 					return Ok((log.last(), log.lost()));
 				}
-				log.request_payload(after)
+				// WHY: An empty request returns what the service holds, so a new connection does not send it a long log again.
+				let ask = s.intake_lost.is_none() && log.last().saturating_sub(after) > ASK_BEFORE_READS;
+				log.request_payload(if ask { log.last() } else { after })
 			};
 			s.ensure_timeouts(Some(self.timeout), Some(self.timeout)).map_err(Fail::Link)?;
 			let answer: ReadsAnswer = exchange(s, kind::READS, &payload, kind::READS_OK).and_then(|b| parse(&b))?;
@@ -942,6 +945,53 @@ mod tests {
 			link.drop_idle();
 			std::fs::remove_dir_all(dir).unwrap();
 		}
+	}
+
+	#[test]
+	fn a_new_connection_sends_a_long_read_log_only_to_a_service_without_it() {
+		let dir = tempdir();
+		let reads = Arc::new(ReadLog::open(&dir.join("state"), true).unwrap());
+		for n in 0..200 { reads.note(&format!("input/{n}"), Some("v1"), None).unwrap(); }
+		let path = dir.join("node.sock");
+		let listener = UnixListener::bind(&path).unwrap();
+		let held = Arc::new(AtomicU64::new(0));
+		let sent = Arc::new(Mutex::new(Vec::<usize>::new()));
+		let (held_by_node, sent_to_node) = (held.clone(), sent.clone());
+		std::thread::spawn(move || {
+			for conn in listener.incoming() {
+				let mut s = conn.unwrap();
+				let (held, sent) = (held_by_node.clone(), sent_to_node.clone());
+				std::thread::spawn(move || {
+					let (_, body) = read_frame(&mut s).unwrap();
+					let hello: Hello = serde_json::from_slice(&body).unwrap();
+					let ok = HelloOk { protocol: PROTOCOL, view_id: hello.view_id, as_of_seq: 1, read_only: false, switchable: false, code_host: false };
+					write_frame(&mut s, kind::HELLO_OK, &json(&ok)).unwrap();
+					while let Ok((kind, body)) = read_frame(&mut s) {
+						if kind == kind::READS {
+							let request: crate::proto::ReadsRequest = serde_json::from_slice(&body).unwrap();
+							if let Some(last) = request.reads.last() { held.store(last.seq, Ordering::SeqCst); }
+							sent.lock().unwrap().push(request.reads.len());
+							let answer = ReadsAnswer { log: request.log, taken: held.load(Ordering::SeqCst), released: 0 };
+							if write_frame(&mut s, kind::READS_OK, &json(&answer)).is_err() { break; }
+						} else {
+							assert_eq!(kind, kind::MKDIR);
+							if write_frame(&mut s, kind::DONE, b"{}").is_err() { break; }
+						}
+					}
+				});
+			}
+		});
+		let link = Link::new(format!("unix:{}", path.display()), view("right"), 1).with_reads(reads.clone());
+		link.mkdir("first").unwrap();
+		link.drop_idle();
+		reads.note("new", Some("v2"), None).unwrap();
+		link.mkdir("same-service").unwrap();
+		link.drop_idle();
+		held.store(0, Ordering::SeqCst);
+		link.mkdir("restarted-service").unwrap();
+		assert_eq!(*sent.lock().unwrap(), [0, 200, 0, 1, 0, 201]);
+		link.drop_idle();
+		std::fs::remove_dir_all(dir).unwrap();
 	}
 
 	#[test]

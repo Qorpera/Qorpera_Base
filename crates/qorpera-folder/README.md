@@ -95,9 +95,11 @@ keeps one UUID and consecutive sequence in the private state folder via a persis
 mount threads and separate publishers across processes. The journal lock covers the same-connection `I`/`i` exchange
 and every subsequent mutation's send, so every earlier completed open is taken before any save derived from it.
 
-Each connection sends only the reads beyond both its own `taken` watermark and the journal's released prefix. It
+Each connection sends only the reads beyond both its own `taken` watermark and the journal's released prefix. A new
+connection with more than 64 such reads first sends none, to learn from the answer what the service already holds. It
 sends an initial intake even when empty, then skips empty intakes unless the journal becomes lost. Batches jump
-directly to their consecutive suffix. `taken` is only service memory: reconnects resend every retained entry. Only a synced `released` marker permits
+directly to their consecutive suffix. `taken` is only service memory: after a service restart
+the answer is 0 and every retained entry is sent again. Only a synced `released` marker permits
 forgetting a prefix; compaction replaces the journal while preserving the lock inode. After an ordinary `P`, an empty
 `I` polls the released watermark before reporting success, including no-write boundaries. A torn unanswered final
 append is trimmed, but a missing or damaged journal is permanently marked lost and sent as `lost: true` after each

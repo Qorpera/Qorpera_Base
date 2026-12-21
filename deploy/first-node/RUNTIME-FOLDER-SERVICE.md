@@ -716,7 +716,8 @@ new mount starts with empty state. `/run` outlives these processes, not a VM res
 
 Before each mutation and `P`, on that same connection, the program sends entries beyond both the durable released
 prefix and that connection's `i.taken`. Each new connection starts without a taken watermark, and sends at least one
-intake, including an empty log's lost flag. Later empty intakes are skipped unless the journal becomes lost. The lock
+intake, including an empty log's lost flag. When more than 64 entries wait, that first intake is empty and the program
+continues from the answered `taken`; a restarted service answers 0 and gets the whole log. Later empty intakes are skipped unless the journal becomes lost. The lock
 spans that handover and the mutation's send, so no earlier completed open can be left behind. Batches index directly
 into the consecutive retained suffix. A dropped acknowledgement is replayed before the mutation; `taken` is never durable proof. Only a synced
 released marker permits prefix compaction. A missing or corrupt journal leaves a permanent lost marker, reports
