@@ -459,11 +459,29 @@ impl Tree {
 		}
 	}
 
-	pub fn removed_local(&mut self, path: &str) {
+	pub fn replaced_local(&mut self, path: &str) {
 		self.invalidate([path]);
 		for ino in self.inos_under(path) {
 			self.remove_here(ino);
 		}
+	}
+
+	pub fn removed_local(&mut self, path: &str) {
+		self.changes += 1;
+		for ino in self.inos_under(path) {
+			self.touch_dir(ino);
+			self.remove_here(ino);
+		}
+		let (parent_path, name) = split(path);
+		let Some(&parent) = self.by_path.get(parent_path) else { return };
+		self.touch_dir(parent);
+		let Some(list) = self.dirs.get_mut(&parent) else { return };
+		let Ok(at) = list.binary_search_by(|c| c.name.as_str().cmp(name)) else { return };
+		let gone = Arc::make_mut(list).remove(at);
+		if let Some(n) = self.nodes.get_mut(&gone.ino) {
+			n.listed = false;
+		}
+		self.prune(gone.ino);
 	}
 
 	pub fn renamed_local(&mut self, from: &str, to: &str, to_dir: u64) {
@@ -826,6 +844,36 @@ mod tests {
 		let (kids, _) = t.install(ROOT, vec![file("f", 9, "p3")], t.changes(), true, Some("f"));
 		assert_ne!(ino_of(&kids, "f"), n);
 		assert!(!t.current(n) && !t.removed_here(n));
+	}
+
+	#[test]
+	fn a_delete_keeps_the_rest_of_the_listing() {
+		let mut t = Tree::new();
+		let entries = vec![file("a", 1, "1"), folder("b"), file("c", 3, "3")];
+		let (kids, _) = t.install(ROOT, entries.clone(), t.changes(), true, Some("c"));
+		let (a, b, c) = (ino_of(&kids, "a"), ino_of(&kids, "b"), ino_of(&kids, "c"));
+		t.install(b, vec![file("under", 1, "1")], t.changes(), true, None);
+		let started = t.changes();
+		t.removed_local("a");
+		t.removed_local("b");
+		t.removed_local("c");
+		assert!(t.listing(ROOT).unwrap().is_empty());
+		assert!(!t.knows(a) && !t.knows(b) && t.removed_here(c));
+		assert_eq!(t.known(), 2);
+		let (_, kept) = t.install(ROOT, entries, started, true, None);
+		assert!(!kept, "a listing read before the deletes must not bring the names back");
+		t.removed_local("not/known");
+		t.forget(c, 1);
+		assert_eq!(t.known(), 1);
+	}
+
+	#[test]
+	fn a_replaced_path_is_listed_again() {
+		let mut t = Tree::new();
+		let (kids, _) = t.install(ROOT, vec![file("a", 1, "1")], t.changes(), true, Some("a"));
+		let a = ino_of(&kids, "a");
+		t.replaced_local("a");
+		assert!(t.listing(ROOT).is_none() && t.removed_here(a));
 	}
 
 	#[test]

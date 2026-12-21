@@ -22,7 +22,7 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CHASE_STEPS: u32 = 15;
@@ -122,7 +122,7 @@ pub(super) struct DirItem {
 enum Handle {
 	Dir(Arc<Vec<DirItem>>, Option<u64>, Vec<u64>),
 	File { ino: u64, path: String, version: String, size: u64 },
-	Write { ino: u64, open: Arc<Mutex<Open>>, opener: u32 },
+	Write { ino: u64, open: Arc<OpenFile>, opener: u32 },
 }
 
 impl Handle {
@@ -140,9 +140,50 @@ struct Open {
 	handles: u32,
 }
 
-impl Open {
-	fn new() -> Arc<Mutex<Open>> {
-		Arc::new(Mutex::new(Open { writer: None, closed: None, handles: 0 }))
+const NOT_WRITING: u64 = u64::MAX;
+
+struct OpenFile {
+	open: Mutex<Open>,
+	size: AtomicU64,
+}
+
+impl OpenFile {
+	fn new() -> Arc<OpenFile> {
+		let open = Mutex::new(Open { writer: None, closed: None, handles: 0 });
+		Arc::new(OpenFile { open, size: AtomicU64::new(NOT_WRITING) })
+	}
+
+	fn lock(&self) -> OpenGuard<'_> {
+		OpenGuard { size: &self.size, open: self.open.lock().unwrap() }
+	}
+
+	// WHY: Read without the lock, which a writer holds through its uploads; the kernel drops a size that raced a write.
+	fn size(&self) -> Option<u64> {
+		Some(self.size.load(Ordering::Acquire)).filter(|size| *size != NOT_WRITING)
+	}
+}
+
+struct OpenGuard<'a> {
+	size: &'a AtomicU64,
+	open: MutexGuard<'a, Open>,
+}
+
+impl std::ops::Deref for OpenGuard<'_> {
+	type Target = Open;
+	fn deref(&self) -> &Open {
+		&self.open
+	}
+}
+
+impl std::ops::DerefMut for OpenGuard<'_> {
+	fn deref_mut(&mut self) -> &mut Open {
+		&mut self.open
+	}
+}
+
+impl Drop for OpenGuard<'_> {
+	fn drop(&mut self) {
+		self.size.store(self.open.writer.as_ref().map_or(NOT_WRITING, Writer::size), Ordering::Release);
 	}
 }
 
@@ -188,7 +229,7 @@ const RETRY_MAX: Duration = Duration::from_secs(10);
 const RETRY_WORKERS: usize = 4;
 
 enum RetryJob {
-	Close { ino: u64, open: Arc<Mutex<Open>> },
+	Close { ino: u64, open: Arc<OpenFile> },
 	Discard { handle: u32 },
 }
 
@@ -366,7 +407,7 @@ struct Shared {
 	writable: bool,
 	owner: (u32, u32),
 	versions: Mutex<VersionMap>,
-	writing: RwLock<HashMap<u64, Arc<Mutex<Open>>>>,
+	writing: RwLock<HashMap<u64, Arc<OpenFile>>>,
 	local: Option<Local>,
 	code_host: bool,
 	chased: mpsc::Sender<Vec<(u64, String)>>,
@@ -526,9 +567,8 @@ impl Shared {
 	}
 
 	fn shown(&self, ino: u64, mut attr: Arc<Attr>) -> Arc<Attr> {
-		let open = self.writing.read().unwrap().get(&ino).cloned();
-		if let Some(writer) = open.as_ref().and_then(|o| o.lock().unwrap().writer.as_ref().map(Writer::size)) {
-			Arc::make_mut(&mut attr).size = writer;
+		if let Some(size) = self.writing.read().unwrap().get(&ino).and_then(|open| open.size()) {
+			Arc::make_mut(&mut attr).size = size;
 		}
 		attr
 	}
@@ -591,10 +631,10 @@ impl Shared {
 		}
 	}
 
-	fn open_write(&self, ino: u64, path: &str, attr: &Attr, truncate: bool) -> Result<Arc<Mutex<Open>>, i32> {
+	fn open_write(&self, ino: u64, path: &str, attr: &Attr, truncate: bool) -> Result<Arc<OpenFile>, i32> {
 		loop {
-			let open = self.writing.write().unwrap().entry(ino).or_insert_with(Open::new).clone();
-			let mut o = open.lock().unwrap();
+			let open = self.writing.write().unwrap().entry(ino).or_insert_with(OpenFile::new).clone();
+			let mut o = open.lock();
 			if !self.writes(ino, &open) {
 				continue;
 			}
@@ -623,11 +663,11 @@ impl Shared {
 		}
 	}
 
-	fn writes(&self, ino: u64, open: &Arc<Mutex<Open>>) -> bool {
+	fn writes(&self, ino: u64, open: &Arc<OpenFile>) -> bool {
 		self.writing.read().unwrap().get(&ino).is_some_and(|o| Arc::ptr_eq(o, open))
 	}
 
-	fn let_go(&self, ino: u64, open: &Arc<Mutex<Open>>) {
+	fn let_go(&self, ino: u64, open: &Arc<OpenFile>) {
 		let mut writing = self.writing.write().unwrap();
 		if writing.get(&ino).is_some_and(|o| Arc::ptr_eq(o, open)) {
 			writing.remove(&ino);
@@ -693,9 +733,9 @@ impl Shared {
 		});
 	}
 
-	fn leave(self: &Arc<Self>, ino: u64, open: Arc<Mutex<Open>>) {
+	fn leave(self: &Arc<Self>, ino: u64, open: Arc<OpenFile>) {
 		{
-			let mut o = open.lock().unwrap();
+			let mut o = open.lock();
 			o.handles -= 1;
 			if o.handles > 0 {
 				return;
@@ -706,8 +746,8 @@ impl Shared {
 		self.enqueue_retry(RetryJob::Close { ino, open });
 	}
 
-	fn try_close(&self, ino: u64, open: &Arc<Mutex<Open>>) -> Result<(), Fail> {
-		let mut o = open.lock().unwrap();
+	fn try_close(&self, ino: u64, open: &Arc<OpenFile>) -> Result<(), Fail> {
+		let mut o = open.lock();
 		if o.handles > 0 {
 			return Ok(());
 		}
@@ -725,8 +765,8 @@ impl Shared {
 
 	fn unwritten<T>(&self, ino: u64, f: impl FnOnce() -> Result<T, i32>) -> Result<T, i32> {
 		loop {
-			let open = self.writing.write().unwrap().entry(ino).or_insert_with(Open::new).clone();
-			let o = open.lock().unwrap();
+			let open = self.writing.write().unwrap().entry(ino).or_insert_with(OpenFile::new).clone();
+			let o = open.lock();
 			if !self.writes(ino, &open) {
 				continue;
 			}
@@ -937,7 +977,7 @@ impl FolderFs {
 		let cut = if size == 0 {
 			Ok(())
 		} else {
-			let mut o = open.lock().unwrap();
+			let mut o = open.lock();
 			self.s.writer(ino, &mut o).map_err(Errno::from_i32).and_then(|w| w.truncate(&self.s.link, size).map_err(errno))
 		};
 		self.s.leave(ino, open);
@@ -1147,7 +1187,7 @@ impl Filesystem for FolderFs {
 				}
 			}
 			if has_node {
-				let open_writers: Vec<(usize, Arc<Mutex<Open>>)> = {
+				let open_writers: Vec<(usize, Arc<OpenFile>)> = {
 					let writing = self.s.writing.read().unwrap();
 					if writing.is_empty() {
 						Vec::new()
@@ -1164,7 +1204,7 @@ impl Filesystem for FolderFs {
 					}
 				};
 				for (j, open) in open_writers {
-					if let Some(size) = open.lock().unwrap().writer.as_ref().map(Writer::size) {
+					if let Some(size) = open.size() {
 						if let Prepared::Node { attr, .. } = &mut prepared[j] {
 							Arc::make_mut(attr).size = size;
 						}
@@ -1332,9 +1372,9 @@ impl Filesystem for FolderFs {
 			}
 			tree.add_local(parent.0, &name, attr.clone())
 		};
-		let open = Open::new();
+		let open = OpenFile::new();
 		{
-			let mut o = open.lock().unwrap();
+			let mut o = open.lock();
 			o.writer = Some(Writer::new(opened.handle, opened.size));
 			o.handles = 1;
 		}
@@ -1389,7 +1429,7 @@ impl Filesystem for FolderFs {
 		};
 		let writing = written.or_else(|| self.s.writing.read().unwrap().get(&ino).cloned());
 		if let Some(open) = writing {
-			let mut o = open.lock().unwrap();
+			let mut o = open.lock();
 			if let Some(writer) = o.writer.as_mut() {
 				let length = size.min(MAX_READ) as u64;
 				return match writer.read(&self.s.link, offset, length) {
@@ -1456,7 +1496,7 @@ impl Filesystem for FolderFs {
 			_ => return reply.error(Errno::EBADF),
 		};
 		let result = {
-			let mut o = open.lock().unwrap();
+			let mut o = open.lock();
 			self.s
 				.writer(ino, &mut o)
 				.map_err(Errno::from_i32)
@@ -1478,7 +1518,7 @@ impl Filesystem for FolderFs {
 		if self.s.processes.of(req.pid()) != opener {
 			return reply.ok();
 		}
-		let mut o = open.lock().unwrap();
+		let mut o = open.lock();
 		let result = if o.handles == 1 {
 			self.s.close_at_node(ino, &mut o)
 		} else {
@@ -1497,7 +1537,7 @@ impl Filesystem for FolderFs {
 			Some(Handle::Write { open, .. }) => open.clone(),
 			_ => return reply.ok(),
 		};
-		let result = open.lock().unwrap().writer.as_mut().map_or(Ok(()), |w| w.flush(&self.s.link));
+		let result = open.lock().writer.as_mut().map_or(Ok(()), |w| w.flush(&self.s.link));
 		match result {
 			Ok(()) => reply.ok(),
 			Err(f) => reply.error(errno(f)),
@@ -2223,6 +2263,18 @@ pub fn run(mut link: Link, mut options: Options) -> Result<Stop, Failed> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn a_size_is_read_while_the_writer_is_busy() {
+		let file = OpenFile::new();
+		assert_eq!(file.size(), None);
+		file.lock().writer = Some(Writer::new(1, 7));
+		let busy = file.lock();
+		assert_eq!(file.size(), Some(7));
+		drop(busy);
+		file.lock().writer = None;
+		assert_eq!(file.size(), None);
+	}
 
 	#[test]
 	fn what_this_view_made_moves_with_its_renames_onto_a_name_of_its_own_or_none_and_not_with_its_folder() {

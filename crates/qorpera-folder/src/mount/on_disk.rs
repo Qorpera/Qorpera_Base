@@ -1392,7 +1392,7 @@ impl FolderFs {
 			Err(f) => (version, Err(f.errno())),
 		};
 		self.s.versions.lock().unwrap().saved(path, &version);
-		self.s.tree.write().unwrap().removed_local(path);
+		self.s.tree.write().unwrap().replaced_local(path);
 		set?;
 		match local.moved_file_out(disk, ino) {
 			Ok(()) | Err(libc::EBUSY) => {}
