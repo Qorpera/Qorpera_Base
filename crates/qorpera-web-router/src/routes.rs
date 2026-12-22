@@ -892,6 +892,14 @@ impl RouteTable {
         }
     }
 
+    pub fn current_upstream(&self, deployment_id: &str) -> Option<String> {
+        match self.upstream_overrides.get(deployment_id) {
+            Some(UpstreamOverride::Set(addr)) => Some(addr.clone()),
+            Some(UpstreamOverride::Cleared(_)) => None,
+            None => self.snapshot_upstream_for(deployment_id),
+        }
+    }
+
     pub fn upstream_for(&self, deployment: &DeploymentRecord) -> Option<String> {
         match self.upstream_overrides.get(&deployment.id) {
             Some(UpstreamOverride::Set(addr)) => Some(addr.clone()),
@@ -1713,6 +1721,14 @@ mod tests {
         assert!(!t2.clear_upstream_if_matches("dep-1", "127.0.0.1:41001"));
         assert!(t2.clear_upstream_if_matches("dep-1", "127.0.0.1:41002"));
         assert_eq!(t2.upstream_for(d2c), None);
+
+        let mut asleep = sample_snapshot();
+        asleep.sites[0].live_deployment.as_mut().unwrap().upstream_addr = None;
+        let mut t3 = RouteTable::from_snapshot(asleep);
+        assert_eq!(t3.upstream_for(d2c).as_deref(), Some("127.0.0.1:41002"));
+        assert_eq!(t3.current_upstream("dep-1"), None);
+        t3.set_upstream_override("dep-1".to_string(), Some("127.0.0.1:41003".to_string()));
+        assert_eq!(t3.current_upstream("dep-1").as_deref(), Some("127.0.0.1:41003"));
     }
 
     #[test]
