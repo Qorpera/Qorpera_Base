@@ -1429,6 +1429,15 @@ mod tests {
 	}
 
 	#[test]
+	fn a_long_decimal_keeps_its_last_digit() {
+		for text in ["94.92204766705261", "0.1", "19.99", "1234567.891234567", "-2.2250738585072014e-308"] {
+			let mut params = Map::new();
+			parse_kv_param(&format!("amount:={text}"), &mut params).unwrap();
+			assert_eq!(params["amount"].to_string(), text);
+		}
+	}
+
+	#[test]
 	fn accepts_json_arrays_objects_params_files_sql_files_stdin_dry_run_rows_changes_and_help() {
 		let temp = Temp::new();
 		let parsed = |line: &[&str]| parse_call(line);
