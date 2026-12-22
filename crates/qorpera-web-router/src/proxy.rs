@@ -488,6 +488,19 @@ impl WakeCoordinator {
         req: WakeRequest,
         traceparent: Option<String>,
     ) -> Result<String, String> {
+        self.wake_unless_known(req, traceparent, || None, |_| {}).await
+    }
+
+    /// Wakes an app once however many callers ask. `known` gives the address
+    /// if an earlier wake has recorded it, and `record` keeps a new one before
+    /// the next caller can start another wake.
+    pub async fn wake_unless_known(
+        &self,
+        req: WakeRequest,
+        traceparent: Option<String>,
+        known: impl Fn() -> Option<String>,
+        record: impl FnOnce(&str) + Send + 'static,
+    ) -> Result<String, String> {
         let Some(base_url) = self.app_host_base_url.clone() else {
             return Err("app_host_not_configured".to_string());
         };
@@ -496,6 +509,8 @@ impl WakeCoordinator {
             let mut map = self.in_flight.lock().map_err(|_| "lock_poisoned".to_string())?;
             if let Some(tx) = map.get(&key) {
                 (tx.subscribe(), false)
+            } else if let Some(addr) = known() {
+                return Ok(addr);
             } else {
                 let (tx, _) = broadcast::channel(16);
                 let rx = tx.subscribe();
@@ -521,6 +536,9 @@ impl WakeCoordinator {
                 )
                 .await
                 .unwrap_or_else(|_| Err("wake_timeout".to_string()));
+                if let Ok(addr) = &outcome {
+                    record(addr);
+                }
                 let _ = guard.complete(outcome);
             });
         }
@@ -1353,6 +1371,63 @@ mod tests {
         let waiter_res = waiter.await.unwrap();
         assert_eq!(waiter_res.as_deref(), Ok("127.0.0.1:43210"));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_caller_that_comes_as_a_wake_ends_does_not_start_another() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let wakes = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&wakes);
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let counter = Arc::clone(&counter);
+                let svc = hyper::service::service_fn(move |_req: Request<Incoming>| {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    async {
+                        let body = Full::new(Bytes::from_static(br#"{"upstream_addr":"127.0.0.1:3000"}"#));
+                        Ok::<_, hyper::Error>(Response::new(body))
+                    }
+                });
+                tokio::spawn(hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(stream), svc));
+            }
+        });
+        let coord = Arc::new(WakeCoordinator::new(
+            Some(format!("http://{addr}")),
+            "tok".to_string(),
+            Duration::from_secs(5),
+        ));
+        let kept = Arc::new(Mutex::new(None::<String>));
+        let callers: Vec<_> = (0..40u64)
+            .map(|i| {
+                let (coord, kept) = (Arc::clone(&coord), Arc::clone(&kept));
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(i * 3)).await;
+                    let seen = Arc::clone(&kept);
+                    let known = move || seen.lock().unwrap().clone();
+                    let record = move |addr: &str| {
+                        std::thread::sleep(Duration::from_millis(40));
+                        *kept.lock().unwrap() = Some(addr.to_string());
+                    };
+                    let req = WakeRequest {
+                        deployment_id: "dep-late".to_string(),
+                        site_id: "site-late".to_string(),
+                        oci_image_ref: None,
+                        health_path: "/".to_string(),
+                        idle_timeout_sec: 900,
+                        memory_mb: 512,
+                        vcpu_limit: 1.0,
+                        env: HashMap::new(),
+                    };
+                    coord.wake_unless_known(req, None, known, record).await
+                })
+            })
+            .collect();
+        for caller in callers {
+            assert_eq!(caller.await.unwrap().as_deref(), Ok("127.0.0.1:3000"));
+        }
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
         server.abort();
     }
 

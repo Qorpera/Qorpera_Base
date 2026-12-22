@@ -761,12 +761,28 @@ struct CompressJob {
     _permit: OwnedSemaphorePermit,
 }
 
+/// The blobs that are still being compressed in the background.
+type Compressing = Arc<Mutex<HashSet<String>>>;
+
+/// Takes its blob off the list when the job is done or dropped.
+struct CompressingGuard {
+    compressing: Compressing,
+    sha256: String,
+}
+
+impl Drop for CompressingGuard {
+    fn drop(&mut self) {
+        self.compressing.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.sha256);
+    }
+}
+
 struct BgCompressJob {
     sha256: String,
     path: PathBuf,
     raw: Option<Bytes>,
     shards: Arc<Vec<WaitFreeShard>>,
     shard_idx: usize,
+    _compressing: CompressingGuard,
     _slot_permit: OwnedSemaphorePermit,
     _byte_permit: OwnedSemaphorePermit,
 }
@@ -829,6 +845,7 @@ struct CompressPool {
     bg_slots: Arc<Semaphore>,
     bg_bytes: Arc<Semaphore>,
     single_inflight: Arc<Mutex<HashMap<(String, ContentEncoding), broadcast::Sender<Option<Bytes>>>>>,
+    compressing: Compressing,
     max_workers: usize,
 }
 
@@ -864,6 +881,7 @@ impl CompressPool {
             bg_slots: Arc::new(Semaphore::new(MAX_BG_PRECOMPRESS_QUEUE)),
             bg_bytes: Arc::new(Semaphore::new(MAX_BG_PRECOMPRESS_BYTES)),
             single_inflight: Arc::new(Mutex::new(HashMap::new())),
+            compressing: Compressing::default(),
             max_workers: max_workers.max(1),
         }
     }
@@ -927,6 +945,7 @@ impl CompressPool {
                                 raw,
                                 shards,
                                 shard_idx,
+                                _compressing,
                                 _slot_permit,
                                 _byte_permit,
                             }) => {
@@ -1053,6 +1072,15 @@ impl CompressPool {
         rx.recv().await.ok().flatten()
     }
 
+    fn compressing(&self, sha256: String) -> CompressingGuard {
+        self.compressing.lock().unwrap_or_else(|e| e.into_inner()).insert(sha256.clone());
+        CompressingGuard { compressing: Arc::clone(&self.compressing), sha256 }
+    }
+
+    fn is_compressing(&self, sha256: &str) -> bool {
+        self.compressing.lock().unwrap_or_else(|e| e.into_inner()).contains(sha256)
+    }
+
     fn enqueue_bg(
         &self,
         sha256: String,
@@ -1076,12 +1104,14 @@ impl CompressPool {
             return;
         }
         self.ensure_workers_locked(&queues);
+        let compressing = self.compressing(sha256.clone());
         queues.bg.push_back(BgCompressJob {
             sha256,
             path,
             raw,
             shards,
             shard_idx,
+            _compressing: compressing,
             _slot_permit: slot_permit,
             _byte_permit: byte_permit,
         });
@@ -2084,6 +2114,13 @@ impl BlobStore {
         shard_idx: usize,
         accepted: AcceptedEncodings,
     ) -> ReadResult {
+        // WHY: A sidecar that is missing now may be there soon, so the cache must not learn that there is none.
+        let is_settled = !self.compress_pool.is_compressing(sha256);
+        let keep = |entry: &CachedBlob| {
+            if is_settled {
+                self.shards[shard_idx].insert(sha256, entry.clone());
+            }
+        };
         // WHY: Re-check cache and probe missing sidecars under the single-flight guard to avoid concurrent sidecar read stampedes.
         if let Some(mut entry) = self.shards[shard_idx].get_cached_entry(sha256) {
             if entry.to_payload(accepted).is_some() {
@@ -2099,7 +2136,7 @@ impl BlobStore {
                     entry.set_variant(enc, loaded);
                 }
                 if entry.variant(enc).is_some() {
-                    self.shards[shard_idx].insert(sha256, entry.clone());
+                    keep(&entry);
                     return ReadResult::Ok(entry);
                 }
             }
@@ -2128,14 +2165,14 @@ impl BlobStore {
                             tokio::spawn(async move {
                                 let _ = write_atomic(&sidecar_path, &comp, false).await;
                             });
-                            self.shards[shard_idx].insert(sha256, entry.clone());
+                            keep(&entry);
                             return ReadResult::Ok(entry);
                         }
                     }
                 }
             }
             if entry.to_payload(accepted).is_some() {
-                self.shards[shard_idx].insert(sha256, entry.clone());
+                keep(&entry);
                 return ReadResult::Ok(entry);
             }
         }
@@ -2194,7 +2231,7 @@ impl BlobStore {
             }
         }
 
-        self.shards[shard_idx].insert(sha256, cached.clone());
+        keep(&cached);
         ReadResult::Ok(cached)
     }
 
@@ -2967,6 +3004,31 @@ mod tests {
         assert_eq!(merged.gzip.as_ref(), Some(&gz));
         assert_eq!(merged.brotli.as_ref(), Some(&br));
         assert_eq!(merged.probed_mask, BIT_RAW | BIT_GZIP | BIT_BROTLI);
+    }
+
+    #[tokio::test]
+    async fn a_sidecar_that_is_still_being_made_is_found_later() {
+        let dir = tempdir().unwrap();
+        let store = BlobStore::new(dir.path().to_path_buf(), 64 * 1024 * 1024, 2 * 1024 * 1024);
+        let text = Bytes::from("sidecar-still-being-made-".repeat(400));
+        let sha = sha256_hex(&text);
+        store.put(&sha, text.clone(), false).await.unwrap();
+        let path = store.blob_path_unchecked(&sha);
+        let shard = &store.shards[shard_for_sha(&sha)];
+        shard.insert(&sha, CachedBlob::warm_raw_pending(text.clone(), true));
+        let job = store.compress_pool.compressing(sha.clone());
+        let brotli = compress_bytes_for_encoding(&text, ContentEncoding::Brotli).unwrap();
+        std::fs::write(BlobStore::sidecar_path(&path, ".br"), &brotli).unwrap();
+        shard.upgrade_if_present(&sha, Some(brotli));
+
+        let wants = AcceptedEncodings::from_header("zstd;q=1.0, br;q=0.5");
+        let early = store.get_encoded(&sha, wants).await.unwrap();
+        assert_eq!(early.encoding, ContentEncoding::Brotli);
+        let zstd = compress_bytes_for_encoding(&text, ContentEncoding::Zstd).unwrap();
+        std::fs::write(BlobStore::sidecar_path(&path, ".zst"), zstd).unwrap();
+        drop(job);
+        let later = store.get_encoded(&sha, wants).await.unwrap();
+        assert_eq!(later.encoding, ContentEncoding::Zstd);
     }
 
     #[tokio::test]

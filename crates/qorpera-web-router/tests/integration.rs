@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -1334,21 +1334,31 @@ async fn hardening_security_utf8_limits_cookie_strip_stale_pool_and_readiness() 
     assert_eq!(hdrs.get("content-encoding").unwrap(), "br");
     assert!(body_br.len() < html_bytes.len());
 
-    let (st, hdrs, body_zstd) = http_call(
-        pub_addr,
-        Request::builder()
-            .method("GET")
-            .uri("/")
-            .header("host", "priv-hard.qorpera.site")
-            .header("cookie", session_cookie.clone())
-            .header("accept-encoding", "zstd;q=1.0, br;q=0.5, gzip;q=0.5")
-            .body(Full::new(Bytes::new()))
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(hdrs.get("content-encoding").unwrap(), "zstd");
-    assert!(body_zstd.len() < html_bytes.len());
+    // WHY: Brotli may be served while zstd is still being made, but it must not stick.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (st, hdrs, body) = http_call(
+            pub_addr,
+            Request::builder()
+                .method("GET")
+                .uri("/")
+                .header("host", "priv-hard.qorpera.site")
+                .header("cookie", session_cookie.clone())
+                .header("accept-encoding", "zstd;q=1.0, br;q=0.5, gzip;q=0.5")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(body.len() < html_bytes.len());
+        let encoding = hdrs.get("content-encoding").unwrap();
+        if encoding == "zstd" {
+            break;
+        }
+        assert_eq!(encoding, "br");
+        assert!(Instant::now() < deadline, "zstd was never served");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 
     let (st, hdrs, _) = http_call(
         pub_addr,
