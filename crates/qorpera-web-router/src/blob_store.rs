@@ -449,6 +449,19 @@ impl CachedBlob {
             + self.zstd.as_ref().map_or(0, Bytes::len);
     }
 
+    fn forget_missing(&mut self) {
+        for encoding in [
+            ContentEncoding::Identity,
+            ContentEncoding::Gzip,
+            ContentEncoding::Brotli,
+            ContentEncoding::Zstd,
+        ] {
+            if self.variant(encoding).is_none() {
+                self.probed_mask &= !encoding.bit();
+            }
+        }
+    }
+
     fn try_payload(&self, accepted: AcceptedEncodings) -> Option<BlobPayload> {
         for (enc, _) in accepted.ranked_sidecars().into_iter().flatten() {
             if (self.probed_mask & enc.bit()) == 0 {
@@ -761,10 +774,8 @@ struct CompressJob {
     _permit: OwnedSemaphorePermit,
 }
 
-/// The blobs that are still being compressed in the background.
 type Compressing = Arc<Mutex<HashSet<String>>>;
 
-/// Takes its blob off the list when the job is done or dropped.
 struct CompressingGuard {
     compressing: Compressing,
     sha256: String,
@@ -2117,9 +2128,11 @@ impl BlobStore {
         // WHY: A sidecar that is missing now may be there soon, so the cache must not learn that there is none.
         let is_settled = !self.compress_pool.is_compressing(sha256);
         let keep = |entry: &CachedBlob| {
-            if is_settled {
-                self.shards[shard_idx].insert(sha256, entry.clone());
+            let mut kept = entry.clone();
+            if !is_settled {
+                kept.forget_missing();
             }
+            self.shards[shard_idx].insert(sha256, kept);
         };
         // WHY: Re-check cache and probe missing sidecars under the single-flight guard to avoid concurrent sidecar read stampedes.
         if let Some(mut entry) = self.shards[shard_idx].get_cached_entry(sha256) {
@@ -3019,11 +3032,13 @@ mod tests {
         let job = store.compress_pool.compressing(sha.clone());
         let brotli = compress_bytes_for_encoding(&text, ContentEncoding::Brotli).unwrap();
         std::fs::write(BlobStore::sidecar_path(&path, ".br"), &brotli).unwrap();
-        shard.upgrade_if_present(&sha, Some(brotli));
 
         let wants = AcceptedEncodings::from_header("zstd;q=1.0, br;q=0.5");
         let early = store.get_encoded(&sha, wants).await.unwrap();
         assert_eq!(early.encoding, ContentEncoding::Brotli);
+        let cached = shard.get_cached_entry(&sha).unwrap();
+        assert_eq!(cached.brotli, Some(brotli));
+        assert_eq!(cached.probed_mask, BIT_RAW | BIT_BROTLI);
         let zstd = compress_bytes_for_encoding(&text, ContentEncoding::Zstd).unwrap();
         std::fs::write(BlobStore::sidecar_path(&path, ".zst"), zstd).unwrap();
         drop(job);

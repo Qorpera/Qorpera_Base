@@ -491,9 +491,6 @@ impl WakeCoordinator {
         self.wake_unless_known(req, traceparent, || None, |_| {}).await
     }
 
-    /// Wakes an app once however many callers ask. `known` gives the address
-    /// if an earlier wake has recorded it, and `record` keeps a new one before
-    /// the next caller can start another wake.
     pub async fn wake_unless_known(
         &self,
         req: WakeRequest,

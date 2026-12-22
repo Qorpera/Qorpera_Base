@@ -892,7 +892,6 @@ impl RouteTable {
         }
     }
 
-    /// Where this table has the app now, whatever an older record of its deployment says.
     pub fn current_upstream(&self, deployment_id: &str) -> Option<String> {
         match self.upstream_overrides.get(deployment_id) {
             Some(UpstreamOverride::Set(addr)) => Some(addr.clone()),
