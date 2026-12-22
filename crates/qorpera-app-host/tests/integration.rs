@@ -4408,3 +4408,60 @@ async fn oci_gc_waits_for_active_upload_and_deletes_only_unreferenced_images() {
     lxd_srv.abort();
     let _ = std::fs::remove_dir_all(&tmp_root);
 }
+
+#[tokio::test]
+async fn image_cleanup_deletes_nothing_when_the_instance_list_is_unreadable() {
+    use http::Response;
+    use hyper::body::Incoming;
+    use hyper::service::service_fn;
+    use qorpera_app_host::oci::{gc_unused_oci_images, OciImportLocks};
+
+    let used = "e".repeat(64);
+    let unused = "f".repeat(64);
+    let instance = serde_json::json!({ "name": "qapp-1", "config": { "volatile.base_image": used } });
+    let answers = [
+        (serde_json::json!(["/1.0/instances/qapp-1"]), Err("lxd_gc_instances_invalid".to_string())),
+        (serde_json::json!([instance, { "name": "qapp-2" }]), Err("lxd_gc_instances_invalid".to_string())),
+        (serde_json::json!({ "qapp-1": instance }), Err("lxd_gc_instances_invalid".to_string())),
+        (serde_json::Value::Null, Err("lxd_gc_instances_invalid".to_string())),
+        (serde_json::json!([instance, { "name": "other", "config": {} }]), Ok(1)),
+    ];
+    let tmp_root = std::env::temp_dir().join(format!("qah-gc-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_root).unwrap();
+    for (index, (instances, expected)) in answers.into_iter().enumerate() {
+        let sock_path = tmp_root.join(format!("lxd-{index}.sock"));
+        let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+        let deleted: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let aliases = serde_json::json!([
+            { "name": "qoci-used", "target": used },
+            { "name": "qoci-unused", "target": unused },
+        ]);
+        let deleted_srv = Arc::clone(&deleted);
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (aliases, instances) = (aliases.clone(), instances.clone());
+                let deleted = Arc::clone(&deleted_srv);
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let metadata = match (req.method(), req.uri().path()) {
+                        (&Method::GET, "/1.0/images/aliases") => aliases.clone(),
+                        (&Method::GET, "/1.0/instances") => instances.clone(),
+                        (&Method::DELETE, path) => {
+                            deleted.lock().unwrap().push(path.trim_start_matches("/1.0/images/").to_string());
+                            serde_json::json!({})
+                        }
+                        (method, path) => panic!("unexpected {method} {path}"),
+                    };
+                    let answer = serde_json::json!({ "type": "sync", "status_code": 200, "metadata": metadata });
+                    async move { Ok::<_, hyper::Error>(Response::new(Full::new(Bytes::from(answer.to_string())))) }
+                });
+                tokio::spawn(hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(stream), svc));
+            }
+        });
+        let result = gc_unused_oci_images(&sock_path, "qorpera-web-apps", &OciImportLocks::new()).await;
+        assert_eq!(result, expected);
+        let expected_deleted = if expected.is_ok() { vec![unused.clone()] } else { Vec::new() };
+        assert_eq!(*deleted.lock().unwrap(), expected_deleted);
+        server.abort();
+    }
+    let _ = std::fs::remove_dir_all(&tmp_root);
+}
