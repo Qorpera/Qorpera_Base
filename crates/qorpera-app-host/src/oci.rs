@@ -1293,10 +1293,12 @@ fn parse_pax_records(data: &[u8]) -> HashMap<String, String> {
         let Ok(rec_len) = len_str.parse::<usize>() else {
             break;
         };
-        if rec_len == 0 || pos + rec_len > data.len() {
+        let Some(body) = pos
+            .checked_add(rec_len)
+            .and_then(|end| data.get(pos + sp_rel + 1..end))
+        else {
             break;
-        }
-        let body = &data[pos + sp_rel + 1..pos + rec_len];
+        };
         let trimmed = body.strip_suffix(b"\n").unwrap_or(body);
         if let Some(eq) = trimmed.iter().position(|&b| b == b'=') {
             let k = String::from_utf8_lossy(&trimmed[..eq]).into_owned();
@@ -1449,7 +1451,10 @@ fn read_tar_records(tar_path: &Path) -> Result<Vec<ParsedTarRecord>, String> {
             .unwrap_or_else(|| parse_tar_string(&block[297..329]));
         next_pax.clear();
 
-        let padded = size.div_ceil(512) * 512;
+        let padded = size
+            .div_ceil(512)
+            .checked_mul(512)
+            .ok_or_else(|| "oci_tar_offset_overflow".to_string())?;
         let next_off = offset.checked_add(padded).ok_or_else(|| "oci_tar_offset_overflow".to_string())?;
         if next_off > file_len {
             return Err("oci_tar_truncated".to_string());
@@ -2046,7 +2051,8 @@ fn write_raw_tar_entry<W: Write>(
     if !pax_fields.is_empty() {
         let pax_data = build_pax_payload(&pax_fields);
         let mut pax_hdr = [0u8; 512];
-        let pax_name = format!("PaxHeaders.0/{}", &path[..path.len().min(80)]);
+        let short_path = String::from_utf8_lossy(&path.as_bytes()[..path.len().min(80)]);
+        let pax_name = format!("PaxHeaders.0/{short_path}");
         write_tar_string(&mut pax_hdr[0..100], &pax_name);
         format_octal_field(&mut pax_hdr[100..108], 0o644);
         format_octal_field(&mut pax_hdr[108..116], 0);
@@ -2991,6 +2997,47 @@ mod tests {
         .unwrap_err();
         assert_eq!(err, "oci_image_exceeds_max_uncompressed_size");
         let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn assemble_keeps_long_paths_with_multibyte_letters() {
+        let dir = make_temp_dir("long-path");
+        let layer = dir.join("layer-0.blob");
+        let name = format!("{}{}", "a".repeat(72), "\u{e9}".repeat(40));
+        write_test_tar(&layer, &[(&name, b'0', 0o644, 0, 0, "", b"x")]);
+        let tar = assemble_lxd_tarball_with_limit(
+            &dir,
+            &[layer],
+            &OciImageConfigSection::default(),
+            Bytes::from_static(b"init"),
+            1 << 20,
+        )
+        .unwrap();
+        let expected = format!("rootfs/{name}");
+        assert!(read_tar_records(&tar).unwrap().iter().any(|rec| rec.path == expected));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn malformed_pax_records_end_the_list() {
+        for malformed in ["0 path=b\n", "1 path=b\n", "99 path=b\n", "18446744073709551615 path=b\n", "x path=b\n", "9"] {
+            assert!(parse_pax_records(malformed.as_bytes()).is_empty(), "{malformed}");
+            let after_one = parse_pax_records(format!("10 path=a\n{malformed}").as_bytes());
+            assert_eq!(after_one, HashMap::from([("path".to_string(), "a".to_string())]), "{malformed}");
+        }
+    }
+
+    #[test]
+    fn read_tar_records_rejects_a_size_that_overflows() {
+        let dir = make_temp_dir("huge-size");
+        let layer = dir.join("layer.tar");
+        let pax = build_pax_payload(&[("size", u64::MAX.to_string())]);
+        write_test_tar(
+            &layer,
+            &[("pax", b'x', 0o644, 0, 0, "", &pax), ("f", b'0', 0o644, 0, 0, "", b"")],
+        );
+        assert_eq!(read_tar_records(&layer).unwrap_err(), "oci_tar_offset_overflow");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
