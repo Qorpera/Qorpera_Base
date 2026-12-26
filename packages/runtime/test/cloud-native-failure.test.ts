@@ -45,6 +45,23 @@ it("does not confuse a context or session budget with a subscription allowance",
 		expect(nativeRuntimeUsageSignal(value)).toBeNull();
 });
 
+it("reads Codex's own rate limit as an HTTP 429, and no other new name as a usage signal", () => {
+	expect(nativeRuntimeUsageSignal("rateLimitExceeded")).toBe("rate_limited");
+	for (const value of [
+		"apiKeySpendLimitExceeded",
+		"projectSpendLimitExceeded",
+		"organizationSpendLimitExceeded",
+		"flexUnavailable",
+		"modelNotFound",
+		"policyCapacityUnavailable",
+		"bioPolicy",
+		"misalignmentPolicyViolation",
+		"tooManyDenials",
+		"inferenceHookDenied",
+	])
+		expect(nativeRuntimeUsageSignal(value)).toBeNull();
+});
+
 it("reports a refused sign-in from Codex's pinned unauthorized alone", () => {
 	expect(nativeRuntimeUsageSignal("unauthorized")).toBe("sign_in_refused");
 	for (const value of [
@@ -98,6 +115,17 @@ it("names Codex's error discriminant by a fixed name only, and anything else unk
 		"threadRollbackFailed",
 		"sandboxError",
 		"other",
+		"apiKeySpendLimitExceeded",
+		"projectSpendLimitExceeded",
+		"organizationSpendLimitExceeded",
+		"rateLimitExceeded",
+		"flexUnavailable",
+		"modelNotFound",
+		"policyCapacityUnavailable",
+		"bioPolicy",
+		"misalignmentPolicyViolation",
+		"tooManyDenials",
+		"inferenceHookDenied",
 	])
 		expect(nativeCodexErrorToken(name)).toBe(name);
 	expect(nativeCodexErrorToken(null)).toBe("null");

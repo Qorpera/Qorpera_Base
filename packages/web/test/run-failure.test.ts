@@ -15,9 +15,9 @@ const COMPLETION_REFUSED =
 const BRIDGE = (code: string) => `Native provider bridge request failed (422) [code=${code}]`;
 // To the member whose own login paid for the run, and to anyone else (or when the web cannot tell whose it is).
 const PROVIDER_REFUSED =
-	/^ChatGPT refused or could not answer this run's request\. Check the login that pays for it in Settings → AI subscriptions, or choose another login for this conversation\.$/;
+	/^ChatGPT refused or could not answer this run's request\. The ChatGPT subscription behind it may have ended\. Check the login that pays for it in Settings → AI subscriptions, or choose another login for this conversation\.$/;
 const PROVIDER_REFUSED_FOR_OTHERS =
-	/^ChatGPT refused or could not answer this run's request\. The member whose login pays for it can check that login in Settings → AI subscriptions\.$/;
+	/^ChatGPT refused or could not answer this run's request\. The ChatGPT subscription behind it may have ended\. The member whose login pays for it can check that login in Settings → AI subscriptions\.$/;
 const CONNECTION_LOST = /^The run lost its connection while it was working\. This is usually brief\.$/;
 const LOGIN_UNAVAILABLE =
 	/^The run could not load the login that pays for it\. Check that login in Settings → AI subscriptions, or choose another login for this conversation\.$/;

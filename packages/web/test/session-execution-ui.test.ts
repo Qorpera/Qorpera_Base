@@ -2207,7 +2207,7 @@ describe("a failed run at its login's usage limit", () => {
 		});
 		await settle();
 		expect(reason()).toBe(
-			"ChatGPT refused or could not answer this run's request. Check the login that pays for it in Settings → AI subscriptions, or choose another login for this conversation.",
+			"ChatGPT refused or could not answer this run's request. The ChatGPT subscription behind it may have ended. Check the login that pays for it in Settings → AI subscriptions, or choose another login for this conversation.",
 		);
 		expect([...f.view.el.querySelectorAll(".run-failure button")].map((item) => item.textContent)).toEqual([
 			"Dismiss",
@@ -2261,7 +2261,7 @@ describe("a failed run at its login's usage limit", () => {
 		});
 		await settle();
 		expect(reason()).toBe(
-			"ChatGPT refused or could not answer this run's request. The member whose login pays for it can check that login in Settings → AI subscriptions.",
+			"ChatGPT refused or could not answer this run's request. The ChatGPT subscription behind it may have ended. The member whose login pays for it can check that login in Settings → AI subscriptions.",
 		);
 	});
 });

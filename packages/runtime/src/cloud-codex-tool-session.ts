@@ -45,6 +45,7 @@ import {
 } from "./cloud-native-context-composition.ts";
 import {
 	type NativeRuntimeFailureStage,
+	CODEX_ERROR_NAMES,
 	type NativeRuntimeUsageSignal,
 	nativeCodexErrorToken,
 	nativeRuntimeUsageSignal,
@@ -588,19 +589,7 @@ function nativeErrorCategory(value: unknown): CloudRuntimeErrorCategory | undefi
 	if (typeof value === "string") {
 		if (["contextWindowExceeded", "sessionBudgetExceeded", "usageLimitExceeded"].includes(value))
 			return "budget_exhausted";
-		if (
-			[
-				"serverOverloaded",
-				"cyberPolicy",
-				"internalServerError",
-				"unauthorized",
-				"badRequest",
-				"threadRollbackFailed",
-				"sandboxError",
-				"other",
-			].includes(value)
-		)
-			return "provider_failed";
+		if (CODEX_ERROR_NAMES.includes(value)) return "provider_failed";
 		return undefined;
 	}
 	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
