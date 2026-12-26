@@ -165,9 +165,9 @@ begin
 	perform pg_temp.base_error(format('insert into public.qorpera_session_models(session_id, model_id, reasoning_effort, version,'
 		' updated_by_user_id) values (%L, %L, %L, 1, %L)', pg_temp.cm_session('92400000-0000-4000-8000-000000000032'), 'gpt-6.3-astra',
 		'max', pg_temp.cm_owner()), '23514');
-	perform pg_temp.base_error(format('insert into public.qorpera_session_models(session_id, reasoning_effort, version,'
-		' updated_by_user_id) values (%L, %L, 1, %L)', pg_temp.cm_session('92400000-0000-4000-8000-000000000032'), 'max',
-		pg_temp.cm_owner()), '23514');
+	v_result := pg_temp.cm_set(pg_temp.cm_owner(), '92400000-0000-4000-8000-000000000032', null, 'max');
+	perform pg_temp.base_assert(pg_temp.cm_refused(v_result) = '22023',
+		'2: max without a model or a Claude default is refused: ' || v_result::text);
 	insert into public.qorpera_session_models(session_id, model_id, version, updated_by_user_id)
 	values (pg_temp.cm_session('92400000-0000-4000-8000-000000000032'), 'gpt-6-luna', 1, pg_temp.cm_owner());
 	v_result := pg_temp.cm_get(pg_temp.cm_owner(), '92400000-0000-4000-8000-000000000032');

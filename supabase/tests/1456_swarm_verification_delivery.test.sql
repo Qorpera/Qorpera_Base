@@ -1,5 +1,16 @@
 -- @fixture 1435_surface_reply_reaches_coding_turn_whole.test.sql until "create function pg_temp.srct_lose_lease"
 
+create function pg_temp.svd_run(p_profile uuid)
+returns uuid language plpgsql as $$
+declare v_run uuid;
+begin
+	perform pg_temp.as_service();
+	perform set_config('qorpera.folder_wake_admission', '', true);
+	perform public.qorpera_folder_materialize_company(p_profile, 16);
+	select id into strict v_run from public.qorpera_execution_runs where profile_id = p_profile order by created_at limit 1;
+	return v_run;
+end $$;
+
 do $$
 declare
 	v_company uuid := (current_setting('qorpera_test.claim')::jsonb ->> 'profileId')::uuid;
@@ -11,6 +22,7 @@ declare
 	v_worker uuid;
 	v_run jsonb;
 	v_feedback text;
+	v_asking_run uuid := pg_temp.svd_run((current_setting('qorpera_test.claim')::jsonb ->> 'profileId')::uuid);
 begin
 	update public.qorpera_surface_settings set enabled = true where singleton;
 	select environment_id into strict v_env from public.qorpera_company_cofounders where profile_id = v_company;
@@ -27,7 +39,7 @@ begin
 	update public.qorpera_surfaces set live_head_sha = repeat('1', 40) where id = v_surface;
 	set local role service_role;
 	v_mission := public.qorpera_native_mission_create(
-		v_company, 'Launch', 'Build the shop', null, jsonb_build_array(
+		v_company, v_asking_run, 'Launch', 'Build the shop', null, jsonb_build_array(
 			jsonb_build_object('taskKey','shop','title','Build','prompt','Build the shop','surfaceId',v_surface),
 			jsonb_build_object('taskKey','docs','title','Explain','prompt','Explain shipping','surfaceId',v_surface,
 				'dependsOn',jsonb_build_array('shop'))

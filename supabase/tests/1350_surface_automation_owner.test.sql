@@ -13,6 +13,17 @@ returns void language sql as $$
 	select set_config('request.jwt.claims', jsonb_build_object('role', 'authenticated', 'sub', p_user_id)::text, true)::text::void
 $$;
 
+create function pg_temp.sao_run(p_profile uuid)
+returns uuid language plpgsql as $$
+declare v_run uuid;
+begin
+	perform pg_temp.as_service();
+	perform set_config('qorpera.folder_wake_admission', '', true);
+	perform public.qorpera_folder_materialize_company(p_profile, 16);
+	select id into strict v_run from public.qorpera_execution_runs where profile_id = p_profile order by created_at limit 1;
+	return v_run;
+end $$;
+
 create function pg_temp.sao_payer(p_binding uuid)
 returns uuid language sql as $$
 	select created_by_user_id from public.qorpera_execution_sponsor_bindings where id = p_binding
@@ -133,6 +144,7 @@ declare
 	v_row public.qorpera_surface_automations%rowtype;
 	v_session public.qorpera_surface_sessions%rowtype;
 	v_kept_session uuid;
+	v_run uuid;
 	v_last_run timestamptz;
 begin
 	update public.qorpera_surface_settings set enabled = true, updated_at = clock_timestamp() where singleton = true;
@@ -154,6 +166,7 @@ begin
 	v_result := public.qorpera_create_surface_automation(v_company, 'Tidy notes', 'Tidy the notes', 'Every day · 09:00', 'identity');
 	reset role;
 	v_automation := (v_result ->> 'id')::uuid;
+	v_run := pg_temp.sao_run(v_company);
 	perform pg_temp.sao_assert(
 		(v_result ->> 'ownerUserId')::uuid = v_anna and (v_result ->> 'ownable')::boolean and v_result -> 'offer' = 'null'::jsonb,
 		'a member''s new automation is owned by that member: ' || v_result::text
@@ -161,7 +174,7 @@ begin
 
 	perform set_config('request.jwt.claims', '{"role":"service_role"}', true);
 	set local role service_role;
-	v_result := public.qorpera_native_surface_manage_automation(v_company, 'create', null, 'Pulse', 'Check things', 'Every day · 09:00', null, true);
+	v_result := public.qorpera_native_surface_manage_automation(v_company, v_run, 'create', null, 'Pulse', 'Check things', 'Every day · 09:00', null, true);
 	reset role;
 	v_agent_automation := (v_result ->> 'id')::uuid;
 	perform pg_temp.sao_assert(

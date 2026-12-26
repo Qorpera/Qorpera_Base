@@ -99,12 +99,12 @@ begin
 
 	v_defaults := pg_temp.cn_call(pg_temp.cn_owner(),
 		format('select public.qorpera_set_member_default_models(%L, ''claude-opus-5-5'', ''high'', null, null, 0)', pg_temp.cn_profile()));
-	perform pg_temp.base_assert(pg_temp.cn_refused(v_defaults) = '22023',
-		'2: claude-opus-5-5 refused for conversational default: ' || v_defaults::text);
+	perform pg_temp.base_assert(pg_temp.cn_refused(v_defaults) = 'QRC02',
+		'2: claude-opus-5-5 refused for conversational default while no release runs conversations on Claude: ' || v_defaults::text);
 
 	v_defaults := pg_temp.cn_call(pg_temp.cn_owner(),
 		format('select public.qorpera_set_member_default_models(%L, ''claude-fable-5-2'', ''high'', null, null, 0)', pg_temp.cn_profile()));
-	perform pg_temp.base_assert(pg_temp.cn_refused(v_defaults) = '22023',
+	perform pg_temp.base_assert(pg_temp.cn_refused(v_defaults) = 'QRC02',
 		'2: claude-fable-5-2 refused for conversational default: ' || v_defaults::text);
 
 	v_defaults := pg_temp.cn_call(pg_temp.cn_owner(),
@@ -124,19 +124,11 @@ begin
 
 	v_check_failed := false;
 	begin
-		update public.qorpera_member_default_models set conversation_model = 'claude-opus-5-5' where user_id = pg_temp.cn_owner();
+		update public.qorpera_member_default_models set conversation_model = 'gpt-6-astra' where user_id = pg_temp.cn_owner();
 	exception when check_violation then
 		v_check_failed := true;
 	end;
-	perform pg_temp.base_assert(v_check_failed, '3: table check rejects claude-opus-5-5 in conversation_model');
-
-	v_check_failed := false;
-	begin
-		update public.qorpera_member_default_models set conversation_model = 'claude-fable-5-2' where user_id = pg_temp.cn_owner();
-	exception when check_violation then
-		v_check_failed := true;
-	end;
-	perform pg_temp.base_assert(v_check_failed, '3: table check rejects claude-fable-5-2 in conversation_model');
+	perform pg_temp.base_assert(v_check_failed, '3: table check rejects a retired model in conversation_model');
 
 	v_check_failed := false;
 	begin

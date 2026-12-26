@@ -13,6 +13,17 @@ returns void language sql as $$
 	select set_config('request.jwt.claims', jsonb_build_object('role', 'authenticated', 'sub', p_user_id)::text, true)::text::void
 $$;
 
+create function pg_temp.sp3_run(p_profile uuid)
+returns uuid language plpgsql as $$
+declare v_run uuid;
+begin
+	perform pg_temp.as_service();
+	perform set_config('qorpera.folder_wake_admission', '', true);
+	perform public.qorpera_folder_materialize_company(p_profile, 16);
+	select id into strict v_run from public.qorpera_execution_runs where profile_id = p_profile order by created_at limit 1;
+	return v_run;
+end $$;
+
 do $$
 declare
 	v_claim jsonb := current_setting('qorpera_test.claim')::jsonb;
@@ -40,6 +51,7 @@ declare
 	v_ordered jsonb;
 	v_job jsonb;
 	v_change_session uuid;
+	v_run uuid := pg_temp.sp3_run((current_setting('qorpera_test.claim')::jsonb ->> 'profileId')::uuid);
 begin
 	update public.qorpera_surface_settings set enabled = true, updated_at = clock_timestamp() where singleton = true;
 
@@ -67,6 +79,7 @@ begin
 	begin
 		perform public.qorpera_native_mission_create(
 			v_company,
+			v_run,
 			'Cyclic mission',
 			'Should fail cycle check',
 			null,
@@ -82,6 +95,7 @@ begin
 
 	v_mission := public.qorpera_native_mission_create(
 		v_company,
+		v_run,
 		'Launch checkout v2',
 		'Coordinate API checkout endpoints and Customer Web UI together',
 		null,
@@ -168,7 +182,7 @@ begin
 		'agent receipts omit large shared notes and mission lists do not inline entire DAGs');
 
 	v_cross := public.qorpera_native_spawn_cross_surface_session(
-		v_company, v_api_surface, 'customer-web', 'Sync brand theme', 'Brand sync', v_mission_id, null, array['src/theme.css'], 'none'
+		v_company, v_run, v_api_surface, 'customer-web', 'Sync brand theme', 'Brand sync', v_mission_id, null, array['src/theme.css'], 'none'
 	);
 	perform pg_temp.sp3_assert(
 		(v_cross ->> 'sessionId') is not null
@@ -504,6 +518,7 @@ begin
 	set local role service_role;
 	v_cancel_m := public.qorpera_native_mission_create(
 		v_company,
+		v_run,
 		'Cancel test',
 		'Will be cancelled',
 		null,
