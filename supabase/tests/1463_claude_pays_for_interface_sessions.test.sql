@@ -1385,6 +1385,25 @@ begin
 		perform pg_temp.cis_refuse(pg_temp.cis('login')::uuid);
 		v := pg_temp.cis_enqueue(v_held.id);
 		begin
+			set local session_replication_role = replica;
+			insert into public.qorpera_provider_connection_usage_signals(profile_id, run_id, job_id, sponsor_binding_id, sponsor_version,
+				provider_connection_id, provider_connection_version, provider, signal_kind, source, observed_at, resets_at)
+			select binding.profile_id, extensions.gen_random_uuid(), extensions.gen_random_uuid(), sponsor.binding_id, sponsor.version,
+				sponsor.provider_connection_id, sponsor.provider_connection_version, 'openai', 'usage_limit', 'native_adapter',
+				clock_timestamp(), clock_timestamp() + interval '5 hours'
+			from public.qorpera_execution_sponsor_versions as sponsor
+			join public.qorpera_execution_sponsor_bindings as binding on binding.id = sponsor.binding_id
+			join public.qorpera_provider_connections as connection on connection.id = sponsor.provider_connection_id
+				and connection.provider = 'openai';
+			set local session_replication_role = origin;
+			perform pg_temp.base_assert(public.qorpera_member_interface_payer(pg_temp.clp_company(), v_owner) is null
+				and (pg_temp.cis_look(v_owner, v_mine[1:1], true)).id = v_held.id
+				and (pg_temp.cis_session(v_held.id)).state = 'reconciling_running',
+				'34: one whose ChatGPT is used up takes nothing over');
+			raise exception 'cis-undo';
+		exception when raise_exception then if sqlerrm <> 'cis-undo' then raise; end if;
+		end;
+		begin
 			delete from public.qorpera_member_default_models where user_id = v_owner;
 			set local session_replication_role = replica;
 			update public.qorpera_provider_connections set status = 'disabled' where provider = 'openai';

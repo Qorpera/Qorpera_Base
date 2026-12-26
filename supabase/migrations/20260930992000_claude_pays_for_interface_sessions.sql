@@ -702,14 +702,22 @@ $$;
 
 create function public.qorpera_surface_member_can_pay(p_surface public.qorpera_surfaces, p_user_id uuid)
 returns boolean language plpgsql volatile security definer set search_path = '' as $$
+declare v_paid jsonb; v_binding uuid; v_version bigint;
 begin
 	if p_surface.source_kind = 'code_repo'
 		or (p_surface.source_kind in ('folder', 'native_ops') and public.qorpera_surface_studio_ops_coding_ready()) then
-		return coalesce(public.qorpera_surface_resolve_coding_sponsor(p_surface.profile_id,
+		v_paid := public.qorpera_surface_resolve_coding_sponsor(p_surface.profile_id,
 			(select cofounder.environment_id from public.qorpera_company_cofounders as cofounder
-				where cofounder.profile_id = p_surface.profile_id limit 1), p_user_id, true) ->> 'status' = 'ok', false);
+				where cofounder.profile_id = p_surface.profile_id limit 1), p_user_id, true);
+		if v_paid ->> 'status' is distinct from 'ok' then return false; end if;
+		v_binding := nullif(v_paid ->> 'bindingId', '')::uuid;
+		v_version := nullif(v_paid ->> 'version', '')::bigint;
+	else
+		v_paid := public.qorpera_surface_resolve_sponsor(p_surface.profile_id, p_user_id);
+		v_binding := nullif(v_paid ->> 'sponsorBindingId', '')::uuid;
+		v_version := nullif(v_paid ->> 'sponsorVersion', '')::bigint;
 	end if;
-	return nullif(public.qorpera_surface_resolve_sponsor(p_surface.profile_id, p_user_id) ->> 'sponsorBindingId', '') is not null;
+	return v_binding is not null and not public.qorpera_sponsor_waits_for_usage_limit(v_binding, v_version);
 exception when others then
 	raise warning 'qorpera_surface_member_can_pay: % (%)', sqlerrm, sqlstate;
 	return false;
