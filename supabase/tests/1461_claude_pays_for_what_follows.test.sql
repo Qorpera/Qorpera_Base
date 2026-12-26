@@ -891,6 +891,9 @@ begin
 	perform pg_temp.base_assert((select hired_by_member from public.qorpera_agent_first_runs where staff_agent_id = v_emil)
 		and not (select hired_by_member from public.qorpera_agent_first_runs where staff_agent_id = v_dora), '12: who hired is kept');
 
+	perform pg_temp.base_claims('authenticated', pg_temp.clp_owner());
+	perform public.qorpera_choose_routine_payer(pg_temp.clp_company(), v_routine, false);
+	perform pg_temp.base_claims('service_role');
 	perform pg_temp.base_commit(pg_temp.base_owner(), 'cwf-routine', jsonb_build_array(pg_temp.base_write('QorperaOS/agents/bob/routines/hiring.md', 'routine',
 		E'---\ntitle: Hiring\n---\n', jsonb_build_object('kind', 'routine', 'id', v_routine, 'title', 'Hiring', 'status', 'active',
 			'trigger', '{"when":"every","minutes":5,"starts":null}'::jsonb, 'timezone', null, 'ends', null, 'runs', null, 'quiet', null,

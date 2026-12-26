@@ -48,9 +48,9 @@ $$;
 -- 0. Privileges: members call the pick and the read; the helpers and the change table are nobody's.
 do $$
 begin
-	if not has_function_privilege('authenticated', 'public.qorpera_set_routine_login(uuid,uuid)', 'execute')
+	if not has_function_privilege('authenticated', 'public.qorpera_set_routine_login(uuid,uuid,boolean)', 'execute')
 		or not has_function_privilege('authenticated', 'public.qorpera_get_routine_payer(uuid)', 'execute')
-		or has_function_privilege('anon', 'public.qorpera_set_routine_login(uuid,uuid)', 'execute')
+		or has_function_privilege('anon', 'public.qorpera_set_routine_login(uuid,uuid,boolean)', 'execute')
 		or has_function_privilege('authenticated', 'public.qorpera_company_state_routine_serves(uuid,uuid,uuid)', 'execute')
 		or has_function_privilege('authenticated',
 			'public.qorpera_record_routine_payer_change(uuid,bigint,uuid,bigint,uuid,bigint,uuid,text)', 'execute')
