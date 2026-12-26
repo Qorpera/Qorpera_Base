@@ -19,7 +19,7 @@ alter table public.qorpera_session_models add column claude_engine boolean not n
 
 create function public.qorpera_active_bundle_claude_engine()
 returns boolean language sql stable security definer set search_path = '' as $$
-	select coalesce((select bundle.manifest #>> '{modelPolicy,claudeEngine}' = 'conversation'
+	select coalesce((select bundle.manifest_head #>> '{modelPolicy,claudeEngine}' = 'conversation'
 		from public.qorpera_active_runtime_bundle active
 		join public.qorpera_runtime_bundles bundle on bundle.id = active.runtime_bundle_id
 		where active.singleton), false)
@@ -39,6 +39,26 @@ create function public.qorpera_binding_claude_login(p_binding_id uuid)
 returns uuid language sql stable security definer set search_path = '' as $$
 	select public.qorpera_connection_claude_login(public.qorpera_sponsor_binding_connection(p_binding_id))
 $$;
+
+create function public.qorpera_run_binding_id(p_binding jsonb, p_key text)
+returns uuid language sql immutable security definer set search_path = '' as $$
+	select case when p_binding ->> p_key ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+		then (p_binding ->> p_key)::uuid end
+$$;
+
+create function public.qorpera_sponsor_version_keeps_claude_login()
+returns trigger language plpgsql security definer set search_path = '' as $$
+begin
+	if exists (select 1 from public.qorpera_execution_sponsor_versions as other
+		where other.binding_id = new.binding_id and other.provider_connection_id <> new.provider_connection_id
+			and (public.qorpera_connection_claude_login(other.provider_connection_id) is not null
+				or public.qorpera_connection_claude_login(new.provider_connection_id) is not null)) then
+		raise exception 'A payer on a Claude login stays on it' using errcode = '42501';
+	end if;
+	return new;
+end $$;
+create trigger qorpera_sponsor_version_keeps_claude_login before insert on public.qorpera_execution_sponsor_versions
+	for each row execute function public.qorpera_sponsor_version_keeps_claude_login();
 
 create function public.qorpera_claude_payer_stands(p_connection_id uuid, p_profile_id uuid, p_requester uuid)
 returns boolean language sql stable security definer set search_path = '' as $$
@@ -168,13 +188,17 @@ begin
 	from public.qorpera_claude_login_links as link
 	join public.qorpera_provider_connections as connection on connection.id = link.connection_id
 		and connection.status = 'active'
+	join public.qorpera_provider_connection_versions as login_version on login_version.connection_id = connection.id
+		and login_version.authorization_state = 'active' and login_version.allow_autonomous
+		and not exists (select 1 from public.qorpera_provider_connection_versions as newer
+			where newer.connection_id = connection.id and newer.version > login_version.version)
 	join public.qorpera_execution_sponsor_versions as sponsor on sponsor.provider_connection_id = connection.id
+		and sponsor.provider_connection_version = login_version.version
 		and sponsor.sponsor_kind = 'member_connection' and sponsor.allow_autonomous
 	join public.qorpera_execution_sponsor_bindings as binding on binding.id = sponsor.binding_id
 		and binding.profile_id = p_profile_id and binding.created_by_user_id = p_user_id and binding.status = 'active'
 	where link.profile_id = p_profile_id and link.login_id = v_login
 		and public.qorpera_claude_payer_stands(connection.id, p_profile_id, p_user_id)
-		and public.qorpera_provider_autonomous_authority(connection.id, sponsor.provider_connection_version)
 		and not exists (select 1 from public.qorpera_execution_sponsor_versions as newer
 			where newer.binding_id = binding.id and newer.version > sponsor.version)
 	order by sponsor.created_at, binding.id
@@ -217,7 +241,9 @@ create function public.qorpera_turn_request_payer_follows_model()
 returns trigger language plpgsql security definer set search_path = '' as $$
 begin
 	if tg_op = 'INSERT' then
-		if new.sponsor_binding_id is not null then
+		if new.sponsor_binding_id is not null and not exists (select 1 from public.qorpera_session_turn_requests as retried
+			where retried.id = new.retry_of_request_id and retried.session_id = new.session_id
+				and retried.sponsor_binding_id = new.sponsor_binding_id) then
 			perform public.qorpera_assert_conversation_payer(new.session_id, new.sponsor_binding_id);
 		end if;
 	elsif new.sponsor_binding_id is distinct from old.sponsor_binding_id
@@ -342,12 +368,29 @@ begin
 	if p_run.source_kind = 'wake' then
 		select wake.source_id into v_worker from public.qorpera_wake_occurrences as wake
 		where wake.id = p_run.source_id and wake.source_kind = 'worker-dispatch';
+		if exists (select 1 from public.qorpera_claude_worker_leases as lease
+			where lease.owner_user_id = v_owner and lease.worker_id = v_worker and lease.wake_id = p_run.source_id) then
+			return true;
+		end if;
 	end if;
 	perform pg_advisory_xact_lock(hashtextextended('qorpera_claude_worker_lease:' || v_owner::text, 0));
 	return public.qorpera_claude_worker_active_count(v_owner, v_worker)
 		< case when p_run.source_kind in ('session_turn', 'room_delivery')
 			then public.qorpera_claude_worker_run_cap(v_owner) else public.qorpera_claude_background_cap(v_owner) end;
 end $$;
+
+alter table public.qorpera_folder_human_task_index add column started_on_claude boolean not null default false;
+create function public.qorpera_human_task_started_on_claude()
+returns trigger language plpgsql security definer set search_path = '' as $$
+begin
+	new.started_on_claude := exists (select 1 from public.qorpera_folder_commits as made
+		join public.qorpera_execution_runs as run on run.id = coalesce(made.run_id, made.turn_run_id)
+		where made.id = new.commit_id and made.environment_id = new.environment_id
+			and public.qorpera_binding_claude_login(run.sponsor_binding_id) is not null);
+	return new;
+end $$;
+create trigger qorpera_human_task_started_on_claude before insert on public.qorpera_folder_human_task_index
+	for each row execute function public.qorpera_human_task_started_on_claude();
 
 create function pg_temp.clp_replace(p_target regprocedure, p_old text, p_new text)
 returns void language plpgsql as $$
@@ -543,6 +586,95 @@ select pg_temp.clp_replace(
 	$old$		and (public.qorpera_run_worker(p_run.id)).harness is not distinct from 'claude-code' then$old$,
 	$new$		and (p_run.model_provider = 'anthropic'
 			or (public.qorpera_run_worker(p_run.id)).harness is not distinct from 'claude-code') then$new$);
+select pg_temp.clp_replace('public.qorpera_pin_wake_occurrence()'::regprocedure,
+	$old$		from public.qorpera_folder_human_task_sponsor(new.profile_id, new.requested_by_user_id, new.staff_agent_id) as payer;$old$,
+	$new$		from public.qorpera_folder_human_task_sponsor(new.profile_id, new.requested_by_user_id, new.staff_agent_id) as payer
+		where v_p31_mark.payer_user_id is not null or not v_p31_task.started_on_claude;$new$);
+select pg_temp.clp_replace('public.qorpera_folder_human_tasks_company(uuid,integer)'::regprocedure,
+	$old$				if v_binding is null then
+$old$,
+	$new$				if v_binding is null or (v_mark.payer_user_id is null and v_task.started_on_claude) then
+$new$);
+select pg_temp.clp_replace('public.qorpera_pin_wake_occurrence()'::regprocedure,
+	$old$			where w.id = new.source_id and w.species = 'coding') then
+$old$,
+	$new$			where w.id = new.source_id and w.species = 'coding') then
+			if public.qorpera_binding_claude_login(v_run.sponsor_binding_id) is not null then
+				raise exception 'Coding from a conversation on Claude is not open yet' using errcode = '55000'; end if;
+$new$);
+select pg_temp.clp_replace(target.fn, $old$		elsif v_action in ('dispatch','followup')
+			and (case when v_action = 'dispatch' then v_species else v_worker.species end) is distinct from 'coding'
+$old$,
+	$new$		elsif v_action in ('dispatch','followup')
+			and (case when v_action = 'dispatch' then v_species else v_worker.species end) = 'coding'
+			and public.qorpera_binding_claude_login(v_run.sponsor_binding_id) is not null then
+			v_problem := 'coding from a conversation on Claude is not open yet';
+		elsif v_action in ('dispatch','followup')
+			and (case when v_action = 'dispatch' then v_species else v_worker.species end) is distinct from 'coding'
+$new$)
+from (select fn.oid::regprocedure as fn from pg_proc as fn where fn.pronamespace = 'public'::regnamespace
+	and fn.proname = 'qorpera_company_state_worker_rules') as target;
+select pg_temp.clp_replace(target.fn, $old$	if v_origin_kind not in ('cofounder', 'automation') then$old$,
+	$new$	if exists (select 1 from public.qorpera_execution_runs as run where run.id = p_parent_run_id
+		and public.qorpera_binding_claude_login(run.sponsor_binding_id) is not null) then
+		raise exception 'Interface sessions from a conversation on Claude are not open yet' using errcode = '55000';
+	end if;
+	if v_origin_kind not in ('cofounder', 'automation') then$new$)
+from (select fn.oid::regprocedure as fn from pg_proc as fn where fn.pronamespace = 'public'::regnamespace
+	and fn.proname = 'qorpera_native_surface_start_session') as target;
+
+select pg_temp.clp_replace('public.qorpera_queue_agent_first_run(uuid,uuid,jsonb)'::regprocedure,
+	$old$	if not found or p_sponsor is null then return null; end if;
+	select * into v_input from public.qorpera_session_inputs where id = v_first.input_id for update;
+$old$,
+	$new$	if not found then return null; end if;
+	select * into v_input from public.qorpera_session_inputs where id = v_first.input_id for update;
+	if found and public.qorpera_session_wants_claude(v_input.session_id) then
+		select jsonb_build_object('sponsorBindingId', payer.binding_id, 'sponsorVersion', payer.version,
+			'computeIdentityId', link.compute_identity_id) into p_sponsor
+		from public.qorpera_member_claude_payer(p_profile_id, v_input.author_user_id) as payer
+		join public.qorpera_claude_login_links as link
+			on link.connection_id = public.qorpera_sponsor_binding_connection(payer.binding_id);
+	end if;
+	if p_sponsor is null then return null; end if;
+	select * into v_input from public.qorpera_session_inputs where id = v_first.input_id;
+$new$);
+select pg_temp.clp_replace(target.fn, $old$	if v_sponsor is null then
+$old$, $new$	if v_sponsor is null and not public.qorpera_session_wants_claude(v_input.session_id) then
+$new$)
+from (select fn.oid::regprocedure as fn from pg_proc as fn where fn.pronamespace = 'public'::regnamespace
+	and fn.proname = 'qorpera_start_agent_first_run') as target;
+select pg_temp.clp_replace(target.fn, $old$case when v_request is null then 'unavailable' else$old$,
+	$new$case when v_request is null and public.qorpera_session_wants_claude(v_input.session_id) then 'sponsor_required'
+			when v_request is null then 'unavailable' else$new$)
+from (select fn.oid::regprocedure as fn from pg_proc as fn where fn.pronamespace = 'public'::regnamespace
+	and fn.proname = 'qorpera_start_agent_first_run') as target;
+select pg_temp.clp_replace(target.fn,
+	$old$			and public.qorpera_sponsor_version_is_chatgpt_plan(v_run.sponsor_binding_id, v_run.sponsor_version))$old$,
+	$new$			and (public.qorpera_sponsor_version_is_chatgpt_plan(v_run.sponsor_binding_id, v_run.sponsor_version)
+				or public.qorpera_binding_claude_login(v_run.sponsor_binding_id) is not null))$new$)
+from (select fn.oid::regprocedure as fn from pg_proc as fn where fn.pronamespace = 'public'::regnamespace
+	and fn.proname = 'qorpera_resolve_failed_execution_run') as target;
+select pg_temp.clp_replace(
+	'public.qorpera_take_member_session_account(uuid,uuid,uuid,uuid,uuid,bigint,uuid)'::regprocedure, sides.old, sides.new)
+from (values ($old$						and not public.qorpera_connection_is_chatgpt_plan(waiting.connection_id)
+						and (not$old$, $new$						and not public.qorpera_connection_is_chatgpt_plan(waiting.connection_id)
+						and public.qorpera_connection_claude_login(waiting.connection_id) is null
+						and (not$new$),
+	($old$			and not public.qorpera_connection_is_chatgpt_plan(waiting.connection_id)
+			and (not$old$, $new$			and not public.qorpera_connection_is_chatgpt_plan(waiting.connection_id)
+			and public.qorpera_connection_claude_login(waiting.connection_id) is null
+			and (not$new$)) as sides(old, new);
+select pg_temp.clp_replace('public.qorpera_open_gemini_key_for_run(uuid,text,jsonb)'::regprocedure,
+	$old$	v_lease := public.qorpera_model_login_run_binding(p_binding);$old$,
+	$new$	v_lease := public.qorpera_payer_login_run_binding(p_binding);$new$);
+select pg_temp.clp_replace('public.qorpera_record_claude_run_usage(jsonb,jsonb)'::regprocedure,
+	$old$	v_run := public.qorpera_native_tool_locked_run(p_binding);$old$,
+	$new$	perform 1 from public.qorpera_claude_logins as login where login.id = (select worker.claude_login_id
+		from public.qorpera_wake_occurrences as wake join public.qorpera_runtime_workers as worker on worker.id = wake.source_id
+		where wake.run_id = public.qorpera_run_binding_id(p_binding, 'runId') and wake.source_kind = 'worker-dispatch')
+	for update;
+	v_run := public.qorpera_native_tool_locked_run(p_binding);$new$);
 drop function pg_temp.clp_replace(regprocedure, text, text);
 
 create function public.qorpera_native_login_run_binding(p_binding jsonb, p_provider text, p_native_harness text)
@@ -630,6 +762,17 @@ begin
 end
 $function$;
 
+create function public.qorpera_payer_login_run_binding(p_binding jsonb)
+returns public.qorpera_native_provider_connection_leases
+language plpgsql security definer set search_path = '' as $$
+begin
+	if exists (select 1 from public.qorpera_claude_login_links as link
+		where link.credential_capsule_id = public.qorpera_run_binding_id(p_binding, 'credentialCapsuleId')) then
+		return public.qorpera_native_login_run_binding(p_binding, 'anthropic', 'claude-code');
+	end if;
+	return public.qorpera_native_login_run_binding(p_binding, 'openai', 'codex-cli');
+end $$;
+
 create or replace function public.qorpera_claude_login_run(p_broker_authority_id uuid, p_broker_capability_sha256 text, p_binding jsonb, p_lock boolean, p_at_work boolean)
  RETURNS qorpera_claude_logins
  LANGUAGE plpgsql
@@ -649,10 +792,15 @@ declare
 begin
 	v_authority := public.qorpera_model_login_authority(p_broker_authority_id, p_broker_capability_sha256);
 	select link.* into v_paid from public.qorpera_claude_login_links link
-	where link.credential_capsule_id::text = p_binding ->> 'credentialCapsuleId';
-	v_lease := public.qorpera_native_login_run_binding(p_binding,
-		case when v_paid.login_id is null then 'openai' else 'anthropic' end,
-		case when v_paid.login_id is null then 'codex-cli' else 'claude-code' end);
+	where link.credential_capsule_id = public.qorpera_run_binding_id(p_binding, 'credentialCapsuleId');
+	if p_lock then
+		perform 1 from public.qorpera_claude_logins login where login.id = v_paid.login_id
+			or login.id in (select lease.claude_login_id from public.qorpera_wake_occurrences wake
+				join public.qorpera_claude_worker_leases lease on lease.wake_id = wake.id
+				where wake.run_id = public.qorpera_run_binding_id(p_binding, 'runId'))
+		order by login.id for update;
+	end if;
+	v_lease := public.qorpera_payer_login_run_binding(p_binding);
 	select run.* into v_run from public.qorpera_execution_runs run where run.id = v_lease.run_id;
 	v_worker := public.qorpera_run_worker(v_run.id);
 	v_owner := coalesce(v_worker.requested_by_user_id, v_worker.owner_user_id);
@@ -733,6 +881,10 @@ begin
 		'public.qorpera_claude_run_holds(uuid,uuid,uuid)',
 		'public.qorpera_claude_background_cap(uuid)',
 		'public.qorpera_claude_run_slot_free(public.qorpera_execution_runs,uuid)',
+		'public.qorpera_run_binding_id(jsonb,text)',
+		'public.qorpera_sponsor_version_keeps_claude_login()',
+		'public.qorpera_human_task_started_on_claude()',
+		'public.qorpera_payer_login_run_binding(jsonb)',
 		'public.qorpera_native_login_run_binding(jsonb,text,text)']::regprocedure[] loop
 		execute format('revoke all on function %s from public, anon, authenticated, service_role, qorpera_secret_broker',
 			v_function);

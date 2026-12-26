@@ -11,8 +11,8 @@ export interface RpcCatalogEntry {
 export const RPC_CATALOG_META = {
 	migrationCount: 1006,
 	lastMigration: "20260930988000_claude_login_pays_for_conversations.sql",
-	migrationsSha256: "e3474263b35487440b5ea5bfcc3ff7501d69e7d86dba08929e808730b3e3788b",
-	rpcCount: 3187,
+	migrationsSha256: "307a9b27e4fedab03b4cc05605cbe123e5161f1fb4a26dd1432f7e96b7f65d7c",
+	rpcCount: 3191,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -1543,6 +1543,7 @@ export const RPC_CATALOG = {
 	qorpera_heartbeat_coding_session: { overloads: [{ r: ["p_worker_id","p_lease_token"], o: ["p_lease_seconds"] }], roles: ["service_role"] },
 	qorpera_heartbeat_runner: { overloads: [{ r: ["p_runner_id","p_current_token_sha256","p_next_token_sha256","p_renewal_id"], o: [] }], roles: ["anon","authenticated","service_role"] },
 	qorpera_hold_digital_post_letter: { overloads: [{ r: ["p_broker_authority_id","p_broker_capability_sha256","p_secret_id","p_secret_version","p_lease_id","p_memo_id","p_reason"], o: [] }], roles: [] },
+	qorpera_human_task_started_on_claude: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_identity_backup_json: { overloads: [{ r: ["p_backup"], o: [] }], roles: [] },
 	qorpera_identity_recovery_authority_immutable: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_identity_recovery_completion_authority: { overloads: [{ r: ["p_authority_id","p_service_capability_sha256","p_recovery_id","p_target_capability_sha256"], o: [] }], roles: ["service_role"] },
@@ -2174,6 +2175,7 @@ export const RPC_CATALOG = {
 	qorpera_own_member_picture_objects: { overloads: [{ r: [], o: [] }], roles: ["authenticated","service_role"] },
 	qorpera_parse_mail_unsubscribe: { overloads: [{ r: ["p_list_unsubscribe","p_list_unsubscribe_post"], o: [] }], roles: [] },
 	qorpera_pause_google_mailbox: { overloads: [{ r: ["p_mailbox_id","p_paused"], o: [] }], roles: ["authenticated"] },
+	qorpera_payer_login_run_binding: { overloads: [{ r: ["p_binding"], o: [] }], roles: [] },
 	qorpera_peer_message_shown: { overloads: [{ r: ["p_text","p_full"], o: [] }], roles: [] },
 	qorpera_phone_call_append_event: { overloads: [{ r: ["p_call_id","p_kind"], o: ["p_speaker","p_action","p_text","p_keys","p_result","p_question_id","p_target_name","p_at_ms"] }], roles: ["service_role"] },
 	qorpera_phone_call_ask_question: { overloads: [{ r: ["p_call_id","p_asked_by","p_prompt"], o: ["p_placeholder","p_prefill","p_timeout_seconds"] }], roles: ["service_role"] },
@@ -2550,6 +2552,7 @@ export const RPC_CATALOG = {
 	qorpera_run_attempt_acquisition_id: { overloads: [{ r: ["p_run_id","p_attempt"], o: [] }], roles: [] },
 	qorpera_run_attempt_number: { overloads: [{ r: ["p_run_id","p_attempt_count"], o: [] }], roles: [] },
 	qorpera_run_autonomous_authority: { overloads: [{ r: ["p_run"], o: [] }], roles: [] },
+	qorpera_run_binding_id: { overloads: [{ r: ["p_binding","p_key"], o: [] }], roles: [] },
 	qorpera_run_chain_stopped: { overloads: [{ r: ["p_run_id"], o: [] }], roles: [] },
 	qorpera_run_company_numbers: { overloads: [{ r: ["p_environment_id","p_actor","p_question"], o: ["p_params"] }], roles: ["service_role"] },
 	qorpera_run_company_numbers_change: { overloads: [{ r: ["p_environment_id","p_actor","p_change"], o: ["p_params"] }], roles: ["service_role"] },
@@ -2911,6 +2914,7 @@ export const RPC_CATALOG = {
 	qorpera_sponsor_serves_requester: { overloads: [{ r: ["p_profile_id","p_binding_id","p_version","p_requester"], o: [] }], roles: ["service_role"] },
 	qorpera_sponsor_version_follows: { overloads: [{ r: ["p_binding_id","p_pinned","p_candidate"], o: [] }], roles: ["service_role"] },
 	qorpera_sponsor_version_is_chatgpt_plan: { overloads: [{ r: ["p_binding_id","p_version"], o: [] }], roles: [] },
+	qorpera_sponsor_version_keeps_claude_login: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_sponsor_waits_for_usage_limit: { overloads: [{ r: ["p_binding_id","p_version"], o: [] }], roles: [] },
 	qorpera_staff_current_head_substrate: { overloads: [{ r: [], o: [] }], roles: ["anon","authenticated","service_role"] },
 	qorpera_stage_company_path_approval_object: { overloads: [{ r: ["p_proposal_id","p_plan_sha256","p_sha256","p_bytes","p_confirm"], o: [] }], roles: ["service_role"] },

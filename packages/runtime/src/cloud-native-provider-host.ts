@@ -16,7 +16,7 @@ import type { CloudAgentSendInput, CloudAgentSendReceipt } from "./cloud-agent-m
 import { claudeStatusLoggedIn } from "./cloud-claude-login-renewal.ts";
 import { cloudControlBackoffMs, cloudControlPause, cloudControlRetryable } from "./cloud-control-errors.ts";
 import type { ModelLoginIssue, ModelLoginIssueRequest, ModelLoginRunBinding } from "./cloud-model-login-vault.ts";
-import { nativeRuntimeFailureMetadata, tagNativeRuntimeFailure } from "./cloud-native-failure.ts";
+import { assertNativeEngine, nativeRuntimeFailureMetadata } from "./cloud-native-failure.ts";
 import {
 	CHATGPT_PLAN_DIRECTORY,
 	CHATGPT_PLAN_TOKEN_FILE,
@@ -1516,13 +1516,7 @@ export class NativeProviderHost {
 		) {
 			throw new Error("Native execution authority is invalid");
 		}
-		if (authority.nativeHarness !== "codex-cli") {
-			throw tagNativeRuntimeFailure(
-				new Error("This release has no engine for a turn a Claude login pays for"),
-				"claude-engine",
-				"authority_unavailable",
-			);
-		}
+		assertNativeEngine(authority.nativeHarness);
 		const executionAbort = new AbortController();
 		const externalAbort = (): void => executionAbort.abort(signal?.reason ?? new Error("Native execution stopped"));
 		if (signal?.aborted) externalAbort();

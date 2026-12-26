@@ -128,6 +128,15 @@ export function tagNativeRuntimeFailure(
 	return failure;
 }
 
+export function assertNativeEngine(nativeHarness: string): void {
+	if (nativeHarness !== "codex-cli")
+		throw tagNativeRuntimeFailure(
+			new Error("This release has no engine for a turn a Claude login pays for"),
+			"claude-engine",
+			"authority_unavailable",
+		);
+}
+
 /** Pinned Codex discriminants only; context budgets and arbitrary 429 text are not quota exhaustion. */
 export function nativeRuntimeUsageSignal(value: unknown): NativeRuntimeUsageSignal | null {
 	if (value === "usageLimitExceeded") return "usage_limit";

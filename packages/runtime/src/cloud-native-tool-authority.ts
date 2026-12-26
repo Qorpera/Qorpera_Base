@@ -26,7 +26,7 @@ export function cloudNativePayer(provider: unknown, nativeHarness: unknown): Clo
 	return undefined;
 }
 
-export type CloudNativeToolBinding = CloudNativePayer & {
+export interface CloudNativeToolBinding {
 	readonly leaseId: string;
 	readonly runId: string;
 	readonly jobId: string;
@@ -34,10 +34,12 @@ export type CloudNativeToolBinding = CloudNativePayer & {
 	readonly assignmentId: string;
 	readonly credentialCapsuleId: string;
 	readonly computeIdentityId: string;
+	readonly provider: CloudNativePayer["provider"];
+	readonly nativeHarness: CloudNativePayer["nativeHarness"];
 	readonly model: string;
-};
+}
 
-export type CloudNativeToolIdentity = CloudNativePayer & {
+export interface CloudNativeToolIdentity {
 	readonly companyId: string;
 	readonly environmentId: string;
 	readonly runId: string;
@@ -61,8 +63,10 @@ export type CloudNativeToolIdentity = CloudNativePayer & {
 	readonly runtimeBundleSha256: string;
 	readonly reasoningEffort: CloudRuntimeReasoningEffort;
 	readonly reasoningPolicySha256: string;
+	readonly provider: CloudNativePayer["provider"];
+	readonly nativeHarness: CloudNativePayer["nativeHarness"];
 	readonly model: string;
-};
+}
 
 export interface CloudNativeToolAuthority {
 	readonly schema: typeof CLOUD_NATIVE_TOOL_AUTHORITY_SCHEMA;

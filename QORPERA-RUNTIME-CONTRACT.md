@@ -2555,12 +2555,15 @@ ChatGPT login is switched off. Claude logins are never moved.
    its model. Work and waiting work never move on or off a Claude login. A
    hand-off to an agent that works for another member stays the starter's.
 4. **What it does not pay for yet.** Routines, scheduled agents, light asks,
-   coding sessions, proposal reviews, and work an event, a file change or a
-   human task starts. Such work finds no payer on a Claude login, and is
-   refused rather than paid by another account.
+   coding sessions, Interface sessions, proposal reviews, and work an event or
+   a file change starts. A run on a Claude login that asks for a routine, a
+   coding session (a follow-up to one too) or an Interface session is refused;
+   no other account pays instead. A human task such a run made stays unpaid
+   until a member chooses to pay for it. An Interface session that exists
+   already keeps its own payer rule (2026-11-23 amendment).
 5. **Whose it is.** Only the login's owner, in a company where they are an
    owner, admin or contributor, on the Claude sign-in list, served by the vault
-   that keeps the login. This holds at the run's start and at every tool call.
+   that keeps the login. Another member cannot retry a run it paid for. This holds at the run's start and at every tool call.
    Signing out ends the runs it pays for. Leaving the company does too.
 6. **Slots.** A run holds one of its owner's Claude slots from when it is made
    until it ends, beside their workers and coding sessions. A quarter of the

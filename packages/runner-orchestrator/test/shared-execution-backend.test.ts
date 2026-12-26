@@ -836,8 +836,9 @@ describe("shared execution provider backend", () => {
 			{ provider: "anthropic", nativeHarness: "codex-cli" },
 			{ provider: "google", nativeHarness: "codex-cli" },
 		]) {
+			const modelPolicy = { ...work().modelPolicy, provider: payer.provider };
 			const harness = await f.backend
-				.acquire(runId, work({ sponsor: { ...work().sponsor, ...payer } }), signal)
+				.acquire(runId, work({ sponsor: { ...work().sponsor, ...payer }, modelPolicy }), signal)
 				.catch((value) => value);
 			expect(harness).toMatchObject({
 				category: "admission_refused",
