@@ -2795,13 +2795,24 @@ work on a key stops as it does when Claude is switched off.
    ChatGPT; it waits.
 6. **Replacing** makes a new row. Work, In use and the month's spend move to it,
    holds do not, and work that waited is released. A running box keeps the old
-   key. A key added after another was removed goes on with that one's month.
-7. **Monthly limit.** The owner says an amount or "no limit" when saving. It is
-   Qorpera's estimate and a soft stop; the firm limit is the one they set at
-   Anthropic. Spend is priced in the database and counts from the 1st, UTC.
+   key: what it still spends counts on the new one, and a limit, missing credit
+   or refusal it meets never touches the new one. A key added after another was
+   removed goes on with that one's month. A removed key stops its boxes.
+7. **Monthly limit.** The owner says an amount or "no limit" when saving and may
+   change it at any time. It is Qorpera's estimate and a soft stop; the firm limit
+   is the one they set at Anthropic. Every lane reports what each Claude Code
+   process has used so far. The database prices it, an unknown model at the
+   highest known price, and books the increase on the login the run opened, in
+   the month in UTC. Numbers never go down. At the limit the next report tells
+   every box to stop, until the 1st or until the owner raises the limit.
 8. **Three different stops.** A limit reached, missing credit and a dead key are
-   told apart. Limits and credit hold the key for a time, and its work waits as
-   for a used-up plan. Only a refusal the vault has confirmed ends a key.
+   told apart. Anthropic's own limits, missing credit and a lasting refusal for
+   too many requests hold the key for a time. Work it pays for then waits as for
+   a used-up plan; work it does inside another login's run goes back to its queue
+   and never holds that login. A held key takes none of the member's places for
+   work at once. Its owner is told until Claude answers again. A first refusal of
+   the key makes new work wait for the vault's own check. Only when the vault
+   confirms it is the key erased, and after 7 days the work waiting for it ends.
 9. **What others see.** Kind, last four characters and the reason for a hold go
    to the owner only. Colleagues see what they see for a plan. Every answer about
    a plan to the vault and to a run stays as it was.
