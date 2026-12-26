@@ -615,6 +615,7 @@ export function cloudMissionTools(options: CloudMissionToolsOptions): CloudNativ
 					p_callback_agent_id: options.agentId,
 					p_claimed_paths: parsed.claimedPaths ?? [],
 					p_review_policy: parsed.reviewPolicy ?? "checks_only",
+					p_run_id: options.binding.runId,
 				},
 				context.signal,
 			);

@@ -1,4 +1,6 @@
-import type { CloudNativeTool } from "./cloud-native-tool-boundary.ts";
+import type { JsonValue } from "@qorpera/contracts";
+import { type CloudNativeTool, CloudToolArgumentRefusal } from "./cloud-native-tool-boundary.ts";
+import { type CloudToolKind, cloudToolsOnDemand } from "./cloud-native-tools-on-demand.ts";
 import type { CloudRuntimeToolOperation } from "./cloud-runtime-observability.ts";
 
 const CLOSED_TOOLS: ReadonlySet<string> = new Set([
@@ -96,6 +98,7 @@ export const CLAUDE_RUN_WORDS: readonly (readonly [string, string])[] = [
 	["(a worker, a routine, or a todo)", "(a worker or a todo)"],
 	["(a worker, routine, or todo)", "(a worker or a todo)"],
 	["machines, routines, todos, workers)", "machines, todos, workers)"],
+	["schedule or change recurring work", "list or remove your routines"],
 	["so you can inspect or steer it.", "so you can inspect it."],
 	[
 		", launches focused sessions and side-by-side explorations with start_surface_session, manages recurring Scheduled Agents with manage_surface_automation,",
@@ -107,13 +110,53 @@ export function claudeRunWords(text: string): string {
 	return CLAUDE_RUN_WORDS.reduce((said, [shared, claude]) => said.replaceAll(shared, claude), text);
 }
 
+function claudeRunTool(tool: CloudNativeTool): CloudNativeTool {
+	const description = claudeRunWords(tool.description);
+	return description === tool.description ? tool : { ...tool, description };
+}
+
+const ROUTINES_CLOSED =
+	"A routine cannot be saved, changed or moved from a conversation on Claude yet. Tell the member, who can ask for it in a conversation on another model.";
+const ROUTINE_ACTIONS: readonly unknown[] = ["list", "remove"];
+const ROUTINE_FIELDS = ["action", "operationKey", "routineKey", "cursor"];
+
+function claudeRunRoutineTool(tool: CloudNativeTool): CloudNativeTool {
+	const fields = tool.inputSchema.properties as Record<string, JsonValue>;
+	return {
+		...tool,
+		description: [
+			`Your own routines, as they stand. ${ROUTINES_CLOSED}`,
+			"Actions:",
+			"- list: your routines a page at a time (cursor), or one whole by routineKey. For one paused with pauseReason needs_model_account or authorization_failed it says what it waits for and what to tell the member.",
+			"- remove: delete its file and free its name (operationKey and routineKey).",
+		].join("\n"),
+		inputSchema: {
+			...tool.inputSchema,
+			properties: {
+				...Object.fromEntries(ROUTINE_FIELDS.map((name) => [name, fields[name] as JsonValue])),
+				action: { type: "string", enum: ROUTINE_ACTIONS as string[] },
+			},
+		},
+		parseArguments(value) {
+			if (!ROUTINE_ACTIONS.includes((value as { action?: unknown } | null)?.action))
+				throw new CloudToolArgumentRefusal(ROUTINES_CLOSED);
+			return tool.parseArguments(value);
+		},
+	};
+}
+
 export function claudeRunTools(tools: readonly CloudNativeTool[]): CloudNativeTool[] {
 	return tools
 		.filter((tool) => !CLOSED_TOOLS.has(tool.name))
-		.map((tool) => {
-			const description = claudeRunWords(tool.description);
-			return description === tool.description ? tool : { ...tool, description };
-		});
+		.map((tool) => (tool.name === "manage_routine" ? claudeRunRoutineTool(tool) : claudeRunTool(tool)));
+}
+
+export function claudeRunToolsOnDemand(
+	tools: readonly CloudNativeTool[],
+	kind: CloudToolKind,
+): ReturnType<typeof cloudToolsOnDemand> {
+	const offered = cloudToolsOnDemand(claudeRunTools(tools), kind);
+	return { ...offered, tools: offered.tools.map(claudeRunTool) };
 }
 
 export function claudeRunInstructions(has: (tool: string) => boolean): string {
@@ -127,7 +170,7 @@ export function claudeRunInstructions(has: (tool: string) => boolean): string {
 			: []),
 		...(has("manage_routine")
 			? [
-					"- Routines cannot be saved or changed from a conversation on Claude yet: manage_routine only shows them. Where these instructions or a file call for a routine, say so instead of promising one; a member can ask for it in a conversation on another model.",
+					"- Routines cannot be saved or changed from a conversation on Claude yet: manage_routine only lists and removes them. Where these instructions or a file call for a routine, say so instead of promising one; a member can ask for it in a conversation on another model.",
 				]
 			: []),
 		...(has("save_app") || has("create_surface")

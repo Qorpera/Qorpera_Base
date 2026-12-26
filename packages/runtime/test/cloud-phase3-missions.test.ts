@@ -166,6 +166,7 @@ describe("Phase 3 missions, blackboard, cross-surface tools, and sub-worker dept
 		});
 		expect(crossRes.success).toBe(true);
 		expect(calls[3]?.rpc).toBe("qorpera_native_spawn_cross_surface_session");
+		expect(calls[3]?.args.p_run_id).toBe(binding.runId);
 
 		const boardTools = cloudMissionBoardTools({
 			binding,

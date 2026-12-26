@@ -37,7 +37,7 @@ import {
 	cloudClaudePictureLaneFor,
 	cloudClaudePictureSessionStart,
 } from "./cloud-claude-picture-lane.ts";
-import { claudeRunTools } from "./cloud-claude-run-offer.ts";
+import { claudeRunToolsOnDemand } from "./cloud-claude-run-offer.ts";
 import {
 	CLAUDE_WORKER_CATALOG,
 	CLAUDE_WORKER_SYSTEM_NOTE,
@@ -2160,8 +2160,8 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 								});
 								runTools.push(...createCloudSubagentTools(runSubagentManager, { allowEditor: false }));
 							}
-							const offered = cloudToolsOnDemand(
-								isClaudeRun ? claudeRunTools(runTools) : runTools,
+							const offered = (isClaudeRun ? claudeRunToolsOnDemand : cloudToolsOnDemand)(
+								runTools,
 								work.isWorker ? "worker" : context.agentKind === "cofounder" ? "cofounder" : "employee",
 							);
 							offeredTools = new Set(offered.tools.map((tool) => tool.name));

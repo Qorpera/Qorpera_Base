@@ -1301,6 +1301,23 @@ describe("cloud surface runtime tools", () => {
 			toolContext(),
 		);
 		expect(deleted).toEqual({ deleted: true, id: automationId });
+
+		const steerContext = toolContext();
+		await port.steerSurfaceSession?.(
+			{ sessionId, message: "Shorter hero", changeId: null, mode: "queue" },
+			steerContext,
+		);
+		expect(calls.at(-1)).toEqual({
+			method: "qorpera_native_surface_steer_session",
+			args: {
+				p_profile_id: steerContext.companyId,
+				p_session_id: sessionId,
+				p_message: "Shorter hero",
+				p_origin_label: "Co-Founder",
+				p_mode: "queue",
+				p_run_id: steerContext.runId,
+			},
+		});
 	});
 
 	it("builds a high-signal Surface-First Co-Founder overlay (v22) with zero legacy hiring or doc-sprawl while preserving v21", () => {

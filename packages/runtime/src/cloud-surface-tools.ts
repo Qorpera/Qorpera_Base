@@ -1151,6 +1151,7 @@ export function createControlPlaneSurfaceToolsPort(
 					p_origin_label: request.originLabel ?? options.defaultOriginLabel ?? "Co-Founder",
 					...(request.changeId ? { p_change_id: request.changeId } : {}),
 					...(request.mode !== undefined ? { p_mode: request.mode } : {}),
+					p_run_id: context.runId,
 				},
 				context.signal,
 			);
