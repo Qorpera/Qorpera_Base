@@ -481,6 +481,23 @@ begin
 	return jsonb_set(c_kept, '{state}', '"waits"');
 end $$;
 
+insert into public.qorpera_native_host_calls(name, scope)
+values ('qorpera_report_claude_key_use', 'binding'), ('qorpera_requeue_claude_key_work', 'binding');
+select pg_temp.ckm_replace('public.qorpera_native_host_dispatch(uuid,text,text,jsonb,text)'::regprocedure,
+	$old$	if not found or v_job.status <> 'leased' or v_job.job_type <> 'agent_turn' or v_job.required_capability <> 'agent_turn'
+		or v_job.run_id is null
+		or v_job.lease_token_sha256 is null
+		or v_job.lease_expires_at is null or v_job.lease_expires_at <= clock_timestamp()
+		or v_job.lease_token_sha256 <> encode(extensions.digest(convert_to(p_job_lease_token, 'utf8'), 'sha256'), 'hex') then
+$old$, $new$	-- WHY: what a key has spent is owed also when its job was ended under it; that call books on the login the run opened, no more.
+	if not found or v_job.job_type <> 'agent_turn' or v_job.required_capability <> 'agent_turn' or v_job.run_id is null
+		or ((v_job.status <> 'leased' or v_job.lease_token_sha256 is null
+				or v_job.lease_expires_at is null or v_job.lease_expires_at <= clock_timestamp()
+				or v_job.lease_token_sha256 <> encode(extensions.digest(convert_to(p_job_lease_token, 'utf8'), 'sha256'), 'hex'))
+			and (p_name <> 'qorpera_report_claude_key_use' or v_job.terminal_lease_token_sha256 is distinct from
+				encode(extensions.digest(convert_to(p_job_lease_token, 'utf8'), 'sha256'), 'hex'))) then
+$new$);
+
 create function public.qorpera_owned_claude_key(p_login_id uuid)
 returns public.qorpera_claude_keys language plpgsql security definer set search_path = '' as $$
 declare v_key public.qorpera_claude_keys%rowtype;

@@ -343,7 +343,42 @@ begin
 	perform pg_temp.base_claims('service_role');
 	return coalesce((pg_temp.c4_drain() ->> 'started')::integer, 0);
 end $$;
+create function pg_temp.kmo_host(p_run jsonb, p_name text, p_args jsonb, p_token text default 'kmo-host-lease-token') returns text
+language plpgsql as $$
+begin
+	perform pg_temp.base_claims('service_role');
+	return public.qorpera_native_host_call((p_run ->> 'jobId')::uuid, p_token, p_name, p_args)::text;
+exception when others then return sqlstate;
+end $$;
 savepoint kmo_dead;
+do $$
+declare v_key uuid := pg_temp.cis('key')::uuid; v_run jsonb := pg_temp.cis('one')::jsonb; v jsonb; v_text text; v_process uuid := extensions.gen_random_uuid();
+	v_mission jsonb := jsonb_build_object('p_profile_id', pg_temp.clp_company(), 'p_title', 'Shop', 'p_goal', 'Build it');
+	v_sha text := encode(extensions.digest(convert_to('kmo-host-lease-token', 'utf8'), 'sha256'), 'hex');
+begin
+	set local session_replication_role = replica;
+	update public.qorpera_runner_jobs set lease_token_sha256 = v_sha where id = (v_run ->> 'jobId')::uuid;
+	set local session_replication_role = origin;
+	perform pg_temp.kmo_open(v_run);
+	v := jsonb_build_object('p_binding', v_run, 'p_report', pg_temp.kmo_body(v_key, v_process, pg_temp.kmo_used('claude-opus-5-5', '{"input":1000}')));
+	v_text := pg_temp.kmo_host(v_run, 'qorpera_report_claude_key_use', v);
+	perform pg_temp.base_assert(v_text::jsonb ->> 'schema' = 'qorpera.claude-key-use/v1' and pg_temp.kmo_spend(v_key) = 4000, '9: a run host reports: ' || v_text);
+	v_text := pg_temp.kmo_host(v_run, 'qorpera_requeue_claude_key_work', jsonb_build_object('p_binding', v_run));
+	perform pg_temp.base_assert(v_text::jsonb ->> 'state' = 'kept', '10: and asks for the queue; a run the key pays for keeps its place: ' || v_text);
+	perform pg_temp.base_assert(pg_temp.kmo_host(v_run, 'qorpera_report_claude_key_use', v, 'another-lease-token') = '42501'
+		and pg_temp.kmo_host(v_run, 'qorpera_report_claude_key_use', jsonb_set(v, '{p_binding,runId}', to_jsonb(extensions.gen_random_uuid()))) = '42501',
+		'9: only for its own run');
+	perform pg_temp.base_assert(pg_temp.kmo_host(v_run, 'qorpera_native_mission_create', v_mission) like '{%', '9: at work it may do more');
+	perform pg_temp.cis_member(pg_temp.key_kim(), format('select public.qorpera_sign_out_claude_login(%L, p_none => true)', v_key));
+	perform pg_temp.base_assert((select status from public.qorpera_runner_jobs where id = (v_run ->> 'jobId')::uuid) = 'failed', '9: a removed key ends its run');
+	v := jsonb_set(v, '{p_report}', pg_temp.kmo_body(v_key, v_process, pg_temp.kmo_used('claude-opus-5-5', '{"input":3000}')));
+	v_text := pg_temp.kmo_host(v_run, 'qorpera_report_claude_key_use', v);
+	perform pg_temp.base_assert(v_text::jsonb ->> 'reason' = 'removed' and pg_temp.kmo_spend(v_key) = 12000, '9: whose last words still count: ' || v_text);
+	perform pg_temp.base_assert(pg_temp.kmo_host(v_run, 'qorpera_report_claude_key_use', v, 'another-lease-token') = '42501'
+		and pg_temp.kmo_host(v_run, 'qorpera_requeue_claude_key_work', jsonb_build_object('p_binding', v_run)) = '42501'
+		and pg_temp.kmo_host(v_run, 'qorpera_native_mission_create', v_mission) = '42501', '9: but nothing else does');
+end $$;
+rollback to savepoint kmo_dead;
 do $$
 declare v_kim constant uuid := pg_temp.key_kim(); v_key uuid := pg_temp.cis('key')::uuid; v_run jsonb := pg_temp.cis('one')::jsonb; v jsonb; v_check jsonb;
 	v_text text; v_id uuid; v_wake public.qorpera_wake_occurrences; v_login public.qorpera_claude_logins;
