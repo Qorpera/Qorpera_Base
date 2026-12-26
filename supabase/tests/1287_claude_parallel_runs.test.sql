@@ -228,8 +228,8 @@ begin
 	v := pg_temp.p_take('poll');
 	perform pg_temp.base_assert(pg_temp.p_release(v, 'refused') ->> 'state' = 'signed_out', '3: the second refusal signs out');
 	l := pg_temp.p_login();
-	perform pg_temp.base_assert(l.status = 'revoked' and l.revoked_at is not null and l.encrypted_envelope is null
-		and l.envelope_sha256 is null and l.key_id is null and l.renewal_token is null, '3: signed out as the member''s own sign-out: ' || to_jsonb(l)::text);
+	perform pg_temp.base_assert(l.status = 'needs_sign_in' and l.needs_sign_in_at is not null and l.revoked_at is null and l.encrypted_envelope is null
+		and l.envelope_sha256 is null and l.key_id is null and l.renewal_token is null, '3: it keeps no secret and needs a new sign-in: ' || to_jsonb(l)::text);
 	perform pg_temp.base_assert(pg_temp.p_open(1) = '{"schema":"qorpera.claude-login-for-run/v1","state":"refused","reason":"SIGNED_OUT"}'::jsonb,
 		'3: a run''s open then answers SIGNED_OUT');
 	perform pg_temp.p_back(interval '1 day');
@@ -433,8 +433,8 @@ begin
 		'7: a second refusal signs out the login In use: ' || (v - 'encryptedEnvelopeBase64')::text);
 	execute 'set constraints all immediate';
 	execute 'set constraints all deferred';
-	perform pg_temp.base_assert(pg_temp.p_in_use() = 'c1:active c3:revoked c4*:active',
-		'7: In use moves to the member''s login that is not used up, and every active login keeps one In use: '
+	perform pg_temp.base_assert(pg_temp.p_in_use() = 'c1:active c3*:needs_sign_in c4:active',
+		'7: no other login becomes the one In use while it waits for a new sign-in: '
 		|| pg_temp.p_in_use());
 	perform pg_temp.base_assert(pg_temp.p_open(9) = '{"schema":"qorpera.claude-login-for-run/v1","state":"refused","reason":"SIGNED_OUT"}'::jsonb
 		and pg_temp.p_open(7) ->> 'claudeLoginId' = '12870000-0000-4000-8000-0000000000c1',
