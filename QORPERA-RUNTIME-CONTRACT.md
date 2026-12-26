@@ -2729,14 +2729,21 @@ Migrations `20260930993000` and `20260930995000`. Off until a release declares
    rules for a conversation on Claude: helpers, coworkers, coding, Interface
    sessions, hires and Claude Code workers.
 6. **When it cannot pay.** At a limit, without a free slot or without a sign-in
-   its run waits, and at most one waits. When the login has ended, or the switch
-   goes off, the routine pauses and its owner is told. Nobody else's login takes
-   over.
+   its run waits, and at most one new run is queued. A run that paused midway may
+   have that one behind it. When a check before the run changes, the run queued on
+   the old check gives way to one with the news and does not count as one of the
+   routine's runs. When the login has ended, or the switch goes off, the routine
+   pauses and its owner is told. Nobody else's login takes over.
 7. **Company-wide automations** store the payer as an automation aimed at an
    Interface does, and its rules hold. Clearing or changing the target keeps it.
    The Co-Founder Pulse stays where it is until its owner puts it on Claude. The
    owner may move an automation without an Interface to their Claude login and
-   back to their ChatGPT login.
+   back to their ChatGPT login. Handed over, one on Claude without an Interface
+   goes to the new owner's Claude login when it can pay, else to the login that
+   pays for their other work. Taking over one that nobody owns is the new owner's
+   own first act: the login that pays for their other work pays, and they may then
+   put it on their Claude login. When its login has ended it goes on with the
+   Claude login its owner has In use; without one it stops and its owner is told.
 8. **What others see.** Whose Claude login pays and whether it can pay now, never
    its email address.
 

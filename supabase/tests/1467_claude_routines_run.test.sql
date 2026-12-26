@@ -362,10 +362,20 @@ begin
 	v_run := pg_temp.cwf_go(v_wake);
 	perform pg_temp.crr_slots(v_id, '{queued}', '10: at the reset it runs');
 	perform pg_temp.base_materialize();
-	update public.qorpera_wake_occurrences set status = 'cancelled', finished_at = clock_timestamp() where routine_id = v_id and status = 'queued';
 	update public.qorpera_runner_jobs set status = 'queued', runner_id = null, client_lease_id = null, lease_token_sha256 = null,
 		lease_expires_at = null where id = (v_run ->> 'jobId')::uuid;
-	perform pg_temp.crr_slots(v_id, '{deferred,deferred}', '10: a run that paused midway is the one that waits');
+	perform pg_temp.crr_slots(v_id, '{deferred,deferred}', '10: a run that paused midway keeps the one behind it, and no more come');
+	perform pg_temp.base_assert(pg_temp.crr_queue(v_id) = 1, '10: so one new run is queued');
+	v_wake := pg_temp.crr_of(v_id);
+	perform pg_temp.base_assert(pg_temp.crr_slot(v_id, '{"checkBeforeWake":{"healthy":true,"stateChanged":true}}') = 'queued',
+		'10: news of a check takes its place');
+	perform pg_temp.base_assert(pg_temp.crr_queue(v_id) = 1 and (select status = 'cancelled' from public.qorpera_wake_occurrences where id = v_wake.id)
+		and exists (select 1 from public.qorpera_wake_occurrences where routine_id = v_id and status = 'queued'
+			and payload #>> '{checkBeforeWake,healthy}' = 'true'), '10: and no run starts on the old check');
+	update public.qorpera_wake_occurrences set status = 'cancelled', finished_at = clock_timestamp() where routine_id = v_id and status = 'queued';
+	perform pg_temp.crr_slots(v_id, '{deferred}', '10: the paused run alone is the one that waits');
+	perform pg_temp.base_assert(pg_temp.crr_slot(v_id, '{"checkBeforeWake":{"healthy":false,"stateChanged":true}}') = 'queued',
+		'10: but news of a check waits behind it');
 end $$;
 rollback to savepoint crr_clock;
 do $$
@@ -397,7 +407,7 @@ begin
 	perform pg_temp.crr_refuse_once(pg_temp.cis('login')::uuid);
 	perform pg_temp.base_assert(pg_temp.crr_pair() = 'changed changed', '12: both routines are looked at');
 	v := pg_temp.crr_notices(v_key);
-	perform pg_temp.base_assert(not v -> 0 ? 'schema' and not v -> 0 ? 'automationId', '12: the notice names only the routine');
+	perform pg_temp.base_assert(not v -> 0 ? 'schema' and not v -> 0 ? 'over' and not v -> 0 ? 'automationId', '12: the notice names only the routine');
 	perform pg_temp.base_assert(v = jsonb_build_array(jsonb_build_object('routineId', v_id, 'staffAgentId', pg_temp.clp_bob(),
 		'title', 'minutes', 'claude', 'sign_in', 'user', v_dana)), '12: their owner is told: ' || v::text);
 	perform pg_temp.base_assert(pg_temp.crr_pair() = '' and pg_temp.crr_state(v_id) = 'active', '12: once, and nothing pauses');
@@ -413,9 +423,23 @@ begin
 		perform pg_temp.base_assert(pg_temp.cwf_on_claude(pg_temp.cwf_go(v_wake), 'claude-fable-5-2', 'high', v_login), '12: signed in again it runs');
 		perform pg_temp.base_assert(pg_temp.crr_notices(v_key) = '[]'::jsonb and pg_temp.crr_notices('routine:' || v_daily) <> '[]'::jsonb,
 			'12: and its notice goes');
+		perform pg_temp.crr_sweep();
+		perform pg_temp.base_assert(pg_temp.crr_notices('routine:' || v_daily) = '[]'::jsonb, '12: and that of one that has nothing to run');
 		raise exception 'crr-undo';
 	exception when raise_exception then if sqlerrm <> 'crr-undo' then raise; end if;
 	end;
+	begin
+		v_login := pg_temp.cis_sign_in(v_dana, 'dana@example.test');
+		perform pg_temp.cis_refuse(v_login);
+		perform pg_temp.base_assert(pg_temp.crr_pair() = 'changed changed', '12: lost again before a run or a look, it is told again');
+		perform pg_temp.base_assert(pg_temp.crr_pair() = '' and jsonb_array_length(pg_temp.crr_notices(v_key)) = 1, '12: once');
+		update public.qorpera_member_notifications set acknowledged_at = clock_timestamp() where dedupe_key = v_key;
+		perform pg_temp.base_assert(pg_temp.crr_pair() = '' and pg_temp.crr_notices(v_key) = '[]'::jsonb, '12: and not again when it is put away');
+		raise exception 'crr-undo';
+	exception when raise_exception then if sqlerrm <> 'crr-undo' then raise; end if;
+	end;
+	perform pg_temp.crr_sweep();
+	perform pg_temp.base_assert(jsonb_array_length(pg_temp.crr_notices(v_key)) = 1, '12: a sign-in still missing keeps its notice');
 	update public.qorpera_claude_logins set needs_sign_in_at = clock_timestamp() - interval '8 days' where id = pg_temp.cis('login')::uuid;
 	perform pg_temp.crr_sweep();
 	perform pg_temp.base_assert(pg_temp.crr_queue(v_id) = 0 and pg_temp.crr_state(v_id) = 'active', '12: after seven days the run ends');
@@ -469,6 +493,19 @@ rollback to savepoint crr_clock;
 do $$
 declare v_dana constant uuid := pg_temp.cis_dana(); v_id uuid; v_key text; v_way text;
 begin
+	begin
+		v_id := pg_temp.crt_new(pg_temp.crt_member(v_dana), 'last', '{"trigger":{"when":"every","minutes":5,"starts":null},"runs":1}');
+		perform pg_temp.cis_refuse(pg_temp.cis('login')::uuid);
+		perform pg_temp.crr_pair();
+		perform pg_temp.crr_slots(v_id, '{queued}', '15: the last run waits for a sign-in');
+		perform pg_temp.base_assert(pg_temp.crr_state(v_id) = 'expired' and jsonb_array_length(pg_temp.crr_notices('routine:' || v_id)) = 1,
+			'15: and its owner is still told');
+		perform pg_temp.cis_sign_in(v_dana, 'dana@example.test');
+		perform pg_temp.crr_sweep();
+		perform pg_temp.base_assert(pg_temp.crr_notices('routine:' || v_id) = '[]'::jsonb, '15: until they sign in');
+		raise exception 'crr-undo';
+	exception when raise_exception then if sqlerrm <> 'crr-undo' then raise; end if;
+	end;
 	foreach v_way in array array['sign-out', 'seven days', 'off'] loop
 		begin
 			v_id := pg_temp.crt_new(pg_temp.crt_member(v_dana), 'last', '{"trigger":{"when":"every","minutes":5,"starts":null},"runs":1}');
@@ -488,7 +525,7 @@ begin
 			perform pg_temp.crr_room();
 			perform pg_temp.base_materialize();
 			perform pg_temp.base_assert(pg_temp.crr_queue(v_id) = 0 and pg_temp.crr_notices(v_key) #>> '{0,claude}'
-				= case v_way when 'off' then 'off' else 'ended' end, '15: its owner hears that it never ran, ' || v_way || ': '
+				= case v_way when 'off' then 'off' else 'ended' end and pg_temp.crr_notices(v_key) #> '{0,over}' = 'true', '15: its owner hears that it never ran, ' || v_way || ': '
 				|| pg_temp.crr_notices(v_key)::text || to_jsonb(pg_temp.crr_of(v_id))::text);
 			raise exception 'crr-undo';
 		exception when raise_exception then if sqlerrm <> 'crr-undo' then raise; end if;
@@ -668,6 +705,130 @@ begin
 	perform pg_temp.cis_flags(true);
 	perform pg_temp.base_assert(public.qorpera_works_for_login_state(pg_temp.clp_company(), v_owner) -> 'used_percent' is not null
 		and public.qorpera_works_for_login_state(pg_temp.clp_company(), v_owner) ->> 'state' = 'ready', '22: ChatGPT is read as before');
+end $$;
+rollback to savepoint crr_clock;
+do $$
+declare v_id uuid; v_healthy boolean; v_round integer := 0;
+begin
+	v_id := pg_temp.crt_new(pg_temp.crt_member(pg_temp.cis_dana()), 'three', '{"trigger":{"when":"every","minutes":5,"starts":null},"runs":3}');
+	perform pg_temp.crr_full(pg_temp.cis_dana());
+	foreach v_healthy in array '{f,t,f,t}'::boolean[] loop
+		v_round := v_round + 1;
+		perform pg_temp.base_assert(pg_temp.crr_slot(v_id, jsonb_build_object('checkBeforeWake', jsonb_build_object('healthy', v_healthy,
+			'stateChanged', true))) = 'queued', '11: change ' || v_round || ' waits');
+		perform pg_temp.base_assert(pg_temp.crr_queue(v_id) = 1 and pg_temp.crr_state(v_id) = 'active' and public.qorpera_routine_occurrence_count(v_id) = 1,
+			'11: and a run it replaced is none of the three: ' || pg_temp.crr_state(v_id));
+	end loop;
+end $$;
+rollback to savepoint crr_clock;
+do $$
+declare v_dana constant uuid := pg_temp.cis_dana(); v_id uuid; v_key text; v_way text; v_text text; v_login uuid;
+begin
+	foreach v_way in array array['delete', 'conclude', 'delete active', 'pick while paused', 'switched on', 'expires'] loop
+		begin
+			v_id := pg_temp.crt_new(pg_temp.crt_member(v_dana), 'closes');
+			v_key := 'routine:' || v_id;
+			if v_way in ('delete active', 'pick while paused') then
+				perform pg_temp.cis_refuse(pg_temp.cis('login')::uuid);
+			else
+				perform pg_temp.cis_member(v_dana, format('select public.qorpera_sign_out_claude_login(%L)', pg_temp.cis('login')));
+			end if;
+			perform pg_temp.crr_pair();
+			perform pg_temp.base_assert(jsonb_array_length(pg_temp.crr_notices(v_key)) = 1, '23: ' || v_way || ': its owner is told');
+			if v_way like 'delete%' then
+				v_text := pg_temp.crt_commit(pg_temp.crt_member(v_dana), jsonb_build_object('op', 'delete', 'path', pg_temp.crt_path('closes')));
+				perform pg_temp.base_assert(v_text = 'saved' and pg_temp.crr_state(v_id) like 'retired%', '23: deleted: ' || v_text);
+			elsif v_way = 'conclude' then
+				v_text := pg_temp.crt_save(pg_temp.crt_member(v_dana), 'closes', pg_temp.crt_file(v_id)
+					|| '{"status":"concluded","conclusion":"Done."}');
+				perform pg_temp.base_assert(v_text = 'saved' and pg_temp.crr_state(v_id) like 'concluded%', '23: concluded: ' || v_text || pg_temp.crr_state(v_id));
+			elsif v_way = 'expires' then
+				update public.qorpera_cloud_routines set expires_at = clock_timestamp() - interval '1 minute' where id = v_id;
+				perform pg_temp.crr_pair();
+				perform pg_temp.base_assert(pg_temp.crr_state(v_id) = 'expired', '23: its end came');
+			elsif v_way = 'pick while paused' then
+				v_text := pg_temp.crt_save(pg_temp.crt_member(v_dana), 'closes', pg_temp.crt_file(v_id) || '{"status":"paused"}');
+				perform pg_temp.base_assert(v_text = 'saved' and pg_temp.crr_state(v_id) = 'paused member'
+					and jsonb_array_length(pg_temp.crr_notices(v_key)) = 1, '23: paused: ' || v_text || pg_temp.crr_state(v_id));
+				v_text := pg_temp.crt_pick(pg_temp.clp_owner(), v_id, null, public.qorpera_sponsor_binding_connection(pg_temp.cwf_gpt()));
+				perform pg_temp.base_assert(v_text = 'ok' and pg_temp.crr_state(v_id) like 'paused%' and pg_temp.crt_login(v_id) is null, '23: moved: ' || v_text);
+			else
+				v_login := pg_temp.cis_sign_in(v_dana, 'dana@example.test');
+				perform pg_temp.crt_payer(v_dana);
+				v_text := pg_temp.crt_save(pg_temp.crt_member(v_dana), 'closes', pg_temp.crt_file(v_id) || '{"status":"active"}');
+				perform pg_temp.base_assert(v_text = 'saved' and pg_temp.crr_state(v_id) = 'active', '23: on: ' || v_text || pg_temp.crr_state(v_id));
+			end if;
+			perform pg_temp.base_assert(pg_temp.crr_notices(v_key) = '[]'::jsonb, '23: ' || v_way || ': the notice goes');
+			raise exception 'crr-undo';
+		exception when raise_exception then if sqlerrm <> 'crr-undo' then raise; end if;
+		end;
+	end loop;
+end $$;
+rollback to savepoint crr_clock;
+do $$
+declare v_dana constant uuid := pg_temp.cis_dana(); v_owner uuid := pg_temp.clp_owner(); v_id uuid; v_way text; v_login uuid; v_key text; v_offer uuid;
+	v_auto public.qorpera_surface_automations;
+begin
+	v_id := (pg_temp.cis_member(v_dana, format('select public.qorpera_create_surface_automation(%L, ''Wide'', ''Check it'', ''Every day · 09:00'')',
+		pg_temp.clp_company())) ->> 'id')::uuid;
+	v_key := 'automation:' || v_id;
+	perform pg_temp.crr_full(v_dana);
+	perform pg_temp.crr_expect(v_id, 'started');
+	perform pg_temp.crr_expect(v_id, 'held');
+	foreach v_way in array array['moves', 'signed out', 'off'] loop
+		begin
+			if v_way = 'moves' then
+				v_login := pg_temp.cis_sign_in(v_dana, 'second@example.test');
+				perform pg_temp.cis_member(v_dana, format('select public.qorpera_sign_out_claude_login(%L, %L)', pg_temp.cis('login'), v_login));
+				perform pg_temp.crr_expect(v_id, 'started');
+				perform pg_temp.base_assert(pg_temp.clp_login_of((pg_temp.crr_waiting(v_id)).sponsor_binding_id) = v_login,
+					'24: signed out at the limit, it goes on with the login In use');
+			else
+				if v_way = 'off' then perform pg_temp.cis_flags(false);
+				else perform pg_temp.cis_member(v_dana, format('select public.qorpera_sign_out_claude_login(%L)', pg_temp.cis('login'))); end if;
+				perform pg_temp.crr_expect(v_id, 'held');
+				v_auto := pg_temp.crr_automation(v_id);
+				perform pg_temp.base_assert(v_auto.status = 'needs_attention' and pg_temp.crr_notices(v_key) #>> '{0,claude}'
+					= case v_way when 'off' then 'off' else 'ended' end, '24: ' || v_way || ' at the limit, it stops and its owner is told: '
+					|| to_jsonb(v_auto)::text || pg_temp.crr_notices(v_key)::text);
+			end if;
+			raise exception 'crr-undo';
+		exception when raise_exception then if sqlerrm <> 'crr-undo' then raise; end if;
+		end;
+	end loop;
+	perform pg_temp.cis_refuse(pg_temp.cis('login')::uuid);
+	perform pg_temp.crr_expect(v_id, 'held');
+	perform pg_temp.base_assert(pg_temp.crr_notices(v_key) #>> '{0,claude}' = 'sign_in', '24: it waits for a sign-in');
+	perform pg_temp.cis_sign_in(v_dana, 'dana@example.test');
+	perform pg_temp.crr_sweep();
+	perform pg_temp.base_assert(pg_temp.crr_notices(v_key) = '[]'::jsonb, '24: signed in, the notice goes before the next time');
+
+	perform pg_temp.cis_member(v_owner, format('select public.qorpera_sign_out_claude_login(%L)', pg_temp.cwf_two()));
+	perform pg_temp.cis_member(v_owner, format('select public.qorpera_sign_out_claude_login(%L)', pg_temp.cwf_one()));
+	perform pg_temp.cis_member(v_dana, format('select public.qorpera_offer_surface_automation(%L, %L)', v_id, v_owner));
+	perform pg_temp.cis_member(v_owner, format('select public.qorpera_answer_surface_automation_offer(%L, true)',
+		(select id from public.qorpera_surface_automation_offers where automation_id = v_id and status = 'open')));
+	v_auto := pg_temp.crr_automation(v_id);
+	perform pg_temp.base_assert(v_auto.owner_user_id = v_owner and v_auto.claude_binding_id is null and v_auto.status = 'idle',
+		'25: a new owner without Claude runs it on the login they have');
+	perform pg_temp.crr_expect(v_id, 'started');
+	perform pg_temp.base_assert((pg_temp.crr_waiting(v_id)).requested_by_user_id = v_owner
+		and pg_temp.clp_login_of((pg_temp.crr_waiting(v_id)).sponsor_binding_id) is null, '25: at once');
+end $$;
+rollback to savepoint crr_clock;
+do $$
+declare v_dana constant uuid := pg_temp.cis_dana(); v_owner uuid := pg_temp.clp_owner(); v_id uuid; v_auto public.qorpera_surface_automations;
+begin
+	perform pg_temp.crt_conversation(v_owner, 'claude-opus-5-5');
+	v_id := (pg_temp.cis_member(v_dana, format('select public.qorpera_create_surface_automation(%L, ''Wide'', ''Check it'', ''Every day · 09:00'')',
+		pg_temp.clp_company())) ->> 'id')::uuid;
+	update public.qorpera_profile_members set role = 'viewer' where profile_id = pg_temp.clp_company() and user_id = v_dana;
+	perform pg_temp.cis_member(v_owner, format('select public.qorpera_offer_surface_automation(%L, %L)', v_id, v_owner));
+	v_auto := pg_temp.crr_automation(v_id);
+	perform pg_temp.base_assert(v_auto.owner_user_id = v_owner and v_auto.claude_binding_id is null and v_auto.status = 'idle',
+		'26: one nobody owned is taken by today''s rule');
+	perform pg_temp.base_assert(pg_temp.crr_set(v_id, true) = 'ok', '26: and its new owner may put it on Claude');
+	perform pg_temp.base_assert(pg_temp.clp_login_of((pg_temp.crr_automation(v_id)).claude_binding_id) = pg_temp.cwf_one(), '26: on their own login');
 end $$;
 rollback to savepoint crr_clock;
 rollback;

@@ -1493,12 +1493,17 @@ that names them is void.
   A run that still waits on the login it leaves gives way to the next one. Refusals: 42501 (not its owner), `QRC04`
   (Claude cannot pay), 22023 (it has an Interface, or no ChatGPT login of theirs can pay).
 - A new automation without an Interface goes to its maker's Claude login by the rule for a new routine. Taking its
-  Interface away keeps it on Claude, and a yes to an offer moves one on Claude to the new owner's own Claude login.
+  Interface away keeps it on Claude. A yes to an offer moves one on Claude without an Interface to the new owner's
+  Claude login when it can pay; otherwise it leaves Claude and runs on the login that pays for their other work, or needs
+  attention when they have none. Taking one that nobody owns is the new owner's own first act: it runs on the login that
+  pays for their other work, whatever paid before, and `qorpera_set_automation_login` then puts it on their Claude login.
 - Notice `routine_needs_model_account` tells the owner of a routine or an automation on a Claude login why it does not
-  run: subject `{routineId?, automationId?, staffAgentId?, title, claude: "sign_in" | "ended" | "off"}`. With
-  `sign_in` its run waits for a new sign-in; with `ended` or `off` it stopped. One notice is open for each; it changes
-  when `claude` does, and closes when the routine or automation runs, is resumed, is moved or is deleted. Without
-  `claude` the notice is as before.
+  run: subject `{routineId?, automationId?, staffAgentId?, title, claude: "sign_in" | "ended" | "off", over?: true}`.
+  With `sign_in` its run waits for a new sign-in; with `ended` or `off` it stopped. `over: true` means the routine had
+  already ended and its last run did not happen, so there is nothing to turn on again. One notice is open for each; it
+  changes when `claude` or `over` does. It closes when the routine or automation runs, is switched on, is moved or is
+  deleted, when the routine is changed, concluded or ends, and, with `sign_in`, once that login is signed in again.
+  Without `claude` the notice is as before.
 
 ### Member chats (20260930715000_member_messages)
 
