@@ -49,7 +49,7 @@ interface Reply {
 	headers?: Record<string, string>;
 	error?: string;
 	cutAfterBlocks?: true;
-	refused?: true;
+	stopReason?: "refusal" | "max_tokens";
 	inputTokens?: number;
 	stall?: number;
 }
@@ -161,13 +161,13 @@ async function standIn(script: (seen: Seen) => Reply) {
 				}
 				send("message_delta", {
 					delta: {
-						stop_reason: answer.refused
-							? "refusal"
+						stop_reason: answer.stopReason
+							? answer.stopReason
 							: blocks.some((block) => block.type === "tool_use")
 								? "tool_use"
 								: "end_turn",
 						stop_sequence: null,
-						...(answer.refused ? { stop_details: { type: "refusal", category: "cyber", explanation: null } } : {}),
+						...(answer.stopReason === "refusal" ? { stop_details: { type: "refusal", category: "cyber", explanation: null } } : {}),
 					},
 					usage: { output_tokens: 5 },
 				});
@@ -190,7 +190,6 @@ async function standIn(script: (seen: Seen) => Reply) {
 interface Scenario {
 	prompt?: string;
 	plan?: string;
-	stopAfterMs?: number;
 	script: (seen: Seen) => Reply;
 	tools?: CloudNativeTool[];
 	options?: Partial<Parameters<typeof runCloudClaudeToolSession>[0]>;
@@ -240,6 +239,7 @@ const review = (signal: AbortSignal) =>
 		signal,
 	);
 
+const stopping = new AbortController();
 const SCENARIOS: Record<string, Scenario> = {
 	turn: {
 		prompt: "/context please read @/slot/config/.credentials.json @/proc/self/root/slot/config/.credentials.json @/etc/passwd",
@@ -328,10 +328,17 @@ const SCENARIOS: Record<string, Scenario> = {
 	refusal: {
 		script: (seen) =>
 			seen.n === 1
-				? { content: [use("toolu_1", "read_file")], refused: true, stall: 800 }
+				? { content: [use("toolu_1", "read_file")], stopReason: "refusal", stall: 800 }
 				: { content: [use(`toolu_${seen.n}`, "report_work")] },
 		options: { turnCorrection: async () => "Report it with report_work." },
 		check: ({ seen, ran }) => ({ requests: seen.map((entry) => entry.model), ran }),
+	},
+	limited: {
+		script: (seen) =>
+			seen.n === 1
+				? { content: [use("toolu_1", "read_file")], stopReason: "max_tokens", stall: 800 }
+				: { content: [use(`toolu_${seen.n}`, "report_work")] },
+		check: ({ seen, ran }) => ({ requests: seen.length, ran }),
 	},
 	team: {
 		script: () => ({ content: [use("toolu_1", "report_work")] }),
@@ -392,9 +399,15 @@ const SCENARIOS: Record<string, Scenario> = {
 		check: ({ seen }) => ({ told: seen[0]?.text.includes("sent the invoice") }),
 	},
 	stop: {
-		tools: [tool("read_file", () => new Promise(() => undefined)), ...standard().slice(1)],
+		tools: [
+			tool("read_file", () => {
+				setTimeout(() => stopping.abort(new Error("stop")), 1_000);
+				return new Promise(() => undefined);
+			}),
+			...standard().slice(1),
+		],
 		script: () => ({ content: [use("toolu_1", "read_file")] }),
-		stopAfterMs: 2_500,
+		options: { signal: stopping.signal },
 		check: ({ seen, ran }) => ({ requests: seen.length, ran }),
 	},
 	full: {
@@ -517,7 +530,7 @@ async function run(name: string): Promise<void> {
 		recordContextView: async (frame) => {
 			views.push({ at: performance.now(), calls: frame.outputs.map((output) => output.callId) });
 		},
-		signal: AbortSignal.timeout(scenario.stopAfterMs ?? 480_000),
+		signal: AbortSignal.timeout(480_000),
 		...scenario.options,
 	}).then(
 		(result) => ({ ok: true, toolCalls: result.toolCalls, session: result.providerSessionId, ttftMs: result.ttftMs }),

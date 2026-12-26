@@ -279,19 +279,27 @@ describe("runCloudClaudeToolSession", () => {
 		expect(ran.views.map(({ frame }) => frame.outputs.map((output) => output.callId))).toEqual([[], ["toolu_1"]]);
 	});
 
-	it("runs no call of a message the model refused partway, and stops when another model goes on", async () => {
+	it.each(["refusal", "max_tokens", "model_context_window_exceeded"])(
+		"runs no call of a message that ended with %s",
+		async (stopReason) => {
+			const execute = vi.fn(said("ran", true));
+			const ran = await session({
+				tools: [tool("report_work", execute)],
+				script: async (claude) => {
+					await claude.init();
+					claude.stopReason = stopReason;
+					await claude.answer("", [{ id: "toolu_1", name: "report_work" }]);
+					claude.result();
+				},
+			});
+			expect(ran.error).toBeUndefined();
+			expect(ran.claude.results).toMatchObject([{ id: "toolu_1", isError: true }]);
+			expect(execute).not.toHaveBeenCalled();
+		},
+	);
+
+	it("stops when another model goes on", async () => {
 		const execute = vi.fn(said("ran", true));
-		const refused = await session({
-			tools: [tool("report_work", execute)],
-			script: async (claude) => {
-				await claude.init();
-				claude.stopReason = "refusal";
-				await claude.answer("", [{ id: "toolu_1", name: "report_work" }]);
-				claude.result();
-			},
-		});
-		expect(refused.error).toBeUndefined();
-		expect(refused.claude.results).toMatchObject([{ id: "toolu_1", isError: true }]);
 		const moved = await session({
 			tools: [tool("report_work", execute)],
 			script: async (claude) => {

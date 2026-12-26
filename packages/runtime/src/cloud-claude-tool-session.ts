@@ -62,6 +62,7 @@ const MAX_CORRECTION_BYTES = 16 * 1024;
 const LOGIN_REFRESH_MS = 60_000;
 const UNKNOWN_CALL_MS = 10_000;
 const EXIT_SETTLE_MS = 2_000;
+const WHOLE_MESSAGE_STOPS: readonly string[] = ["tool_use", "end_turn", "stop_sequence"];
 const CUT_OFF_CALL =
 	"MESSAGE_CUT_OFF: your message broke off before it was whole, so this call did not run and changed nothing. Make it again if you still need it.";
 const PNG_DATA_URL_PREFIX = "data:image/png;base64,";
@@ -419,8 +420,8 @@ class ClaudeConversationTurn implements CloudClaudeMcpTurn {
 		}
 		if (event.type === "message_stop") {
 			// WHY: Claude Code ends a message that was cut off with a stop of its own, marked with the blocks it lost.
-			// One the model refused partway is taken back, and stops like any other.
-			const whole = !abandoned && message.stopReason !== null && message.stopReason !== "refusal";
+			// One the model refused partway, or that met its output limit, stops like any other.
+			const whole = !abandoned && WHOLE_MESSAGE_STOPS.includes(message.stopReason ?? "");
 			if (whole) message.state = "whole";
 			this.#finishMessage(whole ? "succeeded" : "failed");
 		}
