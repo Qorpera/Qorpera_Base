@@ -552,7 +552,7 @@ function appendStreamPart(target: GeminiPart[], part: GeminiPart): void {
 	target.push({ ...part });
 }
 
-function createGeminiCompositionTracker(
+export function createGeminiCompositionTracker(
 	observability: CloudRuntimeObservability | undefined,
 	context: { readonly threadId: string; readonly turnId: string; readonly parentAttemptId?: string } | undefined,
 ): { onVisibleText: () => void; finish: (outcome: CloudRuntimeOutcome) => void } {

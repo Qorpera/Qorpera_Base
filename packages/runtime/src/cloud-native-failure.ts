@@ -10,6 +10,7 @@ const STAGES = [
 	"coding-session",
 	// A plain worker Claude Code does (20260930770000): its own composition, never a Codex turn.
 	"claude-worker",
+	"credential-download",
 	"claude-engine",
 	"native-tools",
 	"public-completion",
@@ -131,7 +132,7 @@ export function tagNativeRuntimeFailure(
 export function assertNativeEngine(nativeHarness: string): void {
 	if (nativeHarness !== "codex-cli")
 		throw tagNativeRuntimeFailure(
-			new Error("This release has no engine for a turn a Claude login pays for"),
+			new Error("This run has no engine for a turn a Claude login pays for"),
 			"claude-engine",
 			"authority_unavailable",
 		);

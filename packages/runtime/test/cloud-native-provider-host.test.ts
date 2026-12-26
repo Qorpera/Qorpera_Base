@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { CloudRequestTimeoutError } from "@qorpera/cloud-client/cloud-request";
 import type { CloudAgentSendInput, CloudAgentSendReceipt } from "@qorpera/runtime/cloud-agent-mouth";
 import { CloudControlRpcRefused } from "@qorpera/runtime/cloud-control-errors";
-import { nativeRuntimeFailureMetadata, tagNativeRuntimeFailure } from "@qorpera/runtime/cloud-native-failure";
+import { tagNativeRuntimeFailure } from "@qorpera/runtime/cloud-native-failure";
 import { HttpNativeProviderComputerBridge } from "@qorpera/runtime/cloud-native-provider";
 import {
 	type CompleteNativeProviderLoginInput,
@@ -475,6 +475,47 @@ describe("native provider host", () => {
 
 	// The company runtime gets the identity root and nothing else; prompts, the public mouth and the
 	// final-send rule are the company runtime's own.
+	it("runs a turn a Claude login pays for from an empty folder, with no ChatGPT login opened", async () => {
+		const root = await temporaryRoot("qorpera-claude-run-");
+		const get = vi.fn(async () => {
+			throw new Error("No capsule is read");
+		});
+		let used = "";
+		const execute = vi.fn<NativeCloudExecutionDriver["execute"]>(async (_request, identityRoot) => {
+			used = identityRoot;
+			expect(await readdir(identityRoot)).toEqual([]);
+			await writeFile(join(identityRoot, "left-behind"), "x");
+			return { providerSessionId: "claude-code:1", delivery: { messageCount: 1, finalMessageId: connectionId } };
+		});
+		const validateExecution = vi.fn();
+		const host = new NativeProviderHost({
+			controlPlane: {
+				describeLogin: vi.fn(),
+				completeLogin: vi.fn(),
+				validateExecution,
+				sendMessage: vi.fn(sendReceipt),
+			},
+			capsules: { get, put: vi.fn() },
+			harness: { beginLogin: vi.fn() },
+			cloudRuntime: { execute },
+			masterKey,
+			computeIdentityId,
+			temporaryRoot: root,
+			warmIdleMs: 60_000,
+		});
+		const request = companyRequest("10000000-0000-4000-8000-000000000006", {
+			provider: "anthropic",
+			nativeHarness: "claude-code",
+			encryptedCapsuleReference: "claude-login/10000000-0000-4000-8000-000000000016",
+		});
+		await expect(host.execute(request)).resolves.toMatchObject({ provider_session_id: "claude-code:1" });
+		expect(get).not.toHaveBeenCalled();
+		expect(validateExecution).toHaveBeenCalledTimes(2);
+		await expect(lstat(used)).rejects.toThrow();
+		validateExecution.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("revoked"));
+		await expect(host.execute(request)).rejects.toThrow("completion-authority-validation");
+	});
+
 	it("restores the capsule only for the company runtime and returns transcript-safe output", async () => {
 		const root = await temporaryRoot("qorpera-native-company-execution-");
 		const identity = await temporaryRoot("qorpera-native-company-identity-");
@@ -537,12 +578,12 @@ describe("native provider host", () => {
 		await expect(withoutRuntime.execute(executionRequest)).rejects.toThrow(
 			exactly("Native provider execution runtime is not configured for this request"),
 		);
-		const claude = companyRequest(capsuleId, { provider: "anthropic", nativeHarness: "claude-code" });
-		const refused = await host.execute(claude).catch((error: unknown) => error);
-		expect(nativeRuntimeFailureMetadata(refused)).toMatchObject({
-			stage: "claude-engine",
-			category: "authority_unavailable",
-		});
+		const claudeLogin = "claude-login/10000000-0000-4000-8000-000000000016";
+		for (const mixed of [
+			companyRequest(capsuleId, { provider: "anthropic", nativeHarness: "claude-code" }),
+			companyRequest(capsuleId, { encryptedCapsuleReference: claudeLogin }),
+		])
+			await expect(host.execute(mixed)).rejects.toThrow(exactly("Native execution authority is invalid"));
 		expect(validateExecution).not.toHaveBeenCalled();
 		expect(execute).not.toHaveBeenCalled();
 		const result = await host.execute(executionRequest);

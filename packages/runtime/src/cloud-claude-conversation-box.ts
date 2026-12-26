@@ -1,0 +1,363 @@
+import { type ChildProcess, spawn } from "node:child_process";
+import { mkdir, writeFile } from "node:fs/promises";
+import { extname, isAbsolute, join } from "node:path";
+import type { Readable, Writable } from "node:stream";
+import type { CloudActionReviewer } from "./cloud-action-review.ts";
+import {
+	CLAUDE_BOX_CONFIGURATION,
+	CLAUDE_BOX_PATHS,
+	CLAUDE_WARM_REVIEWER_CONCURRENCY,
+	type ClaudeBoxConfiguration,
+	type ClaudeCodeBoxOptions,
+	ClaudeCodeReviewer,
+	checkClaudeCodePin,
+	claudeBoxEnvironment,
+	claudeBoxStdoutLines,
+	claudeBoxSystem,
+	killClaudeBoxChild,
+	WarmClaudeReviewerPool,
+	waitClaudeBoxExit,
+} from "./cloud-claude-box.ts";
+import { CLOUD_CLAUDE_MCP_SERVER_NAME } from "./cloud-claude-mcp-bridge.ts";
+import {
+	assertNativeSocketPath,
+	NATIVE_CLAUDE_CODE_EGRESS_HOSTS,
+	NATIVE_EGRESS_SOCKET_NAME,
+	startNativeCodexEgress,
+} from "./cloud-native-egress.ts";
+import { privateDirectory, rootOwnedFile } from "./cloud-native-isolation.ts";
+import {
+	CLOUD_RUNTIME_CLAUDE_EFFORTS,
+	CLOUD_RUNTIME_CLAUDE_MODELS,
+	type CloudRuntimeClaudeEffort,
+	type CloudRuntimeClaudeModel,
+} from "./cloud-runtime-policy.ts";
+
+export const CLAUDE_CONVERSATION_MAX_TURNS = 400;
+export const CLAUDE_CONVERSATION_SYSTEM_MAX_BYTES = 1024 * 1024;
+const TOOL_WAIT_MS = 6 * 60 * 60_000;
+const REVIEWER_RETRIES = 1;
+
+export function claudeConversationSettings(): string {
+	return `${JSON.stringify({
+		permissions: {
+			defaultMode: "bypassPermissions",
+			// WHY: Claude Code can read files for a message without any tool; the sign-in lies in this box.
+			deny: ["Read(//**)", "Edit(//**)", "Write(//**)"],
+		},
+		disableAllHooks: true,
+		sandbox: { enabled: false },
+	})}\n`;
+}
+
+export function claudeConversationArguments(options: {
+	readonly model: CloudRuntimeClaudeModel;
+	readonly effort: CloudRuntimeClaudeEffort;
+}): string[] {
+	if (!Object.hasOwn(CLOUD_RUNTIME_CLAUDE_MODELS, options.model)) throw new Error("Invalid Claude model");
+	if (!CLOUD_RUNTIME_CLAUDE_EFFORTS.includes(options.effort)) throw new Error("Invalid Claude effort");
+	return [
+		"-p",
+		"--input-format",
+		"stream-json",
+		"--output-format",
+		"stream-json",
+		"--include-partial-messages",
+		"--verbose",
+		"--permission-mode",
+		"bypassPermissions",
+		"--settings",
+		CLAUDE_BOX_PATHS.settings,
+		"--setting-sources",
+		"user",
+		"--strict-mcp-config",
+		"--mcp-config",
+		CLAUDE_BOX_PATHS.mcpConfig,
+		"--tools",
+		"",
+		"--system-prompt-file",
+		CLAUDE_BOX_PATHS.systemNote,
+		"--model",
+		options.model,
+		"--effort",
+		options.effort,
+		"--max-turns",
+		String(CLAUDE_CONVERSATION_MAX_TURNS),
+	];
+}
+
+export function claudeConversationEnvironment(extraCa = false): Record<string, string> {
+	const { CLAUDE_CODE_SHELL_PREFIX: _prefix, ...environment } = claudeBoxEnvironment({
+		login: "folder",
+		extraCa,
+		mcp: true,
+		ownContextOnly: true,
+	});
+	return {
+		...environment,
+		MCP_TOOL_TIMEOUT: String(TOOL_WAIT_MS),
+		// WHY: a request made again without streaming has no end of message, and no call runs before that.
+		CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK: "1",
+		CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK: "1",
+		CLAUDE_CODE_NO_MODEL_FALLBACK: "1",
+	};
+}
+
+// WHY: without the line break Claude Code runs a message that starts with a slash as one of its own commands.
+export function claudeConversationMessage(text: string): string {
+	return `${JSON.stringify({
+		type: "user",
+		message: { role: "user", content: [{ type: "text", text: `\n${text}` }] },
+	})}\n`;
+}
+
+function boxFiles(root: string) {
+	return {
+		home: join(root, "slot-home"),
+		settings: join(root, "settings.json"),
+		system: join(root, "system.md"),
+		mcpClient: join(root, "mcp-client"),
+		mcpConfig: join(root, "mcp-config.json"),
+		passwd: join(root, "passwd"),
+		group: join(root, "group"),
+	};
+}
+
+export function claudeConversationInvocation(options: {
+	readonly configuration: ClaudeBoxConfiguration;
+	readonly scratchRoot: string;
+	readonly relayPath: string;
+	readonly mcpSocketPath: string;
+	readonly loginFolder: string;
+	readonly model: CloudRuntimeClaudeModel;
+	readonly effort: CloudRuntimeClaudeEffort;
+	readonly extraCa?: string;
+}): string[] {
+	const c = options.configuration;
+	const f = boxFiles(options.scratchRoot);
+	const readOnly: [string, string][] = [
+		[options.relayPath, options.relayPath],
+		[options.mcpSocketPath, CLAUDE_BOX_PATHS.mcpSocket],
+		[c.binary, CLAUDE_BOX_PATHS.binary],
+		[c.entryPoint, `${CLAUDE_BOX_PATHS.entryPoint}${extname(c.entryPoint)}`],
+		[c.shellClient, `${CLAUDE_BOX_PATHS.shellPrefix}${extname(c.shellClient)}`],
+		[f.mcpClient, CLAUDE_BOX_PATHS.mcpClient],
+		[f.mcpConfig, CLAUDE_BOX_PATHS.mcpConfig],
+		[f.settings, CLAUDE_BOX_PATHS.settings],
+		[f.system, CLAUDE_BOX_PATHS.systemNote],
+		...(options.extraCa ? ([[options.extraCa, CLAUDE_BOX_PATHS.extraCa]] as [string, string][]) : []),
+	];
+	return [
+		...claudeBoxSystem(f.passwd, f.group),
+		...readOnly.flatMap(([from, to]) => ["--ro-bind", from, to]),
+		"--bind",
+		options.loginFolder,
+		CLAUDE_BOX_PATHS.config,
+		"--bind",
+		f.home,
+		CLAUDE_BOX_PATHS.home,
+		"--tmpfs",
+		"/tmp",
+		...Object.entries(claudeConversationEnvironment(Boolean(options.extraCa))).flatMap(([name, value]) => [
+			"--setenv",
+			name,
+			value,
+		]),
+		"--chdir",
+		CLAUDE_BOX_PATHS.home,
+		"--remount-ro",
+		"/",
+		"--",
+		c.node,
+		`${CLAUDE_BOX_PATHS.entryPoint}${extname(c.entryPoint)}`,
+		options.relayPath,
+		CLAUDE_BOX_PATHS.binary,
+		...claudeConversationArguments(options),
+	];
+}
+
+export interface ClaudeConversationBox {
+	readonly lines: AsyncIterable<string>;
+	readonly exited: Promise<void>;
+	readonly exitCode: () => number | string | null;
+	readonly overflowed: () => boolean;
+	say(text: string): Promise<void>;
+	close(): Promise<void>;
+}
+
+export interface ClaudeConversationBoxOptions {
+	readonly configuration?: ClaudeBoxConfiguration;
+	readonly scratchRoot: string;
+	readonly loginFolder: string;
+	readonly mcpSocketPath: string;
+	readonly system: string;
+	readonly model: CloudRuntimeClaudeModel;
+	readonly effort: CloudRuntimeClaudeEffort;
+	readonly attachReviewer?: (reviewer: CloudActionReviewer | undefined) => void;
+	readonly signal: AbortSignal;
+	readonly proof?: Pick<NonNullable<ClaudeCodeBoxOptions["proof"]>, "transport" | "extraCa" | "onReviewerFailure"> & {
+		readonly onStderr?: (text: string) => void;
+	};
+}
+
+export type LaunchClaudeConversationBox = (options: ClaudeConversationBoxOptions) => Promise<ClaudeConversationBox>;
+
+export const launchClaudeConversationBox: LaunchClaudeConversationBox = async (options) => {
+	const configuration = options.configuration ?? CLAUDE_BOX_CONFIGURATION;
+	if (process.platform !== "linux" || !process.getuid?.())
+		throw new Error("The Claude Code box needs unprivileged Linux");
+	options.signal.throwIfAborted();
+	for (const file of [
+		configuration.binary,
+		configuration.entryPoint,
+		configuration.shellClient,
+		configuration.bwrap,
+		configuration.node,
+		...(options.proof?.extraCa ? [options.proof.extraCa] : []),
+	])
+		await rootOwnedFile(file);
+	await checkClaudeCodePin(configuration.binary, options.signal);
+	return startClaudeConversationBox({ ...options, configuration }, spawn);
+};
+
+export async function startClaudeConversationBox(
+	options: ClaudeConversationBoxOptions & { readonly configuration: ClaudeBoxConfiguration },
+	spawnBox: typeof spawn,
+): Promise<ClaudeConversationBox> {
+	const { configuration, scratchRoot, loginFolder } = options;
+	if (!options.system || Buffer.byteLength(options.system) > CLAUDE_CONVERSATION_SYSTEM_MAX_BYTES)
+		throw new Error("Invalid Claude instructions");
+	if (!isAbsolute(loginFolder) || loginFolder.startsWith(`${scratchRoot}/`))
+		throw new Error("Invalid Claude login folder");
+	claudeConversationArguments(options);
+	await privateDirectory(scratchRoot);
+	await privateDirectory(loginFolder);
+	assertNativeSocketPath(join(scratchRoot, NATIVE_EGRESS_SOCKET_NAME), "The Claude Code box's");
+	assertNativeSocketPath(options.mcpSocketPath, "The Claude Code box's MCP");
+	const uid = process.getuid?.() ?? 0;
+	const gid = process.getgid?.() ?? uid;
+	const f = boxFiles(scratchRoot);
+	const cleanups: (() => Promise<void>)[] = [];
+	let child: ChildProcess | undefined;
+	let closing: Promise<void> | undefined;
+	const close = (): Promise<void> => {
+		closing ??= (async () => {
+			options.signal.removeEventListener("abort", stop);
+			for (const cleanup of cleanups.reverse()) await cleanup().catch(() => undefined);
+		})();
+		return closing;
+	};
+	const stop = (): void => void close();
+	options.signal.addEventListener("abort", stop, { once: true });
+	try {
+		await mkdir(f.home, { mode: 0o700 });
+		const files: [string, string, number][] = [
+			[f.settings, claudeConversationSettings(), 0o400],
+			[f.system, options.system, 0o400],
+			[f.passwd, `claude:x:${uid}:${gid}::${CLAUDE_BOX_PATHS.home}:/bin/bash\n`, 0o400],
+			[f.group, `claude:x:${gid}:\n`, 0o400],
+			[
+				f.mcpClient,
+				`#!/bin/sh\nexec ${configuration.node} ${CLAUDE_BOX_PATHS.shellPrefix}${extname(configuration.shellClient)} --mcp\n`,
+				0o500,
+			],
+			[
+				f.mcpConfig,
+				`${JSON.stringify({
+					mcpServers: {
+						[CLOUD_CLAUDE_MCP_SERVER_NAME]: { type: "stdio", command: CLAUDE_BOX_PATHS.mcpClient, args: [] },
+					},
+				})}\n`,
+				0o400,
+			],
+		];
+		for (const [path, text, mode] of files) await writeFile(path, text, { mode, flag: "wx" });
+		const relay = await startNativeCodexEgress({
+			root: scratchRoot,
+			signal: options.signal,
+			hosts: NATIVE_CLAUDE_CODE_EGRESS_HOSTS,
+			...(options.proof?.transport ? { transport: options.proof.transport } : {}),
+		});
+		cleanups.push(() => relay.close());
+		if (options.attachReviewer) {
+			const attach = options.attachReviewer;
+			const pool = new WarmClaudeReviewerPool({
+				configuration,
+				scratchRoot,
+				relayPath: relay.path,
+				login: { folder: loginFolder },
+				...(options.proof ? { proof: options.proof } : {}),
+				spawnBox,
+				maxRetries: REVIEWER_RETRIES,
+			});
+			const reviewer = new ClaudeCodeReviewer(
+				(input, reviewSignal) => pool.review(input, reviewSignal),
+				() => pool.close(),
+				CLAUDE_WARM_REVIEWER_CONCURRENCY,
+			);
+			attach(reviewer);
+			cleanups.push(async () => {
+				attach(undefined);
+				await reviewer.dispose();
+			});
+		}
+		options.signal.throwIfAborted();
+		const launched = spawnBox(
+			configuration.bwrap,
+			claudeConversationInvocation({
+				configuration,
+				scratchRoot,
+				relayPath: relay.path,
+				mcpSocketPath: options.mcpSocketPath,
+				loginFolder,
+				model: options.model,
+				effort: options.effort,
+				...(options.proof?.extraCa ? { extraCa: options.proof.extraCa } : {}),
+			}),
+			{
+				cwd: scratchRoot,
+				env: { PATH: "/usr/bin:/bin", LANG: "C.UTF-8" },
+				stdio: ["pipe", "pipe", "pipe"],
+				detached: true,
+			},
+		);
+		child = launched;
+		const exited = new Promise<void>((resolve) => {
+			launched.once("error", () => resolve());
+			launched.once("close", () => resolve());
+		});
+		cleanups.push(async () => {
+			killClaudeBoxChild(child);
+			await waitClaudeBoxExit(exited);
+		});
+		const stdin = launched.stdin as Writable;
+		stdin.on("error", () => undefined);
+		const stderr = launched.stderr as Readable;
+		stderr.setEncoding("utf8");
+		stderr.on("data", (text: string) => options.proof?.onStderr?.(text));
+		const stdout = launched.stdout as Readable;
+		stdout.setEncoding("utf8");
+		let overflowed = false;
+		return {
+			lines: claudeBoxStdoutLines(stdout as AsyncIterable<string>, undefined, () => {
+				overflowed = true;
+				void close();
+			}),
+			exited,
+			exitCode: () => launched.exitCode ?? launched.signalCode,
+			overflowed: () => overflowed,
+			say: (text) =>
+				new Promise<void>((resolve, reject) => {
+					if (stdin.destroyed || stdin.writableEnded) {
+						reject(new Error("Claude Code no longer listens"));
+						return;
+					}
+					stdin.write(claudeConversationMessage(text), (error) => (error ? reject(error) : resolve()));
+				}),
+			close,
+		};
+	} catch (error) {
+		await close();
+		throw error;
+	}
+}

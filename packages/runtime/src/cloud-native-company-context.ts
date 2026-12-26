@@ -1331,6 +1331,7 @@ export interface CloudNativeInstructionParts {
 	/** The company's vision is agreed (cloudVisionAgreed): the Co-Founder's founding work is done. */
 	visionAgreed?: boolean;
 	readonly surfaceFirst?: boolean;
+	readonly claudeRuns?: boolean;
 }
 
 /** Compile host-owned law into the native instruction surface, in the order of RUNTIME-AGENT-MEMORY-TREE.md §6.1: first
@@ -1354,7 +1355,7 @@ export function compileCloudNativeCompanyInstructions(
 			cloudOfferedTools(parts?.tools),
 			situation && context.agentKind === "cofounder" && !worker ? cloudCoFounderPlanningRun(situation) : undefined,
 		),
-		...(context.claude && !worker && cloudOfferedTools(parts?.tools)("manage_worker")
+		...(context.claude && !parts?.claudeRuns && !worker && cloudOfferedTools(parts?.tools)("manage_worker")
 			? [cloudClaudeChoiceInstructions(context.claude)]
 			: []),
 		...closingReminder(context, wake),

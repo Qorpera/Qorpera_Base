@@ -63,6 +63,7 @@ import {
 } from "@qorpera/runtime/cloud-thread-interactions";
 import { COMPACT_EFFORT, COMPACT_MODEL } from "@qorpera/runtime/memory-tree/compact";
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "vitest";
+import { FakeClaude, type FakeClaudeScript, fakeClaudeBox } from "./fixtures/fake-claude-code.ts";
 import { nativeCompanyContextFixture } from "./fixtures/native-company-context-fixture.ts";
 
 const subagentTools = ["subagent_spawn", "subagent_wait", "subagent_status", "subagent_cancel"];
@@ -3844,6 +3845,191 @@ describe("Gemini 4 Neon conversation runs", () => {
 			fetch: async () => Response.json(answer),
 		};
 	}
+
+	const CLAUDE_LOGIN_ID = "33333333-3333-4333-8333-333333333333";
+	async function claudeFixture(
+		script: FakeClaudeScript,
+		claudeWorker = true,
+		wiring: { home?: boolean } = {},
+		mode = "company-runtime",
+	) {
+		const boxes: FakeClaude[] = [];
+		const f = await fixture(mode, false, undefined, false, false, 15_000, false, wiring, {
+			...(claudeWorker
+				? {
+						claudeWorker: {
+							logins: {
+								origin: "https://vault.example",
+								runtimeToken: VAULT_TOKEN,
+								companyId: "22222222-2222-4222-8222-222222222222",
+								holder: () => "H".repeat(43),
+								fetch: async () => {
+									const envelope = Buffer.from('{"claudeAiOauth":{}}');
+									return Response.json({
+										schema: "qorpera.claude-login-files-for-run/v1",
+										state: "open",
+										claudeLoginId: CLAUDE_LOGIN_ID,
+										version: 1,
+										envelopeSha256: "a".repeat(64),
+										files: { ".credentials.json": envelope.toString("base64") },
+									});
+								},
+							},
+							launchConversation: async (options) => {
+								const claude = new FakeClaude(options);
+								boxes.push(claude);
+								return fakeClaudeBox(claude, script);
+							},
+						},
+					}
+				: {}),
+		});
+		const paid = { provider: "anthropic", nativeHarness: "claude-code", model: "claude-opus-5-5" } as const;
+		Object.assign(f.request.authority, paid);
+		Object.assign(f.binding, paid);
+		Object.assign(f.context.identity, paid);
+		Object.assign(f.authority.identity, paid);
+		f.context.claude = { model: "claude-opus-5-5", effort: "high" };
+		const original = f.pathCall.getMockImplementation()!;
+		f.pathCall.mockImplementation(async (method, args, signal) =>
+			method === "qorpera_record_claude_run_usage" || method === "qorpera_record_provider_usage_signal"
+				? { recorded: true }
+				: original(method, args, signal),
+		);
+		return { ...f, boxes };
+	}
+	const claudeFinal = { idempotencyKey: "claude-final-1", text: "Done.", phase: "final" };
+
+	it("runs a conversation turn a Claude login pays for on Claude Code, and never starts Codex", async () => {
+		const f = await claudeFixture(
+			async (claude) => {
+				await claude.init();
+				claude.emit({
+					type: "rate_limit_event",
+					rate_limit_info: {
+						status: "allowed",
+						unifiedWindows: { seven_day: { utilization: 0.12, resetsAt: 1 } },
+					},
+				});
+				await claude.answer("", [{ id: "toolu_1", name: "send_message", input: claudeFinal }]);
+				claude.result();
+			},
+			true,
+			{ home: true },
+		);
+		const result = await f.runtime.execute(f.request, f.identityRoot, new AbortController().signal);
+		expect(result.providerSessionId).toMatch(/^claude-code:2\.1\.325:/);
+		expect(result.delivery.messageCount).toBe(1);
+		const [claude] = f.boxes;
+		expect(claude?.options).toMatchObject({ model: "claude-opus-5-5", effort: "high" });
+		expect(claude?.options.system).not.toContain("# Claude for this conversation");
+		const offered = (claude?.offered ?? []).map((entry) => `${entry.name} ${entry.description}`).join(" ");
+		expect(offered).toContain("send_message");
+		for (const absent of ["make_picture", "narrate_app", "subagent"]) expect(offered).not.toContain(absent);
+		expect(rpcCalls(f, "qorpera_record_claude_run_usage")).toHaveLength(1);
+		expect(rpcCalls(f, "qorpera_company_home_available")).toHaveLength(0);
+		expect(rpcCalls(f, "qorpera_record_provider_usage_signal")).toHaveLength(0);
+		await expect(readFile(f.evidence, "utf8")).rejects.toThrow();
+	});
+
+	it("records a Claude plan's limit with its reset on the run's own login", async () => {
+		const resetsAt = Math.floor(Date.now() / 1000) + 3600;
+		const f = await claudeFixture(async (claude) => {
+			await claude.init();
+			claude.emit({ type: "rate_limit_event", rate_limit_info: { status: "rejected", resetsAt } });
+			claude.result({ is_error: true, api_error_status: 429 });
+		});
+		const error = await f.runtime
+			.execute(f.request, f.identityRoot, new AbortController().signal)
+			.catch((caught: unknown) => caught);
+		expect(nativeRuntimeFailureMetadata(error)).toMatchObject({ stage: "claude-engine", usageSignal: "usage_limit" });
+		expect(rpcCalls(f, "qorpera_record_provider_usage_signal").map(([, args]) => args)).toMatchObject([
+			{ p_signal_kind: "usage_limit", p_resets_at: new Date(resetsAt * 1000).toISOString() },
+		]);
+		await expect(readFile(f.evidence, "utf8")).rejects.toThrow();
+	});
+
+	it("refuses a turn a Claude login pays for on a host without Claude Code", async () => {
+		const without = await claudeFixture(async () => undefined, false);
+		const refused = await without.runtime
+			.execute(without.request, without.identityRoot, new AbortController().signal)
+			.catch((caught: unknown) => caught);
+		expect(nativeRuntimeFailureMetadata(refused)).toMatchObject({
+			stage: "claude-engine",
+			category: "authority_unavailable",
+		});
+		await expect(readFile(without.evidence, "utf8")).rejects.toThrow();
+	});
+
+	it.each([
+		["a coding session", "company-worker"],
+		["a light ask", "compact"],
+		["an Interface session", "compact"],
+	])("refuses %s on a Claude login, also where Claude Code runs", async (kind, mode) => {
+		const f = await claudeFixture(async () => undefined, true, {}, mode);
+		const sessionId = randomUUID();
+		const original = f.pathCall.getMockImplementation()!;
+		f.pathCall.mockImplementation(async (method, args, signal) => {
+			const answer = await original(method, args, signal);
+			if (method !== "qorpera_read_native_wake" || kind === "a light ask") return answer;
+			const wake = answer as { source: Record<string, unknown>; payload: Record<string, unknown> };
+			if (kind === "a coding session")
+				return {
+					...wake,
+					payload: {
+						...wake.payload,
+						species: "coding",
+						coding: {
+							harness: "codex",
+							repository: { host: "github.com", owner: "acme", name: "shop", baseBranch: "main" },
+							branch: `qorpera/coding/${wake.payload.workerId}`,
+							baseSha: null,
+							harnessSessionRef: null,
+							sequence: wake.payload.sequence,
+						},
+					},
+				};
+			const leaseToken = randomUUID();
+			return {
+				...wake,
+				source: {
+					kind: "surface-session",
+					id: sessionId,
+					occurrenceKey: `surface-session:${sessionId}:${leaseToken}`,
+				},
+				payload: {
+					schema: "qorpera.surface-session-wake/v1",
+					surfaceSessionId: sessionId,
+					surfaceId: randomUUID(),
+					profileId: f.context.identity.companyId,
+					surfaceSlug: "identity",
+					sourceKind: "folder",
+					originKind: "member",
+					memberInitiated: true,
+					leaseToken,
+				},
+			};
+		});
+		const refused = await f.runtime
+			.execute(f.request, f.identityRoot, new AbortController().signal)
+			.catch((caught: unknown) => caught);
+		expect(nativeRuntimeFailureMetadata(refused)).toMatchObject({
+			stage: "claude-engine",
+			category: "authority_unavailable",
+		});
+		expect(f.boxes).toHaveLength(0);
+		await expect(readFile(f.evidence, "utf8")).rejects.toThrow();
+	});
+
+	it("starts nothing when the run's pick is not the model its login pays for", async () => {
+		const other = await claudeFixture(async () => undefined);
+		other.context.claude = { model: "claude-fable-5-2", effort: "high" };
+		await expect(
+			other.runtime.execute(other.request, other.identityRoot, new AbortController().signal),
+		).rejects.toThrow("not the model its login pays for");
+		expect(other.boxes).toHaveLength(0);
+		await expect(readFile(other.evidence, "utf8")).rejects.toThrow();
+	});
 
 	it("refuses at CAP_REACHED, records the cap notice once, never records a Codex usage signal, and never starts Codex", async () => {
 		const f = await fixture(

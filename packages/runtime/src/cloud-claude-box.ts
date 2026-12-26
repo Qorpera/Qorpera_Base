@@ -6,7 +6,11 @@ import { extname, isAbsolute, join } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { withAbortScopes } from "./abort-scope.ts";
-import { CLOUD_ACTION_REVIEW_SPECIFICATION, type CloudActionReviewer } from "./cloud-action-review.ts";
+import {
+	CLOUD_ACTION_REVIEW_SPECIFICATION,
+	CloudActionReviewBusy,
+	type CloudActionReviewer,
+} from "./cloud-action-review.ts";
 import {
 	CLAUDE_FILE_UNACCOUNTED,
 	CLAUDE_FILE_UNREADABLE,
@@ -264,6 +268,8 @@ export function claudeBoxEnvironment(options: {
 	extraCa?: boolean;
 	mcp?: boolean;
 	tmpDir?: string;
+	ownContextOnly?: true;
+	maxRetries?: number;
 }): Record<string, string> {
 	if (options.tmpDir !== undefined) assertClaudeTmpDir(options.tmpDir);
 	return {
@@ -285,6 +291,16 @@ export function claudeBoxEnvironment(options: {
 		DISABLE_ERROR_REPORTING: "1",
 		...(options.mcp ? { ENABLE_TOOL_SEARCH: "false" } : {}),
 		...(options.tmpDir ? { CLAUDE_CODE_TMPDIR: options.tmpDir } : {}),
+		// WHY: Claude Code reads any file a message names after an @ into the model's context, even with no tools.
+		// It also adds an organisation's instructions and memory, which it fetches for the account.
+		...(options.ownContextOnly
+			? {
+					CLAUDE_CODE_DISABLE_ATTACHMENTS: "1",
+					CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1",
+					CLAUDE_CODE_DISABLE_ORG_MEMORY: "1",
+				}
+			: {}),
+		...(options.maxRetries !== undefined ? { CLAUDE_CODE_MAX_RETRIES: String(options.maxRetries) } : {}),
 		...(options.login === "token" ? { CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR: "3" } : {}),
 		...(options.extraCa ? { NODE_EXTRA_CA_CERTS: CLAUDE_BOX_PATHS.extraCa } : {}),
 	};
@@ -365,7 +381,7 @@ function resolveBoxFoldersAndCwd(
 	return { folders, cwd: targetCwd };
 }
 
-function claudeBoxSystem(passwd: string, group: string): string[] {
+export function claudeBoxSystem(passwd: string, group: string): string[] {
 	return [
 		"--unshare-user",
 		"--unshare-pid",
@@ -659,7 +675,17 @@ export function claudeWarmReviewerArguments(model: string): string[] {
 	];
 }
 
-function parseClaudeVerdictResult(result: { type?: unknown; is_error?: unknown; result?: unknown }): unknown {
+interface ClaudeVerdictResult {
+	type?: unknown;
+	is_error?: unknown;
+	result?: unknown;
+	api_error_status?: unknown;
+}
+
+function parseClaudeVerdictResult(result: ClaudeVerdictResult): unknown {
+	const status = result.api_error_status;
+	if (result.type === "result" && result.is_error === true && typeof status === "number")
+		if (status === 429 || status >= 500) throw new CloudActionReviewBusy();
 	if (result.type !== "result" || result.is_error !== false || typeof result.result !== "string")
 		throw new Error("The reviewer gave no verdict");
 	const text = result.result;
@@ -671,7 +697,7 @@ function parseClaudeVerdictResult(result: { type?: unknown; is_error?: unknown; 
 
 export function claudeReviewerVerdict(stdout: string): unknown {
 	const last = stdout.trim().split("\n").at(-1) ?? "";
-	return parseClaudeVerdictResult(JSON.parse(last) as { type?: unknown; is_error?: unknown; result?: unknown });
+	return parseClaudeVerdictResult(JSON.parse(last) as ClaudeVerdictResult);
 }
 
 function reviewerPaths(root: string) {
@@ -693,6 +719,7 @@ function reviewerInvocationArgs(
 		login: "token" | { folder: string };
 		extraCa?: string;
 		model: string;
+		maxRetries?: number;
 	},
 	claudeArgs: readonly string[],
 ): string[] {
@@ -726,7 +753,14 @@ function reviewerInvocationArgs(
 		"/tmp",
 	];
 	const login = options.login === "token" ? "token" : "folder";
-	for (const [name, value] of Object.entries(claudeBoxEnvironment({ login, extraCa: Boolean(options.extraCa) })))
+	for (const [name, value] of Object.entries(
+		claudeBoxEnvironment({
+			login,
+			extraCa: Boolean(options.extraCa),
+			ownContextOnly: true,
+			...(options.maxRetries !== undefined ? { maxRetries: options.maxRetries } : {}),
+		}),
+	))
 		args.push("--setenv", name, value);
 	args.push(
 		"--chdir",
@@ -750,6 +784,7 @@ export function claudeReviewerInvocation(options: {
 	login: "token" | { folder: string };
 	extraCa?: string;
 	model: string;
+	maxRetries?: number;
 }): string[] {
 	return reviewerInvocationArgs(options, claudeReviewerArguments(options.model));
 }
@@ -761,6 +796,7 @@ export function claudeWarmReviewerInvocation(options: {
 	login: "token" | { folder: string };
 	extraCa?: string;
 	model: string;
+	maxRetries?: number;
 }): string[] {
 	return reviewerInvocationArgs(options, claudeWarmReviewerArguments(options.model));
 }
@@ -845,6 +881,7 @@ interface ReviewerRunnerOptions {
 	login: ClaudeBoxLogin;
 	proof?: ClaudeCodeBoxOptions["proof"];
 	spawnBox: typeof spawn;
+	maxRetries?: number;
 }
 
 async function prepareReviewerRoot(root: string, instructions: string, token: string | undefined): Promise<void> {
@@ -874,7 +911,7 @@ async function prepareReviewerRoot(root: string, instructions: string, token: st
 	]);
 }
 
-function killReviewerChild(child: ChildProcess | undefined): void {
+export function killClaudeBoxChild(child: ChildProcess | undefined): void {
 	if (child?.pid === undefined || child.exitCode !== null || child.signalCode !== null) return;
 	try {
 		process.kill(-child.pid, "SIGKILL");
@@ -883,7 +920,7 @@ function killReviewerChild(child: ChildProcess | undefined): void {
 	}
 }
 
-async function waitReviewerExit(exited: Promise<void> | undefined): Promise<void> {
+export async function waitClaudeBoxExit(exited: Promise<void> | undefined): Promise<void> {
 	if (!exited) return;
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	await Promise.race([
@@ -961,8 +998,8 @@ export class WarmClaudeReviewer {
 		this.#session = undefined;
 		if (!session) return;
 		const closing = (async () => {
-			killReviewerChild(session.child);
-			await waitReviewerExit(session.exited);
+			killClaudeBoxChild(session.child);
+			await waitClaudeBoxExit(session.exited);
 			await session.relay?.close().catch(() => undefined);
 			await rm(session.root, { recursive: true, force: true }).catch(() => undefined);
 		})();
@@ -1001,6 +1038,7 @@ export class WarmClaudeReviewer {
 					login: token !== undefined ? "token" : { folder: (this.#options.login as { folder: string }).folder },
 					...(this.#options.proof?.extraCa ? { extraCa: this.#options.proof.extraCa } : {}),
 					model: input.model,
+					...(this.#options.maxRetries !== undefined ? { maxRetries: this.#options.maxRetries } : {}),
 				}),
 				{
 					cwd: root,
@@ -1041,7 +1079,7 @@ export class WarmClaudeReviewer {
 					undefined,
 					() => {
 						session.overflowed = true;
-						killReviewerChild(launched);
+						killClaudeBoxChild(launched);
 					},
 					REVIEW_OUTPUT_BYTES,
 				),
@@ -1055,8 +1093,8 @@ export class WarmClaudeReviewer {
 			};
 			return session;
 		} catch (error) {
-			killReviewerChild(child);
-			await waitReviewerExit(exited);
+			killClaudeBoxChild(child);
+			await waitClaudeBoxExit(exited);
 			await ownedRelay?.close().catch(() => undefined);
 			await rm(root, { recursive: true, force: true }).catch(() => undefined);
 			throw error;
@@ -1095,9 +1133,9 @@ export class WarmClaudeReviewer {
 				const line = next.value.trim();
 				if (!line) continue;
 				lastLine = line;
-				let parsed: { type?: unknown; is_error?: unknown; result?: unknown };
+				let parsed: ClaudeVerdictResult;
 				try {
-					parsed = JSON.parse(line) as { type?: unknown; is_error?: unknown; result?: unknown };
+					parsed = JSON.parse(line) as ClaudeVerdictResult;
 				} catch {
 					continue;
 				}
@@ -1125,7 +1163,7 @@ export class WarmClaudeReviewer {
 			throw new Error("The reviewer gave no verdict");
 		} catch (error) {
 			await this.#closeSession();
-			if (signal.aborted || this.#closed) throw error;
+			if (signal.aborted || this.#closed || error instanceof CloudActionReviewBusy) throw error;
 			// WHY: Fall back once to single-shot cold review when the warm stream exits early or a reused session fails.
 			if (!sawResult || wasReused) return await runClaudeReviewer(this.#options, input, signal);
 			console.error("The Claude Code warm reviewer gave no verdict");
@@ -1190,7 +1228,7 @@ async function runClaudeReviewer(
 	let ownedRelay: Awaited<ReturnType<typeof startNativeCodexEgress>> | undefined;
 	let child: ChildProcess | undefined;
 	let exited: Promise<void> | undefined;
-	const kill = (): void => killReviewerChild(child);
+	const kill = (): void => killClaudeBoxChild(child);
 	try {
 		await prepareReviewerRoot(root, input.instructions, token);
 		let relayPath = options.relayPath;
@@ -1213,6 +1251,7 @@ async function runClaudeReviewer(
 				login: token !== undefined ? "token" : { folder: (options.login as { folder: string }).folder },
 				...(options.proof?.extraCa ? { extraCa: options.proof.extraCa } : {}),
 				model: input.model,
+				...(options.maxRetries !== undefined ? { maxRetries: options.maxRetries } : {}),
 			}),
 			{
 				cwd: root,
@@ -1260,7 +1299,7 @@ async function runClaudeReviewer(
 	} finally {
 		signal.removeEventListener("abort", kill);
 		kill();
-		await waitReviewerExit(exited);
+		await waitClaudeBoxExit(exited);
 		await ownedRelay?.close().catch(() => undefined);
 		await rm(root, { recursive: true, force: true }).catch(() => undefined);
 	}
