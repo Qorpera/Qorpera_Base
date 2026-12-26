@@ -788,6 +788,26 @@ describe("a run on a member's ChatGPT plan (Sign in with ChatGPT)", () => {
 		expect(await disposeCloudCodexSpares(identityRoot)).toBe(1);
 	});
 
+	it.each([
+		["compact-rate-limit", "usage-limit"],
+		["compact-named-rate-limit", "rate-limit"],
+	])("stops a plan run's side call on %s as a %s", async (mode, reason) => {
+		const identityRoot = await planRoot();
+		const compactor = new MemoryCompactChannel();
+		let failure: unknown;
+		const { result } = run(mode, {
+			identityRoot,
+			compactor,
+			closing: async (signal) => {
+				const thread = await compactor.call("PRIVATE_COMPACT_SYSTEM", signal);
+				failure = await thread.send("PRIVATE_WINDOW_1", signal).catch((error: unknown) => error);
+			},
+		});
+		await expect(result).resolves.toMatchObject({ providerSessionId: "thread_fixture" });
+		expect(failure).toBeInstanceOf(MemoryCompactStop);
+		expect((failure as MemoryCompactStop).reason).toBe(reason);
+	});
+
 	it("takes a plan run's 429 for the plan's usage limit, which stops the work", async () => {
 		const identityRoot = await planRoot();
 		const error = await run("terminal-rate-error", { identityRoot }).result.catch((failure: unknown) => failure);
@@ -2142,6 +2162,7 @@ it("refuses the compactor any tool and answers its outputs as unavailable", asyn
 it.each([
 	["compact-usage-limit", "usage-limit", undefined],
 	["compact-rate-limit", "rate-limit", undefined],
+	["compact-named-rate-limit", "rate-limit", undefined],
 	["compact-outage", "outage", undefined],
 	["compact-failed", "Native compaction did not complete", { input: 300, cached: 50, output: 20 }],
 	["compact-large", "Native compaction reply too large", undefined],

@@ -1,7 +1,7 @@
 # Changelog
 
 ## [Unreleased]
-- A run that ChatGPT refused says that the ChatGPT subscription behind it may have ended (`ui/run-failure.ts`, `ui/danish/conversation.ts`), in English and Danish.
+- A run or coding session that ChatGPT refused says that the ChatGPT subscription behind it may have ended (`ui/run-failure.ts`, `ui/danish/conversation.ts`, `ui/danish/agents.ts`), in English and Danish.
 - Live now opens the public address inside Website. Preview starts from a private build of the connected repository and adds just the selected edits. If the site blocks embedding, a separate copy can show its last reported production deployment. Website also uses the site’s own favicon, shorter change titles and an animated panel. Earlier edits can be reviewed and undone at publish time.
 - The model menu and default model settings offer GPT-6.3 Astra first among GPT models. GPT-6.2 Sol remains selectable.
 - The website panel keeps agent changes in Layers. Try one version at a time alongside the layers already on. Modify asks for another pass on that version, and choosing it leaves the result staged. A leading @ mention in the conversation sends a teammate a note. Review already merged changes, undo them or ask a teammate to publish. Publish asks for confirmation, checks the selected revisions and sends them to Qorpera Edge, a GitHub pull request or the configured branch. Domain and hosting controls site access, connects existing sites and supports Cloudflare proxy verification with TXT. The Cloudflare connector can add DNS records through an agent session.

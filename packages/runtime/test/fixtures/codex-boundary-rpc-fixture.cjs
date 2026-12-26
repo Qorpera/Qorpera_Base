@@ -555,6 +555,8 @@ async function handle(message) {
 			compactCompleted("failed", { message: "PRIVATE_PROVIDER_ERROR" });
 		} else if (mode === "compact-rate-limit" || mode === "compact-outage") {
 			compactCompleted("failed", { message: "PRIVATE_PROVIDER_ERROR", codexErrorInfo: { httpConnectionFailed: { httpStatusCode: mode === "compact-rate-limit" ? 429 : 503 } } });
+		} else if (mode === "compact-named-rate-limit") {
+			compactCompleted("failed", { message: "PRIVATE_PROVIDER_ERROR", codexErrorInfo: "rateLimitExceeded" });
 		} else if (mode === "review-compact") {
 			compactReply("1");
 			compactReplied();
