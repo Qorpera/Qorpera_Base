@@ -619,6 +619,36 @@ describe("a scheduled agent on a Claude login", () => {
 			expect(surfaceClaude(f.store.state.automations[0]!)?.own).toBe(true);
 		});
 
+		it("shows the choice to a member who just took over an automation nobody owned", async () => {
+			const nobody = { ...free, ownerUserId: null };
+			const offerAutomation = vi.fn(async () => ({ ...free, ownerUserId: id(2) }));
+			const store = storeWith(
+				fakeClient({
+					listAutomations: vi.fn(async () => [nobody]),
+					offerAutomation,
+					setAutomationLogin: vi.fn(async () => ({ ...freeOn({}), ownerUserId: id(2) })),
+				}),
+				{ canRunAutomationOn: vi.fn(async () => true), userId: id(2) },
+			);
+			cleanups.push(() => store.dispose());
+			await store.load();
+			await settle();
+			const before = sheet(store, nobody);
+			await settle();
+			expect(choice(before.el).hidden).toBe(true);
+			document.body.replaceChildren();
+			expect(await store.offerAutomation(free.id, id(2))).toBe(true);
+			const taken = sheet(store, nobody);
+			await settle();
+			expect(choice(taken.el).textContent).toBe("Run on my Claude login");
+			choice(taken.el).querySelector("button")!.click();
+			await settle();
+			document.body.replaceChildren();
+			const again = sheet(store, nobody);
+			await settle();
+			expect(choice(again.el).textContent).toBe("Run on my ChatGPT login");
+		});
+
 		it("keeps the way back to ChatGPT, also when Claude is signed out", async () => {
 			const set = vi.fn(async () => free);
 			const f = await open(freeOn({ state: "ended" }), true, id(1), set);

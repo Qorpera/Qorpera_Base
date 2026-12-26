@@ -613,6 +613,33 @@ describe("work that waits for the member's Claude login", () => {
 			f.view.dispose();
 		}
 	});
+	it("says that the last run of a routine that is over did not happen, and asks for nothing", async () => {
+		const over = (claude: "ended" | "off"): MemberNotification => ({
+			...claudeNotice(claude),
+			subject: { schema: "claude-routine-waits", claude, title: "Morning brief", automation: false, over: true },
+		});
+		for (const [language, state, said] of [
+			["en", "ended", "The last run of Morning brief did not happen, because your Claude login is signed out."],
+			["en", "off", "The last run of Morning brief did not happen, because Claude can't run work here right now."],
+			[
+				"da",
+				"ended",
+				"Den sidste kørsel af Morning brief blev ikke til noget, fordi dit Claude-login er logget ud.",
+			],
+			[
+				"da",
+				"off",
+				"Den sidste kørsel af Morning brief blev ikke til noget, fordi Claude ikke kan arbejde her lige nu.",
+			],
+		] as const) {
+			setLanguagePreference(language);
+			const f = show(over(state));
+			await settle();
+			expect(f.view.el.querySelector("p")?.textContent).toBe(said);
+			expect(action("open-subscriptions")).toBeNull();
+			f.view.dispose();
+		}
+	});
 	it("offers no sign-in while Claude is switched off, and has Danish for each sentence", async () => {
 		const off = show(claudeNotice("off"));
 		await settle();

@@ -41,7 +41,7 @@ const AGENT_NOT_TOLD = phrase(
 );
 const AGENT_NOT_TOLD_START = AGENT_NOT_TOLD.slice(0, -"{text}".length);
 
-const resetTime = (claude: SurfaceClaude): string | undefined =>
+export const resetTime = (claude: Pick<SurfaceClaude, "resetsAt">): string | undefined =>
 	claude.resetsAt && Date.parse(claude.resetsAt) > Date.now() ? fmtTime(claude.resetsAt) : undefined;
 
 export function claudeCannotStart(): string {
