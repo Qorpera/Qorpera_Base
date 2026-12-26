@@ -246,8 +246,13 @@ export interface HostedStaffExecutionActivity {
 	updatedAt: string;
 }
 
+export const RUN_PROVIDERS = ["openai", "anthropic", "google"] as const;
+export type RunProvider = (typeof RUN_PROVIDERS)[number];
+
 export interface PausedRun {
 	until: string;
+	provider?: RunProvider;
+	own?: boolean;
 	/** The sponsor binding (the login) that pays: a member's own logins name theirs. */
 	sponsorBindingId: string;
 	/** The member the run was started for, whose login pays for it. */
@@ -259,6 +264,7 @@ export interface PausedRun {
 	movable: boolean;
 	rateLimited?: true;
 	signInRefused?: true;
+	needsSignIn?: true;
 }
 
 /** A worker's own run, for a member's Stop (qorpera_get_worker_run_control; gap 4b, 20260930002800). */
@@ -280,6 +286,10 @@ export interface HostedRunRecovery {
 	usageLimit?: boolean;
 	rateLimited?: boolean;
 	signInRefused?: boolean;
+	providerOutage?: boolean;
+	loginEnded?: boolean;
+	provider?: RunProvider;
+	own?: boolean;
 	/** A member's ChatGPT plan pays for the run (20260929993000); absent from an older cloud. */
 	paidByChatgptPlan?: boolean;
 	/** The member the run was started for, whose login pays for it. */

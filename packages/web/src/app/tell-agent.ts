@@ -5,7 +5,7 @@ import { t } from "../ui/preferences.ts";
 import type { CompanyController } from "./company.ts";
 import type { QuotedText } from "./quotes.ts";
 
-export type TellAccounts = Pick<WebNativeSubscription, "listConnections" | "selectSessionAccount">;
+export type TellAccounts = Pick<WebNativeSubscription, "listConnections" | "selectSessionAccount" | "sessionClaude">;
 
 export interface TellNote extends QuotedText {
 	readonly header?: string;
@@ -90,8 +90,20 @@ export async function chooseThreadAccount(
 	sessionId: string,
 ): Promise<void> {
 	const conversation = company.conversation(sessionId, false).get();
-	if (conversation.sending || conversation.retrySend || !accounts.selectSessionAccount) return;
+	if (conversation.sending || conversation.retrySend) return;
 	const signal = company.signal;
+	if (accounts.sessionClaude) {
+		try {
+			const claude = await accounts.sessionClaude(sessionId, signal);
+			const now = company.conversation(sessionId, false).get();
+			if (now.sending || now.retrySend) return;
+			company.setSessionClaude(sessionId, claude);
+			if (claude?.runs) return;
+		} catch {
+			/* WHY: The database picks Claude by itself; without this read a ChatGPT login is chosen as before. */
+		}
+	}
+	if (!accounts.selectSessionAccount) return;
 	try {
 		const connectionId = await accounts.selectSessionAccount(sessionId, signal);
 		if (!connectionId) return;

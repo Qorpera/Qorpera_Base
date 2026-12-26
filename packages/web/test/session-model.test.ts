@@ -62,6 +62,30 @@ describe("conversation model transport", () => {
 		expect(f.current).toHaveBeenCalledWith(session.sessionId);
 	});
 
+	it("reads who answers and pays on Claude, and leaves it out where the cloud says nothing", async () => {
+		const f = setup();
+		expect(await f.control.read(session.sessionId)).not.toHaveProperty("claude");
+		f.fetch.mockResolvedValueOnce(
+			Response.json({ ...model, claude: { runs: true, state: "ready", email: null, resetsAt: null } }),
+		);
+		expect((await f.control.read(session.sessionId)).claude).toEqual({ runs: true, state: "ready" });
+		const claude = { runs: true, state: "used_up", email: "me@example.com", resetsAt: "2099-01-01T00:00:00+00:00" };
+		f.fetch.mockResolvedValueOnce(Response.json({ ...model, claude }));
+		expect((await f.control.read(session.sessionId)).claude).toEqual(claude);
+		f.fetch.mockResolvedValueOnce(Response.json({ ...model, claude: { runs: "yes", state: "ready" } }));
+		await expect(f.control.read(session.sessionId)).rejects.toThrow("Invalid conversation model response.");
+	});
+
+	it("keeps the cloud's code when Claude may not be picked, and its words out of the message", async () => {
+		const f = setup();
+		f.fetch.mockResolvedValueOnce(Response.json({ code: "QRC02", message: "server words" }, { status: 403 }));
+		await expect(f.control.set(session.sessionId, { modelId: "claude-opus-5-5" }, 0)).rejects.toMatchObject({
+			code: "QRC02",
+			status: 403,
+			message: "You do not have permission to select this conversation's model.",
+		});
+	});
+
 	it("saves only an effort, leaving the conversation's model to the cloud", async () => {
 		const f = setup();
 		f.fetch.mockResolvedValueOnce(

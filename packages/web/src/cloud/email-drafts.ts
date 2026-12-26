@@ -2,6 +2,7 @@ import { isRecord } from "@qorpera/contracts";
 import { withAbortScopes } from "./abort-scope.ts";
 import { type Cloud, CloudRpcError } from "./client.ts";
 import { UUID_PATTERN } from "./parse.ts";
+import { CLAUDE_PAYER, type PayerChoice, payerArgs } from "./payer.ts";
 
 export type EmailDraftAction = "save" | "send" | "discard";
 export interface EmailDraftContent {
@@ -44,7 +45,7 @@ interface PendingAction {
 	capability: string;
 	action: EmailDraftAction;
 	content: EmailDraftContent;
-	sponsor?: { sponsorBindingId: string; sponsorVersion: number };
+	sponsor?: PayerChoice;
 }
 
 function draftRecord(value: unknown): Record<string, unknown> {
@@ -144,12 +145,13 @@ export class EmailDraftClient {
 				!["save", "send", "discard"].includes(String(input.action))
 			)
 				return undefined;
-			const sponsor = draftRecord(input.sponsor);
+			const sponsor = input.sponsor === CLAUDE_PAYER ? {} : draftRecord(input.sponsor);
 			return {
 				clientActionId: input.clientActionId,
 				capability: input.capability,
 				action: input.action as EmailDraftAction,
 				content: content(input.content),
+				...(input.sponsor === CLAUDE_PAYER ? { sponsor: CLAUDE_PAYER } : {}),
 				...(typeof sponsor.sponsorBindingId === "string" &&
 				UUID_PATTERN.test(sponsor.sponsorBindingId) &&
 				Number.isSafeInteger(sponsor.sponsorVersion)
@@ -241,18 +243,13 @@ export class EmailDraftClient {
 						p_action: pending.action,
 						p_content: pending.content,
 						p_capability_sha256: hash,
-						...(pending.sponsor
-							? {
-									p_sponsor_binding_id: pending.sponsor.sponsorBindingId,
-									p_sponsor_version: pending.sponsor.sponsorVersion,
-								}
-							: {}),
+						...payerArgs(pending.sponsor),
 					},
 					this.#signal,
 				),
 			);
 		} catch (error) {
-			if (error instanceof CloudRpcError && (error.denied || ["22023", "P0002"].includes(error.code ?? "")))
+			if (error instanceof CloudRpcError && (error.denied || ["22023", "P0002", "QRC04"].includes(error.code ?? "")))
 				this.#remember(key);
 			throw error;
 		}

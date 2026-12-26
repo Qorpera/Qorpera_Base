@@ -1,0 +1,695 @@
+// @vitest-environment jsdom
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { CompanyController } from "../src/app/company.ts";
+import { OpenQuestions } from "../src/app/open-questions.ts";
+import { createConversationStarter } from "../src/app/start-conversation.ts";
+import { tellAgent } from "../src/app/tell-agent.ts";
+import { ConversationView } from "../src/app/views/conversation.ts";
+import { CloudRpcError, claudeRefusal, translateCloudErrors } from "../src/cloud/client.ts";
+import type { WebClaudeLogin, WebNativeSubscription } from "../src/cloud/native-subscription.ts";
+import { asOpenCards } from "../src/cloud/open-decisions.ts";
+import { parseRunRecovery, parseStaffExecutionActivity } from "../src/cloud/parse.ts";
+import { CLAUDE_PAYER, type SessionClaude } from "../src/cloud/payer.ts";
+import type { SessionInputWriter } from "../src/cloud/session-input.ts";
+import type { SessionModel, SessionModelSelection } from "../src/cloud/session-model.ts";
+import type { HostedRunRecovery, HostedSession, HostedStaffExecutionActivity } from "../src/cloud/types.ts";
+import { fmtTime } from "../src/ui/dom.ts";
+import { setLanguagePreference, t } from "../src/ui/preferences.ts";
+import { fixture, id, profileA, session, settle, staff, team, timestamp, userA, userB } from "./fixtures.ts";
+import { folderFake } from "./folder-fake.ts";
+
+const cleanups: (() => void)[] = [];
+afterEach(() => {
+	for (const cleanup of cleanups.splice(0).reverse()) cleanup();
+	document.body.replaceChildren();
+	setLanguagePreference("system");
+	translateCloudErrors((source) => source);
+	vi.restoreAllMocks();
+	vi.useRealTimers();
+});
+
+const READY: SessionClaude = { runs: true, state: "ready", email: "me@example.com" };
+const RESET = "2099-01-01T00:00:00.000Z";
+const REFUSAL =
+	"Claude can't answer you here right now. Sign in to Claude in Settings → AI subscriptions, or choose another model for this conversation.";
+const CONNECT = "Connect a model account in Settings → AI subscriptions to send messages.";
+const refused = (rpc = "qorpera_post_company_room_message") =>
+	new CloudRpcError(rpc, { code: "QRC04", message: "Words of the server" }, 409);
+const thread: HostedSession = {
+	...session,
+	staffAgentId: staff.id,
+	executionScope: { roomId: id(130), agentThread: true },
+};
+
+function chatgpt(options: { usedUp?: boolean; refused?: boolean } = {}) {
+	return {
+		computeIdentity: {
+			computeIdentityId: id(80),
+			ownershipKind: "member" as const,
+			ownerUserId: userA.id,
+			displayName: "My compute",
+			templateKey: "member",
+			templateVersion: "1",
+			capabilities: ["agent_turn"],
+			policy: {},
+			status: "active" as const,
+			createdAt: timestamp,
+			updatedAt: timestamp,
+		},
+		connections: [
+			{
+				connectionId: id(90),
+				clientConnectionId: id(190),
+				connectionVersion: 1,
+				provider: "openai",
+				nativeHarness: "codex-cli" as const,
+				authorizationState: "active" as const,
+				maxNativeConcurrency: 1,
+				billingSource: "subscription",
+				consentVersion: "1",
+				consentedAt: timestamp,
+				connectionStatus: "active" as const,
+				sponsorBindingId: id(100),
+				sponsorVersion: 1,
+				providerAccountEmail: "gpt@example.com",
+				...(options.usedUp ? { usageLimitResetAt: RESET } : {}),
+				...(options.refused ? { loginStatus: "needs_sign_in" as const } : {}),
+				policy: {
+					implementationStatus: "supported" as const,
+					enablementStatus: "enabled" as const,
+					policyVersion: 1,
+				},
+			},
+		],
+	};
+}
+const NO_CHATGPT = { connections: [] };
+
+function claudeLogin(n: number, more: Partial<WebClaudeLogin> = {}): WebClaudeLogin {
+	return {
+		loginId: id(n),
+		clientConnectionId: id(n + 100),
+		createdAt: timestamp,
+		providerAccountEmail: `claude${n}@example.com`,
+		...more,
+	};
+}
+
+async function open(
+	options: {
+		claude?: SessionClaude;
+		connections?: ReturnType<typeof chatgpt> | typeof NO_CHATGPT;
+		logins?: WebClaudeLogin[];
+		write?: SessionInputWriter;
+	} = {},
+) {
+	const f = fixture();
+	const state = { claude: options.claude, logins: options.logins ?? [], modelId: "claude-opus-5-5", version: 0 };
+	const write = vi.fn<SessionInputWriter>(options.write ?? (async () => ({ inputId: id(120) })));
+	const company = new CompanyController(f.api, profileA, userA.id, write);
+	const load = vi.spyOn(company, "loadConversation").mockResolvedValue();
+	vi.spyOn(company, "refreshActivity").mockResolvedValue();
+	company.store.set({ team, staff: [staff], sessions: [thread], loading: false });
+	const model = (): SessionModel => ({
+		sessionId: session.sessionId,
+		modelId: state.modelId,
+		reasoningEffort: "high",
+		models: ["gpt-6.3-astra", "claude-opus-5-5"],
+		...(state.claude ? { claude: state.claude } : {}),
+		version: state.version,
+	});
+	const read = vi.fn(async () => model());
+	const set = vi.fn(async (_session: string, selection: SessionModelSelection): Promise<SessionModel> => {
+		state.modelId = selection.modelId ?? state.modelId;
+		state.version += 1;
+		const { claude: _, ...value } = model();
+		return value;
+	});
+	const native = {
+		onboardingAvailable: false,
+		beginProviderLogin: vi.fn(),
+		listConnections: vi.fn(async () => structuredClone(options.connections ?? NO_CHATGPT)),
+		selectSessionAccount: vi.fn(async () => (options.connections ?? NO_CHATGPT).connections[0]?.connectionId),
+		listClaudeLogins: vi.fn(async () => ({ signInOpen: true, logins: structuredClone(state.logins) })),
+		useClaude: vi.fn(async (loginId: string) => {
+			state.logins = state.logins.map((login) => ({ ...login, inUse: login.loginId === loginId }));
+		}),
+		requestSessionTurn: vi.fn(),
+		createMemberSponsor: vi.fn(),
+		revokeConnection: vi.fn(),
+	} as unknown as WebNativeSubscription;
+	const view = new ConversationView(company, session.sessionId, {
+		nativeSubscription: native,
+		sessionModel: { read, set },
+		sendMessage: (sessionId, text, signal) => company.sendPrompt(sessionId, text, signal),
+	});
+	document.body.append(view.el);
+	cleanups.push(() => {
+		view.dispose();
+		company.stop();
+	});
+	await settle();
+	await settle();
+	return {
+		...f,
+		company,
+		native,
+		read,
+		set,
+		write,
+		view,
+		state,
+		load,
+		conversation: company.conversation(session.sessionId),
+	};
+}
+type Opened = Awaited<ReturnType<typeof open>>;
+
+const sendButton = (f: Opened) => f.view.el.querySelector<HTMLButtonElement>('[aria-label="Send message"]')!;
+async function type(f: Opened, text: string): Promise<void> {
+	const input = f.view.el.querySelector("textarea")!;
+	input.value = text;
+	input.dispatchEvent(new Event("input"));
+	await settle();
+}
+async function look(): Promise<void> {
+	window.dispatchEvent(new Event("focus"));
+	await settle();
+	await settle();
+}
+const loginRow = (f: Opened) =>
+	[...f.view.el.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find((item) =>
+		item.getAttribute("aria-label")?.startsWith("Login"),
+	);
+const loginPage = (f: Opened) => f.view.el.querySelector<HTMLElement>(".composer-logins")!;
+const listedLogins = (f: Opened) =>
+	[...loginPage(f).querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')].map((item) => [
+		item.textContent,
+		item.getAttribute("aria-checked"),
+	]);
+
+describe("a conversation on Claude", () => {
+	it("sends with no ChatGPT login at all, and names no login to the cloud", async () => {
+		const f = await open({ claude: READY });
+		expect(f.view.el.textContent).not.toContain(CONNECT);
+		await type(f, "Hello");
+		expect(sendButton(f).disabled).toBe(false);
+		sendButton(f).click();
+		await settle();
+		expect(f.write).toHaveBeenCalledOnce();
+		expect(f.write.mock.calls[0]![5]).toBe(CLAUDE_PAYER);
+	});
+
+	it.each([
+		["used up", { usedUp: true }],
+		["refused", { refused: true }],
+	])("is neither blocked nor labelled by a ChatGPT login that is %s", async (_name, login) => {
+		const f = await open({ claude: READY, connections: chatgpt(login) });
+		await type(f, "Hello");
+		expect(sendButton(f).disabled).toBe(false);
+		expect(f.view.el.querySelector(".session-execution")!.textContent).toBe("");
+		sendButton(f).click();
+		await settle();
+		expect(f.write.mock.calls[0]![5]).toBe(CLAUDE_PAYER);
+	});
+
+	it("goes on when the ChatGPT accounts cannot be read", async () => {
+		const f = await open({ claude: READY });
+		vi.mocked(f.native.listConnections).mockRejectedValue(new Error("offline"));
+		await look();
+		await type(f, "Hello");
+		expect(sendButton(f).disabled).toBe(false);
+		expect(f.view.el.textContent).not.toContain("Model accounts are unavailable");
+	});
+
+	it("takes a message while Claude is used up, and says when it goes on", async () => {
+		const f = await open({ claude: { ...READY, state: "used_up", resetsAt: RESET } });
+		await type(f, "Hello");
+		expect(sendButton(f).disabled).toBe(false);
+		const line = f.view.el.querySelector(".session-execution")!.textContent;
+		expect(line).toContain(`Claude is out of usage until ${fmtTime(RESET)}`);
+		expect(line).toContain("A message you send now goes on when it resets.");
+	});
+
+	it("says to sign in when Claude cannot pay, never falls back to ChatGPT, and opens once it can", async () => {
+		const f = await open({ claude: { ...READY, state: "sign_in" }, connections: chatgpt() });
+		await type(f, "Hello");
+		expect(sendButton(f).disabled).toBe(true);
+		expect(f.view.el.querySelector(".session-execution")!.textContent).toBe(
+			"Claude no longer accepts the sign-in for me@example.com. Sign in again in Settings → AI subscriptions, or choose another model for this conversation.",
+		);
+		f.state.claude = { runs: true, state: "none" };
+		await look();
+		expect(sendButton(f).disabled).toBe(true);
+		expect(f.view.el.querySelector(".session-execution")!.textContent).toBe(REFUSAL);
+		f.state.claude = READY;
+		await look();
+		expect(sendButton(f).disabled).toBe(false);
+	});
+
+	it("goes back to the ChatGPT login once the member picks GPT", async () => {
+		const f = await open({ claude: READY, connections: chatgpt() });
+		f.state.claude = { runs: false, state: "ready" };
+		f.view.el.querySelector<HTMLButtonElement>(".composer-model-provider")!.click();
+		await settle();
+		await settle();
+		expect(f.set).toHaveBeenCalledOnce();
+		await type(f, "Hello");
+		sendButton(f).click();
+		await settle();
+		expect(f.write.mock.calls[0]![5]).toMatchObject({ sponsorBindingId: id(100) });
+	});
+});
+
+describe("a conversation the cloud says nothing of Claude about", () => {
+	it("still asks for a ChatGPT login, reads the model once, and sends on that login when there is one", async () => {
+		const without = await open();
+		await type(without, "Hello");
+		expect(sendButton(without).disabled).toBe(true);
+		expect(without.view.el.textContent).toContain(CONNECT);
+		await look();
+		expect(without.read).toHaveBeenCalledOnce();
+		await expect(without.company.answerInteraction(session.sessionId, id(60), "answered")).rejects.toThrow(
+			"Select an active model account, then try again.",
+		);
+		const withLogin = await open({ connections: chatgpt() });
+		await type(withLogin, "Hello");
+		sendButton(withLogin).click();
+		await settle();
+		expect(withLogin.write.mock.calls[0]![5]).toMatchObject({ sponsorBindingId: id(100), sponsorVersion: 1 });
+		expect(loginRow(withLogin)!.hidden).toBe(true);
+	});
+
+	it("still asks for a ChatGPT login where GPT answers", async () => {
+		const f = await open({ claude: { runs: false, state: "ready" } });
+		await type(f, "Hello");
+		expect(sendButton(f).disabled).toBe(true);
+		expect(f.view.el.textContent).toContain(CONNECT);
+	});
+});
+
+describe("the cloud's refusal of Claude", () => {
+	it("keeps the draft and the images, waits for no retry, reloads, and leaves the model open to choose", async () => {
+		const f = await open({ claude: READY });
+		const image = new File(["bytes"], "image.png", { type: "image/png" });
+		f.conversation.set({ attachments: [image] });
+		f.write.mockRejectedValueOnce(refused());
+		await type(f, "Keep this");
+		f.load.mockClear();
+		f.state.claude = { runs: true, state: "none" };
+		sendButton(f).click();
+		await settle();
+		await settle();
+		const state = f.conversation.get();
+		expect(state).toMatchObject({ draft: "Keep this", attachments: [image], sending: false, sendError: REFUSAL });
+		expect(state.retrySend).toBeUndefined();
+		expect(state.optimistic).toEqual([]);
+		expect(f.load).toHaveBeenCalledWith(session.sessionId);
+		expect(f.view.el.textContent!.split(REFUSAL)).toHaveLength(2);
+		expect(f.view.el.textContent).not.toContain("Words of the server");
+		const model = [...f.view.el.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find((item) =>
+			item.getAttribute("aria-label")?.startsWith("Model:"),
+		)!;
+		expect(model.disabled).toBe(false);
+		f.state.claude = READY;
+		await look();
+		expect(f.conversation.get().sendError).toBeUndefined();
+	});
+
+	it("drops the retry of an uncertain message once the cloud refuses it", async () => {
+		const f = await open({ claude: READY });
+		f.write.mockRejectedValueOnce(new Error("Lost reply")).mockRejectedValueOnce(refused());
+		expect(await f.company.sendPrompt(session.sessionId, "Again")).toBe(false);
+		expect(f.conversation.get().retrySend?.executionSponsor).toBe(CLAUDE_PAYER);
+		expect(await f.company.sendPrompt(session.sessionId, "Again")).toBe(false);
+		expect(f.conversation.get()).toMatchObject({ draft: "Again", sendError: REFUSAL });
+		expect(f.conversation.get().retrySend).toBeUndefined();
+	});
+
+	it("reads the same in Danish", () => {
+		translateCloudErrors(t);
+		setLanguagePreference("da");
+		expect(claudeRefusal()).toBe(
+			"Claude kan ikke svare dig her lige nu. Log ind på Claude under Indstillinger → AI-abonnementer, eller vælg en anden model til denne samtale.",
+		);
+	});
+
+	it("is told on a retry, a card, an approval and an email draft, with nothing left waiting", async () => {
+		const f = await open({ claude: READY });
+		const run: HostedStaffExecutionActivity = {
+			runId: id(70),
+			staffAgentId: staff.id,
+			sourceKind: "room_delivery",
+			jobStatus: "failed",
+			activity: "needs_attention",
+			updatedAt: timestamp,
+		};
+		f.company.store.set({ activity: [run] });
+		const retry = vi.spyOn(f.api, "retryRoomDelivery").mockRejectedValue(refused("qorpera_retry_room_delivery"));
+		await f.company.retryFailedRun(run.runId, session.sessionId);
+		expect(retry).toHaveBeenCalledExactlyOnceWith(run.runId, CLAUDE_PAYER);
+		expect(f.company.store.get().runRetries?.[run.runId]).toEqual({ pending: false, error: REFUSAL });
+
+		const answer = vi.spyOn(f.api, "answerInteraction").mockRejectedValue(refused("qorpera_answer_interaction"));
+		await expect(f.company.answerInteraction(session.sessionId, id(60), "answered")).rejects.toMatchObject({
+			code: "QRC04",
+			message: REFUSAL,
+		});
+		expect(answer.mock.calls[0]![5]).toBe(CLAUDE_PAYER);
+		expect(f.conversation.get().interactionError).toBe(REFUSAL);
+		expect(f.conversation.get().interactionAnswers).toBeUndefined();
+
+		f.conversation.set({ interactionError: undefined });
+		const review = vi.spyOn(f.api, "answerActionReview").mockRejectedValue(refused("qorpera_answer_action_review"));
+		await expect(f.company.answerActionReview(session.sessionId, id(61), "allow_once")).rejects.toThrow(REFUSAL);
+		expect(review.mock.calls[0]![4]).toBe(CLAUDE_PAYER);
+		expect(f.conversation.get().interactionError).toBe(REFUSAL);
+
+		vi.mocked(f.cloud.rpc).mockRejectedValue(refused("qorpera_prepare_email_draft_action"));
+		const content = { to: ["a@example.com"], cc: [], subject: "Hi", body: "Hello" };
+		await expect(f.company.actEmailDraft(session.sessionId, id(62), "send", content)).rejects.toThrow(REFUSAL);
+		expect(vi.mocked(f.cloud.rpc).mock.calls.at(-1)![1]).toMatchObject({
+			p_sponsor_binding_id: null,
+			p_sponsor_version: null,
+		});
+		await expect(f.company.actEmailDraft(session.sessionId, id(62), "discard", content)).rejects.toThrow(REFUSAL);
+	});
+
+	it("comes before a secret is saved when Claude is known not to pay", async () => {
+		const f = await open({ claude: { runs: true, state: "none" } });
+		const secrets = vi.spyOn(f.api, "listSecretConnections");
+		const request = { surface: "secret", title: "Key", payload: { name: "KEY", connectorId: "vault" } } as never;
+		await expect(f.company.provideSecret(session.sessionId, id(63), request, "made-up")).rejects.toThrow();
+		expect(secrets).not.toHaveBeenCalled();
+		expect(f.conversation.get().interactionError).toBe(REFUSAL);
+	});
+});
+
+describe("nulls to the cloud for a Claude payer", () => {
+	it("goes with a retry, a card answer and an approval", async () => {
+		const f = fixture();
+		const rpc = vi.mocked(f.cloud.rpc);
+		rpc.mockRejectedValue(new Error("stop"));
+		await expect(f.api.retryRoomDelivery(id(1), CLAUDE_PAYER)).rejects.toThrow();
+		await expect(f.api.answerInteraction(id(1), id(2), id(3), "answered", {}, CLAUDE_PAYER)).rejects.toThrow();
+		await expect(f.api.answerActionReview(id(1), id(2), "deny", undefined, CLAUDE_PAYER)).rejects.toThrow();
+		expect(rpc.mock.calls).toHaveLength(3);
+		for (const [, args] of rpc.mock.calls)
+			expect(args).toMatchObject({ p_sponsor_binding_id: null, p_sponsor_version: null });
+	});
+});
+
+describe("the Login menu on Claude", () => {
+	it("shows the one Claude login and says the choice covers all new Claude work", async () => {
+		const f = await open({ claude: READY, connections: chatgpt(), logins: [claudeLogin(70, { inUse: true })] });
+		expect(loginRow(f)!.hidden).toBe(false);
+		expect(loginRow(f)!.getAttribute("aria-label")).toBe("Login: claude70@example.com");
+		expect(listedLogins(f)).toEqual([["claude70@example.com", "true"]]);
+		expect(loginPage(f).textContent).toContain(
+			"Pays for all your new Claude work, in every conversation and company.",
+		);
+	});
+
+	it("switches between two Claude logins, and leaves out one that needs a new sign-in", async () => {
+		const f = await open({
+			claude: READY,
+			logins: [claudeLogin(70, { inUse: true }), claudeLogin(71), claudeLogin(72, { needsSignIn: true })],
+		});
+		expect(listedLogins(f)).toEqual([
+			["claude70@example.com", "true"],
+			["claude71@example.com", "false"],
+		]);
+		loginPage(f).querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')[1]!.click();
+		await settle();
+		expect(f.native.useClaude).toHaveBeenCalledExactlyOnceWith(id(71), expect.any(AbortSignal));
+		expect(listedLogins(f)).toEqual([
+			["claude70@example.com", "false"],
+			["claude71@example.com", "true"],
+		]);
+	});
+});
+
+describe("the model menu", () => {
+	const provider = (f: Opened) => f.view.el.querySelector<HTMLButtonElement>(".composer-model-provider")!;
+
+	it("says Claude answers, and that everyone who writes there needs Claude", async () => {
+		const f = await open({ claude: READY });
+		expect(provider(f).title).toContain("Claude answers here, on your Claude plan.");
+		expect(f.view.el.querySelector(".composer-model-scope")!.textContent).toBe(
+			"With Claude picked, everyone who writes here needs their own Claude login.",
+		);
+	});
+
+	it("says why Claude cannot be picked, and stays open for another choice", async () => {
+		const f = await open({ claude: { runs: false, state: "none" }, connections: chatgpt() });
+		f.state.modelId = "gpt-6.3-astra";
+		f.state.version = 1;
+		await look();
+		f.set.mockRejectedValueOnce(new CloudRpcError("qorpera_set_session_model", { code: "QRC02", message: "x" }, 403));
+		provider(f).click();
+		await settle();
+		expect(f.view.el.querySelector(".composer-model-status")!.textContent).toBe(
+			"Claude is not available to you here. Sign in to Claude in Settings → AI subscriptions.",
+		);
+		expect(provider(f).disabled).toBe(false);
+		await type(f, "Hello");
+		expect(sendButton(f).disabled).toBe(false);
+	});
+});
+
+describe("notes, questions and new conversations with only a Claude login", () => {
+	function member(write = vi.fn<SessionInputWriter>(async () => ({ inputId: id(120) }))) {
+		const f = fixture();
+		const company = new CompanyController(f.api, profileA, userA.id, write);
+		vi.spyOn(company, "loadConversation").mockResolvedValue();
+		vi.spyOn(company, "refreshActivity").mockResolvedValue();
+		vi.spyOn(company, "openStaffConversation").mockResolvedValue(session.sessionId);
+		company.store.set({ team, staff: [staff], sessions: [thread], loading: false });
+		cleanups.push(() => company.stop());
+		const accounts = {
+			listConnections: vi.fn(async () => NO_CHATGPT),
+			selectSessionAccount: vi.fn(async (): Promise<string | undefined> => undefined),
+			sessionClaude: vi.fn(async (): Promise<SessionClaude | undefined> => READY),
+		};
+		return { ...f, company, write, accounts };
+	}
+
+	it("sends a note to an agent on Claude", async () => {
+		const f = member();
+		expect(await tellAgent(f.company, f.accounts, staff.id, { text: "A note", quotes: [] })).toMatchObject({
+			sent: true,
+		});
+		expect(f.write.mock.calls[0]![5]).toBe(CLAUDE_PAYER);
+		expect(f.accounts.selectSessionAccount).not.toHaveBeenCalled();
+	});
+
+	it("answers a question from a conversation on Claude, and only votes in one where GPT answers", async () => {
+		const f = member();
+		const question = {
+			interactionId: id(60),
+			sessionId: session.sessionId,
+			staffAgentId: staff.id,
+			createdAt: timestamp,
+			request: { surface: "question", title: "Which?", payload: { options: [{ label: "A" }] } },
+		} as never;
+		vi.spyOn(f.company, "listCompanyOpenDecisions").mockResolvedValue([
+			{ ...asOpenCards([question])[0]!, votes: [] },
+		]);
+		const answer = vi.spyOn(f.api, "answerInteraction").mockResolvedValue({ inputId: id(121), position: 1 });
+		const questions = new OpenQuestions(f.company, f.accounts);
+		cleanups.push(() => questions.dispose());
+		await questions.refresh();
+		await settle();
+		expect(questions.canAnswer(session.sessionId)).toBe(true);
+		await questions.answer(question, "answered", { values: ["A"] });
+		expect(answer.mock.calls[0]![5]).toBe(CLAUDE_PAYER);
+
+		const gpt = member();
+		gpt.accounts.sessionClaude.mockResolvedValue({ runs: false, state: "ready" });
+		vi.spyOn(gpt.company, "listCompanyOpenDecisions").mockResolvedValue([
+			{ ...asOpenCards([question])[0]!, votes: [] },
+		]);
+		const others = new OpenQuestions(gpt.company, gpt.accounts);
+		cleanups.push(() => others.dispose());
+		await others.refresh();
+		await settle();
+		expect(others.canAnswer(session.sessionId)).toBe(false);
+	});
+
+	function starter(f: ReturnType<typeof member>, conversationDefault = "claude-opus-5-5") {
+		const fake = folderFake();
+		return {
+			fake,
+			start: createConversationStarter({
+				company: f.company,
+				native: f.accounts,
+				conversationDefault: async () => conversationDefault,
+				folder: () => fake.folder,
+				current: () => {},
+				send: (sessionId, text, signal) => f.company.sendPrompt(sessionId, text, signal),
+			}),
+		};
+	}
+
+	it("starts a conversation with an agent whose thread is on Claude", async () => {
+		const f = member();
+		const { start } = starter(f, "gpt-6.3-astra");
+		expect(await start([staff.id], "Hello", new AbortController().signal)).toBe(session.sessionId);
+		expect(f.write.mock.calls[0]![5]).toBe(CLAUDE_PAYER);
+	});
+
+	it("starts a group chat when Claude is the member's default, and refuses one before anything is made otherwise", async () => {
+		const f = member();
+		const other = { ...staff, id: id(20), displayName: "Other agent" };
+		f.company.store.set({ staff: [staff, other] });
+		const { fake, start } = starter(f);
+		vi.spyOn(f.company, "refreshSessions").mockImplementation(async () => {
+			const roomId = fake.stateFolders().groups[0]!.roomId;
+			f.company.store.set({ sessions: [{ ...session, executionScope: { roomId } }] });
+		});
+		await start([staff.id, other.id], "Hello", new AbortController().signal);
+		expect(f.write.mock.calls[0]![5]).toBe(CLAUDE_PAYER);
+
+		const gpt = member();
+		gpt.company.store.set({ staff: [staff, other] });
+		const refusedStart = starter(gpt, "gpt-6.3-astra");
+		await expect(refusedStart.start([staff.id, other.id], "Hello", new AbortController().signal)).rejects.toThrow(
+			CONNECT,
+		);
+		expect(refusedStart.fake.stateFolders().groups).toEqual([]);
+	});
+
+	it("still refuses a conversation where GPT answers", async () => {
+		const f = member();
+		f.accounts.sessionClaude.mockResolvedValue({ runs: false, state: "ready" });
+		const { start } = starter(f);
+		await expect(start([staff.id], "Hello", new AbortController().signal)).rejects.toThrow(CONNECT);
+		expect(f.write).not.toHaveBeenCalled();
+	});
+});
+
+describe("the card of a run Claude paid for", () => {
+	const run: HostedStaffExecutionActivity = {
+		runId: id(70),
+		staffAgentId: staff.id,
+		sourceKind: "session_turn",
+		jobStatus: "failed",
+		activity: "needs_attention",
+		updatedAt: timestamp,
+	};
+	const recovery = (more: Partial<HostedRunRecovery> = {}): HostedRunRecovery => ({
+		runId: run.runId,
+		sourceKind: run.sourceKind,
+		jobStatus: "failed",
+		provider: "anthropic",
+		own: true,
+		requestedByUserId: userA.id,
+		unsettledOperations: 0,
+		...more,
+	});
+	const card = (f: Opened) => f.view.el.querySelector<HTMLElement>(".run-failure")!;
+
+	it("offers its owner Try again after the login was signed out, and no one else", async () => {
+		const f = await open({ claude: READY });
+		const ended = { lastError: "Execution provider connection was revoked" };
+		f.company.store.set({ activity: [run], recoveries: { [run.runId]: recovery(ended) } });
+		await settle();
+		expect(card(f).textContent).toContain("The Claude login that paid for this work is no longer signed in");
+		expect(card(f).querySelector('[data-action="retry-run"]')).not.toBeNull();
+		f.company.store.set({
+			recoveries: { [run.runId]: recovery({ ...ended, own: false, requestedByUserId: userB.id }) },
+		});
+		await settle();
+		expect(card(f).textContent).toContain("The member whose login it was can sign in again");
+		expect(card(f).querySelector('[data-action="retry-run"]')).toBeNull();
+	});
+
+	it("waits on its own login: no other login is offered and no other member is named", async () => {
+		const f = await open({ claude: READY, connections: chatgpt() });
+		f.company.store.set({
+			activity: [
+				{
+					...run,
+					jobStatus: "queued",
+					activity: "waiting",
+					paused: {
+						until: RESET,
+						sponsorBindingId: id(200),
+						requestedByUserId: userB.id,
+						paidByChatgptPlan: false,
+						paidWhileAway: false,
+						movable: false,
+						provider: "anthropic",
+						own: false,
+					},
+				},
+			],
+		});
+		await settle();
+		expect(card(f).textContent).toContain(
+			`The work waits and goes on by itself when the limit resets (${fmtTime(RESET)}).`,
+		);
+		expect(card(f).textContent).not.toContain("can continue it now");
+		expect(card(f).querySelector('[data-action="continue-run"]')).toBeNull();
+	});
+
+	it("tells the owner to sign in with the same account while work waits for a sign-in", async () => {
+		const f = await open({ claude: { ...READY, state: "sign_in" } });
+		f.company.store.set({
+			activity: [
+				{
+					...run,
+					jobStatus: "queued",
+					activity: "waiting",
+					paused: {
+						until: RESET,
+						sponsorBindingId: id(200),
+						requestedByUserId: userA.id,
+						paidByChatgptPlan: false,
+						paidWhileAway: false,
+						movable: false,
+						signInRefused: true,
+						needsSignIn: true,
+						provider: "anthropic",
+						own: true,
+					},
+				},
+			],
+		});
+		await settle();
+		expect(card(f).textContent).toContain("Sign in again with the same account in Settings → AI subscriptions");
+	});
+
+	it("is read with the provider and whose login it was, and without them from an older cloud", () => {
+		const read = (more: Record<string, unknown>) =>
+			parseRunRecovery({
+				run: { run_id: id(70), source_kind: "session_turn" },
+				job: { status: "failed" },
+				...more,
+			});
+		expect(read({ provider: "anthropic", own: true, provider_outage: true, claude_login_ended: true })).toMatchObject(
+			{ provider: "anthropic", own: true, providerOutage: true, loginEnded: true },
+		);
+		expect(read({})).not.toHaveProperty("provider");
+		expect(read({})).not.toHaveProperty("own");
+		const activity = {
+			run_id: id(70),
+			staff_agent_id: staff.id,
+			source_kind: "session_turn",
+			job_status: "queued",
+			activity: "waiting",
+			updated_at: timestamp,
+			paused_until: RESET,
+			sponsor_binding_id: id(200),
+			paid_by_chatgpt_plan: false,
+			paid_while_away: false,
+			movable: false,
+		};
+		expect(
+			parseStaffExecutionActivity([{ ...activity, provider: "anthropic", own: false }])[0]!.paused,
+		).toMatchObject({
+			provider: "anthropic",
+			own: false,
+		});
+	});
+});

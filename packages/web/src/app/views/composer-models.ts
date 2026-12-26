@@ -1,4 +1,6 @@
 import { withAbortScopes } from "../../cloud/abort-scope.ts";
+import { CloudRpcError } from "../../cloud/client.ts";
+import { sameSessionClaude } from "../../cloud/payer.ts";
 import {
 	DEFAULT_GPT_MODEL,
 	MODELS_BEFORE_LIST,
@@ -82,6 +84,7 @@ interface ModelRenderSnapshot {
 	readonly sliding: number | undefined;
 	readonly listOpen: boolean;
 	readonly error: string;
+	readonly refused: string;
 	readonly locale: string;
 }
 
@@ -115,6 +118,9 @@ export class ComposerModels {
 	#sliding: number | undefined;
 	#settle: ReturnType<typeof setTimeout> | undefined;
 	#error = "";
+	#refused = "";
+	#claudeKnown = false;
+	#rechecking = false;
 	#started = false;
 	#locked = true;
 	#group = false;
@@ -255,6 +261,37 @@ export class ComposerModels {
 		return this.#pending !== undefined || this.#sliding !== undefined;
 	}
 
+	get reading(): boolean {
+		return this.#started && this.#observed === undefined && !this.#error;
+	}
+
+	recheck(): void {
+		if (this.#claudeKnown && !this.#rechecking) void this.#recheck();
+	}
+
+	async #recheck(): Promise<void> {
+		const before = this.#observed;
+		if (!this.#client || !before || this.#request || this.pending || this.#error || !this.#canRead()) return;
+		this.#rechecking = true;
+		try {
+			const value = await this.#client.read(this.#sessionId, this.#signal);
+			if (this.#signal.aborted || this.#request || this.pending || this.#observed !== before) return;
+			if (value.version === before.version && sameSessionClaude(value.claude, before.claude)) return;
+			this.#observe(value);
+			this.#notify();
+		} catch {
+			/* WHY: The last answer stays until the next check; the database still decides on every send. */
+		} finally {
+			this.#rechecking = false;
+		}
+	}
+
+	#observe(value: SessionModel): void {
+		this.#observed = value;
+		if (value.claude) this.#claudeKnown = true;
+		if (this.#claudeKnown) this.#company.setSessionClaude(this.#sessionId, value.claude);
+	}
+
 	update(available: boolean, locked: boolean, group = false): void {
 		if (this.#signal.aborted) return;
 		this.#locked = locked;
@@ -289,13 +326,14 @@ export class ComposerModels {
 		const request = new AbortController();
 		this.#request = request;
 		this.#error = "";
+		this.#refused = "";
 		this.#listOpen = false;
 		this.#notify();
 		await withAbortScopes([request.signal, this.#signal], async (signal) => {
 			try {
 				const value = await this.#client!.read(this.#sessionId, signal);
 				signal.throwIfAborted();
-				this.#observed = value;
+				this.#observe(value);
 				this.#pending = undefined;
 			} catch {
 				if (!signal.aborted) this.#error = t("The model is unavailable. Refresh to try again.");
@@ -470,18 +508,29 @@ export class ComposerModels {
 		this.#request = request;
 		this.#pending = selection;
 		this.#pressed = pressed;
+		this.#refused = "";
 		if (selection.modelId !== undefined) this.#listOpen = false;
 		this.#notify();
 		const observedVersion = this.#observed.version;
+		const forClaude = modelProvider(selection.modelId ?? this.#observed.modelId) === "anthropic";
 		await withAbortScopes([request.signal, this.#signal], async (signal) => {
 			try {
 				const value = await this.#client!.set(this.#sessionId, selection, observedVersion, signal);
 				signal.throwIfAborted();
-				this.#observed = value;
+				if (this.#claudeKnown && !value.claude) {
+					const read = await this.#client!.read(this.#sessionId, signal);
+					signal.throwIfAborted();
+					this.#observe(read);
+				} else this.#observe(value);
 				this.#pending = undefined;
-			} catch {
-				if (!signal.aborted)
-					this.#error = t("The change could not be confirmed. Refresh the model before sending.");
+			} catch (error) {
+				if (signal.aborted) return;
+				if (this.#claudeKnown && forClaude && error instanceof CloudRpcError && error.code === "QRC02") {
+					this.#pending = undefined;
+					this.#refused = t(
+						"Claude is not available to you here. Sign in to Claude in Settings → AI subscriptions.",
+					);
+				} else this.#error = t("The change could not be confirmed. Refresh the model before sending.");
 			} finally {
 				if (this.#request === request) {
 					this.#request = undefined;
@@ -526,6 +575,7 @@ export class ComposerModels {
 			prev.sliding === this.#sliding &&
 			prev.listOpen === this.#listOpen &&
 			prev.error === this.#error &&
+			prev.refused === this.#refused &&
 			prev.locale === locale
 		)
 			return;
@@ -580,7 +630,11 @@ export class ComposerModels {
 		this.#provider.setAttribute("aria-label", switchTo);
 		this.#provider.title =
 			provided === "anthropic"
-				? `${switchTo}. ${t("GPT answers light messages. Claude Code does the work, on your Claude plan.")}`
+				? `${switchTo}. ${
+						this.#observed?.claude?.runs
+							? t("Claude answers here, on your Claude plan.")
+							: t("GPT answers light messages. Claude Code does the work, on your Claude plan.")
+					}`
 				: provided === "google"
 					? `${switchTo}. ${t("Gemini 4 Neon answers this conversation using your Gemini API key.")}`
 					: switchTo;
@@ -631,12 +685,20 @@ export class ComposerModels {
 			provided === "google" && this.#observed?.geminiCapReached
 				? t("Your monthly Gemini spend cap was reached. Raise it in Settings or switch models.")
 				: "";
-		const scope = [this.#group ? t("Every agent in this group chat. Applies from your next message.") : "", capNote]
+		const claudeNote =
+			this.#observed?.claude && accepted.has("claude-opus-5-5")
+				? t("With Claude picked, everyone who writes here needs their own Claude login.")
+				: "";
+		const scope = [
+			this.#group ? t("Every agent in this group chat. Applies from your next message.") : "",
+			claudeNote,
+			capNote,
+		]
 			.filter(Boolean)
 			.join(" ");
 		if (this.#scope.textContent !== scope) this.#scope.textContent = scope;
 		this.#status.textContent =
-			this.#error || (requesting ? (this.#pending ? t("Saving model…") : t("Loading model…")) : "");
+			this.#error || this.#refused || (requesting ? (this.#pending ? t("Saving model…") : t("Loading model…")) : "");
 		this.#refresh.hidden = !this.#error;
 		this.#refresh.disabled = this.button.disabled || requesting;
 		this.#lastRender = {
@@ -649,6 +711,7 @@ export class ComposerModels {
 			sliding: this.#sliding,
 			listOpen: this.#listOpen,
 			error: this.#error,
+			refused: this.#refused,
 			locale,
 		};
 		if (focused instanceof HTMLElement && focused !== this.el && this.#unusable(focused)) {

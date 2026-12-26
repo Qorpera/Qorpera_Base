@@ -66,6 +66,7 @@ import { quietScroll } from "../../ui/quiet-scroll.ts";
 import { ReceivedAttachments } from "../../ui/received-attachments.ts";
 import {
 	classifyRunFailure,
+	claudeLoginEnded,
 	manageUsageLink,
 	planUsageLimitReason,
 	runFailureCard,
@@ -698,6 +699,7 @@ export class ConversationView {
 					actions.nativeSubscription,
 					() => this.update(),
 					AbortSignal.any([this.#lifetime.signal, company.signal]),
+					actions.sessionModel ? () => this.#models : undefined,
 				)
 			: undefined;
 		this.#composer = h("textarea", {
@@ -4588,7 +4590,12 @@ export class ConversationView {
 			recovery?.usageLimit === true &&
 			recovery.paidByChatgptPlan === true &&
 			recovery.requestedByUserId === this.#company.userId.toLowerCase();
-		const payer = recovery ? this.#execution?.payer(recovery.sponsorBindingId) : undefined;
+		const paidByClaude = recovery?.provider === "anthropic";
+		const payer = paidByClaude
+			? { own: recovery.own === true, provider: recovery.provider }
+			: recovery
+				? this.#execution?.payer(recovery.sponsorBindingId)
+				: undefined;
 		const usageLimit =
 			recovery !== undefined &&
 			!proposalId &&
@@ -4601,6 +4608,8 @@ export class ConversationView {
 			usageLimit &&
 			payer?.own === true &&
 			recovery?.paidByChatgptPlan !== true &&
+			!paidByClaude &&
+			this.#execution?.onClaude !== true &&
 			canWrite &&
 			this.#actions.sendMessage &&
 			runId
@@ -4613,10 +4622,12 @@ export class ConversationView {
 			usageLimit &&
 			payer?.own !== true &&
 			recovery?.paidByChatgptPlan !== true &&
+			!paidByClaude &&
 			payerId &&
 			payerId !== this.#company.userId.toLowerCase()
 				? company.team?.members.find((member) => member.userId.toLowerCase() === payerId)?.displayName
 				: undefined;
+		const loginEnded = recovery !== undefined && paidByClaude && claudeLoginEnded(recovery);
 		const reason = proposalId
 			? t("Its changes wait for your decision.")
 			: ownPlanLimit
@@ -4635,6 +4646,10 @@ export class ConversationView {
 							(recovery.sourceKind === "session_turn" || recovery.sourceKind === "room_delivery") &&
 								recovery.requestedByUserId === this.#company.userId.toLowerCase(),
 							recovery.signInRefused,
+							{
+								...(recovery.providerOutage ? { outage: true } : {}),
+								...(loginEnded ? { loginEnded: true } : {}),
+							},
 						)
 					: undefined;
 		const continuing = this.#continuing?.runId === runId ? this.#continuing?.connectionId : undefined;
@@ -4654,6 +4669,7 @@ export class ConversationView {
 				recovery.usageLimit,
 				recovery.rateLimited,
 				recovery.signInRefused,
+				paidByClaude && (recovery.providerOutage === true || loginEnded),
 			);
 		const key = JSON.stringify([
 			runId,
@@ -4771,13 +4787,21 @@ export class ConversationView {
 	#renderWaitingRun(session: HostedSession | undefined, runId: string, paused: PausedRun): void {
 		const company = this.#company.store.get();
 		const agentName = this.#company.staffById(session?.staffAgentId ?? "")?.displayName ?? t("The agent");
-		const payer = this.#execution?.payer(paused.sponsorBindingId);
+		const paidByClaude = paused.provider === "anthropic";
+		const payer = paidByClaude
+			? { own: paused.own === true, provider: paused.provider }
+			: this.#execution?.payer(paused.sponsorBindingId);
 		const canWrite = company.team?.capabilities.write === true && !company.accessLost && session?.status === "open";
 		// Only where the cloud can make the move (qorpera_move_paused_run): never a routine's run or one that no longer
 		// resumes, never onto or off a ChatGPT plan, and only onto a login that may work while its member is away when the
 		// paying one may.
 		const logins =
-			payer?.own === true && paused.movable && !paused.rateLimited && !paused.paidByChatgptPlan && canWrite
+			payer?.own === true &&
+			paused.movable &&
+			!paidByClaude &&
+			!paused.rateLimited &&
+			!paused.paidByChatgptPlan &&
+			canWrite
 				? (this.#execution?.continueLogins(
 						paused.sponsorBindingId,
 						(connection) =>
@@ -4786,7 +4810,11 @@ export class ConversationView {
 				: [];
 		const payerId = paused.requestedByUserId?.toLowerCase();
 		const payerName =
-			payer?.own !== true && !paused.paidByChatgptPlan && payerId && payerId !== this.#company.userId.toLowerCase()
+			payer?.own !== true &&
+			!paused.paidByChatgptPlan &&
+			!paidByClaude &&
+			payerId &&
+			payerId !== this.#company.userId.toLowerCase()
 				? company.team?.members.find((member) => member.userId.toLowerCase() === payerId)?.displayName
 				: undefined;
 		const title = t("{name} is waiting to go on", { name: agentName });
@@ -4799,6 +4827,7 @@ export class ConversationView {
 			},
 			paused.rateLimited,
 			paused.signInRefused,
+			paused.needsSignIn,
 		);
 		const moving = this.#continuing?.runId === runId ? this.#continuing.connectionId : undefined;
 		const note = this.#continueNote?.runId === runId ? this.#continueNote.text : undefined;

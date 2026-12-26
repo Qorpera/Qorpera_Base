@@ -785,7 +785,7 @@ export class DecisionDock {
 	#paintVotes(current: OpenDecision): void {
 		const votes = current.votes ?? [];
 		const others = current.othersAnswer === true || this.#picksOwn(current);
-		const hasLogin = this.#host.questions.store.get().hasLogin === true;
+		const hasLogin = this.#host.questions.canAnswer(current.sessionId) === true;
 		const key = JSON.stringify([current.interactionId, votes, others, hasLogin, presentationLocale()]);
 		if (key === this.#votesKey) return;
 		this.#votesKey = key;
@@ -844,7 +844,7 @@ export class DecisionDock {
 			questionInput(current.request) === undefined &&
 			questionOptions(current.request).length > 0 &&
 			current.votes !== undefined &&
-			this.#host.questions.store.get().hasLogin === false &&
+			this.#host.questions.canAnswer(current.sessionId) === false &&
 			this.#host.questions.mayVote()
 		);
 	}

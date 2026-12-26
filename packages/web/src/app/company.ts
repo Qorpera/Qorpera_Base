@@ -4,7 +4,7 @@ import type { MemberPhoneSettings, PhoneCallControlAction, PhoneCallRecord } fro
 import { withAbortScopes } from "../cloud/abort-scope.ts";
 import type { CloudApi } from "../cloud/api.ts";
 import type { AppTreeNode, MemberAppLayout, MemberAppLayoutRead } from "../cloud/app-groups.ts";
-import { CloudRpcError, connectionLost, describeError } from "../cloud/client.ts";
+import { CloudRpcError, claudeRefusal, connectionLost, describeError } from "../cloud/client.ts";
 import { createWebCodingEnvironment } from "../cloud/coding-environment.ts";
 import {
 	type CodingSession,
@@ -36,6 +36,14 @@ import type { OpenQuestion } from "../cloud/open-questions.ts";
 import { buildCompanyHierarchy, type CompanyHierarchy, type HostedCompanyOrganization } from "../cloud/organization.ts";
 import type { PageCursor } from "../cloud/pagination.ts";
 import { UUID_PATTERN } from "../cloud/parse.ts";
+import {
+	CLAUDE_PAYER,
+	claudeCanPay,
+	claudeRefused,
+	type PayerChoice,
+	type SessionClaude,
+	sameSessionClaude,
+} from "../cloud/payer.ts";
 import type {
 	PhoneCallContextResolutionResult,
 	PhoneCallControlResult,
@@ -57,6 +65,7 @@ import {
 	type RoomMessageTarget,
 	type SessionExecutionSponsor,
 	type SessionInputWriter,
+	type SessionPayer,
 	selectSessionExecutionSponsor,
 } from "../cloud/session-input.ts";
 import { applySidebarRequest, type CompanySidebar, containerOrder, type SidebarRequest } from "../cloud/sidebar.ts";
@@ -171,6 +180,7 @@ function sidebarRefusal(error: unknown, request: SidebarRequest): string {
 }
 
 function retryRefusal(error: unknown): string {
+	if (claudeRefused(error)) return describeError(error);
 	const message = error instanceof Error ? error.message : "";
 	if (/author of the post/i.test(message)) return t("Only the person who wrote the message can try it again.");
 	if (/sponsor|model account/i.test(message)) return t("Select an active model account, then try again.");
@@ -185,7 +195,26 @@ export function needsModelAccount(error: unknown): boolean {
 	return /sponsor|model account/i.test(error instanceof Error ? error.message : "");
 }
 
+export function sessionPayer(
+	conversation: Pick<ConversationState, "claude" | "executionSponsor">,
+): SessionPayer | undefined {
+	return conversation.claude?.runs ? CLAUDE_PAYER : conversation.executionSponsor;
+}
+
+function payerChoice(payer: SessionPayer): PayerChoice {
+	return payer === CLAUDE_PAYER
+		? payer
+		: { sponsorBindingId: payer.sponsorBindingId, sponsorVersion: payer.sponsorVersion };
+}
+
+function claudeRefusedAnswer(error: unknown): unknown {
+	return claudeRefused(error) && error instanceof CloudRpcError
+		? new CloudRpcError(error.rpc, { code: error.code, message: claudeRefusal() }, error.status)
+		: error;
+}
+
 function answerRefusal(error: unknown): string {
+	if (claudeRefused(error)) return describeError(error);
 	const message = error instanceof Error ? error.message : "";
 	if (needsModelAccount(error)) return t("Select an active model account, then try again.");
 	if (/paused/i.test(message)) return t("Agents are paused for a moment while Qorpera updates. Try again shortly.");
@@ -436,13 +465,14 @@ export interface ConversationState {
 	draftEpoch?: number;
 	attachments?: File[];
 	executionSponsor?: SessionExecutionSponsor;
+	claude?: SessionClaude;
 	retrySend?: {
 		clientInputId: string;
 		clientRequestId: string;
 		text: string;
 		quotes?: readonly MessageQuote[];
 		files: File[];
-		executionSponsor: SessionExecutionSponsor;
+		executionSponsor: SessionPayer;
 		roomTarget?: RoomMessageTarget;
 	};
 	codingSessions?: CodingSession[];
@@ -1103,6 +1133,7 @@ export class CompanyController {
 				attachments: [],
 				retrySend: undefined,
 				executionSponsor: undefined,
+				claude: undefined,
 			}));
 		clearInterval(this.#iconWatch);
 		this.#realtime?.stop();
@@ -1701,7 +1732,7 @@ export class CompanyController {
 	}
 
 	appIconReader?: (app: string) => Promise<CompanyAppIcon[]>;
-	appIconAccounts?: Pick<WebNativeSubscription, "listConnections" | "selectSessionAccount">;
+	appIconAccounts?: Pick<WebNativeSubscription, "listConnections" | "selectSessionAccount" | "sessionClaude">;
 	readonly #iconReads = new Map<string, Promise<void>>();
 	readonly #iconReadRetryAt = new Map<string, number>();
 	#iconWatch?: ReturnType<typeof setInterval>;
@@ -2414,7 +2445,10 @@ export class CompanyController {
 		if (failed.activity.jobStatus === "cancelled") return false;
 		if ((recovery?.unsettledOperations ?? 0) > 0 || recovery?.durableOutcome) return false;
 		if (failed.activity.sourceKind === "session_turn")
-			return recovery?.paidByChatgptPlan !== true || recovery.requestedByUserId === this.#userId.toLowerCase();
+			return (
+				(recovery?.paidByChatgptPlan !== true && recovery?.provider !== "anthropic") ||
+				recovery.requestedByUserId === this.#userId.toLowerCase()
+			);
 		return failed.activity.sourceKind === "room_delivery" && !state.roomRetryUnavailable;
 	}
 
@@ -2432,12 +2466,12 @@ export class CompanyController {
 		try {
 			if (failed.sourceKind === "session_turn") await this.#api.retryFailedRun(runId);
 			else {
-				const sponsor = this.conversation(sessionId, false).get().executionSponsor;
-				if (!sponsor) {
+				const payer = sessionPayer(this.conversation(sessionId, false).get());
+				if (!payer) {
 					mark({ pending: false, error: t("Select an active model account, then try again.") });
 					return;
 				}
-				await this.#api.retryRoomDelivery(runId, sponsor.sponsorBindingId, sponsor.sponsorVersion);
+				await this.#api.retryRoomDelivery(runId, payer);
 			}
 			mark(undefined);
 		} catch (error) {
@@ -2446,6 +2480,7 @@ export class CompanyController {
 				mark({ pending: false, error: t("Trying again is not available yet. Send the message again instead.") });
 				this.store.set({ roomRetryUnavailable: true });
 			} else mark({ pending: false, error: retryRefusal(error) });
+			if (claudeRefused(error)) void this.loadConversation(sessionId);
 		} finally {
 			this.#recheckRecovery(runId);
 			await this.refreshActivity();
@@ -3246,6 +3281,14 @@ export class CompanyController {
 		this.conversation(sessionId, false).set({ executionSponsor, sendError: undefined });
 	}
 
+	setSessionClaude(sessionId: string, claude: SessionClaude | undefined): void {
+		const store = this.conversation(sessionId, false);
+		const state = store.get();
+		if (this.#stopped || sameSessionClaude(state.claude, claude)) return;
+		const settled = !state.retrySend && (!claude?.runs || claudeCanPay(claude));
+		store.set({ claude, ...(settled ? { sendError: undefined } : {}) });
+	}
+
 	discardSendRetry(sessionId: string): void {
 		this.assertCanSend(sessionId);
 		const store = this.conversation(sessionId, false);
@@ -3339,7 +3382,12 @@ export class CompanyController {
 		const result = await this.#notifyEmailDraft(
 			sessionId,
 			interactionId,
-			await this.#emailDraftClient.act(sessionId, interactionId, action, content, this.#answerSponsor(sessionId)),
+			await this.#emailDraftClient
+				.act(sessionId, interactionId, action, content, this.#answerPayer(sessionId))
+				.catch((error: unknown) => {
+					throw claudeRefusedAnswer(error);
+				}),
+			true,
 		);
 		if (!this.#stopped && (result.status === "sent" || result.status === "discarded")) {
 			void this.loadConversation(sessionId);
@@ -3349,7 +3397,12 @@ export class CompanyController {
 		return result;
 	}
 
-	async #notifyEmailDraft(sessionId: string, interactionId: string, state: EmailDraftState): Promise<EmailDraftState> {
+	async #notifyEmailDraft(
+		sessionId: string,
+		interactionId: string,
+		state: EmailDraftState,
+		acted = false,
+	): Promise<EmailDraftState> {
 		if (!state.notificationPending || !state.actionId || (state.status !== "sent" && state.status !== "discarded"))
 			return state;
 		try {
@@ -3360,13 +3413,15 @@ export class CompanyController {
 				interactionId,
 				state.status,
 				{},
-				this.#answerSponsor(sessionId),
+				this.#answerPayer(sessionId),
 			);
 			void this.loadConversation(sessionId);
 			void this.refreshActivity();
 			this.#watchWork(20_000);
 			return { ...state, notificationPending: false };
-		} catch {
+		} catch (error) {
+			if (acted && claudeRefused(error))
+				this.conversation(sessionId).set({ interactionError: describeError(error) });
 			return state;
 		}
 	}
@@ -3401,8 +3456,8 @@ export class CompanyController {
 				interactionAnswers: Object.keys(rest).length ? rest : undefined,
 				interactionError: answerRefusal(error),
 			});
-			if (options.reloadOnError) void this.loadConversation(sessionId);
-			throw error;
+			if (options.reloadOnError || claudeRefused(error)) void this.loadConversation(sessionId);
+			throw claudeRefusedAnswer(error);
 		}
 		void this.loadConversation(sessionId);
 		void this.refreshActivity();
@@ -3418,9 +3473,9 @@ export class CompanyController {
 	): Promise<void> {
 		this.assertCanSend(sessionId);
 		await this.#submitCardAnswer(sessionId, interactionId, { outcome, answer }, async () => {
-			const sponsor = this.#answerSponsor(sessionId);
+			const payer = this.#answerPayer(sessionId);
 			return this.#api
-				.answerInteraction(sessionId, crypto.randomUUID(), interactionId, outcome, answer, sponsor)
+				.answerInteraction(sessionId, crypto.randomUUID(), interactionId, outcome, answer, payer)
 				.catch((error: unknown) => {
 					if (error instanceof CloudRpcError && error.missing)
 						throw new Error(t("Answering cards here is not available yet. Reply in a message instead."));
@@ -3449,17 +3504,9 @@ export class CompanyController {
 			reviewId,
 			{ outcome: answer === "deny" ? "declined" : "approved", answer: { answer } },
 			async () => {
-				const selected = this.conversation(sessionId).get().executionSponsor;
+				const selected = sessionPayer(this.conversation(sessionId).get());
 				return this.#api
-					.answerActionReview(
-						reviewId,
-						crypto.randomUUID(),
-						answer,
-						ruleText,
-						selected
-							? { sponsorBindingId: selected.sponsorBindingId, sponsorVersion: selected.sponsorVersion }
-							: undefined,
-					)
+					.answerActionReview(reviewId, crypto.randomUUID(), answer, ruleText, selected && payerChoice(selected))
 					.catch((error: unknown) => {
 						if (error instanceof CloudRpcError && error.missing)
 							throw new Error(t("Approvals are not available here yet. Reply in a message instead."));
@@ -3504,10 +3551,21 @@ export class CompanyController {
 		return proposals.length === page.proposals.length ? page : { ...page, proposals };
 	}
 
-	#answerSponsor(sessionId: string): { sponsorBindingId: string; sponsorVersion: number } {
-		const sponsor = this.conversation(sessionId).get().executionSponsor;
-		if (!sponsor) throw new Error(t("Select an active model account, then try again."));
-		return { sponsorBindingId: sponsor.sponsorBindingId, sponsorVersion: sponsor.sponsorVersion };
+	#answerPayer(sessionId: string): PayerChoice {
+		const payer = sessionPayer(this.conversation(sessionId).get());
+		if (!payer) throw new Error(t("Select an active model account, then try again."));
+		return payerChoice(payer);
+	}
+
+	#claudeCannotPay(sessionId: string): boolean {
+		const claude = this.conversation(sessionId).get().claude;
+		return claude?.runs === true && !claudeCanPay(claude);
+	}
+
+	#assertAnswerPayer(sessionId: string): void {
+		if (this.#claudeCannotPay(sessionId))
+			throw new CloudRpcError("qorpera_answer_interaction", { code: "QRC04", message: claudeRefusal() }, 409);
+		this.#answerPayer(sessionId);
 	}
 
 	secretSavedForCompany(request: InteractionRequest): boolean {
@@ -3532,7 +3590,7 @@ export class CompanyController {
 		const company = this.secretSavedForCompany(request);
 		store.set({ interactionError: undefined });
 		try {
-			this.#answerSponsor(sessionId);
+			this.#assertAnswerPayer(sessionId);
 			const existing = (
 				await this.#api.listSecretConnections(this.profile.profileId, this.profile.environmentId, this.signal)
 			).find(
@@ -3602,7 +3660,7 @@ export class CompanyController {
 		const localPart = handle;
 		let address: string | undefined;
 		try {
-			this.#answerSponsor(sessionId);
+			this.#assertAnswerPayer(sessionId);
 			const kept = (await hooks.list()).find(
 				(hook) => hook.proof === "mail" && hook.email?.split("@")[0] === localPart,
 			);
@@ -3727,7 +3785,7 @@ export class CompanyController {
 			store.set({ sendError: describeError(error), draft: text });
 			return false;
 		}
-		const executionSponsor = sameRequest ? retry.executionSponsor : store.get().executionSponsor;
+		const executionSponsor = sameRequest ? retry.executionSponsor : sessionPayer(store.get());
 		if (!executionSponsor) {
 			store.set({ sendError: t("Select an active model account before sending."), draft: text });
 			return false;
@@ -3808,6 +3866,16 @@ export class CompanyController {
 		} catch (error) {
 			if (this.#stopped) return false;
 			this.roomDrafts.sent(sessionId, text, "", false);
+			if (claudeRefused(error)) {
+				store.set((state) => ({
+					sending: false,
+					sendError: describeError(error),
+					retrySend: undefined,
+					optimistic: state.optimistic.filter((item) => item.clientInputId !== clientInputId),
+				}));
+				void this.loadConversation(sessionId);
+				return false;
+			}
 			store.set((state) => ({
 				sending: false,
 				sendError: describeError(error),

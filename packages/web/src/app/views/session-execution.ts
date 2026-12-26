@@ -3,13 +3,15 @@ import type {
 	NativeMemberConnection,
 } from "@qorpera/cloud-client/cloud-native-subscription-control";
 import { withAbortScopes } from "../../cloud/abort-scope.ts";
+import { claudeRefusal } from "../../cloud/client.ts";
 import type {
 	WebClaudeLogin,
 	WebExecutionConnections,
 	WebMemberConnection,
 	WebNativeSubscription,
 } from "../../cloud/native-subscription.ts";
-import { type SessionExecutionSponsor, selectSessionExecutionSponsor } from "../../cloud/session-input.ts";
+import { CLAUDE_PAYER, claudeCanPay, type SessionClaude, sameSessionClaude } from "../../cloud/payer.ts";
+import { type SessionPayer, selectSessionExecutionSponsor } from "../../cloud/session-input.ts";
 import { withReply } from "../../cloud/wall-reply.ts";
 import { button, fmtTime, h, replace } from "../../ui/dom.ts";
 import { presentationLocale, t } from "../../ui/preferences.ts";
@@ -73,9 +75,9 @@ function compareRanks(a: readonly number[], b: readonly number[]): number {
 	return 0;
 }
 
-function sameSponsor(a: SessionExecutionSponsor | undefined, b: SessionExecutionSponsor | undefined): boolean {
+function sameSponsor(a: SessionPayer | undefined, b: SessionPayer | undefined): boolean {
 	if (a === b) return true;
-	if (!a || !b) return false;
+	if (!a || !b || a === CLAUDE_PAYER || b === CLAUDE_PAYER) return false;
 	return (
 		a.connectionId === b.connectionId &&
 		a.provider === b.provider &&
@@ -143,7 +145,7 @@ interface RenderSnapshot {
 	readonly room: boolean;
 	readonly observed: WebExecutionConnections | undefined;
 	readonly error: string | undefined;
-	readonly selected: SessionExecutionSponsor | undefined;
+	readonly selected: SessionPayer | undefined;
 	readonly serverConnectionId: string | undefined;
 	readonly locked: boolean;
 	readonly canWrite: boolean;
@@ -160,6 +162,9 @@ interface RenderSnapshot {
 	readonly claudeOut: { login: WebClaudeLogin; until: string; next: WebClaudeLogin } | undefined;
 	readonly claudeMoved: { loginId: string; account: string } | undefined;
 	readonly claudeSwitching: boolean;
+	readonly claude: SessionClaude | undefined;
+	readonly refusalShown: boolean;
+	readonly modelReading: boolean;
 	readonly locale: string;
 }
 
@@ -190,12 +195,18 @@ export interface SessionLogin {
 	readonly current: boolean;
 }
 
+export interface SessionModelReads {
+	readonly reading: boolean;
+	recheck(): void;
+}
+
 export class SessionExecutionView {
 	readonly el = h("div", { class: "session-execution" });
 	readonly #company: CompanyController;
 	readonly #sessionId: string;
 	readonly #native: WebNativeSubscription;
 	readonly #changed: () => void;
+	readonly #model: (() => SessionModelReads) | undefined;
 	readonly #lifetime = new AbortController();
 	#request: AbortController | undefined;
 	#observed: WebExecutionConnections | undefined;
@@ -238,6 +249,16 @@ export class SessionExecutionView {
 	#claudeMoved: { loginId: string; account: string } | undefined;
 	#claudeSwitching = false;
 	#claudeReadAt: number | undefined;
+	#claudeLogins: readonly WebClaudeLogin[] | undefined;
+	#claudeError: string | undefined;
+	#claudeLoginsCache:
+		| {
+				readonly logins: readonly WebClaudeLogin[] | undefined;
+				readonly claude: SessionClaude;
+				readonly locale: string;
+				readonly list: readonly SessionLogin[];
+		  }
+		| undefined;
 
 	constructor(
 		company: CompanyController,
@@ -245,11 +266,13 @@ export class SessionExecutionView {
 		native: WebNativeSubscription,
 		changed: () => void,
 		signal: AbortSignal,
+		model?: () => SessionModelReads,
 	) {
 		this.#company = company;
 		this.#sessionId = sessionId;
 		this.#native = native;
 		this.#changed = changed;
+		this.#model = model;
 		if (signal.aborted) this.dispose();
 		else signal.addEventListener("abort", () => this.dispose(), { signal: this.#lifetime.signal, once: true });
 		window.addEventListener("online", () => void this.refresh(), { signal: this.#lifetime.signal });
@@ -283,6 +306,11 @@ export class SessionExecutionView {
 				retry.files.length === files.length &&
 				retry.files.every((file, index) => file === files[index])
 			);
+		return conversation.claude?.runs ? claudeCanPay(conversation.claude) : this.#accountCanSend();
+	}
+
+	#accountCanSend(): boolean {
+		const conversation = this.#company.conversation(this.#sessionId).get();
 		if (!conversation.executionSponsor || !this.#observed || this.#busy) return false;
 		const connectionId = conversation.executionSponsor.connectionId;
 		if (this.#serverSelection && connectionId !== this.#serverConnectionId) return false;
@@ -357,7 +385,9 @@ export class SessionExecutionView {
 	}
 
 	async refresh(options?: { background?: boolean; useCachedConnections?: boolean }): Promise<void> {
-		if (this.#lifetime.signal.aborted || this.#busy) return;
+		if (this.#lifetime.signal.aborted) return;
+		this.#model?.().recheck();
+		if (this.#busy) return;
 		if (this.#inFlight === "background" && options?.background) return;
 		const company = this.#company.store.get();
 		if (
@@ -376,6 +406,7 @@ export class SessionExecutionView {
 			if (!background) {
 				this.#busy = true;
 				if (!this.#failures) this.#error = undefined;
+				this.#claudeError = undefined;
 				this.#render();
 				this.#changed();
 			}
@@ -476,22 +507,30 @@ export class SessionExecutionView {
 				return;
 			}
 			if (signal.aborted) return;
+			const listed = JSON.stringify(logins) !== JSON.stringify(this.#claudeLogins);
+			if (listed) this.#claudeLogins = logins;
 			const now = Date.now();
 			const usedUp = (login: WebClaudeLogin) =>
 				login.usedUpUntil !== undefined && Date.parse(login.usedUpUntil) > now;
 			const inUse = logins.find((login) => login.inUse);
-			const next = inUse && usedUp(inUse) ? logins.find((login) => login !== inUse && !usedUp(login)) : undefined;
+			const next =
+				inUse && usedUp(inUse)
+					? logins.find((login) => login !== inUse && !usedUp(login) && !login.needsSignIn)
+					: undefined;
 			this.#claudeOut = inUse?.usedUpUntil && next ? { login: inUse, until: inUse.usedUpUntil, next } : undefined;
 			if (this.#claudeMoved && (inUse?.loginId !== this.#claudeMoved.loginId || usedUp(inUse)))
 				this.#claudeMoved = undefined;
 			this.#render();
+			if (listed && this.onClaude) this.#changed();
 		});
 	}
 
 	async #useClaude(next: WebClaudeLogin): Promise<void> {
 		if (!this.#native.useClaude || this.#claudeSwitching || this.#lifetime.signal.aborted) return;
 		this.#claudeSwitching = true;
+		this.#claudeError = undefined;
 		this.#render();
+		if (this.onClaude) this.#changed();
 		try {
 			await this.#native.useClaude(next.loginId, this.#lifetime.signal);
 			this.#claudeMoved = {
@@ -499,12 +538,19 @@ export class SessionExecutionView {
 				account: next.providerAccountEmail ?? t("your other Claude login"),
 			};
 			this.#claudeOut = undefined;
+			this.#claudeLogins = this.#claudeLogins?.map((login) => ({
+				...login,
+				inUse: login.loginId === next.loginId,
+			}));
+			this.#model?.().recheck();
 		} catch {
-			this.#error = t("The Claude login could not be switched. Try again.");
+			this.#claudeError = t("The Claude login could not be switched. Try again.");
 		} finally {
 			this.#claudeSwitching = false;
 		}
-		if (!this.#lifetime.signal.aborted) this.#render();
+		if (this.#lifetime.signal.aborted) return;
+		this.#render();
+		if (this.onClaude) this.#changed();
 	}
 
 	#claudeCard(): HTMLElement | null {
@@ -697,7 +743,7 @@ export class SessionExecutionView {
 		const conversation = this.#company.conversation(this.#sessionId).get();
 		if (!this.#observed || conversation.sending || conversation.retrySend) return;
 		if (
-			this.canSend &&
+			this.#accountCanSend() &&
 			(!this.#serverSelection || conversation.executionSponsor?.connectionId === this.#serverConnectionId) &&
 			(this.#serverSelection || this.#waiting() === undefined)
 		)
@@ -722,7 +768,7 @@ export class SessionExecutionView {
 				: undefined
 			: (handedOff?.connectionId ??
 				(kept ? (keeps && sendable.includes(kept.connectionId) ? kept.connectionId : undefined) : available[0]));
-		if (!next || (next === kept?.connectionId && !handedOff && this.canSend)) return;
+		if (!next || (next === kept?.connectionId && !handedOff && this.#accountCanSend())) return;
 		try {
 			this.#company.setExecutionSponsor(this.#sessionId, this.#observed, next);
 			this.#error = undefined;
@@ -757,7 +803,36 @@ export class SessionExecutionView {
 		return kept !== undefined && !this.#keeps(kept.connectionId);
 	}
 
+	get onClaude(): boolean {
+		return this.#company.conversation(this.#sessionId).get().claude?.runs === true;
+	}
+
 	get logins(): readonly SessionLogin[] {
+		const claude = this.#company.conversation(this.#sessionId).get().claude;
+		return claude?.runs ? this.#claudeSessionLogins(claude) : this.#accountLogins();
+	}
+
+	#claudeSessionLogins(claude: SessionClaude): readonly SessionLogin[] {
+		const logins = this.#claudeLogins;
+		const locale = presentationLocale();
+		const cached = this.#claudeLoginsCache;
+		if (cached && cached.logins === logins && sameSessionClaude(cached.claude, claude) && cached.locale === locale)
+			return cached.list;
+		const usable = (logins ?? []).filter((login) => login.inUse || !login.needsSignIn);
+		const list = usable.length
+			? usable.map((login) => ({
+					connectionId: login.loginId,
+					account: login.providerAccountEmail ?? t("Your Claude login"),
+					current: login.inUse === true,
+				}))
+			: claude.state === "none"
+				? []
+				: [{ connectionId: CLAUDE_PAYER, account: claude.email ?? t("Your Claude login"), current: true }];
+		this.#claudeLoginsCache = { logins, claude, locale, list };
+		return list;
+	}
+
+	#accountLogins(): readonly SessionLogin[] {
 		const observed = this.#observed;
 		if (
 			!observed ||
@@ -787,15 +862,25 @@ export class SessionExecutionView {
 
 	get locked(): boolean {
 		const conversation = this.#company.conversation(this.#sessionId).get();
-		return this.#busy || conversation.sending || Boolean(conversation.retrySend) || !this.#canWrite();
+		return (
+			(conversation.claude?.runs ? this.#claudeSwitching : this.#busy) ||
+			conversation.sending ||
+			Boolean(conversation.retrySend) ||
+			!this.#canWrite()
+		);
 	}
 
 	get error(): string | undefined {
-		return this.#error;
+		return this.onClaude ? this.#claudeError : (this.#error ?? this.#claudeError);
 	}
 
 	async pick(connectionId: string): Promise<void> {
 		if (this.locked || !this.logins.some((login) => login.connectionId === connectionId)) return;
+		if (this.onClaude) {
+			const login = this.#claudeLogins?.find((item) => item.loginId === connectionId);
+			if (login) await this.#useClaude(login);
+			return;
+		}
 		await this.#pick(connectionId);
 	}
 
@@ -810,7 +895,7 @@ export class SessionExecutionView {
 				.map((connection) => connection.connectionId),
 		);
 		if (!paid.size) return [];
-		return this.logins.filter((login) => {
+		return this.#accountLogins().filter((login) => {
 			const connection = connections.find((candidate) => candidate.connectionId === login.connectionId);
 			return !paid.has(login.connectionId) && connection !== undefined && accepts(connection);
 		});
@@ -1007,6 +1092,9 @@ export class SessionExecutionView {
 				claudeOut: undefined,
 				claudeMoved: undefined,
 				claudeSwitching: false,
+				claude: undefined,
+				refusalShown: false,
+				modelReading: false,
 				locale: presentationLocale(),
 			};
 			return;
@@ -1020,6 +1108,10 @@ export class SessionExecutionView {
 		const canSend = this.canSend;
 		const hasRetry = Boolean(conversation.retrySend);
 		const sending = Boolean(conversation.sending);
+		const claude = conversation.claude?.runs ? conversation.claude : undefined;
+		const refusalShown = conversation.sendError === claudeRefusal();
+		const modelReading = !conversation.claude && this.#model?.().reading === true;
+		const error = this.error;
 		const locale = presentationLocale();
 		const prev = this.#lastRender;
 		if (
@@ -1027,7 +1119,7 @@ export class SessionExecutionView {
 			!prev.spectator &&
 			prev.room === this.#room &&
 			prev.observed === this.#observed &&
-			prev.error === this.#error &&
+			prev.error === error &&
 			sameSponsor(prev.selected, selected) &&
 			prev.serverConnectionId === this.#serverConnectionId &&
 			prev.locked === locked &&
@@ -1043,6 +1135,9 @@ export class SessionExecutionView {
 			prev.claudeOut === this.#claudeOut &&
 			prev.claudeMoved === this.#claudeMoved &&
 			prev.claudeSwitching === this.#claudeSwitching &&
+			prev.claude === claude &&
+			prev.refusalShown === refusalShown &&
+			prev.modelReading === modelReading &&
 			prev.locale === locale
 		)
 			return;
@@ -1050,7 +1145,7 @@ export class SessionExecutionView {
 			spectator: false,
 			room: this.#room,
 			observed: this.#observed,
-			error: this.#error,
+			error,
 			selected,
 			serverConnectionId: this.#serverConnectionId,
 			locked,
@@ -1066,12 +1161,15 @@ export class SessionExecutionView {
 			claudeOut: this.#claudeOut,
 			claudeMoved: this.#claudeMoved,
 			claudeSwitching: this.#claudeSwitching,
+			claude,
+			refusalShown,
+			modelReading,
 			locale,
 		};
 
 		replace(
 			this.el,
-			this.#error ? h("p", { class: "muted" }, this.#error) : null,
+			error ? h("p", { class: "muted" }, error) : null,
 			conversation.retrySend
 				? h(
 						"div",
@@ -1101,15 +1199,47 @@ export class SessionExecutionView {
 							{ small: true, disabled: conversation.sending || !canWrite },
 						),
 					)
-				: (this.#movedCard() ??
+				: claude
+					? this.#claudeLine(claude, refusalShown)
+					: (this.#movedCard() ??
 						(this.#observed && !this.#error && canSend && !this.#busy && waiting !== undefined
 							? this.#usageWall(this.#observed, locked, true)
 							: this.#observed && !this.#error && !canSend && !this.#busy
-								? this.#unchosen(available)
-									? this.#choice(this.#observed, !canWrite)
-									: (this.#usageWall(this.#observed, locked, false) ??
-										h("p", { class: "muted" }, this.#unavailableReason(this.#observed)))
+								? modelReading
+									? null
+									: this.#unchosen(available)
+										? this.#choice(this.#observed, !canWrite)
+										: (this.#usageWall(this.#observed, locked, false) ??
+											h("p", { class: "muted" }, this.#unavailableReason(this.#observed)))
 								: this.#claudeCard())),
+		);
+	}
+
+	#claudeLine(claude: SessionClaude, refusalShown: boolean): HTMLElement | null {
+		if (!claudeCanPay(claude)) {
+			if (refusalShown) return null;
+			const reason =
+				claude.state === "none"
+					? claudeRefusal()
+					: claude.email
+						? t(
+								"Claude no longer accepts the sign-in for {email}. Sign in again in Settings → AI subscriptions, or choose another model for this conversation.",
+								{ email: claude.email },
+							)
+						: t(
+								"Claude no longer accepts your sign-in. Sign in again in Settings → AI subscriptions, or choose another model for this conversation.",
+							);
+			return h("p", { class: "muted" }, reason);
+		}
+		const card = this.#claudeCard();
+		if (card || claude.state !== "used_up") return card;
+		return usageCard(
+			claude.resetsAt && Date.parse(claude.resetsAt) > Date.now()
+				? t("Claude is out of usage until {time}", { time: fmtTime(claude.resetsAt) })
+				: t("Claude is out of usage"),
+			t("A message you send now goes on when it resets."),
+			false,
+			[],
 		);
 	}
 

@@ -20,6 +20,7 @@ import { createWebCompanyAgents } from "../cloud/company-agents.ts";
 import { WebCompanyFiles } from "../cloud/company-files.ts";
 import { askCompanyNumbers } from "../cloud/company-numbers.ts";
 import { createWebConnectors, takeConnectorReturn } from "../cloud/connectors.ts";
+import { createWebDefaultModels } from "../cloud/default-models.ts";
 import { createDigitalPostKeys, readDigitalPost } from "../cloud/digital-post.ts";
 import { createWebEventHooks } from "../cloud/event-hooks.ts";
 import { interfacePageCalls } from "../cloud/interface-pages.ts";
@@ -3334,6 +3335,16 @@ export function mountApplication(
 							controller.signal,
 							check,
 						),
+						conversationDefault: async (signal) =>
+							(
+								await createWebDefaultModels(
+									cloud,
+									controller.profile.profileId,
+									controller.userId,
+									controller.signal,
+									check,
+								).read(signal)
+							).conversationModel,
 						current: check,
 						folder: (signal) => {
 							check();
