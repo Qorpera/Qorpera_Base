@@ -675,7 +675,9 @@ an email to a mailbox) wakes the agent, with up to 20 deliveries a wake; with `o
     active);
   - the authorization-failure suspension;
   - a member's Stop of a dynamic routine's run;
-  - a routine left without a model account.
+  - a routine left without a model account;
+  - three runs the provider refused over at least a day (`provider_refused`, migration
+    `20260930987000`).
 
   A routine saved, set active or moved under an archived or retired agent is recorded paused
   (`agent_archived`) the same way.

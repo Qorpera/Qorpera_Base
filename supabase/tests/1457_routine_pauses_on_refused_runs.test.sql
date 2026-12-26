@@ -163,6 +163,22 @@ begin
 	select * into strict v_row from public.qorpera_cloud_routines where id = v_routine;
 	perform pg_temp.rprr_assert(v_row.status = 'active' and v_row.provider_refusals = 0
 		and v_row.provider_refused_since is null, 'a resumed routine starts from zero');
+
+	perform pg_temp.rprr_run(v_auto, 'requires_review', c_refused);
+	perform pg_temp.rprr_run(v_auto, 'requires_review', c_refused);
+	set local session_replication_role = replica;
+	update public.qorpera_cloud_routines set status = 'expired',
+		provider_refused_since = clock_timestamp() - interval '2 days'
+	where id = v_routine;
+	set local session_replication_role = origin;
+	update public.qorpera_cloud_routines set status = 'active' where id = v_routine;
+	select * into strict v_row from public.qorpera_cloud_routines where id = v_routine;
+	perform pg_temp.rprr_assert(v_row.provider_refusals = 0 and v_row.provider_refused_since is null
+		and v_row.provider_refused_connection_id is null, 'a revived routine starts from zero');
+	perform pg_temp.rprr_run(v_auto, 'requires_review', c_refused);
+	select * into strict v_row from public.qorpera_cloud_routines where id = v_routine;
+	perform pg_temp.rprr_assert(v_row.status = 'active' and v_row.provider_refusals = 1,
+		'one refusal does not pause a revived routine');
 end $$;
 
 rollback;

@@ -115,12 +115,12 @@ create trigger qorpera_wake_routine_provider_refusal
 create function public.qorpera_routine_refusal_pause_ended()
 returns trigger language plpgsql security definer set search_path = '' as $$
 begin
-	if new.status = 'active' then
+	if new.status = 'active' and old.status <> 'active' then
 		new.provider_refusals := 0;
 		new.provider_refused_since := null;
 		new.provider_refused_connection_id := null;
 	end if;
-	if old.pause_reason = 'provider_refused' then
+	if old.status = 'paused' and old.pause_reason = 'provider_refused' then
 		update public.qorpera_member_notifications set acknowledged_at = clock_timestamp()
 		where profile_id = new.profile_id and kind = 'routine_needs_model_account'
 			and dedupe_key = 'routine:' || new.id::text and acknowledged_at is null;
@@ -130,5 +130,5 @@ end $$;
 revoke all on function public.qorpera_routine_refusal_pause_ended() from public, anon, authenticated, service_role;
 create trigger qorpera_cloud_routine_refusal_pause_ended
 	before update of status, pause_reason on public.qorpera_cloud_routines
-	for each row when (old.status = 'paused' and (new.status <> 'paused' or new.pause_reason is distinct from old.pause_reason))
+	for each row when (new.status <> old.status or new.pause_reason is distinct from old.pause_reason)
 	execute function public.qorpera_routine_refusal_pause_ended();
