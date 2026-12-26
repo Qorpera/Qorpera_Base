@@ -44,8 +44,8 @@ import {
 	type CloudNativeContextRequest,
 } from "./cloud-native-context-composition.ts";
 import {
-	type NativeRuntimeFailureStage,
 	CODEX_ERROR_NAMES,
+	type NativeRuntimeFailureStage,
 	type NativeRuntimeUsageSignal,
 	nativeCodexErrorToken,
 	nativeRuntimeUsageSignal,
