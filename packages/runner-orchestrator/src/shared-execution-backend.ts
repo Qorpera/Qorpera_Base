@@ -45,6 +45,7 @@ const MAX_JOURNAL_BYTES = 64 * 1024;
 const WARM_SCHEMA = "qorpera.shared-execution-warm-slot/v1";
 const MAX_RETIRE_ATTEMPTS = 12;
 const ENDED_RUN_HOST_STOP_MS = 1_000;
+const SHARED_EXECUTION_PAYERS: ReadonlySet<string> = new Set(["openai/codex-cli", "anthropic/claude-code"]);
 const REFUSAL_JOB_UNSUPPORTED = "NODE_NOT_PREFERRED";
 const REFUSAL_CAPACITY = "SANDBOX_CAPACITY_EXHAUSTED";
 const REFUSAL_RETIRING = "SANDBOX_RETIRING";
@@ -372,13 +373,12 @@ function assertGovernedWork(work: CloudRunnerWork): asserts work is CloudRunnerW
 		throw new Error("Shared execution requires immutable Compute Identity authority");
 	if (
 		work.sponsor.authenticationMode !== "native_subscription" ||
-		work.sponsor.provider !== "openai" ||
-		work.sponsor.nativeHarness !== "codex-cli"
+		!SHARED_EXECUTION_PAYERS.has(`${work.sponsor.provider}/${work.sponsor.nativeHarness}`)
 	)
 		throw new ProviderAdmissionRefused(
 			"deferred",
 			REFUSAL_JOB_UNSUPPORTED,
-			"Shared execution serves the pinned Codex subscription harness only",
+			"Shared execution serves a ChatGPT login on Codex or a Claude login on Claude Code only",
 		);
 	if (work.jobType === "proposal_review")
 		throw new ProviderAdmissionRefused(

@@ -815,6 +815,14 @@ describe("shared execution provider backend", () => {
 		expect(((await journal(f, retry)) as { instanceSha256: string }).instanceSha256).not.toBe(firstMachine);
 	});
 
+	it("admits a run a Claude login pays for", async () => {
+		const f = await fixture();
+		const sponsor = { ...work().sponsor, provider: "anthropic", nativeHarness: "claude-code" };
+		const modelPolicy = { ...work().modelPolicy, provider: "anthropic", model: "claude-opus-5-5" };
+		await f.backend.acquire(runId, work({ sponsor, modelPolicy }), new AbortController().signal);
+		expect(await liveJournalNames(f)).toHaveLength(1);
+	});
+
 	it("refuses work outside the governed native runtime", async () => {
 		const f = await fixture();
 		const signal = new AbortController().signal;
@@ -823,10 +831,20 @@ describe("shared execution provider backend", () => {
 			.catch((value) => value);
 		expect(review).toBeInstanceOf(ProviderAdmissionRefused);
 		expect(review).toMatchObject({ category: "admission_refused", state: "deferred", reason: "NODE_NOT_PREFERRED" });
-		const harness = await f.backend
-			.acquire(runId, work({ sponsor: { ...work().sponsor, nativeHarness: "claude-code" } }), signal)
-			.catch((value) => value);
-		expect(harness).toMatchObject({ category: "admission_refused", state: "deferred", reason: "NODE_NOT_PREFERRED" });
+		for (const payer of [
+			{ provider: "openai", nativeHarness: "claude-code" },
+			{ provider: "anthropic", nativeHarness: "codex-cli" },
+			{ provider: "google", nativeHarness: "codex-cli" },
+		]) {
+			const harness = await f.backend
+				.acquire(runId, work({ sponsor: { ...work().sponsor, ...payer } }), signal)
+				.catch((value) => value);
+			expect(harness).toMatchObject({
+				category: "admission_refused",
+				state: "deferred",
+				reason: "NODE_NOT_PREFERRED",
+			});
+		}
 		expect(f.provisioned).toBe(0);
 		expect(await liveJournalNames(f)).toEqual([]);
 	});

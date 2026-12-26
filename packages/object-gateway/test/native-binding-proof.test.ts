@@ -17,20 +17,21 @@ const environmentId = "32000000-0000-4000-8000-000000000020";
 const jobId = "32000000-0000-4000-8000-0000000abc03";
 const leaseToken = "L".repeat(43);
 const holder = `job.${jobId}.${leaseToken}`;
-const binding = Buffer.from(
-	JSON.stringify({
-		leaseId: "32000000-0000-4000-8000-000000000101",
-		runId: "32000000-0000-4000-8000-000000000102",
-		jobId,
-		runnerId: "32000000-0000-4000-8000-000000000104",
-		assignmentId: "32000000-0000-4000-8000-000000000105",
-		credentialCapsuleId: "32000000-0000-4000-8000-000000000106",
-		computeIdentityId: "32000000-0000-4000-8000-000000000107",
-		provider: "openai",
-		nativeHarness: "codex-cli",
-		model: "gpt-synthetic",
-	}),
-).toString("base64url");
+const bindingOf = (payer: { provider: string; nativeHarness: string }) =>
+	Buffer.from(
+		JSON.stringify({
+			leaseId: "32000000-0000-4000-8000-000000000101",
+			runId: "32000000-0000-4000-8000-000000000102",
+			jobId,
+			runnerId: "32000000-0000-4000-8000-000000000104",
+			assignmentId: "32000000-0000-4000-8000-000000000105",
+			credentialCapsuleId: "32000000-0000-4000-8000-000000000106",
+			computeIdentityId: "32000000-0000-4000-8000-000000000107",
+			...payer,
+			model: "gpt-synthetic",
+		}),
+	).toString("base64url");
+const binding = bindingOf({ provider: "openai", nativeHarness: "codex-cli" });
 const bytes = Buffer.from("object");
 const sha256 = createHash("sha256").update(bytes).digest("hex");
 const cleanups: Array<() => Promise<void>> = [];
@@ -90,11 +91,11 @@ async function fixture() {
 		await rm(root, { recursive: true, force: true });
 	});
 	const origin = `http://127.0.0.1:${address.port}`;
-	const read = (identity: string | undefined) =>
+	const read = (identity: string | undefined, sent = binding) =>
 		fetch(`${origin}/v1/folder-objects/${environmentId}/${sha256}`, {
 			headers: {
 				authorization: `Bearer ${nativeToken}`,
-				"x-qorpera-native-binding": binding,
+				"x-qorpera-native-binding": sent,
 				...(identity === undefined ? {} : { "x-qorpera-identity": identity }),
 			},
 		});
@@ -111,6 +112,22 @@ describe("the folder route's lease proof", () => {
 		expect(calls[0]).toMatchObject({ name: "qorpera_native_binding_proven", args: { p_holder: holder } });
 		expect((calls[0]!.args.p_binding as Record<string, unknown>).jobId).toBe(jobId);
 		expect(calls.length).toBeGreaterThan(1);
+	});
+
+	it("serves a run a Claude login pays for, and refuses a mixed pair before any check", async () => {
+		const { calls, read } = await fixture();
+		const served = await read(holder, bindingOf({ provider: "anthropic", nativeHarness: "claude-code" }));
+		expect(served.status).toBe(200);
+		expect(calls[0]!.args.p_binding).toMatchObject({ provider: "anthropic", nativeHarness: "claude-code" });
+		await served.arrayBuffer();
+		calls.length = 0;
+		for (const payer of [
+			{ provider: "openai", nativeHarness: "claude-code" },
+			{ provider: "anthropic", nativeHarness: "codex-cli" },
+			{ provider: "openai/codex-cli", nativeHarness: "" },
+		])
+			expect((await read(holder, bindingOf(payer))).status).toBe(400);
+		expect(calls).toEqual([]);
 	});
 
 	it("refuses without the run's own lease, before any other check", async () => {

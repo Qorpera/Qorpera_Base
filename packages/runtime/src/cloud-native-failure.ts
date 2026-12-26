@@ -10,6 +10,7 @@ const STAGES = [
 	"coding-session",
 	// A plain worker Claude Code does (20260930770000): its own composition, never a Codex turn.
 	"claude-worker",
+	"claude-engine",
 	"native-tools",
 	"public-completion",
 	"codex-artifact",

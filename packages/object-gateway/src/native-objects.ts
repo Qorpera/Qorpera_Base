@@ -42,6 +42,8 @@ export function nativeHolder(request: IncomingMessage): string {
 	return holder as string;
 }
 
+const NATIVE_PAYERS: ReadonlySet<string> = new Set(["openai/codex-cli", "anthropic/claude-code"]);
+
 /** The run's binding from its header: canonical base64url JSON of its ten fields. */
 export function nativeBinding(request: IncomingMessage): Record<string, unknown> {
 	const encoded = request.headers["x-qorpera-native-binding"];
@@ -61,8 +63,7 @@ export function nativeBinding(request: IncomingMessage): Record<string, unknown>
 	if (
 		ids.some((key) => typeof binding[key] !== "string" || !UUID.test(binding[key] as string)) ||
 		Object.keys(binding).some((key) => ![...ids, "provider", "nativeHarness", "model"].includes(key)) ||
-		binding.provider !== "openai" ||
-		binding.nativeHarness !== "codex-cli" ||
+		!NATIVE_PAYERS.has(`${binding.provider}/${binding.nativeHarness}`) ||
 		typeof binding.model !== "string" ||
 		!binding.model.trim() ||
 		binding.model.length > 160 ||
