@@ -702,4 +702,60 @@ begin
 		end;
 	end loop;
 end $$;
+rollback to savepoint crt_first;
+
+create function pg_temp.crt_once(p_id uuid, p_ahead interval) returns jsonb language sql as $$
+	select pg_temp.crt_parse(p_id, 'Next', jsonb_build_object('timezone', 'UTC', 'trigger', jsonb_build_object('when', 'once', 'at',
+		to_char((clock_timestamp() + p_ahead) at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'))))
+$$;
+do $$
+declare v_dana constant uuid := pg_temp.cis_dana(); v_owner uuid := pg_temp.clp_owner(); v_wide uuid; v_id uuid; v_text text; v_claude boolean;
+	v_run jsonb; v_actor jsonb; v jsonb; v_row public.qorpera_execution_runs; v_binding uuid;
+begin
+	perform pg_temp.crt_conversation(v_owner, 'gpt-6.2-sol');
+	perform pg_temp.crt_payer(v_dana);
+	v_run := pg_temp.cis_post(v_dana, pg_temp.cwf_alice(), 'Write it');
+	v_wide := (pg_temp.cis_member(v_owner, format('select public.qorpera_create_surface_automation(%L, ''Wide'', ''Check it'')',
+		pg_temp.clp_company())) ->> 'id')::uuid;
+	perform pg_temp.base_assert((select claude_binding_id is null from public.qorpera_surface_automations where id = v_wide), '25: on ChatGPT');
+	foreach v_claude in array array[false, true] loop
+		if v_claude then
+			perform pg_temp.cis_member(v_owner, format('select public.qorpera_set_automation_login(%L, true)', v_wide));
+		end if;
+		foreach v_actor in array array[pg_temp.crt_member(v_owner), pg_temp.crt_member(v_dana), pg_temp.c4_actor(v_run)] loop
+			foreach v in array array[pg_temp.crt_parse(v_wide, 'Taken'), pg_temp.crt_once(v_wide, interval '9 days')] loop
+				continue when v #>> '{trigger,when}' = 'once' and v_actor ->> 'kind' = 'member';
+				v_text := pg_temp.crt_save(v_actor, 'taken', v);
+				perform pg_temp.base_assert(v_text = 'this id belongs to another routine; give this routine a new id',
+					'25: no file takes an automation''s id: ' || v_text);
+			end loop;
+		end loop;
+	end loop;
+	perform pg_temp.cwf_end(v_run);
+
+	v_binding := (select claude_binding_id from public.qorpera_surface_automations where id = v_wide);
+	perform pg_temp.crt_conversation(v_owner, 'claude-opus-5-5');
+	v_id := extensions.gen_random_uuid();
+	perform pg_temp.clp_pick(pg_temp.clp_bob(), 'claude-opus-5-5');
+	v_run := pg_temp.cis_post(v_owner, pg_temp.clp_bob(), 'Keep an eye on it');
+	perform pg_temp.base_assert(pg_temp.crt_save(pg_temp.c4_actor(v_run), 'next', pg_temp.crt_once(v_id, interval '2 hours')) = 'saved', '25: a routine');
+	perform pg_temp.cwf_end(v_run);
+	v := public.qorpera_folder_restore_dynamic_routine_run(v_id, 1);
+	set local session_replication_role = replica;
+	update public.qorpera_wake_occurrences set not_before = clock_timestamp() - interval '1 minute' where routine_id = v_id and status = 'queued';
+	set local session_replication_role = origin;
+	v_run := pg_temp.cwf_go((select wake from public.qorpera_wake_occurrences as wake where wake.routine_id = v_id and wake.status = 'queued'));
+	v_row := pg_temp.cwf_run(v_run);
+	perform pg_temp.base_assert(public.qorpera_claude_run_admitted(v_row, public.qorpera_sponsor_binding_connection(v_row.sponsor_binding_id))
+		and v_binding = (pg_temp.crt_version(v_id)).sponsor_binding_id, '25: its run is admitted');
+	set local session_replication_role = replica;
+	update public.qorpera_cloud_routines set client_routine_id = v_wide where id = v_id;
+	set local session_replication_role = origin;
+	perform pg_temp.base_assert(not public.qorpera_claude_run_admitted(v_row, public.qorpera_sponsor_binding_connection(v_row.sponsor_binding_id)),
+		'25: but not once the file stands in an automation''s place');
+	perform pg_temp.base_assert(pg_temp.clp_state(format('insert into public.qorpera_cloud_routine_versions select (jsonb_populate_record(
+		null::public.qorpera_cloud_routine_versions, to_jsonb(pinned) || %L)).* from public.qorpera_cloud_routine_versions as pinned
+		where routine_id = %L', jsonb_build_object('version', 99, 'client_version_id', extensions.gen_random_uuid()), v_id)) = '42501',
+		'25: nor is one written there, on the very login the automation stores');
+end $$;
 rollback;

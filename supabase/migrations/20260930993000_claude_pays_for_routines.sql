@@ -142,24 +142,33 @@ declare
 	c_stop constant text[] := array['status', 'conclusion'];
 	v_owner uuid; v_run_owner uuid; v_user uuid := coalesce(p_actor ->> 'userId', p_actor ->> 'requesterUserId')::uuid;
 	v_run uuid := (p_actor ->> 'runId')::uuid; v_own boolean;
+	v_shared constant boolean := coalesce((p_actor ->> 'sharedSave')::boolean, false);
+	c_shared constant text := 'other work ran on this machine while this routine was written, so it is not clear whose it is; save it '
+		|| 'with manage_routine, or in the agent''s Routines';
 begin
+	if v_shared and p_version.routine_id is null then
+		return (select c_shared from public.qorpera_execution_runs as run
+			where run.id = v_run and public.qorpera_binding_claude_login(run.sponsor_binding_id) is not null);
+	end if;
 	if p_actor ->> 'kind' = 'platform' or p_version.routine_id is null or p_row.profile_id is distinct from p_profile_id then
 		return null; end if;
 	v_owner := public.qorpera_claude_binding_owner(p_version.sponsor_binding_id);
 	select public.qorpera_claude_binding_owner(run.sponsor_binding_id) into v_run_owner
 	from public.qorpera_execution_runs as run where run.id = v_run and p_actor ->> 'kind' = 'staff_agent';
 	if v_owner is null and v_run_owner is null then return null; end if;
-	if public.qorpera_routine_claude_saver(p_version.sponsor_binding_id, v_user, p_actor ->> 'kind', v_run) then return null; end if;
+	if not v_shared and public.qorpera_routine_claude_saver(p_version.sponsor_binding_id, v_user, p_actor ->> 'kind', v_run) then
+		return null; end if;
 	v_own := p_actor ->> 'kind' = 'staff_agent' and public.qorpera_company_state_routine_of_run(v_run) = p_row.id;
-	if v_own and p_parse - 'trigger' = p_prev - 'trigger' and p_parse ->> 'status' = 'active'
+	if v_own and not v_shared and p_parse - 'trigger' = p_prev - 'trigger' and p_parse ->> 'status' = 'active'
 		and p_parse #>> '{trigger,when}' = 'once' then
 		return null; end if;
 	if p_parse is not null and p_prev is not null and p_parse - c_stop = p_prev - c_stop
-		and (p_parse ->> 'status' in ('paused', 'concluded') or (p_parse = p_prev and (p_row.folder_retired_at is not null
-			or p_row.status = 'retired'
+		and (p_parse ->> 'status' in ('paused', 'concluded') or (p_parse = p_prev and ((not v_shared
+				and (p_row.folder_retired_at is not null or p_row.status = 'retired'))
 			or not public.qorpera_company_state_routine_restarts(p_row, p_prev, p_parse, p_actor ->> 'kind')))) then
 		return null; end if;
 	return case
+		when v_shared then c_shared
 		when v_own then 'a member chose another login for this routine while this run worked: set only its next time, or conclude it'
 		when v_owner is null then 'this routine is not paid by the Claude login this conversation runs on. It can be paused or '
 			|| 'removed from here, or a member can choose its login in the agent''s Routines'
@@ -188,6 +197,10 @@ begin$new$),
 	if v_problem is not null then
 		null;
 	elsif v_owner is null$new$),
+	($old$			where r.profile_id = p_profile_id and r.client_routine_id = (p_parse ->> 'id')::uuid and r.id <> (p_parse ->> 'id')::uuid) then
+$old$, $new$			where r.profile_id = p_profile_id and r.client_routine_id = (p_parse ->> 'id')::uuid and r.id <> (p_parse ->> 'id')::uuid)
+		or exists (select 1 from public.qorpera_surface_automations automation where automation.id = (p_parse ->> 'id')::uuid) then
+$new$),
 	($old$	elsif v_when = 'file-change' and (exists ($old$, $new$	elsif v_claude and v_when = 'file-change' then
 		v_problem := 'a Claude login pays only for work its member starts; a file-change routine needs another AI login';
 	elsif v_when = 'file-change' and (exists ($new$),
@@ -284,6 +297,25 @@ $old$, $new$				select coalesce(public.qorpera_routine_claude_save_problem(v_pro
 				if v_claude_problem is not null then
 					return jsonb_build_object('ok', false, 'reason', 'structured_rule', 'problems', jsonb_build_array(
 						public.qorpera_company_state_problem('value', null, null, v_claude_problem))); end if;
+$new$)) as sides(old, new);
+select pg_temp.crt_replace('public.qorpera_folder_commit(uuid,jsonb,text,jsonb,uuid,uuid)'::regprocedure, sides.old, sides.new)
+from (values ($old$	v_starter_auth jsonb; v_unit_credits text[]; v_credit_no integer;
+$old$, $new$	v_starter_auth jsonb; v_unit_credits text[]; v_credit_no integer; v_unit_actor jsonb;
+$new$),
+	($old$			v_dec := public.qorpera_folder_structured_decide(p_environment_id, v_hook_actor, v_commit_id, v_no, v_unit, v_eff_path, v_eff_to);
+$old$, $new$			v_unit_actor := v_hook_actor;
+			if v_credits_unit is not null and (v_op = 'move' or v_unit -> 'structured' @> '[{"kind":"routine"}]') then
+				if cardinality(v_unit_credits) = 0 then
+					if v_starter_auth ->> 'requesterUserId' is distinct from v_hook_actor ->> 'requesterUserId'
+						or v_starter_auth ->> 'runId' is distinct from v_hook_actor ->> 'runId' then
+						v_unit_actor := v_hook_actor || '{"sharedSave":true}'; end if;
+				elsif exists (select 1 from unnest(v_unit_credits) as credited(id)
+					where v_credits -> credited.id ->> 'requesterUserId' is distinct from v_hook_actor ->> 'requesterUserId'
+						or v_credits -> credited.id ->> 'runId' is distinct from v_hook_actor ->> 'runId') then
+					v_unit_actor := v_hook_actor || '{"sharedSave":true}';
+				end if;
+			end if;
+			v_dec := public.qorpera_folder_structured_decide(p_environment_id, v_unit_actor, v_commit_id, v_no, v_unit, v_eff_path, v_eff_to);
 $new$)) as sides(old, new);
 select pg_temp.crt_replace(fn.oid::regprocedure, $old$						v_pay.binding_id, v_pay.version), v_pay.user_id)
 				returning created_at into v_created;
@@ -407,6 +439,7 @@ $new$)) as sides(old, new);
 create function public.qorpera_routine_version_claude_payer_guard()
 returns trigger language plpgsql security definer set search_path = '' as $$
 declare v_owner uuid := public.qorpera_claude_binding_owner(new.sponsor_binding_id); v_was uuid; v_client uuid; v_stored uuid;
+	v_path text;
 begin
 	if new.version = 1 then
 		delete from public.qorpera_routine_payer_choices where profile_id = new.profile_id and routine_id = new.routine_id;
@@ -416,7 +449,8 @@ begin
 		where coalesce(trigger.value ->> 'kind', '') not in ('schedule', 'once'))) then
 		raise exception 'A Claude login pays only for its owner''s routines on a clock' using errcode = '42501';
 	end if;
-	select routine.client_routine_id, public.qorpera_claude_binding_owner(current.sponsor_binding_id) into v_client, v_was
+	select routine.client_routine_id, public.qorpera_claude_binding_owner(current.sponsor_binding_id), routine.folder_path
+	into v_client, v_was, v_path
 	from public.qorpera_cloud_routines as routine
 	left join public.qorpera_cloud_routine_versions as current on current.routine_id = routine.id
 		and current.version = routine.current_version
@@ -424,7 +458,8 @@ begin
 	select automation.claude_binding_id into v_stored from public.qorpera_surface_automations as automation
 	where automation.id = v_client;
 	if found then
-		if (v_owner is not null or v_stored is not null) and new.sponsor_binding_id is distinct from v_stored then
+		if (v_owner is not null or v_stored is not null)
+			and (new.sponsor_binding_id is distinct from v_stored or v_path is not null) then
 			raise exception 'An automation runs on the login it stores' using errcode = '42501';
 		end if;
 	elsif v_was is not null and v_was is distinct from v_owner
