@@ -557,7 +557,7 @@ export class CloudFolderRoutines {
 			if (request.action === "resume" && prepared.login === null)
 				return unchanged(
 					indexed?.claude
-						? `Nothing was changed. ${indexed.claude.state === "ok" || indexed.claude.state === "used_up" ? RESUME_ON_CLAUDE : waitingOnClaude(indexed.claude, true)}`
+						? `Nothing was changed. ${indexed.claude.own && (indexed.claude.state === "ok" || indexed.claude.state === "used_up") ? RESUME_ON_CLAUDE : waitingOnClaude(indexed.claude, true)}`
 						: "Nothing was changed: no model account of the member you work for allows unattended runs yet, so the routine stays as it is. Tell the member it is a one-time account setting, then resume it again.",
 				);
 		}
