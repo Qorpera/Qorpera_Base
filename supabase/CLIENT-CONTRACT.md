@@ -1501,7 +1501,7 @@ that names them is void.
 - Notice `routine_needs_model_account` tells the owner of a routine or an automation on a Claude login why it does not
   run: subject `{routineId?, automationId?, staffAgentId?, title, claude: "sign_in" | "ended" | "off", over?: true}`.
   With `sign_in` its run waits for a new sign-in; with `ended` or `off` it stopped. `over: true` means the routine had
-  already ended and its last run did not happen, so there is nothing to turn on again. One notice is open for each; it
+  already ended and its last run did not finish, so there is nothing to turn on again. One notice is open for each; it
   changes when `claude` or `over` does. It closes when the routine or automation runs, is switched on, is moved or is
   deleted, when the routine is changed, concluded or ends, and, with `sign_in`, once that login is signed in again.
   Without `claude` the notice is as before.

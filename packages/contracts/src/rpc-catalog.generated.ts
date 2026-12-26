@@ -11,8 +11,8 @@ export interface RpcCatalogEntry {
 export const RPC_CATALOG_META = {
 	migrationCount: 1012,
 	lastMigration: "20260930995000_claude_routines_run.sql",
-	migrationsSha256: "d3e44562dc0d6d29ebf34fd4fe6f578b2a6d7b36edebafc2e425e934bfa16f08",
-	rpcCount: 3264,
+	migrationsSha256: "863fa2a34a2bc9c7a92e4e148af3a4498b3a5e498fcf9f2900cff1a6453c6d1b",
+	rpcCount: 3265,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -413,6 +413,7 @@ export const RPC_CATALOG = {
 	qorpera_clear_abandoned_runner_artifacts: { overloads: [{ r: [], o: [] }], roles: ["anon","authenticated","service_role"] },
 	qorpera_clear_claude_notice: { overloads: [{ r: ["p_profile_id","p_key"], o: [] }], roles: [] },
 	qorpera_clear_member_picture: { overloads: [{ r: [], o: [] }], roles: ["authenticated","service_role"] },
+	qorpera_close_claude_sign_in_notices: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_close_company_machine: { overloads: [{ r: ["p_machine"], o: [] }], roles: [] },
 	qorpera_close_home_session: { overloads: [{ r: ["p_binding","p_session_id","p_reason"], o: [] }], roles: ["service_role"] },
 	qorpera_close_interface_offer: { overloads: [{ r: ["p_environment_id","p_offer","p_state"], o: [] }], roles: [] },

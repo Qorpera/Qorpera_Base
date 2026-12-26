@@ -69,8 +69,8 @@ function sentence(
 			if (subject.claude === "sign_in") return t("{title} waits for you to sign in to Claude again.", { title });
 			if (subject.over)
 				return subject.claude === "off"
-					? t("The last run of {title} did not happen, because Claude can't run work here right now.", { title })
-					: t("The last run of {title} did not happen, because your Claude login is signed out.", { title });
+					? t("The last run of {title} did not finish, because Claude can't run work here right now.", { title })
+					: t("The last run of {title} did not finish, because your Claude login is signed out.", { title });
 			if (subject.claude === "off") return t("{title} is paused. Claude can't run work here right now.", { title });
 			return subject.automation
 				? t(

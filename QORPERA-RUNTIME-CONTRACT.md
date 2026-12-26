@@ -2721,7 +2721,8 @@ Migrations `20260930993000` and `20260930995000`. Off until a release declares
 3. **Who changes it.** Its owner, in person or in a conversation on their Claude
    login. Anyone else may pause, end or remove it, or pick their own login for
    it. A routine someone else brings back stays paused. A run on Claude may only
-   pause, end or remove a routine that another login pays for.
+   pause, end or remove a routine that another login pays for. When a login is
+   picked while the routine's own run works, that run may still set the next time.
 4. **What starts it.** The clock, or a time the agent chose, also with "after" a
    todo or human task. Never a file, an event, code, an app or data. Only work
    its owner or their agents did on a todo brings a chosen time forward.
