@@ -1468,6 +1468,19 @@ that names them is void.
   (`yes`, they own it) or no (`no`); its owner or the member who offered may take it back (`yes` false, `withdrawn`).
   A yes after its owner changed, or to a member who is now a viewer, is `void`. An offer already answered answers its
   status. Anyone else is 42501.
+- `qorpera_set_automation_login(p_automation_id, p_claude)` (20260930995000; off until a release declares
+  `claudeEngine`): the owner of an automation without an Interface puts it on their Claude login in use (true) or back
+  on their ChatGPT login (false). It answers the automation itself, as the summaries above, with `claude: {own, state,
+  resetsAt, ownerName}` while it is on a Claude login; `state` is `ok`, `used_up`, `sign_in`, `slots`, `ended` or `off`.
+  A run that still waits on the login it leaves gives way to the next one. Refusals: 42501 (not its owner), `QRC04`
+  (Claude cannot pay), 22023 (it has an Interface, or no ChatGPT login of theirs can pay).
+- A new automation without an Interface goes to its maker's Claude login by the rule for a new routine. Taking its
+  Interface away keeps it on Claude, and a yes to an offer moves one on Claude to the new owner's own Claude login.
+- Notice `routine_needs_model_account` tells the owner of a routine or an automation on a Claude login why it does not
+  run: subject `{routineId?, automationId?, staffAgentId?, title, claude: "sign_in" | "ended" | "off"}`. With
+  `sign_in` its run waits for a new sign-in; with `ended` or `off` it stopped. One notice is open for each; it changes
+  when `claude` does, and closes when the routine or automation runs, is resumed, is moved or is deleted. Without
+  `claude` the notice is as before.
 
 ### Member chats (20260930715000_member_messages)
 
