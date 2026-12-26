@@ -3847,9 +3847,14 @@ describe("Gemini 4 Neon conversation runs", () => {
 	}
 
 	const CLAUDE_LOGIN_ID = "33333333-3333-4333-8333-333333333333";
-	async function claudeFixture(script: FakeClaudeScript, claudeWorker = true, wiring: { home?: boolean } = {}) {
+	async function claudeFixture(
+		script: FakeClaudeScript,
+		claudeWorker = true,
+		wiring: { home?: boolean } = {},
+		mode = "company-runtime",
+	) {
 		const boxes: FakeClaude[] = [];
-		const f = await fixture("company-runtime", false, undefined, false, false, 15_000, false, wiring, {
+		const f = await fixture(mode, false, undefined, false, false, 15_000, false, wiring, {
 			...(claudeWorker
 				? {
 						claudeWorker: {
@@ -3954,6 +3959,66 @@ describe("Gemini 4 Neon conversation runs", () => {
 			category: "authority_unavailable",
 		});
 		await expect(readFile(without.evidence, "utf8")).rejects.toThrow();
+	});
+
+	it.each([
+		["a coding session", "company-worker"],
+		["a light ask", "compact"],
+		["an Interface session", "compact"],
+	])("refuses %s on a Claude login, also where Claude Code runs", async (kind, mode) => {
+		const f = await claudeFixture(async () => undefined, true, {}, mode);
+		const sessionId = randomUUID();
+		const original = f.pathCall.getMockImplementation()!;
+		f.pathCall.mockImplementation(async (method, args, signal) => {
+			const answer = await original(method, args, signal);
+			if (method !== "qorpera_read_native_wake" || kind === "a light ask") return answer;
+			const wake = answer as { source: Record<string, unknown>; payload: Record<string, unknown> };
+			if (kind === "a coding session")
+				return {
+					...wake,
+					payload: {
+						...wake.payload,
+						species: "coding",
+						coding: {
+							harness: "codex",
+							repository: { host: "github.com", owner: "acme", name: "shop", baseBranch: "main" },
+							branch: `qorpera/coding/${wake.payload.workerId}`,
+							baseSha: null,
+							harnessSessionRef: null,
+							sequence: wake.payload.sequence,
+						},
+					},
+				};
+			const leaseToken = randomUUID();
+			return {
+				...wake,
+				source: {
+					kind: "surface-session",
+					id: sessionId,
+					occurrenceKey: `surface-session:${sessionId}:${leaseToken}`,
+				},
+				payload: {
+					schema: "qorpera.surface-session-wake/v1",
+					surfaceSessionId: sessionId,
+					surfaceId: randomUUID(),
+					profileId: f.context.identity.companyId,
+					surfaceSlug: "identity",
+					sourceKind: "folder",
+					originKind: "member",
+					memberInitiated: true,
+					leaseToken,
+				},
+			};
+		});
+		const refused = await f.runtime
+			.execute(f.request, f.identityRoot, new AbortController().signal)
+			.catch((caught: unknown) => caught);
+		expect(nativeRuntimeFailureMetadata(refused)).toMatchObject({
+			stage: "claude-engine",
+			category: "authority_unavailable",
+		});
+		expect(f.boxes).toHaveLength(0);
+		await expect(readFile(f.evidence, "utf8")).rejects.toThrow();
 	});
 
 	it("starts nothing when the run's pick is not the model its login pays for", async () => {

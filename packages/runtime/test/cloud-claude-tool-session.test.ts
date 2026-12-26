@@ -233,6 +233,7 @@ describe("runCloudClaudeToolSession", () => {
 		for (const [call, meta] of [
 			[{ id: "toolu_1", name: "send_message" }, undefined],
 			[{ id: "toolu_1", name: "read_file" }, {}],
+			[{ id: "toolu_never_made", name: "read_file" }, undefined],
 		] as const) {
 			const other = await session({
 				tools,
@@ -246,6 +247,7 @@ describe("runCloudClaudeToolSession", () => {
 					claude.emit({ type: "stream_event", event: { type: "message_stop" } });
 					await claude.call(call, meta);
 				},
+				options: { unknownCallMs: 20 },
 			});
 			expect(other.error).toBeInstanceOf(Error);
 		}

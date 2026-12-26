@@ -60,6 +60,7 @@ import type { CloudRuntimeClaudeEffort, CloudRuntimeClaudeModel } from "./cloud-
 
 const MAX_CORRECTION_BYTES = 16 * 1024;
 const LOGIN_REFRESH_MS = 60_000;
+const UNKNOWN_CALL_MS = 10_000;
 const EXIT_SETTLE_MS = 2_000;
 const CUT_OFF_CALL =
 	"MESSAGE_CUT_OFF: your message broke off before it was whole, so this call did not run and changed nothing. Make it again if you still need it.";
@@ -103,6 +104,7 @@ export interface CloudClaudeSessionOptions {
 	readonly timeoutMs?: number;
 	readonly refreshMs?: number;
 	readonly busyRetryMs?: number;
+	readonly unknownCallMs?: number;
 }
 
 type Fields = Record<string, unknown>;
@@ -211,7 +213,17 @@ class ClaudeConversationTurn implements CloudClaudeMcpTurn {
 		if ((this.#calls.get(callId)?.message.state ?? "open") === "open") {
 			const waiting = this.#waiting.get(callId) ?? deferred<void>();
 			this.#waiting.set(callId, waiting);
-			await Promise.race([waiting.promise, this.#failed.promise]);
+			const unknown = setTimeout(() => {
+				if (!this.#calls.has(callId))
+					waiting.reject(
+						new ClaudeSessionFailure("Claude Code ran a call the model did not make", "invalid_response"),
+					);
+			}, this.#options.unknownCallMs ?? UNKNOWN_CALL_MS);
+			try {
+				await Promise.race([waiting.promise, this.#failed.promise]);
+			} finally {
+				clearTimeout(unknown);
+			}
 		}
 		const call = this.#calls.get(callId);
 		if (call?.name !== `mcp__${CLOUD_CLAUDE_MCP_SERVER_NAME}__${name}`)
