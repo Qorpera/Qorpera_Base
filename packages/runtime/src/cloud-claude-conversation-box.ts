@@ -7,6 +7,7 @@ import type { CloudActionReviewer } from "./cloud-action-review.ts";
 import {
 	CLAUDE_BOX_CONFIGURATION,
 	CLAUDE_BOX_PATHS,
+	CLAUDE_BOX_SETPRIV,
 	CLAUDE_WARM_REVIEWER_CONCURRENCY,
 	type ClaudeBoxConfiguration,
 	type ClaudeBoxSpending,
@@ -231,6 +232,7 @@ export const launchClaudeConversationBox: LaunchClaudeConversationBox = async (o
 		configuration.entryPoint,
 		configuration.bwrap,
 		configuration.node,
+		CLAUDE_BOX_SETPRIV,
 		...(options.proof?.extraCa ? [options.proof.extraCa] : []),
 	])
 		await rootOwnedFile(file);

@@ -7,7 +7,7 @@ import { PassThrough, type Writable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { CloudActionReviewChannel } from "../../../packages/runtime/src/cloud-action-review.ts";
 import { type ClaudeCodeBoxOptions, startClaudeCodeBox } from "../../../packages/runtime/src/cloud-claude-box.ts";
-import type { ClaudeKeyReport } from "../../../packages/runtime/src/cloud-claude-key-use.ts";
+import { ClaudeKeyMeter, type ClaudeKeyReport } from "../../../packages/runtime/src/cloud-claude-key-use.ts";
 import { startClaudeConversationBox } from "../../../packages/runtime/src/cloud-claude-conversation-box.ts";
 import type { CloudClaudeHomeChannel } from "../../../packages/runtime/src/cloud-claude-home-shell.ts";
 import { runCloudClaudeToolSession } from "../../../packages/runtime/src/cloud-claude-tool-session.ts";
@@ -464,6 +464,15 @@ async function worker(standIn: StandIn, given: Given, script: Script) {
 			configuration: { ...configuration, ...given.parts },
 			scratchRoot: root,
 			login: given.key ? { apiKey: KEY, folder } : { folder },
+			...(given.key
+				? {
+						keyMeter: new ClaudeKeyMeter({
+							claudeLoginId: randomUUID(),
+							remainingMicrousd: given.remainingMicrousd ?? null,
+							send: async () => ANSWER,
+						}),
+					}
+				: {}),
 			...(given.resume ? { resumeSessionId: given.resume } : {}),
 			channel: homeChannel(home),
 			sessionId: randomUUID(),

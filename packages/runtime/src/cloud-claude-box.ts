@@ -456,7 +456,7 @@ function resolveBoxFoldersAndCwd(
 }
 
 const LIBRARIES = "/usr/lib/x86_64-linux-gnu";
-const SETPRIV = "/usr/bin/setpriv";
+export const CLAUDE_BOX_SETPRIV = "/usr/bin/setpriv";
 
 export function claudeBoxNoChildrenFilter(): Buffer {
 	const load = 0x20;
@@ -507,7 +507,7 @@ export function claudeBoxAlone(options: {
 		...["--ro-bind", "/usr/lib64", "/usr/lib64"],
 		...["--ro-bind-try", "/usr/share/nodejs", "/usr/share/nodejs"],
 		...["--ro-bind", options.node, CLAUDE_BOX_PATHS.node],
-		...["--ro-bind", SETPRIV, CLAUDE_BOX_PATHS.setpriv],
+		...["--ro-bind", CLAUDE_BOX_SETPRIV, CLAUDE_BOX_PATHS.setpriv],
 		...["--ro-bind", options.noChildren, CLAUDE_BOX_PATHS.noChildren],
 	);
 	return system;
@@ -1652,6 +1652,7 @@ export async function launchClaudeCodeBox(options: ClaudeCodeBoxOptions): Promis
 			configuration.sshfs,
 			configuration.bwrap,
 			configuration.node,
+			...(options.review ? [CLAUDE_BOX_SETPRIV] : []),
 			...(options.proof?.extraCa ? [options.proof.extraCa] : []),
 		])
 			await rootOwnedFile(file);
