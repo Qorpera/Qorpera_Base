@@ -25,6 +25,8 @@ export const CLOUD_COMPANY_PATH_RPC_MANIFEST = {
 	qorpera_claude_worker_run_facts: STANDARD,
 	qorpera_claude_worker_fall_back: STANDARD,
 	qorpera_record_claude_run_usage: STANDARD,
+	qorpera_report_claude_key_use: STANDARD,
+	qorpera_requeue_claude_key_work: STANDARD,
 	qorpera_record_gemini_run_usage: STANDARD,
 	qorpera_record_gemini_voice_usage: STANDARD,
 	qorpera_record_gemini_image_usage: STANDARD,

@@ -3071,6 +3071,7 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 						yield JSON.stringify({
 							type: "system",
 							subtype: "init",
+							apiKeySource: "none",
 							session_id: "claude-sess-1",
 							model: "claude-opus-5-5",
 							tools: [
@@ -3248,6 +3249,7 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 				JSON.stringify({
 					type: "system",
 					subtype: "init",
+					apiKeySource: "none",
 					session_id: "s-lim",
 					model: "claude-opus-5-5",
 					tools: [...CLAUDE_BOX_TOOLS, "mcp__qorpera__coding_finish", "mcp__qorpera__coding_ask"],
@@ -3270,6 +3272,7 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 				JSON.stringify({
 					type: "system",
 					subtype: "init",
+					apiKeySource: "none",
 					session_id: "s-bad",
 					model: "claude-opus-5-5",
 					tools: [...CLAUDE_BOX_TOOLS, "mcp__evil__exec"],
@@ -3282,6 +3285,7 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 				JSON.stringify({
 					type: "system",
 					subtype: "init",
+					apiKeySource: "none",
 					session_id: "s-none",
 					model: "claude-opus-5-5",
 					tools: [...CLAUDE_BOX_TOOLS, "mcp__qorpera__coding_finish", "mcp__qorpera__coding_ask"],
@@ -3316,6 +3320,7 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 	const CLAUDE_INIT = {
 		type: "system",
 		subtype: "init",
+		apiKeySource: "none",
 		session_id: "s-paid",
 		model: "claude-opus-5-5",
 		tools: [...CLAUDE_BOX_TOOLS, "mcp__qorpera__coding_finish", "mcp__qorpera__coding_ask"],
@@ -3559,6 +3564,7 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 						yield JSON.stringify({
 							type: "system",
 							subtype: "init",
+							apiKeySource: "none",
 							session_id: "claude-stop-1",
 							model: "claude-opus-5-5",
 							tools: [...CLAUDE_BOX_TOOLS, "mcp__qorpera__coding_finish", "mcp__qorpera__coding_ask"],
@@ -3684,6 +3690,7 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 						yield JSON.stringify({
 							type: "system",
 							subtype: "init",
+							apiKeySource: "none",
 							session_id: "claude-rec-1",
 							model: "claude-opus-5-5",
 							tools: [...CLAUDE_BOX_TOOLS, "mcp__qorpera__coding_finish", "mcp__qorpera__coding_ask"],
@@ -3781,6 +3788,7 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 						yield JSON.stringify({
 							type: "system",
 							subtype: "init",
+							apiKeySource: "none",
 							session_id: "claude-rec-fail",
 							model: "claude-opus-5-5",
 							tools: [...CLAUDE_BOX_TOOLS, "mcp__qorpera__coding_finish", "mcp__qorpera__coding_ask"],
@@ -3950,6 +3958,7 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 							yield JSON.stringify({
 								type: "system",
 								subtype: "init",
+								apiKeySource: "none",
 								session_id: "claude-hang",
 								model: "claude-opus-5-5",
 								tools: [...CLAUDE_BOX_TOOLS, "mcp__qorpera__coding_finish", "mcp__qorpera__coding_ask"],
@@ -4126,6 +4135,7 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 						yield JSON.stringify({
 							type: "system",
 							subtype: "init",
+							apiKeySource: "none",
 							session_id: "claude-studio-1",
 							model: "claude-opus-5-5",
 							tools: [

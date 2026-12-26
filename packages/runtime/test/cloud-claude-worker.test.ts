@@ -198,7 +198,14 @@ describe("what Claude Code is told", () => {
 
 // A made-up stream, as Claude Code 2.1.325 writes it with --output-format stream-json --verbose.
 const init = (tools: readonly string[] = CLAUDE_BOX_TOOLS) =>
-	JSON.stringify({ type: "system", subtype: "init", session_id: "s-1", model: "claude-sonnet-5-5", tools });
+	JSON.stringify({
+		type: "system",
+		subtype: "init",
+		apiKeySource: "none",
+		session_id: "s-1",
+		model: "claude-sonnet-5-5",
+		tools,
+	});
 const use = (id: string, name: string, input: unknown) =>
 	JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", id, name, input }] } });
 const said = (text: string, error?: string) =>
@@ -1332,6 +1339,7 @@ describe("the box's scratch root on a run host", () => {
 			JSON.stringify({
 				type: "system",
 				subtype: "init",
+				apiKeySource: "none",
 				session_id: "s-mcp-ok",
 				model: "claude-opus-5-5",
 				tools: [...CLAUDE_BOX_TOOLS, ...declared],
@@ -1345,6 +1353,7 @@ describe("the box's scratch root on a run host", () => {
 			JSON.stringify({
 				type: "system",
 				subtype: "init",
+				apiKeySource: "none",
 				session_id: "s-mcp-bad",
 				model: "claude-opus-5-5",
 				tools: [...CLAUDE_BOX_TOOLS, "mcp__qorpera__coding_finish", "mcp__evil__shell"],
@@ -1357,6 +1366,7 @@ describe("the box's scratch root on a run host", () => {
 			JSON.stringify({
 				type: "system",
 				subtype: "init",
+				apiKeySource: "none",
 				session_id: "s-mcp-dup",
 				model: "claude-opus-5-5",
 				tools: [...CLAUDE_BOX_TOOLS, "mcp__qorpera__coding_finish", "mcp__qorpera__coding_finish"],
@@ -1369,6 +1379,7 @@ describe("the box's scratch root on a run host", () => {
 			JSON.stringify({
 				type: "system",
 				subtype: "init",
+				apiKeySource: "none",
 				session_id: "s-mcp-extra",
 				model: "claude-opus-5-5",
 				tools: [...CLAUDE_BOX_TOOLS, "WebFetch", "mcp__qorpera__coding_finish"],
@@ -1381,6 +1392,7 @@ describe("the box's scratch root on a run host", () => {
 			JSON.stringify({
 				type: "system",
 				subtype: "init",
+				apiKeySource: "none",
 				session_id: "s-mcp-no-toolsearch",
 				model: "claude-opus-5-5",
 				tools: [...CLAUDE_BOX_TOOLS.filter((tool) => tool !== "ToolSearch"), ...declared],
@@ -1394,6 +1406,7 @@ describe("the box's scratch root on a run host", () => {
 			JSON.stringify({
 				type: "system",
 				subtype: "init",
+				apiKeySource: "none",
 				session_id: "s-mcp-none",
 				model: "claude-opus-5-5",
 				tools: CLAUDE_BOX_TOOLS.filter((tool) => tool !== "ToolSearch"),
@@ -1406,6 +1419,7 @@ describe("the box's scratch root on a run host", () => {
 			JSON.stringify({
 				type: "system",
 				subtype: "init",
+				apiKeySource: "none",
 				session_id: "s-mcp-missing-bash",
 				model: "claude-opus-5-5",
 				tools: [...CLAUDE_BOX_TOOLS.filter((tool) => tool !== "Bash"), ...declared],

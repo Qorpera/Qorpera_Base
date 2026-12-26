@@ -4,13 +4,24 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { withAbortScopes } from "./abort-scope.ts";
 import type { CloudActionReviewChannel } from "./cloud-action-review.ts";
-import { CLAUDE_CODE_PIN, type ClaudeBoxSpending } from "./cloud-claude-box.ts";
+import { CLAUDE_CODE_PIN } from "./cloud-claude-box.ts";
 import {
 	type ClaudeConversationBox,
 	type ClaudeConversationBoxOptions,
 	type LaunchClaudeConversationBox,
 	launchClaudeConversationBox,
 } from "./cloud-claude-conversation-box.ts";
+import {
+	CLAUDE_KEY_SOURCE,
+	CLAUDE_ORGANISATION_WORDS,
+	type ClaudeKeyEnd,
+	type ClaudeKeyFailure,
+	type ClaudeKeyMeter,
+	type ClaudeKeyProcess,
+	type ClaudeKeyReporter,
+	claudeKeyEnd,
+	claudeKeyFailure,
+} from "./cloud-claude-key-use.ts";
 import {
 	type ClaudeLoginUsage,
 	claudePlanLimitReached,
@@ -24,13 +35,14 @@ import {
 import {
 	ClaudeWorkerLoginRefresher,
 	type ClaudeWorkerLogins,
-	type ClaudeWorkerOpenedLogin,
 	type ClaudeWorkerTokenUsage,
 	claudeBoxFailureCode,
+	claudeKeyMeter,
 	claudePlanLimitReset,
 	claudeWorkerScratchPrefix,
 	openClaudeLoginWhenRenewed,
 	parseClaudeUsageObject,
+	watchClaudeKey,
 	wipeClaudeLoginFolder,
 } from "./cloud-claude-worker.ts";
 import type {
@@ -76,7 +88,7 @@ export interface CloudClaudeSessionHost {
 	readonly configuration?: ClaudeConversationBoxOptions["configuration"];
 	readonly proof?: ClaudeConversationBoxOptions["proof"];
 	readonly launch?: LaunchClaudeConversationBox;
-	readonly spending?: ClaudeBoxSpending;
+	readonly reportKeyUse?: ClaudeKeyReporter;
 }
 
 export interface CloudClaudeSessionOptions {
@@ -99,6 +111,7 @@ export interface CloudClaudeSessionOptions {
 		signal: AbortSignal,
 	) => Promise<void>;
 	readonly recordChecksAuthority?: boolean;
+	readonly onPaidByKey?: () => void;
 	readonly onUsage?: (usage: ClaudeLoginUsage) => void;
 	readonly onLimit?: (resetsAt: string) => void;
 	readonly observability?: CloudRuntimeObservability;
@@ -143,6 +156,10 @@ class ClaudeSessionFailure extends Error {
 	}
 }
 
+function keyFailure(end: ClaudeKeyEnd): ClaudeSessionFailure {
+	return new ClaudeSessionFailure(end.words, "provider_failed", end.signal);
+}
+
 interface ModelMessage {
 	readonly id: string;
 	readonly calls: string[];
@@ -159,7 +176,7 @@ class ClaudeConversationTurn implements CloudClaudeMcpTurn {
 	readonly #signal: AbortSignal;
 	readonly #tools: () => readonly string[];
 	readonly #threadId: string;
-	readonly #paidBy: () => string;
+	#key: { readonly meter: ClaudeKeyMeter; readonly use: ClaudeKeyProcess } | null = null;
 	readonly #span?: CloudRuntimeObservationSpan;
 	readonly #failed = deferred<never>();
 	readonly #calls = new Map<string, { readonly message: ModelMessage; readonly name: string }>();
@@ -186,19 +203,42 @@ class ClaudeConversationTurn implements CloudClaudeMcpTurn {
 		threadId: string,
 		tools: () => readonly string[],
 		span: CloudRuntimeObservationSpan | undefined,
-		paidBy: () => string,
 	) {
 		this.#options = options;
 		this.#signal = signal;
 		this.#threadId = threadId;
 		this.#tools = tools;
-		this.#paidBy = paidBy;
 		this.#span = span;
 	}
 
 	readonly failed = (error: unknown): void => this.#failed.reject(error);
 
+	paidByKey(meter: ClaudeKeyMeter): void {
+		this.#key = { meter, use: meter.process("turn") };
+		meter.onStop((stop) => {
+			if (stop.reason === "removed") this.#failed.reject(this.#ended(meter));
+		});
+	}
+
+	#ended(meter: ClaudeKeyMeter, failure: ClaudeKeyFailure | null = null): ClaudeSessionFailure | null {
+		const end = claudeKeyEnd(meter, failure);
+		if (end?.signal === "usage_limit" && end.holdUntil) this.#options.onLimit?.(end.holdUntil);
+		return end && keyFailure(end);
+	}
+
+	async mayGoOn(): Promise<void> {
+		if (!this.#key) return;
+		await this.#key.use.report();
+		const ended = this.#ended(this.#key.meter);
+		if (ended) throw ended;
+	}
+
+	async paid(): Promise<void> {
+		await this.#key?.use.finish();
+	}
+
 	async begin(): Promise<void> {
+		await this.mayGoOn();
 		this.#rounds += 1;
 		this.#turnId = `claude-turn-${this.#rounds}`;
 		this.#round = deferred();
@@ -282,6 +322,7 @@ class ClaudeConversationTurn implements CloudClaudeMcpTurn {
 			const [fenced] = await this.#record([{ kind: "function_call_output", callId, output }]);
 			if (fenced?.output !== text)
 				throw new ClaudeSessionFailure("A tool result was not issued", "invalid_response");
+			await this.mayGoOn();
 			return true;
 		});
 	}
@@ -315,7 +356,7 @@ class ClaudeConversationTurn implements CloudClaudeMcpTurn {
 				} catch {
 					continue;
 				}
-				this.#read(event);
+				await this.#read(event);
 			}
 			throw new ClaudeSessionFailure(
 				box.overflowed()
@@ -328,7 +369,7 @@ class ClaudeConversationTurn implements CloudClaudeMcpTurn {
 		}
 	}
 
-	#read(event: Fields): void {
+	async #read(event: Fields): Promise<void> {
 		if (event.type === "system") {
 			if (event.subtype === "init") this.#init(event);
 			return;
@@ -345,20 +386,28 @@ class ClaudeConversationTurn implements CloudClaudeMcpTurn {
 			this.#assistant(event);
 			return;
 		}
-		if (event.type === "result") this.#result(event);
+		if (event.type === "result") await this.#result(event);
 	}
 
 	#init(event: Fields): void {
 		const offered = Array.isArray(event.tools) ? event.tools.map(String).sort() : [];
 		const expected = [...this.#tools()].sort();
 		const servers = Array.isArray(event.mcp_servers) ? event.mcp_servers.map(fields) : [];
+		const source = this.#key ? CLAUDE_KEY_SOURCE : "none";
+		if (
+			event.apiKeySource === source &&
+			offered.length < expected.length &&
+			offered.every((name) => expected.includes(name)) &&
+			servers.every((server) => server.name === CLOUD_CLAUDE_MCP_SERVER_NAME && server.status === "connected")
+		)
+			throw new ClaudeSessionFailure(CLAUDE_ORGANISATION_WORDS, "unavailable_tool");
 		if (
 			offered.join("\n") !== expected.join("\n") ||
 			servers.length !== 1 ||
 			servers[0]?.name !== CLOUD_CLAUDE_MCP_SERVER_NAME ||
 			servers[0]?.status !== "connected" ||
 			event.model !== this.#options.model ||
-			event.apiKeySource !== this.#paidBy() ||
+			event.apiKeySource !== source ||
 			typeof event.session_id !== "string"
 		)
 			throw new ClaudeSessionFailure("Claude Code did not start as Qorpera runs it", "unavailable_tool");
@@ -393,6 +442,7 @@ class ClaudeConversationTurn implements CloudClaudeMcpTurn {
 				stopReason: null,
 				usage: parseClaudeUsageObject(message.usage),
 			};
+			this.#key?.use.began(this.#message.id, model, message.usage);
 			this.#composition = createGeminiCompositionTracker(this.#options.observability, {
 				threadId: this.#threadId,
 				turnId: this.#message.id,
@@ -408,7 +458,14 @@ class ClaudeConversationTurn implements CloudClaudeMcpTurn {
 			if (block.name === `mcp__${CLOUD_CLAUDE_MCP_SERVER_NAME}__send_message`) this.#composition?.onVisibleText();
 			return;
 		}
+		if (event.type === "content_block_delta") {
+			const said = fields(event.delta);
+			for (const text of [said.text, said.thinking, said.partial_json])
+				if (typeof text === "string") this.#key?.use.said(message.id, text.length);
+			return;
+		}
 		if (event.type === "message_delta") {
+			this.#key?.use.ended(message.id, event.usage);
 			const { stop_reason: stopReason } = fields(event.delta);
 			if (typeof stopReason === "string") message.stopReason = stopReason;
 			const usage = parseClaudeUsageObject(event.usage);
@@ -449,6 +506,7 @@ class ClaudeConversationTurn implements CloudClaudeMcpTurn {
 			this.tokens.cachedInputTokens += usage.cachedInputTokens;
 			this.tokens.cacheWriteInputTokens += usage.cacheWriteInputTokens;
 		}
+		void this.#key?.use.report();
 		message.span?.finish(outcome, {
 			...(usage
 				? {
@@ -487,13 +545,21 @@ class ClaudeConversationTurn implements CloudClaudeMcpTurn {
 		}
 	}
 
-	#result(event: Fields): void {
+	async #result(event: Fields): Promise<void> {
 		this.#finishMessage("failed");
+		this.#key?.use.settle(event);
 		if (event.is_error !== true && event.subtype === "success") {
 			this.#round.resolve("answered");
 			return;
 		}
 		const status = typeof event.api_error_status === "number" ? event.api_error_status : null;
+		if (this.#key) {
+			const { meter, use } = this.#key;
+			const failure = claudeKeyFailure(event);
+			use.failed(failure);
+			await use.report();
+			if (failure) throw this.#ended(meter, failure);
+		}
 		if (event.subtype === "error_max_turns")
 			throw new ClaudeSessionFailure("Claude Code reached its turn limit", "budget_exhausted");
 		if (this.#planLimit && (status === 429 || status === null))
@@ -531,7 +597,7 @@ async function openLogin(
 	options: CloudClaudeSessionOptions,
 	folder: string,
 	signal: AbortSignal,
-): Promise<ClaudeWorkerOpenedLogin> {
+): Promise<Exclude<Awaited<ReturnType<ClaudeWorkerLogins["open"]>>, { refused: unknown } | { current: true }>> {
 	let opened: Awaited<ReturnType<ClaudeWorkerLogins["open"]>>;
 	try {
 		opened = await openClaudeLoginWhenRenewed(options.host.logins, signal, options.busyRetryMs);
@@ -551,6 +617,10 @@ async function openLogin(
 			opened.refused === "SIGNED_OUT" ? "sign_in_refused" : null,
 		);
 	if ("current" in opened) throw new ClaudeSessionFailure("The Claude login did not open", "authority_unavailable");
+	if ("apiKey" in opened) {
+		await mkdir(folder, { mode: 0o700 });
+		return opened;
+	}
 	try {
 		await mkdir(folder, { mode: 0o700 });
 		for (const [name, bytes] of opened.files)
@@ -601,14 +671,12 @@ async function runSession(
 	const ending = new AbortController();
 	const turnSignal = AbortSignal.any([signal, ending.signal]);
 	let bridge: CloudClaudeMcpBridge | undefined;
-	let apiKeySource = "none";
 	const turn = new ClaudeConversationTurn(
 		options,
 		turnSignal,
 		threadId,
 		() => bridge?.declaredMcpToolNames ?? [],
 		span,
-		() => apiKeySource,
 	);
 	let scratchRoot: string | undefined;
 	let box: ClaudeConversationBox | undefined;
@@ -622,7 +690,13 @@ async function runSession(
 	};
 	try {
 		const opened = await openLogin(options, folder, signal);
-		if (opened.apiKey !== undefined) apiKeySource = "ANTHROPIC_API_KEY";
+		const key = "apiKey" in opened ? opened : undefined;
+		const meter = key ? claudeKeyMeter(key, options.host.reportKeyUse) : undefined;
+		if (meter) {
+			turn.paidByKey(meter);
+			options.onPaidByKey?.();
+			if (await meter.atTheDoor("turn")) await turn.mayGoOn();
+		}
 		await options.beforeModelStart?.(signal);
 		const opening: CloudCodexOpening = options.opening
 			? await options.opening(signal)
@@ -630,14 +704,20 @@ async function runSession(
 		scratchRoot = await mkdtemp(claudeWorkerScratchPrefix(options.root));
 		bridge = new CloudClaudeMcpBridge({ boundary: options.boundary, signal: turnSignal, turn });
 		await bridge.listen(scratchRoot);
-		const refresher = new ClaudeWorkerLoginRefresher(
-			options.host.logins,
-			folder,
-			opened,
-			claudeConversationLoginFile,
-		);
+		const refresher =
+			"files" in opened
+				? new ClaudeWorkerLoginRefresher(options.host.logins, folder, opened, claudeConversationLoginFile)
+				: undefined;
 		watch = (async () => {
-			while (!turnSignal.aborted && !refresher.ended && opened.apiKey === undefined) {
+			if (key && meter)
+				await watchClaudeKey({
+					logins: options.host.logins,
+					opened: key,
+					meter,
+					signal: turnSignal,
+					everyMs: options.refreshMs ?? LOGIN_REFRESH_MS,
+				});
+			while (refresher && !turnSignal.aborted && !refresher.ended) {
 				await delay(options.refreshMs ?? LOGIN_REFRESH_MS, undefined, { signal: turnSignal, ref: false }).catch(
 					() => undefined,
 				);
@@ -660,8 +740,7 @@ async function runSession(
 			box = await launch({
 				scratchRoot,
 				loginFolder: folder,
-				...(opened.apiKey !== undefined ? { apiKey: opened.apiKey } : {}),
-				...(options.host.spending ? { spending: options.host.spending } : {}),
+				...(key && meter ? { apiKey: key.apiKey, keyMeter: meter } : {}),
 				mcpSocketPath: bridge.socketPath,
 				system,
 				model: options.model,
@@ -739,6 +818,7 @@ async function runSession(
 		);
 	} finally {
 		await stop();
+		await turn.paid();
 		if (box) await Promise.race([box.exited, delay(EXIT_SETTLE_MS, undefined, { ref: false })]);
 		await wipeClaudeLoginFolder(folder).catch(() => console.error("The Claude login's copy was not removed"));
 		if (scratchRoot)

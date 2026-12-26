@@ -88,7 +88,7 @@ export class FakeClaude {
 			model: this.options.model,
 			tools: this.offered.map((entry) => `mcp__qorpera__${entry.name}`).sort(),
 			mcp_servers: [{ name: "qorpera", status: "connected" }],
-			apiKeySource: "none",
+			apiKeySource: this.options.apiKey ? "ANTHROPIC_API_KEY" : "none",
 			...changes,
 		});
 	}

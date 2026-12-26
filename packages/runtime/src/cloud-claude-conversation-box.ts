@@ -1,4 +1,5 @@
 import { type ChildProcess, spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { extname, isAbsolute, join } from "node:path";
 import type { Readable, Writable } from "node:stream";
@@ -12,16 +13,20 @@ import {
 	type ClaudeCodeBoxOptions,
 	ClaudeCodeReviewer,
 	checkClaudeCodePin,
+	claudeBoxAlone,
+	claudeBoxAloneCommand,
 	claudeBoxEnvironment,
+	claudeBoxNoChildrenFilter,
 	claudeBoxSecret,
 	claudeBoxStdoutLines,
-	claudeBoxSystem,
 	claudeBudgetArguments,
+	claudeKeySpending,
 	giveClaudeBoxSecret,
 	killClaudeBoxChild,
 	WarmClaudeReviewerPool,
 	waitClaudeBoxExit,
 } from "./cloud-claude-box.ts";
+import type { ClaudeKeyMeter } from "./cloud-claude-key-use.ts";
 import { CLOUD_CLAUDE_MCP_SERVER_NAME } from "./cloud-claude-mcp-bridge.ts";
 import {
 	assertNativeSocketPath,
@@ -41,6 +46,7 @@ export const CLAUDE_CONVERSATION_MAX_TURNS = 400;
 export const CLAUDE_CONVERSATION_SYSTEM_MAX_BYTES = 1024 * 1024;
 const TOOL_WAIT_MS = 6 * 60 * 60_000;
 const REVIEWER_RETRIES = 1;
+const MCP_PORT = 47_100;
 
 export function claudeConversationSettings(): string {
 	return `${JSON.stringify({
@@ -103,11 +109,11 @@ export function claudeConversationEnvironment(
 		mcp: true,
 		ownContextOnly: true,
 		...(spending.maxRetries !== undefined ? { maxRetries: spending.maxRetries } : {}),
-		...(spending.cacheTtl ? { cacheTtl: spending.cacheTtl } : {}),
 	});
 	return {
 		...environment,
 		MCP_TOOL_TIMEOUT: String(TOOL_WAIT_MS),
+		QORPERA_MCP_CONFIG: CLAUDE_BOX_PATHS.mcpConfig,
 		// WHY: a request made again without streaming has no end of message, and no call runs before that.
 		CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK: "1",
 		CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK: "1",
@@ -128,10 +134,10 @@ function boxFiles(root: string) {
 		home: join(root, "slot-home"),
 		settings: join(root, "settings.json"),
 		system: join(root, "system.md"),
-		mcpClient: join(root, "mcp-client"),
 		mcpConfig: join(root, "mcp-config.json"),
 		passwd: join(root, "passwd"),
 		group: join(root, "group"),
+		noChildren: join(root, "no-children.bpf"),
 	};
 }
 
@@ -154,15 +160,13 @@ export function claudeConversationInvocation(options: {
 		[options.mcpSocketPath, CLAUDE_BOX_PATHS.mcpSocket],
 		[c.binary, CLAUDE_BOX_PATHS.binary],
 		[c.entryPoint, `${CLAUDE_BOX_PATHS.entryPoint}${extname(c.entryPoint)}`],
-		[c.shellClient, `${CLAUDE_BOX_PATHS.shellPrefix}${extname(c.shellClient)}`],
-		[f.mcpClient, CLAUDE_BOX_PATHS.mcpClient],
 		[f.mcpConfig, CLAUDE_BOX_PATHS.mcpConfig],
 		[f.settings, CLAUDE_BOX_PATHS.settings],
 		[f.system, CLAUDE_BOX_PATHS.systemNote],
 		...(options.extraCa ? ([[options.extraCa, CLAUDE_BOX_PATHS.extraCa]] as [string, string][]) : []),
 	];
 	return [
-		...claudeBoxSystem(f.passwd, f.group),
+		...claudeBoxAlone({ passwd: f.passwd, group: f.group, node: c.node, noChildren: f.noChildren }),
 		...readOnly.flatMap(([from, to]) => ["--ro-bind", from, to]),
 		"--bind",
 		options.loginFolder,
@@ -184,10 +188,7 @@ export function claudeConversationInvocation(options: {
 		"--remount-ro",
 		"/",
 		"--",
-		c.node,
-		`${CLAUDE_BOX_PATHS.entryPoint}${extname(c.entryPoint)}`,
-		options.relayPath,
-		CLAUDE_BOX_PATHS.binary,
+		...claudeBoxAloneCommand(c.entryPoint, options.relayPath),
 		...claudeConversationArguments(options),
 	];
 }
@@ -206,7 +207,7 @@ export interface ClaudeConversationBoxOptions {
 	readonly scratchRoot: string;
 	readonly loginFolder: string;
 	readonly apiKey?: string;
-	readonly spending?: ClaudeBoxSpending;
+	readonly keyMeter?: ClaudeKeyMeter;
 	readonly mcpSocketPath: string;
 	readonly system: string;
 	readonly model: CloudRuntimeClaudeModel;
@@ -228,7 +229,6 @@ export const launchClaudeConversationBox: LaunchClaudeConversationBox = async (o
 	for (const file of [
 		configuration.binary,
 		configuration.entryPoint,
-		configuration.shellClient,
 		configuration.bwrap,
 		configuration.node,
 		...(options.proof?.extraCa ? [options.proof.extraCa] : []),
@@ -276,21 +276,21 @@ export async function startClaudeConversationBox(
 			[f.passwd, `claude:x:${uid}:${gid}::${CLAUDE_BOX_PATHS.home}:/bin/bash\n`, 0o400],
 			[f.group, `claude:x:${gid}:\n`, 0o400],
 			[
-				f.mcpClient,
-				`#!/bin/sh\nexec ${configuration.node} ${CLAUDE_BOX_PATHS.shellPrefix}${extname(configuration.shellClient)} --mcp\n`,
-				0o500,
-			],
-			[
 				f.mcpConfig,
 				`${JSON.stringify({
 					mcpServers: {
-						[CLOUD_CLAUDE_MCP_SERVER_NAME]: { type: "stdio", command: CLAUDE_BOX_PATHS.mcpClient, args: [] },
+						[CLOUD_CLAUDE_MCP_SERVER_NAME]: {
+							type: "http",
+							url: `http://127.0.0.1:${MCP_PORT}/mcp`,
+							headers: { Authorization: `Bearer ${randomBytes(32).toString("base64url")}` },
+						},
 					},
 				})}\n`,
 				0o400,
 			],
 		];
 		for (const [path, text, mode] of files) await writeFile(path, text, { mode, flag: "wx" });
+		await writeFile(f.noChildren, claudeBoxNoChildrenFilter(), { mode: 0o400, flag: "wx" });
 		const relay = await startNativeCodexEgress({
 			root: scratchRoot,
 			signal: options.signal,
@@ -308,6 +308,7 @@ export async function startClaudeConversationBox(
 				...(options.proof ? { proof: options.proof } : {}),
 				spawnBox,
 				maxRetries: REVIEWER_RETRIES,
+				...(options.keyMeter ? { keyMeter: options.keyMeter } : {}),
 			});
 			const reviewer = new ClaudeCodeReviewer(
 				(input, reviewSignal) => pool.review(input, reviewSignal),
@@ -330,7 +331,7 @@ export async function startClaudeConversationBox(
 				mcpSocketPath: options.mcpSocketPath,
 				loginFolder,
 				keyOnDescriptor: secret !== undefined,
-				...(options.spending ? { spending: options.spending } : {}),
+				...(options.keyMeter ? { spending: claudeKeySpending(options.keyMeter) } : {}),
 				model: options.model,
 				effort: options.effort,
 				...(options.proof?.extraCa ? { extraCa: options.proof.extraCa } : {}),

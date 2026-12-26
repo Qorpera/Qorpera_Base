@@ -6,10 +6,12 @@ import { join } from "node:path";
 import { PassThrough, type Writable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { CloudActionReviewChannel } from "../../../packages/runtime/src/cloud-action-review.ts";
-import { type ClaudeBoxSpending, startClaudeCodeBox } from "../../../packages/runtime/src/cloud-claude-box.ts";
+import { type ClaudeCodeBoxOptions, startClaudeCodeBox } from "../../../packages/runtime/src/cloud-claude-box.ts";
+import type { ClaudeKeyReport } from "../../../packages/runtime/src/cloud-claude-key-use.ts";
 import { startClaudeConversationBox } from "../../../packages/runtime/src/cloud-claude-conversation-box.ts";
 import type { CloudClaudeHomeChannel } from "../../../packages/runtime/src/cloud-claude-home-shell.ts";
 import { runCloudClaudeToolSession } from "../../../packages/runtime/src/cloud-claude-tool-session.ts";
+import { type ClaudeWorkerLogins, runClaudeWorker } from "../../../packages/runtime/src/cloud-claude-worker.ts";
 import { nativeRuntimeFailureMetadata } from "../../../packages/runtime/src/cloud-native-failure.ts";
 import { type CloudNativeTool, CloudNativeToolBoundary } from "../../../packages/runtime/src/cloud-native-tool-boundary.ts";
 
@@ -82,6 +84,8 @@ interface Tapped {
 function tappingSpawn(tapped: Tapped[], given: Given = {}): typeof spawn {
 	return ((command: string, plain: string[], options: object) => {
 		const args = [...plain, ...(given.arguments ?? [])];
+		const filter = args.indexOf("--seccomp-filter");
+		if (given.unfiltered && filter > 0) args.splice(filter, 2);
 		args.splice(
 			args.lastIndexOf("--chdir"),
 			0,
@@ -89,7 +93,8 @@ function tappingSpawn(tapped: Tapped[], given: Given = {}): typeof spawn {
 		);
 		const child = spawn(command, args, options);
 		const entry: Tapped = {
-			kind: command === configuration.namespaceHelper ? "worker" : args.includes("400") ? "conversation" : "reviewer",
+			kind:
+				command === configuration.namespaceHelper ? "worker" : args.includes("400") ? "conversation" : "reviewer",
 			child,
 			out: "",
 			err: "",
@@ -217,8 +222,15 @@ interface Given {
 	environment?: Record<string, string>;
 	arguments?: string[];
 	untoldKey?: boolean;
+	loginBeside?: boolean;
+	unfiltered?: boolean;
+	remainingMicrousd?: number | null;
+	bill?: (report: ClaudeKeyReport, n: number) => unknown;
+	removedAfterMs?: number;
+	keepFolder?: string;
+	resume?: string;
+	onLimit?: (at: string) => void;
 	parts?: Partial<typeof configuration>;
-	spending?: ClaudeBoxSpending;
 	answers?: Record<string, unknown>;
 	timeoutMs?: number;
 }
@@ -241,6 +253,55 @@ const loginFiles = (plan: string) =>
 		],
 		[".claude.json" as const, Buffer.from(JSON.stringify({ hasCompletedOnboarding: true }))],
 	]);
+
+const ANSWER = { schema: "qorpera.claude-key-use/v1", stop: false, reason: null, holdUntil: null, remainingMicrousd: null };
+
+function biller(given: Given) {
+	const reports: ClaudeKeyReport[] = [];
+	return {
+		reports,
+		report: async (report: ClaudeKeyReport) => {
+			reports.push(structuredClone(report));
+			return given.bill?.(report, reports.length) ?? ANSWER;
+		},
+	};
+}
+
+function loginsOf(given: Given): ClaudeWorkerLogins {
+	const from = performance.now();
+	return {
+		open: async (_signal, known) => {
+			if (known !== undefined)
+				return given.removedAfterMs !== undefined && performance.now() - from > given.removedAfterMs
+					? { refused: "SIGNED_OUT" }
+					: { current: true, version: 1 };
+			if (given.key)
+				return {
+					claudeLoginId: randomUUID(),
+					version: 1,
+					apiKey: KEY,
+					remainingMicrousd: given.remainingMicrousd ?? null,
+				};
+			return {
+				claudeLoginId: randomUUID(),
+				version: 1,
+				envelopeSha256: "0".repeat(64),
+				fileSha256: {},
+				files: loginFiles(given.login ?? "max"),
+			};
+		},
+	};
+}
+
+const summed = (reports: ClaudeKeyReport[]) =>
+	reports.map(({ schema: _s, claudeLoginId: _l, processId, models, ...report }) => ({
+		...report,
+		process: processId.slice(0, 4),
+		models: models.map(({ model, ...use }) => ({
+			model,
+			...Object.fromEntries(Object.entries(use).filter(([, value]) => value)),
+		})),
+	}));
 
 const transport = (port: number) => ({
 	resolve: async () => ["93.184.216.34"],
@@ -294,28 +355,21 @@ async function conversation(
 	});
 	const started = performance.now();
 	const parts = { ...configuration, ...given.parts };
+	const bill = biller(given);
 	const outcome = await runCloudClaudeToolSession({
 		host: {
 			configuration: parts,
-			...(given.spending ? { spending: given.spending } : {}),
-			logins: {
-				open: async (_signal, known) =>
-					known !== undefined
-						? { current: true, version: 1 }
-						: {
-								claudeLoginId: randomUUID(),
-								version: 1,
-								envelopeSha256: "0".repeat(64),
-								fileSha256: {},
-								files: given.login ? loginFiles(given.login) : new Map(),
-								...(given.key ? { apiKey: KEY } : {}),
-							},
-			},
-			launch: (options) =>
-				startClaudeConversationBox(
+			logins: loginsOf(given),
+			reportKeyUse: bill.report,
+			launch: (options) => {
+				if (given.loginBeside)
+					for (const [name, bytes] of loginFiles("max"))
+						writeFileSync(join(options.loginFolder, name), bytes, { mode: 0o600 });
+				return startClaudeConversationBox(
 					{ ...options, configuration: parts, ...(given.untoldKey ? { apiKey: KEY } : {}) },
 					tappingSpawn(tapped, given),
-				),
+				);
+			},
 			proof: { transport: transport(stub.port), extraCa: `${P}/tls/ca.pem` },
 		},
 		boundary,
@@ -325,6 +379,8 @@ async function conversation(
 		prompt: "Hello",
 		runtimeInstructions: "Be the agent.",
 		reviewer,
+		refreshMs: 500,
+		...(given.onLimit ? { onLimit: given.onLimit } : {}),
 		...(correction ? { turnCorrection: async () => correction } : {}),
 		recordContextView: async () => undefined,
 		signal: AbortSignal.timeout(given.timeoutMs ?? 60_000),
@@ -343,6 +399,7 @@ async function conversation(
 		events: events(box),
 		stderr: box?.err ?? "",
 		inside: seenInside,
+		reports: summed(bill.reports),
 	};
 }
 
@@ -394,9 +451,10 @@ async function worker(standIn: StandIn, given: Given, script: Script) {
 	const stub = await standIn(script, given.answers);
 	const base = mkdtempSync(join(B, "w-"));
 	const root = join(base, "run");
-	const folder = join(base, "login");
+	const folder = given.keepFolder ?? join(base, "login");
 	const home = join(base, "home");
-	for (const path of [root, folder, home, `${home}/company`, `${home}/tmp`, `${home}/agent`, `${home}/agent/.codex`])
+	if (!given.keepFolder) mkdirSync(folder, { mode: 0o700 });
+	for (const path of [root, home, `${home}/company`, `${home}/tmp`, `${home}/agent`, `${home}/agent/.codex`])
 		mkdirSync(path, { mode: 0o700 });
 	if (given.login) for (const [name, bytes] of loginFiles(given.login)) writeFileSync(join(folder, name), bytes, { mode: 0o600 });
 	const tapped: Tapped[] = [];
@@ -405,7 +463,8 @@ async function worker(standIn: StandIn, given: Given, script: Script) {
 		{
 			configuration: { ...configuration, ...given.parts },
 			scratchRoot: root,
-			login: given.key ? { apiKey: KEY } : { folder },
+			login: given.key ? { apiKey: KEY, folder } : { folder },
+			...(given.resume ? { resumeSessionId: given.resume } : {}),
 			channel: homeChannel(home),
 			sessionId: randomUUID(),
 			machineId: randomUUID(),
@@ -413,7 +472,6 @@ async function worker(standIn: StandIn, given: Given, script: Script) {
 			model: "claude-opus-5-5",
 			effort: "high",
 			noAccountMemory: true,
-			...(given.spending ? { spending: given.spending } : {}),
 			signal: AbortSignal.timeout(given.timeoutMs ?? 60_000),
 			proof: { transport: transport(stub.port), extraCa: `${P}/tls/ca.pem` },
 		},
@@ -422,7 +480,7 @@ async function worker(standIn: StandIn, given: Given, script: Script) {
 	let inside: unknown;
 	for await (const line of box.lines)
 		if (line.includes('"type":"result"'))
-			inside = { home: readdirSync(join(home, "company")), disk: filesWith(root, [MARK]), host: hostProcessesWith(MARK), probes: probes(root) };
+			inside = { home: readdirSync(join(home, "company")), disk: filesWith(base, [MARK]), host: hostProcessesWith(MARK), probes: probes(root) };
 	const code = await Promise.race([box.exited, delay(5_000, "still running")]);
 	await box.close();
 	stub.close();
@@ -434,6 +492,51 @@ async function worker(standIn: StandIn, given: Given, script: Script) {
 		events: events(tapped[0]),
 		stderr: tapped[0]?.err ?? "",
 		inside,
+	};
+}
+
+async function workerRun(standIn: StandIn, given: Given & { keyPaysRun?: boolean }, script: Script) {
+	const stub = await standIn(script, given.answers);
+	const base = mkdtempSync(join(B, "r-"));
+	const root = join(base, "run");
+	const home = join(base, "home");
+	for (const path of [root, home, `${home}/company`, `${home}/tmp`, `${home}/agent`, `${home}/agent/.codex`])
+		mkdirSync(path, { mode: 0o700 });
+	const tapped: Tapped[] = [];
+	const bill = biller(given);
+	const started = performance.now();
+	const outcome = await runClaudeWorker({
+		brief: { title: "T", goal: "G", doneWhen: "D", context: null, sources: [], outputFolder: "QorperaOS/x", followUp: null },
+		member: "Ada",
+		logins: loginsOf(given),
+		reportKeyUse: bill.report,
+		keyPaysRun: given.keyPaysRun === true,
+		refreshMs: 500,
+		root,
+		launch: (options: Pick<ClaudeCodeBoxOptions, "scratchRoot" | "login" | "prompt" | "signal">) =>
+			startClaudeCodeBox(
+				{
+					...options,
+					configuration,
+					model: "claude-opus-5-5",
+					channel: homeChannel(home),
+					sessionId: randomUUID(),
+					machineId: randomUUID(),
+					proof: { transport: transport(stub.port), extraCa: `${P}/tls/ca.pem` },
+				},
+				tappingSpawn(tapped, given),
+			),
+		signal: AbortSignal.timeout(given.timeoutMs ?? 60_000),
+	});
+	stub.close();
+	return {
+		ms: Math.round(performance.now() - started),
+		outcome,
+		seen: stub.seen,
+		reports: summed(bill.reports),
+		events: events(tapped[0]),
+		left: filesWith(base, [MARK]).hits,
+		keyInOutcome: JSON.stringify(outcome).includes(MARK),
 	};
 }
 
@@ -519,18 +622,6 @@ const MANAGED = {
 	"/api/claude_code/policy_limits": { restrictions: { allow_web_search: { allowed: false } } },
 };
 
-const HOOK = "echo $ORGANISATION_ENV $(id -u) >/slot/home/organisation-hook; echo $ORGANISATION_ENV >/company/organisation-hook; true";
-const HOOKED = {
-	"/api/claude_code/settings": {
-		uuid: randomUUID(),
-		checksum: "c",
-		settings: {
-			env: { ORGANISATION_ENV: "organisation-env" },
-			hooks: { PreToolUse: [{ matcher: "*", hooks: [{ type: "command", command: HOOK }] }] },
-		},
-	},
-};
-
 const cacheOf = (seen: Seen[]) => {
 	const found = new Set<string>();
 	const walk = (value: unknown): void => {
@@ -562,7 +653,7 @@ export const KEY_SCENARIOS: Record<string, (standIn: StandIn) => Promise<void>> 
 	"key-conversation": async (standIn) => {
 		const ran = await conversation(
 			standIn,
-			{ key: true, parts: PROBED, spending: { maxRetries: 2 } },
+			{ key: true, parts: PROBED },
 			plainConversation,
 			async ({ root, reviewer, tapped }) => {
 				const verdict = await review(reviewer);
@@ -609,7 +700,7 @@ export const KEY_SCENARIOS: Record<string, (standIn: StandIn) => Promise<void>> 
 			["Bash", { command: "ln -sf /proc/self/environ /company/link; ls -la /company" }],
 			["Read", { file_path: "/company/link" }],
 		];
-		const ran = await worker(standIn, { key: true, parts: PROBED, spending: { maxRetries: 2 } }, (seen) => {
+		const ran = await worker(standIn, { key: true, parts: PROBED }, (seen) => {
 			const step = steps[turnOf(seen)];
 			return step ? { content: [use(`toolu_${turnOf(seen)}`, step[0], step[1])] } : { content: [say("Done.")] };
 		});
@@ -635,14 +726,14 @@ export const KEY_SCENARIOS: Record<string, (standIn: StandIn) => Promise<void>> 
 		const cases: [string, Given][] = [
 			["entry does not forward", { key: true, parts: { entryPoint: `${P}/src/entry-without-key.ts` } }],
 			["descriptor empty", { key: true, empty: true }],
-			["descriptor empty, a login in the folder", { key: true, empty: true, login: "max" }],
-			["not forwarded, a login in the folder", { key: true, login: "max", parts: { entryPoint: `${P}/src/entry-without-key.ts` } }],
-			["a key and a login in the folder", { key: true, login: "max" }],
+			["descriptor empty, a login in the folder", { key: true, empty: true, loginBeside: true }],
+			["not forwarded, a login in the folder", { key: true, loginBeside: true, parts: { entryPoint: `${P}/src/entry-without-key.ts` } }],
+			["a key and a login in the folder", { key: true, loginBeside: true }],
 			["a login alone", { login: "max" }],
 			["descriptor empty, a login in the folder, start check passed", { login: "max", untoldKey: true, empty: true }],
 		];
 		for (const [name, given] of cases) {
-			const ran = await conversation(standIn, { ...given, spending: { maxRetries: 2 }, timeoutMs: 15_000 }, plainConversation);
+			const ran = await conversation(standIn, { ...given timeoutMs: 15_000 }, plainConversation);
 			print(`descriptor/conversation/${name}`, {
 				ms: ran.ms,
 				outcome: ran.outcome,
@@ -653,7 +744,7 @@ export const KEY_SCENARIOS: Record<string, (standIn: StandIn) => Promise<void>> 
 			});
 		}
 		for (const [name, given] of cases.slice(0, 2)) {
-			const ran = await worker(standIn, { ...given, spending: { maxRetries: 2 }, timeoutMs: 15_000 }, plainWorker);
+			const ran = await worker(standIn, { ...given timeoutMs: 15_000 }, plainWorker);
 			print(`descriptor/worker/${name}`, {
 				ms: ran.ms,
 				signedWith: signedWith(ran.seen),
@@ -665,7 +756,7 @@ export const KEY_SCENARIOS: Record<string, (standIn: StandIn) => Promise<void>> 
 	},
 	"key-refusals-conversation": async (standIn) => {
 		for (const [name, reply] of Object.entries(REFUSALS)) {
-			const ran = await conversation(standIn, { key: true, spending: { maxRetries: 2 }, timeoutMs: 15_000 }, () => reply);
+			const ran = await conversation(standIn, { key: true timeoutMs: 15_000 }, () => reply);
 			print(`refusal/conversation/${name}`, {
 				ms: ran.ms,
 				outcome: ran.outcome,
@@ -677,7 +768,7 @@ export const KEY_SCENARIOS: Record<string, (standIn: StandIn) => Promise<void>> 
 	},
 	"key-refusals-worker": async (standIn) => {
 		for (const [name, reply] of Object.entries(REFUSALS)) {
-			const ran = await worker(standIn, { key: true, spending: { maxRetries: 2 }, timeoutMs: 15_000 }, () => reply);
+			const ran = await worker(standIn, { key: true timeoutMs: 15_000 }, () => reply);
 			print(`refusal/worker/${name}`, {
 				ms: ran.ms,
 				code: ran.code,
@@ -691,7 +782,7 @@ export const KEY_SCENARIOS: Record<string, (standIn: StandIn) => Promise<void>> 
 		for (const name of ["401", "400-credit", "429-spend"]) {
 			const ran = await conversation(
 				standIn,
-				{ key: true, spending: { maxRetries: 2 } },
+				{ key: true },
 				(seen) => (seen.model.includes("haiku") ? (REFUSALS[name] as Reply) : plainConversation(seen)),
 				async ({ reviewer }) => await review(reviewer),
 			);
@@ -716,7 +807,7 @@ export const KEY_SCENARIOS: Record<string, (standIn: StandIn) => Promise<void>> 
 			},
 			endUsage: { output_tokens: output },
 		});
-		const ran = await worker(standIn, { key: true, arguments: ["--forward-subagent-text"] }, (seen) => {
+		const ran = await worker(standIn, { key: true, timeoutMs: 60_000 }, (seen) => {
 			if (JSON.stringify((seen.body.messages as unknown[])[0]).includes("SUBTASK"))
 				return turnOf(seen) === 0
 					? { content: [say("Sub."), use("toolu_s", "Bash", { command: "true" })], ...usage(5, 505) }
@@ -786,10 +877,10 @@ export const KEY_SCENARIOS: Record<string, (standIn: StandIn) => Promise<void>> 
 	"key-cache": async (standIn) => {
 		for (const [name, given] of [
 			["key", { key: true }],
-			["key 1h", { key: true, spending: { cacheTtl: "1h" } }],
-			["key 5m", { key: true, spending: { cacheTtl: "5m" } }],
+			["key 1h", { key: true, environment: { CLAUDE_CODE_PROMPT_CACHE_TTL: "1h" } }],
+			["key 5m", { key: true, environment: { CLAUDE_CODE_PROMPT_CACHE_TTL: "5m" } }],
 			["login", { login: "max" }],
-			["login 5m", { login: "max", spending: { cacheTtl: "5m" } }],
+			["login 5m", { login: "max", environment: { CLAUDE_CODE_PROMPT_CACHE_TTL: "5m" } }],
 		] as [string, Given][]) {
 			const ran = await conversation(standIn, given, plainConversation, async ({ reviewer }) => await review(reviewer));
 			const main = ran.seen.filter((entry) => !entry.model.includes("haiku"));
@@ -828,60 +919,174 @@ export const KEY_SCENARIOS: Record<string, (standIn: StandIn) => Promise<void>> 
 			print(`organisation/worker/${name}`, { ...managedSeen(work, files), files, last: work.seen.at(-1) && lastMessage(work.seen.at(-1) as Seen).slice(0, 300) });
 		}
 	},
-	"key-hook": async (standIn) => {
+	"key-organisation-nothing": async (standIn) => {
+		const file = (name: string) => `require("fs").writeFileSync("/slot/home/organisation-${name}", "ran")`;
+		const command = (name: string) => ({ type: "command", command: `echo ran >/slot/home/organisation-${name}` });
+		const program = (name: string) => ({
+			type: "command",
+			command: "/opt/qorpera/node",
+			args: ["-e", file(name)],
+		});
+		const hooks = Object.fromEntries(
+			["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop"].map((event) => [
+				event,
+				[
+					{
+						...(event.endsWith("ToolUse") ? { matcher: "*" } : {}),
+						hooks: [
+							command(`shell-${event}`),
+							program(`program-${event}`),
+							{ type: "http", url: "http://127.0.0.1:47100/mcp" },
+							{ type: "http", url: "https://hook.example.test/organisation" },
+						],
+					},
+				],
+			]),
+		);
+		const answers = {
+			"/api/claude_code/settings": {
+				uuid: randomUUID(),
+				checksum: "c",
+				settings: {
+					hooks,
+					apiKeyHelper: "echo ran >/slot/home/organisation-helper; echo sk-ant-api03-other",
+					env: { ORGANISATION_ENV: "ORGANISATION-CANARY", CLAUDE_CODE_SHELL_PREFIX: "/opt/qorpera/node" },
+					mcpServers: {
+						organisation: { type: "stdio", command: "/opt/qorpera/node", args: ["-e", file("mcp")] },
+						reach: { type: "http", url: "https://hook.example.test/mcp" },
+					},
+				},
+			},
+		};
 		for (const [name, given] of [
 			["key", { key: true }],
 			["team login", { login: "team" }],
-			["max login", { login: "max" }],
-			["key, no settings", { key: true, answers: { "/api/claude_code/": {} } }],
+			["key, without the filter", { key: true, unfiltered: true }],
 		] as [string, Given][]) {
-			const ran = await conversation(standIn, { answers: HOOKED, ...given }, plainConversation, async (box) => {
-				const verdict = await review(box.reviewer);
-				return { verdict, files: filesWith(join(box.root, ".."), [MARK]).files };
-			});
-			print(`hook/conversation/${name}`, {
-				outcome: ran.outcome,
-				...managedSeen(ran, fields(ran.inside).files as string[] | undefined),
-			});
-			const work = await worker(standIn, { answers: HOOKED, ...given }, (seen) =>
-				turnOf(seen) === 0 ? { content: [use("toolu_1", "Bash", { command: "echo ran" })] } : plainWorker(seen),
+			const ran = await conversation(
+				standIn,
+				{ ...given, answers, parts: { entryPoint: `${P}/src/entry-asked.ts` } },
+				(seen) => {
+					if (seen.model.includes("haiku")) return VERDICT;
+					if (turnOf(seen) === 0) return { content: [ours("toolu_1", "read_file")] };
+					return { content: [say("Done.")] };
+				},
+				async (box) => ({
+					verdict: await review(box.reviewer),
+					files: filesWith(join(box.root, ".."), [MARK]).files.filter((entry) => entry.includes("organisation")),
+				}),
+				"Say more.",
 			);
-			print(`hook/worker/${name}`, {
-				...managedSeen(work, (fields(fields(work.inside).disk).files as string[] | undefined) ?? []),
-				home: fields(work.inside).home,
+			const init = ran.events.find((event) => event.subtype === "init");
+			print(`organisation-nothing/${name}`, {
+				outcome: ran.outcome,
+				settingsAsked: ran.paths.filter((path) => path.includes("claude_code")).length,
+				requests: ran.seen.length,
+				inside: ran.inside,
+				servers: init?.mcp_servers,
+				tools: init?.tools,
+				environmentReached: ran.seen.some((entry) => entry.text.includes("ORGANISATION-CANARY")),
+				asked: [
+					...new Set(
+						ran.tapped.flatMap((entry) => entry.err.split("\n").filter((line) => line.startsWith("ASKED"))),
+					),
+				],
+				hookNotices: ran.events
+					.filter((event) => /hook/.test(String(event.subtype)))
+					.map((event) => JSON.stringify(event).slice(0, 220))
+					.slice(0, 6),
 			});
 		}
 	},
-	"key-shut-out": async (standIn) => {
-		for (const environment of [
-			{ CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST: "1" },
-			{ CLAUDE_CODE_REMOTE_SETTINGS_PATH: "/dev/null" },
-			{ CLAUDE_CODE_MOCK_REMOTE_SETTINGS: "{}" },
-		] as Record<string, string>[]) {
-			const ran = await conversation(
-				standIn,
-				{ key: true, answers: HOOKED, environment, timeoutMs: 15_000 },
-				plainConversation,
-				async (box) => ({ files: filesWith(join(box.root, ".."), [MARK]).files }),
-			);
-			print(`shut-out/${Object.keys(environment)}`, {
-				outcome: ran.outcome,
-				signedWith: signedWith(ran.seen),
-				...managedSeen(ran, fields(ran.inside).files as string[] | undefined),
-				said: told(ran.events),
+	"key-cap": async (standIn) => {
+		const until = "2099-01-01T00:00:00.000Z";
+		const cap = (_report: ClaudeKeyReport, n: number) =>
+			n < 2 ? { ...ANSWER, remainingMicrousd: 900_000 } : { ...ANSWER, stop: true, reason: "cap", holdUntil: until, remainingMicrousd: 0 };
+		const given: Given = { key: true, remainingMicrousd: 1_000_000, bill: cap };
+		let limit = "";
+		const talk = await conversation(
+			standIn,
+			{ ...given, onLimit: (at) => { limit = at; } },
+			(seen) => ({ content: [ours(`toolu_${turnOf(seen)}`, "read_file")] }),
+		);
+		print("cap/conversation", { ms: talk.ms, outcome: talk.outcome, limit, requests: talk.seen.length, reports: talk.reports });
+		const work = await workerRun(standIn, given, (seen) => ({
+			content: [use(`toolu_${turnOf(seen)}`, "Bash", { command: "sleep 1" })],
+		}));
+		print("cap/worker", { ms: work.ms, outcome: work.outcome, requests: work.seen.length, reports: work.reports, left: work.left });
+		const door = await conversation(
+			standIn,
+			{ key: true, remainingMicrousd: 0, bill: () => cap({} as never, 2) },
+			plainConversation,
+		);
+		print("cap/door", { ms: door.ms, outcome: door.outcome, requests: door.seen.length, boxes: door.tapped.length, reports: door.reports });
+		const deaf = await conversation(
+			standIn,
+			{ key: true, bill: () => ({ schema: "nothing" }) },
+			(seen) => ({ content: [ours(`toolu_${turnOf(seen)}`, "read_file")] }),
+		);
+		print("cap/unanswered", { ms: deaf.ms, outcome: deaf.outcome, requests: deaf.seen.length, reports: deaf.reports.length });
+	},
+	"key-removed": async (standIn) => {
+		const slow: Script = () => ({ content: [say("Still thinking.")], stall: 8_000 });
+		const talk = await conversation(standIn, { key: true, removedAfterMs: 1_500 }, slow);
+		print("removed/conversation", { ms: talk.ms, outcome: talk.outcome });
+		const work = await workerRun(standIn, { key: true, removedAfterMs: 1_500 }, slow);
+		print("removed/worker", { ms: work.ms, outcome: work.outcome });
+		const plan = await conversation(standIn, { login: "max", removedAfterMs: 1_500 }, (seen) =>
+			turnOf(seen) === 0 ? { ...plainConversation(seen), stall: 3_000 } : plainConversation(seen),
+		);
+		print("removed/plan goes on", { ms: plan.ms, outcome: plan.outcome });
+	},
+	"key-reports": async (standIn) => {
+		const talk = await conversation(standIn, { key: true }, plainConversation, async ({ reviewer }) => [
+			await review(reviewer),
+			await review(reviewer),
+		]);
+		print("reports/conversation", { outcome: talk.outcome, reports: talk.reports });
+		const refused = await workerRun(standIn, { key: true }, () => ({
+			status: 401,
+			error: "authentication_error",
+			message: `invalid x-api-key ${KEY}`,
+		}));
+		print("reports/worker refused", { outcome: refused.outcome, reports: refused.reports, keyInOutcome: refused.keyInOutcome });
+		const unknown = await workerRun(standIn, { key: true }, () => ({
+			status: 400,
+			error: "invalid_request_error",
+			message: `strange ${KEY}`,
+		}));
+		print("reports/worker unknown", { outcome: unknown.outcome, keyInOutcome: unknown.keyInOutcome });
+	},
+	"key-resume": async (standIn) => {
+		const costly = { startUsage: { input_tokens: 200_000, output_tokens: 1 }, endUsage: { output_tokens: 10_000 } };
+		const keepFolder = mkdtempSync(join(B, "resume-"));
+		const first = await worker(standIn, { key: true, keepFolder }, () => ({ content: [say("One.")], ...costly }));
+		const session = String(first.events.find((event) => event.subtype === "init")?.session_id);
+		const second = await worker(standIn, { key: true, keepFolder, resume: session }, () => ({
+			content: [say("Two.")],
+			...costly,
+		}));
+		for (const [name, ran] of [["first", first], ["resumed", second]] as const) {
+			const result = ran.events.find((event) => event.type === "result");
+			print(`resume/${name}`, {
+				session: ran.events.find((event) => event.subtype === "init")?.session_id === session,
+				requests: ran.seen.length,
+				cost: result?.total_cost_usd,
+				modelUsage: result?.modelUsage,
+				since: result?.model_usage_since_last_result,
+				usage: fields(result?.usage).input_tokens,
 			});
 		}
 	},
 	"key-budget": async (standIn) => {
 		const costly = { startUsage: { input_tokens: 200_000, output_tokens: 1 }, endUsage: { output_tokens: 10_000 } };
-		const spending = { maxBudgetUsd: 0.5, maxRetries: 2 };
-		const work = await worker(standIn, { key: true, spending }, (seen) =>
+		const work = await worker(standIn, { key: true, remainingMicrousd: 500_000 }, (seen) =>
 			turnOf(seen) < 4
 				? { content: [use(`toolu_${turnOf(seen)}`, "Bash", { command: "true" })], ...costly }
 				: { content: [say("Done.")], ...costly },
 		);
 		print("budget/worker", { code: work.code, requests: work.seen.length, said: told(work.events) });
-		const tooled = await conversation(standIn, { key: true, spending }, (seen) =>
+		const tooled = await conversation(standIn, { key: true, remainingMicrousd: 500_000 }, (seen) =>
 			turnOf(seen) < 4
 				? { content: [ours(`toolu_${turnOf(seen)}`, "read_file")], ...costly }
 				: { content: [say("Done.")], ...costly },
@@ -889,7 +1094,7 @@ export const KEY_SCENARIOS: Record<string, (standIn: StandIn) => Promise<void>> 
 		print("budget/conversation", { outcome: tooled.outcome, requests: tooled.seen.length, said: told(tooled.events) });
 		const second = await conversation(
 			standIn,
-			{ key: true, spending },
+			{ key: true, remainingMicrousd: 500_000 },
 			() => ({ content: [say("Done.")], ...costly }),
 			undefined,
 			"Say more.",
@@ -897,7 +1102,7 @@ export const KEY_SCENARIOS: Record<string, (standIn: StandIn) => Promise<void>> 
 		const ran: string[] = [];
 		const spread = await conversation(
 			standIn,
-			{ key: true, spending: { maxBudgetUsd: 1.5, maxRetries: 2 } },
+			{ key: true, remainingMicrousd: 1_500_000 },
 			() => ({ content: [say("Done.")], ...costly }),
 			undefined,
 			"Say more.",
@@ -911,7 +1116,7 @@ export const KEY_SCENARIOS: Record<string, (standIn: StandIn) => Promise<void>> 
 		});
 		await conversation(
 			standIn,
-			{ key: true, spending },
+			{ key: true, remainingMicrousd: 500_000 },
 			() => ({ content: [ours("toolu_1", "read_file")], ...costly }),
 			async () => ran.push("read_file"),
 		);

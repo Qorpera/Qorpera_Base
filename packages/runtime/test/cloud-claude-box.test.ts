@@ -29,7 +29,6 @@ import {
 	claudeBoxStdoutLines,
 	claudeReviewerArguments,
 	claudeReviewerInvocation,
-	claudeReviewerVerdict,
 	claudeWarmReviewerArguments,
 	claudeWarmReviewerInvocation,
 	startClaudeCodeBox,
@@ -337,7 +336,8 @@ it("reviews in a box of its own: no tools, no home, no shell, the run's own sign
 	expect(claudeReviewerArguments("haiku")).toEqual([
 		"-p",
 		"--output-format",
-		"json",
+		"stream-json",
+		"--verbose",
 		"--max-turns",
 		"1",
 		"--tools",
@@ -370,16 +370,6 @@ it("reviews in a box of its own: no tools, no home, no shell, the run's own sign
 		});
 	expect(CLAUDE_ACTION_REVIEW_ANSWER).toContain('"guards"');
 	expect(CLOUD_ACTION_REVIEW_INSTRUCTIONS).toContain("qorpera.review_verdict");
-});
-
-it("reads the verdict from the reviewer's one result, and nothing else", () => {
-	const verdict = { decision: "allow", ruleIds: [], builtIn: "none", reason: "Fine.", proposedRule: "" };
-	const result = (text: string, error = false) =>
-		JSON.stringify({ type: "result", subtype: error ? "error_max_turns" : "success", is_error: error, result: text });
-	expect(claudeReviewerVerdict(`${result(`Here: ${JSON.stringify(verdict)}`)}\n`)).toEqual(verdict);
-	expect(() => claudeReviewerVerdict(result(JSON.stringify(verdict), true))).toThrow("no verdict");
-	expect(() => claudeReviewerVerdict(result("I cannot decide."))).toThrow("no verdict");
-	expect(() => claudeReviewerVerdict("")).toThrow();
 });
 
 it("reviews one at a time, and a closed reviewer starts none", async () => {
@@ -496,9 +486,13 @@ it("keeps a warm stream-json reviewer alive across allow verdicts, recycles on d
 		model: "haiku",
 	});
 	expect(inv.slice(inv.indexOf("--") + 1)).toEqual([
-		"/usr/bin/node",
+		"/opt/qorpera/node",
 		"/opt/qorpera/native-entry.mjs",
 		`${scratch}/egress.sock`,
+		"/opt/qorpera/setpriv",
+		"--seccomp-filter",
+		"/opt/qorpera/no-children.bpf",
+		"--",
 		"/opt/claude/claude",
 		...warmArgs,
 	]);
@@ -555,6 +549,7 @@ it("keeps a warm stream-json reviewer alive across allow verdicts, recycles on d
 						: msg.message.content.includes("ASK")
 							? "ask"
 							: "allow";
+					stdout.write(`${JSON.stringify({ type: "system", subtype: "init", apiKeySource: "none" })}\n`);
 					stdout.write(`${JSON.stringify({ type: "assistant", message: {} })}\n`);
 					stdout.write(
 						`${JSON.stringify({
@@ -573,6 +568,7 @@ it("keeps a warm stream-json reviewer alive across allow verdicts, recycles on d
 			});
 			stdin.on("end", () => {
 				if (isWarm) return;
+				stdout.write(`${JSON.stringify({ type: "system", subtype: "init", apiKeySource: "none" })}\n`);
 				stdout.end(
 					`${JSON.stringify({
 						type: "result",

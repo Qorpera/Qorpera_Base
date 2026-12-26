@@ -60,8 +60,16 @@ export const CLAUDE_RUN_WORDS: readonly (readonly [string, string])[] = [
 	],
 ];
 
-export function claudeRunWords(text: string): string {
-	return CLAUDE_RUN_WORDS.reduce((said, [shared, claude]) => said.replaceAll(shared, claude), text);
+const KEY_WORDS: readonly (readonly [string, string])[] = [
+	["the member's Claude login", "the member's Anthropic API key"],
+	["the Claude login this run is on", "the Anthropic API key this run is on"],
+];
+
+export function claudeRunWords(text: string, paidByKey = false): string {
+	return CLAUDE_RUN_WORDS.reduce((said, [shared, claude]) => {
+		const words = paidByKey ? KEY_WORDS.reduce((of, [login, key]) => of.replaceAll(login, key), claude) : claude;
+		return said.replaceAll(shared, words);
+	}, text);
 }
 
 function claudeRunTool(tool: CloudNativeTool): CloudNativeTool {
@@ -95,11 +103,13 @@ export function claudeRunToolsOnDemand(
 	return { ...offered, tools: offered.tools.map(claudeRunTool) };
 }
 
-export function claudeRunInstructions(has: (tool: string) => boolean): string[] {
+export function claudeRunInstructions(has: (tool: string) => boolean, paidByKey = false): string[] {
 	if (has("verify_surface_session")) return [];
 	const lines = [
 		"\n# This run is on Claude",
-		"A member's Claude login pays for this run and for what follows from it: the workers, coworkers, coding sessions and Interface sessions you start here run on Claude too.",
+		paidByKey
+			? "A member's Anthropic API key pays for this run, and Anthropic bills them for what it uses. The workers, coworkers, coding sessions and Interface sessions you start here run on Claude and are paid by that key too."
+			: "A member's Claude login pays for this run and for what follows from it: the workers, coworkers, coding sessions and Interface sessions you start here run on Claude too.",
 		...(has("steer_surface_session") && has("ask_member")
 			? [
 					"- When an Interface session on Claude needs an answer from the member, ask on a card (ask_member), never only in your message: an answer in plain text may run on another model, which cannot steer the session.",
@@ -107,7 +117,7 @@ export function claudeRunInstructions(has: (tool: string) => boolean): string[] 
 			: []),
 		...(has("manage_routine")
 			? [
-					"- A routine you save here is paid by that login too. It runs on a clock, at a time you choose, or once a todo or human task is done (when_done), never on files, events, code or data changes. One that manage_routine lists without claude, or with claude.own false, is paid by another login: from here you can only pause, conclude or remove it.",
+					`- A routine you save here is paid by that ${paidByKey ? "key" : "login"} too. It runs on a clock, at a time you choose, or once a todo or human task is done (when_done), never on files, events, code or data changes. One that manage_routine lists without claude, or with claude.own false, is paid by another login: from here you can only pause, conclude or remove it.`,
 				]
 			: []),
 		...(has("save_app") || has("create_surface")
