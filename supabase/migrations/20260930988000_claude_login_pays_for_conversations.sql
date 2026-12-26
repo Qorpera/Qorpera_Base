@@ -244,6 +244,10 @@ begin
 				and retried.sponsor_binding_id = new.sponsor_binding_id) then
 			perform public.qorpera_assert_conversation_payer(new.session_id, new.sponsor_binding_id);
 		end if;
+		if public.qorpera_binding_claude_login(new.sponsor_binding_id) is not null then
+			update public.qorpera_session_models set claude_engine = true
+			where session_id = new.session_id and not claude_engine;
+		end if;
 	elsif new.sponsor_binding_id is distinct from old.sponsor_binding_id
 		and (public.qorpera_binding_claude_login(new.sponsor_binding_id) is not null
 			or public.qorpera_binding_claude_login(old.sponsor_binding_id) is not null) then

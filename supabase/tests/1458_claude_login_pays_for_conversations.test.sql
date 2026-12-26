@@ -280,6 +280,12 @@ begin
 			jsonb_build_object('source_kind', 'wake', 'source_id', v_wake.id)),
 			public.qorpera_sponsor_binding_connection(v_run.sponsor_binding_id)),
 			'9: a worker that holds its slot starts even when the cap was lowered since');
+		set local session_replication_role = replica;
+		update public.qorpera_wake_occurrences set status = 'failed', finished_at = clock_timestamp() where id = v_wake.id;
+		set local session_replication_role = origin;
+		perform pg_temp.base_assert(not public.qorpera_claude_run_slot_free(jsonb_populate_record(v_run,
+			jsonb_build_object('source_kind', 'wake', 'source_id', v_wake.id)),
+			public.qorpera_sponsor_binding_connection(v_run.sponsor_binding_id)), '9: but not on a slot whose work has ended');
 		raise exception 'clp-undo';
 	exception when raise_exception then if sqlerrm <> 'clp-undo' then raise; end if;
 	end;
@@ -373,6 +379,21 @@ begin
 
 	begin
 		set local session_replication_role = replica;
+		insert into public.qorpera_cloud_routines(profile_id, environment_id, client_routine_id, created_by_user_id, origin,
+			owner_staff_agent_id, routine_key, folder_environment_id, folder_path, folder_path_version, folder_commit_id)
+		values (pg_temp.clp_company(), v_environment, extensions.gen_random_uuid(), pg_temp.clp_owner(), 'agent', pg_temp.clp_bob(), 'daily',
+			v_environment, 'QorperaOS/agents/bob/routines/daily.md', extensions.gen_random_uuid(), extensions.gen_random_uuid());
+		set local session_replication_role = origin;
+		perform pg_temp.base_assert(position('moved from a conversation on Claude' in public.qorpera_folder_structured_decide(v_environment,
+			v, extensions.gen_random_uuid(), 1, '{"op":"move","from":"QorperaOS/agents/bob/routines/daily.md",
+				"to":"QorperaOS/agents/carol/routines/daily.md"}', 'QorperaOS/agents/bob/routines/daily.md',
+			'QorperaOS/agents/carol/routines/daily.md') #>> '{problems,0,message}') > 0, '9: nor is one handed to another agent');
+		raise exception 'clp-undo';
+	exception when raise_exception then if sqlerrm <> 'clp-undo' then raise; end if;
+	end;
+
+	begin
+		set local session_replication_role = replica;
 		update public.qorpera_execution_runs set sponsor_binding_id = v_run.sponsor_binding_id
 		where id = (pg_temp.c4_alice() ->> 'runId')::uuid;
 		set local session_replication_role = origin;
@@ -382,6 +403,37 @@ begin
 			null, public.qorpera_folder_key('QorperaOS/agents/alice/todos/onboarding/pdf/brief.md'),
 			pg_temp.c4_brief(extensions.gen_random_uuid()), '{}') #>> '{problems,0,message}'
 			= 'coding from a conversation on Claude is not open yet', '9: the agent is told that coding is not open');
+		raise exception 'clp-undo';
+	exception when raise_exception then if sqlerrm <> 'clp-undo' then raise; end if;
+	end;
+
+	begin
+		v_id := (pg_temp.c4_alice() ->> 'runId')::uuid;
+		update public.qorpera_claude_logins set in_use = false where id = '14580000-0000-4000-8000-0000000000c1';
+		update public.qorpera_claude_logins set in_use = true where id = '14580000-0000-4000-8000-0000000000c2';
+		perform pg_temp.base_assert(public.qorpera_claude_worker_default_login(pg_temp.clp_company(),
+			'92400000-0000-4000-8000-000000000030', v_id, pg_temp.clp_owner()) = '14580000-0000-4000-8000-0000000000c2',
+			'9: a worker of a GPT conversation takes the login in use');
+		set local session_replication_role = replica;
+		update public.qorpera_execution_runs set sponsor_binding_id = v_run.sponsor_binding_id, model_provider = 'anthropic',
+			model_id = 'claude-opus-5-5' where id = v_id;
+		update public.qorpera_execution_sponsor_reservations set binding_id = v_run.sponsor_binding_id, sponsor_version = 1,
+			provider_connection_id = public.qorpera_sponsor_binding_connection(v_run.sponsor_binding_id),
+			provider_connection_version = 1 where run_id = v_id;
+		update public.qorpera_native_provider_connection_leases set provider_connection_version = 1,
+			provider_connection_id = public.qorpera_sponsor_binding_connection(v_run.sponsor_binding_id),
+			credential_capsule_id = (v_binding ->> 'credentialCapsuleId')::uuid where run_id = v_id;
+		update public.qorpera_wake_occurrences set sponsor_binding_id = v_run.sponsor_binding_id, sponsor_version = 1 where run_id = v_id;
+		set local session_replication_role = origin;
+		perform pg_temp.base_assert(public.qorpera_claude_worker_default_login(pg_temp.clp_company(),
+			'92400000-0000-4000-8000-000000000030', v_id, pg_temp.clp_owner()) = '14580000-0000-4000-8000-0000000000c1',
+			'9: a worker of a Claude conversation takes the login that pays for it');
+		v := pg_temp.c4_dispatch(pg_temp.c4_alice() || jsonb_build_object('provider', 'anthropic', 'nativeHarness', 'claude-code',
+			'model', 'claude-opus-5-5', 'credentialCapsuleId', v_binding ->> 'credentialCapsuleId'), 'clp-dispatch',
+			'QorperaOS/agents/alice/todos/onboarding/clp', pg_temp.c4_brief('14580000-0000-4000-8000-0000000000d1'));
+		perform pg_temp.base_assert(v -> 'units' -> 0 ->> 'outcome' = 'saved'
+			and (pg_temp.c4_worker('14580000-0000-4000-8000-0000000000d1')).claude_login_id = '14580000-0000-4000-8000-0000000000c1',
+			'9: so does one its brief sends to Claude Code: ' || v::text);
 		raise exception 'clp-undo';
 	exception when raise_exception then if sqlerrm <> 'clp-undo' then raise; end if;
 	end;
@@ -398,6 +450,9 @@ begin
 		v := public.qorpera_start_agent_first_run(v_environment, '92400000-0000-4000-8000-000000000032');
 		perform pg_temp.base_claims('service_role');
 		perform pg_temp.base_assert(v ->> 'state' = 'started', '9: starts an agent on Claude alone: ' || v::text);
+		perform pg_temp.clp_activate(false);
+		perform pg_temp.base_assert(pg_temp.clp_post('92400000-0000-4000-8000-000000000032', 'Engine off') = 'QRC04',
+			'9: and that conversation is remembered as one Claude ran in');
 		raise exception 'clp-undo';
 	exception when raise_exception then if sqlerrm <> 'clp-undo' then raise; end if;
 	end;
