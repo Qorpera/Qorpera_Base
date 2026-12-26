@@ -2498,6 +2498,62 @@ describe("the website site panel", () => {
 		done();
 	});
 
+	it("ticks no Cloudflare step while the session waits for Claude, and says what it waits for", async () => {
+		const sessions: SurfaceSession[] = [];
+		const { store, panel, press, type, client, settle, text, done } = await sitePanel({
+			sessions,
+			cloudflare: { connected: async () => true, connect: vi.fn() },
+		});
+		const setup = (state: "queued" | "ready", claude?: string) =>
+			({
+				...session([], { id: "33333333-3333-4333-8333-3333333333b1", title: "Cloudflare DNS", state }),
+				...(claude ? { claude: { own: true, state: claude, resetsAt: null, ownerName: "Me" } } : {}),
+			}) as SurfaceSession;
+		const show = async (next: SurfaceSession) => {
+			sessions.splice(0, sessions.length, next);
+			await store.refreshWorkspace(SURFACE);
+			await settle();
+		};
+		vi.mocked(client.startSurfaceSession).mockImplementationOnce(async () => {
+			sessions.push(setup("queued", "slots"));
+			return sessions[0]!;
+		});
+		await press("address");
+		await press("add-domain");
+		await type(panel().querySelector<HTMLInputElement>(".surface-site-pending input")!, "shop.thetaband.dk");
+		await press("add-continue");
+		await press("dns-cloudflare");
+		await press("cf-auto");
+		const steps = () => [...panel().querySelectorAll(".surface-site-step")].map((step) => step.className);
+		const plain = "surface-site-step";
+		expect(steps()).toEqual([plain, plain, plain]);
+		expect(text(".surface-site-pending .surface-site-note")).toBe(
+			"Your Claude login is busy with other work. Work here starts when there is room.",
+		);
+		expect(panel().querySelector('[data-key="cf-show-records"]')).not.toBeNull();
+
+		await show(setup("queued", "ok"));
+		expect(steps()).toEqual([`${plain} is-doing`, plain, plain]);
+		expect(text(".surface-site-pending .surface-site-note")).toBeNull();
+		await show(setup("queued"));
+		expect(steps()).toEqual([`${plain} is-doing`, plain, plain]);
+		await show(setup("ready"));
+		expect(steps()).toEqual([`${plain} is-done`, `${plain} is-doing`, plain]);
+		done();
+	});
+
+	it("says Waiting on a layer whose session waits for Claude", async () => {
+		const waiting = {
+			...session([], { id: BADGES, title: "Membership badges", state: "running" }),
+			claude: { own: true, state: "used_up", resetsAt: null, ownerName: "Me" },
+		} as SurfaceSession;
+		const { panel, done } = await sitePanel({ sessions: [waiting] });
+		expect(panel().querySelector(`[data-key="open:${BADGES}"] .surface-site-layer-copy > span`)?.textContent).toBe(
+			"Waiting",
+		);
+		done();
+	});
+
 	it("says why the Cloudflare agent cannot start when the member's Claude login cannot pay", async () => {
 		const { panel, press, type, client, done } = await sitePanel({
 			cloudflare: { connected: async () => true, connect: vi.fn() },

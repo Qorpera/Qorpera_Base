@@ -7,7 +7,17 @@ const CANNOT_PAY = phrase(
 	"The Claude login that pays for this session cannot pay right now. Its owner can sign in to Claude in Settings, then reply here to go on.",
 );
 
-const ownerOf = (claude: SurfaceClaude): string => claude.ownerName ?? t("A teammate");
+const MIXED_PAYERS = phrase(
+	"These changes overlap and are paid for by different accounts, so nothing combines them by itself. Combine them yourself to go on.",
+);
+
+const AGENT_NOT_TOLD = phrase(
+	"The agent was not told about this, because the Claude login that pays for this session cannot pay right now: {text}",
+);
+const AGENT_NOT_TOLD_START = AGENT_NOT_TOLD.slice(0, -"{text}".length);
+
+const resetTime = (claude: SurfaceClaude): string | undefined =>
+	claude.resetsAt && Date.parse(claude.resetsAt) > Date.now() ? fmtTime(claude.resetsAt) : undefined;
 
 export function claudeCannotStart(): string {
 	return t(
@@ -17,9 +27,10 @@ export function claudeCannotStart(): string {
 
 export function closedByClaude(session: SurfaceSession | undefined): string | undefined {
 	const claude = session && surfaceClaude(session);
-	return claude && !claude.own
-		? t("This session runs on {name}'s Claude login. Start your own session to go on.", { name: ownerOf(claude) })
-		: undefined;
+	if (!claude || claude.own) return undefined;
+	return claude.ownerName === null
+		? t("This session ran on the Claude login of someone who has left. Start your own session to go on.")
+		: t("This session runs on {name}'s Claude login. Start your own session to go on.", { name: claude.ownerName });
 }
 
 export function waitsForClaude(session: SurfaceSession): boolean {
@@ -28,9 +39,10 @@ export function waitsForClaude(session: SurfaceSession): boolean {
 }
 
 function payerLine(claude: SurfaceClaude): string {
-	const { own, state, resetsAt } = claude;
-	const name = ownerOf(claude);
-	const time = resetsAt && Date.parse(resetsAt) > Date.now() ? fmtTime(resetsAt) : undefined;
+	const { own, state } = claude;
+	const name = claude.ownerName ?? "";
+	const time = resetTime(claude);
+	if (!own && claude.ownerName === null) return t("This session ran on the Claude login of someone who has left.");
 	switch (state) {
 		case "ok":
 			return own ? t("Runs on your Claude login.") : t("Runs on {name}'s Claude login.", { name });
@@ -65,9 +77,13 @@ export function claudeFailure(session: SurfaceSession): string | undefined {
 	const claude = surfaceClaude(session);
 	if (!claude || session.state !== "failed") return undefined;
 	if (!claude.own)
-		return t("The work on {name}'s Claude login stopped before it was done. Only {name} can go on here.", {
-			name: ownerOf(claude),
-		});
+		return claude.ownerName === null
+			? t(
+					"The work stopped before it was done. It ran on the Claude login of someone who has left. Start your own session to go on.",
+				)
+			: t("The work on {name}'s Claude login stopped before it was done. Only {name} can go on here.", {
+					name: claude.ownerName,
+				});
 	if (claude.state === "ended" || claude.state === "sign_in")
 		return t(
 			"The work stopped because Claude needs you to sign in. Sign in to Claude in Settings → AI subscriptions, then reply here to go on.",
@@ -83,22 +99,52 @@ export function claudeLine(session: SurfaceSession): string | undefined {
 
 export function automationClaudeNote(automation: SurfaceAutomationSummary): string | undefined {
 	const claude = surfaceClaude(automation);
-	if (!claude) return undefined;
-	const name = ownerOf(claude);
-	if (claude.state === "sign_in" || claude.state === "ended")
-		return claude.own
-			? t("Paused: sign in to Claude again")
-			: t("Paused: {name} needs to sign in to Claude again", { name });
-	return claude.state === "off" ? t("Paused: Claude can't run work here right now") : undefined;
+	if (!claude || !automation.enabled) return undefined;
+	const { own, state, ownerName } = claude;
+	if (!own && ownerName === null) return t("Paused: it ran on the Claude login of someone who has left");
+	const name = ownerName ?? "";
+	const time = resetTime(claude);
+	switch (state) {
+		case "sign_in":
+			return own
+				? t("The next run waits until you sign in to Claude again")
+				: t("The next run waits until {name} signs in to Claude again", { name });
+		case "used_up":
+			if (time)
+				return own
+					? t("Your Claude login is used up. The next run waits until {time}", { time })
+					: t("{name}'s Claude login is used up. The next run waits until {time}", { name, time });
+			return own
+				? t("The next run waits until your Claude login resets")
+				: t("The next run waits until {name}'s Claude login resets", { name });
+		case "ended":
+			return own
+				? t(
+						"Its Claude login is signed out. Once you are signed in to Claude in Settings, it starts by itself at its next time",
+					)
+				: t(
+						"Its Claude login is signed out. Once {name} is signed in to Claude in Settings, it starts by itself at its next time",
+						{ name },
+					);
+		case "off":
+			return t("Paused: Claude can't run work here right now");
+		default:
+			return undefined;
+	}
 }
 
 export function automationClosedByClaude(automation: SurfaceAutomationSummary): string | undefined {
 	const claude = surfaceClaude(automation);
-	return claude && !claude.own
-		? t("This runs on {name}'s Claude login. Only {name} can change it or turn it on.", { name: ownerOf(claude) })
-		: undefined;
+	if (!claude || claude.own) return undefined;
+	return claude.ownerName === null
+		? t("This ran on the Claude login of someone who has left. Make a new one to go on.")
+		: t("This runs on {name}'s Claude login. Only {name} can change it or turn it on.", { name: claude.ownerName });
 }
 
 export function claudeSessionText(text: string): string {
-	return text.trim() === CANNOT_PAY ? t(CANNOT_PAY) : text;
+	const line = text.trim();
+	if (line === CANNOT_PAY || line === MIXED_PAYERS) return t(line);
+	return line.startsWith(AGENT_NOT_TOLD_START)
+		? t(AGENT_NOT_TOLD, { text: claudeSessionText(line.slice(AGENT_NOT_TOLD_START.length)) })
+		: text;
 }
