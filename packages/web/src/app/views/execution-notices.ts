@@ -34,7 +34,8 @@ const waitsForPlan = (routine: WebRoutine, memberId: string) =>
 type Waiting = MemberNotification & {
 	subject: { schema: "routine-needs-model-account"; routineId: string; title: string };
 };
-const waiting = (item: MemberNotification): item is Waiting => item.subject.schema === "routine-needs-model-account";
+const waiting = (item: MemberNotification): item is Waiting =>
+	item.subject.schema === "routine-needs-model-account" && item.subject.refused !== true;
 function offerable(
 	connections: readonly WebMemberConnection[],
 	offered: ReadonlySet<string>,
@@ -138,7 +139,12 @@ function sentence(
 		case "qorpera.member-notification.machine-capacity/v1":
 			return undefined;
 		case "routine-needs-model-account":
-			return undefined;
+			return subject.refused
+				? t(
+						"{title} is paused because ChatGPT refused its last runs. Your ChatGPT subscription may have ended. Check the login in Settings → AI subscriptions, then turn it on again.",
+						{ title: subject.title },
+					)
+				: undefined;
 	}
 }
 
