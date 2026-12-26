@@ -805,6 +805,16 @@ create function pg_temp.cwf_cap(p_cap integer) returns void language sql as $$
 	insert into public.qorpera_claude_member_parallel_caps(member_user_id, cap) values (pg_temp.clp_owner(), p_cap)
 	on conflict (member_user_id) do update set cap = excluded.cap
 $$;
+create function pg_temp.cwf_due() returns boolean language sql as $$
+	select public.qorpera_folder_materialize_due(null, 500) -> 'items' @> jsonb_build_array(jsonb_build_object('profile_id',
+		pg_temp.clp_company()))
+$$;
+create function pg_temp.cwf_half_a_minute(p_request uuid) returns void language plpgsql as $$
+begin
+	set local session_replication_role = replica;
+	update public.qorpera_session_turn_requests set admission_scan_at = clock_timestamp() - interval '31 seconds' where id = p_request;
+	set local session_replication_role = origin;
+end $$;
 create function pg_temp.cwf_waiting(p_staff uuid[]) returns integer language sql as $$
 	select count(*)::integer from unnest(p_staff) as hired(id), lateral pg_temp.cwf_first_request(hired.id) as request
 	join public.qorpera_session_inputs input on input.id = request.input_id
@@ -975,18 +985,37 @@ end $$;
 do $$
 declare v_talk jsonb; v_one constant uuid[] := array['14610000-0000-4000-8000-0000000000a7']::uuid[]; v_run uuid;
 	v_team constant uuid[] := array['14610000-0000-4000-8000-0000000000a8', '14610000-0000-4000-8000-0000000000a9',
-		'14610000-0000-4000-8000-0000000000aa']::uuid[]; v_request public.qorpera_session_turn_requests;
+		'14610000-0000-4000-8000-0000000000aa']::uuid[]; v_request public.qorpera_session_turn_requests; v_state text;
 begin
 	perform pg_temp.clp_clear();
 	perform pg_temp.cwf_cap(1);
 	perform pg_temp.base_assert(public.qorpera_claude_run_holds(pg_temp.clp_owner()) = 0, '14: no slot is held');
 	v_talk := pg_temp.cwf_post(pg_temp.cwf_alice(), 'Hire one with one slot');
+	perform pg_temp.clp_pick(pg_temp.clp_bob(), 'gpt-6.2-sol');
+	perform pg_temp.base_materialize();
+	perform pg_temp.clp_clear();
+	perform pg_temp.base_assert(not pg_temp.cwf_due(), '14: nothing is due');
 	perform pg_temp.cwf_hire(v_talk, 'solo-hire', v_one[1]);
+	perform pg_temp.base_assert(pg_temp.cwf_due(), '14: a hire is');
 	perform pg_temp.base_materialize();
+	perform pg_temp.base_assert(not pg_temp.cwf_due(), '14: but is not tried on every pass while the slots are full');
+	v_state := pg_temp.clp_post(pg_temp.clp_bob(), 'On GPT meanwhile');
+	perform pg_temp.base_assert(v_state = 'ok' and pg_temp.cwf_due(), '14: other work of the company is due all the same: ' || v_state
+		|| to_jsonb(pg_temp.clp_newest(pg_temp.clp_bob()))::text);
 	perform pg_temp.base_materialize();
+	perform pg_temp.base_assert((pg_temp.clp_run((pg_temp.clp_newest(pg_temp.clp_bob())).id)).model_provider = 'openai',
+		'14: and starts beside it');
+	perform pg_temp.c4_end_job((pg_temp.clp_run((pg_temp.clp_newest(pg_temp.clp_bob())).id)).id, 'cancelled');
+	perform pg_temp.base_assert(not pg_temp.cwf_due(), '14: the hire still waits its half minute');
+	perform pg_temp.cwf_half_a_minute((pg_temp.cwf_first_request(v_one[1])).id);
+	perform pg_temp.base_assert(pg_temp.cwf_due(), '14: then it is tried again');
+	perform pg_temp.base_materialize();
+	perform pg_temp.base_assert(not pg_temp.cwf_due(), '14: and waits again');
 	perform pg_temp.base_assert(pg_temp.cwf_waiting(v_one) = 1 and pg_temp.cwf_started(v_one) is null,
 		'14: a hire waits while the run that made it holds the only slot: ' || to_jsonb(pg_temp.cwf_first_request(v_one[1]))::text);
 	perform pg_temp.cwf_end(v_talk);
+	perform pg_temp.cwf_half_a_minute((pg_temp.cwf_first_request(v_one[1])).id);
+	perform pg_temp.base_assert(pg_temp.cwf_due(), '14: with a slot free it is due within that time');
 	perform pg_temp.base_materialize();
 	perform pg_temp.base_assert(pg_temp.cwf_waiting(v_one) = 0 and cardinality(pg_temp.cwf_started(v_one)) = 1,
 		'14: and starts when it is free: ' || to_jsonb(pg_temp.cwf_first_request(v_one[1]))::text);

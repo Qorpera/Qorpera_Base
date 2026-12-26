@@ -11,6 +11,7 @@ alter table public.qorpera_session_models
 		or coalesce(reasoning_effort in ('low','medium','high','xhigh'), true)
 		or model_id in ('claude-fable-5-2','claude-opus-5-5'));
 alter table public.qorpera_folder_follow_ups add column hired_commit_id uuid;
+alter table public.qorpera_session_turn_requests add column waits_for_slot boolean not null default false;
 alter table public.qorpera_agent_first_runs add column hired_by_member boolean not null default false;
 update public.qorpera_agent_first_runs as first_run set hired_by_member = true
 where exists (select 1 from public.qorpera_company_cofounders as cofounder where cofounder.profile_id = first_run.profile_id
@@ -183,10 +184,22 @@ begin
 				from public.qorpera_provider_connection_versions as version
 				where version.connection_id = p_connection_id order by version.version desc limit 1);
 end $$;
-select pg_temp.cwf_replace('public.qorpera_folder_materialize_company(uuid,integer)'::regprocedure,
-	$old$				raise exception 'The selected sponsor quota or model authority is unavailable' using errcode = 'QFM01';$old$,
+select pg_temp.cwf_replace('public.qorpera_folder_materialize_company(uuid,integer)'::regprocedure, sides.old, sides.new)
+from (values ($old$				raise exception 'The selected sponsor quota or model authority is unavailable' using errcode = 'QFM01';$old$,
 	$new$				raise exception 'The selected sponsor quota or model authority is unavailable' using errcode =
-					case when public.qorpera_claude_payer_full(v_run, v_connection.id) then '55000' else 'QFM01' end;$new$);
+					case when public.qorpera_claude_payer_full(v_run, v_connection.id) then 'QFM02' else 'QFM01' end;$new$),
+	($old$			-- A stop or zero hours that arrived meanwhile, or a busy row: the request stays queued.
+$old$, $new$			when sqlstate 'QFM02' then
+				update public.qorpera_session_turn_requests set waits_for_slot = true where id = v_request.id;
+				v_skipped := v_skipped + 1;
+			-- A stop or zero hours that arrived meanwhile, or a busy row: the request stays queued.
+$new$)) as sides(old, new);
+select pg_temp.cwf_replace('public.qorpera_folder_materialize_due(uuid,integer)'::regprocedure,
+	$old$		where request.status = 'queued' and input.completed_at is null and input.failed_at is null
+$old$,
+	$new$		where request.status = 'queued' and input.completed_at is null and input.failed_at is null
+			and (not request.waits_for_slot or request.admission_scan_at <= v_now - interval '30 seconds')
+$new$);
 
 select pg_temp.cwf_replace('public.qorpera_claude_worker_resolve(uuid,uuid,uuid)'::regprocedure,
 	$old$	if v_worker.species = 'in-house' and v_worker.access = 'write'
