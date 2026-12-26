@@ -2740,7 +2740,9 @@ Migrations `20260930993000` and `20260930995000`. Off until a release declares
    the old check gives way to one with the news and does not count as one of the
    routine's runs. When another login is chosen to pay, or an automation is handed
    over, a run that waits midway on the login it leaves ends and says so, and does
-   not count as one of the routine's runs. A run at work goes on. This holds when
+   not count as one of the routine's runs. A run at work goes on, and ends the
+   same way if it then has to wait on that login; only the last run of a routine
+   that has ended waits it out. This holds when
    either login is a Claude login. When the login has ended, or the switch goes off, the routine
    pauses and its owner is told. Nobody else's login takes over.
 7. **Company-wide automations** store the payer as an automation aimed at an
