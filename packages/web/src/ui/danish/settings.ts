@@ -285,10 +285,9 @@ export const SETTINGS: Record<string, string> = {
 	"Paste the code from Claude": "Sæt koden fra Claude ind",
 	"Paste the code from Claude first.": "Sæt koden fra Claude ind først.",
 	"Connecting Claude…": "Forbinder Claude…",
-	"Claude chats, Claude Code work and Interface sessions. Never routines.":
-		"Claude-chats, Claude Code-arbejde og Interface-sessioner. Aldrig rutiner.",
-	"Claude chats, Claude Code work and Interface sessions, in all your companies. Never routines.":
-		"Claude-chats, Claude Code-arbejde og Interface-sessioner i alle dine virksomheder. Aldrig rutiner.",
+	"Claude chats and Claude Code work. Never routines.": "Claude-chats og Claude Code-arbejde. Aldrig rutiner.",
+	"Claude chats and Claude Code work, in all your companies. Never routines.":
+		"Claude-chats og Claude Code-arbejde i alle dine virksomheder. Aldrig rutiner.",
 	"Claude is connected. New Claude work in all your companies uses it.":
 		"Claude er forbundet. Nyt Claude-arbejde i alle dine virksomheder bruger det.",
 	"Claude login added. {email} stays in use until you pick another.":
@@ -308,12 +307,12 @@ export const SETTINGS: Record<string, string> = {
 	"Not in use. New Claude work goes to the login marked In use.":
 		"Ikke i brug. Nyt Claude-arbejde går til det login, der er markeret I brug.",
 	"Sign out of this Claude login?": "Log ud af dette Claude-login?",
-	"Chats and Interface sessions this login pays for stop right away, also work that is running or waiting.":
-		"Chats og Interface-sessioner, som dette login betaler for, stopper med det samme, også arbejde, der er i gang eller venter.",
-	"New Claude work moves to {email}. Chats and Interface sessions this login pays for stop right away, also work that is running or waiting.":
-		"Nyt Claude-arbejde flytter til {email}. Chats og Interface-sessioner, som dette login betaler for, stopper med det samme, også arbejde, der er i gang eller venter.",
-	"Pick the login new Claude work uses. Chats and Interface sessions this login pays for stop right away, also work that is running or waiting.":
-		"Vælg det login, nyt Claude-arbejde skal bruge. Chats og Interface-sessioner, som dette login betaler for, stopper med det samme, også arbejde, der er i gang eller venter.",
+	"Work this login pays for stops right away, also work that is waiting.":
+		"Arbejde, som dette login betaler for, stopper med det samme, også arbejde, der venter.",
+	"New Claude work moves to {email}. Work this login pays for stops right away, also work that is waiting.":
+		"Nyt Claude-arbejde flytter til {email}. Arbejde, som dette login betaler for, stopper med det samme, også arbejde, der venter.",
+	"Pick the login new Claude work uses. Work this login pays for stops right away, also work that is waiting.":
+		"Vælg det login, nyt Claude-arbejde skal bruge. Arbejde, som dette login betaler for, stopper med det samme, også arbejde, der venter.",
 	"Claude no longer accepts this sign-in.": "Claude godtager ikke længere dette login.",
 	"Use {email}": "Brug {email}",
 	"The Claude login could not be switched. Try again.": "Claude-login kunne ikke skiftes. Prøv igen.",

@@ -252,19 +252,33 @@ describe("a teammate in a session on someone else's Claude login", () => {
 		{ state: "needs_input", question: { text: "Blue or red?", options: ["Blue", "Red"] } },
 	);
 
-	it("finds the reply field and the answers closed in the drawer, with the sentence", async () => {
+	it("may send a note in the drawer, but nothing that starts a turn, and keeps what it refused", async () => {
 		const reply = vi.fn(refused);
-		const store = await storeOf([theirs], { replySurfaceSession: reply });
+		const note = vi.fn(async () => theirs);
+		const store = await storeOf([theirs], { replySurfaceSession: reply, noteSurfaceSession: note });
+		vi.spyOn(store, "teammates").mockReturnValue([{ userId: id(1), name: "Sofie Lund" }]);
 		const drawer = new SurfaceSessionDrawer(store, lifetime());
 		document.body.append(drawer.el);
 		store.openDrawer(SURFACE, SESSION);
 		drawer.update(store.state.surfaces[0]!);
 		const input = drawer.el.querySelector<HTMLInputElement>(".surface-drawer-input")!;
-		expect([input.disabled, input.placeholder]).toEqual([true, TEAMMATE]);
+		expect([input.disabled, input.placeholder]).toEqual([false, TEAMMATE]);
 		expect(drawer.el.querySelector(".surface-drawer-working")!.textContent).toBe("Runs on Sofie's Claude login.");
 		for (const answer of drawer.el.querySelectorAll<HTMLButtonElement>(".surface-answer"))
 			expect(answer.disabled).toBe(true);
 		await settle();
+		const send = async (text: string) => {
+			store.clearError();
+			input.value = text;
+			drawer.el.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+			await settle();
+			return [input.value, store.state.error];
+		};
+		expect(await send("Make it blue")).toEqual(["Make it blue", TEAMMATE]);
+		expect(await send("Ask @Sofie Lund about it")).toEqual(["Ask @Sofie Lund about it", TEAMMATE]);
+		expect(note).not.toHaveBeenCalled();
+		expect(await send("@Sofie Lund is this right?")).toEqual(["", undefined]);
+		expect(note).toHaveBeenCalledExactlyOnceWith(SESSION, "@Sofie Lund is this right?", [id(1)]);
 		expect(await store.reply(SESSION, "Blue")).toBe(false);
 		expect(store.state.error).toBe(TEAMMATE);
 		expect(reply).not.toHaveBeenCalled();

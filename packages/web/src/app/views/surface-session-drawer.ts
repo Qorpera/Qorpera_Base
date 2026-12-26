@@ -592,6 +592,11 @@ export class SurfaceSessionDrawer {
 						.then(restoreOnFailure);
 					return;
 				}
+				const closed = closedByClaude(session);
+				if (closed) {
+					store.store.set({ error: closed });
+					return;
+				}
 				if (this.#images.problem) return;
 				const payload = quoted ? `Re: [${quoted.title}]\n${text}` : text;
 				const open = layered ? session?.changes.filter(isOpenChange) : undefined;
@@ -1247,8 +1252,7 @@ export class SurfaceSessionDrawer {
 		if (focusedSession) {
 			if (this.#quotedChange && this.#quotedChange.sessionId !== focusedSession.id) this.#setQuotedChange(undefined);
 			this.#form.hidden = !this.#canWrite() || Boolean(layered && focusedSession.state === "discarded");
-			this.#input.disabled =
-				Boolean(layered && isLayerUpdating(focusedSession)) || closedByClaude(focusedSession) !== undefined;
+			this.#input.disabled = Boolean(layered && isLayerUpdating(focusedSession));
 			this.#send.disabled = this.#input.disabled || Boolean(layered && state.busy[`reply:${focusedSession.id}`]);
 			this.#renderFocused(focusedSession, targetSurface);
 			return;
@@ -1494,10 +1498,7 @@ export class SurfaceSessionDrawer {
 		this.#shown = deps;
 		this.#focusedHeadDeps = undefined;
 		this.#focusedTailDeps = undefined;
-		const closed = closedByClaude(picked);
-		this.#input.disabled = closed !== undefined;
-		this.#send.disabled = this.#input.disabled;
-		this.#input.placeholder = closed ?? t("Steer this session…");
+		this.#input.placeholder = closedByClaude(picked) ?? t("Steer this session…");
 		this.#input.setAttribute("aria-label", this.#input.placeholder);
 		this.#send.setAttribute("aria-label", t("Send"));
 

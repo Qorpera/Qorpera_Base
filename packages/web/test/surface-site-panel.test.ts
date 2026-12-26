@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { CloudSurfacesError } from "@qorpera/cloud-client/surfaces";
 import type {
 	CompanyCodeRepositorySummary,
 	SurfaceExplorationSet,
@@ -526,6 +527,31 @@ describe("reviewing website proposals", () => {
 		expect(client.discardSurfaceOptionGroup).not.toHaveBeenCalled();
 		expect(client.chooseSurfaceChangeOption).not.toHaveBeenCalled();
 		done();
+	});
+
+	it("closes the changes to one version of a session on a teammate's Claude login, and leaves the owner's open", async () => {
+		for (const own of [false, true]) {
+			const claude = { own, state: "ok", resetsAt: null, ownerName: "Alex" };
+			const { client, panel, press, type, done } = await sitePanel({
+				sessions: [{ ...optionsSession(), claude } as SurfaceSession],
+			});
+			await press("options:cards:tone");
+			await press("try:card-2");
+			await press("modify");
+			const brief = panel().querySelector<HTMLTextAreaElement>('[data-key="brief"]')!;
+			expect(brief.disabled).toBe(!own);
+			await type(brief, "Less blue");
+			expect(panel().querySelector<HTMLButtonElement>('[data-key="send-brief"]')!.disabled).toBe(!own);
+			expect(panel().querySelector(".surface-proposal-form")!.textContent).toContain(
+				own
+					? "Only B changes. The other versions stay open."
+					: "This session runs on Alex's Claude login. Start your own session to go on.",
+			);
+			await press("send-brief");
+			expect(client.replySurfaceSession).toHaveBeenCalledTimes(own ? 1 : 0);
+			done();
+			document.body.replaceChildren();
+		}
 	});
 
 	it("keeps the originals on failure and never resends a replacement when closing needs a retry", async () => {
@@ -2469,6 +2495,25 @@ describe("the website site panel", () => {
 		await press("cf-auto");
 		expect(panel().querySelectorAll(".surface-site-record")).toHaveLength(2);
 		expect(panel().textContent).toContain("Add them yourself instead.");
+		done();
+	});
+
+	it("says why the Cloudflare agent cannot start when the member's Claude login cannot pay", async () => {
+		const { panel, press, type, client, done } = await sitePanel({
+			cloudflare: { connected: async () => true, connect: vi.fn() },
+		});
+		vi.mocked(client.startSurfaceSession).mockRejectedValueOnce(new CloudSurfacesError("Server words", "QRC04"));
+		await press("address");
+		await press("add-domain");
+		await type(panel().querySelector<HTMLInputElement>(".surface-site-pending input")!, "shop.thetaband.dk");
+		await press("add-continue");
+		await press("dns-cloudflare");
+		await press("cf-auto");
+		expect(panel().querySelectorAll(".surface-site-record")).toHaveLength(2);
+		expect(panel().textContent).toContain(
+			"Your Claude login can't pay for this right now. Sign in to Claude in Settings → AI subscriptions, then try again.",
+		);
+		expect(panel().textContent).not.toContain("Server words");
 		done();
 	});
 
