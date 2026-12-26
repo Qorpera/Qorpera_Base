@@ -16,7 +16,7 @@ import type { CloudAgentSendInput, CloudAgentSendReceipt } from "./cloud-agent-m
 import { claudeStatusLoggedIn } from "./cloud-claude-login-renewal.ts";
 import { cloudControlBackoffMs, cloudControlPause, cloudControlRetryable } from "./cloud-control-errors.ts";
 import type { ModelLoginIssue, ModelLoginIssueRequest, ModelLoginRunBinding } from "./cloud-model-login-vault.ts";
-import { assertNativeEngine, nativeRuntimeFailureMetadata } from "./cloud-native-failure.ts";
+import { nativeRuntimeFailureMetadata } from "./cloud-native-failure.ts";
 import {
 	CHATGPT_PLAN_DIRECTORY,
 	CHATGPT_PLAN_TOKEN_FILE,
@@ -40,6 +40,7 @@ const MAX_HARNESS_OUTPUT_BYTES = 16 * 1024 * 1024;
 const EXECUTION_AUTHORITY_RECHECK_MS = 15_000;
 const MODEL_LOGIN_RECHECK_MS = 60_000;
 const MODEL_LOGIN_REFERENCE = /^model-login\/[0-9a-f-]{36}$/;
+const CLAUDE_LOGIN_REFERENCE = /^claude-login\/[0-9a-f-]{36}$/;
 const CODEX_CREDENTIAL_PATHS: ReadonlySet<string> = new Set(["codex/auth.json"]);
 const CHATGPT_PLAN_CREDENTIAL_PATHS: ReadonlySet<string> = new Set([
 	`${CHATGPT_PLAN_DIRECTORY}/${CHATGPT_PLAN_TOKEN_FILE}`,
@@ -1512,11 +1513,12 @@ export class NativeProviderHost {
 			!Number.isFinite(Date.parse(authority.expiresAt)) ||
 			Date.parse(authority.expiresAt) <= Date.now() ||
 			!authority.encryptedCapsuleReference.trim() ||
-			!authority.model.trim()
+			!authority.model.trim() ||
+			(authority.nativeHarness === "claude-code") !==
+				CLAUDE_LOGIN_REFERENCE.test(authority.encryptedCapsuleReference)
 		) {
 			throw new Error("Native execution authority is invalid");
 		}
-		assertNativeEngine(authority.nativeHarness);
 		const executionAbort = new AbortController();
 		const externalAbort = (): void => executionAbort.abort(signal?.reason ?? new Error("Native execution stopped"));
 		if (signal?.aborted) externalAbort();
@@ -1570,6 +1572,7 @@ export class NativeProviderHost {
 		let openedCapsule: Uint8Array | undefined;
 		let openedCredentialDigest: string | undefined;
 		const vaultLogin = MODEL_LOGIN_REFERENCE.test(authority.encryptedCapsuleReference);
+		const claudeRun = authority.nativeHarness === "claude-code";
 		let vaultVersion: number | undefined;
 		const vaultStop = new AbortController();
 		let vaultRefresh: Promise<void> | undefined;
@@ -1586,9 +1589,10 @@ export class NativeProviderHost {
 		let failure: Error | undefined;
 		try {
 			stage = "temporary-workspace";
-			const warm = await this.#takeWarm(warmKey);
+			const warm = claudeRun ? undefined : await this.#takeWarm(warmKey);
 			root = warm?.root;
-			if (vaultLogin) {
+			if (claudeRun) root = await mkdtemp(nativeRunRootPrefix(this.#temporaryRoot, authority.runId));
+			else if (vaultLogin) {
 				const modelLogins = this.#modelLogins;
 				if (!modelLogins) throw new Error("Native login vault is unavailable");
 				stage = "credential-download";
@@ -1667,7 +1671,7 @@ export class NativeProviderHost {
 				openedCredentialDigest ??= await credentialFilesDigest(root, durableCredentialPaths);
 				openedCapsule = capsule;
 			}
-			if (!root || !durableCredentialPaths) throw new Error("Native credential root is unavailable");
+			if (!root || (!claudeRun && !durableCredentialPaths)) throw new Error("Native credential root is unavailable");
 			stage = "harness-execution";
 			harnessStarted = true;
 			const executed = await cloudRuntime.execute(request, root, executionAbort.signal);
@@ -1702,7 +1706,7 @@ export class NativeProviderHost {
 		} finally {
 			vaultStop.abort();
 			await vaultRefresh;
-			if (vaultLogin && root && harnessStarted) {
+			if ((vaultLogin || claudeRun) && root && harnessStarted) {
 				stage = "completion-authority-validation";
 				try {
 					executionAbort.signal.throwIfAborted();

@@ -17,6 +17,7 @@ const SUPPORTED_PROTOCOL_VERSIONS: ReadonlySet<string> = new Set([
 const MAX_LINE_BYTES = 4 * 1024 * 1024;
 const MAX_CONNECTIONS = 32;
 const MAX_IN_FLIGHT_TOOL_CALLS = 64;
+const TOOL_USE_ID = /^[A-Za-z0-9_:.-]{1,160}$/;
 const DATA_IMAGE_URL = /^data:(image\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=]+)$/;
 
 export interface CloudClaudeMcpToolDescriptor {
@@ -73,11 +74,19 @@ function responseToMcpContent(response: CloudDynamicToolResponse): McpContentBlo
 	return blocks;
 }
 
+export interface CloudClaudeMcpTurn {
+	readonly ready: (callId: string, name: string) => Promise<void>;
+	readonly release: (callId: string, response: CloudDynamicToolResponse) => Promise<boolean>;
+	readonly failed: (error: unknown) => void;
+}
+
 export class CloudClaudeMcpBridge {
 	readonly #boundary: CloudNativeToolBoundary;
 	readonly #signal: AbortSignal;
 	readonly #onBeforeToolCall?: (name: string) => string | undefined;
 	readonly #onAfterToolCall?: (name: string, response: CloudDynamicToolResponse) => void;
+	readonly #turn?: CloudClaudeMcpTurn;
+	readonly #turnCalls = new Set<string>();
 	readonly #sockets = new Set<Socket>();
 	readonly #tools: readonly CloudClaudeMcpToolDescriptor[];
 	#server?: Server;
@@ -90,11 +99,13 @@ export class CloudClaudeMcpBridge {
 		readonly signal: AbortSignal;
 		readonly onBeforeToolCall?: (name: string) => string | undefined;
 		readonly onAfterToolCall?: (name: string, response: CloudDynamicToolResponse) => void;
+		readonly turn?: CloudClaudeMcpTurn;
 	}) {
 		this.#boundary = options.boundary;
 		this.#signal = options.signal;
 		this.#onBeforeToolCall = options.onBeforeToolCall;
 		this.#onAfterToolCall = options.onAfterToolCall;
+		this.#turn = options.turn;
 		this.#tools = Object.freeze(boundaryTools(options.boundary));
 	}
 
@@ -290,12 +301,42 @@ export class CloudClaudeMcpBridge {
 				send({ jsonrpc: "2.0", id, error: { code: -32000, message: "Too many concurrent tool calls" } });
 				return undefined;
 			}
+			if (this.#turn) return this.#invokeTurnTool(this.#turn, id, params?._meta, name, args, send);
 			const callId = `mcp_${++this.#seq}_${randomBytes(4).toString("hex")}`;
 			return this.#invokeTool(id, callId, name, args, send);
 		}
 
 		if (hasId) send({ jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found" } });
 		return undefined;
+	}
+
+	async #invokeTurnTool(
+		turn: CloudClaudeMcpTurn,
+		id: string | number | null,
+		meta: unknown,
+		name: string,
+		args: unknown,
+		send: (payload: Record<string, unknown>) => void,
+	): Promise<void> {
+		const named = isRecord(meta) ? meta["claudecode/toolUseId"] : undefined;
+		try {
+			// WHY: Claude Code names its own call here; without it a result could not be tied to the call the model made.
+			if (typeof named !== "string" || !TOOL_USE_ID.test(named) || this.#turnCalls.has(named))
+				throw new Error("Claude Code named no call of its own");
+			this.#turnCalls.add(named);
+			await turn.ready(named, name);
+			if (this.#signal.aborted) return;
+			const response = await this.#boundary.invoke(named, CLOUD_CLAUDE_MCP_SERVER_NAME, name, args);
+			if (this.#signal.aborted) return;
+			if (!(await turn.release(named, response)) || this.#signal.aborted) return;
+			send({
+				jsonrpc: "2.0",
+				id,
+				result: { content: responseToMcpContent(response), isError: !response.success },
+			});
+		} catch (error) {
+			turn.failed(error);
+		}
 	}
 
 	async #invokeTool(

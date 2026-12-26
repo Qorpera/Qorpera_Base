@@ -212,7 +212,7 @@ export interface ClaudeWorkerResult {
 	readonly usage?: ClaudeWorkerTokenUsage;
 }
 
-function parseClaudeUsageObject(value: unknown): ClaudeWorkerTokenUsage | null {
+export function parseClaudeUsageObject(value: unknown): ClaudeWorkerTokenUsage | null {
 	if (!value || typeof value !== "object" || Array.isArray(value)) return null;
 	const rec = value as Record<string, unknown>;
 	const num = (v: unknown): number => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.round(v) : 0);

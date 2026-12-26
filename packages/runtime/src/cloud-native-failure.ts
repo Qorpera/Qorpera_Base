@@ -131,7 +131,7 @@ export function tagNativeRuntimeFailure(
 export function assertNativeEngine(nativeHarness: string): void {
 	if (nativeHarness !== "codex-cli")
 		throw tagNativeRuntimeFailure(
-			new Error("This release has no engine for a turn a Claude login pays for"),
+			new Error("This run has no engine for a turn a Claude login pays for"),
 			"claude-engine",
 			"authority_unavailable",
 		);

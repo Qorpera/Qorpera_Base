@@ -2573,11 +2573,45 @@ ChatGPT login is switched off. Claude logins are never moved.
    until it ends, beside their workers and coding sessions. A quarter of the
    slots, at most four, are kept for conversations.
 7. **Off by default.** It is open only while the active release's model policy
-   declares `claudeEngine: "conversation"`. No release does: the engine that
-   runs such a turn does not exist yet, and the native host refuses one
-   (`NATIVE_CLAUDE_ENGINE`). A conversation that ran on Claude stays refused
+   declares `claudeEngine: "conversation"`. No release does. The engine is the
+   next amendment's. A conversation that ran on Claude stays refused
    when a later release takes the declaration away, until its member picks
    another model. Runs already at work finish.
+
+2026-12-26 amendment: Claude Code runs the turns a Claude login pays for.
+Migration `20260930989000`. Off until a release declares `claudeEngine`.
+
+1. **One closed box.** The turn runs on the pinned Claude Code on the native
+   host, in a sandbox with no agent machine, no shell, no file tool and no web
+   tool. It reaches Anthropic's API and the run's own tool socket, nothing
+   else. It holds a copy of the member's login without the account's email and
+   name. The copy and the box's folder go when the turn ends.
+2. **Only Qorpera's tools.** Claude Code must report exactly the run's tools,
+   the picked model, the one tool server and a plan sign-in. Anything else ends
+   the run before a tool runs. It may not read a file for a message, and a
+   message is never run as one of its commands.
+3. **The same boundary.** Every call goes through the run's tool boundary: its
+   arguments, authority, safety review, approval cards, receipts and work log.
+   No call runs before the model's whole message is in, so a message that was
+   cut off does nothing.
+4. **A record per result.** Each tool result is fenced and its context view is
+   recorded before Claude Code gets it; without the record it never gets it.
+   Each message Qorpera sends is recorded so too. This stands in for the record
+   per model request, which Claude Code does not let the host hold (founder
+   decision, 26 December).
+5. **Qorpera owns the history.** Each turn is composed from Qorpera's records.
+   Nothing of Claude Code's own session is kept or resumed. Within one long turn
+   Claude Code may shorten its own earlier messages.
+6. **The end.** A turn ends as any other does. One that owes a final send,
+   report or routine decision gets one correction.
+7. **The safety review is Claude's too.** The same login pays for it. A busy
+   provider makes the review wait and ask again; it is not a refusal.
+8. **Limits.** A used-up plan is the login's usage limit, with the reset Claude
+   names, and the run pauses until then. A refused sign-in, a rate limit and an
+   outage are recorded as on any login. The plan's meter follows the run.
+9. **What it does not run.** Coding sessions, light asks and Interface sessions
+   are refused (`NATIVE_CLAUDE_ENGINE`). A Claude turn has no pictures, voice,
+   narration, web search or helper agents yet.
 
 2026-10-01 amendment: a usage limit stops the run (founder decision, Sign in
 with ChatGPT choice 3). When the login paying for a run reaches its usage
