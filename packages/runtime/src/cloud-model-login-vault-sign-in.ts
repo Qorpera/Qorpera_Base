@@ -466,7 +466,7 @@ export class CloudModelLoginSignIns {
 			throw new Error("Claude sign-in code is invalid");
 		// Pasted text may carry spaces or a line end around the code; nothing else is changed.
 		const code = body.code.trim();
-		if (!CLAUDE_CODE.test(code)) throw new ClaudeCodeRefused();
+		if (!CLAUDE_CODE.test(code) || /sk-ant-/i.test(code)) throw new ClaudeCodeRefused();
 		const loginId = strictUuid(body.login_id, "Claude sign-in id");
 		const capabilitySha256 = createHash("sha256").update(request.capability).digest("hex");
 		const description = parseDescription(

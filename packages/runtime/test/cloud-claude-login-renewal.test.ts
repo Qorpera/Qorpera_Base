@@ -554,7 +554,7 @@ describe("the open for a run", () => {
 		expect(first).toMatchObject({ state: "open", version: 1 });
 		const polled = await vault.open({ binding: run, knownVersion: 1 }, AbortSignal.timeout(5000));
 		expect(polled.state).toBe("open");
-		if (polled.state !== "open") throw new Error("open expected");
+		if (polled.state !== "open" || !("files" in polled)) throw new Error("open expected");
 		expect(polled.version).toBe(2);
 		expect(Buffer.from(polled.files[".credentials.json"] as string, "base64").toString()).toBe(credentials("v2"));
 		expect(await vault.open({ binding: run, knownVersion: 2 }, AbortSignal.timeout(5000))).toEqual({

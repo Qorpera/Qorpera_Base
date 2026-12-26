@@ -409,7 +409,7 @@ Node 1:
    order.
    - `?company=` maps (`$qorpera_capture_broker` for captures, connector sign-in start and confirm, and
      member Gemini API key saves at `/v1/gemini-keys/<ticketId>` and key checks at
-     `/v1/gemini-keys/<ticketId>/check`;
+     `/v1/gemini-keys/<ticketId>/check`, and member Anthropic API key saves at `/v1/claude-keys/<ticketId>`;
      `$qorpera_email_draft_broker` for email drafts (node 1 routes them with a map of their own);
      `$qorpera_operations_broker` for `/v1/operations`, `/v1/repository-credentials`,
      `/v1/coding-environment`, `/v1/coding-mcp`, `/v1/coding-repository-fetch/{refs,upload-pack}` and
@@ -1030,3 +1030,58 @@ owns the key (`owner_user_id = coalesce(requested_by_user_id, created_by_user_id
      returns 404 and leaves pending check tickets until the vault build and nginx route are live.
 - **Rollback:** reverse the active bundle to 270; `qorpera_active_bundle_gemini_choice()` returns `false` and the
   migration, vault handlers, and nginx locations stay harmlessly in place.
+
+## Member Anthropic API keys in the vault (20260930996000, 20260930997000, built switched off)
+
+A member may keep their own Anthropic API key beside their Claude plan logins. It is a second kind of row in
+`qorpera_claude_logins` (`kind = 'api_key'`), sealed under the member's vault key as version 1 with the single field
+`anthropic_api_key`. The database holds the envelope and a hint (`…abcd`), never the key.
+
+- **Saving.** The web client takes a ticket (`qorpera_begin_claude_key_save`) and posts the key once to
+  `POST /v1/claude-keys/<ticketId>?company=<profileId>` on the vault, so the key never passes through Supabase or an
+  edge function. The vault checks the shape first (only `sk-ant-api03-`), then the ticket, then makes one free
+  `count_tokens` call to `api.anthropic.com` (Opus 5.5, 8 s at most), then seals and saves. A refusal answers 422 with a
+  fixed reason: `not_a_key`, `wrong_kind` (an admin key or a login token), `not_accepted` (401), `needs_workspace` or
+  `no_model` (403, 404). Any other answer, or none, saves the key with `checked: false`. If the database's answer is
+  lost, the vault repeats the save with the same envelope, three attempts in all. Anthropic's own words are never
+  logged or passed on.
+- **Opening.** A run opens a key through `/v1/claude-logins/open`, as it opens a plan login, and gets an answer of its
+  own (`qorpera.claude-key-for-run/v1`). A key is never renewed or sealed back. A poll answers `current`, or
+  `SIGNED_OUT` once the key is removed. A vault or run host from before this release refuses a key.
+- **A refused key.** After a run's 401 the vault checks the key itself, in a pass of its own every minute
+  (`qorpera_take_claude_key_check`, `qorpera_finish_claude_key_check`). That pass shares nothing with the login
+  renewals, so a slow Anthropic does not hold them. Only a 401 in Anthropic's own error form counts as `refused`, which
+  erases the envelope. A fault, a limit or any other answer is `unknown`.
+- **nginx (`:10000` server block, on every front that has the Gemini locations).** The existing
+  `$qorpera_capture_broker` map picks the vault from `?company=`. Opening uses the location of
+  `/v1/claude-logins/open`, which is already there. Add one location beside the Gemini ones:
+  ```nginx
+  location ~ "^/v1/claude-keys/[0-9a-fA-F-]{36}$" {
+      limit_except POST OPTIONS { deny all; }
+      if ($qorpera_capture_broker = "") { return 404; }
+      proxy_buffering off;
+      proxy_pass http://$qorpera_capture_broker;
+  }
+  ```
+  Keep request bodies out of every log on this route.
+- **Rollout (in this order):**
+  1. Apply migrations `20260930996000_claude_own_key` and `20260930997000_claude_key_money`. The switch
+     (`qorpera_active_bundle_claude_keys()`) stays `false`. The vault comes after them: its pass calls their functions
+     every minute, and without them logs a failed background pass each time.
+  2. Deploy the release's `qorpera-shared-vault` build on both vault hosts, one at a time. Add the nginx location, run
+     `nginx -t`, and reload.
+  3. Smoke-test the route on each host with a malformed key. It needs no ticket and never reaches the database's
+     tickets or Anthropic. Expect 422 with `"reason":"not_a_key"`; a 404 means the nginx location, the build or the
+     company's map line is missing:
+     ```sh
+     curl -sS -w '\n%{http_code}\n' -X POST -H 'content-type: application/json' \
+       --data '{"schema":"qorpera.claude-key-save-request/v1","capability":"smoke-test-smoke-test-smoke-test-00","apiKey":"not-a-key"}' \
+       'https://<the vault origin>/v1/claude-keys/00000000-0000-4000-8000-000000000000?company=<a served company id>'
+     ```
+  4. Roll the runtime release that can work on a key.
+  5. Deploy the web release.
+  6. Last, activate a release that declares `modelPolicy.claudeKeys = "member"` beside `claudeEngine`.
+  Never do step 6 before steps 2 to 4: the ticket would work and the key's post would then fail, or a run would refuse
+  the key it was given.
+- **Rollback:** activate a release without `claudeKeys`. No key is then saved, chosen or opened. The migrations, the route and the vault's pass can stay. Do not take the vault or the runtime
+  back to an older build while the switch is on.
