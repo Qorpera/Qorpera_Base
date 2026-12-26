@@ -548,6 +548,7 @@ begin
 	v_text := pg_temp.cis_member_error(v_owner, format(v_sql, pg_temp.cwf_environment(), v_id, pg_temp.clp_bob(),
 		(pg_temp.crt_version(v_id)).sponsor_binding_id));
 	perform pg_temp.base_assert(v_text like '42501 cloud routine execution authority%', '9: the older way in takes no Claude login: ' || v_text);
+	perform pg_temp.crt_conversation(v_owner, 'gpt-6.2-sol');
 	perform pg_temp.cis_member(v_owner, format('select public.qorpera_create_surface_automation(%L, ''Wide'', ''Check it'')', pg_temp.clp_company()));
 	set local session_replication_role = replica;
 	update public.qorpera_cloud_routines set client_routine_id = (select id from public.qorpera_surface_automations where title = 'Wide')
