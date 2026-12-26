@@ -753,7 +753,7 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		kind: "behaviour",
 		date: "2026-12-26",
 		title: "Claude answers conversations itself",
-		text: "Where a member's Claude login pays for conversations, a conversation on Claude is now answered by Claude, and its workers, coworker messages and coding sessions (harness claude-code) stay on that login. Leave harness out for other workers there. At the plan's limit the work waits for the reset; it never moves to another login. From such a conversation you cannot yet start or steer Interface sessions, run missions, or save scheduled agents or routines, and there is no web search, picture or voice tool. Tell the member so, and offer to do it in a conversation on another model.",
+		text: "Where a member's Claude login pays for conversations, a conversation on Claude is now answered by Claude, and its workers, coworker messages, coding sessions (harness claude-code) and Interface sessions stay on that login, with their reviews and fixes. Missions and Scheduled Agents with a target Interface work there too. Leave harness out for other workers. At the plan's limit the work waits; it never moves to another login. When such a session needs a member's answer, ask on a card. Not yet from Claude: routines, company-wide Scheduled Agents, web search, pictures and voice. Tell the member so, and offer to do it on another model.",
 	},
 ]);
 

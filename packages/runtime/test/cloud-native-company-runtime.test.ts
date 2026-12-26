@@ -11,6 +11,7 @@ import {
 	CloudAgentNoFinalSend,
 	type CloudAgentSendReceipt,
 } from "@qorpera/runtime/cloud-agent-mouth";
+import { CLAUDE_BOX_TOOLS, type ClaudeCodeBox, type ClaudeCodeBoxOptions } from "@qorpera/runtime/cloud-claude-box";
 import { CLAUDE_WORKER_CATALOG } from "@qorpera/runtime/cloud-claude-worker";
 import { HttpCloudCompanyPathControl } from "@qorpera/runtime/cloud-company-path-control";
 import type { CloudCompanyPathControl, CloudCompanyPathRpc } from "@qorpera/runtime/cloud-company-path-gateway";
@@ -22,6 +23,7 @@ import { CloudControlRpcEnded, CloudControlRpcRefused } from "@qorpera/runtime/c
 import { CloudFolderSearch } from "@qorpera/runtime/cloud-folder-search-tool";
 import { GeminiCapReachedError, GeminiKeyRevokedError } from "@qorpera/runtime/cloud-gemini-tool-session";
 import { CLOUD_LIGHT_ASK_NAME_APP_GROUP, composeCloudLightAsk } from "@qorpera/runtime/cloud-light-ask";
+import { CloudNativeCodingRuntime } from "@qorpera/runtime/cloud-native-coding-runtime";
 import { compileCloudNativeCompanyInstructions } from "@qorpera/runtime/cloud-native-company-context";
 import { CLAUDE_WORKER_NOT_CARRIED, CloudNativeCompanyRuntime } from "@qorpera/runtime/cloud-native-company-runtime";
 import { nativeRuntimeFailureMetadata, tagNativeRuntimeFailure } from "@qorpera/runtime/cloud-native-failure";
@@ -3899,6 +3901,7 @@ describe("Gemini 4 Neon conversation runs", () => {
 				? { recorded: true }
 				: original(method, args, signal),
 		);
+		await rm(join(f.identityRoot, "codex"), { recursive: true, force: true });
 		return { ...f, boxes };
 	}
 	const claudeFinal = { idempotencyKey: "claude-final-1", text: "Done.", phase: "final" };
@@ -4041,7 +4044,6 @@ describe("Gemini 4 Neon conversation runs", () => {
 			/picked Claude/,
 			/your machine is up/,
 			/tracked human tasks/,
-			/(?:start|steer)_surface_session|manage_mission|manage_surface_automation|spawn_cross_surface_session/,
 			/subagent_|narrate_app|make_picture/,
 		]) {
 			expect(system).not.toMatch(wrong);
@@ -4049,7 +4051,20 @@ describe("Gemini 4 Neon conversation runs", () => {
 		}
 		const staff = kind !== "a worker";
 		expect(system.includes("# This conversation is on Claude")).toBe(staff);
-		expect(system.includes("Interface sessions cannot be started or steered from a conversation on Claude yet")).toBe(
+		expect(system).not.toMatch(/Interface sessions cannot be started|sessions cannot be started from a conversation/);
+		for (const tool of [
+			"start_surface_session",
+			"steer_surface_session",
+			"manage_mission",
+			"manage_surface_automation",
+			"spawn_cross_surface_session",
+		])
+			expect(schemas.includes(`"name":"${tool}"`), tool).toBe(staff && surfaceFirst);
+		expect(system.includes("immediately launch a 2-to-3-direction Identity exploration")).toBe(staff && surfaceFirst);
+		expect(system.includes("needs an answer from the member, ask on a card (ask_member)")).toBe(
+			staff && surfaceFirst,
+		);
+		expect(system.includes("A company-wide Scheduled Agent cannot be saved from a conversation on Claude yet")).toBe(
 			staff && surfaceFirst,
 		);
 		expect(system.includes("Routines cannot be saved or changed from a conversation on Claude yet")).toBe(staff);
@@ -4136,7 +4151,537 @@ describe("Gemini 4 Neon conversation runs", () => {
 		});
 		expect(f.boxes).toHaveLength(0);
 		await expect(readFile(f.evidence, "utf8")).rejects.toThrow();
+		expect(rpcCalls(f, "qorpera_native_surface_complete_turn").map(([, args]) => args)).toEqual(
+			kind === "an Interface session"
+				? [
+						expect.objectContaining({
+							p_session_id: sessionId,
+							p_state: "failed",
+							p_reply_text: expect.stringContaining("Reply here to try again later"),
+							p_lease_token: expect.any(String),
+						}),
+					]
+				: [],
+		);
 	});
+
+	const INTERFACES = {
+		website: {
+			sourceKind: "code_repo",
+			workspaceKind: "git_repo",
+			slug: "website",
+			tools: ["coding_record_change", "coding_publish_artifact", "coding_report_progress"],
+			stage: {
+				name: "coding_record_change",
+				input: { title: "Hero", summary: "New hero", parentSha: "a".repeat(40), commitSha: "b".repeat(40) },
+			},
+			finish: { headSha: "b".repeat(40) },
+		},
+		"a Studio": {
+			sourceKind: "folder",
+			workspaceKind: "surface_folder",
+			slug: "pricing-lab",
+			tools: ["stage_surface_patch", "compose_surface_layout", "inspect_surface", "company_read"],
+			stage: {
+				name: "stage_surface_patch",
+				input: { title: "Prices", summary: "Prices", ops: [{ op: "write_text", path: "a.md", content: "# A\n" }] },
+			},
+			finish: {},
+		},
+		Identity: {
+			sourceKind: "folder",
+			workspaceKind: "surface_folder",
+			slug: "identity",
+			tools: ["stage_surface_patch", "compose_surface_layout", "inspect_surface", "company_read"],
+			stage: {
+				name: "stage_surface_patch",
+				input: {
+					title: "Voice",
+					summary: "Voice",
+					ops: [{ op: "write_text", path: "voice.md", content: "Calm\n" }],
+				},
+			},
+			finish: {},
+		},
+		"an Ops Interface": {
+			sourceKind: "native_ops",
+			workspaceKind: "surface_ops",
+			slug: "money",
+			tools: ["stage_surface_ops_action", "company_read", "company_list"],
+			stage: {
+				name: "stage_surface_ops_action",
+				input: {
+					title: "Mail",
+					summary: "Mail",
+					actionKind: "draft_email",
+					actionPayload: { to: "a@example.com" },
+				},
+			},
+			finish: {},
+		},
+		"the Inbox": {
+			sourceKind: "native_ops",
+			workspaceKind: "surface_ops",
+			slug: "inbox",
+			tools: ["stage_surface_ops_action", "find_mail", "read_event", "manage_mail"],
+			stage: {
+				name: "stage_surface_ops_action",
+				input: {
+					title: "Mail",
+					summary: "Mail",
+					actionKind: "draft_email",
+					actionPayload: { to: "a@example.com" },
+				},
+			},
+			finish: {},
+		},
+	} as const;
+
+	async function interfaceTurn(kind: keyof typeof INTERFACES, submits = true) {
+		const surface = INTERFACES[kind];
+		const ids = { sessionId: randomUUID(), surfaceId: randomUUID(), leaseToken: randomUUID() };
+		const boxes: { options: ClaudeCodeBoxOptions; claude: FakeClaude }[] = [];
+		const submissions: Record<string, unknown>[] = [];
+		const coding: Record<string, unknown> = {};
+		const usage = vi.fn(async () => undefined);
+		const open = vi.fn(async () => ({
+			claudeLoginId: CLAUDE_LOGIN_ID,
+			version: 1,
+			envelopeSha256: "a".repeat(64),
+			files: new Map([[".claude.json" as const, Buffer.from('{"oauthAccount":{"emailAddress":"m@example.test"}}')]]),
+			fileSha256: {},
+		}));
+		let authority: () => Record<string, unknown> = () => ({});
+		const driver = new CloudNativeCodingRuntime({
+			control: {
+				describeToolAuthority: async () => authority() as never,
+				beginToolOperation: vi.fn(),
+				completeToolOperation: vi.fn(),
+				call: async (method, args) => {
+					if (method === "qorpera_authorize_coding_turn") return { ...authority(), coding };
+					if (method === "qorpera_read_coding_turn_context")
+						return {
+							schema: "qorpera.coding-turn-context/v2",
+							workerId: coding.workerId,
+							sequence: 1,
+							input: { from: "dispatch", text: null, answers: null },
+							earlierTurns: [],
+							omittedEarlierTurns: 0,
+							commands: { running: [], stopped: [], omitted: 0 },
+						};
+					if (method === "qorpera_submit_coding_turn") {
+						const input = args.p_submission as Record<string, unknown>;
+						submissions.push(input);
+						coding.submission = {
+							schema: "qorpera.coding-submission/v1",
+							workerId: coding.workerId,
+							sequence: 1,
+							kind: input.kind,
+							state: "submitted",
+							headSha: input.headSha ?? null,
+							operationKey: input.operationKey,
+						};
+						return coding.submission;
+					}
+					const { identity } = authority() as { identity: Record<string, unknown> };
+					return {
+						schema: "qorpera.native-company-execution-start/v1",
+						runId: identity.runId,
+						jobId: identity.jobId,
+						leaseId: identity.leaseId,
+						binarySha256: args.p_binary_sha256,
+						runtimeBundleSha256: identity.runtimeBundleSha256,
+						reasoningEffort: identity.reasoningEffort,
+						reasoningPolicySha256: identity.reasoningPolicySha256,
+						toolCatalogSha256: createHash("sha256").update(String(args.p_tool_catalog_text)).digest("hex"),
+						contextSha256: args.p_context_sha256,
+						contextBytes: args.p_context_bytes,
+					};
+				},
+			},
+			gateway: () => ({ authorize: async () => undefined, start: vi.fn(), read: vi.fn(), cancel: vi.fn() }),
+			command: ["/pinned/codex"],
+			binarySha256: CLOUD_RUNTIME_NATIVE_BINARY_SHA256,
+			claude: {
+				channel: () => ({ open: vi.fn() }),
+				logins: { open },
+				recordUsage: usage,
+				launch: async (options) => {
+					const claude = new FakeClaude({
+						mcpSocketPath: options.mcp?.socketPath,
+						model: options.model,
+					} as unknown as ConstructorParameters<typeof FakeClaude>[0]);
+					boxes.push({ options, claude });
+					void (async () => {
+						const tools = (await claude.tools()).map((tool) => `mcp__qorpera__${tool.name}`);
+						await claude.init({ tools: [...CLAUDE_BOX_TOOLS, ...tools] });
+						claude.emit({
+							type: "rate_limit_event",
+							rate_limit_info: {
+								status: "allowed",
+								unifiedWindows: { seven_day: { utilization: 0.12, resetsAt: 1 } },
+							},
+						});
+						if (submits) {
+							await claude.call({ id: "stage", ...surface.stage });
+							await claude.call({
+								id: "finish",
+								name: "coding_finish",
+								input: { operationKey: "finish-1", summary: "Ready to look at.", ...surface.finish },
+							});
+						}
+						claude.result();
+						claude.stop();
+					})();
+					return {
+						lines: claude.lines(),
+						exited: claude.exited.then(() => 0),
+						stderr: () => "",
+						overflowed: () => false,
+						shell: {} as ClaudeCodeBox["shell"],
+						close: async () => claude.stop(),
+					};
+				},
+			},
+		});
+		const f = await claudeFixture(async () => undefined, true, {}, "company-worker", {
+			coding: driver,
+			surfaceFirst: true,
+		});
+		authority = () => f.authority as unknown as Record<string, unknown>;
+		const original = f.pathCall.getMockImplementation()!;
+		const wake = (await original(
+			"qorpera_read_native_wake",
+			{ p_binding: f.binding },
+			AbortSignal.timeout(1000),
+		)) as {
+			payload: Record<string, unknown>;
+		};
+		const workerId = String(wake.payload.workerId);
+		const repository =
+			surface.workspaceKind === "git_repo"
+				? { host: "qorpera", owner: "surfaces", name: surface.slug, baseBranch: "main" }
+				: null;
+		Object.assign(coding, {
+			workerId,
+			sequence: 1,
+			turnId: randomUUID(),
+			vmId: randomUUID(),
+			harness: "claude-code",
+			claude: { model: "claude-opus-5-5", effort: "high" },
+			workspaceKind: surface.workspaceKind,
+			surfaceSessionId: ids.sessionId,
+			repository,
+			branch: `qorpera/coding/${workerId}`,
+			baseSha: repository ? "a".repeat(40) : null,
+			title: "Work",
+			goal: "Do the work",
+			submission: null,
+		});
+		f.pathCall.mockImplementation(async (method, args, signal) => {
+			if (method === "qorpera_read_native_wake")
+				return {
+					...wake,
+					parentRunId: null,
+					payload: {
+						...wake.payload,
+						parentRunId: null,
+						species: "coding",
+						harness: "claude-code",
+						claude: { model: "claude-opus-5-5", effort: "high" },
+						surfaceSession: {
+							sessionId: ids.sessionId,
+							surfaceId: ids.surfaceId,
+							surfaceSlug: surface.slug,
+							leaseToken: ids.leaseToken,
+						},
+						coding: {
+							harness: "claude-code",
+							workspaceKind: surface.workspaceKind,
+							repository,
+							branch: coding.branch,
+							baseSha: null,
+							harnessSessionRef: null,
+							sequence: 1,
+						},
+					},
+				};
+			if (method === "qorpera_native_surface_read_session_turn")
+				return {
+					...ids,
+					surfaceSlug: surface.slug,
+					surfaceTitle: `The ${surface.slug} page`,
+					sourceKind: surface.sourceKind,
+					prompt: "Make it calmer.",
+					state: "running",
+					repositoryKey: repository ? `surfaces/${surface.slug}` : null,
+					folderRoot: surface.sourceKind === "folder" ? surface.slug : null,
+					briefSummary: null,
+					voiceModel: "chatgpt-voice",
+					voiceName: "cove",
+					imageModel: "chatgpt-image",
+					explorationVariantLabel: null,
+					originKind: "cofounder",
+					originRef: null,
+					baseSha: null,
+					branchHeadSha: null,
+					conflictPaths: [],
+				};
+			if (method === "qorpera_native_surface_session_images")
+				return {
+					schema: "qorpera.native-surface-session-images/v1",
+					sessionId: ids.sessionId,
+					latestMemberMessageId: null,
+					messages: [],
+				};
+			if (method === "qorpera_native_surface_record_change")
+				return { changeId: randomUUID(), seq: 1, session: { openChangeCount: 1 } };
+			return original(method, args, signal);
+		});
+		const outcome = await f.runtime.execute(f.request, f.identityRoot, new AbortController().signal).then(
+			(result) => ({ result, error: undefined }),
+			(error: unknown) => ({ result: undefined, error }),
+		);
+		return { ...outcome, f, ids, boxes, submissions, usage, open, surface };
+	}
+
+	it.each(Object.keys(INTERFACES) as (keyof typeof INTERFACES)[])(
+		"works a session on %s to its hand-in on the Claude login that pays for it",
+		async (kind) => {
+			const turn = await interfaceTurn(kind);
+			expect(turn.error).toBeUndefined();
+			expect(turn.result?.providerSessionId).toContain("claude-code/");
+			const [box] = turn.boxes;
+			expect(turn.boxes).toHaveLength(1);
+			expect(box?.options).toMatchObject({ model: "claude-opus-5-5", effort: "high", noAccountMemory: true });
+			const offered = box?.claude.offered.map((tool) => tool.name) ?? [];
+			expect(offered).toEqual(expect.arrayContaining([...turn.surface.tools, "coding_finish", "coding_ask"]));
+			for (const absent of ["make_picture", "narrate_explainer", "subagent_spawn"])
+				expect(offered).not.toContain(absent);
+			expect(box?.options.systemNote).toContain("mcp__qorpera__coding_finish");
+			const noVoice = "narrate_explainer is not here, also where a skill names it";
+			expect(box?.options.systemNote?.includes(noVoice)).toBe(turn.surface.sourceKind === "folder");
+			const told = `${box?.options.systemNote?.replace(noVoice, "")}\n${box?.options.prompt}\n${JSON.stringify(box?.claude.offered)}`;
+			expect(
+				told.match(
+					/.{0,60}(?:codex|chatgpt|narrate_explainer|make_picture|web\.run|coding_run_command).{0,60}/gi,
+				) ?? [],
+			).toEqual([]);
+			expect(told).toContain(`The ${turn.surface.slug} page`);
+			expect(box?.claude.results[0]).toMatchObject({ id: "stage", isError: false });
+			expect(rpcCalls(turn.f, "qorpera_native_surface_record_change").map(([, args]) => args)).toMatchObject([
+				{ p_session_id: turn.ids.sessionId },
+			]);
+			expect(turn.submissions).toMatchObject([{ kind: "finish", operationKey: "finish-1", ...turn.surface.finish }]);
+			expect(turn.open).toHaveBeenCalled();
+			expect(turn.usage).toHaveBeenCalledTimes(1);
+			expect(rpcCalls(turn.f, "qorpera_record_provider_usage_signal")).toHaveLength(0);
+			await expect(readFile(turn.f.evidence, "utf8")).rejects.toThrow();
+		},
+	);
+
+	it("corrects an Interface turn that ends without handing in, and fails it when it still does", async () => {
+		const turn = await interfaceTurn("a Studio", false);
+		expect((turn.error as Error).message).toBe("CODING_TURN_ENDED_WITHOUT_SUBMISSION");
+		expect(turn.boxes).toHaveLength(3);
+		expect(turn.boxes[1]?.options.prompt).toContain("stage_surface_patch, then call coding_finish");
+		expect(turn.submissions).toEqual([]);
+	});
+
+	async function interfaceReport(reason: string, script: FakeClaudeScript, conversation = false) {
+		const f = await claudeFixture(script, true, {}, conversation ? "company-runtime" : "company-silent", {
+			surfaceFirst: true,
+		});
+		const escalationId = randomUUID();
+		const surfaceSessionId = randomUUID();
+		const verdicts: Record<string, unknown>[] = [];
+		const original = f.pathCall.getMockImplementation()!;
+		f.pathCall.mockImplementation(async (method, args, signal) => {
+			if (method === "qorpera_native_surface_inspect_session")
+				return {
+					sessionId: surfaceSessionId,
+					surfaceSlug: "website",
+					surfaceTitle: "Website",
+					title: "Refresh pricing",
+					state: "needs_input",
+					reviewPolicy: "critic",
+					verificationPending: true,
+					prompt: "Put the yearly price first.",
+					latestReply: "The yearly price is first.",
+					checksSummary: { status: "passed", summary: null, commands: [] },
+					changes: [],
+					artifacts: [],
+					preview: null,
+				};
+			if (method === "qorpera_native_surface_review_turn") {
+				verdicts.push(args);
+				return { state: args.p_verdict === "approve" ? "ready" : "queued", fixNumber: 1 };
+			}
+			if (method === "qorpera_native_surface_steer_session") return { id: args.p_session_id, state: "queued" };
+			const answer = await original(method, args, signal);
+			if (method !== "qorpera_read_native_wake") return answer;
+			return {
+				...(answer as Record<string, unknown>),
+				kind: "agent",
+				actorStaffId: null,
+				actorUserId: null,
+				parentRunId: null,
+				routine: null,
+				source: {
+					kind: "surface-escalation",
+					id: escalationId,
+					occurrenceKey: `surface-escalation:${escalationId}`,
+				},
+				policy: {
+					schema: "qorpera.wake-policy/v1",
+					kind: "agent",
+					initial: conversation ? "optional" : "forbidden",
+					final: conversation ? "optional" : "forbidden",
+					silenceAllowed: true,
+					maxPublicSends: conversation ? null : 0,
+				},
+				payload: {
+					schema: "qorpera.surface-escalation-wake/v1",
+					escalationId,
+					surfaceSessionId,
+					surfaceId: randomUUID(),
+					surfaceSlug: "website",
+					surfaceTitle: "Website",
+					sessionTitle: "Refresh pricing",
+					reason,
+					summary: "The yearly price is first.",
+					question: null,
+					memberInitiated: false,
+				},
+			};
+		});
+		const outcome = await f.runtime.execute(f.request, f.identityRoot, new AbortController().signal).then(
+			(result) => ({ result, error: undefined }),
+			(error: unknown) => ({ result: undefined, error }),
+		);
+		return { ...outcome, f, verdicts, surfaceSessionId, claude: f.boxes[0] };
+	}
+	const verdict = { action: "revise", feedback: "The yearly price is still second on phones." };
+
+	it("reviews a session in the closed box and records one verdict", async () => {
+		const run = await interfaceReport("verification_requested", async (claude) => {
+			await claude.init();
+			await claude.answer("", [{ id: "look", name: "verify_surface_session", input: { action: "inspect" } }]);
+			await claude.answer("", [{ id: "say", name: "verify_surface_session", input: verdict }]);
+			claude.result();
+		});
+		expect(run.error).toBeUndefined();
+		expect(run.claude?.offered.map((tool) => tool.name)).toEqual(
+			expect.arrayContaining([
+				"company_read",
+				"company_list",
+				"read_skill",
+				"read_context",
+				"verify_surface_session",
+			]),
+		);
+		expect(JSON.stringify(run.claude?.offered)).not.toMatch(
+			/company_write|steer_surface_session|manage_worker|send_message|codex|chatgpt/i,
+		);
+		expect(run.claude?.options.system).toContain("you are the independent reviewer");
+		expect(run.claude?.options.system).not.toMatch(/# This conversation is on Claude|codex|chatgpt/i);
+		expect(JSON.stringify(run.claude?.results[0]?.content)).toContain("Put the yearly price first.");
+		expect(run.verdicts).toEqual([
+			{
+				p_binding: run.f.binding,
+				p_session_id: run.surfaceSessionId,
+				p_verdict: "revise",
+				p_feedback: verdict.feedback,
+			},
+		]);
+		expect(run.claude?.heard).toHaveLength(1);
+	});
+
+	it("corrects a review that ends without a verdict once", async () => {
+		const late = await interfaceReport("verification_requested", async (claude, message) => {
+			if (message === 1) {
+				await claude.init();
+				await claude.answer("Looks fine.");
+				claude.result();
+				return;
+			}
+			await claude.answer("", [{ id: "look", name: "verify_surface_session", input: { action: "inspect" } }]);
+			await claude.answer("", [
+				{ id: "say", name: "verify_surface_session", input: { action: "approve", feedback: "It is first." } },
+			]);
+			claude.result();
+		});
+		expect(late.error).toBeUndefined();
+		expect(late.claude?.heard).toHaveLength(2);
+		expect(late.claude?.heard[1]).toContain("submit an approve or revise verdict");
+		expect(late.verdicts).toMatchObject([{ p_verdict: "approve" }]);
+	});
+
+	it("fails a review that ends without a verdict twice", async () => {
+		const never = await interfaceReport("verification_requested", async (claude, message) => {
+			if (message === 1) await claude.init();
+			await claude.answer("Looks fine.");
+			claude.result();
+		});
+		expect((never.error as Error).message).toBe("Independent review ended without a verdict");
+		expect(never.claude?.heard).toHaveLength(2);
+		expect(never.verdicts).toEqual([]);
+	});
+
+	it("makes a review that meets the plan's limit wait instead of ending it without a verdict", async () => {
+		const resetsAt = Math.floor(Date.now() / 1000) + 3600;
+		const run = await interfaceReport("verification_requested", async (claude) => {
+			await claude.init();
+			claude.emit({ type: "rate_limit_event", rate_limit_info: { status: "rejected", resetsAt } });
+			claude.result({ is_error: true, api_error_status: 429 });
+		});
+		expect(nativeRuntimeFailureMetadata(run.error)).toMatchObject({ usageSignal: "usage_limit" });
+		expect(rpcCalls(run.f, "qorpera_record_provider_usage_signal")).toHaveLength(1);
+	});
+
+	it.each(["needs_input", "failed", "conflict", "verified_ready", "verification_failed", "exploration_complete"])(
+		"answers a %s report in the closed box with the tools its words name",
+		async (reason) => {
+			const run = await interfaceReport(
+				reason,
+				async (claude) => {
+					await claude.init();
+					await claude.answer("", [
+						{ id: "look", name: "inspect_surface_session", input: { sessionId: randomUUID() } },
+					]);
+					await claude.answer("", [
+						{
+							id: "steer",
+							name: "steer_surface_session",
+							input: { sessionId: randomUUID(), message: "Put the yearly price first." },
+						},
+					]);
+					claude.result();
+				},
+				true,
+			);
+			expect(run.error).toBeUndefined();
+			const offered = run.claude?.offered.map((tool) => tool.name) ?? [];
+			expect(offered).toEqual(
+				expect.arrayContaining([
+					"steer_surface_session",
+					"inspect_surface_session",
+					"ask_member",
+					"send_message",
+					"manage_worker",
+					"read_skill",
+				]),
+			);
+			const system = run.claude?.options.system ?? "";
+			expect(system).toContain("call steer_surface_session");
+			expect(system).toContain("ask on a card (ask_member)");
+			expect(system).not.toMatch(/codex|cannot be started or steered/i);
+			expect(run.claude?.results.map((result) => result.isError)).toEqual([false, false]);
+			expect(rpcCalls(run.f, "qorpera_native_surface_steer_session").map(([, args]) => args)).toMatchObject([
+				{ p_message: "Put the yearly price first.", p_run_id: run.f.binding.runId },
+			]);
+		},
+	);
 
 	it("starts nothing when the run's pick is not the model its login pays for", async () => {
 		const other = await claudeFixture(async () => undefined);

@@ -328,6 +328,15 @@ export const CLAUDE_SURFACE_CODING_SYSTEM_NOTE = [
 	"Every turn MUST end with mcp__qorpera__coding_finish or mcp__qorpera__coding_ask; ending with plain text alone fails the turn and stages nothing. Stop modifying the repository after submitting.",
 ].join("\n");
 
+export function claudeCodingBrief(brief: string): string {
+	return brief
+		.replaceAll("run `coding_run_command` (`runChecks: true`) before", "run its commands yourself with Bash before")
+		.replaceAll(
+			"(`coding_run_command` with `runChecks: true` when `.qorpera/checks.json`",
+			"(its commands, with Bash, when `.qorpera/checks.json`",
+		);
+}
+
 const CODING_CLAUDE_SHELL_BASE_ENV = Object.freeze({
 	SHELL: "/bin/bash",
 	LANG: "C.UTF-8",
@@ -930,6 +939,7 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 						...(context.inboxMail ? { inboxMail: context.inboxMail } : {}),
 						...(pictures ? { pictures } : {}),
 						isClaudeTurn,
+						captionsOnly: claudePays,
 						newDisk: turn.machine.newDisk,
 						signal,
 					})
@@ -960,7 +970,7 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 				16 * PROMPT_BYTES,
 			);
 		const hasCompanySearch = Boolean(context.folderSearch && context.folder);
-		const surfaceBrief = preparedSurface
+		const sharedBrief = preparedSurface
 			? preparedSurface.turnBrief
 			: surfaceSession
 				? buildSurfaceTurnBrief({
@@ -971,6 +981,7 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 							: {}),
 					})
 				: buildCompanyInterfacesSection(context.companyInterfaces, { hasCompanySearch });
+		const surfaceBrief = claudePays && sharedBrief ? claudeCodingBrief(sharedBrief) : sharedBrief;
 		const assemblePrompt = (kept: CloudCodingEarlierTurn[], brief: string | null) =>
 			brief ? `${compose(kept)}\n\n${brief}` : compose(kept);
 		const newest = (count: number) => turn.earlierTurns.slice(turn.earlierTurns.length - count);

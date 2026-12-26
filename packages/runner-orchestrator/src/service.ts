@@ -12,6 +12,8 @@ import { type SurfaceClaimLane, SurfaceWorkerLoop, type SurfaceWorkerLoopPorts }
 
 const TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 const ADAPTER_PATTERN = /^[a-z][a-z0-9_-]{0,63}$/;
+const CLAUDE_SESSION_UNAVAILABLE =
+	"The Claude login that pays for this session cannot pay right now. Its owner can sign in to Claude in Settings, then reply here to go on.";
 
 export interface CloudRunnerOrchestratorServiceConfig {
 	supabaseUrl: string;
@@ -158,6 +160,9 @@ export function createDefaultSurfaceWorkerConfig(
 					}
 					if (enqueued.reason === "no_sponsor") {
 						throw new Error("Connect an AI model account in Settings to run this Surface session.");
+					}
+					if (enqueued.reason === "claude_unavailable") {
+						throw new Error(CLAUDE_SESSION_UNAVAILABLE);
 					}
 					throw new Error(`Surface session could not start (${enqueued.reason})`);
 				}
