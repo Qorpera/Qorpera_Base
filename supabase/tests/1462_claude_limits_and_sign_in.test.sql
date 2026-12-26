@@ -209,6 +209,20 @@ end $$;
 create function pg_temp.lim_inline(p_on boolean) returns void language sql as $$
 	update public.qorpera_orchestrator_wake_settings set enabled = p_on
 $$;
+create function pg_temp.lim_behind(p_step text, p_wake uuid, p_staff uuid, p_run uuid) returns void language plpgsql as $$
+declare v_wake public.qorpera_wake_occurrences;
+begin
+	perform pg_temp.base_materialize();
+	select * into strict v_wake from public.qorpera_wake_occurrences where id = p_wake;
+	perform pg_temp.base_assert(v_wake.session_id = pg_temp.clp_session(p_staff) and v_wake.status = 'queued'
+		and pg_temp.clp_login_of(v_wake.sponsor_binding_id) is null and pg_temp.lim_live(p_staff) = array[p_run]
+		and (pg_temp.lim_job(p_run)).status = 'queued', p_step || ' on GPT waits behind it: ' || to_jsonb(v_wake)::text);
+	perform pg_temp.lim_as(pg_temp.clp_owner(), format('select public.qorpera_sign_out_claude_login(%L)', pg_temp.lim_one()));
+	perform pg_temp.base_materialize();
+	perform pg_temp.base_assert((select model_provider from public.qorpera_execution_runs where id = any(pg_temp.lim_live(p_staff)))
+		= 'openai' and pg_temp.lim_live(p_staff) = array[(select run_id from public.qorpera_wake_occurrences where id = p_wake)],
+		p_step || ' starts once it ended');
+end $$;
 create function pg_temp.lim_moved(p_step text) returns void language plpgsql as $$
 declare v_new uuid := pg_temp.lim('new')::uuid; v_paused public.qorpera_execution_runs; v jsonb; v_id uuid;
 	v_worker uuid := '14620000-0000-4000-8000-0000000000d1'; v_link public.qorpera_claude_login_links;
@@ -636,7 +650,7 @@ select pg_temp.lim_sign_in('owner@example.test') \g /dev/null
 do $$
 declare v_run uuid := pg_temp.lim_run(pg_temp.lim('bob')::jsonb); v_wake public.qorpera_wake_occurrences := pg_temp.clp_newest(pg_temp.clp_bob());
 begin
-	perform pg_temp.base_assert(pg_temp.clp_state(format('select public.qorpera_end_passed_by_runs(%L, %L, %L)', v_wake.session_id,
+	perform pg_temp.base_assert(pg_temp.clp_state(format('select public.qorpera_end_passed_by_runs(%L, %L, true, %L)', v_wake.session_id,
 		v_wake.staff_agent_id, v_wake.sponsor_binding_id)) = '55000', '6: a run its sign-in reached first is not ended');
 	perform pg_temp.base_materialize();
 	perform pg_temp.base_assert(pg_temp.lim_live(pg_temp.clp_bob()) = array[v_run]
@@ -944,6 +958,89 @@ declare v_run uuid := pg_temp.lim('report')::uuid; v_binding jsonb := pg_temp.li
 begin
 	perform pg_temp.base_assert(pg_temp.lim_open(v_binding) ->> 'claudeLoginId' = pg_temp.lim_one()::text
 		and pg_temp.lim_fail(v_binding, 'sign_in_refused') = 'queued', '10: goes on with the same login, and waits at a refused sign-in');
+end $$;
+
+rollback to savepoint lim_limit;
+
+do $$
+declare v_binding jsonb := pg_temp.lim('bob')::jsonb; v_wake uuid := extensions.gen_random_uuid(); v jsonb;
+	v_at timestamptz := statement_timestamp() - interval '5 minutes'; v_cursor public.qorpera_cloud_routine_schedule_cursors;
+	v_parse jsonb := jsonb_build_object('kind', 'routine', 'id', '14620000-0000-4000-8000-0000000000e1', 'title', 'Tick',
+		'status', 'active', 'trigger', jsonb_build_object('when', 'every', 'minutes', 60, 'starts', null), 'timezone', null,
+		'ends', null, 'runs', null, 'quiet', null, 'effort', 'medium', 'reply', 'optional', 'conclusion', null,
+		'instructions', 'Look at the numbers.');
+begin
+	perform pg_temp.base_commit(pg_temp.base_owner(), 'lim-routine', jsonb_build_array(pg_temp.base_write(
+		'QorperaOS/agents/bob/routines/tick.md', 'routine', E'---\n' || v_parse::text || E'\n---\n', v_parse)));
+	perform pg_temp.lim_refuse(pg_temp.lim_one());
+	perform pg_temp.base_assert(pg_temp.lim_fail(v_binding) = 'queued', '11: a run waits for a sign-in');
+	select due.* into strict v_cursor from public.qorpera_cloud_routine_schedule_cursors as due
+	where due.routine_id = '14620000-0000-4000-8000-0000000000e1';
+	v := public.qorpera_enqueue_routine_wake(v_cursor.routine_id, v_cursor.routine_version, v_wake, 'lim-tick', v_cursor.trigger_id,
+		v_at, v_cursor.last_scheduled_for, v_at + interval '1 hour', '{}');
+	perform pg_temp.base_assert(v ->> 'status' = 'queued', '11: a routine is due: ' || v::text);
+	perform pg_temp.lim_behind('11: a routine', v_wake, pg_temp.clp_bob(), pg_temp.lim_run(v_binding));
+end $$;
+rollback to savepoint lim_limit;
+do $$
+declare v_alice constant uuid := '92400000-0000-4000-8000-000000000030'; v_gpt jsonb := pg_temp.c4_alice(); v_binding jsonb;
+	v_folder constant text := 'QorperaOS/agents/alice/todos/onboarding/lim-gpt'; v_worker public.qorpera_runtime_workers; v jsonb;
+begin
+	v := pg_temp.c4_dispatch(v_gpt, 'lim-gpt-dispatch', v_folder, pg_temp.c4_brief('14620000-0000-4000-8000-0000000000d3', 'codex'));
+	perform pg_temp.base_assert(v -> 'units' -> 0 ->> 'outcome' = 'saved', '11: a worker of a GPT conversation: ' || v::text);
+	perform pg_temp.c4_drain();
+	perform pg_temp.base_materialize();
+	v_binding := pg_temp.lim_full(pg_temp.base_start((select run_id from public.qorpera_wake_occurrences
+		where id = (pg_temp.c4_worker('14620000-0000-4000-8000-0000000000d3')).occurrence_id)));
+	perform pg_temp.c4_results(v_binding, 'lim-gpt-report', v_folder);
+	perform pg_temp.c4_end_job(pg_temp.lim_run(v_binding), 'completed');
+	perform pg_temp.c4_end_job(pg_temp.lim_run(v_gpt), 'failed');
+	perform pg_temp.clp_pick(v_alice, 'claude-opus-5-5');
+	perform pg_temp.base_assert(pg_temp.clp_post(v_alice, 'On Claude') = 'ok', '11: then a post on Claude');
+	perform pg_temp.base_materialize();
+	v_binding := pg_temp.lim_start((pg_temp.clp_run((pg_temp.clp_newest(v_alice)).id)).id);
+	perform pg_temp.lim_refuse(pg_temp.lim_one());
+	perform pg_temp.base_assert(pg_temp.lim_fail(v_binding) = 'queued', '11: waits for a sign-in');
+	perform pg_temp.c4_drain();
+	v_worker := pg_temp.c4_worker('14620000-0000-4000-8000-0000000000d3');
+	perform pg_temp.base_assert(v_worker.completion_state = 'delivered', '11: and the worker reports: ' || to_jsonb(v_worker)::text);
+	perform pg_temp.lim_behind('11: a worker''s report', v_worker.completion_occurrence_id, v_alice, pg_temp.lim_run(v_binding));
+end $$;
+rollback to savepoint lim_limit;
+do $$
+declare v_plain uuid := pg_temp.lim_run(pg_temp.lim('plain')::jsonb); v_binding jsonb;
+	v_gpt uuid := (current_setting('qorpera_test.base_sponsor')::jsonb ->> 'binding_id')::uuid;
+begin
+	perform pg_temp.c4_end_job(v_plain, 'failed');
+	perform pg_temp.clp_pick(pg_temp.lim_carol(), 'claude-opus-5-5');
+	perform pg_temp.clp_post(pg_temp.lim_carol(), 'On Claude');
+	perform pg_temp.base_materialize();
+	v_binding := pg_temp.lim_start((pg_temp.clp_run((pg_temp.clp_newest(pg_temp.lim_carol())).id)).id);
+	perform pg_temp.lim_refuse(pg_temp.lim_one());
+	perform pg_temp.base_assert(pg_temp.lim_fail(v_binding) = 'queued', '11: a run waits');
+	perform pg_temp.clp_pick(pg_temp.lim_carol(), 'gpt-6.2-sol');
+	perform pg_temp.lim_as(pg_temp.clp_owner(), format('select public.qorpera_retry_room_delivery(%L, %L, 1)', v_plain, v_gpt));
+	perform pg_temp.base_materialize();
+	perform pg_temp.lim_passed('11: a retry the member pressed', pg_temp.lim_carol(), pg_temp.lim_run(v_binding));
+end $$;
+rollback to savepoint lim_limit;
+do $$
+declare v_request public.qorpera_session_turn_requests; v_run uuid; v jsonb;
+begin
+	perform pg_temp.c4_end_job(pg_temp.lim_run(pg_temp.lim('plain')::jsonb), 'cancelled');
+	perform pg_temp.clp_pick(pg_temp.lim_carol(), 'claude-opus-5-5');
+	v := pg_temp.lim_as(pg_temp.clp_owner(), format('select public.qorpera_start_agent_first_run(
+		''92400000-0000-4000-8000-000000000020'', %L)', pg_temp.lim_carol()));
+	select * into strict v_request from public.qorpera_session_turn_requests where id = (v ->> 'turnRequestId')::uuid;
+	perform pg_temp.base_assert(not public.qorpera_work_in_person(v_request), '11: a first run is no message of a member');
+	perform pg_temp.base_materialize();
+	select run_id into strict v_run from public.qorpera_session_turn_requests where id = v_request.id;
+	perform pg_temp.c4_end_job(v_run, 'failed');
+	perform pg_temp.lim_as(pg_temp.clp_owner(), format('select public.qorpera_resolve_failed_execution_run(%L, ''retry'')', v_run));
+	select * into strict v_request from public.qorpera_session_turn_requests where retry_of_request_id = v_request.id;
+	perform pg_temp.base_assert(public.qorpera_work_in_person(v_request)
+		and not public.qorpera_work_in_person(jsonb_populate_record(v_request, jsonb_build_object('id', extensions.gen_random_uuid()))),
+		'11: a retry is one only when a member pressed it');
 end $$;
 
 set constraints all immediate;

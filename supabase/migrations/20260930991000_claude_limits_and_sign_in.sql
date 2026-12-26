@@ -330,16 +330,33 @@ begin
 	return false;
 end $$;
 
-create function public.qorpera_run_gives_way(p_run public.qorpera_execution_runs, p_binding_id uuid)
+create function public.qorpera_work_in_person(p_wake public.qorpera_wake_occurrences)
+returns boolean language sql immutable security definer set search_path = '' as $$
+	select p_wake.wake_kind = 'room' and p_wake.source_kind = 'room'
+$$;
+create function public.qorpera_work_in_person(p_request public.qorpera_session_turn_requests)
 returns boolean language sql stable security definer set search_path = '' as $$
-	select public.qorpera_sponsor_binding_connection(p_run.sponsor_binding_id)
+	select case when p_request.retry_of_request_id is null then exists (select 1 from public.qorpera_session_inputs as input
+			where input.id = p_request.input_id and input.kind = 'user_message'
+				and input.author_user_id = p_request.requested_by_user_id)
+		else exists (select 1 from public.qorpera_session_turn_requests as retried
+			join public.qorpera_execution_run_events as released on released.run_id = retried.run_id
+				and released.event_type = 'recovery_released'
+			where retried.id = p_request.retry_of_request_id
+				and released.payload ->> 'retry_turn_request_id' = p_request.id::text
+				and released.payload ->> 'resolved_by_user_id' = p_request.requested_by_user_id::text) end
+$$;
+create function public.qorpera_run_gives_way(p_run public.qorpera_execution_runs, p_in_person boolean, p_binding_id uuid)
+returns boolean language sql stable security definer set search_path = '' as $$
+	select p_in_person and public.qorpera_sponsor_binding_connection(p_run.sponsor_binding_id)
 			<> public.qorpera_sponsor_binding_connection(p_binding_id)
 		and public.qorpera_run_waits_for_sign_in(p_run)
 $$;
 
 -- WHY: the caller holds the conversation, and every other path takes a job before its conversation, so this never waits
 -- for a job. A busy one, or one its new sign-in reached first, leaves the new work queued for the next pass.
-create function public.qorpera_end_passed_by_runs(p_session_id uuid, p_staff_agent_id uuid, p_binding_id uuid)
+create function public.qorpera_end_passed_by_runs(p_session_id uuid, p_staff_agent_id uuid, p_in_person boolean,
+	p_binding_id uuid)
 returns void language plpgsql security definer set search_path = '' as $$
 declare v_job uuid; v_run public.qorpera_execution_runs%rowtype;
 begin
@@ -353,7 +370,7 @@ begin
 	loop
 		select run.* into v_run from public.qorpera_execution_runs as run where run.job_id = v_job;
 		if not exists (select 1 from public.qorpera_runner_jobs as job where job.id = v_job and job.status = 'queued')
-			or not public.qorpera_run_gives_way(v_run, p_binding_id) then
+			or not public.qorpera_run_gives_way(v_run, p_in_person, p_binding_id) then
 			raise exception 'The conversation has a run at work' using errcode = '55000'; end if;
 		perform public.qorpera_terminalize_runner_attempt(v_job, 'failed',
 			'A newer message went on without it [code=CLAUDE_SIGN_IN_PASSED_BY]', false);
@@ -366,48 +383,51 @@ from (values
 					and job.status in ('queued', 'leased')$old$,
 		$new$where run.session_id = request.session_id and run.source_kind in ('session_turn', 'wake', 'room_delivery')
 					and job.status in ('queued', 'leased') and not (job.status = 'queued'
-						and public.qorpera_run_gives_way(run, request.sponsor_binding_id))$new$),
+						and public.qorpera_run_gives_way(run, public.qorpera_work_in_person(request), request.sponsor_binding_id))$new$),
 	('public.qorpera_folder_materialize_company(uuid,integer)'::regprocedure, $old$where run.session_id = wake.session_id and run.source_kind in ('session_turn', 'wake', 'room_delivery')
 					and job.status in ('queued', 'leased')$old$,
 		$new$where run.session_id = wake.session_id and run.source_kind in ('session_turn', 'wake', 'room_delivery')
 					and job.status in ('queued', 'leased') and not (job.status = 'queued'
-						and public.qorpera_run_gives_way(run, wake.sponsor_binding_id))$new$),
+						and public.qorpera_run_gives_way(run, public.qorpera_work_in_person(wake), wake.sponsor_binding_id))$new$),
 	('public.qorpera_folder_materialize_company(uuid,integer)'::regprocedure, $old$where run.session_id = v_session.id and run.source_kind in ('session_turn', 'wake', 'room_delivery')
 						and job.status in ('queued', 'leased')$old$,
 		$new$where run.session_id = v_session.id and run.source_kind in ('session_turn', 'wake', 'room_delivery')
 						and job.status in ('queued', 'leased') and not (job.status = 'queued'
-						and public.qorpera_run_gives_way(run, v_request.sponsor_binding_id))$new$),
+						and public.qorpera_run_gives_way(run, public.qorpera_work_in_person(v_request), v_request.sponsor_binding_id))$new$),
 	('public.qorpera_folder_materialize_company(uuid,integer)'::regprocedure, $old$where run.session_id = v_wake.session_id and run.source_kind in ('session_turn', 'wake', 'room_delivery')
 					and job.status in ('queued', 'leased')$old$,
 		$new$where run.session_id = v_wake.session_id and run.source_kind in ('session_turn', 'wake', 'room_delivery')
 					and job.status in ('queued', 'leased') and not (job.status = 'queued'
-						and public.qorpera_run_gives_way(run, v_wake.sponsor_binding_id))$new$),
+						and public.qorpera_run_gives_way(run, public.qorpera_work_in_person(v_wake), v_wake.sponsor_binding_id))$new$),
 	('public.qorpera_folder_materialize_company(uuid,integer)'::regprocedure, $old$			v_payload := jsonb_build_object('schema', 'qorpera.sponsored-session-turn/v1'$old$,
-		$new$			perform public.qorpera_end_passed_by_runs(v_session.id, null, v_request.sponsor_binding_id);
+		$new$			perform public.qorpera_end_passed_by_runs(v_session.id, null, public.qorpera_work_in_person(v_request),
+				v_request.sponsor_binding_id);
 			v_payload := jsonb_build_object('schema', 'qorpera.sponsored-session-turn/v1'$new$),
 	('public.qorpera_folder_materialize_company(uuid,integer)'::regprocedure, $old$			v_payload := jsonb_build_object('schema', 'qorpera.wake-run/v1'$old$,
-		$new$			perform public.qorpera_end_passed_by_runs(v_wake.session_id, v_wake.staff_agent_id, v_wake.sponsor_binding_id);
+		$new$			perform public.qorpera_end_passed_by_runs(v_wake.session_id, v_wake.staff_agent_id,
+				public.qorpera_work_in_person(v_wake), v_wake.sponsor_binding_id);
 			v_payload := jsonb_build_object('schema', 'qorpera.wake-run/v1'$new$),
 	('public.qorpera_folder_materialize_room_wakes_inline(uuid,uuid,uuid,uuid[])'::regprocedure, $old$			v_payload := jsonb_build_object('schema', 'qorpera.wake-run/v1'$old$,
-		$new$			perform public.qorpera_end_passed_by_runs(v_wake.session_id, v_wake.staff_agent_id, v_wake.sponsor_binding_id);
+		$new$			perform public.qorpera_end_passed_by_runs(v_wake.session_id, v_wake.staff_agent_id,
+				public.qorpera_work_in_person(v_wake), v_wake.sponsor_binding_id);
 			v_payload := jsonb_build_object('schema', 'qorpera.wake-run/v1'$new$),
 	('public.qorpera_folder_materialize_due(uuid,integer)'::regprocedure, $old$where run.session_id = request.session_id and run.source_kind in ('session_turn', 'wake', 'room_delivery')
 					and job.status in ('queued', 'leased')$old$,
 		$new$where run.session_id = request.session_id and run.source_kind in ('session_turn', 'wake', 'room_delivery')
 					and job.status in ('queued', 'leased') and not (job.status = 'queued'
-						and public.qorpera_run_gives_way(run, request.sponsor_binding_id))$new$),
+						and public.qorpera_run_gives_way(run, public.qorpera_work_in_person(request), request.sponsor_binding_id))$new$),
 	('public.qorpera_folder_materialize_due(uuid,integer)'::regprocedure, $old$where run.session_id = wake.session_id and run.source_kind in ('session_turn', 'wake', 'room_delivery')
 					and job.status in ('queued', 'leased')$old$,
 		$new$where run.session_id = wake.session_id and run.source_kind in ('session_turn', 'wake', 'room_delivery')
 					and job.status in ('queued', 'leased') and not (job.status = 'queued'
-						and public.qorpera_run_gives_way(run, wake.sponsor_binding_id))$new$),
+						and public.qorpera_run_gives_way(run, public.qorpera_work_in_person(wake), wake.sponsor_binding_id))$new$),
 	('public.qorpera_folder_materialize_room_wakes_inline(uuid,uuid,uuid,uuid[])'::regprocedure, $old$where run.session_id = v_wake.session_id
 					and run.source_kind in ('session_turn', 'wake', 'room_delivery')
 					and job.status in ('queued', 'leased')$old$,
 		$new$where run.session_id = v_wake.session_id
 					and run.source_kind in ('session_turn', 'wake', 'room_delivery')
 					and job.status in ('queued', 'leased') and not (job.status = 'queued'
-						and public.qorpera_run_gives_way(run, v_wake.sponsor_binding_id))$new$),
+						and public.qorpera_run_gives_way(run, public.qorpera_work_in_person(v_wake), v_wake.sponsor_binding_id))$new$),
 	('public.qorpera_answer_action_review(uuid,uuid,text,text,uuid,bigint)'::regprocedure, $old$		where run.id = v_review.run_id and job.status in ('queued', 'leased')$old$,
 		$new$		where run.id = v_review.run_id and job.status in ('queued', 'leased')
 			and not (job.status = 'queued' and public.qorpera_run_waits_for_sign_in(run))$new$)) as target(fn, old, new);
@@ -787,8 +807,10 @@ begin
 		'public.qorpera_run_keeps_queue_day(public.qorpera_execution_runs)',
 		'public.qorpera_run_sign_in_interrupted(public.qorpera_execution_runs)',
 		'public.qorpera_claude_login_needs_sign_in()',
-		'public.qorpera_run_gives_way(public.qorpera_execution_runs,uuid)',
-		'public.qorpera_end_passed_by_runs(uuid,uuid,uuid)',
+		'public.qorpera_work_in_person(public.qorpera_wake_occurrences)',
+		'public.qorpera_work_in_person(public.qorpera_session_turn_requests)',
+		'public.qorpera_run_gives_way(public.qorpera_execution_runs,boolean,uuid)',
+		'public.qorpera_end_passed_by_runs(uuid,uuid,boolean,uuid)',
 		'public.qorpera_end_unrenewed_claude_logins()',
 		'public.qorpera_claude_reading_shows_room(uuid,timestamptz)',
 		'public.qorpera_claude_model_limit(jsonb,timestamptz,boolean)',
