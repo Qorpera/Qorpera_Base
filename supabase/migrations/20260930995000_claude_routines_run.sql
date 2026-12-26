@@ -612,3 +612,14 @@ begin
 	end if;
 $new$);
 end $$;
+
+do $$
+declare v_definition text := pg_get_functiondef('public.qorpera_claude_run_admitted(public.qorpera_execution_runs,uuid)'::regprocedure);
+	c_old constant text := $old$and (routine.folder_path is not null or exists ($old$;
+begin
+	if (length(v_definition) - length(replace(v_definition, c_old, ''))) / length(c_old) <> 1 then
+		raise exception '20260930995000 anchor differs in qorpera_claude_run_admitted'; end if;
+	execute replace(v_definition, c_old, $new$and ((routine.folder_path is not null and not exists (
+								select 1 from public.qorpera_surface_automations as other where other.id = routine.client_routine_id))
+							or routine.folder_path is null and exists ($new$);
+end $$;

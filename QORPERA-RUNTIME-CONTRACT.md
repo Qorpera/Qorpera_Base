@@ -2723,6 +2723,8 @@ Migrations `20260930993000` and `20260930995000`. Off until a release declares
    it. A routine someone else brings back stays paused. A run on Claude may only
    pause, end or remove a routine that another login pays for. When a login is
    picked while the routine's own run works, that run may still set the next time.
+   A file written on a machine where another member's or run's work was going on
+   too never makes or changes a routine on a Claude login.
 4. **What starts it.** The clock, or a time the agent chose, also with "after" a
    todo or human task. Never a file, an event, code, an app or data. Only work
    its owner or their agents did on a todo brings a chosen time forward.
@@ -2750,6 +2752,7 @@ Migrations `20260930993000` and `20260930995000`. Off until a release declares
    own first act: the login that pays for their other work pays, and they may then
    put it on their Claude login. When its login has ended it goes on with the
    Claude login its owner has In use; without one it stops and its owner is told.
+   No routine file may carry an automation's id.
 8. **What others see.** Whose Claude login pays and whether it can pay now, never
    its email address.
 
