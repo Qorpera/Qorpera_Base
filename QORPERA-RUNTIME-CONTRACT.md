@@ -2657,6 +2657,9 @@ Migration `20260930989000`. Off until a release declares `claudeEngine`.
    to the same account (same email and vault) takes over its connections, its
    waiting work and its limits. A run at work never gets the new sign-in's
    files. A sign-in to another account becomes the one In use and moves no work.
+   Waiting work holds its conversation as a paused run does. It gives way only to
+   what a member does there in person on another login: then it ends, saying that
+   a newer message went on without it.
    While no release declares the switch, the member's other login takes over In
    use at once, as before.
    The member's own sign-out ends the work at once.
