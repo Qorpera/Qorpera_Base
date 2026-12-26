@@ -2539,7 +2539,7 @@ as a new version of each binding with the same owner and kind; routine wakes
 and coding turns then take the binding's newest same-owner version that can
 pay, so a routine or coding session keeps working after the member's old
 ChatGPT login is switched off. Claude logins are never moved, except to a new
-sign-in of the same account (26 December, what follows, item 7).
+sign-in of the same account (26 December, what follows, item 8).
 
 2026-12-26 amendment: a Claude login pays for its owner's conversations
 (founder, 26 December: "Let a Claude login pay for agent work"). This replaces
@@ -2570,7 +2570,8 @@ sign-in of the same account (26 December, what follows, item 7).
    Signing out ends the runs it pays for. Leaving the company does too.
 6. **Slots.** A run holds one of its owner's Claude slots from when it is made
    until it ends, beside their workers and coding sessions. A quarter of the
-   slots, at most four, are kept for conversations.
+   slots, at most four, are kept for conversations. Work that waits for a new
+   sign-in holds none, and may go past the cap for a while when it comes back.
 7. **Off by default.** It is open only while the active release's model policy
    declares `claudeEngine: "conversation"`. No release does. The engine is the
    next amendment's. A conversation that ran on Claude stays refused
@@ -2632,7 +2633,8 @@ Migration `20260930989000`. Off until a release declares `claudeEngine`.
    conversation does, on the same login and model, and wakes no machine. A brief
    that names `claude-code` still runs on the agent's machine.
 4. **An agent hired from a conversation on Claude** starts on that login and
-   model.
+   model. A stored Claude default starts one only when the member hired it in
+   person. A hire by any other run, a routine's too, stays off Claude.
 5. **Coding.** A coding session asked for from a conversation on Claude runs on
    Claude Code and is paid by the login that pays for the conversation, on the
    member's coding default when that is a Claude model. Codex and Gemini are
@@ -2646,12 +2648,17 @@ Migration `20260930989000`. Off until a release declares `claudeEngine`.
    follow-up work included, before it has had any effect (an exception to the
    2026-11-17 amendment). A newer usage reading with room ends a limit early. A
    reading never makes one.
-7. **Signing in again.** A login Claude refuses twice needs a new sign-in. It
+7. **Trying again.** A failed run goes on with its own Claude login while that
+   can pay, otherwise with the one the member has In use, and is refused
+   (`QRC04`) without one.
+8. **Signing in again.** A login Claude refuses twice needs a new sign-in. It
    keeps no secret, pays for nothing and passes no tool call. Its waiting work
    stays for 7 days and then ends with that reason. A sign-in by the same member
    to the same account (same email and vault) takes over its connections, its
    waiting work and its limits. A run at work never gets the new sign-in's
    files. A sign-in to another account becomes the one In use and moves no work.
+   While no release declares the switch, the member's other login takes over In
+   use at once, as before.
    The member's own sign-out ends the work at once.
 
 2026-10-01 amendment: a usage limit stops the run (founder decision, Sign in
