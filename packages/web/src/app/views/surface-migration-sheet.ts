@@ -1,5 +1,6 @@
 import type { ApplySurfaceMigrationInput } from "@qorpera/cloud-client/surfaces";
 import type { SurfaceAutomationSummary, SurfaceMigrationChecklist, SurfaceSummary } from "@qorpera/contracts";
+import { claudeCosts } from "../../ui/claude-words.ts";
 import { SurfaceDialog } from "../../ui/dialog.ts";
 import { h, icon } from "../../ui/dom.ts";
 import { phrase, t } from "../../ui/preferences.ts";
@@ -12,7 +13,7 @@ import {
 } from "../../ui/surface-figure.ts";
 import { automationClosedByClaude } from "../surface-claude.ts";
 import { type SurfaceKind, surfaceKindFigure, surfaceKindSubtitle } from "../surface-kinds.ts";
-import { migrationPending, type SurfacesStore } from "../surfaces-store.ts";
+import { type AutomationLogin, migrationPending, type SurfacesStore } from "../surfaces-store.ts";
 import { createCodeSourceFields } from "./surface-repo-picker.ts";
 
 type AgentAction = ApplySurfaceMigrationInput["agentDecisions"][number]["action"];
@@ -615,6 +616,19 @@ const SCHEDULE_PRESETS: readonly string[] = [
 	phrase("Every hour"),
 ];
 
+const runOn = (login: AutomationLogin) =>
+	login === "claude"
+		? t("Run on my Claude login")
+		: login === "claude_key"
+			? t("Run on my Claude API key")
+			: t("Run on my ChatGPT login");
+const runsOn = (login: AutomationLogin) =>
+	login === "claude"
+		? t("Runs on your Claude login.")
+		: login === "claude_key"
+			? t("Runs on your Claude API key.")
+			: t("Runs on your ChatGPT login.");
+
 export function openScheduleAgentSheet(
 	store: SurfacesStore,
 	opened?: SurfaceAutomationSummary,
@@ -691,31 +705,24 @@ export function openScheduleAgentSheet(
 	};
 	targetSelect.addEventListener("change", showLogin);
 	if (existing)
-		void store.otherAutomationLogin(existing).then((other) => {
-			if (!other || !dialog.content.isConnected) return;
-			const move = h(
-				"button",
-				{ type: "button", class: "btn btn-small" },
-				other === "claude" ? t("Run on my Claude login") : t("Run on my ChatGPT login"),
-			);
-			move.addEventListener("click", async () => {
-				if (move.disabled) return;
-				move.disabled = true;
-				status.textContent = "";
-				if (await store.setAutomationLogin(existing.id, other)) {
-					login.replaceChildren(
-						h(
-							"p",
-							{ role: "status" },
-							other === "claude" ? t("Runs on your Claude login.") : t("Runs on your ChatGPT login."),
-						),
-					);
-					return;
-				}
-				move.disabled = false;
-				status.textContent = store.state.error ?? t("That didn't work. Try again.");
+		void store.otherAutomationLogins(existing).then((others) => {
+			if (!others.length || !dialog.content.isConnected) return;
+			const buttons = others.map((other) => {
+				const move = h("button", { type: "button", class: "btn btn-small" }, runOn(other));
+				move.addEventListener("click", async () => {
+					if (move.disabled) return;
+					for (const item of buttons) item.disabled = true;
+					status.textContent = "";
+					if (await store.setAutomationLogin(existing.id, other)) {
+						login.replaceChildren(h("p", { role: "status" }, runsOn(other)));
+						return;
+					}
+					for (const item of buttons) item.disabled = false;
+					status.textContent = store.state.error ?? t("That didn't work. Try again.");
+				});
+				return move;
 			});
-			login.replaceChildren(move);
+			login.replaceChildren(...buttons, ...(others.includes("claude_key") ? [h("p", null, claudeCosts())] : []));
 			canMove = true;
 			showLogin();
 		});

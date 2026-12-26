@@ -1,3 +1,4 @@
+import { type ClaudeKeyPayer, claudeKeyPayer } from "@qorpera/cloud-client/surfaces";
 import { isRecord, normalizeUuid, SHA256_HEX_PATTERN, UUID_ANY_CASE_PATTERN } from "@qorpera/contracts";
 import type {
 	HostedAccountEntitlement,
@@ -474,9 +475,15 @@ export function parseStaffExecutionActivity(value: unknown): HostedStaffExecutio
 	});
 }
 
-function runProvider(input: Record<string, unknown>): { provider?: RunProvider; own?: boolean } {
+function runProvider(input: Record<string, unknown>): {
+	provider?: RunProvider;
+	own?: boolean;
+	claudeKey?: ClaudeKeyPayer;
+} {
 	const provider = RUN_PROVIDERS.find((item) => item === input.provider);
+	const key = input.own === true ? claudeKeyPayer(input) : {};
 	return {
+		...(key.kind ? { claudeKey: key } : {}),
 		...(provider ? { provider } : {}),
 		...(typeof input.own === "boolean" ? { own: input.own } : {}),
 	};

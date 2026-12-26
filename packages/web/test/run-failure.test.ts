@@ -1,5 +1,6 @@
+import type { ClaudeKeyPayer } from "@qorpera/cloud-client/surfaces";
 import { describe, expect, it } from "vitest";
-import { fmtTime } from "../src/ui/dom.ts";
+import { fmtDate, fmtTime } from "../src/ui/dom.ts";
 import {
 	classifyRunFailure,
 	codingFailureReason,
@@ -888,7 +889,7 @@ describe("Claude Code coding session failures", () => {
 		);
 		const signedOutOther = codingFailureReason(WORDS, { mine: false }, "CODING_CLAUDE_SIGNED_OUT");
 		expect(signedOutOther).toBe(
-			"Claude no longer accepts the sign-in of the login that pays for this session. The member whose login it is can sign in again in Settings → AI subscriptions. The workspace is kept; a follow-up continues it.",
+			"Claude no longer accepts the account that pays for this session. The member whose account it is can look at it in Settings → AI subscriptions. The workspace is kept; a follow-up continues it.",
 		);
 		expect(codingFailureReason(`${WORDS} [code=CODING_CLAUDE_SIGNED_OUT]`, { mine: true })).toBe(signedOutMine);
 
@@ -950,6 +951,69 @@ describe("Claude Code coding session failures", () => {
 			...internalReasons,
 		]) {
 			expect(reason).not.toMatch(/ChatGPT|code=|CODING_CLAUDE|goes on by itself/i);
+		}
+	});
+});
+
+describe("a run the member's own API key paid for", () => {
+	const until = "2099-01-01T12:00:00.000Z";
+	const mine = (claudeKey: ClaudeKeyPayer = { kind: "api_key" }) =>
+		({ own: true, provider: "anthropic", claudeKey }) as const;
+	const others = { own: false, provider: "anthropic" } as const;
+
+	it("waits in words that fit a key", () => {
+		expect(runWaitingReason(until, mine({ kind: "api_key", holdReason: "cap" }))).toBe(
+			`You reached your monthly limit for Claude. Work goes on ${fmtDate(until)}, or when you raise the limit.`,
+		);
+		expect(runWaitingReason(until, mine(), undefined, undefined, true)).toBe(
+			`Your Claude API key no longer works. The work waits until ${fmtTime(until)}. Add a new key in Settings → AI subscriptions, and it goes on.`,
+		);
+		expect(runWaitingReason(until, mine(), undefined, true)).toBe(
+			"Claude did not accept your API key. The work waits a few minutes and then tries again by itself.",
+		);
+	});
+
+	it("stops in words that fit a key, and never asks for a sign-in", () => {
+		const reasons = [
+			runFailureReason("x", "failed", true, mine({ kind: "api_key", holdReason: "credit" })),
+			runFailureReason("x", "failed", false, mine(), false, false, true),
+			runFailureReason("x", "failed", false, mine(), false, false, false, { loginEnded: true }),
+			runFailureReason("[code=CLAUDE_SIGN_IN_PASSED_BY]", "failed", false, mine()),
+			codingFailureReason(
+				"x",
+				{ mine: true, claude: true, claudeKey: { kind: "api_key" } },
+				"CODING_CLAUDE_SIGNED_OUT",
+			),
+			codingFailureReason("x", {
+				mine: true,
+				claude: true,
+				usageLimit: true,
+				claudeKey: { kind: "api_key", holdReason: "own_limit" },
+			}),
+		];
+		expect(reasons[0]).toBe(
+			"Your Anthropic account is out of credit. The work stopped. Look at your key in Settings → AI subscriptions, then start it again.",
+		);
+		expect(reasons[1]).toBe(
+			"Claude no longer accepts your API key, so the work stopped. Add a new one in Settings → AI subscriptions.",
+		);
+		for (const reason of reasons) expect(reason).not.toMatch(/sign in|sign-in|login|plan|resets/i);
+	});
+
+	it("tells anyone else about an account, never about a key", () => {
+		for (const reason of [
+			runWaitingReason(until, others, undefined, undefined, true),
+			runWaitingReason(until, others, undefined, true),
+			runFailureReason("x", "failed", false, others, false, false, true),
+			runFailureReason("x", "failed", false, others, false, false, false, { loginEnded: true }),
+			codingFailureReason(
+				"x",
+				{ mine: false, claude: true, claudeKey: { kind: "api_key" } },
+				"CODING_CLAUDE_SIGNED_OUT",
+			),
+		]) {
+			expect(reason).toContain("account");
+			expect(reason).not.toMatch(/key|sign in|signs in/i);
 		}
 	});
 });

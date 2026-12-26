@@ -4,7 +4,8 @@ import type { MemberPhoneSettings, PhoneCallControlAction, PhoneCallRecord } fro
 import { withAbortScopes } from "../cloud/abort-scope.ts";
 import type { CloudApi } from "../cloud/api.ts";
 import type { AppTreeNode, MemberAppLayout, MemberAppLayoutRead } from "../cloud/app-groups.ts";
-import { CloudRpcError, claudeRefusal, connectionLost, describeError } from "../cloud/client.ts";
+import { holdsClaudeKey } from "../cloud/claude-key-text.ts";
+import { CloudRpcError, claudeKeyRefusal, claudeRefusal, connectionLost, describeError } from "../cloud/client.ts";
 import { createWebCodingEnvironment } from "../cloud/coding-environment.ts";
 import {
 	type CodingSession,
@@ -41,6 +42,7 @@ import {
 	claudeCanPay,
 	claudeRefused,
 	type PayerChoice,
+	paysWithClaudeKey,
 	type SessionClaude,
 	sameSessionClaude,
 } from "../cloud/payer.ts";
@@ -96,6 +98,7 @@ import type { WaitingKind, WaitingWork } from "../cloud/waiting-work.ts";
 import { appNoteHeader, appNoteLead, splitAppNote, withReply } from "../cloud/wall-reply.ts";
 import { type WorksForCalls, worksForCalls } from "../cloud/works-for.ts";
 import { attachmentProblemText } from "../ui/attachments.ts";
+import { claudeKeyInText } from "../ui/claude-words.ts";
 import type { FigureChoice } from "../ui/figure-picker.ts";
 import { isGroupChat } from "../ui/group-chat.ts";
 import { type MailAddressCalls, mailboxRefusal } from "../ui/mail-address.ts";
@@ -198,6 +201,8 @@ export function needsModelAccount(error: unknown): boolean {
 
 class CardRefusal extends Error {}
 
+const refusal = () => (paysWithClaudeKey() ? claudeKeyRefusal() : claudeRefusal());
+
 const cardLoginNeeded = () =>
 	new CardRefusal(
 		t(
@@ -207,9 +212,13 @@ const cardLoginNeeded = () =>
 
 const cardNeedsClaude = () =>
 	new CardRefusal(
-		t(
-			"This came from work on Claude, so it needs a Claude sign-in. Sign in to Claude in Settings → AI subscriptions, or write a message in the conversation instead.",
-		),
+		paysWithClaudeKey()
+			? t(
+					"This came from work on Claude, and your Claude API key can't pay for it right now. Look at it in Settings → AI subscriptions, or write a message in the conversation instead.",
+				)
+			: t(
+					"This came from work on Claude, so it needs a Claude sign-in. Sign in to Claude in Settings → AI subscriptions, or write a message in the conversation instead.",
+				),
 	);
 
 const cardModelChanged = () =>
@@ -234,7 +243,7 @@ function payerChoice(payer: SessionPayer): PayerChoice {
 
 function claudeRefusedAnswer(error: unknown): unknown {
 	return claudeRefused(error) && error instanceof CloudRpcError
-		? new CloudRpcError(error.rpc, { code: error.code, message: claudeRefusal() }, error.status)
+		? new CloudRpcError(error.rpc, { code: error.code, message: refusal() }, error.status)
 		: error;
 }
 
@@ -3648,7 +3657,7 @@ export class CompanyController {
 	#assertAnswerPayer(sessionId: string, cardId: string): void {
 		if (this.#cardNeedsClaude(sessionId, cardId)) throw cardNeedsClaude();
 		if (this.#claudeCannotPay(sessionId))
-			throw new CloudRpcError("qorpera_answer_interaction", { code: "QRC04", message: claudeRefusal() }, 409);
+			throw new CloudRpcError("qorpera_answer_interaction", { code: "QRC04", message: refusal() }, 409);
 		this.#cardPayer(sessionId);
 	}
 
@@ -3812,6 +3821,10 @@ export class CompanyController {
 		const trimmed = withReply(store.get().answering, text.trim(), files.length);
 		const quotes = placeQuotes(trimmed, store.get().quoteRecords ?? []);
 		if ((!trimmed && !files.length) || store.get().sending) return false;
+		if (holdsClaudeKey(trimmed)) {
+			store.set({ sendError: claudeKeyInText() });
+			return false;
+		}
 		if (brokenQuotes(trimmed, store.get().quoteRecords ?? []).length) {
 			store.set({ sendError: t("A quote is missing one of its « » marks. Remove it, or put the mark back.") });
 			return false;
@@ -3866,7 +3879,7 @@ export class CompanyController {
 				throw new Error(t("Images are not supported in team rooms. Use Company File."));
 			if (roomTarget && !trimmed) throw new Error(t("Add a message to send with the images."));
 		} catch (error) {
-			store.set({ sendError: describeError(error), draft: text });
+			store.set({ sendError: claudeRefused(error) ? refusal() : describeError(error), draft: text });
 			return false;
 		}
 		const executionSponsor =
@@ -3970,7 +3983,11 @@ export class CompanyController {
 			store.set((state) => ({
 				sending: false,
 				sendError:
-					onClaude === undefined ? t("The message could not be confirmed. Try again.") : describeError(error),
+					onClaude === undefined
+						? t("The message could not be confirmed. Try again.")
+						: claudeRefused(error)
+							? refusal()
+							: describeError(error),
 				retrySend: {
 					clientInputId,
 					clientRequestId,

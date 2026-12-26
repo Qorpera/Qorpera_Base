@@ -15,8 +15,8 @@ import { CLAUDE_PAYER, type SessionClaude } from "../src/cloud/payer.ts";
 import type { SessionInputWriter } from "../src/cloud/session-input.ts";
 import type { SessionModel, SessionModelSelection } from "../src/cloud/session-model.ts";
 import type { HostedRunRecovery, HostedSession, HostedStaffExecutionActivity } from "../src/cloud/types.ts";
-import { fmtTime } from "../src/ui/dom.ts";
-import { setLanguagePreference, t } from "../src/ui/preferences.ts";
+import { fmtDate, fmtTime } from "../src/ui/dom.ts";
+import { setLanguagePreference, t, untranslated } from "../src/ui/preferences.ts";
 import { fixture, id, profileA, session, settle, staff, team, timestamp, userA, userB } from "./fixtures.ts";
 import { folderFake } from "./folder-fake.ts";
 
@@ -102,6 +102,7 @@ async function open(
 		claude?: SessionClaude;
 		connections?: ReturnType<typeof chatgpt> | typeof NO_CHATGPT;
 		logins?: WebClaudeLogin[];
+		keyClosed?: boolean;
 		write?: SessionInputWriter;
 	} = {},
 ) {
@@ -132,7 +133,11 @@ async function open(
 		beginProviderLogin: vi.fn(),
 		listConnections: vi.fn(async () => structuredClone(options.connections ?? NO_CHATGPT)),
 		selectSessionAccount: vi.fn(async () => (options.connections ?? NO_CHATGPT).connections[0]?.connectionId),
-		listClaudeLogins: vi.fn(async () => ({ signInOpen: true, logins: structuredClone(state.logins) })),
+		listClaudeLogins: vi.fn(async () => ({
+			signInOpen: true,
+			...(options.keyClosed ? {} : { keyOpen: true }),
+			logins: structuredClone(state.logins),
+		})),
 		useClaude: vi.fn(async (loginId: string) => {
 			state.logins = state.logins.map((login) => ({ ...login, inUse: login.loginId === loginId }));
 		}),
@@ -817,7 +822,7 @@ describe("the model menu", () => {
 		const f = await open({ claude: READY });
 		expect(provider(f).title).toContain("Claude answers here, on your Claude plan.");
 		expect(f.view.el.querySelector(".composer-model-scope")!.textContent).toBe(
-			"With Claude picked, everyone who writes here needs their own Claude login.",
+			"With Claude picked, everyone who writes here needs their own Claude account.",
 		);
 	});
 
@@ -1070,7 +1075,7 @@ describe("the card of a run Claude paid for", () => {
 			recoveries: { [run.runId]: recovery({ ...ended, own: false, requestedByUserId: userB.id }) },
 		});
 		await settle();
-		expect(card(f).textContent).toContain("The member whose login it was can sign in again");
+		expect(card(f).textContent).toContain("The member whose account it was can look at it");
 		expect(card(f).querySelector('[data-action="retry-run"]')).toBeNull();
 	});
 
@@ -1161,5 +1166,182 @@ describe("the card of a run Claude paid for", () => {
 			provider: "anthropic",
 			own: false,
 		});
+	});
+});
+
+describe("a member who pays with an API key", () => {
+	const COSTS = "Anthropic bills you for what Claude uses.";
+	const KEY_TEXT = "Please use sk-ant-api03-FixtureKeyNotReal0123456789 for this";
+	const NOT_SENT =
+		"This has an Anthropic API key in it, so it was not sent. Take the key out. A key belongs only in Settings → AI subscriptions.";
+	const apiKey = (more: Partial<WebClaudeLogin> = {}): WebClaudeLogin => {
+		const { providerAccountEmail: _, ...login } = claudeLogin(64);
+		return { ...login, kind: "api_key", keyHint: "…cdef", inUse: true, ...more };
+	};
+	const paysByKey = (more: Partial<SessionClaude> = {}): SessionClaude => ({
+		runs: true,
+		state: "ready",
+		kind: "api_key",
+		keyHint: "…cdef",
+		...more,
+	});
+	const line = (f: Opened) => f.view.el.querySelector(".session-execution")!.textContent;
+	const press = (f: Opened, label: string) =>
+		[...f.view.el.querySelectorAll("button")].find((item) => item.textContent === label)!.click();
+
+	it("names the key, never an email or a plan", async () => {
+		const f = await open({ claude: paysByKey(), logins: [apiKey()] });
+		expect(loginRow(f)?.getAttribute("aria-label")).toBe("Login: Claude API key …cdef");
+		expect(f.view.el.innerHTML).not.toContain("on your Claude plan");
+		expect(f.view.el.innerHTML).toContain("Claude answers here, on your Claude API key.");
+	});
+
+	it("says which limit was reached, and when work goes on", async () => {
+		for (const [holdReason, title, detail] of [
+			[
+				"cap",
+				"You reached your monthly limit for Claude.",
+				`Work goes on ${fmtDate(RESET)}, or when you raise the limit.`,
+			],
+			[
+				"credit",
+				"Your Anthropic account is out of credit.",
+				"Add credit there, then press Try again in Settings → AI subscriptions.",
+			],
+			["own_limit", "You reached the limit you set at Anthropic.", `Work goes on ${fmtTime(RESET)}.`],
+			["other", "Your Claude API key can't pay right now.", `Work goes on ${fmtTime(RESET)}.`],
+		] as const) {
+			const f = await open({
+				claude: paysByKey({ state: "used_up", resetsAt: RESET, holdReason }),
+				logins: [apiKey()],
+			});
+			expect(line(f)).toBe(`${title}${detail}`);
+			f.view.dispose();
+			document.body.replaceChildren();
+		}
+	});
+
+	it("asks for a new key when the key is dead, and to turn on one that is not in use", async () => {
+		const dead = await open({ claude: paysByKey({ state: "sign_in" }), logins: [apiKey({ needsSignIn: true })] });
+		expect(line(dead)).toBe(
+			"Your Claude API key no longer works. Add a new one in Settings → AI subscriptions, or choose another model for this conversation.",
+		);
+		dead.view.dispose();
+		document.body.replaceChildren();
+		const idle = await open({ claude: { runs: true, state: "none" }, logins: [apiKey({ inUse: false })] });
+		expect(line(idle)).toBe(
+			"Your Claude API key is not in use. Press Use this in Settings → AI subscriptions, or choose another model for this conversation.",
+		);
+	});
+
+	it("does not tell them to connect an account in a conversation on ChatGPT", async () => {
+		const f = await open({ logins: [apiKey()] });
+		expect(line(f)).toBe(
+			"This conversation runs on ChatGPT. Choose Claude as its model to use your API key, or connect ChatGPT in Settings → AI subscriptions.",
+		);
+	});
+
+	it("goes from a used-up plan to the key only with the cost in front of them", async () => {
+		const used = claudeLogin(60, { inUse: true, usedUpUntil: RESET });
+		const f = await open({ claude: READY, logins: [used, apiKey({ inUse: false })] });
+		expect(line(f)).toContain(`Keep going with your API key? ${COSTS}`);
+		expect(f.native.useClaude).not.toHaveBeenCalled();
+		press(f, "Continue");
+		await settle();
+		expect(f.native.useClaude).toHaveBeenCalledWith(id(64), expect.any(AbortSignal), true);
+		expect(line(f)).toContain("New Claude work now uses Claude API key …cdef");
+	});
+
+	it("offers no key while keys are switched off", async () => {
+		const used = claudeLogin(60, { inUse: true, usedUpUntil: RESET });
+		const f = await open({ claude: READY, logins: [used, apiKey({ inUse: false })], keyClosed: true });
+		expect(f.view.el.textContent).not.toContain("API key");
+	});
+
+	it("offers another plan before the key", async () => {
+		const used = claudeLogin(60, { inUse: true, usedUpUntil: RESET });
+		const f = await open({ claude: READY, logins: [used, apiKey({ inUse: false }), claudeLogin(61)] });
+		expect(line(f)).toContain("Keep going with claude61@example.com");
+		expect(line(f)).not.toContain(COSTS);
+	});
+
+	it("asks first when the key is picked among the logins, and when the cloud says it costs money", async () => {
+		const f = await open({ claude: READY, logins: [claudeLogin(60, { inUse: true }), apiKey({ inUse: false })] });
+		loginRow(f)!.click();
+		[...loginPage(f).querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')]
+			.find((item) => item.textContent === "Claude API key …cdef")!
+			.click();
+		await settle();
+		expect(f.native.useClaude).not.toHaveBeenCalled();
+		expect(line(f)).toContain(`Use your API key for new Claude work?${COSTS}`);
+		press(f, "Use the key");
+		await settle();
+		expect(f.native.useClaude).toHaveBeenCalledWith(id(64), expect.any(AbortSignal), true);
+		f.view.dispose();
+		document.body.replaceChildren();
+
+		const g = await open({
+			claude: READY,
+			logins: [claudeLogin(60, { inUse: true, usedUpUntil: RESET }), claudeLogin(61)],
+		});
+		vi.mocked(g.native.useClaude!).mockRejectedValueOnce(
+			new CloudRpcError("qorpera_use_claude_login", { code: "QRC05", message: "x" }, 409),
+		);
+		press(g, "Continue");
+		await settle();
+		expect(line(g)).toContain(COSTS);
+		press(g, "Use the key");
+		await settle();
+		expect(g.native.useClaude).toHaveBeenLastCalledWith(id(61), expect.any(AbortSignal), true);
+	});
+
+	it("never sends a key in a message, and keeps the text", async () => {
+		const f = await open({ claude: paysByKey(), logins: [apiKey()] });
+		await type(f, KEY_TEXT);
+		sendButton(f).click();
+		await settle();
+		expect(f.write).not.toHaveBeenCalled();
+		expect(f.view.el.querySelector("textarea")!.value).toBe(KEY_TEXT);
+		expect(f.conversation.get().sendError).toBe(NOT_SENT);
+		const start = createConversationStarter({
+			company: f.company,
+			native: f.native,
+			folder: () => folderFake().folder,
+			current: () => undefined,
+			send: vi.fn(),
+		} as unknown as Parameters<typeof createConversationStarter>[0]);
+		await expect(start([staff.id], KEY_TEXT, new AbortController().signal)).rejects.toThrow(NOT_SENT);
+		expect(f.company.memberChats.send(userB.id, KEY_TEXT)).toBe(false);
+	});
+
+	it("reads the key of a paused and a failed run for its owner only", () => {
+		const owned = { provider: "anthropic", kind: "api_key", keyHint: "…cdef", holdReason: "credit" };
+		const run = (own: boolean) =>
+			parseRunRecovery({
+				run: { run_id: id(70), source_kind: "session_turn" },
+				job: { status: "failed" },
+				...owned,
+				own,
+			});
+		expect(run(true).claudeKey).toEqual({ kind: "api_key", keyHint: "…cdef", holdReason: "credit" });
+		expect(run(false)).not.toHaveProperty("claudeKey");
+	});
+
+	it("says it all in Danish", async () => {
+		setLanguagePreference("da");
+		translateCloudErrors(t);
+		for (const claude of [
+			paysByKey(),
+			paysByKey({ state: "sign_in" }),
+			...(["cap", "credit", "own_limit", "anthropic_cap", "busy", "other"] as const).map((holdReason) =>
+				paysByKey({ state: "used_up", resetsAt: RESET, holdReason }),
+			),
+			paysByKey({ state: "used_up", holdReason: "cap" }),
+		]) {
+			const f = await open({ claude, logins: [apiKey()] });
+			f.view.dispose();
+			document.body.replaceChildren();
+		}
+		expect(untranslated()).toEqual([]);
 	});
 });

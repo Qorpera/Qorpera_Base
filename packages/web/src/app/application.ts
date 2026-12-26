@@ -1704,7 +1704,7 @@ export function mountApplication(
 									).connections,
 							}),
 						),
-					canRunAutomationOn: async (claude, signal) => {
+					automationLogins: async (signal) => {
 						const current = () => {
 							if (
 								disposed ||
@@ -1714,14 +1714,9 @@ export function mountApplication(
 							)
 								throw new Error(t("Company access changed."));
 						};
-						if (claude)
-							return (
-								(
-									await createWebRoutines(cloud, controller.profile, signal, current, () => {
-										throw new Error(t("Company access changed."));
-									}).claude()
-								)?.available === true
-							);
+						const own = await createWebRoutines(cloud, controller.profile, signal, current, () => {
+							throw new Error(t("Company access changed."));
+						}).claude();
 						const listed = await createWebNativeSubscription(
 							cloud,
 							controller.profile.profileId,
@@ -1729,13 +1724,19 @@ export function mountApplication(
 							signal,
 							current,
 						).listConnections();
-						return latestVersions(listed.connections).some(
+						const chatGpt = latestVersions(listed.connections).some(
 							(item) =>
 								item.connectionStatus === "active" &&
 								item.authorizationState === "active" &&
 								item.allowAutonomous === true &&
 								canPayForRoutine(item),
 						);
+						return [
+							...(own?.available
+								? [own.kind === "api_key" ? ("claude_key" as const) : ("claude" as const)]
+								: []),
+							...(chatGpt ? ["chatgpt" as const] : []),
+						];
 					},
 					deleteLegacyRoutine: (routineId, clientRoutineId, signal) =>
 						withLegacyRoutine(signal, (routines) => routines.delete(routineId, clientRoutineId)),

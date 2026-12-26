@@ -1,5 +1,6 @@
 import { TraceRecorder } from "@qorpera/contracts";
 import type { CloudApi } from "../../cloud/api.ts";
+import { createWebClaudeKey } from "../../cloud/claude-key.ts";
 import { WebCompanyFiles } from "../../cloud/company-files.ts";
 import { createWebConnectors } from "../../cloud/connectors.ts";
 import { createWebDefaultModels } from "../../cloud/default-models.ts";
@@ -428,10 +429,14 @@ export class SettingsView {
 					if (this.#auth.userId !== memberId || this.#company !== company || company.store.get().accessLost)
 						throw new Error("The account or company changed.");
 				};
-				this.#defaultModels = new DefaultModelsView(
-					createWebDefaultModels(this.#api.cloud, company.profile.profileId, memberId, lifetime, checkCurrent),
+				const defaults = createWebDefaultModels(
+					this.#api.cloud,
+					company.profile.profileId,
+					memberId,
 					lifetime,
+					checkCurrent,
 				);
+				this.#defaultModels = new DefaultModelsView(defaults, lifetime);
 				const refreshDefaults = () => void this.#defaultModels?.refresh();
 				this.#connections = new ConnectionsView(
 					createWebNativeSubscription(
@@ -449,6 +454,16 @@ export class SettingsView {
 					memberPlanSignIn(memberId, company.profile.profileId),
 					undefined,
 					refreshDefaults,
+					{
+						client: createWebClaudeKey(
+							this.#api.cloud,
+							company.profile.profileId,
+							memberId,
+							lifetime,
+							checkCurrent,
+						),
+						defaults,
+					},
 				);
 				this.#geminiKey = new GeminiKeyView(
 					createWebGeminiKey(this.#api.cloud, company.profile.profileId, memberId, lifetime, checkCurrent),

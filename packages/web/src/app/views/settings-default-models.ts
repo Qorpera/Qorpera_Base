@@ -8,7 +8,9 @@ import {
 	voiceModelName,
 	type WebDefaultModels,
 } from "../../cloud/default-models.ts";
+import { paysWithClaudeKey } from "../../cloud/payer.ts";
 import { DEFAULT_GPT_MODEL, modelName, modelProvider, type SessionEffort } from "../../cloud/session-model.ts";
+import { claudeCosts } from "../../ui/claude-words.ts";
 import { button, h, icon, notice, replace } from "../../ui/dom.ts";
 import { phrase, presentationLocale, t } from "../../ui/preferences.ts";
 import {
@@ -591,13 +593,15 @@ export class DefaultModelsView {
 						h(
 							"small",
 							null,
-							convModels.some((id) => modelProvider(id) === "anthropic")
-								? t(
-										"Default for background workers, coding sessions, Studio, and Ops. With a Claude model, the Interface sessions you start run on your Claude login. Each routine shows the login it runs on.",
-									)
-								: t(
-										"Default for background workers, coding sessions, Studio, and Ops. Routines keep using your ChatGPT login.",
-									),
+							convModels.some((id) => modelProvider(id) === "anthropic") && paysWithClaudeKey()
+								? `${t("Default for background workers, coding sessions, Studio, and Ops. A Claude model runs on your Claude API key.")} ${claudeCosts()}`
+								: convModels.some((id) => modelProvider(id) === "anthropic")
+									? t(
+											"Default for background workers, coding sessions, Studio, and Ops. With a Claude model, the Interface sessions you start run on your Claude login. Each routine shows the login it runs on.",
+										)
+									: t(
+											"Default for background workers, coding sessions, Studio, and Ops. Routines keep using your ChatGPT login.",
+										),
 						),
 					),
 					h("div", { class: "default-model-controls" }, codingModelSelect, codingEffortSelect),

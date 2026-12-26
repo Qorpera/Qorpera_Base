@@ -1,9 +1,19 @@
 import type { NativeMemberConnection } from "@qorpera/cloud-client/cloud-native-subscription-control";
+import type { ClaudeHoldReason } from "@qorpera/cloud-client/surfaces";
 import {
 	type ChatGptPlanReturn,
 	forgetChatGptPlanSignIn,
 	keepChatGptPlanSignIn,
 } from "../../cloud/chatgpt-plan-sign-in.ts";
+import {
+	type ClaudeKeyRefusal,
+	ClaudeKeyRefusedError,
+	type ClaudeKeySave,
+	type WebClaudeKey,
+} from "../../cloud/claude-key.ts";
+import { startsAsClaudeKey } from "../../cloud/claude-key-text.ts";
+import type { WebDefaultModels } from "../../cloud/default-models.ts";
+import { formatUsdCents, formatUsdMicrodollars } from "../../cloud/gemini-key.ts";
 import {
 	ChatGptPlanSignInError,
 	ClaudeCodeError,
@@ -24,9 +34,12 @@ import {
 	type WebNativeSubscription,
 	type WebProviderCredits,
 } from "../../cloud/native-subscription.ts";
+import { claudeCostsMoney, paysWithClaudeKey } from "../../cloud/payer.ts";
+import { claudeCosts, claudeHoldText, claudeName } from "../../ui/claude-words.ts";
 import { companyInSentence } from "../../ui/company-name.ts";
 import { button, fmtTime, h, replace } from "../../ui/dom.ts";
 import { presentationLocale, t } from "../../ui/preferences.ts";
+import { ClaudeKeyForm, limitNeeded, MonthlyLimit, useClaudeByDefault } from "./settings-claude-key.ts";
 
 export type ConnectionsClient = Pick<
 	WebNativeSubscription,
@@ -52,6 +65,11 @@ export type ConnectionsClient = Pick<
 			| "useClaude"
 		>
 	>;
+
+export interface ClaudeKeyAccess {
+	readonly client: WebClaudeKey;
+	readonly defaults: WebDefaultModels;
+}
 
 export type Provider = "openai" | "anthropic";
 const PROVIDERS: ReadonlyArray<{ id: Provider; label: string; logo: string }> = [
@@ -247,6 +265,21 @@ function planReason(reason: string | undefined): string {
 	}
 }
 
+function keyRefusal(reason: ClaudeKeyRefusal | undefined): string {
+	switch (reason) {
+		case "not_a_key":
+			return t("That is not an Anthropic API key. A key starts with sk-ant-api03-.");
+		case "wrong_kind":
+			return t("That is another kind of Anthropic key. Make an ordinary API key and paste it here.");
+		case "needs_workspace":
+			return t("This key works in several workspaces. Make a key for one workspace and paste it here.");
+		case "no_model":
+			return t("This key can't use Claude Opus. Check at Anthropic what the key may use.");
+		default:
+			return t("Anthropic did not accept this key. Check it and paste it again.");
+	}
+}
+
 const live = (connection: NativeMemberConnection) =>
 	connection.connectionStatus === "active" && connection.authorizationState === "active";
 const needsSignIn = (connection: WebMemberConnection, account: WebAccountLogin | undefined) =>
@@ -286,6 +319,12 @@ export class ConnectionsView {
 	#claudeParallelCap: WebClaudeParallelCap | undefined;
 	#claudeCapSaving = false;
 	#claudeLeaving: string | undefined;
+	#claudeAsking: string | undefined;
+	readonly #claudeCostly = new Set<string>();
+	#claudeLimit: { readonly loginId: string; readonly field: MonthlyLimit; error?: string } | undefined;
+	#keyForm: ClaudeKeyForm | undefined;
+	#byKey = paysWithClaudeKey();
+	readonly #key: ClaudeKeyAccess | undefined;
 	#claudeReset: ClaudeResetUse | undefined;
 	readonly #accountWide: { companyName: string } | undefined;
 	#outcome: string | undefined;
@@ -324,8 +363,10 @@ export class ConnectionsView {
 		plan?: PlanSignIn,
 		accountWide?: { companyName: string },
 		onProvidersChanged?: () => void,
+		key?: ClaudeKeyAccess,
 	) {
 		this.#client = client;
+		this.#key = key;
 		this.#accountWide = accountWide;
 		this.#navigate = navigate;
 		this.#onProvidersChanged = onProvidersChanged;
@@ -426,6 +467,7 @@ export class ConnectionsView {
 		clearTimeout(this.#usageClock);
 		clearTimeout(this.#updatedClock);
 		clearTimeout(this.#enableRetryTimer);
+		this.#closeKeyForm();
 		this.#attemptCards.clear();
 		this.#connections = undefined;
 		this.el.replaceChildren();
@@ -494,7 +536,9 @@ export class ConnectionsView {
 			this.#forcedTaken = true;
 			const now = Date.now();
 			const logins = (this.#claude?.logins ?? []).filter(
-				(login) => forced || now - (this.#claudeAsked.get(login.loginId) ?? 0) >= USAGE_FRESH_MS,
+				(login) =>
+					login.kind === undefined &&
+					(forced || now - (this.#claudeAsked.get(login.loginId) ?? 0) >= USAGE_FRESH_MS),
 			);
 			if (!codex && !(claude && logins.length)) return;
 			let failed = false;
@@ -612,6 +656,10 @@ export class ConnectionsView {
 			if (claudeResult?.ok) {
 				this.#claude = claudeResult.value;
 				this.#reconcileClaudeReset();
+				if (this.#byKey !== paysWithClaudeKey()) {
+					this.#byKey = paysWithClaudeKey();
+					this.#onProvidersChanged?.();
+				}
 			}
 			if (claudeCapResult?.ok) {
 				this.#claudeParallelCap = claudeCapResult.value;
@@ -800,6 +848,15 @@ export class ConnectionsView {
 			this.#signIns.changed();
 			return;
 		}
+		if (startsAsClaudeKey(code)) {
+			attempt.code = undefined;
+			attempt.error = this.#keyOffered()
+				? t("That is an API key, not the code from Claude. Add it with Add account, Claude API key.")
+				: t("That is an API key, not the code from Claude.");
+			this.#attemptCards.delete("anthropic");
+			this.#signIns.changed();
+			return;
+		}
 		attempt.sending = true;
 		attempt.error = undefined;
 		this.#signIns.changed();
@@ -832,20 +889,129 @@ export class ConnectionsView {
 		const inUse = this.#claude?.logins.find((login) => login.inUse);
 		return inUse && inUse.clientConnectionId !== clientConnectionId
 			? t("Claude login added. {email} stays in use until you pick another.", {
-					email: inUse.providerAccountEmail ?? t("Your other Claude login"),
+					email: claudeName(inUse) ?? inUse.providerAccountEmail ?? t("Your other Claude login"),
 				})
 			: t("Claude is connected. New Claude work in all your companies uses it.");
 	}
-	async #useClaude(login: WebClaudeLogin): Promise<void> {
+	#costs(login: WebClaudeLogin): boolean {
+		return login.kind !== undefined || this.#claudeCostly.has(login.loginId);
+	}
+	#keyOffered(): boolean {
+		return Boolean(
+			this.#key &&
+				!this.#accountWide &&
+				this.#claude?.keyOpen &&
+				!this.#claude.logins.some((login) => login.kind === "api_key"),
+		);
+	}
+	#closeKeyForm(): void {
+		this.#keyForm?.dispose();
+		this.#keyForm = undefined;
+	}
+	#openKeyForm(replacing?: WebClaudeLogin): void {
+		const key = this.#key;
+		if (!key || this.#lifetime.signal.aborted) return;
+		this.#closeKeyForm();
+		this.#adding = false;
+		this.#outcome = undefined;
+		const inUse = this.#claude?.logins.find((login) => login.inUse && login.kind === undefined);
+		const form = new ClaudeKeyForm({
+			...(replacing
+				? { replacing: { monthlyCapCents: replacing.monthlyCapCents ?? null, inUse: replacing.inUse === true } }
+				: {}),
+			...(inUse ? { insteadOf: inUse.providerAccountEmail ?? t("Your Claude login") } : {}),
+			defaults: key.defaults,
+			signal: this.#lifetime.signal,
+			save: (input) => this.#saveKey(input),
+			cancel: () => {
+				this.#closeKeyForm();
+				this.#draw();
+				this.el.querySelector<HTMLButtonElement>(".connection-add")?.focus();
+			},
+		});
+		this.#keyForm = form;
+		this.#draw();
+		form.focus();
+	}
+	async #saveKey(input: ClaudeKeySave): Promise<string | undefined> {
+		const key = this.#key!;
+		const signal = this.#lifetime.signal;
+		const before = new Set(this.#claude?.logins.map((login) => login.loginId));
+		let checked = true;
+		try {
+			checked = (await key.client.save(input, signal)).checked;
+		} catch (error) {
+			if (signal.aborted) return undefined;
+			let made: boolean;
+			try {
+				made = (await this.#client.listClaudeLogins!(signal)).logins.some(
+					(login) => login.kind === "api_key" && !before.has(login.loginId),
+				);
+			} catch {
+				return t("Qorpera could not see whether the key was saved. Press Refresh before you try again.");
+			}
+			if (signal.aborted) return undefined;
+			if (!made)
+				return error instanceof ClaudeKeyRefusedError
+					? keyRefusal(error.reason)
+					: t("The key could not be saved. Paste it and try again.");
+		}
+		let defaulted = true;
+		if (input.use && !input.replace) defaulted = await useClaudeByDefault(key.defaults, signal).catch(() => false);
+		if (signal.aborted) return undefined;
+		this.#closeKeyForm();
+		await this.#refresh();
+		if (signal.aborted) return undefined;
+		this.#outcome = !defaulted
+			? t("The key is saved and in use. Choose Claude under Default models to use it for new chats and coding.")
+			: checked
+				? t("The key is saved.")
+				: t("The key is saved. Anthropic could not check it yet.");
+		this.#onProvidersChanged?.();
+		this.#draw();
+		return undefined;
+	}
+	async #changeKey(work: string, change: (client: WebClaudeKey) => Promise<WebClaudeLogin>, failure: string) {
+		if (this.#working || this.#lifetime.signal.aborted || !this.#key) return;
+		this.#working = work;
+		this.#error = undefined;
+		this.#draw();
+		let failed = false;
+		try {
+			await change(this.#key.client);
+			this.#claudeLimit = undefined;
+		} catch {
+			failed = true;
+		} finally {
+			this.#working = undefined;
+			if (!this.#lifetime.signal.aborted) await this.#refresh();
+		}
+		if (failed && !this.#lifetime.signal.aborted && !this.#error) {
+			this.#error = failure;
+			this.#draw();
+		}
+	}
+	async #useClaude(login: WebClaudeLogin, agreed = false): Promise<void> {
 		if (this.#working || this.#lifetime.signal.aborted || !this.#client.useClaude) return;
+		if (this.#costs(login) && !agreed) {
+			this.#claudeAsking = login.loginId;
+			this.#draw();
+			return;
+		}
+		this.#claudeAsking = undefined;
 		this.#working = `claude-use:${login.loginId}`;
 		this.#error = undefined;
 		this.#draw();
 		let failed = false;
 		try {
-			await this.#client.useClaude(login.loginId, this.#lifetime.signal);
-		} catch {
-			failed = true;
+			await (agreed
+				? this.#client.useClaude(login.loginId, this.#lifetime.signal, true)
+				: this.#client.useClaude(login.loginId, this.#lifetime.signal));
+		} catch (error) {
+			if (claudeCostsMoney(error)) {
+				this.#claudeCostly.add(login.loginId);
+				this.#claudeAsking = login.loginId;
+			} else failed = true;
 		} finally {
 			this.#working = undefined;
 			if (!this.#lifetime.signal.aborted) await this.#refresh();
@@ -855,9 +1021,9 @@ export class ConnectionsView {
 			this.#draw();
 		}
 	}
-	async #signOutClaude(login: WebClaudeLogin, next?: WebClaudeLogin): Promise<void> {
+	async #signOutClaude(login: WebClaudeLogin, next?: WebClaudeLogin, none = false): Promise<void> {
 		if (this.#working || this.#lifetime.signal.aborted || !this.#client.signOutClaude) return;
-		if (login.inUse && !next && this.#claudeLeaving !== login.loginId) {
+		if ((login.inUse || login.kind !== undefined) && !next && this.#claudeLeaving !== login.loginId) {
 			this.#claudeLeaving = login.loginId;
 			this.#draw();
 			return;
@@ -868,10 +1034,17 @@ export class ConnectionsView {
 		this.#draw();
 		let failed = false;
 		try {
-			await this.#client.signOutClaude(login.loginId, this.#lifetime.signal, next?.loginId);
+			const signal = this.#lifetime.signal;
+			if (next && this.#costs(next))
+				await this.#client.signOutClaude(login.loginId, signal, next.loginId, { costsMoney: true });
+			else if (none) await this.#client.signOutClaude(login.loginId, signal, undefined, { none: true });
+			else await this.#client.signOutClaude(login.loginId, signal, next?.loginId);
 			this.#onProvidersChanged?.();
-		} catch {
-			failed = true;
+		} catch (error) {
+			if (next && claudeCostsMoney(error)) {
+				this.#claudeCostly.add(next.loginId);
+				this.#claudeLeaving = login.loginId;
+			} else failed = true;
 		} finally {
 			this.#working = undefined;
 			if (!this.#lifetime.signal.aborted) await this.#refresh();
@@ -883,7 +1056,10 @@ export class ConnectionsView {
 	}
 	#claudeReadable(): boolean {
 		return Boolean(
-			this.#client.readClaude && this.#claude?.readable && this.#claude.logins.length && !this.#accountWide,
+			this.#client.readClaude &&
+				this.#claude?.readable &&
+				this.#claude.logins.some((login) => login.kind === undefined) &&
+				!this.#accountWide,
 		);
 	}
 	async #useClaudeReset(login: WebClaudeLogin, entry: WebClaudeResetEntry): Promise<void> {
@@ -1099,12 +1275,249 @@ export class ConnectionsView {
 			select,
 		);
 	}
+	#costQuestion(login: WebClaudeLogin): HTMLElement | null {
+		if (this.#claudeAsking !== login.loginId || login.inUse) return null;
+		return h(
+			"div",
+			{ class: "connection-resets is-ready", role: "group" },
+			h(
+				"div",
+				{ class: "settings-copy" },
+				h("strong", null, t("Use your API key for new Claude work?")),
+				h("small", null, claudeCosts()),
+			),
+			h(
+				"div",
+				{ class: "connection-actions" },
+				button(t("Use the key"), () => void this.#useClaude(login, true), {
+					primary: true,
+					disabled: Boolean(this.#working),
+				}),
+				button(t("Cancel"), () => {
+					this.#claudeAsking = undefined;
+					this.#draw();
+				}),
+			),
+		);
+	}
+	#keySpend(login: WebClaudeLogin): HTMLElement {
+		const busy = Boolean(this.#working);
+		const limit = this.#claudeLimit?.loginId === login.loginId ? this.#claudeLimit : undefined;
+		if (limit) {
+			limit.field.disabled = busy;
+			return h(
+				"form",
+				{
+					class: "connection-away claude-key-limit",
+					novalidate: true,
+					onsubmit: (event: Event) => {
+						event.preventDefault();
+						const cents = limit.field.value;
+						if (cents === undefined) {
+							limit.error = limitNeeded();
+							this.#draw();
+							return;
+						}
+						void this.#changeKey(
+							`claude-limit:${login.loginId}`,
+							(client) => client.setCap(login.loginId, cents, this.#lifetime.signal),
+							t("The monthly limit could not be saved. Try again."),
+						);
+					},
+				},
+				h(
+					"div",
+					{ class: "settings-copy" },
+					limit.field.el,
+					limit.error ? h("small", { role: "status" }, limit.error) : null,
+				),
+				h(
+					"div",
+					{ class: "connection-actions" },
+					(() => {
+						const save = button(busy ? t("Saving…") : t("Save"), () => undefined, {
+							primary: true,
+							disabled: busy,
+						});
+						save.type = "submit";
+						return save;
+					})(),
+					button(
+						t("Cancel"),
+						() => {
+							this.#claudeLimit = undefined;
+							this.#draw();
+						},
+						{ disabled: busy },
+					),
+				),
+			);
+		}
+		const used = formatUsdMicrodollars(login.monthSpendMicrousd ?? 0);
+		const change = button(
+			t("Change limit"),
+			() => {
+				this.#claudeLimit = { loginId: login.loginId, field: new MonthlyLimit(login.monthlyCapCents) };
+				this.#draw();
+			},
+			{ disabled: busy },
+		);
+		change.dataset.focusKey = `claude-limit:${login.loginId}`;
+		return h(
+			"div",
+			{ class: "connection-away" },
+			h(
+				"div",
+				{ class: "settings-copy" },
+				h(
+					"span",
+					null,
+					typeof login.monthlyCapCents === "number"
+						? t("{used} of {limit} this month (Qorpera's estimate)", {
+								used,
+								limit: formatUsdCents(login.monthlyCapCents),
+							})
+						: t("{used} this month (Qorpera's estimate)", { used }),
+				),
+			),
+			this.#key ? change : null,
+		);
+	}
+	#keyCard(login: WebClaudeLogin): HTMLElement {
+		const busy = Boolean(this.#working);
+		const logins = this.#claude?.logins ?? [];
+		const plans = logins.filter((item) => !this.#costs(item) && !item.needsSignIn);
+		const leaving = this.#claudeLeaving === login.loginId;
+		const { hold, trouble } = login;
+		const waits = new Set<string>();
+		const say = (reason: ClaudeHoldReason, until?: string) => waits.add(claudeHoldText(reason, until, true));
+		if (login.needsSignIn) waits.add(t("This key no longer works. Replace it with a new one."));
+		else {
+			if (hold) say(hold.reason, hold.until);
+			if (trouble && trouble !== hold?.reason) say(trouble);
+		}
+		const act = (label: string, key: string, onclick: () => void, disabled = false) => {
+			const control = button(label, onclick, { disabled: busy || disabled });
+			control.dataset.focusKey = `${key}:${login.loginId}`;
+			return control;
+		};
+		const moves = login.inUse ? plans : [];
+		return h(
+			"article",
+			{ class: "connection-card", dataset: { claudeLoginId: login.loginId } },
+			h("img", { class: "connection-logo", src: "./assets/provider-claude.svg", alt: "" }),
+			h(
+				"div",
+				{ class: "settings-copy" },
+				h(
+					"strong",
+					null,
+					t("Claude API key"),
+					login.inUse ? [" ", h("span", { class: "badge badge-ok" }, t("In use"))] : null,
+				),
+				login.keyHint ? h("small", { class: "connection-email" }, t("Key {hint}", { hint: login.keyHint })) : null,
+				login.inUse ? null : h("small", { class: "connection-scope" }, t("Not in use.")),
+				...[...waits].map((line) => h("small", { role: "status" }, line)),
+			),
+			h(
+				"div",
+				{ class: "connection-actions" },
+				!login.inUse && !login.needsSignIn && this.#claude?.keyOpen && this.#client.useClaude
+					? act(
+							t("Use this"),
+							"claude-use",
+							() => void this.#useClaude(login),
+							this.#claudeAsking === login.loginId,
+						)
+					: null,
+				this.#key && !login.needsSignIn && ((hold && hold.reason !== "cap") || trouble)
+					? act(
+							t("Try again"),
+							"claude-retry",
+							() =>
+								void this.#changeKey(
+									`claude-retry:${login.loginId}`,
+									(client) => client.retry(login.loginId, this.#lifetime.signal),
+									t("That didn't work. Try again."),
+								),
+						)
+					: null,
+				this.#key && this.#claude?.keyOpen
+					? act(t("Replace key"), "claude-replace", () => this.#openKeyForm(login))
+					: null,
+				act(
+					t("Remove key"),
+					"claude",
+					() => void this.#signOutClaude(login),
+					!this.#client.signOutClaude || leaving,
+				),
+			),
+			this.#keySpend(login),
+			this.#claudeParallelCapControl(login, logins),
+			this.#costQuestion(login),
+			leaving
+				? h(
+						"div",
+						{ class: "connection-resets is-ready", role: "group" },
+						h(
+							"div",
+							{ class: "settings-copy" },
+							h("strong", null, t("Remove this key?")),
+							h(
+								"small",
+								null,
+								[
+									moves.length === 1
+										? t("New Claude work moves to {email}.", {
+												email: moves[0]!.providerAccountEmail ?? t("your other Claude login"),
+											})
+										: moves.length
+											? t("Pick the login new Claude work uses.")
+											: "",
+									t(
+										"Chats, routines and waiting work on this key stop. Routines stay paused until you turn them on again.",
+									),
+									t("The key still exists at Anthropic. Delete it there too."),
+								]
+									.filter(Boolean)
+									.join(" "),
+							),
+						),
+						h(
+							"div",
+							{ class: "connection-actions" },
+							...(moves.length > 1 ? moves : [moves[0]]).map((next) =>
+								button(
+									moves.length > 1
+										? t("Use {email}", {
+												email: next!.providerAccountEmail ?? t("your other Claude login"),
+											})
+										: t("Remove key"),
+									() => void this.#signOutClaude(login, next),
+									{ primary: true, disabled: busy },
+								),
+							),
+							button(t("Cancel"), () => {
+								this.#claudeLeaving = undefined;
+								this.#draw();
+							}),
+						),
+					)
+				: null,
+		);
+	}
 	#claudeCard(login: WebClaudeLogin): HTMLElement {
+		if (login.kind === "api_key") return this.#keyCard(login);
 		const logins = this.#claude?.logins ?? [];
 		const several = logins.length > 1;
 		const working = this.#working === `claude:${login.loginId}`;
 		const using = this.#claudeReset?.loginId === login.loginId && this.#claudeReset.phase === "using";
-		const others = logins.filter((item) => item.loginId !== login.loginId && !item.needsSignIn);
+		const usable = logins.filter((item) => item.loginId !== login.loginId && !item.needsSignIn);
+		const others = usable.filter((item) => !this.#costs(item));
+		const key = usable.find(
+			(item) => this.#costs(item) && item.kind !== "other" && (item.kind === undefined || this.#claude?.keyOpen),
+		);
+		const idle = login.inUse === false || (several && !login.inUse);
 		const leaving = this.#claudeLeaving === login.loginId && login.inUse === true;
 		const signOut = button(working ? t("Signing out…") : t("Sign out"), () => void this.#signOutClaude(login), {
 			disabled: Boolean(this.#working) || !this.#client.signOutClaude || using || leaving,
@@ -1112,7 +1525,7 @@ export class ConnectionsView {
 		signOut.dataset.focusKey = `claude:${login.loginId}`;
 		const switching = this.#working === `claude-use:${login.loginId}`;
 		const use =
-			several && !login.inUse && !login.needsSignIn
+			idle && !login.needsSignIn && login.kind === undefined
 				? button(switching ? t("Switching…") : t("Use this"), () => void this.#useClaude(login), {
 						disabled: Boolean(this.#working) || !this.#client.useClaude,
 					})
@@ -1141,6 +1554,7 @@ export class ConnectionsView {
 									: t(
 											"Pick the login new Claude work uses. Chats, routines and waiting work on this login stop. Routines stay paused until you turn them on again. Claude Code work already running may finish first.",
 										),
+							key ? [" ", t("You can use your API key for new Claude work instead."), " ", claudeCosts()] : null,
 						),
 					),
 					h(
@@ -1149,10 +1563,19 @@ export class ConnectionsView {
 						...(others.length
 							? []
 							: [
-									button(t("Sign out"), () => void this.#signOutClaude(login), {
-										primary: true,
-										disabled: Boolean(this.#working),
-									}),
+									button(
+										t("Sign out"),
+										() =>
+											void this.#signOutClaude(
+												login,
+												undefined,
+												usable.some((item) => item.kind === "api_key"),
+											),
+										{
+											primary: true,
+											disabled: Boolean(this.#working),
+										},
+									),
 								]),
 						...others.map((other) =>
 							button(
@@ -1163,6 +1586,11 @@ export class ConnectionsView {
 								{ primary: true, disabled: Boolean(this.#working) },
 							),
 						),
+						key
+							? button(t("Sign out and use the key"), () => void this.#signOutClaude(login, key), {
+									disabled: Boolean(this.#working),
+								})
+							: null,
 						button(t("Cancel"), () => {
 							this.#claudeLeaving = undefined;
 							this.#draw();
@@ -1187,8 +1615,10 @@ export class ConnectionsView {
 				h(
 					"small",
 					{ class: "connection-scope" },
-					several && !login.inUse
-						? t("Not in use. New Claude work goes to the login marked In use.")
+					idle
+						? logins.some((item) => item.inUse)
+							? t("Not in use. New Claude work goes to the login marked In use.")
+							: t("Not in use.")
 						: t("Claude chats, Claude Code work and the routines you put on it, in all your companies."),
 				),
 				login.needsSignIn ? h("small", { role: "status" }, t("Claude no longer accepts this sign-in.")) : null,
@@ -1196,6 +1626,7 @@ export class ConnectionsView {
 			h("div", { class: "connection-actions" }, login.needsSignIn ? this.#signInAgain("anthropic") : use, signOut),
 			...(!login.needsSignIn && (this.#claudeReadable() || login.usage) ? this.#claudeUsage(login, using) : []),
 			this.#claudeParallelCapControl(login, logins),
+			this.#costQuestion(login),
 			leave,
 		);
 	}
@@ -1656,7 +2087,7 @@ export class ConnectionsView {
 						(inUse
 							? t(
 									"Sign in on Claude's page with the other account, then paste the code here. {email} stays in use until you pick the new one.",
-									{ email: inUse.providerAccountEmail ?? t("Your Claude login") },
+									{ email: claudeName(inUse) ?? inUse.providerAccountEmail ?? t("Your Claude login") },
 								)
 							: t("Sign in on Claude's page, then paste the code it shows you here.")))
 					: attempt.login
@@ -1698,6 +2129,7 @@ export class ConnectionsView {
 							dataset: { focusKey: `code:${provider.id}` },
 							oninput: (event: Event) => {
 								attempt.code = (event.target as HTMLInputElement).value;
+								if (startsAsClaudeKey(attempt.code)) void this.#sendCode(attempt);
 							},
 						}),
 						(() => {
@@ -1718,7 +2150,7 @@ export class ConnectionsView {
 			h(
 				"div",
 				{ class: "settings-copy" },
-				h("strong", null, inUse ? t("Another Claude login") : provider.label),
+				h("strong", null, inUse && !inUse.kind ? t("Another Claude login") : provider.label),
 				h("small", { role: "status", tabindex: -1, dataset: { focusKey: `status:${provider.id}` } }, status),
 			),
 			action,
@@ -1816,6 +2248,7 @@ export class ConnectionsView {
 		const lookalikes = new Map<string, number>();
 		for (const key of cardAccounts.map(lookalike)) lookalikes.set(key, (lookalikes.get(key) ?? 0) + 1);
 		const canConnect = Boolean(this.#client.onboardingAvailable && this.#begin);
+		const keyOffered = this.#keyOffered();
 		const accountWide = Boolean(this.#accountWide);
 		const cards = accountWide
 			? this.#logins.filter((login) => !replaced(login, this.#logins)).map((login) => this.#login(login))
@@ -1854,7 +2287,7 @@ export class ConnectionsView {
 							)
 							?.focus();
 					},
-					{ disabled: this.#loading || !canConnect },
+					{ disabled: this.#loading || !(canConnect || keyOffered) },
 				);
 		add.classList.add("connection-add");
 		add.dataset.focusKey = "add";
@@ -1898,6 +2331,7 @@ export class ConnectionsView {
 		const listItems: HTMLElement[] = [
 			...cards,
 			...attemptElements,
+			...(this.#keyForm ? [this.#keyForm.el] : []),
 			...(this.#planStarting || this.#plan?.finishing || this.#planMessage
 				? [
 						h(
@@ -1913,14 +2347,16 @@ export class ConnectionsView {
 				: []),
 			...(this.#loading
 				? [h("p", { class: "connection-empty muted", role: "status" }, t("Checking…"))]
-				: !cards.length && !(accountWide ? openai : this.#attempts.size) && !this.#error
+				: !cards.length && !(accountWide ? openai : this.#attempts.size) && !this.#keyForm && !this.#error
 					? [h("p", { class: "connection-empty muted" }, t("No model accounts connected."))]
 					: []),
 			h(
 				"div",
 				{ class: "connection-add-area" },
 				add,
-				!canConnect ? h("small", { class: "muted" }, t("Adding accounts is not available yet.")) : null,
+				!canConnect && !keyOffered
+					? h("small", { class: "muted" }, t("Adding accounts is not available yet."))
+					: null,
 				accountWide
 					? null
 					: h(
@@ -1941,20 +2377,40 @@ export class ConnectionsView {
 												src: `./assets/${provider.logo}`,
 												alt: "",
 											}),
-											provider.id === "anthropic" && this.#claude?.logins.length
+											provider.id === "anthropic" && this.#claude?.logins.some((login) => !login.kind)
 												? t("Another Claude login")
 												: provider.label,
 										],
 										() => void this.#connect(provider.id),
 										{
 											disabled: Boolean(
-												this.#attempts.get(provider.id)?.starting || this.#attempts.get(provider.id)?.login,
+												!canConnect ||
+													this.#attempts.get(provider.id)?.starting ||
+													this.#attempts.get(provider.id)?.login,
 											),
 										},
 									);
 									choice.dataset.focusKey = `provider:${provider.id}`;
 									return choice;
 								}),
+							keyOffered
+								? (() => {
+										const choice = button(
+											[
+												h("img", {
+													class: "connection-logo",
+													src: "./assets/provider-claude.svg",
+													alt: "",
+												}),
+												t("Claude API key"),
+											],
+											() => this.#openKeyForm(),
+											{ disabled: this.#keyForm !== undefined },
+										);
+										choice.dataset.focusKey = "provider:claude-key";
+										return choice;
+									})()
+								: null,
 							this.#planAvailable && !accounts.some((connection) => planLogin(connection) && live(connection))
 								? (() => {
 										const choice = button(

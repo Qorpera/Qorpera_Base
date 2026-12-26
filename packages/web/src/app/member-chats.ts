@@ -1,3 +1,4 @@
+import { holdsClaudeKey } from "../cloud/claude-key-text.ts";
 import { CloudRpcError } from "../cloud/client.ts";
 import {
 	MEMBER_CHAT_PAGE,
@@ -15,6 +16,7 @@ import {
 	memberChatImageName,
 } from "../cloud/member-chats.ts";
 import { type SessionAttachmentProblem, sessionAttachmentProblem } from "../cloud/session-attachments.ts";
+import { claudeKeyInText } from "../ui/claude-words.ts";
 import { pictureSha256 } from "../ui/picture-file.ts";
 import { t } from "../ui/preferences.ts";
 import { Store } from "./state.ts";
@@ -357,6 +359,10 @@ export class MemberChats {
 		const store = this.thread(key);
 		if (body && new TextEncoder().encode(body).length > MEMBER_MESSAGE_MAX_BYTES) {
 			store.set({ notice: t("This message is too long to send. Send it in parts.") });
+			return false;
+		}
+		if (holdsClaudeKey(body)) {
+			store.set({ notice: claudeKeyInText() });
 			return false;
 		}
 		if (files.length) {

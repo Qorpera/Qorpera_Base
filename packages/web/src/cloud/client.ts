@@ -407,6 +407,12 @@ export function translateCloudErrors(translate: (source: string) => string): voi
 	t = translate;
 }
 
+export function claudeKeyRefusal(): string {
+	return t(
+		"Claude can't answer you here right now. Look at your Claude API key in Settings → AI subscriptions, or choose another model for this conversation.",
+	);
+}
+
 export function claudeRefusal(): string {
 	return t(
 		"Claude can't answer you here right now. Sign in to Claude in Settings → AI subscriptions, or choose another model for this conversation.",

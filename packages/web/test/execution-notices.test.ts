@@ -620,6 +620,65 @@ describe("work that waits for the member's Claude login", () => {
 			"Morning brief is paused because Claude can't run work here right now. It goes on by itself when Claude works here again.",
 		);
 	});
+	it("speaks of the API key where a key paid, in English and Danish", async () => {
+		const held = (reason: "cap" | "credit" | "refused"): MemberNotification => ({
+			...item(),
+			kind: "claude_key_held",
+			subject: { schema: "claude-key-held", reason, keyHint: "…cdef", until: null },
+		});
+		const routine = (
+			claude: "sign_in" | "ended",
+			more: { over?: true } = {},
+			automation = false,
+		): MemberNotification => ({
+			...claudeNotice(claude),
+			subject: { schema: "claude-routine-waits", claude, title: "Morning brief", automation, key: true, ...more },
+		});
+		const notices: readonly (readonly [MemberNotification, string, boolean])[] = [
+			[held("cap"), "You reached your monthly limit for Claude. Work goes on when you raise the limit.", true],
+			[
+				held("credit"),
+				"Your Anthropic account is out of credit. Add credit there, then press Try again in Settings → AI subscriptions.",
+				true,
+			],
+			[held("refused"), "Your Claude API key no longer works. Add a new one in Settings → AI subscriptions.", true],
+			[
+				routine("sign_in"),
+				"Morning brief waits because your Claude API key no longer works. Add a new one in Settings.",
+				true,
+			],
+			[
+				routine("ended"),
+				"Morning brief is paused because your Claude API key no longer pays for it here. Add a key in Settings, then turn it on again.",
+				true,
+			],
+			[
+				routine("ended", {}, true),
+				"Morning brief is paused because your Claude API key no longer pays for it here. It goes on by itself once you add a key in Settings.",
+				true,
+			],
+			[
+				routine("ended", { over: true }),
+				"The last run of Morning brief did not finish, because your Claude API key no longer pays for it here.",
+				false,
+			],
+		];
+		for (const [notice, said, settings] of notices) {
+			const f = show(notice);
+			await settle();
+			expect(f.view.el.querySelector("p")?.textContent).toBe(said);
+			expect(action("open-subscriptions") !== null).toBe(settings);
+			f.view.dispose();
+		}
+		setLanguagePreference("da");
+		for (const [notice] of notices) {
+			const f = show(notice);
+			await settle();
+			expect(f.view.el.querySelector("p")?.textContent).not.toMatch(/sign|login/i);
+			f.view.dispose();
+		}
+		expect(untranslated()).toEqual([]);
+	});
 	it("asks nothing of a member who may only view the company", async () => {
 		for (const [state, said] of [
 			["ended", "Morning brief is paused because your Claude login no longer pays for it here."],

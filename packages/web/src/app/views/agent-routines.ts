@@ -33,6 +33,7 @@ import {
 } from "../../cloud/routines.ts";
 import type { HostedStaffAgent } from "../../cloud/types.ts";
 import { agentFigure } from "../../ui/avatar.ts";
+import { claudeCosts, claudeHoldText, claudeName } from "../../ui/claude-words.ts";
 import { type Child, fmtDate, fmtTime, h, icon, replace } from "../../ui/dom.ts";
 import {
 	phrase,
@@ -134,12 +135,16 @@ function accountLabels(accounts: readonly WebMemberConnection[]): string[] {
 	});
 }
 
-const claudeLabel = (email: string | null | undefined): string => (email ? `Claude · ${email}` : "Claude");
+type NamedClaude = Pick<RoutineClaude, "email" | "kind" | "keyHint">;
+const claudeLabel = (claude: NamedClaude | null | undefined): string =>
+	(claude && claudeName(claude)) ?? (claude?.email ? `Claude · ${claude.email}` : "Claude");
+const sameClaude = (a: NamedClaude, b: NamedClaude | null): boolean =>
+	b !== null && a.kind === b.kind && (a.kind === "api_key" ? a.keyHint === b.keyHint : a.email === b.email);
 const loginId = (login: RoutineLogin): string => (login === CLAUDE_PAYER ? CLAUDE_PAYER : login.connectionId);
 
-function loginLabels(logins: readonly RoutineLogin[], email: string | null | undefined): string[] {
+function loginLabels(logins: readonly RoutineLogin[], claude: NamedClaude | null | undefined): string[] {
 	const accounts = accountLabels(logins.filter((item) => item !== CLAUDE_PAYER));
-	return logins.map((item) => (item === CLAUDE_PAYER ? claudeLabel(email) : accounts.shift()!));
+	return logins.map((item) => (item === CLAUDE_PAYER ? claudeLabel(claude) : accounts.shift()!));
 }
 
 /** Why a paused routine waits, in plain words, or null when the cloud gave no reason this page knows. The reasons are
@@ -669,14 +674,21 @@ export class AgentRoutines {
 		const picker = h(
 			"select",
 			{ "aria-label": t("Login"), disabled: this.#busy },
-			...loginLabels(choosing.logins, this.#claude?.email).map((label, index) =>
+			...loginLabels(choosing.logins, this.#claude).map((label, index) =>
 				h("option", { value: loginId(choosing.logins[index]!) }, label),
 			),
 		) as HTMLSelectElement;
 		picker.value = choosing.chosen;
+		const costs = h("small", null);
+		const showCosts = () => {
+			costs.textContent = choosing.chosen === CLAUDE_PAYER && this.#claude?.kind === "api_key" ? claudeCosts() : "";
+			costs.hidden = !costs.textContent;
+		};
 		picker.onchange = () => {
 			choosing.chosen = picker.value;
+			showCosts();
 		};
+		showCosts();
 		const use = textButton(t("Use this login"), () => void this.#useLogin(routine), "routine-login-use", this.#busy);
 		return h(
 			"div",
@@ -690,6 +702,7 @@ export class AgentRoutines {
 					{ name: this.#agent().displayName },
 				),
 			),
+			costs,
 			note,
 			h("div", { class: "routine-login-actions" }, use, cancel),
 		);
@@ -837,9 +850,15 @@ export class AgentRoutines {
 	}
 	async #claudeStops(claude: RoutineClaude): Promise<string> {
 		const now = await this.#access!.routines.claude();
+		if (claude.state === "ended" && now && now.kind !== claude.kind)
+			return t(
+				"The Claude account it ran on no longer pays for it. Open it and press Use another login to move it.",
+			);
 		if (now?.available || now?.state === "used_up") return "";
 		if (claude.state !== "ended" && claude.state !== "off") return "";
-		return claude.state === "off" ? t("Claude can't run work here right now.") : claudeCannotStart();
+		return claude.state === "off"
+			? t("Claude can't run work here right now.")
+			: claudeCannotStart((now ?? claude).kind === "api_key");
 	}
 	async #toggle(routine: WebRoutine): Promise<void> {
 		// Not while the composer opens over the list either: a change then would draw the list over it.
@@ -966,7 +985,7 @@ export class AgentRoutines {
 		const accounts = this.#accounts.filter((item) => canPayForRoutine(item, listening));
 		const claude = this.#claudeOf(routine);
 		const stopped = routine.status === "paused" && routine.pauseReason === "needs_model_account";
-		const already = !stopped && claude?.own && claude.state === "ok" && claude.email === this.#claude?.email;
+		const already = !stopped && claude?.own && claude.state === "ok" && sameClaude(claude, this.#claude);
 		const own: RoutineLogin[] = this.#claude?.available && !already ? [CLAUDE_PAYER] : [];
 		const logins = claude ? [...own, ...accounts] : [...accounts, ...own];
 		this.#choosing = {
@@ -1076,10 +1095,10 @@ export class AgentRoutines {
 		const whose = !claude
 			? paid && this.#paidBy(paid)
 			: claude.own
-				? claudeLabel(claude.email)
+				? claudeLabel(claude)
 				: claude.ownerName === null
-					? t("The Claude login of someone who has left")
-					: t("{name}'s Claude login", { name: claude.ownerName });
+					? t("The Claude account of someone who has left")
+					: t("{name}'s Claude account", { name: claude.ownerName });
 		const theirs =
 			claude && !claude.own && claude.ownerName !== null && !ended && this.#access?.canManage()
 				? t("Only {name} can change it or turn it on. You can pause it.", { name: claude.ownerName })
@@ -1132,17 +1151,25 @@ export class AgentRoutines {
 			const note = routineClaudeNote(onClaude, true, true);
 			if (note) return note;
 		} else if (!this.#claude?.available) {
-			if (this.#claude?.state !== "used_up") return claudeCannotStart();
+			if (this.#claude?.kind === "api_key")
+				return this.#claude.state === "used_up"
+					? claudeHoldText(this.#claude.holdReason, this.#claude.resetsAt)
+					: claudeCannotStart(true);
+			if (this.#claude?.state !== "used_up") return claudeCannotStart(false);
 			const time = resetTime(this.#claude);
 			return time
 				? t("Your Claude login is used up until {time}. Runs wait until then.", { time })
 				: t("Your Claude login is used up. Runs wait until it resets.");
 		}
+		if ((onClaude ?? this.#claude)?.kind === "api_key")
+			return `${t("It runs on your Claude API key, also while you're away.")} ${claudeCosts()}`;
 		return t("It runs on your Claude login, also while you're away.");
 	}
 	#onlyClaude(claude: MemberRoutineClaude | null): string | undefined {
 		if (!claude || claude.available || this.#accounts.length) return undefined;
-		if (claude.state !== "used_up") return claudeCannotStart();
+		if (claude.kind === "api_key" && claude.state === "used_up")
+			return claudeHoldText(claude.holdReason, claude.resetsAt);
+		if (claude.state !== "used_up") return claudeCannotStart(claude.kind === "api_key");
 		const time = resetTime(claude);
 		return time
 			? t("Your Claude login is used up until {time}. Try again then.", { time })
@@ -1352,7 +1379,7 @@ export class AgentRoutines {
 		const withClaude = Boolean(onClaude || claude?.available || (!routine && claude?.first));
 		const choices: RoutineLogin[] = withClaude ? [CLAUDE_PAYER, ...(own ? [own] : accounts)] : own ? [] : accounts;
 		const start = onClaude || (!routine && claude?.first) ? CLAUDE_PAYER : (own ?? accounts[0]);
-		const labels = loginLabels(choices, onClaude ? onClaude.email : claude?.email);
+		const labels = loginLabels(choices, onClaude ?? claude);
 		const unchosen = withClaude && !start;
 		const picker = h(
 			"select",

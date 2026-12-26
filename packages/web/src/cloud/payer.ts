@@ -1,3 +1,4 @@
+import { type ClaudeKeyPayer, claudeKeyPayer } from "@qorpera/cloud-client/surfaces";
 import { CloudRpcError } from "./client.ts";
 import { UUID_PATTERN } from "./parse.ts";
 
@@ -12,7 +13,7 @@ export type PayerChoice = SponsorChoice | typeof CLAUDE_PAYER;
 
 export const CLAUDE_PAYER_STATES = ["ready", "used_up", "sign_in", "none"] as const;
 
-export interface SessionClaude {
+export interface SessionClaude extends ClaudeKeyPayer {
 	readonly runs: boolean;
 	readonly state: (typeof CLAUDE_PAYER_STATES)[number];
 	readonly email?: string;
@@ -39,6 +40,7 @@ export function parseSessionClaude(value: unknown): SessionClaude | undefined {
 		state,
 		...(typeof email === "string" ? { email } : {}),
 		...(typeof resetsAt === "string" ? { resetsAt } : {}),
+		...claudeKeyPayer(input),
 	});
 }
 
@@ -50,7 +52,10 @@ export function sameSessionClaude(a: SessionClaude | undefined, b: SessionClaude
 			a.runs === b.runs &&
 			a.state === b.state &&
 			a.email === b.email &&
-			a.resetsAt === b.resetsAt)
+			a.resetsAt === b.resetsAt &&
+			a.kind === b.kind &&
+			a.keyHint === b.keyHint &&
+			a.holdReason === b.holdReason)
 	);
 }
 
@@ -60,6 +65,21 @@ export function claudeCanPay(claude: SessionClaude): boolean {
 
 export function claudeRefused(error: unknown): boolean {
 	return error instanceof CloudRpcError && error.code === "QRC04";
+}
+
+export function claudeCostsMoney(error: unknown): boolean {
+	return error instanceof CloudRpcError && error.code === "QRC05";
+}
+
+let byKey = false;
+
+export function noteClaudeLogins(logins: readonly { readonly kind?: string; readonly inUse?: boolean }[]): void {
+	const paying = logins.find((login) => login.inUse);
+	byKey = paying ? paying.kind === "api_key" : logins.some((login) => login.kind === "api_key");
+}
+
+export function paysWithClaudeKey(): boolean {
+	return byKey;
 }
 
 export function payerArgs(payer: PayerChoice | undefined): {

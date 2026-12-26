@@ -1,5 +1,6 @@
 import { osPath, writeGroupFile } from "@qorpera/cloud-client/company-state-files";
 import { createAbortScope } from "../cloud/abort-scope.ts";
+import { holdsClaudeKey } from "../cloud/claude-key-text.ts";
 import {
 	createStateFolder,
 	WebCompanyFolderRejectedError,
@@ -10,6 +11,7 @@ import { UUID_PATTERN } from "../cloud/parse.ts";
 import type { SessionClaude } from "../cloud/payer.ts";
 import { type SessionExecutionSponsor, selectSessionExecutionSponsor } from "../cloud/session-input.ts";
 import { modelProvider } from "../cloud/session-model.ts";
+import { claudeKeyInText } from "../ui/claude-words.ts";
 import { t } from "../ui/preferences.ts";
 import { type CompanyController, draftReplaced } from "./company.ts";
 import type { WorkspaceActions } from "./workspace-actions.ts";
@@ -59,6 +61,7 @@ export function createConversationStarter(options: {
 			check();
 			if (!text.trim() || new TextEncoder().encode(text.trim()).length > 65536)
 				throw new Error(t("Enter a message of no more than 64 KiB."));
+			if (holdsClaudeKey(text)) throw new Error(claudeKeyInText());
 		} catch (error) {
 			scope.dispose();
 			throw error;

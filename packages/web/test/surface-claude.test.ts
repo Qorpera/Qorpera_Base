@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import {
+	CloudSurfacesClient,
 	CloudSurfacesError,
 	SURFACE_CLAUDE_STATES,
 	type SurfaceClaude,
@@ -9,7 +10,7 @@ import type { SurfaceAutomationSummary, SurfaceSession, SurfaceSummary } from "@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { automationOwnerView } from "../src/app/automation-owner.ts";
 import { claudeCannotStart, claudeLine, closedByClaude } from "../src/app/surface-claude.ts";
-import type { SurfacesStore } from "../src/app/surfaces-store.ts";
+import type { AutomationLogin, SurfacesStore } from "../src/app/surfaces-store.ts";
 import { AppWorkbenchView } from "../src/app/views/app-workbench-view.ts";
 import { SurfaceAgentsWindow } from "../src/app/views/surface-agents-window.ts";
 import { crewLook } from "../src/app/views/surface-crew.ts";
@@ -35,7 +36,7 @@ import {
 const RESET = "2099-01-01T00:00:00.000Z";
 const REFUSED =
 	"Your Claude login can't pay for this right now. Sign in to Claude in Settings → AI subscriptions, then try again.";
-const TEAMMATE = "This session runs on Sofie's Claude login. Start your own session to go on.";
+const TEAMMATE = "This session runs on Sofie's Claude account. Start your own session to go on.";
 const app: SurfaceSummary = summary({
 	slug: "web-app",
 	kind: "web_app",
@@ -95,22 +96,22 @@ function lifetime(): AbortSignal {
 describe("whose Claude login pays for a session", () => {
 	const time = fmtTime(RESET);
 	const lines: Record<SurfaceClaude["state"], readonly [string, string]> = {
-		ok: ["Runs on your Claude login.", "Runs on Sofie's Claude login."],
+		ok: ["Runs on your Claude login.", "Runs on Sofie's Claude account."],
 		used_up: [
 			`Your Claude login is used up until ${time}. Work here waits until then.`,
-			`Sofie's Claude login is used up until ${time}. Work here waits until then.`,
+			`Sofie's Claude account can't pay until ${time}. Work here waits until then.`,
 		],
 		sign_in: [
 			"Work here waits for you to sign in to Claude again in Settings → AI subscriptions.",
-			"Work here waits for Sofie to sign in to Claude again.",
+			"Work here waits until Sofie's Claude account works again.",
 		],
 		slots: [
 			"Your Claude login is busy with other work. Work here starts when there is room.",
-			"Sofie's Claude login is busy with other work. Work here starts when there is room.",
+			"Sofie's Claude account is busy with other work. Work here starts when there is room.",
 		],
 		ended: [
 			"Your Claude login is signed out, so work here has stopped. Sign in to Claude in Settings → AI subscriptions, then reply here to go on.",
-			"Sofie's Claude login is signed out, so work here has stopped.",
+			"Sofie's Claude account no longer pays for work here, so it has stopped.",
 		],
 		off: ["Claude can't run work here right now.", "Claude can't run work here right now."],
 	};
@@ -131,7 +132,7 @@ describe("whose Claude login pays for a session", () => {
 						expect(said).not.toMatch(/ChatGPT|OpenAI|Codex/);
 					}
 		expect(closedByClaude(paid({ own: false }))).toBe(
-			"Sessionen kører på Sofies Claude-login. Start din egen session for at gå videre.",
+			"Sessionen kører på Sofies Claude-konto. Start din egen session for at gå videre.",
 		);
 		expect(claudeCannotStart()).toBe(
 			"Dit Claude-login kan ikke betale for det lige nu. Log ind på Claude under Indstillinger → AI-abonnementer, og prøv igen.",
@@ -263,7 +264,7 @@ describe("a teammate in a session on someone else's Claude login", () => {
 		drawer.update(store.state.surfaces[0]!);
 		const input = drawer.el.querySelector<HTMLInputElement>(".surface-drawer-input")!;
 		expect([input.disabled, input.placeholder]).toEqual([false, TEAMMATE]);
-		expect(drawer.el.querySelector(".surface-drawer-working")!.textContent).toBe("Runs on Sofie's Claude login.");
+		expect(drawer.el.querySelector(".surface-drawer-working")!.textContent).toBe("Runs on Sofie's Claude account.");
 		for (const answer of drawer.el.querySelectorAll<HTMLButtonElement>(".surface-answer"))
 			expect(answer.disabled).toBe(true);
 		await settle();
@@ -292,7 +293,7 @@ describe("a teammate in a session on someone else's Claude login", () => {
 		view.update(store.state.surfaces[0]!);
 		const input = view.el.querySelector<HTMLTextAreaElement>(".workbench-composer-input")!;
 		expect([input.disabled, input.placeholder]).toEqual([true, TEAMMATE]);
-		expect(view.el.querySelector(".workbench-composer-length")!.textContent).toBe("Runs on Sofie's Claude login.");
+		expect(view.el.querySelector(".workbench-composer-length")!.textContent).toBe("Runs on Sofie's Claude account.");
 		for (const answer of view.el.querySelectorAll<HTMLButtonElement>(".workbench-answer"))
 			expect(answer.disabled).toBe(true);
 
@@ -300,7 +301,7 @@ describe("a teammate in a session on someone else's Claude login", () => {
 		agents.update(store.state.surfaces[0]!);
 		const reply = agents.el.querySelector<HTMLInputElement>(".surface-agent-reply-input")!;
 		expect([reply.disabled, reply.placeholder]).toEqual([true, TEAMMATE]);
-		expect(agents.el.textContent).toContain("Runs on Sofie's Claude login.");
+		expect(agents.el.textContent).toContain("Runs on Sofie's Claude account.");
 	});
 
 	it("leaves the owner's field and answers open, and an ordinary session as it was", async () => {
@@ -349,7 +350,7 @@ describe("a session that failed on Claude", () => {
 	it("tells a teammate who can go on, with no Retry to press", async () => {
 		const theirs = await failed({ own: false, state: "ended" });
 		expect(theirs.text).toBe(
-			"The work on Sofie's Claude login stopped before it was done. Only Sofie can go on here.",
+			"The work on Sofie's Claude account stopped before it was done. Only Sofie can go on here.",
 		);
 		expect(theirs.retry.disabled).toBe(true);
 	});
@@ -357,21 +358,21 @@ describe("a session that failed on Claude", () => {
 	it("shows the stored sentence in Danish", async () => {
 		setLanguagePreference("da");
 		expect((await failed({})).said).toBe(
-			"Det Claude-login, der betaler for sessionen, kan ikke betale lige nu. Ejeren kan logge ind på Claude under Indstillinger og så svare her for at gå videre.",
+			"Den Claude-konto, der betaler for sessionen, kan ikke betale lige nu. Ejeren kan se på den under Indstillinger og så svare her for at gå videre.",
 		);
 	});
 });
 
 describe("a session on the Claude login of someone who has left", () => {
 	const gone = { own: false, ownerName: null } as const;
-	const LEFT = "This session ran on the Claude login of someone who has left.";
+	const LEFT = "This session ran on the Claude account of someone who has left.";
 
 	it("uses whole sentences, and never says that they can go on", () => {
 		expect(closedByClaude(paid(gone))).toBe(`${LEFT} Start your own session to go on.`);
 		for (const state of SURFACE_CLAUDE_STATES) {
 			expect(claudeLine(paid({ ...gone, state }, { state: "running" }))).toBe(LEFT);
 			expect(claudeLine(paid({ ...gone, state }, { state: "failed" }))).toBe(
-				"The work stopped before it was done. It ran on the Claude login of someone who has left. Start your own session to go on.",
+				"The work stopped before it was done. It ran on the Claude account of someone who has left. Start your own session to go on.",
 			);
 		}
 	});
@@ -379,10 +380,10 @@ describe("a session on the Claude login of someone who has left", () => {
 	it("reads as whole sentences in Danish too", () => {
 		setLanguagePreference("da");
 		expect(closedByClaude(paid(gone))).toBe(
-			"Sessionen kørte på et Claude-login fra en, der ikke er her længere. Start din egen session for at gå videre.",
+			"Sessionen kørte på en Claude-konto fra en, der ikke er her længere. Start din egen session for at gå videre.",
 		);
 		expect(claudeLine(paid(gone, { state: "failed" }))).toBe(
-			"Arbejdet stoppede, før det var færdigt. Det kørte på et Claude-login fra en, der ikke er her længere. Start din egen session for at gå videre.",
+			"Arbejdet stoppede, før det var færdigt. Det kørte på en Claude-konto fra en, der ikke er her længere. Start din egen session for at gå videre.",
 		);
 		expect(untranslated()).toEqual([]);
 	});
@@ -409,7 +410,7 @@ describe("the lines the cloud writes into a session on Claude", () => {
 			"Ændringerne overlapper og betales af forskellige konti, så de bliver ikke lagt sammen af sig selv. Læg dem selv sammen for at gå videre.",
 		);
 		const start =
-			"Agenten har ikke fået det at vide, fordi det Claude-login, der betaler for sessionen, ikke kan betale lige nu: ";
+			"Agenten har ikke fået det at vide, fordi den Claude-konto, der betaler for sessionen, ikke kan betale lige nu: ";
 		expect(await shown(`${NOT_TOLD}The build failed in {page}.\nSee line 4.`)).toBe(
 			`${start}The build failed in {page}.\nSee line 4.`,
 		);
@@ -418,12 +419,12 @@ describe("the lines the cloud writes into a session on Claude", () => {
 			await shown(
 				"The Claude plan that pays for this session reached its limit. The work goes on by itself when the limit resets.",
 			),
-		).toContain("når grænsen nulstilles");
+		).toContain("når der er plads igen");
 		expect(
 			await shown(
 				"The Claude login that pays for this session needs a new sign-in. The work goes on by itself after that.",
 			),
-		).toContain("Der skal logges ind igen");
+		).toContain("skal se på den under Indstillinger");
 		expect(
 			await shown(
 				"Claude did not accept the login that pays for this session. The work tries again by itself in a few minutes.",
@@ -452,9 +453,37 @@ describe("the lines the cloud writes into a session on Claude", () => {
 		).toContain("godkende igen");
 	});
 
-	it("leaves them as written in English", async () => {
+	it("shows its own words in English, true for a plan and a key", async () => {
+		const lines = [
+			[
+				"The Claude login that pays for this session cannot pay right now. Its owner can sign in to Claude in Settings, then reply here to go on.",
+				"The Claude account that pays for this session can't pay right now. Its owner can look at it in Settings, then reply here to go on.",
+			],
+			[
+				"The Claude plan that pays for this session reached its limit. The work goes on by itself when the limit resets.",
+				"The Claude account that pays for this session reached its limit. The work goes on by itself when there is room again.",
+			],
+			[
+				"The Claude login that pays for this session needs a new sign-in. The work goes on by itself after that.",
+				"The Claude account that pays for this session needs its owner in Settings. The work goes on by itself after that.",
+			],
+			[
+				"Claude did not accept the login that pays for this session. The work tries again by itself in a few minutes.",
+				"Claude did not accept the account that pays for this session. The work tries again by itself in a few minutes.",
+			],
+			[
+				"These changes overlap, and the Claude login of the member who approved cannot pay for combining them right now. They can sign in to Claude in Settings, then approve again.",
+				"These changes overlap, and the Claude account of the member who approved can't pay for combining them right now. They can look at it in Settings, then approve again.",
+			],
+		] as const;
+		const told =
+			"The agent was not told about this, because the Claude account that pays for this session can't pay right now: ";
+		for (const [stored, words] of lines) {
+			expect(await shown(stored)).toBe(words);
+			expect(await shown(`${NOT_TOLD}${stored}`)).toBe(`${told}${words}`);
+		}
 		expect(await shown(REPAIR)).toBe(REPAIR);
-		expect(await shown(`${NOT_TOLD}The build failed.`)).toBe(`${NOT_TOLD}The build failed.`);
+		expect(await shown(`${NOT_TOLD}The build failed.`)).toBe(`${told}The build failed.`);
 	});
 });
 
@@ -494,17 +523,17 @@ describe("a scheduled agent on a Claude login", () => {
 		const time = fmtTime(RESET);
 		expect(note(running({ state: "sign_in" }))).toBe("The next run waits until you sign in to Claude again");
 		expect(note(running({ own: false, state: "sign_in" }))).toBe(
-			"The next run waits until Sofie signs in to Claude again",
+			"The next run waits until Sofie's Claude account works again",
 		);
 		expect(note(running({ state: "used_up", resetsAt: RESET }))).toBe(
 			`Your Claude login is used up. The next run waits until ${time}`,
 		);
 		expect(note(running({ own: false, state: "used_up", resetsAt: RESET }))).toBe(
-			`Sofie's Claude login is used up. The next run waits until ${time}`,
+			`Sofie's Claude account can't pay right now. The next run waits until ${time}`,
 		);
 		expect(note(running({ state: "used_up" }))).toBe("The next run waits until your Claude login resets");
 		expect(note(running({ own: false, state: "used_up" }))).toBe(
-			"The next run waits until Sofie's Claude login resets",
+			"The next run waits until Sofie's Claude account can pay again",
 		);
 	});
 
@@ -513,7 +542,7 @@ describe("a scheduled agent on a Claude login", () => {
 			"Its Claude login no longer pays for it. Once you are signed in to Claude in Settings, it starts by itself at its next time",
 		);
 		expect(note(running({ own: false, state: "ended" }))).toBe(
-			"Its Claude login no longer pays for it. Once Sofie is signed in to Claude in Settings, it starts by itself at its next time",
+			"Sofie's Claude account no longer pays for it. It starts by itself at its next time once Sofie has fixed that",
 		);
 		expect(note(running({ state: "off" }))).toBe("Paused: Claude can't run work here right now");
 	});
@@ -592,24 +621,29 @@ describe("a scheduled agent on a Claude login", () => {
 		const free = { ...base, targetSurfaceSlug: null, outputMode: "decision_card" } as SurfaceAutomationSummary;
 		const freeOn = (more: Partial<SurfaceClaude>) => ({ ...free, claude: claude(more) }) as SurfaceAutomationSummary;
 		const choice = (el: HTMLElement) => el.querySelector<HTMLElement>(".surface-schedule-login")!;
-		async function open(automation: SurfaceAutomationSummary, able = true, userId = id(1), set = vi.fn()) {
-			const canRunAutomationOn = vi.fn(async (_claude: boolean) => able);
+		async function open(
+			automation: SurfaceAutomationSummary,
+			able: boolean | readonly AutomationLogin[] = true,
+			userId = id(1),
+			set = vi.fn(),
+		) {
+			const logins = typeof able === "boolean" ? (able ? (["claude", "chatgpt"] as const) : []) : able;
+			const automationLogins = vi.fn(async () => logins);
 			const store = storeWith(
 				fakeClient({ listAutomations: vi.fn(async () => [automation]), setAutomationLogin: set }),
-				{ canRunAutomationOn, userId },
+				{ automationLogins, userId },
 			);
 			cleanups.push(() => store.dispose());
 			await store.load();
 			await settle();
 			const opened = sheet(store, automation);
 			await settle();
-			return { ...opened, store, canRunAutomationOn, set };
+			return { ...opened, store, set };
 		}
 
 		it("lets its owner move it to Claude with one press, and says so", async () => {
 			const set = vi.fn(async () => freeOn({}));
 			const f = await open(free, true, id(1), set);
-			expect(f.canRunAutomationOn.mock.calls.map(([on]) => on)).toEqual([true]);
 			const button = choice(f.el).querySelector("button")!;
 			expect([choice(f.el).hidden, button.textContent]).toEqual([false, "Run on my Claude login"]);
 			button.click();
@@ -628,7 +662,7 @@ describe("a scheduled agent on a Claude login", () => {
 					offerAutomation,
 					setAutomationLogin: vi.fn(async () => ({ ...freeOn({}), ownerUserId: id(2) })),
 				}),
-				{ canRunAutomationOn: vi.fn(async () => true), userId: id(2) },
+				{ automationLogins: vi.fn(async () => ["claude", "chatgpt"] as const), userId: id(2) },
 			);
 			cleanups.push(() => store.dispose());
 			await store.load();
@@ -652,13 +686,35 @@ describe("a scheduled agent on a Claude login", () => {
 		it("keeps the way back to ChatGPT, also when Claude is signed out", async () => {
 			const set = vi.fn(async () => free);
 			const f = await open(freeOn({ state: "ended" }), true, id(1), set);
-			expect(f.canRunAutomationOn.mock.calls.map(([on]) => on)).toEqual([false]);
 			const button = choice(f.el).querySelector("button")!;
 			expect(button.textContent).toBe("Run on my ChatGPT login");
 			button.click();
 			await settle();
 			expect(set).toHaveBeenCalledWith(free.id, false);
 			expect(choice(f.el).textContent).toBe("Runs on your ChatGPT login.");
+		});
+
+		it("names the API key and its cost, and never moves a plan's automation to it by itself", async () => {
+			const cost = "Anthropic bills you for what Claude uses.";
+			const set = vi.fn(async () => freeOn({ kind: "api_key" }));
+			const f = await open(free, ["claude_key", "chatgpt"], id(1), set);
+			expect(choice(f.el).textContent).toBe(`Run on my Claude API key${cost}`);
+			choice(f.el).querySelector("button")!.click();
+			await settle();
+			expect(set).toHaveBeenCalledWith(free.id, true);
+			expect(choice(f.el).textContent).toBe("Runs on your Claude API key.");
+			document.body.replaceChildren();
+
+			const ended = await open(freeOn({ state: "ended" }), ["claude_key", "chatgpt"]);
+			expect([...choice(ended.el).querySelectorAll("button")].map((item) => item.textContent)).toEqual([
+				"Run on my Claude API key",
+				"Run on my ChatGPT login",
+			]);
+			expect(choice(ended.el).textContent).toContain(cost);
+			expect(ended.set).not.toHaveBeenCalled();
+			document.body.replaceChildren();
+			const works = await open(freeOn({}), ["claude_key", "chatgpt"]);
+			expect(choice(works.el).textContent).toBe("Run on my ChatGPT login");
 		});
 
 		it("offers nothing without such a login, with an Interface, or to anyone but its owner", async () => {
@@ -698,7 +754,7 @@ describe("a scheduled agent on a Claude login", () => {
 	});
 
 	it("lets a teammate turn it off but not on, and change nothing in it", async () => {
-		const said = "This runs on Sofie's Claude login. Only Sofie can change it or turn it on.";
+		const said = "This runs on Sofie's Claude account. Only Sofie can change it or turn it on.";
 		const toggle = vi.fn(async () => on({ own: false }));
 		const store = await storeOf([], { toggleAutomation: toggle });
 		store.store.set({ automations: [on({ own: false })] });
@@ -713,6 +769,51 @@ describe("a scheduled agent on a Claude login", () => {
 			true,
 			said,
 		]);
+	});
+});
+
+describe("a session on the member's own API key", () => {
+	const time = fmtTime(RESET);
+	const mine = { kind: "api_key", keyHint: "…cdef" } as const;
+
+	it("says it to the owner in words that fit a key", () => {
+		const lines: Record<SurfaceClaude["state"], string> = {
+			ok: "Runs on your Claude API key.",
+			used_up: `You reached the limit you set at Anthropic. Work goes on ${time}.`,
+			sign_in: "Your Claude API key no longer works. Add a new one in Settings → AI subscriptions.",
+			slots: "Your Claude API key is busy with other work. Work here starts when there is room.",
+			ended: "Your Claude API key no longer pays for work here, so it has stopped. Add a key in Settings → AI subscriptions, then reply here to go on.",
+			off: "Claude can't run work here right now.",
+		};
+		for (const state of SURFACE_CLAUDE_STATES)
+			expect(claudeLine(paid({ ...mine, state, resetsAt: RESET, holdReason: "own_limit" }))).toBe(lines[state]);
+	});
+
+	it("reads a teammate's payer without its kind, even if the cloud sent it", async () => {
+		const raw = { ...session([]), claude: { ...claude({ own: false }), ...mine, holdReason: "credit" } };
+		const client = new CloudSurfacesClient({ rpc: async () => ({ data: raw, error: null }) } as never);
+		const read = await client.replySurfaceSession(SESSION, "Go on");
+		expect(surfaceClaude(read)).toEqual(claude({ own: false }));
+		expect(claudeLine(read)).toBe("Runs on Sofie's Claude account.");
+	});
+
+	it("does not start or continue a session with a key in the message", async () => {
+		const start = vi.fn(refused);
+		const reply = vi.fn(refused);
+		const store = await storeOf([session([])], { startSurfaceSession: start, replySurfaceSession: reply });
+		const text = "Use sk-ant-api03-FixtureKeyNotReal0123456789";
+		expect(await store.startSession(SURFACE, text)).toBeUndefined();
+		expect(await store.reply(SESSION, text)).toBe(false);
+		expect(store.state.error).toContain("so it was not sent");
+		expect([start, reply].map((call) => call.mock.calls.length)).toEqual([0, 0]);
+	});
+
+	it("has Danish for every state", () => {
+		setLanguagePreference("da");
+		for (const state of SURFACE_CLAUDE_STATES)
+			for (const failed of [true, false])
+				expect(claudeLine(paid({ ...mine, state }, failed ? { state: "failed" } : {}))).not.toMatch(/undefined|\{/);
+		expect(untranslated()).toEqual([]);
 	});
 });
 

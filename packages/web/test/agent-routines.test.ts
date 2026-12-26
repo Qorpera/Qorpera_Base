@@ -4098,11 +4098,14 @@ describe("a routine on a Claude login", () => {
 				"Paused: your Claude login no longer pays for it here. Once you are signed in to Claude in Settings, turn it on again",
 			],
 			[on({ state: "off" }), "Paused: Claude can't run work here right now"],
-			[{ ...on(), claude: theirs({ state: "sign_in" }) }, "The next run waits until Sofie signs in to Claude again"],
-			[{ ...on(), claude: theirs({ state: "ended" }) }, "Paused: Sofie's Claude login no longer pays for it here"],
+			[
+				{ ...on(), claude: theirs({ state: "sign_in" }) },
+				"The next run waits until Sofie's Claude account works again",
+			],
+			[{ ...on(), claude: theirs({ state: "ended" }) }, "Paused: Sofie's Claude account no longer pays for it here"],
 			[
 				{ ...on(), claude: theirs({ state: "ended", ownerName: null }) },
-				"Paused: it ran on the Claude login of someone who has left",
+				"Paused: it ran on the Claude account of someone who has left",
 			],
 			[on({ state: "used_up" }, { status: "paused", pauseReason: "member" }), null],
 		];
@@ -4146,7 +4149,7 @@ describe("a routine on a Claude login", () => {
 		await listed(f.view);
 		editButton(f.view.el).click();
 		expect(f.view.el.querySelector(".routine-edit")).toBeNull();
-		expect(runsOn(f.view).textContent).toContain("Sofie's Claude login");
+		expect(runsOn(f.view).textContent).toContain("Sofie's Claude account");
 		expect(runsOn(f.view).textContent).toContain("Only Sofie can change it or turn it on. You can pause it.");
 		click(f.view.el, "Use my own login");
 		await vi.waitFor(() => expect(f.view.el.querySelector(".routine-login select")).not.toBeNull());
@@ -4175,7 +4178,7 @@ describe("a routine on a Claude login", () => {
 		const stopped = page([{ ...item, status: "paused", pauseReason: "member" }]);
 		await listed(stopped.view);
 		const off = stopped.view.el.querySelector<HTMLElement>(".routine-switch")!;
-		expect(off.title).toBe("This runs on Sofie's Claude login. Only Sofie can change it or turn it on.");
+		expect(off.title).toBe("This runs on Sofie's Claude account. Only Sofie can change it or turn it on.");
 		off.click();
 		await settle();
 		expect(stopped.routines.setEnabled).not.toHaveBeenCalled();
@@ -4236,9 +4239,71 @@ describe("a routine on a Claude login", () => {
 		expect(f.routines.setLogin).not.toHaveBeenCalled();
 	});
 
+	it("names the API key and says that it costs money wherever Claude can be picked", async () => {
+		const COSTS = "Anthropic bills you for what Claude uses.";
+		const byKey = login({ email: null, kind: "api_key", keyHint: "…cdef" });
+		const f = page([], byKey);
+		await openEditor(f.view, "New routine");
+		expect(runsOn(f.view).querySelector(".routine-account")?.textContent).toBe("Claude API key …cdef");
+		expect(runsOn(f.view).textContent).toContain(`It runs on your Claude API key, also while you're away. ${COSTS}`);
+		f.stop.abort();
+		document.body.replaceChildren();
+
+		const teammates: WebRoutine = { ...on(), claude: theirs() };
+		const g = page([teammates], byKey);
+		await listed(g.view);
+		editButton(g.view.el).click();
+		click(g.view.el, "Use my own login");
+		await vi.waitFor(() => expect(g.view.el.querySelector(".routine-login select")).not.toBeNull());
+		expect(g.view.el.querySelector(".routine-login")!.textContent).toContain(COSTS);
+		const select = field<HTMLSelectElement>(g.view.el, "Login");
+		select.value = account.connectionId;
+		select.dispatchEvent(new Event("change"));
+		expect(g.view.el.querySelector(".routine-login")!.textContent).not.toContain(COSTS);
+	});
+
+	it("does not resume a plan's routine on the key by itself", async () => {
+		const paused = on({ state: "ended" }, { status: "paused", pauseReason: "needs_model_account" });
+		const f = page([paused], login({ email: null, kind: "api_key", keyHint: "…cdef" }));
+		await listed(f.view);
+		f.view.el.querySelector<HTMLElement>(".routine-switch")!.click();
+		await vi.waitFor(() =>
+			expect(f.view.el.querySelector(".surface-status")?.textContent).toBe(
+				"The Claude account it ran on no longer pays for it. Open it and press Use another login to move it.",
+			),
+		);
+		expect(f.routines.setEnabled).not.toHaveBeenCalled();
+		editButton(f.view.el).click();
+		click(f.view.el, "Use another login");
+		await vi.waitFor(() => expect(f.view.el.querySelector(".routine-login select")).not.toBeNull());
+		expect(field<HTMLSelectElement>(f.view.el, "Login").selectedOptions[0]!.textContent).toBe("Claude API key …cdef");
+	});
+
+	it("says why a routine on the key waits, and reads the key for its owner only", async () => {
+		const f = page([
+			on({ kind: "api_key", keyHint: "…cdef", state: "used_up", holdReason: "credit", email: null }),
+			on({ kind: "api_key", state: "sign_in", email: null }, { routineId: OTHER_FILE }),
+		]);
+		await listed(f.view);
+		expect(rowsOf(f.view.el).map(problem)).toEqual([
+			"Your Anthropic account is out of credit. Add credit there, then press Try again in Settings → AI subscriptions.",
+			"Your Claude API key no longer works. Add a new one in Settings → AI subscriptions.",
+		]);
+		const row = { ...claude(), kind: "api_key", keyHint: "…cdef", holdReason: "cap" };
+		expect(parseRoutinePayer(payerRow({ claude: row }), ROUTINE_ID).claude).toMatchObject({ kind: "api_key" });
+		expect(parseRoutinePayer(payerRow({ claude: { ...row, own: false } }), ROUTINE_ID).claude).not.toHaveProperty(
+			"kind",
+		);
+	});
+
 	it("says all of it in Danish", async () => {
 		setLanguagePreference("da");
-		for (const item of [claude(), theirs(), theirs({ ownerName: null })])
+		for (const item of [
+			claude(),
+			claude({ kind: "api_key", holdReason: "busy" }),
+			theirs(),
+			theirs({ ownerName: null }),
+		])
 			for (const state of SURFACE_CLAUDE_STATES)
 				for (const status of ["active", "paused"] as const) {
 					const shown: WebRoutine = { ...on(), claude: { ...item, state }, status };
