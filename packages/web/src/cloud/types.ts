@@ -1,3 +1,5 @@
+import type { ClaudeKeyPayer } from "@qorpera/cloud-client/surfaces";
+
 /* Wire shapes of the member-callable surface, ported from the desktop's
  * hosted-primary.ts so both clients accept the same payloads. Field names are
  * camelCase projections of the RPC JSON. */
@@ -265,6 +267,7 @@ export interface PausedRun {
 	rateLimited?: true;
 	signInRefused?: true;
 	needsSignIn?: true;
+	claudeKey?: ClaudeKeyPayer;
 }
 
 /** A worker's own run, for a member's Stop (qorpera_get_worker_run_control; gap 4b, 20260930002800). */
@@ -288,6 +291,7 @@ export interface HostedRunRecovery {
 	signInRefused?: boolean;
 	providerOutage?: boolean;
 	loginEnded?: boolean;
+	claudeKey?: ClaudeKeyPayer;
 	provider?: RunProvider;
 	own?: boolean;
 	/** A member's ChatGPT plan pays for the run (20260929993000); absent from an older cloud. */

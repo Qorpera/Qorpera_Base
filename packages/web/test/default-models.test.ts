@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DefaultModelsView } from "../src/app/views/settings-default-models.ts";
 import {
@@ -11,6 +12,7 @@ import {
 	parseMemberDefaultModels,
 	type WebDefaultModels,
 } from "../src/cloud/default-models.ts";
+import { noteClaudeLogins } from "../src/cloud/payer.ts";
 import { setLanguagePreference } from "../src/ui/preferences.ts";
 import type { VoiceSampleAudio } from "../src/ui/voice-preview.ts";
 import { fixture, profileA, settle, userA } from "./fixtures.ts";
@@ -338,6 +340,13 @@ describe("DefaultModelsView", () => {
 		expect(view.el.textContent).toContain(
 			"Default for background workers, coding sessions, Studio, and Ops. With a Claude model, the Interface sessions you start run on your Claude login. Each routine shows the login it runs on.",
 		);
+		noteClaudeLogins([{ kind: "api_key", inUse: true }]);
+		await view.refresh();
+		expect(view.el.textContent).toContain(
+			"Default for background workers, coding sessions, Studio, and Ops. A Claude model runs on your Claude API key. Anthropic bills you for what Claude uses.",
+		);
+		noteClaudeLogins([]);
+		await view.refresh();
 		expect(view.el.textContent).toContain("Voice");
 		expect(view.el.textContent).toContain("Image generation");
 

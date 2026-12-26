@@ -13,6 +13,7 @@
  * works, a slower one while it waits or after it finished (a follow-up starts it
  * again). */
 
+import { holdsClaudeKey } from "../cloud/claude-key-text.ts";
 import { describeError } from "../cloud/client.ts";
 import {
 	type CodingHarness,
@@ -28,6 +29,7 @@ import {
 import { modelName } from "../cloud/session-model.ts";
 import type { HostedStaffAgent, JsonValue } from "../cloud/types.ts";
 import { agentFigure } from "./avatar.ts";
+import { claudeHoldText, claudeKeyInText } from "./claude-words.ts";
 import {
 	conversationTimestampLabel,
 	conversationTimestampTitle,
@@ -239,7 +241,12 @@ export interface CodingSessionApi {
 export function codingLoginReason(
 	code: string | undefined,
 	names: Pick<CodingSessionNames, "owner" | "ownerIsViewer">,
+	key = false,
 ): string | undefined {
+	if (key && names.ownerIsViewer && (code === "login_removed" || code === "login_needs_sign_in"))
+		return t(
+			"Your Claude API key could not pay for this session, so its turn could not run. Add a new one in Settings, AI subscriptions, then send a message to continue.",
+		);
 	const reason =
 		code === "login_removed"
 			? t("This session's login was removed, so its turn could not run.")
@@ -654,6 +661,11 @@ export class CodingSessionElement {
 	async #send(text: string, typed = false): Promise<void> {
 		const value = text.trim();
 		if (!value || this.#busy || this.disposed || !codingSessionTakesInput(this.#session)) return;
+		if (holdsClaudeKey(value)) {
+			this.#error = claudeKeyInText();
+			this.#render();
+			return;
+		}
 		await this.#act(
 			"answer",
 			(requestId) => this.#options.api.answer(this.#session.workerId, value, requestId),
@@ -704,6 +716,12 @@ export class CodingSessionElement {
 		const forLogin = session.reason === "usage_limit" || session.reason?.startsWith("login_") === true;
 		if (!cannotPay && !(forLogin && !moved)) return undefined;
 		return JSON.stringify([session.workerId, session.sequence, session.loginState, session.reason, moved]);
+	}
+
+	#renderKeyHold(owns: boolean): HTMLElement | null {
+		const key = owns && codingSessionGoing(this.#session) ? this.#session.claudeKey : undefined;
+		if (!key?.holdReason) return null;
+		return h("p", { class: "muted coding-key-hold", role: "status" }, claudeHoldText(key.holdReason, key.until));
 	}
 
 	/** The owner's other logins under the composer, each a button that moves the session to it. */
@@ -1126,7 +1144,7 @@ export class CodingSessionElement {
 				}
 				case "failed": {
 					// A turn whose login could not pay (20260930551000): why, and who can choose another login.
-					const login = codingLoginReason(text(event.body, "code"), names);
+					const login = codingLoginReason(text(event.body, "code"), names, this.#session.claudeKey !== undefined);
 					if (login) {
 						note(h("div", { class: "conversation-note coding-note coding-row-error", role: "note" }, login));
 						break;
@@ -1138,6 +1156,7 @@ export class CodingSessionElement {
 						paidByChatgptPlan: flag(event.body, "paidByChatgptPlan"),
 						mine: this.#options.viewerOwns(this.#session),
 						claude: session.harness === "claude-code",
+						...(session.claudeKey ? { claudeKey: session.claudeKey } : {}),
 					};
 					note(
 						h(
@@ -1412,6 +1431,7 @@ export class CodingSessionElement {
 		const choices = question ? options(question.body) : [];
 		// The status text carries whether the session stands by, runs something or sleeps, where it is shown.
 		const loginOffer = this.#renderLoginOffer(owns);
+		const keyHold = this.#renderKeyHold(owns);
 		const key = JSON.stringify([
 			status,
 			owns,
@@ -1423,6 +1443,7 @@ export class CodingSessionElement {
 			this.#error,
 			names,
 			loginOffer?.textContent ?? null,
+			keyHold?.textContent ?? null,
 		]);
 		if (key === this.#footerKey) return;
 		this.#footerKey = key;
@@ -1469,6 +1490,7 @@ export class CodingSessionElement {
 						}),
 					)
 				: null,
+			keyHold,
 			loginOffer,
 			owns && this.#error ? h("div", { class: "coding-row-error", role: "alert" }, this.#error) : null,
 		);

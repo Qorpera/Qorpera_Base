@@ -18,12 +18,14 @@ import {
 	parseNativeAccountRefreshResult,
 } from "@qorpera/cloud-client/native-account-refresh";
 import { HttpNativeProviderIdentityBridge } from "@qorpera/cloud-client/native-provider-login";
+import { type ClaudeHoldReason, claudeHoldReason, claudeKeyPayer } from "@qorpera/cloud-client/surfaces";
 import { withAbortScopes, withScopedCloudDeadline } from "./abort-scope.ts";
 import type { ChatGptPlanReturn, ChatGptPlanSignIn } from "./chatgpt-plan-sign-in.ts";
+import { startsAsClaudeKey } from "./claude-key-text.ts";
 import { type Cloud, CloudRpcError } from "./client.ts";
 import { parseCloudConfig } from "./deployment-config.ts";
 import { UUID_PATTERN } from "./parse.ts";
-import { claudeRefused, parseSessionClaude, type SessionClaude } from "./payer.ts";
+import { claudeCostsMoney, claudeRefused, noteClaudeLogins, parseSessionClaude, type SessionClaude } from "./payer.ts";
 import { parseScopedCloudOrigin, postScopedCloudRpc } from "./scoped-rpc.ts";
 
 export interface WebNativeProviderLoginInput {
@@ -52,6 +54,12 @@ export interface WebClaudeLogin {
 	inUse?: boolean;
 	needsSignIn?: boolean;
 	usedUpUntil?: string;
+	kind?: "api_key" | "other";
+	keyHint?: string;
+	monthlyCapCents?: number | null;
+	monthSpendMicrousd?: number;
+	hold?: { reason: ClaudeHoldReason; until?: string };
+	trouble?: ClaudeHoldReason;
 	usage?: WebClaudeUsage;
 	resets?: WebClaudeResets;
 	lastReset?: WebClaudeLastReset;
@@ -59,6 +67,7 @@ export interface WebClaudeLogin {
 export interface WebClaudeLogins {
 	signInOpen: boolean;
 	readable?: boolean;
+	keyOpen?: boolean;
 	logins: readonly WebClaudeLogin[];
 }
 
@@ -229,45 +238,71 @@ export class ClaudeCodeError extends Error {
 
 const CLAUDE_SIGN_IN_HOSTS = new Set(["claude.com", "claude.ai", "platform.claude.com"]);
 
+function claudeKeyFields(entry: Record<string, unknown>): Partial<WebClaudeLogin> {
+	if (entry.kind === undefined || entry.kind === null || entry.kind === "plan") return {};
+	if (entry.kind !== "api_key") return { kind: "other" };
+	const cents = entry.monthlyCapCents;
+	const spent = entry.monthSpendMicrousd;
+	const hold = entry.hold as Record<string, unknown> | null | undefined;
+	const reason = hold && typeof hold === "object" ? claudeHoldReason(hold.reason) : undefined;
+	const until = instant(hold?.until) ? hold.until : undefined;
+	const trouble = claudeHoldReason(entry.trouble);
+	return {
+		kind: "api_key",
+		...(claudeKeyPayer(entry).keyHint ? { keyHint: claudeKeyPayer(entry).keyHint } : {}),
+		...(cents === null || (Number.isSafeInteger(cents) && (cents as number) > 0)
+			? { monthlyCapCents: cents as number | null }
+			: {}),
+		...(Number.isSafeInteger(spent) && (spent as number) >= 0 ? { monthSpendMicrousd: spent as number } : {}),
+		...(reason ? { hold: { reason, ...(until ? { until } : {}) } } : {}),
+		...(reason && until ? { usedUpUntil: until } : {}),
+		...(trouble ? { trouble } : {}),
+	};
+}
+
+export function parseClaudeLogin(item: unknown): WebClaudeLogin {
+	const entry = item as Record<string, unknown> | null;
+	if (
+		!entry ||
+		typeof entry.loginId !== "string" ||
+		!UUID_PATTERN.test(entry.loginId) ||
+		typeof entry.clientConnectionId !== "string" ||
+		!UUID_PATTERN.test(entry.clientConnectionId) ||
+		typeof entry.createdAt !== "string" ||
+		(entry.providerAccountEmail !== null && typeof entry.providerAccountEmail !== "string") ||
+		(entry.usedUpUntil !== undefined &&
+			entry.usedUpUntil !== null &&
+			(typeof entry.usedUpUntil !== "string" || !Number.isFinite(Date.parse(entry.usedUpUntil))))
+	)
+		throw new Error("Invalid cloud response");
+	const usage = parseClaudeUsage(entry.usage);
+	const resets = parseClaudeResets(entry.resets);
+	const lastReset = parseClaudeLastReset(entry.lastReset);
+	return {
+		loginId: entry.loginId,
+		clientConnectionId: entry.clientConnectionId,
+		createdAt: entry.createdAt,
+		...(typeof entry.providerAccountEmail === "string" ? { providerAccountEmail: entry.providerAccountEmail } : {}),
+		...(usage ? { usage } : {}),
+		...(resets ? { resets } : {}),
+		...(lastReset ? { lastReset } : {}),
+		...(typeof entry.inUse === "boolean" ? { inUse: entry.inUse } : {}),
+		...(entry.status === "needs_sign_in" ? { needsSignIn: true } : {}),
+		...(typeof entry.usedUpUntil === "string" ? { usedUpUntil: entry.usedUpUntil } : {}),
+		...claudeKeyFields(entry),
+	};
+}
+
 function parseClaudeLogins(value: unknown): WebClaudeLogins {
 	const input = value as Record<string, unknown> | null;
 	if (!input || input.schema !== "qorpera.claude-logins/v1" || !Array.isArray(input.logins))
 		throw new Error("Invalid cloud response");
-	const logins: WebClaudeLogin[] = [];
-	for (const item of input.logins) {
-		const entry = item as Record<string, unknown> | null;
-		if (
-			!entry ||
-			typeof entry.loginId !== "string" ||
-			!UUID_PATTERN.test(entry.loginId) ||
-			typeof entry.clientConnectionId !== "string" ||
-			!UUID_PATTERN.test(entry.clientConnectionId) ||
-			typeof entry.createdAt !== "string" ||
-			(entry.providerAccountEmail !== null && typeof entry.providerAccountEmail !== "string") ||
-			(entry.usedUpUntil !== undefined &&
-				entry.usedUpUntil !== null &&
-				(typeof entry.usedUpUntil !== "string" || !Number.isFinite(Date.parse(entry.usedUpUntil))))
-		)
-			throw new Error("Invalid cloud response");
-		const usage = parseClaudeUsage(entry.usage);
-		const resets = parseClaudeResets(entry.resets);
-		const lastReset = parseClaudeLastReset(entry.lastReset);
-		logins.push({
-			loginId: entry.loginId,
-			clientConnectionId: entry.clientConnectionId,
-			createdAt: entry.createdAt,
-			...(typeof entry.providerAccountEmail === "string"
-				? { providerAccountEmail: entry.providerAccountEmail }
-				: {}),
-			...(usage ? { usage } : {}),
-			...(resets ? { resets } : {}),
-			...(lastReset ? { lastReset } : {}),
-			...(entry.inUse === true ? { inUse: true } : {}),
-			...(entry.status === "needs_sign_in" ? { needsSignIn: true } : {}),
-			...(typeof entry.usedUpUntil === "string" ? { usedUpUntil: entry.usedUpUntil } : {}),
-		});
-	}
-	return { signInOpen: input.signInOpen === true, readable: input.readable === true, logins };
+	return {
+		signInOpen: input.signInOpen === true,
+		readable: input.readable === true,
+		...(input.keyOpen === true ? { keyOpen: true } : {}),
+		logins: input.logins.map(parseClaudeLogin),
+	};
 }
 
 export type WebMemberConnection = NativeMemberConnection & {
@@ -381,8 +416,13 @@ export interface WebNativeSubscription {
 	listClaudeLogins?(signal?: AbortSignal): Promise<WebClaudeLogins>;
 	getClaudeParallelCap?(signal?: AbortSignal): Promise<WebClaudeParallelCap>;
 	setClaudeParallelCap?(cap: number | null, signal?: AbortSignal): Promise<WebClaudeParallelCap>;
-	signOutClaude?(loginId: string, signal?: AbortSignal, nextLoginId?: string): Promise<void>;
-	useClaude?(loginId: string, signal?: AbortSignal): Promise<void>;
+	signOutClaude?(
+		loginId: string,
+		signal?: AbortSignal,
+		nextLoginId?: string,
+		choice?: { costsMoney?: true; none?: true },
+	): Promise<void>;
+	useClaude?(loginId: string, signal?: AbortSignal, costsMoney?: true): Promise<void>;
 	readClaude?(
 		options: { loginId: string; force?: boolean; reset?: WebClaudeResetKind },
 		signal?: AbortSignal,
@@ -520,6 +560,15 @@ export function createWebNativeSubscription(
 							response.status,
 						);
 				}
+				if (method === "qorpera_use_claude_login" || method === "qorpera_sign_out_claude_login") {
+					const failure = await readError();
+					if (failure.code === "QRC05")
+						throw new CloudRpcError(
+							method,
+							{ message: "Moving to the API key costs money.", code: failure.code },
+							response.status,
+						);
+				}
 				if (method === "qorpera_begin_claude_login_read") {
 					const failure = await readError();
 					if (failure.code && /^[0-9A-Z]{5}$/.test(failure.code))
@@ -539,6 +588,7 @@ export function createWebNativeSubscription(
 				error instanceof CloudRpcError &&
 				(error.denied ||
 					claudeRefused(error) ||
+					claudeCostsMoney(error) ||
 					(method === "qorpera_begin_native_account_refresh" && error.code === "55000") ||
 					method === "qorpera_begin_claude_login_read")
 			)
@@ -734,7 +784,7 @@ export function createWebNativeSubscription(
 					const capability = authorization.capability;
 					let sent = false;
 					const submitCode = async (code: string, codeSignal?: AbortSignal): Promise<"completed" | "saving"> => {
-						if (sent) throw new ClaudeCodeError();
+						if (sent || startsAsClaudeKey(code)) throw new ClaudeCodeError();
 						sent = true;
 						return await withAbortScopes(
 							[companySignal, codeSignal],
@@ -1233,8 +1283,11 @@ export function createWebNativeSubscription(
 			);
 		},
 		revokeConnection: (input, signal) => client(signal).revokeConnection({ ...input, profileId }),
-		listClaudeLogins: async (signal) =>
-			parseClaudeLogins(await rpc("qorpera_list_claude_logins", { p_profile_id: profileId }, signal)),
+		listClaudeLogins: async (signal) => {
+			const listed = parseClaudeLogins(await rpc("qorpera_list_claude_logins", { p_profile_id: profileId }, signal));
+			noteClaudeLogins(listed.logins);
+			return listed;
+		},
 		getClaudeParallelCap: async (signal) =>
 			parseClaudeParallelCap(await rpc("qorpera_get_my_claude_parallel_cap", {}, signal)),
 		setClaudeParallelCap: async (cap, signal) =>
@@ -1327,19 +1380,28 @@ export function createWebNativeSubscription(
 				},
 				reset ? 120_000 : 60_000,
 			),
-		useClaude: async (loginId, signal) => {
+		useClaude: async (loginId, signal, costsMoney) => {
 			if (!UUID_PATTERN.test(loginId)) throw new Error("Invalid Claude login.");
-			const value = (await rpc("qorpera_use_claude_login", { p_login_id: loginId }, signal)) as {
+			const value = (await rpc(
+				"qorpera_use_claude_login",
+				{ p_login_id: loginId, ...(costsMoney ? { p_costs_money: true } : {}) },
+				signal,
+			)) as {
 				loginId?: unknown;
 			} | null;
 			if (value?.loginId !== loginId) throw new Error("Invalid cloud response");
 		},
-		signOutClaude: async (loginId, signal, nextLoginId) => {
+		signOutClaude: async (loginId, signal, nextLoginId, choice) => {
 			if (!UUID_PATTERN.test(loginId) || (nextLoginId !== undefined && !UUID_PATTERN.test(nextLoginId)))
 				throw new Error("Invalid Claude login.");
 			const value = (await rpc(
 				"qorpera_sign_out_claude_login",
-				{ p_login_id: loginId, ...(nextLoginId ? { p_next_login_id: nextLoginId } : {}) },
+				{
+					p_login_id: loginId,
+					...(nextLoginId ? { p_next_login_id: nextLoginId } : {}),
+					...(choice?.costsMoney ? { p_costs_money: true } : {}),
+					...(choice?.none ? { p_none: true } : {}),
+				},
 				signal,
 			)) as {
 				loginId?: unknown;

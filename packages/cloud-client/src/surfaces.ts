@@ -183,7 +183,32 @@ export interface SurfacePreviewPassGrant {
 
 export const SURFACE_CLAUDE_STATES = ["ok", "used_up", "sign_in", "slots", "ended", "off"] as const;
 
-export interface SurfaceClaude {
+export const CLAUDE_HOLD_REASONS = ["cap", "credit", "own_limit", "anthropic_cap", "busy"] as const;
+export type ClaudeHoldReason = (typeof CLAUDE_HOLD_REASONS)[number] | "other";
+
+export interface ClaudeKeyPayer {
+	readonly kind?: "api_key";
+	readonly keyHint?: string;
+	readonly holdReason?: ClaudeHoldReason;
+}
+
+export function claudeHoldReason(value: unknown): ClaudeHoldReason | undefined {
+	if (typeof value !== "string") return undefined;
+	return CLAUDE_HOLD_REASONS.find((reason) => reason === value) ?? "other";
+}
+
+export function claudeKeyPayer(value: unknown): ClaudeKeyPayer {
+	const raw = (value ?? {}) as Record<string, unknown>;
+	if (raw.kind !== "api_key") return {};
+	const holdReason = claudeHoldReason(raw.holdReason);
+	return {
+		kind: "api_key",
+		...(typeof raw.keyHint === "string" && raw.keyHint && raw.keyHint.length <= 32 ? { keyHint: raw.keyHint } : {}),
+		...(holdReason ? { holdReason } : {}),
+	};
+}
+
+export interface SurfaceClaude extends ClaudeKeyPayer {
 	readonly own: boolean;
 	readonly state: (typeof SURFACE_CLAUDE_STATES)[number];
 	readonly resetsAt: string | null;
@@ -205,7 +230,7 @@ function parseSurfaceClaude(value: unknown, label: string): SurfaceClaude | unde
 		(ownerName !== null && (typeof ownerName !== "string" || ownerName.length > 256))
 	)
 		throw new CloudSurfacesError(`Invalid ${label}.claude`);
-	return { own, state, resetsAt, ownerName: ownerName?.trim() || null };
+	return { own, state, resetsAt, ownerName: ownerName?.trim() || null, ...(own ? claudeKeyPayer(raw) : {}) };
 }
 
 const claudePayers = (item: object): { claude?: unknown } => item as { claude?: unknown };

@@ -1,6 +1,6 @@
 import { withAbortScopes } from "../../cloud/abort-scope.ts";
 import { CloudRpcError } from "../../cloud/client.ts";
-import { sameSessionClaude } from "../../cloud/payer.ts";
+import { paysWithClaudeKey, sameSessionClaude } from "../../cloud/payer.ts";
 import {
 	DEFAULT_GPT_MODEL,
 	MODELS_BEFORE_LIST,
@@ -527,9 +527,11 @@ export class ComposerModels {
 				if (signal.aborted) return;
 				if (this.#claudeKnown && forClaude && error instanceof CloudRpcError && error.code === "QRC02") {
 					this.#pending = undefined;
-					this.#refused = t(
-						"Claude is not available to you here. Sign in to Claude in Settings → AI subscriptions.",
-					);
+					this.#refused = paysWithClaudeKey()
+						? t(
+								"Claude is not available to you here. Look at your Claude API key in Settings → AI subscriptions.",
+							)
+						: t("Claude is not available to you here. Sign in to Claude in Settings → AI subscriptions.");
 				} else this.#error = t("The change could not be confirmed. Refresh the model before sending.");
 			} finally {
 				if (this.#request === request) {
@@ -631,9 +633,13 @@ export class ComposerModels {
 		this.#provider.title =
 			provided === "anthropic"
 				? `${switchTo}. ${
-						this.#observed?.claude?.runs
-							? t("Claude answers here, on your Claude plan.")
-							: t("GPT answers light messages. Claude Code does the work, on your Claude plan.")
+						this.#observed?.claude?.kind === "api_key"
+							? this.#observed.claude.runs
+								? t("Claude answers here, on your Claude API key.")
+								: t("GPT answers light messages. Claude Code does the work, on your Claude API key.")
+							: this.#observed?.claude?.runs
+								? t("Claude answers here, on your Claude plan.")
+								: t("GPT answers light messages. Claude Code does the work, on your Claude plan.")
 					}`
 				: provided === "google"
 					? `${switchTo}. ${t("Gemini 4 Neon answers this conversation using your Gemini API key.")}`
@@ -687,7 +693,7 @@ export class ComposerModels {
 				: "";
 		const claudeNote =
 			this.#observed?.claude && accepted.has("claude-opus-5-5")
-				? t("With Claude picked, everyone who writes here needs their own Claude login.")
+				? t("With Claude picked, everyone who writes here needs their own Claude account.")
 				: "";
 		const scope = [
 			this.#group ? t("Every agent in this group chat. Applies from your next message.") : "",

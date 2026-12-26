@@ -251,18 +251,12 @@ export const CONVERSATION: Record<string, string> = {
 		"Claude har travlt med for mange forespørgsler på én gang. Arbejdet venter et par minutter og prøver så igen af sig selv. Loginnet er i orden.",
 	"Claude no longer accepts this login's sign-in, so the work stopped. Sign in again in Settings → AI subscriptions.":
 		"Claude godtager ikke længere loginnet, så arbejdet stoppede. Log ind igen under Indstillinger → AI-abonnementer.",
-	"Claude no longer accepts the sign-in of the login that pays for this run, so the work stopped. The member whose login it is can sign in again in Settings → AI subscriptions.":
-		"Claude godtager ikke længere det login, der betaler for kørslen, så arbejdet stoppede. Det medlem, der ejer loginnet, kan logge ind igen under Indstillinger → AI-abonnementer.",
 	"Claude did not accept this login's sign-in. The work waits a few minutes and then tries again by itself.":
 		"Claude godtog ikke loginnet. Arbejdet venter et par minutter og prøver så igen af sig selv.",
 	"Claude no longer accepts the login that pays for this work. The work waits until {time}. Sign in again with the same account in Settings → AI subscriptions, and it goes on.":
 		"Claude godtager ikke længere det login, der betaler for arbejdet. Arbejdet venter indtil {time}. Log ind igen med den samme konto under Indstillinger → AI-abonnementer, så fortsætter det.",
-	"Claude no longer accepts the login that pays for this work. The work waits until {time}. It goes on when the member whose login it is signs in again in Settings → AI subscriptions.":
-		"Claude godtager ikke længere det login, der betaler for arbejdet. Arbejdet venter indtil {time}. Det fortsætter, når det medlem, der ejer loginnet, logger ind igen under Indstillinger → AI-abonnementer.",
 	"Claude refused or could not answer this run's request. Check the login that pays for it in Settings → AI subscriptions, or choose another model for this conversation.":
 		"Claude afviste eller kunne ikke besvare kørslens forespørgsel. Tjek det login, der betaler for den, under Indstillinger → AI-abonnementer, eller vælg en anden model til denne samtale.",
-	"Claude refused or could not answer this run's request. The member whose login pays for it can check that login in Settings → AI subscriptions.":
-		"Claude afviste eller kunne ikke besvare kørslens forespørgsel. Det medlem, hvis login betaler for den, kan tjekke loginnet under Indstillinger → AI-abonnementer.",
 	"Claude had too much to do or a server error while this run was working. This is usually brief, and the login is fine.":
 		"Claude havde for meget at lave eller en serverfejl, mens kørslen arbejdede. Det går som regel hurtigt over, og loginnet er i orden.",
 	"This waited for a new Claude sign-in. A newer message went on without it.":
@@ -271,8 +265,6 @@ export const CONVERSATION: Record<string, string> = {
 		"Den ventede på det login, der betalte for den. Et andet login betaler nu for arbejdet, så denne kørsel sluttede, og den næste starter på det nye login.",
 	"The Claude login that paid for this work is no longer signed in, so the work stopped. Sign in to Claude in Settings → AI subscriptions, or choose another model for this conversation.":
 		"Det Claude-login, der betalte for arbejdet, er ikke længere logget ind, så arbejdet stoppede. Log ind på Claude under Indstillinger → AI-abonnementer, eller vælg en anden model til denne samtale.",
-	"The Claude login that paid for this work is no longer signed in, so the work stopped. The member whose login it was can sign in again in Settings → AI subscriptions.":
-		"Det Claude-login, der betalte for arbejdet, er ikke længere logget ind, så arbejdet stoppede. Det medlem, der ejede loginnet, kan logge ind igen under Indstillinger → AI-abonnementer.",
 	"The run could not load the Claude login that pays for it. Check that login in Settings → AI subscriptions, or choose another model for this conversation.":
 		"Kørslen kunne ikke hente det Claude-login, der betaler for den. Tjek loginnet under Indstillinger → AI-abonnementer, eller vælg en anden model til denne samtale.",
 	"Your Claude login needs to be connected again in Settings → AI subscriptions.":
@@ -328,8 +320,6 @@ export const CONVERSATION: Record<string, string> = {
 	"Claude answers here, on your Claude plan.": "Claude svarer her, på dit Claude-abonnement.",
 	"Claude is not available to you here. Sign in to Claude in Settings → AI subscriptions.":
 		"Du kan ikke bruge Claude her. Log ind på Claude under Indstillinger → AI-abonnementer.",
-	"With Claude picked, everyone who writes here needs their own Claude login.":
-		"Når Claude er valgt, skal alle, der skriver her, have deres eget Claude-login.",
 	"Gemini 4 Neon answers this conversation using your Gemini API key.":
 		"Gemini 4 Neon svarer i denne samtale med din Gemini-API-nøgle.",
 	"Your monthly Gemini spend cap was reached. Raise it in Settings or switch models.":
@@ -987,4 +977,93 @@ export const CONVERSATION: Record<string, string> = {
 	GitHub: "GitHub",
 	"GitHub is connected, but it does not reach these repositories. Connect it again.":
 		"GitHub er forbundet, men når ikke disse repositorier. Forbind det igen.",
+	"This came from work on Claude, and your Claude API key can't pay for it right now. Look at it in Settings → AI subscriptions, or write a message in the conversation instead.":
+		"Det her kom fra arbejde på Claude, og din Claude API-nøgle kan ikke betale lige nu. Se på den under Indstillinger → AI-abonnementer, eller skriv en besked i samtalen i stedet.",
+	"Claude can't answer you here right now. Look at your Claude API key in Settings → AI subscriptions, or choose another model for this conversation.":
+		"Claude kan ikke svare dig her lige nu. Se på din Claude API-nøgle under Indstillinger → AI-abonnementer, eller vælg en anden model til samtalen.",
+	"Claude is not available to you here. Look at your Claude API key in Settings → AI subscriptions.":
+		"Du kan ikke bruge Claude her. Se på din Claude API-nøgle under Indstillinger → AI-abonnementer.",
+	"Claude answers here, on your Claude API key.": "Claude svarer her på din Claude API-nøgle.",
+	"GPT answers light messages. Claude Code does the work, on your Claude API key.":
+		"GPT svarer på lette beskeder. Claude Code udfører arbejdet på din Claude API-nøgle.",
+	"With Claude picked, everyone who writes here needs their own Claude account.":
+		"Når Claude er valgt, skal alle, der skriver her, have deres egen Claude-konto.",
+	"{title} waits because your Claude API key no longer works. Add a new one in Settings.":
+		"{title} venter, fordi din Claude API-nøgle ikke virker længere. Tilføj en ny under Indstillinger.",
+	"The last run of {title} did not finish, because your Claude API key no longer pays for it here.":
+		"Den sidste kørsel af {title} blev ikke færdig, fordi din Claude API-nøgle ikke længere kan betale for den.",
+	"{title} is paused because your Claude API key no longer pays for it here.":
+		"{title} er sat på pause, fordi din Claude API-nøgle ikke længere kan betale for den.",
+	"It goes on by itself once you add a key in Settings.":
+		"Den fortsætter selv, når du har tilføjet en nøgle under Indstillinger.",
+	"Add a key in Settings, then turn it on again.": "Tilføj en nøgle under Indstillinger, og slå den til igen.",
+	"Use your API key for new Claude work?": "Skal nyt Claude-arbejde bruge din API-nøgle?",
+	"Use the key": "Brug nøglen",
+	"Or keep going with {other}.": "Eller fortsæt med {other}.",
+	"Keep going with your API key?": "Vil du fortsætte med din API-nøgle?",
+	"Your Claude API key is not in use. Press Use this in Settings → AI subscriptions, or choose another model for this conversation.":
+		"Din Claude API-nøgle er ikke i brug. Tryk på Brug denne under Indstillinger → AI-abonnementer, eller vælg en anden model til samtalen.",
+	"Your Claude API key no longer works. Add a new one in Settings → AI subscriptions, or choose another model for this conversation.":
+		"Din Claude API-nøgle virker ikke længere. Tilføj en ny under Indstillinger → AI-abonnementer, eller vælg en anden model til samtalen.",
+	"This conversation runs on ChatGPT. Choose Claude as its model to use your API key, or connect ChatGPT in Settings → AI subscriptions.":
+		"Samtalen kører på ChatGPT. Vælg Claude som model for at bruge din API-nøgle, eller forbind ChatGPT under Indstillinger → AI-abonnementer.",
+	"Claude API key {hint}": "Claude API-nøgle {hint}",
+	"Claude API key": "Claude API-nøgle",
+	"Work goes on {time}.": "Arbejdet fortsætter {time}.",
+	"Work tries again by itself.": "Arbejdet prøver selv igen.",
+	"You reached your monthly limit for Claude.": "Du har nået din månedlige grænse for Claude.",
+	"Work goes on {date}, or when you raise the limit.": "Arbejdet fortsætter {date}, eller når du hæver grænsen.",
+	"Work goes on when you raise the limit.": "Arbejdet fortsætter, når du hæver grænsen.",
+	"Your Anthropic account is out of credit.": "Der er ikke flere penge på din Anthropic-konto.",
+	"Add credit there, then press Try again.": "Sæt penge ind hos Anthropic, og tryk så på Prøv igen.",
+	"Add credit there, then press Try again in Settings → AI subscriptions.":
+		"Sæt penge ind hos Anthropic, og tryk så på Prøv igen under Indstillinger → AI-abonnementer.",
+	"You reached the limit you set at Anthropic.": "Du har nået den grænse, du selv har sat hos Anthropic.",
+	"Your Anthropic account reached its spending limit.": "Din Anthropic-konto har nået sin forbrugsgrænse.",
+	"Anthropic gets too many requests on your API key right now.":
+		"Anthropic får for mange forespørgsler på din API-nøgle lige nu.",
+	"Your Claude API key can't pay right now.": "Din Claude API-nøgle kan ikke betale lige nu.",
+	"Your Claude API key no longer works. Add a new one in Settings → AI subscriptions.":
+		"Din Claude API-nøgle virker ikke længere. Tilføj en ny under Indstillinger → AI-abonnementer.",
+	"This has an Anthropic API key in it, so it was not sent. Take the key out. A key belongs only in Settings → AI subscriptions.":
+		"Der står en Anthropic API-nøgle i teksten, så den blev ikke sendt. Fjern nøglen. Den hører kun hjemme under Indstillinger → AI-abonnementer.",
+	"Anthropic bills you for what Claude uses.": "Anthropic sender dig regningen for det, Claude bruger.",
+	"Your Claude API key could not pay for this session, so its turn could not run. Add a new one in Settings, AI subscriptions, then send a message to continue.":
+		"Din Claude API-nøgle kunne ikke betale for sessionen, så den kunne ikke køre. Tilføj en ny under Indstillinger, AI-abonnementer, og send så en besked for at fortsætte.",
+	"This waited for a working Claude API key. A newer message went on without it.":
+		"Det her ventede på en Claude API-nøgle, der virker. En nyere besked gik videre uden det.",
+	"The Claude API key that paid for this work is gone, so the work stopped. Add a key in Settings → AI subscriptions, or choose another model for this conversation.":
+		"Den Claude API-nøgle, der betalte for arbejdet, er væk, så arbejdet stoppede. Tilføj en nøgle under Indstillinger → AI-abonnementer, eller vælg en anden model til samtalen.",
+	"Claude turned this run away because too many requests came at once. Your API key is fine.":
+		"Claude afviste kørslen, fordi der kom for mange forespørgsler på én gang. Din API-nøgle fejler ikke noget.",
+	"Claude no longer accepts your API key, so the work stopped. Add a new one in Settings → AI subscriptions.":
+		"Claude godtager ikke længere din API-nøgle, så arbejdet stoppede. Tilføj en ny under Indstillinger → AI-abonnementer.",
+	"Claude refused or could not answer this run's request. Check at Anthropic what your API key may use, or choose another model for this conversation.":
+		"Claude afviste eller kunne ikke svare på kørslens forespørgsel. Tjek hos Anthropic, hvad din API-nøgle må bruge, eller vælg en anden model til samtalen.",
+	"The run could not load your Claude API key. Check it in Settings → AI subscriptions, or choose another model for this conversation.":
+		"Kørslen kunne ikke hente din Claude API-nøgle. Tjek den under Indstillinger → AI-abonnementer, eller vælg en anden model til samtalen.",
+	"Claude did not accept your API key. The work waits a few minutes and then tries again by itself.":
+		"Claude godtog ikke din API-nøgle. Arbejdet venter et par minutter og prøver så selv igen.",
+	"Your Claude API key no longer works. The work waits until {time}. Add a new key in Settings → AI subscriptions, and it goes on.":
+		"Din Claude API-nøgle virker ikke længere. Arbejdet venter indtil {time}. Tilføj en ny nøgle under Indstillinger → AI-abonnementer, så fortsætter det.",
+	"Claude did not accept the account that pays for this work. The work waits a few minutes and then tries again by itself.":
+		"Claude godtog ikke den konto, der betaler for arbejdet. Arbejdet venter et par minutter og prøver så selv igen.",
+	"The Claude account that paid for this work no longer pays for it, so the work stopped. The member whose account it was can look at it in Settings → AI subscriptions.":
+		"Den Claude-konto, der betalte for arbejdet, betaler ikke længere, så arbejdet stoppede. Det medlem, der ejer kontoen, kan se på den under Indstillinger → AI-abonnementer.",
+	"Claude no longer accepts the account that pays for this run, so the work stopped. The member whose account it is can look at it in Settings → AI subscriptions.":
+		"Claude godtager ikke længere den konto, der betaler for kørslen, så arbejdet stoppede. Det medlem, der ejer kontoen, kan se på den under Indstillinger → AI-abonnementer.",
+	"Claude refused or could not answer this run's request. The member whose account pays for it can look at it in Settings → AI subscriptions.":
+		"Claude afviste eller kunne ikke svare på kørslens forespørgsel. Det medlem, hvis konto betaler, kan se på den under Indstillinger → AI-abonnementer.",
+	"The work stopped. Look at your key in Settings → AI subscriptions, then start it again.":
+		"Arbejdet stoppede. Se på din nøgle under Indstillinger → AI-abonnementer, og start det så igen.",
+	"Claude no longer accepts the account that pays for this work. The work waits until {time}. It goes on when the member whose account it is fixes it in Settings → AI subscriptions.":
+		"Claude godtager ikke længere den konto, der betaler for arbejdet. Arbejdet venter indtil {time}. Det fortsætter, når det medlem, der ejer kontoen, har ordnet det under Indstillinger → AI-abonnementer.",
+	"Claude no longer accepts the account that pays for this session. The member whose account it is can look at it in Settings → AI subscriptions. The workspace is kept; a follow-up continues it.":
+		"Claude godtager ikke længere den konto, der betaler for sessionen. Det medlem, der ejer kontoen, kan se på den under Indstillinger → AI-abonnementer. Arbejdsområdet er gemt; en opfølgning fortsætter det.",
+	"Claude no longer accepts your API key. Add a new one in Settings → AI subscriptions. The workspace is kept; a follow-up continues it.":
+		"Claude godtager ikke længere din API-nøgle. Tilføj en ny under Indstillinger → AI-abonnementer. Arbejdsområdet er gemt; en opfølgning fortsætter det.",
+	"Claude refused or could not answer the session's request. Check at Anthropic what your API key may use. The workspace is kept; a follow-up continues it.":
+		"Claude afviste eller kunne ikke svare på sessionens forespørgsel. Tjek hos Anthropic, hvad din API-nøgle må bruge. Arbejdsområdet er gemt; en opfølgning fortsætter det.",
+	"Claude refused or could not answer the session's request. The member whose account pays for it can look at it in Settings → AI subscriptions. The workspace is kept; a follow-up continues it.":
+		"Claude afviste eller kunne ikke svare på sessionens forespørgsel. Det medlem, hvis konto betaler, kan se på den under Indstillinger → AI-abonnementer. Arbejdsområdet er gemt; en opfølgning fortsætter det.",
 };

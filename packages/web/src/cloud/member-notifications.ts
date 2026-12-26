@@ -1,8 +1,10 @@
 import type { TableValue } from "@qorpera/cloud-client/interfaces";
+import { CLAUDE_HOLD_REASONS } from "@qorpera/cloud-client/surfaces";
 import { isRecord, POSTGRES_UUID_ANY_CASE_PATTERN } from "@qorpera/contracts";
 import { type Cloud, CloudRpcError } from "./client.ts";
 import { parseScopedCloudOrigin, postScopedCloudRpc } from "./scoped-rpc.ts";
 
+const KEY_REASONS = [...CLAUDE_HOLD_REASONS, "refused"] as const;
 const CLAUDE_STOPS = ["sign_in", "ended", "off"] as const;
 
 export type MemberNotificationSubject =
@@ -12,6 +14,13 @@ export type MemberNotificationSubject =
 			title: string;
 			automation: boolean;
 			over?: true;
+			key?: true;
+	  }
+	| {
+			schema: "claude-key-held";
+			reason: (typeof KEY_REASONS)[number];
+			keyHint: string | null;
+			until: string | null;
 	  }
 	| {
 			schema: "qorpera.member-notification.provider-usage-limit/v1";
@@ -87,6 +96,7 @@ export interface MemberNotification {
 		| "provider_usage_limit"
 		| "company_ceiling_tripped"
 		| "routine_needs_model_account"
+		| "claude_key_held"
 		| "run_no_progress"
 		| "routine_payer_changed"
 		| "interface_supervision_ended"
@@ -190,6 +200,16 @@ function notification(value: unknown, profileId: string): MemberNotification {
 			title: s.title,
 			automation: typeof s.automationId === "string",
 			...(s.over === true ? { over: true as const } : {}),
+			...(s.kind === "api_key" ? { key: true as const } : {}),
+		};
+	} else if (kind === "claude_key_held") {
+		const reason = KEY_REASONS.find((item) => item === s.reason);
+		if (!reason) throw unknown();
+		subject = {
+			schema: "claude-key-held",
+			reason,
+			keyHint: typeof s.keyHint === "string" && s.keyHint.length <= 32 ? s.keyHint : null,
+			until: (s.until ?? null) === null ? null : date(s.until),
 		};
 	} else if (kind === "provider_usage_limit" && s.schema === "qorpera.member-notification.provider-usage-limit/v1") {
 		if (typeof s.provider !== "string" || !/^[a-z][a-z0-9_-]{0,63}$/.test(s.provider)) throw invalid();

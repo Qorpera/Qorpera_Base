@@ -101,7 +101,7 @@ describe("a run Claude paid for", () => {
 			"Claude refused or could not answer this run's request. Check the login that pays for it in Settings → AI subscriptions, or choose another model for this conversation.",
 		);
 		expect(runFailureReason(ENGINE, "failed", false, claude(false), false, false, true)).toBe(
-			"Claude no longer accepts the sign-in of the login that pays for this run, so the work stopped. The member whose login it is can sign in again in Settings → AI subscriptions.",
+			"Claude no longer accepts the account that pays for this run, so the work stopped. The member whose account it is can look at it in Settings → AI subscriptions.",
 		);
 		expect(
 			runFailureReason(undefined, "failed", false, claude(true), false, false, false, { loginEnded: true }),
@@ -165,7 +165,7 @@ describe("Claude Code coding session failures, in Danish", () => {
 			"Claude godtager ikke længere det login, der betaler for sessionen. Log ind igen under Indstillinger → AI-abonnementer. Arbejdsområdet er gemt; en opfølgning fortsætter den.",
 		);
 		expect(codingFailureReason("Stopped", { mine: false }, "CODING_CLAUDE_SIGNED_OUT")).toBe(
-			"Claude godtager ikke længere det login, der betaler for sessionen. Det medlem, der ejer loginnet, kan logge ind igen under Indstillinger → AI-abonnementer. Arbejdsområdet er gemt; en opfølgning fortsætter den.",
+			"Claude godtager ikke længere den konto, der betaler for sessionen. Det medlem, der ejer kontoen, kan se på den under Indstillinger → AI-abonnementer. Arbejdsområdet er gemt; en opfølgning fortsætter det.",
 		);
 		expect(codingFailureReason("Stopped", { mine: true }, "CODING_CLAUDE_RATE_LIMITED")).toBe(
 			"Claude-kontoen, der betaler for sessionen, har nået sin forbrugsgrænse. Arbejdsområdet er gemt; prøv en opfølgning, når grænsen er nulstillet.",
