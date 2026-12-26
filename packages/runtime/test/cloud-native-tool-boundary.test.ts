@@ -20,6 +20,7 @@ import {
 	CloudToolAuthorizeRefusal,
 	CloudToolRefusal,
 	type CloudToolResult,
+	cloudSecretSpans,
 	MAX_CLOUD_TOOL_RESULT_BYTES,
 	MAX_TOOL_ARGUMENT_BYTES,
 	redactCloudWebhookSecrets,
@@ -536,6 +537,49 @@ describe("cloud-owned native tool boundary", () => {
 		expect(JSON.parse(cut)).toEqual({ npm: "npm_[REDACTED]", quoted: 're_[REDACTED]"end' });
 		expect(cut.length).toBeLessThanOrEqual(serialized.length);
 		expect(redactCloudWebhookSecrets(cut)).toBe(cut);
+	});
+
+	const anthropic = "T7fake_Not-ASecret".repeat(5);
+	const dashes = ["-", "%2D", "%2d", "\\u002d", "\\u002D", "\\\\u002d"];
+	it.each(["api03", "api01", "admin01", "admin", "oat01", "oat", "ort01", "ort"])(
+		"cuts an Anthropic key or login token of kind %s out of an answer, however its dashes are written",
+		async (kind) => {
+			for (const dash of dashes) {
+				const secret = `sk-ant-${kind}-${anthropic}`.replaceAll("-", dash);
+				expect(redactCloudWebhookSecrets(`k=${secret};`)).toBe("k=sk-ant-[REDACTED];");
+				expect(cloudSecretSpans(`k=${secret};`)).toEqual([{ start: 2, end: 2 + secret.length }]);
+			}
+			const { call } = fixture({
+				execute: async () => ({ kind: "text", value: `Config: a\nsk-ant-${kind}-${anthropic}` }),
+			});
+			expect((await call()).result.content.text).toBe("Config: a\nsk-ant-[REDACTED]");
+		},
+	);
+
+	it("cuts an Anthropic key inside JSON, one that holds another secret's shape, and never the same text twice", () => {
+		const serialized = JSON.stringify({ [`sk-ant-api03-${anthropic}`]: `x\nsk-ant-oat01-${anthropic}"end` });
+		const cut = redactCloudWebhookSecrets(serialized);
+		expect(JSON.parse(cut)).toEqual({ "sk-ant-[REDACTED]": 'x\nsk-ant-[REDACTED]"end' });
+		expect(redactCloudWebhookSecrets(cut)).toBe(cut);
+		expect(redactCloudWebhookSecrets(`sk-ant-api03-Ab1-npm_${fake.repeat(3)}-tail_Cd2-end`)).toBe(
+			"sk-ant-[REDACTED]",
+		);
+	});
+
+	it("leaves ordinary text that only looks like an Anthropic key", () => {
+		const text = [
+			"An API key starts with sk-ant-api03- and a login token with sk-ant-oat01-",
+			"sk-ant-api03-...",
+			"sk-ant-",
+			"sk-ant-api03-short",
+			"task-ant-admin-panel-with-a-very-long-description",
+			"risk-ant-api-overview-of-everything-in-one-place",
+			"desk-antelope-administration-of-the-northern-park",
+			"ask-ant-design-to-render-this-component-again",
+			"packages/desk-ant-order/src/index.ts",
+		].join(" | ");
+		expect(redactCloudWebhookSecrets(text)).toBe(text);
+		expect(cloudSecretSpans(text)).toEqual([]);
 	});
 
 	it("leaves JSON valid where it cuts an escaped secret, and leaves what is not one", () => {

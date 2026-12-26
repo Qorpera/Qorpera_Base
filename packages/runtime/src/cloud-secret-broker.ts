@@ -9,6 +9,7 @@ import {
 	UUID_ANY_CASE_PATTERN as UUID,
 } from "@qorpera/contracts";
 import type { BankSyncAuthority } from "./cloud-bank-sync.ts";
+import type { ClaudeKeyCheckAuthority, ClaudeKeyVaultAuthority } from "./cloud-claude-key-vault.ts";
 import type { ClaudeLoginRenewalAuthority } from "./cloud-claude-login-renewal.ts";
 import type { ClaudeLoginRunAuthority } from "./cloud-claude-login-vault.ts";
 import {
@@ -1796,6 +1797,7 @@ export class PostgresCloudSecretBrokerAuthority
 		ModelLoginSignInAuthority,
 		ModelLoginUsageAuthority,
 		ClaudeLoginRunAuthority,
+		ClaudeKeyVaultAuthority,
 		GeminiKeyVaultAuthority,
 		ConnectorTokenRevocationAuthority,
 		EventVerificationAuthority,
@@ -3008,6 +3010,38 @@ export class PostgresCloudSecretBrokerAuthority
 		);
 	}
 
+	describeClaudeKeyTicket(
+		request: Parameters<ClaudeKeyVaultAuthority["describeClaudeKeyTicket"]>[0],
+		signal: AbortSignal,
+	): Promise<unknown> {
+		return this.#rpc(
+			"select public.qorpera_describe_claude_key_ticket($1::uuid,$2::text,$3::uuid,$4::text) as result",
+			[this.#brokerAuthorityId, this.#brokerCapabilitySha256, request.ticketId, request.capabilitySha256],
+			signal,
+		);
+	}
+
+	completeClaudeKeySave(
+		completion: Parameters<ClaudeKeyVaultAuthority["completeClaudeKeySave"]>[0],
+		signal: AbortSignal,
+	): Promise<unknown> {
+		return this.#rpc(
+			"select public.qorpera_complete_claude_key_save($1::uuid,$2::text,$3::uuid,$4::text,$5::text,$6::text,$7::text,$8::text,$9::boolean) as result",
+			[
+				this.#brokerAuthorityId,
+				this.#brokerCapabilitySha256,
+				completion.ticketId,
+				completion.capabilitySha256,
+				completion.keyId,
+				Buffer.from(completion.encryptedEnvelope).toString("base64"),
+				completion.envelopeSha256,
+				completion.keyHint,
+				completion.checked,
+			],
+			signal,
+		);
+	}
+
 	describeGeminiKeyTicket(
 		request: Parameters<GeminiKeyVaultAuthority["describeGeminiKeyTicket"]>[0],
 		signal: AbortSignal,
@@ -3289,7 +3323,9 @@ export function sharedBrokerCapability(principalSecret: string, companyId?: stri
 	return createHmac("sha256", Buffer.from(principalSecret, "base64url")).update(label).digest("base64url");
 }
 
-export class PostgresCloudSecretBrokerPrincipal implements AccountModelLoginAuthority, ClaudeLoginRenewalAuthority {
+export class PostgresCloudSecretBrokerPrincipal
+	implements AccountModelLoginAuthority, ClaudeLoginRenewalAuthority, ClaudeKeyCheckAuthority
+{
 	readonly #database: CloudSecretPostgresClient;
 	readonly #principalId: string;
 	readonly #principalSecret: string;
@@ -3462,6 +3498,27 @@ export class PostgresCloudSecretBrokerPrincipal implements AccountModelLoginAuth
 			this.#database,
 			"select public.qorpera_release_claude_login_renewal($1::uuid,$2::text,$3::uuid,$4::uuid,$5::text) as result",
 			[this.#principalId, this.#capabilitySha256, release.claudeLoginId, release.token, release.outcome],
+			signal,
+		);
+	}
+
+	takeClaudeKeyCheck(signal: AbortSignal): Promise<unknown> {
+		return oneCloudSecretRpc(
+			this.#database,
+			"select public.qorpera_take_claude_key_check($1::uuid,$2::text) as result",
+			[this.#principalId, this.#capabilitySha256],
+			signal,
+		);
+	}
+
+	finishClaudeKeyCheck(
+		finish: Parameters<ClaudeKeyCheckAuthority["finishClaudeKeyCheck"]>[0],
+		signal: AbortSignal,
+	): Promise<unknown> {
+		return oneCloudSecretRpc(
+			this.#database,
+			"select public.qorpera_finish_claude_key_check($1::uuid,$2::text,$3::uuid,$4::uuid,$5::text) as result",
+			[this.#principalId, this.#capabilitySha256, finish.claudeLoginId, finish.token, finish.outcome],
 			signal,
 		);
 	}

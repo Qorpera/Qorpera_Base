@@ -158,6 +158,98 @@ describe("the vault opens a run's Claude login", () => {
 		});
 	});
 
+	it("answers a plan login over the route byte for byte as before keys existed", async () => {
+		captureOutput();
+		const f = standIn();
+		const companyId = randomUUID();
+		const refuse = async () => {
+			throw new Error("not in this test");
+		};
+		const runtimeToken = randomBytes(32).toString("base64url");
+		const service = new HttpCloudSecretBrokerService(
+			{
+				resolve: async () => ({
+					companyId,
+					broker: new CloudSecretBroker({
+						authority: {
+							describeCapture: refuse,
+							completeCapture: refuse,
+							authorizeOperation: refuse,
+							authorizeRepositoryCredential: refuse,
+						},
+						keyring: f.keyring,
+						adapters: [],
+					}),
+					modelLogins: {} as never,
+					modelLoginSignIns: undefined,
+					modelLoginUsage: {} as never,
+					claudeLogins: f.vault,
+				}),
+				signingIn: () => undefined,
+			},
+			runtimeToken,
+			{ proveBinding: async () => undefined },
+		);
+		const port = await service.start();
+		try {
+			const run = binding();
+			const sent: { url: string; body: string }[] = [];
+			const received: string[] = [];
+			const client = {
+				origin: `http://127.0.0.1:${port}`,
+				runtimeToken,
+				companyId,
+				holder: () => `job.${run.jobId}.${randomBytes(32).toString("base64url")}`,
+				allowLoopback: true,
+				fetch: (async (url: string, init: RequestInit) => {
+					sent.push({ url, body: Buffer.from(init.body as Uint8Array).toString("utf8") });
+					const reply = await fetch(url, { ...init, body: sent.at(-1)?.body });
+					received.push(`${reply.status} ${await reply.clone().text()}`);
+					return reply;
+				}) as typeof fetch,
+			};
+			const opened = await openClaudeLoginForRun(client, run, AbortSignal.timeout(5000));
+			if ("refused" in opened) throw new Error("refused");
+			vi.mocked(f.authority.openClaudeLoginForRun).mockResolvedValueOnce({
+				schema: "qorpera.claude-login-for-run/v1",
+				state: "current",
+				claudeLoginId: f.login.id,
+				version: 1,
+			});
+			expect(await openClaudeLoginForRun(client, run, AbortSignal.timeout(5000), 1)).toEqual({
+				current: true,
+				claudeLoginId: f.login.id,
+				version: 1,
+			});
+			f.login.refusal = "SIGNED_OUT";
+			expect(await openClaudeLoginForRun(client, run, AbortSignal.timeout(5000))).toEqual({ refused: "SIGNED_OUT" });
+			f.login.refusal = null;
+			const files = new Map(opened.files).set(".credentials.json", Buffer.from(RENEWED_CREDENTIALS));
+			const base = f.sha();
+			await sealClaudeLoginBack(client, { binding: run, opened, files }, AbortSignal.timeout(5000));
+			const bound = `{"leaseId":"${run.leaseId}","runId":"${run.runId}","jobId":"${run.jobId}","runnerId":"${run.runnerId}","assignmentId":"${run.assignmentId}","credentialCapsuleId":"${run.credentialCapsuleId}","computeIdentityId":"${run.computeIdentityId}"}`;
+			const request = `{"schema":"qorpera.claude-login-open-request/v1","binding":${bound}`;
+			const route = `http://127.0.0.1:${port}/v1/claude-logins`;
+			expect(sent).toEqual([
+				{ url: `${route}/open?company=${companyId}`, body: `${request}}` },
+				{ url: `${route}/open?company=${companyId}`, body: `${request},"knownVersion":1}` },
+				{ url: `${route}/open?company=${companyId}`, body: `${request}}` },
+				{
+					url: `${route}/seal?company=${companyId}`,
+					body: `{"schema":"qorpera.claude-login-seal-request/v1","binding":${bound},"claudeLoginId":"${f.login.id}","baseVersion":1,"baseEnvelopeSha256":"${base}","files":{".credentials.json":"${b64(RENEWED_CREDENTIALS)}",".claude.json":"${b64(CANARY_SETTINGS)}"}}`,
+				},
+			]);
+			expect(received).toEqual([
+				`200 {"schema":"qorpera.claude-login-files-for-run/v1","state":"open","claudeLoginId":"${f.login.id}","version":1,"envelopeSha256":"${base}","files":{".credentials.json":"${b64(CANARY_CREDENTIALS)}",".claude.json":"${b64(CANARY_SETTINGS)}"}}`,
+				`200 {"schema":"qorpera.claude-login-files-for-run/v1","state":"current","claudeLoginId":"${f.login.id}","version":1}`,
+				`200 {"schema":"qorpera.claude-login-files-for-run/v1","state":"refused","reason":"SIGNED_OUT"}`,
+				`200 {"schema":"qorpera.claude-login-seal/v1","state":"sealed","claudeLoginId":"${f.login.id}","version":2,"envelopeSha256":"${f.sha()}"}`,
+			]);
+		} finally {
+			await service.close();
+		}
+	});
+
 	it("answers the database's refusal and opens nothing", async () => {
 		captureOutput();
 		for (const reason of ["SIGNED_OUT", "NOT_OPEN"]) {
@@ -266,7 +358,7 @@ describe("the vault seals back what Claude Code changed", () => {
 		for (const state of ["succeeded", "cancelled"] as const) {
 			const f = standIn();
 			const opened = await f.vault.open({ binding: binding() }, AbortSignal.timeout(5000));
-			if (opened.state !== "open") throw new Error(opened.state);
+			if (opened.state !== "open" || !("files" in opened)) throw new Error(opened.state);
 			// The model's report_work (or a cancel) moves the worker's state while Claude Code still runs.
 			f.login.workerState = state;
 			await expect(f.vault.open({ binding: binding() }, AbortSignal.timeout(5000))).rejects.toThrow(

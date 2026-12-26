@@ -70,6 +70,10 @@ const MAX_SOURCE_BYTES = 1024 * 1024;
 const WEBHOOK_SECRET =
 	/whsec(?:_|%5[Ff]|\\{1,2}u005[Ff])(?:[A-Za-z0-9+/=]|%[0-9A-Fa-f]{2}|\\{1,2}(?:\/|u[0-9A-Fa-f]{4})){10,}/g;
 const SECRET_CUTS: readonly (readonly [RegExp, string])[] = [
+	[
+		/sk(?:-|%2[Dd]|\\{1,2}u002[Dd])ant(?:-|%2[Dd]|\\{1,2}u002[Dd])(?:api|admin|oat|ort)(?:[0-9]{2,4}(?:-|%2[Dd]|\\{1,2}u002[Dd])|(?:-|%2[Dd]|\\{1,2}u002[Dd])(?=[a-z0-9_-]{0,64}[A-Z]))(?:[A-Za-z0-9_-]|%2[Dd]|%5[Ff]|\\{1,2}u00(?:2[Dd]|5[Ff])){16,}/g,
+		"sk-ant-[REDACTED]",
+	],
 	[WEBHOOK_SECRET, "whsec_[REDACTED]"],
 	[/npm(?:_|%5[Ff]|\\{1,2}u005[Ff])[A-Za-z0-9]{36,}/g, "npm_[REDACTED]"],
 	[/ghp(?:_|%5[Ff]|\\{1,2}u005[Ff])[A-Za-z0-9]{36,}/g, "ghp_[REDACTED]"],
@@ -80,7 +84,8 @@ const SECRET_CUTS: readonly (readonly [RegExp, string])[] = [
 	[/([sr]k)(?:_|%5[Ff]|\\{1,2}u005[Ff])(?:test|live)(?:_|%5[Ff]|\\{1,2}u005[Ff])[A-Za-z0-9]{24,}/g, "$1_[REDACTED]"],
 	[/re(?:_|%5[Ff]|\\{1,2}u005[Ff])[A-Za-z0-9]{6,16}(?:_|%5[Ff]|\\{1,2}u005[Ff])[A-Za-z0-9]{16,}/g, "re_[REDACTED]"],
 ];
-const SECRET_FAST_CHECK = /(?:whsec|npm|ghp|github|[sr]k|re)(?:_|%5[Ff]|\\{1,2}u005[Ff])/;
+const SECRET_FAST_CHECK =
+	/(?:whsec|npm|ghp|github|[sr]k|re)(?:_|%5[Ff]|\\{1,2}u005[Ff])|sk(?:-|%2[Dd]|\\{1,2}u002[Dd])ant(?:-|%2[Dd]|\\{1,2}u002[Dd])/;
 export function redactCloudWebhookSecrets(text: string): string {
 	if (!SECRET_FAST_CHECK.test(text)) return text;
 	let cut = text;
