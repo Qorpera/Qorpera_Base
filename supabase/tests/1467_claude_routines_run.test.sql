@@ -1062,4 +1062,152 @@ begin
 	end loop;
 end $$;
 rollback to savepoint crr_clock;
+do $$
+declare v_dana constant uuid := pg_temp.cis_dana(); v_owner uuid := pg_temp.clp_owner(); v_id uuid; v_run jsonb; v_old uuid; v_text text;
+	v_gpt uuid := public.qorpera_sponsor_binding_connection(pg_temp.cwf_gpt()); v_way text;
+begin
+	perform pg_temp.crt_conversation(v_owner, 'gpt-6.2-sol');
+	foreach v_way in array array['to Claude', 'to ChatGPT', 'last run'] loop
+		begin
+			v_id := pg_temp.crt_new(pg_temp.crt_member(case when v_way = 'to ChatGPT' then v_dana else v_owner end), 'moves',
+				'{"trigger":{"when":"every","minutes":5,"starts":null}}'::jsonb || case when v_way = 'last run' then '{"runs":1}' else '{}' end::jsonb);
+			perform pg_temp.crr_slots(v_id, '{queued}', '33: a run');
+			v_run := pg_temp.cwf_go(pg_temp.crr_of(v_id));
+			v_text := pg_temp.crt_pick(v_owner, v_id, v_way <> 'to ChatGPT', case when v_way = 'to ChatGPT' then v_gpt end);
+			perform pg_temp.crr_sweep();
+			perform pg_temp.base_assert(v_text = 'ok' and (select status = 'leased' from public.qorpera_runner_jobs
+				where id = (v_run ->> 'jobId')::uuid), '33: ' || v_way || ': at work when the login is picked, it goes on: ' || v_text);
+			v_old := pg_temp.crr_pause(v_run);
+			perform pg_temp.crr_sweep();
+			if v_way = 'last run' then
+				perform pg_temp.base_assert(pg_temp.crr_state(v_id) = 'expired' and not pg_temp.crr_left(v_old),
+					'33: the last run of a routine that is over is not thrown away');
+			else
+				perform pg_temp.base_assert(pg_temp.crr_left(v_old), '33: ' || v_way || ': at the old login''s limit it ends');
+				perform pg_temp.crr_slots(v_id, '{queued}', '33: and the next slot runs');
+				perform pg_temp.crr_now(v_id);
+				v_run := pg_temp.cwf_go(pg_temp.crr_of(v_id));
+				perform pg_temp.base_assert(pg_temp.clp_login_of((pg_temp.cwf_run(v_run)).sponsor_binding_id) is not distinct from
+					case when v_way = 'to Claude' then pg_temp.cwf_one() end, '33: on the login picked');
+			end if;
+			raise exception 'crr-undo';
+		exception when raise_exception then if sqlerrm <> 'crr-undo' then raise; end if;
+		end;
+	end loop;
+	begin
+		v_id := pg_temp.cis('minutes')::uuid;
+		perform pg_temp.crr_slots(v_id, '{queued}', '33: a run');
+		v_old := pg_temp.crr_pause(pg_temp.cwf_go(pg_temp.crr_of(v_id)));
+		perform pg_temp.crr_sweep();
+		perform pg_temp.base_assert(not pg_temp.crr_left(v_old), '33: one on the login that still pays waits for the reset');
+		raise exception 'crr-undo';
+	exception when raise_exception then if sqlerrm <> 'crr-undo' then raise; end if;
+	end;
+	begin
+		v_id := extensions.gen_random_uuid();
+		v_run := pg_temp.cis_post(v_dana, pg_temp.clp_bob(), 'Keep an eye on it');
+		perform pg_temp.crr_decide(v_run, v_id, interval '2 hours', 'Look.');
+		perform pg_temp.cwf_end(v_run);
+		perform pg_temp.crr_pair();
+		perform pg_temp.crr_now(v_id);
+		v_run := pg_temp.cwf_go(pg_temp.crr_of(v_id));
+		perform pg_temp.base_assert(pg_temp.crt_pick(v_owner, v_id, null, v_gpt) = 'ok', '33: one that chooses its own times moves too');
+		v_old := pg_temp.crr_pause(v_run);
+		perform pg_temp.base_assert(pg_temp.crr_pair() = '', '33: it waits');
+		perform pg_temp.crr_sweep();
+		perform pg_temp.base_assert(pg_temp.crr_left(v_old), '33: until its run is ended');
+		perform pg_temp.base_assert(pg_temp.crr_pair() = 'inserted', '33: and then runs');
+		raise exception 'crr-undo';
+	exception when raise_exception then if sqlerrm <> 'crr-undo' then raise; end if;
+	end;
+	v_id := (pg_temp.cis_member(v_owner, format('select public.qorpera_create_surface_automation(%L, ''Wide'', ''Check it'', ''Every day · 09:00'')',
+		pg_temp.clp_company())) ->> 'id')::uuid;
+	foreach v_way in array array['to Claude', 'to ChatGPT', 'stays'] loop
+		begin
+			if v_way <> 'to Claude' then perform pg_temp.crr_set(v_id, true); end if;
+			perform pg_temp.crr_expect(v_id, 'started');
+			v_run := pg_temp.cwf_go(pg_temp.crr_waiting(v_id));
+			if v_way <> 'stays' then
+				perform pg_temp.base_assert(pg_temp.crr_set(v_id, v_way = 'to Claude') = 'ok', '33: chosen while it runs'); end if;
+			v_old := pg_temp.crr_pause(v_run);
+			perform pg_temp.crr_sweep();
+			perform pg_temp.base_assert(pg_temp.crr_left(v_old) = (v_way <> 'stays'), '33: an automation''s run, ' || v_way);
+			perform pg_temp.crr_expect(v_id, case v_way when 'stays' then 'held' else 'started' end);
+			perform pg_temp.base_assert(v_way = 'stays' or pg_temp.clp_login_of((pg_temp.crr_waiting(v_id)).sponsor_binding_id)
+				is not distinct from case v_way when 'to Claude' then pg_temp.cwf_one() end, '33: and the next one is on the login chosen');
+			raise exception 'crr-undo';
+		exception when raise_exception then if sqlerrm <> 'crr-undo' then raise; end if;
+		end;
+	end loop;
+end $$;
+rollback to savepoint crr_clock;
+do $$
+declare v_dana constant uuid := pg_temp.cis_dana(); v_id uuid := pg_temp.cis('daily')::uuid; v_key text := 'routine:' || pg_temp.cis('daily');
+	v_file jsonb := pg_temp.crt_file(pg_temp.cis('daily')::uuid); v_way text; v_text text; v jsonb;
+begin
+	perform pg_temp.cis_refuse(pg_temp.cis('login')::uuid);
+	perform pg_temp.crr_pair();
+	foreach v_way in array array['deleted', 'concluded', 'expired'] loop
+		begin
+			if v_way = 'deleted' then
+				v_text := pg_temp.crt_commit(pg_temp.crt_member(v_dana), jsonb_build_object('op', 'delete', 'path', pg_temp.crt_path('daily')));
+			elsif v_way = 'concluded' then
+				v_text := pg_temp.crt_save(pg_temp.crt_member(v_dana), 'daily', v_file || '{"status":"concluded","conclusion":"Done."}');
+			else
+				update public.qorpera_cloud_routines set expires_at = clock_timestamp() - interval '1 minute' where id = v_id;
+				perform pg_temp.crr_pair();
+				v_text := 'saved';
+			end if;
+			perform pg_temp.base_assert(v_text = 'saved' and pg_temp.crr_state(v_id) like case v_way when 'deleted' then 'retired' else v_way end || '%'
+				and pg_temp.crr_notices(v_key) = '[]'::jsonb, '34: ' || v_way || ', it waits for nothing: ' || v_text || pg_temp.crr_state(v_id));
+			perform pg_temp.base_assert(pg_temp.crr_pair() = '', '34: nor is it looked at');
+			v_text := pg_temp.crt_save(pg_temp.crt_member(v_dana), 'daily', v_file || jsonb_build_object('title', 'Back', 'ends',
+				case when v_way = 'expired' then to_char(clock_timestamp() + interval '30 days', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') end));
+			perform pg_temp.base_assert(v_text = 'saved' and pg_temp.crr_state(v_id) = 'active', '34: brought back: ' || v_text || pg_temp.crr_state(v_id));
+			perform pg_temp.crr_pair();
+			v := pg_temp.crr_notices(v_key);
+			perform pg_temp.base_assert(jsonb_array_length(v) = 1 and v #>> '{0,claude}' = 'sign_in' and v #>> '{0,title}' = 'Back',
+				'34: ' || v_way || ' and back, it says again that it needs the sign-in: ' || v::text);
+			perform pg_temp.base_assert(pg_temp.crr_pair() = '', '34: once');
+			update public.qorpera_member_notifications set acknowledged_at = clock_timestamp() where dedupe_key = v_key and acknowledged_at is null;
+			perform pg_temp.base_assert(pg_temp.crr_pair() = '' and pg_temp.crr_notices(v_key) = '[]'::jsonb, '34: put away by its owner, not again');
+			raise exception 'crr-undo';
+		exception when raise_exception then if sqlerrm <> 'crr-undo' then raise; end if;
+		end;
+	end loop;
+end $$;
+rollback to savepoint crr_clock;
+do $$
+declare v_dana constant uuid := pg_temp.cis_dana(); v_id uuid; v_key text; v_login uuid;
+begin
+	v_id := (pg_temp.cis_member(v_dana, format('select public.qorpera_create_surface_automation(%L, ''Wide'', ''Check it'', ''Every day · 09:00'')',
+		pg_temp.clp_company())) ->> 'id')::uuid;
+	v_key := 'automation:' || v_id;
+	perform pg_temp.cis_refuse(pg_temp.cis('login')::uuid);
+	perform pg_temp.crr_expect(v_id, 'started');
+	perform pg_temp.crr_expect(v_id, 'held');
+	begin
+		perform pg_temp.cis_sign_in(v_dana, 'other@example.test');
+		perform pg_temp.crr_sweep();
+		perform pg_temp.base_assert(jsonb_array_length(pg_temp.crr_notices(v_key)) = 1, '35: its own login still needs the sign-in, whatever else is In use');
+		raise exception 'crr-undo';
+	exception when raise_exception then if sqlerrm <> 'crr-undo' then raise; end if;
+	end;
+	perform pg_temp.cis_member(v_dana, format('select public.qorpera_sign_out_claude_login(%L)', pg_temp.cis('login')));
+	perform pg_temp.crr_sweep();
+	perform pg_temp.base_assert(pg_temp.crr_notices(v_key) #>> '{0,claude}' = 'sign_in', '35: its login ended, and it has no other yet');
+	v_login := pg_temp.cis_sign_in(v_dana, 'dana@example.test');
+	begin
+		perform pg_temp.cis_refuse(v_login);
+		perform pg_temp.crr_sweep();
+		perform pg_temp.base_assert(jsonb_array_length(pg_temp.crr_notices(v_key)) = 1, '35: nor one that can pay');
+		raise exception 'crr-undo';
+	exception when raise_exception then if sqlerrm <> 'crr-undo' then raise; end if;
+	end;
+	perform pg_temp.crr_sweep();
+	perform pg_temp.base_assert(pg_temp.crr_notices(v_key) = '[]'::jsonb, '35: signed in anew, it needs none');
+	perform pg_temp.crr_expect(v_id, 'started');
+	perform pg_temp.base_assert(pg_temp.clp_login_of((pg_temp.crr_waiting(v_id)).sponsor_binding_id) = v_login, '35: and goes on there');
+end $$;
+rollback to savepoint crr_clock;
 rollback;
