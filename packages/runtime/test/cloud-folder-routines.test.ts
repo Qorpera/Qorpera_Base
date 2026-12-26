@@ -587,6 +587,9 @@ it("tells the model what a conflict, a refusal, a waiting change and a routine t
 		routine: { status: "paused", pauseReason: "needs_model_account" },
 	});
 	expect(waiting.next).toContain("no model account of the member you work for allows unattended runs yet");
+	states?.set("inbox", { status: "paused", pauseReason: "provider_refused" });
+	const refusedRuns = parse((await w.routines().change({ ...UPSERT, operationKey: "u-refused" }, w.call())).content);
+	expect(refusedRuns).toMatchObject({ routine: { status: "paused", pauseReason: "provider_refused" } });
 	// A read-back that fails never fails the saved change.
 	const x = await fixture({ folders: [ROUTINES] });
 	vi.spyOn(x.folder, "agentRoutines").mockRejectedValueOnce(new Error("index unavailable"));

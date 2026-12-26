@@ -466,7 +466,7 @@ function spreadTrigger(trigger: Record<string, unknown>, offsetMinutes: number, 
 export const CLOUD_ROUTINE_TOOL_DESCRIPTION = [
 	"Your own standing work: a routine wakes you, this agent, with its stored intent, also while no member is online. Use one whenever a responsibility or a request needs repeated attention, and tell the member what you set up. Each change passes a quick automatic review against your job; your own routines need no member's approval unless a member's own rule asks for it. A routine is not a reminder to a person and acts only within your own authority.",
 	"Actions:",
-	"- list: your routines a page at a time (cursor), or one whole by routineKey. For one paused with pauseReason needs_model_account or authorization_failed it says what it waits for and what to tell the member.",
+	"- list: your routines a page at a time (cursor), or one whole by routineKey. For one paused with pauseReason needs_model_account, authorization_failed or provider_refused it says what it waits for and what to tell the member.",
 	"- upsert: make or change the routine of routineKey. One routineKey for one standing work makes a change a new version, not a duplicate; list first when unsure.",
 	"- pause and resume: resume switches it back on, also after a member or a failing model account stopped it.",
 	"- conclude: end it with a one-sentence summary of why; it stays listed as concluded, and saving it again restarts it.",

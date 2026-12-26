@@ -42,7 +42,13 @@ const TOOL_VERSION = "folder-v2/1";
 export const CLOUD_FOLDER_ROUTINE_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 export const CLOUD_FOLDER_ROUTINE_NAME_BYTES = 64;
 const PLACEHOLDER_ID = "00000000-0000-4000-8000-000000000000";
-const PLATFORM_PAUSES = new Set(["member", "authorization_failed", "needs_model_account", "agent_archived"]);
+const PLATFORM_PAUSES = new Set([
+	"member",
+	"authorization_failed",
+	"needs_model_account",
+	"agent_archived",
+	"provider_refused",
+]);
 const UNREADABLE = "That routine's file does not read as a routine; correct it with the file tools first";
 const MISSING = "You have no routine with that routineKey: list your routines to see their keys";
 const INVALID = "This routine cannot be saved as the company's files";
@@ -261,6 +267,8 @@ function waiting(routine: CloudCompanyFolderRoutine): string | null {
 		return "It waits: no model account of the member you work for allows unattended runs yet. Tell the member it is a one-time account setting; the routine starts once it is on.";
 	if (routine.pauseReason === "authorization_failed")
 		return "It is paused because its model account stopped working: tell the member, and resume it once the account works again.";
+	if (routine.pauseReason === "provider_refused")
+		return "It is paused because ChatGPT refused its last runs, so the subscription behind its login may have ended: tell the member, and resume it once the login works again.";
 	if (routine.pauseReason === "member") return "A member stopped it: resume it only if they want it back.";
 	if (routine.pauseReason === "agent_archived")
 		return "It was paused when its agent was archived: once the agent is active again, resume it if it should still run.";

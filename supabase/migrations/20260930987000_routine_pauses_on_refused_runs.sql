@@ -2,7 +2,27 @@ alter table public.qorpera_cloud_routines
 	add column provider_refusals integer not null default 0 check (provider_refusals >= 0),
 	add column provider_refused_since timestamptz,
 	add constraint qorpera_cloud_routines_provider_refusals
-		check ((provider_refusals = 0) = (provider_refused_since is null));
+		check ((provider_refusals = 0) = (provider_refused_since is null)),
+	drop constraint qorpera_cloud_routines_pause_reason_check,
+	add constraint qorpera_cloud_routines_pause_reason_check check (pause_reason is null or pause_reason in
+		('agent', 'member', 'needs_model_account', 'authorization_failed', 'agent_archived', 'provider_refused'));
+
+create function pg_temp.rprr_replace(p_target regprocedure, p_old text, p_new text)
+returns void language plpgsql as $$
+declare v_definition text := pg_get_functiondef(p_target); v_found integer;
+begin
+	v_found := (length(v_definition) - length(replace(v_definition, p_old, ''))) / length(p_old);
+	if v_found <> 1 then raise exception '20260930987000 anchor found % time(s) in %', v_found, p_target; end if;
+	execute replace(v_definition, p_old, p_new);
+end $$;
+select pg_temp.rprr_replace(
+	'public.qorpera_company_state_routine_resumes(public.qorpera_cloud_routines,jsonb,jsonb,text)'::regprocedure,
+	$old$p_row.pause_reason in ('member', 'authorization_failed', 'needs_model_account')$old$,
+	$new$p_row.pause_reason in ('member', 'authorization_failed', 'needs_model_account', 'provider_refused')$new$);
+select pg_temp.rprr_replace('public.qorpera_set_routine_login(uuid,uuid)'::regprocedure,
+	$old$if v_status = 'paused' and v_reason = 'needs_model_account' then$old$,
+	$new$if v_status = 'paused' and v_reason in ('needs_model_account', 'provider_refused') then$new$);
+drop function pg_temp.rprr_replace(regprocedure, text, text);
 
 create function public.qorpera_run_refused_by_provider(p_run_id uuid)
 returns boolean language sql stable security definer set search_path = '' as $$
@@ -34,7 +54,9 @@ begin
 		where id = new.routine_id and provider_refusals <> 0;
 		return null;
 	end if;
-	if new.status not in ('failed', 'requires_review') or not public.qorpera_run_refused_by_provider(new.run_id) then
+	-- WHY: one refused run ends its wake twice, first as 'failed' and then as 'requires_review'.
+	if old.status <> 'materialized' or new.status not in ('failed', 'requires_review')
+		or not public.qorpera_run_refused_by_provider(new.run_id) then
 		return null;
 	end if;
 
@@ -53,7 +75,7 @@ begin
 	end if;
 
 	update public.qorpera_cloud_routines
-	set status = 'paused', pause_reason = 'needs_model_account', updated_at = v_now
+	set status = 'paused', pause_reason = 'provider_refused', updated_at = v_now
 	where id = v_routine.id;
 	-- WHY: a scheduled agent sets its routine active at every start, so it is switched off too.
 	update public.qorpera_surface_automations
@@ -82,10 +104,15 @@ create trigger qorpera_wake_routine_provider_refusal
 	for each row execute function public.qorpera_routine_provider_refusal();
 
 create function public.qorpera_routine_resume_forgets_refusals()
-returns trigger language plpgsql set search_path = '' as $$
+returns trigger language plpgsql security definer set search_path = '' as $$
 begin
 	new.provider_refusals := 0;
 	new.provider_refused_since := null;
+	if old.pause_reason = 'provider_refused' then
+		update public.qorpera_member_notifications set acknowledged_at = clock_timestamp()
+		where profile_id = new.profile_id and kind = 'routine_needs_model_account'
+			and dedupe_key = 'routine:' || new.id::text and acknowledged_at is null;
+	end if;
 	return new;
 end $$;
 revoke all on function public.qorpera_routine_resume_forgets_refusals() from public, anon, authenticated, service_role;

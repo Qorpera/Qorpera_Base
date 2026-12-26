@@ -1421,7 +1421,8 @@ writes them into the file: an authorization-failure suspension, a member's Stop,
 then still says `active`. So:
 - **A save that changes nothing is a resume.** A save by anyone but the platform whose file says `active`, with the
   same parse as the file the routine follows (which also says `active`), while the routine row is `paused` for one of
-  the platform's reasons (`member`: a member's Stop; `authorization_failed`; `needs_model_account`), ends that pause.
+  the platform's reasons (`member`: a member's Stop; `authorization_failed`; `needs_model_account`;
+  `provider_refused`), ends that pause.
   Every pause that comes from a file leaves a file saying `paused`, so a paused row behind an active file can only be
   the platform's. The test goes into `qorpera_company_state_routine_restarts`, so the save pays like a resume and the
   rules' check refuses a member without a paying login (who would otherwise turn a Stop into a wait for a login). The

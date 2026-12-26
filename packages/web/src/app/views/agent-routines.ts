@@ -143,6 +143,8 @@ function pauseWords(reason: string | undefined, agentName: string): string | nul
 			return t("Paused: it could not start with the access it had");
 		case "needs_model_account":
 			return t("Paused: no model account pays for it");
+		case "provider_refused":
+			return t("Paused: ChatGPT refused its last runs");
 		case "agent_archived":
 			return t("Paused when its agent was archived");
 		default:

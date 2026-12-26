@@ -1163,7 +1163,7 @@ Built switched off with plan logins. Show none of it while plan logins are switc
   (`{connection_id, shown_at}`), and "Not now" never brings the card back. 42501 for a connection that is not the
   caller's own active one in that company, 22023 "Not a ChatGPT plan login" for any other login.
 - `qorpera_list_cloud_routines`: each routine also has `pause_reason` (for example `needs_model_account`, a
-  routine that waits for a payer) and `runs_for_user_id` (the member its current version runs for: that
+  routine that waits for a payer, or `provider_refused`, one whose last runs the model provider refused) and `runs_for_user_id` (the member its current version runs for: that
   version's creator). When its current version is a resume (20260928369985), `resume_reason` is
   `plan_turned_on`, `resumed_by_user_id` the member who turned on work while away and `resumed_at` when; all
   three are null for any other version, so a later save clears them. No new version is a resume since the legacy
