@@ -1229,6 +1229,33 @@ Built switched off with plan logins. Show none of it while plan logins are switc
     A Claude login is never named by its connection (22023).
   - A save by anyone but the login's owner may only pause, end or remove the routine; the refusal says so.
 
+### A member's own Anthropic API key (20260930996000)
+
+Off until a release declares `claudeKeys` beside `claudeEngine`. A key is a Claude login of `kind: 'api_key'`.
+
+- `qorpera_list_claude_logins(p_profile_id)` adds `keyOpen` (the caller can save a key here) and, on each login, `kind`
+  (`plan` | `api_key`). A key also has `keyHint` (`…abcd`), `monthlyCapCents` (null: no limit), `monthSpendMicrousd`,
+  `hold: {reason: 'cap' | 'credit' | 'own_limit' | 'anthropic_cap' | 'busy', until} | null` and `trouble: 'credit' |
+  'own_limit' | null`. It has no email, usage or resets. Treat an unknown `kind` or reason as neutral.
+- `qorpera_begin_claude_key_save(p_profile_id, p_monthly_cap_cents, p_no_limit, p_use, p_replace default false)` answers
+  `{schema: 'qorpera.claude-key-ticket/v1', ticketId, capability, serviceOrigin, profileId, expiresAt}`, good for ten
+  minutes. Say a limit (100 to 10000000 cents) or `p_no_limit`, never both or neither (22023). `p_use`: new Claude work
+  uses the key from now on; false saves it without that. Replacing the key In use keeps the new one In use either way.
+  Refusals: 23505 (the caller has a key here, also one that no longer works: ask, then send `p_replace`), 55000 (not open
+  here), 42501 (not an editor). The key itself goes from the browser to `serviceOrigin` only, never to an RPC. After any
+  failed save read the list again before saying anything: the save may have gone through.
+- `qorpera_use_claude_login(p_login_id, p_costs_money default false)` and `qorpera_sign_out_claude_login(p_login_id,
+  p_next_login_id default null, p_costs_money default false, p_none default false)`. Moving new Claude work to a key from a
+  plan or from none needs `p_costs_money`, else `QRC05` (409): say that Anthropic bills for it, then ask again. `p_none`
+  signs out the login In use and leaves none In use; it counts only for a member who has or had a key. Without keys the next
+  login is chosen as before (55000).
+- A payer on the caller's own key adds `kind: 'api_key'`, `keyHint` and `holdReason` (a hold's reason or null) where it is
+  described: `claude` of the session model, Interface sessions, automations and routines, `qorpera_member_routine_payer`,
+  run recovery and a paused run. A coding session a key works for adds them at its top level, with `holdUntil`. They are
+  left out for a plan and for anyone but the owner. No new states: a held key is `used_up`, a dead one `sign_in`.
+- A key works in a conversation another login pays for only when the member chose a Claude model for coding. Say so where
+  that model is chosen.
+
 ### The company folder for members (20260928469250_folder_core_member_reads)
 
 Folder-v2 companies only (folder core C4, P27a; `deploy/first-node/RUNTIME-COMPANY-FOLDER-C4-MEMBERS.md`). Each call

@@ -17,7 +17,7 @@ declare
 	b jsonb := current_setting('qorpera_test.base_binding')::jsonb;
 	v_run public.qorpera_execution_runs;
 	v_fake constant text := 'whsec_' || repeat('T7fakeNotASecret', 2) || '0000';
-	v_text text; v_content jsonb; v_page jsonb; v_lead text; v_at integer;
+	v_text text; v_content jsonb; v_page jsonb; v_lead text; v_at integer; v_key text;
 begin
 	select * into strict v_run from public.qorpera_execution_runs where id = (b ->> 'runId')::uuid;
 
@@ -94,6 +94,23 @@ begin
 	perform pg_temp.base_assert((v_content ->> 'originalBytes')::integer = octet_length(v_text)
 		and v_content ->> 'sha256' = encode(extensions.digest(convert_to(v_text, 'utf8'), 'sha256'), 'hex')
 		and v_page ->> 'sha256' = v_content ->> 'sha256', 'the handle is the cut text''s');
+
+	v_key := 'sk-ant-' || 'api03-' || repeat('T7fake-NotASecret_', 4) || 're_T7fakeNo_tASecretT7fakeNot';
+	perform pg_temp.base_assert(public.qorpera_redact_webhook_secrets('k=' || v_key || ';') = 'k=sk-ant-[REDACTED];'
+		and public.qorpera_redact_webhook_secrets(replace(v_key, '-', '%2D')) = 'sk-ant-[REDACTED]'
+		and public.qorpera_redact_webhook_secrets('"' || replace(v_key, '-', '\\u002d') || '"') = '"sk-ant-[REDACTED]"'
+		and public.qorpera_redact_webhook_secrets('sk-ant-' || 'admin01-' || repeat('T7fake', 4)) = 'sk-ant-[REDACTED]'
+		and public.qorpera_redact_webhook_secrets('sk-ant-' || 'oat01-' || repeat('T7fake', 4)) = 'sk-ant-[REDACTED]'
+		and public.qorpera_redact_webhook_secrets('sk-ant-api03- sk-ant-api-key-goes-in-this-field') = 'sk-ant-api03- sk-ant-api-key-goes-in-this-field',
+		'an Anthropic key or token, whole, also when it holds what looks like another key');
+	perform set_config('qorpera_test.t7_text', repeat('x', 4060 - v_at) || v_key || ' ' || repeat('y', 9000), true);
+	perform pg_temp.base_assert(strpos(public.qorpera_run_continuation(v_run)::text, v_key) < 4097
+		and strpos(public.qorpera_run_continuation(v_run)::text, v_key) + length(v_key) > 4097, 'the raw key straddles 4 KiB');
+	v_text := public.qorpera_company_context_source(v_run, 'continuation', v_run.id) ->> 'text';
+	v_content := public.qorpera_describe_company_run_context(b) #> '{continuation,content}';
+	v_page := public.qorpera_company_context_excerpt(v_text, (v_content ->> 'nextOffset')::integer, 16384);
+	perform pg_temp.base_assert(strpos(v_text, 'sk-ant-[REDACTED]') > 0 and strpos(v_content ->> 'text', 'T7') = 0
+		and strpos(v_page ->> 'text', 'T7') = 0, 'and neither page holds a part of it');
 
 	-- A continuation without one is the same text as before.
 	perform set_config('qorpera_test.t7_text', 'Nothing secret here: whsec_ alone.', true);

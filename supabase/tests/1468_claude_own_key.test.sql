@@ -60,6 +60,55 @@ create function pg_temp.key_open(p_binding jsonb) returns jsonb language sql as 
 		repeat(''c'', 64), %L)', p_binding - array['provider', 'nativeHarness', 'model', 'worker', 'surfaceLease']))
 $$;
 
+create function pg_temp.cis_start(p_user uuid, p_title text) returns uuid language sql as $$
+	select (pg_temp.cis_member(p_user, format('select public.qorpera_start_surface_session(%L, %L, %L)', pg_temp.cis('shop'),
+		'Please ' || p_title, p_title)) ->> 'id')::uuid
+$$;
+create function pg_temp.cis_reply(p_user uuid, p_session uuid, p_text text) returns text language sql as $$
+	select pg_temp.cis_member_error(p_user, format('select public.qorpera_reply_surface_session(%L, %L)', p_session, p_text))
+$$;
+create function pg_temp.cis_binding(p_session uuid) returns uuid language sql as $$
+	select claude_binding_id from public.qorpera_surface_sessions where id = p_session
+$$;
+create function pg_temp.cis_automation(p_id uuid) returns public.qorpera_surface_automations language sql as $$
+	select * from public.qorpera_surface_automations where id = p_id
+$$;
+create function pg_temp.key_coding(p_user uuid, p_model text) returns void language sql as $$
+	insert into public.qorpera_member_default_models(user_id, coding_model) values (p_user, p_model)
+	on conflict (user_id) do update set coding_model = excluded.coding_model
+$$;
+create function pg_temp.key_helper(p_binding jsonb, p_name text, p_species text default 'in-house', p_harness text default null)
+returns jsonb language plpgsql as $$
+declare v_id uuid := extensions.gen_random_uuid(); v jsonb;
+begin
+	v := pg_temp.cwf_dispatch(p_binding, p_name, pg_temp.cwf_brief(v_id, p_species, p_harness));
+	return coalesce(to_jsonb(pg_temp.c4_worker(v_id)), '{}'::jsonb) || jsonb_build_object('problem', pg_temp.cwf_problem(v));
+end $$;
+create function pg_temp.key_agent_session(p_binding jsonb, p_title text) returns jsonb language plpgsql as $$
+declare v uuid; v_queued jsonb; v_worker public.qorpera_runtime_workers;
+begin
+	v := (pg_temp.cis_host(p_binding, 'qorpera_native_surface_start_session', jsonb_build_object('p_surface_id', pg_temp.cis('shop'),
+		'p_prompt', p_title, 'p_title', p_title)) ->> 'sessionId')::uuid;
+	v_queued := pg_temp.cis_enqueue(v);
+	v_worker := pg_temp.c4_worker((v_queued ->> 'workerId')::uuid);
+	return jsonb_build_object('session', v, 'status', v_queued ->> 'status', 'reason', v_queued ->> 'reason', 'harness',
+		(select harness from public.qorpera_coding_sessions where worker_id = v_worker.id), 'login', v_worker.claude_login_id,
+		'worker', v_worker.id);
+end $$;
+create function pg_temp.key_listens(p_binding jsonb, p_kind text) returns void language plpgsql as $$
+begin
+	set local session_replication_role = replica;
+	update public.qorpera_wake_occurrences set source_kind = p_kind where run_id = (p_binding ->> 'runId')::uuid;
+	set local session_replication_role = origin;
+end $$;
+create function pg_temp.key_automation(p_user uuid, p_title text) returns uuid language sql as $$
+	select (pg_temp.cis_member(p_user, format('select public.qorpera_create_surface_automation(%L, %L, ''Check it'')',
+		pg_temp.clp_company(), p_title)) ->> 'id')::uuid
+$$;
+create function pg_temp.key_use(p_user uuid, p_login uuid, p_costs boolean) returns text language sql as $$
+	select pg_temp.cis_member_error(p_user, format('select public.qorpera_use_claude_login(%L, %L)', p_login, p_costs))
+$$;
+
 insert into auth.users(id, email, raw_user_meta_data) values (pg_temp.key_kim(), 'kim@example.test', '{"full_name":"Kim","name":"Kim","display_name":"Kim"}');
 insert into public.qorpera_profile_members(profile_id, user_id, email, display_name, role)
 values (pg_temp.clp_company(), pg_temp.key_kim(), 'kim@example.test', 'Kim', 'contributor');
@@ -137,7 +186,7 @@ begin
 	v_done := pg_temp.key_complete(v, 'sealed-1');
 	perform pg_temp.base_assert(v_done = jsonb_build_object('schema', 'qorpera.claude-key-saved/v1', 'loginId', v_key, 'keyHint', '…abcd'),
 		'4: saved: ' || v_done::text);
-	perform pg_temp.base_assert(pg_temp.key_complete(v, 'sealed-1') = v_done and pg_temp.key_complete(v, 'sealed-2') ->> 'error' = '55000'
+	perform pg_temp.base_assert(pg_temp.key_complete(v, 'sealed-1') = v_done and pg_temp.key_complete(v, 'sealed-1') = v_done and pg_temp.key_complete(v, 'sealed-2') ->> 'error' = '55000'
 		and pg_temp.key_describe(v) ->> 'error' = '42501', '4: repeatable with the same key only');
 	v := pg_temp.key_card(v_kim, v_key);
 	perform pg_temp.base_assert(v @> jsonb_build_object('kind', 'api_key', 'keyHint', '…abcd', 'monthlyCapCents', 5000, 'monthSpendMicrousd', 0,
@@ -168,6 +217,13 @@ begin
 	perform pg_temp.key_spent(v_next, 7000000, '2026-01');
 	perform pg_temp.base_assert((pg_temp.key_card(v_kim, v_next) ->> 'monthSpendMicrousd')::bigint = 0, '4: another month''s spend is not this one''s');
 
+	begin
+		delete from auth.users where id = v_kim;
+		perform pg_temp.base_assert(not exists (select 1 from public.qorpera_claude_keys) and not exists (select 1 from public.qorpera_claude_logins
+			where id = v_next), '1: an account deleted while its key lives takes it along');
+		raise exception 'key-undo';
+	exception when raise_exception then if sqlerrm <> 'key-undo' then raise; end if;
+	end;
 	delete from public.qorpera_profile_members where user_id = v_kim;
 	perform pg_temp.base_assert((pg_temp.key_login(v_next)).status = 'revoked' and (pg_temp.key_login(v_next)).encrypted_envelope is null,
 		'1: who leaves their last company leaves no key behind');
@@ -202,5 +258,350 @@ begin
 	perform pg_temp.key_switch(true, false);
 	v := pg_temp.key_open(v_talk);
 	perform pg_temp.base_assert(v ->> 'error' = '42501' and public.qorpera_claude_binding_state(pg_temp.clp_company(), v_binding) ->> 'state' = 'off', '2: nor opened without the switch: ' || v::text);
+end $$;
+rollback to savepoint key_first;
+
+do $$
+declare v_owner constant uuid := pg_temp.clp_owner(); v_plan constant uuid := pg_temp.cwf_one(); v_key uuid; v_gpt jsonb; v jsonb; v_text text;
+	v_wide uuid; v_offered uuid; v_routine uuid; v_left uuid; v_binding uuid; v_failed uuid; v_session uuid; v_state text; v_kind text;
+begin
+	perform pg_temp.key_switch(true, true);
+	delete from public.qorpera_member_default_models where user_id = v_owner;
+	v_gpt := pg_temp.crt_post_gpt(v_owner, pg_temp.cwf_alice(), 'On ChatGPT');
+	v := pg_temp.key_helper(v_gpt, 'plan-helper');
+	perform pg_temp.base_assert(v ->> 'claude_login_id' = v_plan::text, '6: a plan in use does the helper''s work, as before: ' || v::text);
+	perform pg_temp.base_assert(public.qorpera_member_coding_default(pg_temp.clp_company(), v_owner) ->> 'harness' = 'claude-code',
+		'6: and is the default for coding');
+	v_wide := pg_temp.key_automation(v_owner, 'Wide');
+	perform pg_temp.cis_member(v_owner, format('select public.qorpera_set_automation_login(%L, true)', v_wide));
+	v_routine := pg_temp.crt_new(pg_temp.crt_member(v_owner), 'mine');
+	perform pg_temp.base_assert(pg_temp.crt_pick(v_owner, v_routine, true) = 'ok' and pg_temp.crt_login(v_routine) = v_plan, '5: a routine on the plan');
+	v_left := pg_temp.crt_new(pg_temp.crt_member(v_owner), 'left');
+	perform pg_temp.base_assert(pg_temp.crt_pick(v_owner, v_left, true) = 'ok', '5: and another');
+	v_binding := (pg_temp.cis_automation(v_wide)).claude_binding_id;
+	v_session := pg_temp.cis_start(v_owner, 'Mine');
+	perform pg_temp.base_assert(pg_temp.cis_binding(v_session) = v_binding, '5: an Interface session on the plan');
+	perform pg_temp.clp_pick(pg_temp.cwf_carol(), 'claude-opus-5-5');
+	v := pg_temp.cis_member(v_owner, format('select public.qorpera_start_agent_first_run(%L, %L)', pg_temp.cwf_environment(), pg_temp.cwf_carol()));
+	perform pg_temp.base_materialize();
+	select run.id into strict v_failed from public.qorpera_execution_runs as run where run.source_id = (v ->> 'turnRequestId')::uuid;
+	perform pg_temp.base_start(v_failed);
+	perform pg_temp.c4_end_job(v_failed, 'failed');
+
+	v_key := pg_temp.key_save(v_owner, 5000, false);
+	perform pg_temp.base_assert(not (pg_temp.key_login(v_key)).in_use and (pg_temp.key_login(v_plan)).in_use, '4: saved without use');
+	v_text := pg_temp.cis_member_error(v_owner, format('select public.qorpera_use_claude_login(p_login_id => %L)', v_key))
+		|| pg_temp.cis_member_error(v_owner, format('select public.qorpera_sign_out_claude_login(p_login_id => %L, p_next_login_id => %L)', v_plan, v_key));
+	perform pg_temp.base_assert(v_text = 'QRC05QRC05' and (pg_temp.key_login(v_plan)).in_use, '5: an old tab cannot move work to the key: ' || v_text);
+
+	begin
+		update public.qorpera_claude_logins set status = 'needs_sign_in', needs_sign_in_at = now() - interval '8 days', key_id = null,
+			encrypted_envelope = null, envelope_sha256 = null where id = v_plan;
+		perform pg_temp.cis_member(v_owner, format('select public.qorpera_sign_out_claude_login(%L)', login.id))
+		from public.qorpera_claude_logins as login where login.owner_user_id = v_owner and login.kind = 'plan' and login.status = 'active';
+		perform public.qorpera_end_unrenewed_claude_logins();
+		set constraints public.qorpera_claude_logins_in_use_held immediate;
+		perform pg_temp.base_assert((pg_temp.key_login(v_plan)).status = 'revoked' and not (pg_temp.key_login(v_key)).in_use,
+			'5: a plan that ends leaves the key alone');
+		perform pg_temp.base_assert(pg_temp.key_use(v_owner, v_key, false) = 'QRC05', '5: also from none, a key is taken only with the word');
+		raise exception 'key-undo';
+	exception when raise_exception then if sqlerrm <> 'key-undo' then raise; end if;
+	end;
+	set constraints public.qorpera_claude_logins_in_use_held deferred;
+	perform pg_temp.cis_member(v_owner, format('select public.qorpera_sign_out_claude_login(%L, p_none => true)', v_plan));
+	perform pg_temp.base_assert(not (pg_temp.key_login(v_key)).in_use and (pg_temp.key_login(v_plan)).status = 'revoked', '5: signed out to none');
+	perform pg_temp.base_assert(pg_temp.key_use(v_owner, v_key, true) = 'ok' and (pg_temp.key_login(v_key)).in_use, '5: the owner takes it, with the word');
+
+	v := public.qorpera_member_coding_default(pg_temp.clp_company(), v_owner);
+	perform pg_temp.base_assert(v ->> 'harness' = 'codex', '6: member_coding_default: ' || v::text);
+	perform pg_temp.base_assert(public.qorpera_coding_claude_login(pg_temp.clp_company(), v_owner) is null, '6: coding_claude_login');
+	v := public.qorpera_surface_resolve_coding_sponsor(pg_temp.clp_company(), pg_temp.cwf_environment(), v_owner, true, p_may_spend_key => true);
+	perform pg_temp.base_assert(v ->> 'harness' = 'codex' and not v ? 'claudeLoginId', '6: surface_resolve_coding_sponsor: ' || v::text);
+	v := pg_temp.key_helper(v_gpt, 'key-helper');
+	perform pg_temp.base_assert(v ->> 'id' is not null and v ->> 'harness' is null and v ->> 'claude_login_id' is null,
+		'6: claude_worker_default_login: a ChatGPT conversation''s helper stays there: ' || v::text);
+	foreach v_kind in array array['in-house', 'coding'] loop
+		v := pg_temp.key_helper(v_gpt, 'key-asked-' || v_kind, v_kind, 'claude-code');
+		perform pg_temp.base_assert(v ->> 'id' is null and v ->> 'problem' like '%own Anthropic API key, which bills them.%Coding & working%',
+			'6: claude_worker_member_problem, coding rules: an agent''s own wish is refused by the setting''s name: ' || v::text);
+	end loop;
+	v_text := pg_temp.clp_state(format('select public.qorpera_claude_worker_login(%L, %L)', pg_temp.clp_company(), v_owner));
+	perform pg_temp.base_assert(v_text = '55000', '6: claude_worker_login: ' || v_text);
+	perform pg_temp.base_assert(public.qorpera_coding_owner_problem(pg_temp.clp_company(), v_owner, 'claude-code',
+		(pg_temp.cwf_run(v_gpt)).sponsor_binding_id) is not null, '6: coding_owner_problem');
+	perform pg_temp.base_assert(public.qorpera_member_interface_payer(pg_temp.clp_company(), v_owner) is null, '6: member_interface_payer');
+	begin
+		update public.qorpera_claude_logins set status = 'needs_sign_in', needs_sign_in_at = now(), key_id = null, encrypted_envelope = null,
+			envelope_sha256 = null where id = v_key;
+		perform pg_temp.base_assert(public.qorpera_member_interface_payer(pg_temp.clp_company(), v_owner) is null,
+			'6: member_interface_payer: a dead key stops nobody who codes on ChatGPT');
+		raise exception 'key-undo';
+	exception when raise_exception then if sqlerrm <> 'key-undo' then raise; end if;
+	end;
+	perform pg_temp.base_assert(not public.qorpera_member_routine_first_payer(pg_temp.clp_company(), v_owner, null)
+		and public.qorpera_member_automation_payer(pg_temp.clp_company(), v_owner) is null, '6: member_routine_first_payer, with ChatGPT');
+	begin
+		set local session_replication_role = replica;
+		update public.qorpera_provider_connections set status = 'disabled' where provider = 'openai';
+		set local session_replication_role = origin;
+		perform pg_temp.base_assert(not public.qorpera_member_routine_first_payer(pg_temp.clp_company(), v_owner, null)
+			and public.qorpera_member_automation_payer(pg_temp.clp_company(), v_owner) is null
+			and (pg_temp.crt_payer(v_owner) ->> 'available')::boolean and not (pg_temp.crt_payer(v_owner) ->> 'first')::boolean,
+			'6: nor because nothing else can pay: it is only offered');
+		raise exception 'key-undo';
+	exception when raise_exception then if sqlerrm <> 'key-undo' then raise; end if;
+	end;
+
+	v_state := public.qorpera_claude_binding_state(pg_temp.clp_company(), v_binding) ->> 'state';
+	perform pg_temp.base_assert(v_state = 'ended', '5: the plan''s work has ended: ' || v_state);
+	perform pg_temp.base_assert(public.qorpera_surface_automation_claude_binding(pg_temp.cis_automation(v_wide)) is null
+		and (pg_temp.cis_automation(v_wide)).claude_binding_id = v_binding, '5: surface_automation_claude_binding');
+	update public.qorpera_surface_automations set next_run_at = clock_timestamp() - interval '1 minute' where id = v_wide;
+	perform pg_temp.cis_service('select public.qorpera_surface_claim_due_automations(16)');
+	perform pg_temp.base_assert((pg_temp.cis_automation(v_wide)).claude_binding_id = v_binding, '5: a due automation does not move to the key');
+	perform pg_temp.base_assert(not exists (select 1 from public.qorpera_company_state_routine_payer(pg_temp.clp_company(), v_owner, v_binding)),
+		'5: company_state_routine_payer');
+	v_text := pg_temp.crt_save(pg_temp.crt_member(v_owner), 'mine', pg_temp.crt_file(v_routine) || '{"title":"Changed"}');
+	perform pg_temp.base_assert(v_text <> 'saved' and pg_temp.crt_login(v_routine) = v_plan, '5: an edit does not move a routine to the key: ' || v_text);
+	v_text := pg_temp.cis_member_error(v_owner, format('select to_jsonb(public.qorpera_toggle_automation(%L, true))', v_wide));
+	perform pg_temp.base_assert(pg_temp.clp_state(format('select public.qorpera_claude_binding_for_owner(%L, %L, %L)', pg_temp.clp_company(),
+		v_owner, v_binding)) = 'QRC04' and pg_temp.cis_reply(v_owner, v_session, 'Go on') = 'QRC04'
+		and pg_temp.cis_binding(v_session) = v_binding, '5: claude_binding_for_owner: a reply does not move the session: ' || v_text);
+	v_text := pg_temp.cis_member_error(v_owner, format('select public.qorpera_resolve_failed_execution_run(%L, ''retry'')', v_failed));
+	perform pg_temp.base_assert(v_text = 'QRC04', '5: resolve_failed_execution_run: ' || v_text);
+	perform pg_temp.clp_pick(pg_temp.cwf_carol(), 'gpt-6.2-sol');
+	v_offered := pg_temp.key_automation(pg_temp.cis_dana(), 'Offered');
+	perform pg_temp.base_assert((pg_temp.cis_automation(v_offered)).claude_binding_id is not null, '5: Dana''s runs on her plan');
+	v := pg_temp.cis_member(pg_temp.cis_dana(), format('select public.qorpera_offer_surface_automation(%L, %L)', v_offered, v_owner));
+	perform pg_temp.cis_member(v_owner, format('select public.qorpera_answer_surface_automation_offer(%L, true)',
+		(select id from public.qorpera_surface_automation_offers where automation_id = v_offered and status = 'open')));
+	perform pg_temp.base_assert((pg_temp.cis_automation(v_offered)).owner_user_id = v_owner
+		and (pg_temp.cis_automation(v_offered)).claude_binding_id is null, '5: answer_surface_automation_offer');
+	v_text := pg_temp.crt_pick(v_owner, v_routine, true);
+	perform pg_temp.base_assert(v_text = 'ok' and pg_temp.crt_login(v_routine) = v_key, '5: the owner''s own pick does move it: ' || v_text);
+	perform pg_temp.cis_member(v_owner, format('select public.qorpera_set_automation_login(%L, true)', v_wide));
+	perform pg_temp.base_assert(public.qorpera_binding_claude_key((pg_temp.cis_automation(v_wide)).claude_binding_id) = v_key, '5: and an automation');
+	perform pg_temp.base_assert(not exists (select 1 from public.qorpera_company_state_routine_payer(pg_temp.clp_company(), v_owner, v_binding)),
+		'5: company_state_routine_payer, also once the key works here');
+	v_text := pg_temp.crt_save(pg_temp.crt_member(v_owner), 'left', pg_temp.crt_file(v_left) || '{"title":"Changed"}');
+	perform pg_temp.base_assert(v_text like 'your Claude login cannot pay%' and pg_temp.crt_login(v_left) = v_plan,
+		'5: which moves no routine left on the plan: ' || v_text);
+
+	v := pg_temp.cis_member(v_owner, format('select public.qorpera_get_routine_payer(%L)', v_routine)) -> 'claude';
+	perform pg_temp.base_assert(v @> '{"kind":"api_key","keyHint":"…abcd","holdReason":null}', '8: its owner is told: ' || v::text);
+	v := pg_temp.crt_read(pg_temp.cis_dana(), v_routine) -> 'claude';
+	perform pg_temp.base_assert(v ->> 'state' = 'ok' and not v ?| array['kind', 'keyHint', 'holdReason'], '8: a colleague is not: ' || v::text);
+	perform pg_temp.base_assert(pg_temp.crt_payer(v_owner) @> '{"kind":"api_key","keyHint":"…abcd"}'
+		and not pg_temp.crt_payer(pg_temp.cis_dana()) ? 'kind', '8: member_routine_payer, and a plan says nothing new');
+	perform pg_temp.key_switch(true, false);
+	perform pg_temp.base_assert(public.qorpera_claude_binding_state(pg_temp.clp_company(), (pg_temp.cis_automation(v_wide)).claude_binding_id) ->> 'state' = 'off'
+		and public.qorpera_surface_automation_claude_binding(pg_temp.cis_automation(v_wide)) is null, '2: without the switch its work is off, not ended');
+	v_text := pg_temp.crt_save(pg_temp.crt_member(v_owner), 'mine', pg_temp.crt_file(v_routine) || '{"title":"Changed"}');
+	perform pg_temp.base_assert(v_text like 'Claude can''t pay for routines here right now%', '2: in those words: ' || v_text);
+	perform pg_temp.base_assert(pg_temp.key_use(v_owner, v_key, true) like '42501%', '2: nor is it chosen');
+end $$;
+rollback to savepoint key_first;
+
+do $$
+declare v_owner constant uuid := pg_temp.clp_owner(); v_dana constant uuid := pg_temp.cis_dana(); v_key uuid; v_gpt jsonb; v_own jsonb; v_mate jsonb; v jsonb;
+	v_text text; v_kind text; v_session uuid; v_id uuid; v_worker public.qorpera_runtime_workers; v_binding uuid; v_row public.qorpera_surface_sessions;
+begin
+	perform pg_temp.key_switch(true, true);
+	delete from public.qorpera_member_default_models where user_id = v_owner;
+	v_key := pg_temp.key_save(v_owner, 5000, true);
+	perform pg_temp.key_coding(v_owner, 'claude-opus-5-5');
+	v_gpt := pg_temp.crt_post_gpt(v_owner, pg_temp.cwf_alice(), 'On ChatGPT');
+	v := pg_temp.key_helper(v_gpt, 'chosen-helper');
+	perform pg_temp.base_assert(v ->> 'claude_login_id' = v_key::text and v ->> 'harness' = 'claude-code',
+		'6: with Claude chosen for coding the key does the helper''s work: ' || v::text);
+	v_id := (v ->> 'id')::uuid;
+	v := pg_temp.key_helper(v_gpt, 'chosen-coding', 'coding', 'claude-code');
+	perform pg_temp.base_assert(v ->> 'claude_login_id' = v_key::text, '6: and coding: ' || v::text);
+	v := pg_temp.key_agent_session(v_gpt, 'Own agent');
+	perform pg_temp.base_assert(v ->> 'login' = v_key::text and v ->> 'harness' = 'claude-code', '6: and what the owner''s own conversation '
+		|| 'starts in an Interface: ' || v::text);
+	v_row := pg_temp.cis_session((v ->> 'session')::uuid);
+	v_own := v_gpt;
+
+	foreach v_kind in array array['company-file', 'event', 'human-task', 'code-change', 'app-unhealthy', 'data-change'] loop
+		begin
+			perform pg_temp.key_listens(v_gpt, v_kind);
+			perform pg_temp.base_assert(not public.qorpera_run_may_spend_claude_key((v_gpt ->> 'runId')::uuid), '6: a listener: ' || v_kind);
+			v_text := public.qorpera_claude_worker_member_problem(pg_temp.clp_company(), (v_gpt ->> 'runId')::uuid);
+			perform pg_temp.base_assert(v_text like '%started by a file, an event or another change%', '6: its helper is not the key''s: ' || v_text);
+			perform pg_temp.base_assert(not public.qorpera_surface_may_spend_claude_key(v_row, v_owner),
+				'6: nor is its Interface work: ' || v_kind);
+			raise exception 'key-undo';
+		exception when raise_exception then if sqlerrm <> 'key-undo' then raise; end if;
+		end;
+	end loop;
+	begin
+		perform pg_temp.cwf_end(v_gpt);
+		v_mate := pg_temp.crt_post_gpt(v_owner, pg_temp.clp_bob(), 'A file changed');
+		perform public.qorpera_folder_send_coworker_message(v_mate, pg_temp.cwf_carol(), 'key-note', 'Please look at the file.', true);
+		v := pg_temp.cwf_go(pg_temp.clp_newest(pg_temp.cwf_carol()));
+		perform public.qorpera_folder_send_coworker_message(v, pg_temp.cwf_alice(), 'key-note', 'Please have it done.', true);
+		v_gpt := pg_temp.cwf_go(pg_temp.clp_newest(pg_temp.cwf_alice()));
+		perform pg_temp.key_listens(v_mate, 'code-change');
+		v := pg_temp.key_helper(v_gpt, 'listener-helper');
+		perform pg_temp.base_assert(v ->> 'id' is not null and v ->> 'claude_login_id' is null, '6: a listener''s helper stays on ChatGPT: ' || v::text);
+		v := pg_temp.key_helper(v_gpt, 'listener-coding', 'coding', 'claude-code');
+		perform pg_temp.base_assert(v ->> 'id' is null and v ->> 'problem' like '%started by a file, an event%', '6: its coding: ' || v::text);
+		v := pg_temp.key_helper(v_gpt, 'listener-codex', 'coding', 'codex');
+		perform pg_temp.base_assert(v ->> 'id' is not null and v ->> 'claude_login_id' is null, '6: goes to Codex: ' || v::text);
+		v := pg_temp.key_agent_session(v_gpt, 'By listener');
+		perform pg_temp.base_assert(v ->> 'status' = 'enqueued' and v ->> 'login' is null and v ->> 'harness' = 'codex',
+			'6: so does the Interface session it starts: ' || v::text);
+		raise exception 'key-undo';
+	exception when raise_exception then if sqlerrm <> 'key-undo' then raise; end if;
+	end;
+
+	v_gpt := v_own;
+	v_mate := pg_temp.crt_post_company(pg_temp.cwf_member(), pg_temp.clp_bob(), 'A teammate asks');
+	v := pg_temp.key_agent_session(v_mate, 'A teammate''s');
+	perform pg_temp.base_assert(v ->> 'status' = 'enqueued' and v ->> 'login' is null and v ->> 'harness' = 'codex'
+		and (pg_temp.c4_worker((v ->> 'worker')::uuid)).owner_user_id = v_owner,
+		'6: an Interface session a teammate''s agent starts falls to the company''s owner, never to their key: ' || v::text);
+	perform pg_temp.base_assert(public.qorpera_claude_worker_default_login(pg_temp.clp_company(), pg_temp.clp_bob(),
+		(v_mate ->> 'runId')::uuid, pg_temp.cwf_member()) is null and public.qorpera_claude_worker_default_login(pg_temp.clp_company(),
+		pg_temp.clp_bob(), (v_mate ->> 'runId')::uuid, v_owner) is null, '6: nor does a teammate''s helper');
+	v_session := v_row.id;
+	perform pg_temp.cis_service(format('select public.qorpera_native_surface_steer_session(%L, %L, ''Also this'', p_run_id => %L)',
+		pg_temp.clp_company(), v_session, v_mate ->> 'runId'));
+	v_row := pg_temp.cis_session(v_session);
+	perform pg_temp.base_assert(v_row.steered_by_run_id = (v_mate ->> 'runId')::uuid
+		and not public.qorpera_surface_may_spend_claude_key(v_row, v_owner), '6: a turn a teammate''s agent asks for is not the owner''s');
+	perform pg_temp.cis_service(format('select public.qorpera_native_surface_steer_session(%L, %L, ''And this'', p_run_id => %L)',
+		pg_temp.clp_company(), v_session, v_gpt ->> 'runId'));
+	perform pg_temp.base_assert(public.qorpera_surface_may_spend_claude_key(pg_temp.cis_session(v_session), v_owner), '6: one of their own is');
+	v_text := pg_temp.cis_reply(v_owner, v_session, 'In person');
+	perform pg_temp.base_assert(v_text = 'ok' and public.qorpera_surface_may_spend_claude_key(pg_temp.cis_session(v_session), v_owner)
+		and not public.qorpera_surface_may_spend_claude_key(pg_temp.cis_session(v_session), v_dana), '6: a reply in person is: ' || v_text);
+	v_id := pg_temp.cis_start(v_owner, 'In person');
+	perform pg_temp.base_assert(public.qorpera_binding_claude_key(pg_temp.cis_binding(v_id)) = v_key,
+		'6: and a session they start themselves');
+
+	v := pg_temp.key_helper(v_gpt, 'dead-helper', 'in-house', 'claude-code');
+	perform pg_temp.base_assert(v ->> 'claude_login_id' = v_key::text, '6: asked for by name: ' || v::text);
+	update public.qorpera_claude_logins set status = 'needs_sign_in', needs_sign_in_at = now(), key_id = null, encrypted_envelope = null,
+		envelope_sha256 = null where id = v_key;
+	v := pg_temp.key_helper(v_gpt, 'dead-helper-2', 'in-house', 'claude-code');
+	perform pg_temp.base_assert(v ->> 'problem' like '%own Anthropic API key no longer works%', '6: a dead key is named: ' || v::text);
+	v_session := pg_temp.cis_sign_in(v_owner, 'fresh@example.test');
+	perform pg_temp.base_assert(not (pg_temp.key_login(v_session)).in_use and (pg_temp.key_login(v_key)).in_use
+		and (pg_temp.key_login(v_key)).status = 'needs_sign_in', '5: a new plan sign-in ends or replaces no key');
+end $$;
+rollback to savepoint key_first;
+
+do $$
+declare v_owner constant uuid := pg_temp.clp_owner(); v_key uuid; v_gpt jsonb; v jsonb; v_id uuid; v_run jsonb; v_other uuid; v_step text;
+begin
+	perform pg_temp.key_switch(true, true);
+	v_key := pg_temp.key_save(v_owner, 5000, true);
+	perform pg_temp.key_coding(v_owner, 'claude-opus-5-5');
+	v_gpt := pg_temp.crt_post_gpt(v_owner, pg_temp.cwf_alice(), 'On ChatGPT');
+	v := pg_temp.key_helper(v_gpt, 'held-helper');
+	v_id := (v ->> 'id')::uuid;
+	perform pg_temp.c4_drain();
+	v_run := pg_temp.cwf_go(pg_temp.cwf_worker_wake(v_id));
+	v := public.qorpera_claude_worker_fall_back(v_run, 'limit', '[]');
+	perform pg_temp.base_assert(v ->> 'state' = 'kept' and (pg_temp.c4_worker(v_id)).claude_login_id = v_key,
+		'6: a helper on a key never falls back to ChatGPT: ' || v::text);
+	v := pg_temp.key_open(v_run);
+	perform pg_temp.base_assert(v ->> 'claudeLoginId' = v_key::text and v ->> 'kind' = 'api_key', '3: it opens the key: '
+		|| (v - 'encryptedEnvelopeBase64')::text);
+	v := pg_temp.cis_broker(format('select public.qorpera_open_claude_login_for_seal_back(''12680000-0000-4000-8000-000000000040'',
+		repeat(''c'', 64), %L)', v_run - array['provider', 'nativeHarness', 'model']));
+	perform pg_temp.base_assert(v ->> 'error' = '42501', '7: nothing is sealed back: ' || v::text);
+	v := pg_temp.cis_broker(format('select public.qorpera_seal_claude_login_back(''12680000-0000-4000-8000-000000000040'', repeat(''c'', 64),
+		%L, %L, 1, %L, ''vault-root-1'', encode(''x''::bytea, ''base64''), encode(sha256(''x''::bytea), ''hex''))',
+		v_run - array['provider', 'nativeHarness', 'model'], v_key, (pg_temp.key_login(v_key)).envelope_sha256));
+	perform pg_temp.base_assert(v ->> 'error' = '42501' and (pg_temp.key_login(v_key)).version = 1, '7: in no way: ' || v::text);
+	v := pg_temp.cis_broker(format('select public.qorpera_take_claude_login_renewal(''12680000-0000-4000-8000-000000000050'',
+		repeat(''a'', 64), %L, ''open'')', v_key));
+	perform pg_temp.base_assert(v -> 'renewal' = 'null'::jsonb and not (v ->> 'busy')::boolean, '7: a key is not renewed: ' || v::text);
+	update public.qorpera_claude_logins set checked_at = clock_timestamp() where id <> v_key;
+	v := pg_temp.cis_broker('select public.qorpera_take_idle_claude_login_renewal(''12680000-0000-4000-8000-000000000050'', repeat(''a'', 64))');
+	perform pg_temp.base_assert(v -> 'renewal' = 'null'::jsonb, '7: nor looked at when idle: ' || v::text);
+	perform pg_temp.base_assert(pg_temp.cis_member_error(v_owner, format('select public.qorpera_begin_claude_login_read(%L, %L, %L, %L, true, null)',
+		pg_temp.clp_company(), v_key, extensions.gen_random_uuid(), repeat('0', 64))) like '55000%', '7: nor read');
+	perform pg_temp.base_assert((pg_temp.key_list(v_owner) ->> 'readable')::boolean, '7: a plan beside it still is');
+	perform pg_temp.cis_member(v_owner, format('select public.qorpera_sign_out_claude_login(%L)', login.id))
+	from public.qorpera_claude_logins as login where login.owner_user_id = v_owner and login.kind = 'plan' and login.status = 'active';
+	perform pg_temp.base_assert(not (pg_temp.key_list(v_owner) ->> 'readable')::boolean, '7: a key alone is not');
+
+	foreach v_step in array array['left', 'viewer'] loop
+		begin
+			if v_step = 'left' then
+				set local session_replication_role = replica;
+				delete from public.qorpera_profile_members where user_id = v_owner and profile_id = pg_temp.clp_company();
+				set local session_replication_role = origin;
+			else
+				set local session_replication_role = replica;
+				update public.qorpera_profile_members set role = 'viewer' where user_id = v_owner and profile_id = pg_temp.clp_company();
+				set local session_replication_role = origin;
+			end if;
+			perform pg_temp.base_assert(public.qorpera_claude_login_run_refusal(pg_temp.key_login(v_key), pg_temp.clp_company()) = 'NOT_OPEN',
+				'3: who has ' || v_step || ' opens no key, also for a run someone else pays');
+			raise exception 'key-undo';
+		exception when raise_exception then if sqlerrm <> 'key-undo' then raise; end if;
+		end;
+	end loop;
+end $$;
+rollback to savepoint key_first;
+
+do $$
+declare v_owner constant uuid := pg_temp.clp_owner(); v_dana constant uuid := pg_temp.cis_dana(); v_key uuid; v jsonb; v_talk jsonb; v_wide uuid;
+	v_gpt jsonb; v_text text; v_plain jsonb;
+begin
+	perform pg_temp.key_switch(true, true);
+	v_text := pg_temp.cis_member_error(v_dana, format('select public.qorpera_sign_out_claude_login(%L, p_none => true)', pg_temp.cis('login')));
+	perform pg_temp.base_assert(v_text = 'ok', '5: a last plan is signed out as before: ' || v_text);
+	perform pg_temp.cis_sign_in(v_dana, 'dana@example.test');
+	v_plain := to_jsonb(pg_temp.cis_sign_in(v_dana, 'dana-2@example.test'));
+	select to_jsonb(login.id) into v from public.qorpera_claude_logins as login where login.owner_user_id = v_dana and login.in_use;
+	v_text := pg_temp.cis_member_error(v_dana, format('select public.qorpera_sign_out_claude_login(%L, p_none => true)', v #>> '{}'));
+	perform pg_temp.base_assert(v_text like '55000 This Claude login is in use.%', '5: with plans only, the next is still chosen: ' || v_text);
+
+	v_key := pg_temp.key_save(v_owner, 5000, true);
+	perform pg_temp.cis_sign_in(v_owner, null);
+	perform pg_temp.base_assert((pg_temp.key_login(v_key)).status = 'active' and (pg_temp.key_login(v_key)).in_use,
+		'5: a plan sign-in with no email to read ends no key');
+	perform pg_temp.cis_default(v_owner, 'claude-opus-5-5', 'claude-opus-5-5');
+	v_talk := pg_temp.cis_post(v_owner, pg_temp.clp_bob(), 'On my key');
+	perform pg_temp.base_assert(public.qorpera_binding_claude_key((pg_temp.cwf_run(v_talk)).sponsor_binding_id) = v_key, '6: a conversation on Claude is on the key');
+	v := pg_temp.cwf_menu(pg_temp.clp_bob()) -> 'claude';
+	perform pg_temp.base_assert(v @> '{"state":"ready","kind":"api_key","keyHint":"…abcd","holdReason":null}', '8: session model: ' || v::text);
+	v := pg_temp.cwf_menu(pg_temp.clp_bob(), v_dana) -> 'claude';
+	perform pg_temp.base_assert(not v ?| array['kind', 'keyHint', 'holdReason'], '8: not on a plan: ' || v::text);
+	perform pg_temp.cwf_end(v_talk);
+	v_gpt := pg_temp.crt_post_gpt(v_owner, pg_temp.cwf_alice(), 'On ChatGPT');
+	v := pg_temp.key_helper(v_gpt, 'told-coding', 'coding', 'claude-code');
+	perform pg_temp.base_claims('authenticated', v_owner);
+	select public.qorpera_coding_session_view(session, worker) into v_talk from public.qorpera_coding_sessions as session
+	join public.qorpera_runtime_workers as worker on worker.id = session.worker_id where worker.id = (v ->> 'id')::uuid;
+	perform pg_temp.base_assert(v_talk @> '{"loginState":"ready","kind":"api_key","keyHint":"…abcd","holdReason":null,"holdUntil":null}',
+		'8: coding session: ' || v_talk::text);
+	perform pg_temp.base_claims('authenticated', v_dana);
+	select public.qorpera_coding_session_view(session, worker) into v_talk from public.qorpera_coding_sessions as session
+	join public.qorpera_runtime_workers as worker on worker.id = session.worker_id where worker.id = (v ->> 'id')::uuid;
+	perform pg_temp.base_assert(not v_talk ?| array['kind', 'keyHint', 'holdReason', 'holdUntil'], '8: nothing of it for a colleague');
+	perform pg_temp.base_claims('service_role');
+
+	v_wide := pg_temp.key_automation(v_owner, 'Wide');
+	perform pg_temp.base_assert(public.qorpera_binding_claude_key((pg_temp.cis_automation(v_wide)).claude_binding_id) = v_key,
+		'6: with Claude chosen for conversations a new automation is on the key');
+	perform pg_temp.key_switch(true, false);
+	update public.qorpera_surface_automations set next_run_at = clock_timestamp() - interval '1 minute' where id = v_wide;
+	perform pg_temp.cis_service('select public.qorpera_surface_claim_due_automations(16)');
+	perform public.qorpera_close_claude_notices();
+	select to_jsonb(notice) into v from public.qorpera_member_notifications as notice where notice.user_id = v_owner
+		and notice.subject ->> 'automationId' = v_wide::text order by notice.created_at desc limit 1;
+	perform pg_temp.base_assert(v #>> '{subject,claude}' = 'off' and v -> 'acknowledged_at' = 'null'::jsonb,
+		'2: its owner is told that it is off, and the notice stands while it is: ' || coalesce(v::text, 'none'));
+	perform pg_temp.key_switch(true, true);
+	perform public.qorpera_close_claude_notices();
+	perform pg_temp.base_assert((select acknowledged_at is not null from public.qorpera_member_notifications where id = (v ->> 'id')::uuid),
+		'2: until the switch is on again');
 end $$;
 rollback;
