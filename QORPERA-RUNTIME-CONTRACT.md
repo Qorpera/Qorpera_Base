@@ -2686,7 +2686,8 @@ them"). Migration `20260930992000`. Off until a release declares `claudeEngine`.
    press counts as in person: a member who combines, approves or retries pays by
    their own rule. An automatic repair never mixes payers: it does not start,
    and the session says so. One that replaces another keeps its payer. A repair
-   that waits for a login that cannot pay gives way to another member's press.
+   that waits for a login that cannot pay gives way to the press of another
+   member who can pay.
 5. **Automations aimed at an Interface** store the payer too. Only the owner
    changes them or switches them on. Anyone may pause them. A new owner's own
    rule decides anew, and one without an owner does not run. One that is still
