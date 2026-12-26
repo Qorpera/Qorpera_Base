@@ -16,6 +16,7 @@ import {
 	isSurfacesDisabledError,
 	type SetSurfaceAppRuntimeConfigInput,
 	type StartSurfaceSessionOptions,
+	surfaceClaude,
 } from "@qorpera/cloud-client/surfaces";
 import {
 	type CompanyCodeRepositorySummary,
@@ -55,7 +56,7 @@ import { phrase, t } from "../ui/preferences.ts";
 import { type SurfaceFigureId, surfaceFigureIcon } from "../ui/surface-figure.ts";
 import { deepEqual } from "./deep-equal.ts";
 import { Store } from "./state.ts";
-import { automationClosedByClaude, claudeCannotStart, closedByClaude } from "./surface-claude.ts";
+import { automationClosedByClaude, chatGptCannotStart, claudeCannotStart, closedByClaude } from "./surface-claude.ts";
 import {
 	isAppWorkbenchSurface,
 	isDirectApplySurface,
@@ -157,6 +158,7 @@ export type SurfacesClient = Pick<
 			| "deleteAutomation"
 			| "offerAutomation"
 			| "answerAutomationOffer"
+			| "setAutomationLogin"
 			| "setSurfaceFigure"
 			| "surfaceSessionImages"
 			| "noteSurfaceSession"
@@ -2041,6 +2043,7 @@ export interface SurfacesStoreOptions {
 		signal: AbortSignal,
 	) => Promise<void>;
 	readonly deleteLegacyRoutine?: (routineId: string, clientRoutineId: string, signal: AbortSignal) => Promise<void>;
+	readonly canRunAutomationOn?: (claude: boolean, signal: AbortSignal) => Promise<boolean>;
 }
 
 interface LocalSandboxCacheEntry {
@@ -7832,6 +7835,33 @@ export class SurfacesStore {
 
 	async answerAutomationOffer(automationId: string, offerId: string, yes: boolean): Promise<boolean> {
 		return this.#ownAutomation(automationId, (client) => client.answerAutomationOffer?.(offerId, yes));
+	}
+
+	async otherAutomationLogin(automation: SurfaceAutomationSummary): Promise<"claude" | "chatgpt" | undefined> {
+		const { canRunAutomationOn, client, userId } = this.#options;
+		if (
+			!canRunAutomationOn ||
+			!client?.setAutomationLogin ||
+			this.isLocalInteractive ||
+			!automation.ownable ||
+			automation.targetSurfaceSlug ||
+			!userId ||
+			automation.ownerUserId !== userId
+		)
+			return undefined;
+		const claude = surfaceClaude(automation) === undefined;
+		const able = await canRunAutomationOn(claude, this.#visitAbort.signal).catch(() => false);
+		return able ? (claude ? "claude" : "chatgpt") : undefined;
+	}
+
+	async setAutomationLogin(automationId: string, login: "claude" | "chatgpt"): Promise<boolean> {
+		return this.#ownAutomation(automationId, (client) =>
+			client.setAutomationLogin?.(automationId, login === "claude").catch((error: unknown) => {
+				throw login === "chatgpt" && error instanceof CloudSurfacesError && error.code === "22023"
+					? new Error(chatGptCannotStart())
+					: error;
+			}),
+		);
 	}
 
 	async #ownAutomation(
