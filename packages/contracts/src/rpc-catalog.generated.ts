@@ -11,7 +11,7 @@ export interface RpcCatalogEntry {
 export const RPC_CATALOG_META = {
 	migrationCount: 1006,
 	lastMigration: "20260930987000_routine_pauses_on_refused_runs.sql",
-	migrationsSha256: "373bb2fbab85733f0d174accd43d6a1c9502702f7e335a66fd04b57f6f3ea2a8",
+	migrationsSha256: "6a5c9ce172a204869c22d501162139c96dccffebf1528b3c3bc3406ed81d00fa",
 	rpcCount: 3171,
 } as const;
 
@@ -2525,7 +2525,7 @@ export const RPC_CATALOG = {
 	qorpera_routine_occurrence_recorded: { overloads: [{ r: [], o: [] }], roles: ["service_role"] },
 	qorpera_routine_pending_follows_routine: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_routine_provider_refusal: { overloads: [{ r: [], o: [] }], roles: [] },
-	qorpera_routine_resume_forgets_refusals: { overloads: [{ r: [], o: [] }], roles: [] },
+	qorpera_routine_refusal_pause_ended: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_routine_resume_restarts_schedule: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_routine_schedule_timing: { overloads: [{ r: ["p_trigger"], o: [] }], roles: [] },
 	qorpera_routine_stop_unseen: { overloads: [{ r: ["p_routine_id"], o: [] }], roles: [] },

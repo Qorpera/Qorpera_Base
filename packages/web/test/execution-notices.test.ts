@@ -302,10 +302,10 @@ describe("company notices", () => {
 			},
 		});
 		const waits = setup([routine(false, 77)]);
-		await waits.view.refresh();
+		await settle();
 		expect(waits.view.el.hidden).toBe(true);
 		const refused = setup([routine(true, 78)]);
-		await refused.view.refresh();
+		await settle();
 		expect(refused.view.el.textContent).toContain("Morning brief is paused because ChatGPT refused its last runs.");
 	});
 

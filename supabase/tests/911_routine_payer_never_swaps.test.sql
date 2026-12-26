@@ -146,6 +146,11 @@ begin
 	p := pg_temp.p911_payer(e);
 	perform pg_temp.p911_assert((p ->> 'canPay')::boolean and p ->> 'changeReason' = 'pick'
 		and (p ->> 'since')::timestamptz = c.changed_at, 'the read says since when: ' || p::text);
+	perform pg_temp.fx(format('update public.qorpera_cloud_routines set status = %L, pause_reason = %L where id = %L',
+		'paused', 'provider_refused', e));
+	perform pg_temp.p911_assert(pg_temp.p911_pick('1', e, '70800000-0000-4000-8000-0000000000c1')
+		= '70800000-0000-4000-8000-0000000000c1' and (pg_temp.rt(e)).status = 'active'
+		and (pg_temp.rt(e)).pause_reason is null, 'a pick ends a pause for refused runs');
 end $$;
 
 -- 4. Who may pick what: the member never the owner's login nor, as a contributor, a company account.

@@ -1,6 +1,9 @@
+set local lock_timeout = '3s';
+
 alter table public.qorpera_cloud_routines
 	add column provider_refusals integer not null default 0 check (provider_refusals >= 0),
 	add column provider_refused_since timestamptz,
+	add column provider_refused_connection_id uuid,
 	add constraint qorpera_cloud_routines_provider_refusals
 		check ((provider_refusals = 0) = (provider_refused_since is null)),
 	drop constraint qorpera_cloud_routines_pause_reason_check,
@@ -46,11 +49,13 @@ declare
 	v_auto uuid;
 	v_owner uuid;
 	v_title text;
+	v_connection uuid;
 	v_now timestamptz := clock_timestamp();
 begin
 	if new.wake_kind <> 'routine' or new.routine_id is null or new.status = old.status then return null; end if;
 	if new.status = 'completed' then
-		update public.qorpera_cloud_routines set provider_refusals = 0, provider_refused_since = null
+		update public.qorpera_cloud_routines set provider_refusals = 0, provider_refused_since = null,
+			provider_refused_connection_id = null
 		where id = new.routine_id and provider_refusals <> 0;
 		return null;
 	end if;
@@ -64,8 +69,16 @@ begin
 	select id into v_auto from public.qorpera_surface_automations
 	where routine_id = new.routine_id and enabled for update;
 
+	select connection.id, connection.owner_user_id into v_connection, v_owner
+	from public.qorpera_execution_sponsor_versions sponsor
+	join public.qorpera_provider_connections connection on connection.id = sponsor.provider_connection_id
+	where sponsor.binding_id = new.sponsor_binding_id and sponsor.version = new.sponsor_version;
 	update public.qorpera_cloud_routines
-	set provider_refusals = provider_refusals + 1, provider_refused_since = coalesce(provider_refused_since, v_now)
+	set provider_refusals = case when provider_refused_connection_id is distinct from v_connection then 1
+			else provider_refusals + 1 end,
+		provider_refused_since = case when provider_refused_connection_id is distinct from v_connection then v_now
+			else coalesce(provider_refused_since, v_now) end,
+		provider_refused_connection_id = v_connection
 	where id = new.routine_id
 	returning * into v_routine;
 	-- WHY: the day keeps a burst apart from a lasting refusal, since work that waited through an outage starts all at once.
@@ -82,10 +95,6 @@ begin
 	set enabled = false, status = 'needs_attention', next_run_at = null, updated_at = v_now
 	where id = v_auto;
 
-	select connection.owner_user_id into v_owner
-	from public.qorpera_execution_sponsor_versions sponsor
-	join public.qorpera_provider_connections connection on connection.id = sponsor.provider_connection_id
-	where sponsor.binding_id = new.sponsor_binding_id and sponsor.version = new.sponsor_version;
 	v_owner := coalesce(v_owner, new.requested_by_user_id);
 	select version.title into v_title from public.qorpera_cloud_routine_versions version
 	where version.routine_id = v_routine.id and version.version = v_routine.current_version;
@@ -103,11 +112,14 @@ create trigger qorpera_wake_routine_provider_refusal
 	after update of status on public.qorpera_wake_occurrences
 	for each row execute function public.qorpera_routine_provider_refusal();
 
-create function public.qorpera_routine_resume_forgets_refusals()
+create function public.qorpera_routine_refusal_pause_ended()
 returns trigger language plpgsql security definer set search_path = '' as $$
 begin
-	new.provider_refusals := 0;
-	new.provider_refused_since := null;
+	if new.status = 'active' then
+		new.provider_refusals := 0;
+		new.provider_refused_since := null;
+		new.provider_refused_connection_id := null;
+	end if;
 	if old.pause_reason = 'provider_refused' then
 		update public.qorpera_member_notifications set acknowledged_at = clock_timestamp()
 		where profile_id = new.profile_id and kind = 'routine_needs_model_account'
@@ -115,8 +127,8 @@ begin
 	end if;
 	return new;
 end $$;
-revoke all on function public.qorpera_routine_resume_forgets_refusals() from public, anon, authenticated, service_role;
-create trigger qorpera_cloud_routine_resume_forgets_refusals
-	before update of status on public.qorpera_cloud_routines
-	for each row when (old.status = 'paused' and new.status = 'active')
-	execute function public.qorpera_routine_resume_forgets_refusals();
+revoke all on function public.qorpera_routine_refusal_pause_ended() from public, anon, authenticated, service_role;
+create trigger qorpera_cloud_routine_refusal_pause_ended
+	before update of status, pause_reason on public.qorpera_cloud_routines
+	for each row when (old.status = 'paused' and (new.status <> 'paused' or new.pause_reason is distinct from old.pause_reason))
+	execute function public.qorpera_routine_refusal_pause_ended();

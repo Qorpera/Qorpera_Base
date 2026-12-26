@@ -65,13 +65,16 @@ begin
 	update public.qorpera_wake_occurrences set status = 'materialized', run_id = v_run_id where id = v_wake.id;
 	set local session_replication_role = origin;
 	update public.qorpera_runner_jobs
-	set status = case when p_status = 'completed' then 'completed' else 'failed' end, last_error = p_error,
-		result = case when p_status = 'completed' then '{}'::jsonb end, finished_at = clock_timestamp(),
+	set status = case when p_status = 'requires_review' then 'failed' else p_status end, last_error = p_error,
+		result = case when p_status = 'completed' then '{}'::jsonb end,
+		finished_at = case when p_status <> 'cancelled' then clock_timestamp() end,
+		cancelled_at = case when p_status = 'cancelled' then clock_timestamp() end,
+		cancelled_by_user_id = case when p_status = 'cancelled' then created_by_user_id end,
 		runner_id = null, client_lease_id = null, lease_token_sha256 = null, lease_expires_at = null
 	where id = v_job_id;
-	perform pg_temp.rprr_assert((select status = case when p_status = 'completed' then 'completed' else 'failed' end
+	perform pg_temp.rprr_assert((select status = case when p_status = 'requires_review' then 'failed' else p_status end
 		from public.qorpera_wake_occurrences where id = v_wake.id), 'the end of the job ends its wake');
-	if p_status <> 'completed' then
+	if p_status = 'requires_review' then
 		update public.qorpera_wake_occurrences
 		set status = p_status, blocked_reason = 'Native execution outcome requires review', finished_at = clock_timestamp()
 		where run_id = v_run_id and status = 'failed';
@@ -119,6 +122,20 @@ begin
 	perform pg_temp.rprr_assert(v_row.provider_refusals = 0, 'limits, outages and other failures do not count');
 
 	perform pg_temp.rprr_run(v_auto, 'requires_review', c_refused);
+	perform pg_temp.rprr_run(v_auto, 'cancelled', c_refused);
+	select * into strict v_row from public.qorpera_cloud_routines where id = v_routine;
+	perform pg_temp.rprr_assert(v_row.provider_refusals = 1, 'a cancelled run neither counts nor forgets');
+	update public.qorpera_cloud_routines set provider_refusals = 2,
+		provider_refused_since = clock_timestamp() - interval '2 days',
+		provider_refused_connection_id = extensions.gen_random_uuid()
+	where id = v_routine;
+	perform pg_temp.rprr_run(v_auto, 'requires_review', c_refused);
+	select * into strict v_row from public.qorpera_cloud_routines where id = v_routine;
+	perform pg_temp.rprr_assert(v_row.status = 'active' and v_row.provider_refusals = 1
+		and v_row.provider_refused_since > clock_timestamp() - interval '1 hour', 'another login starts its own count');
+	perform pg_temp.rprr_run(v_auto, 'completed', null);
+
+	perform pg_temp.rprr_run(v_auto, 'requires_review', c_refused);
 	perform pg_temp.rprr_run(v_auto, 'requires_review', c_refused);
 	update public.qorpera_cloud_routines set provider_refused_since = clock_timestamp() - interval '25 hours'
 	where id = v_routine;
@@ -136,13 +153,16 @@ begin
 
 	perform set_config('request.jwt.claims', jsonb_build_object('role', 'authenticated', 'sub', v_anna)::text, true);
 	set local role authenticated;
+	perform public.qorpera_toggle_automation(v_auto, false);
+	reset role;
+	perform pg_temp.rprr_assert((select acknowledged_at is not null from public.qorpera_member_notifications
+		where id = v_notice.id), 'a member who switches the agent off closes the notice');
+	set local role authenticated;
 	perform public.qorpera_toggle_automation(v_auto, true);
 	reset role;
 	select * into strict v_row from public.qorpera_cloud_routines where id = v_routine;
 	perform pg_temp.rprr_assert(v_row.status = 'active' and v_row.provider_refusals = 0
 		and v_row.provider_refused_since is null, 'a resumed routine starts from zero');
-	perform pg_temp.rprr_assert((select acknowledged_at is not null from public.qorpera_member_notifications
-		where id = v_notice.id), 'a resume closes the notice');
 end $$;
 
 rollback;
