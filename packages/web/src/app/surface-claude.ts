@@ -19,11 +19,22 @@ const NEW_SIGN_IN = phrase(
 	"The Claude login that pays for this session needs a new sign-in. The work goes on by itself after that.",
 );
 
+const TRIES_AGAIN = phrase(
+	"Claude did not accept the login that pays for this session. The work tries again by itself in a few minutes.",
+);
+
 const APPROVER_CANNOT_PAY = phrase(
 	"These changes overlap, and the Claude login of the member who approved cannot pay for combining them right now. They can sign in to Claude in Settings, then approve again.",
 );
 
-const SESSION_LINES = new Set<string>([CANNOT_PAY, MIXED_PAYERS, PLAN_LIMIT, NEW_SIGN_IN, APPROVER_CANNOT_PAY]);
+const SESSION_LINES = new Set<string>([
+	CANNOT_PAY,
+	MIXED_PAYERS,
+	PLAN_LIMIT,
+	NEW_SIGN_IN,
+	TRIES_AGAIN,
+	APPROVER_CANNOT_PAY,
+]);
 
 const AGENT_NOT_TOLD = phrase(
 	"The agent was not told about this, because the Claude login that pays for this session cannot pay right now: {text}",

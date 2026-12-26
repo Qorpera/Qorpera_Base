@@ -2685,7 +2685,8 @@ them"). Migration `20260930992000`. Off until a release declares `claudeEngine`.
    repaired on that login, also when a teammate's preview sets it off. Only a
    press counts as in person: a member who combines, approves or retries pays by
    their own rule. An automatic repair never mixes payers: it does not start,
-   and the session says so.
+   and the session says so. One that replaces another keeps its payer. A repair
+   that waits for a login that cannot pay gives way to another member's press.
 5. **Automations aimed at an Interface** store the payer too. Only the owner
    changes them or switches them on. Anyone may pause them. A new owner's own
    rule decides anew, and one without an owner does not run. One that is still
@@ -2693,6 +2694,8 @@ them"). Migration `20260930992000`. Off until a release declares `claudeEngine`.
    login its owner has In use.
 6. **When it cannot pay.** At a limit, without a free slot or without a sign-in
    the work waits, also a turn that was already running, and spends no retry.
+   When Claude refuses a sign-in in the middle of a turn, the turn is tried again
+   five times within half an hour before that counts as a failure.
    When the login has ended the work stops and says so, and the owner's reply
    goes on with the login they have In use, or is refused (`QRC04`).
 

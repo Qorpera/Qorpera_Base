@@ -408,6 +408,8 @@ export const SURFACES: Record<string, string> = {
 		"Det Claude-abonnement, der betaler for sessionen, har nået sin grænse. Arbejdet fortsætter af sig selv, når grænsen nulstilles.",
 	"The Claude login that pays for this session needs a new sign-in. The work goes on by itself after that.":
 		"Der skal logges ind igen på det Claude-login, der betaler for sessionen. Derefter fortsætter arbejdet af sig selv.",
+	"Claude did not accept the login that pays for this session. The work tries again by itself in a few minutes.":
+		"Claude godtog ikke det login, der betaler for sessionen. Arbejdet prøver selv igen om få minutter.",
 	"These changes overlap, and the Claude login of the member who approved cannot pay for combining them right now. They can sign in to Claude in Settings, then approve again.":
 		"Ændringerne overlapper, og Claude-login'et hos den, der godkendte, kan ikke betale for at lægge dem sammen lige nu. Vedkommende kan logge ind på Claude under Indstillinger og så godkende igen.",
 	"The agent was not told about this, because the Claude login that pays for this session cannot pay right now: {text}":

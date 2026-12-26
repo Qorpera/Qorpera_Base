@@ -424,6 +424,11 @@ describe("the lines the cloud writes into a session on Claude", () => {
 				"The Claude login that pays for this session needs a new sign-in. The work goes on by itself after that.",
 			),
 		).toContain("Der skal logges ind igen");
+		expect(
+			await shown(
+				"Claude did not accept the login that pays for this session. The work tries again by itself in a few minutes.",
+			),
+		).toContain("prøver selv igen");
 		expect(await shown("Another line")).toBe("Another line");
 	});
 
