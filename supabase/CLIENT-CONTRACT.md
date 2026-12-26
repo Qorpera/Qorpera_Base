@@ -1197,6 +1197,24 @@ Built switched off with plan logins. Show none of it while plan logins are switc
   `routineId, routineVersion, staffAgentId, payer ('member'|'company'), payerUserId, changedByUserId (null when no
   member made the change), reason ('save'|'pick'), at`): the member whose login paid for a routine before someone else's save or pick moved
   it. Show "<agent>'s routine no longer runs on your login" with who moved it.
+- A routine on a Claude login (20260930993000; off until a release declares `claudeEngine`).
+  - `qorpera_get_routine_payer`, `qorpera_set_routine_login` and each routine of `qorpera_list_cloud_routines` then
+    carry `claude: {own, state, resetsAt, ownerName}`, with `email` only when `own`. `state` is `ok`, `used_up`,
+    `sign_in`, `ended` or `off` (accept `slots` too). The key is left out for a routine on any other login. `waitsFor`
+    follows it: `used_up` gives `usage_limit`, `sign_in` gives `sign_in`, `ended` and `off` give `login`.
+  - `qorpera_member_routine_payer(p_profile_id)` answers `{schema: 'qorpera.member-routine-payer/v1', claude: null |
+    {available, first, state, email, resetsAt}}` about the caller's own login in use. `claude` is null while the switch
+    is off or there is no such login. `available`: it can pay now. `first`: a new routine on a clock goes to it unless
+    the member chooses otherwise. It readies the login for the company, so call it before showing the choice and
+    before a resume.
+  - `qorpera_choose_routine_payer(p_profile_id, p_routine_id, p_claude)` records the caller's choice for a new routine
+    before its first save; `p_routine_id` is the id written in the routine's file. It answers as the call above. The
+    choice is used once and forgotten after a day. Refusals: `QRC04` (Claude cannot pay), 22023 (the routine exists),
+    42501 (not an editor).
+  - `qorpera_set_routine_login(p_routine_id, p_claude => true)` moves a routine to the caller's Claude login in use;
+    leave `p_connection_id` out. Refusals beside those above: `QRC04`, 42501 "A Claude login cannot pay for a listener".
+    A Claude login is never named by its connection (22023).
+  - A save by anyone but the login's owner may only pause, end or remove the routine; the refusal says so.
 
 ### The company folder for members (20260928469250_folder_core_member_reads)
 

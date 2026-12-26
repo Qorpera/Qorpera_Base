@@ -285,9 +285,10 @@ export const SETTINGS: Record<string, string> = {
 	"Paste the code from Claude": "Sæt koden fra Claude ind",
 	"Paste the code from Claude first.": "Sæt koden fra Claude ind først.",
 	"Connecting Claude…": "Forbinder Claude…",
-	"Claude chats and Claude Code work. Never routines.": "Claude-chats og Claude Code-arbejde. Aldrig rutiner.",
-	"Claude chats and Claude Code work, in all your companies. Never routines.":
-		"Claude-chats og Claude Code-arbejde i alle dine virksomheder. Aldrig rutiner.",
+	"Claude chats, Claude Code work and the routines you put on it.":
+		"Claude-chats, Claude Code-arbejde og de rutiner, du lægger på det.",
+	"Claude chats, Claude Code work and the routines you put on it, in all your companies.":
+		"Claude-chats, Claude Code-arbejde og de rutiner, du lægger på det, i alle dine virksomheder.",
 	"Claude is connected. New Claude work in all your companies uses it.":
 		"Claude er forbundet. Nyt Claude-arbejde i alle dine virksomheder bruger det.",
 	"Claude login added. {email} stays in use until you pick another.":
@@ -307,12 +308,12 @@ export const SETTINGS: Record<string, string> = {
 	"Not in use. New Claude work goes to the login marked In use.":
 		"Ikke i brug. Nyt Claude-arbejde går til det login, der er markeret I brug.",
 	"Sign out of this Claude login?": "Log ud af dette Claude-login?",
-	"Chats and waiting work on this login stop. Claude Code work already running may finish first.":
-		"Samtaler og ventende arbejde på dette login stopper. Claude Code-arbejde, der allerede kører, kan nå at blive færdigt.",
-	"New Claude work moves to {email}. Chats and waiting work on this login stop. Claude Code work already running may finish first.":
-		"Nyt Claude-arbejde flytter til {email}. Samtaler og ventende arbejde på dette login stopper. Claude Code-arbejde, der allerede kører, kan nå at blive færdigt.",
-	"Pick the login new Claude work uses. Chats and waiting work on this login stop. Claude Code work already running may finish first.":
-		"Vælg det login, nyt Claude-arbejde skal bruge. Samtaler og ventende arbejde på dette login stopper. Claude Code-arbejde, der allerede kører, kan nå at blive færdigt.",
+	"Chats, routines and waiting work on this login stop. Routines stay paused until you turn them on again. Claude Code work already running may finish first.":
+		"Samtaler, rutiner og ventende arbejde på dette login stopper. Rutinerne er på pause, til du slår dem til igen. Claude Code-arbejde, der allerede kører, kan nå at blive færdigt.",
+	"New Claude work moves to {email}. Chats, routines and waiting work on this login stop. Routines stay paused until you turn them on again. Claude Code work already running may finish first.":
+		"Nyt Claude-arbejde flytter til {email}. Samtaler, rutiner og ventende arbejde på dette login stopper. Rutinerne er på pause, til du slår dem til igen. Claude Code-arbejde, der allerede kører, kan nå at blive færdigt.",
+	"Pick the login new Claude work uses. Chats, routines and waiting work on this login stop. Routines stay paused until you turn them on again. Claude Code work already running may finish first.":
+		"Vælg det login, nyt Claude-arbejde skal bruge. Samtaler, rutiner og ventende arbejde på dette login stopper. Rutinerne er på pause, til du slår dem til igen. Claude Code-arbejde, der allerede kører, kan nå at blive færdigt.",
 	"Claude no longer accepts this sign-in.": "Claude godtager ikke længere dette login.",
 	"Use {email}": "Brug {email}",
 	"The Claude login could not be switched. Try again.": "Claude-login kunne ikke skiftes. Prøv igen.",
@@ -357,8 +358,8 @@ export const SETTINGS: Record<string, string> = {
 	"Coding & working": "Kodning og arbejde",
 	"Coding and working model": "Model til kodning og arbejde",
 	"Coding and working effort": "Indsats til kodning og arbejde",
-	"Default for background workers, coding sessions, Studio, and Ops. With a Claude model, the Interface sessions you start run on your Claude login. Routines keep using your ChatGPT login.":
-		"Standard for baggrundsarbejdere, kodningssessioner, Studio og Ops. Med en Claude-model kører de Interface-sessioner, du starter, på dit Claude-login. Rutiner bruger fortsat dit ChatGPT-login.",
+	"Default for background workers, coding sessions, Studio, and Ops. With a Claude model, the Interface sessions you start run on your Claude login. Each routine shows the login it runs on.":
+		"Standard for baggrundsarbejdere, kodningssessioner, Studio og Ops. Med en Claude-model kører de Interface-sessioner, du starter, på dit Claude-login. Hver rutine viser, hvilket login den kører på.",
 	"Default for background workers, coding sessions, Studio, and Ops. Routines keep using your ChatGPT login.":
 		"Standard til baggrundsmedarbejdere, kodesessioner, Studio og Ops. Rutiner bruger fortsat dit ChatGPT-login.",
 	"Voice model": "Stemmemodel",

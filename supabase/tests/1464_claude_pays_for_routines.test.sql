@@ -166,7 +166,8 @@ begin
 		perform pg_temp.base_assert(pg_temp.crt_save(pg_temp.crt_member(v_dana), 'other-' || v_case.claude, pg_temp.crt_parse(
 			extensions.gen_random_uuid(), 'Other')) = 'saved', '2: another member''s save is not touched by it');
 		v_text := pg_temp.crt_save(pg_temp.crt_member(v_owner), 'chosen-' || v_case.claude, pg_temp.crt_parse(v_id, 'Chosen'));
-		perform pg_temp.base_assert(v_text = 'saved' and (pg_temp.crt_login(v_id) is not null) = v_case.claude
+		perform pg_temp.base_assert(v_text = 'saved' and pg_temp.crt_file(v_id) ->> 'id' = v_id::text
+			and (pg_temp.crt_login(v_id) is not null) = v_case.claude
 			and not exists (select 1 from public.qorpera_routine_payer_choices), '2: a recorded choice decides and is used once: ' || v_text);
 		perform pg_temp.base_assert(pg_temp.crt_choose(v_owner, v_id, true) like '22023%', '2: not for one that exists');
 	end loop;
@@ -190,6 +191,23 @@ begin
 		pg_temp.crt_file_change()));
 	perform pg_temp.base_assert(v_text = 'a Claude login pays only for work its member starts; a file-change routine needs another AI login',
 		'6: not a listener: ' || v_text);
+	insert into public.qorpera_event_hooks(id, profile_id, environment_id, name, purpose, proof, address, created_by_user_id)
+	values ('14640000-0000-4000-8000-0000000000e1', pg_temp.clp_company(), pg_temp.cwf_environment(), 'orders', 'Orders', 'address',
+		repeat('k', 43), v_owner);
+	insert into public.qorpera_company_sites(profile_id, environment_id, slug, source_path, created_by_staff_agent_id)
+	values (pg_temp.clp_company(), pg_temp.cwf_environment(), 'crt-shop', 'site', pg_temp.cwf_alice());
+	for v_case in select * from (values ('{"when":"data-change","database":"sales"}'::jsonb, 'a listener'),
+		('{"when":"code-change","repo":"Qorpera/Qorpera_Base"}', 'a listener'), ('{"when":"app-unhealthy","site":"crt-shop"}', 'a listener'),
+		('{"when":"event","hook":"14640000-0000-4000-8000-0000000000e1"}', 'an event')) as listed(trigger, words) loop
+		foreach v_text in array array[v_talk ->> 'runId', v_gpt ->> 'runId'] loop
+			v_text := coalesce(public.qorpera_company_state_routine_rules(pg_temp.cwf_environment(), pg_temp.clp_company(),
+				pg_temp.crt_view(case v_text when v_talk ->> 'runId' then v_dana else v_owner end, v_text::uuid),
+				'qorperaos/agents/alice/routines/x.md', pg_temp.crt_parse(extensions.gen_random_uuid(), 'X', jsonb_build_object('trigger',
+					v_case.trigger)), false) #>> '{problems,0,message}', 'ok') || case v_text when v_talk ->> 'runId' then '' else '!' end;
+			perform pg_temp.base_assert(case when v_text like '%!' then v_text not like '%Claude%' else v_text
+				like 'a Claude login pays only for work its member starts; ' || v_case.words || '%' end, '6: ' || v_case.trigger::text || ': ' || v_text);
+		end loop;
+	end loop;
 	perform pg_temp.crt_conversation(v_owner, 'claude-opus-5-5');
 	perform pg_temp.base_assert(pg_temp.crt_login(pg_temp.crt_new(pg_temp.c4_actor(v_gpt), 'from-gpt')) is null,
 		'4: a run on ChatGPT saves on ChatGPT, whatever its member''s default');
@@ -261,6 +279,21 @@ begin
 	end loop;
 
 	begin
+		v_text := pg_temp.crt_save(pg_temp.crt_member(v_owner), 'mine', pg_temp.crt_file(v_id) || '{"status":"active"}');
+		set local session_replication_role = replica;
+		update public.qorpera_cloud_routines set status = 'paused', pause_reason = 'needs_model_account' where id = v_id;
+		set local session_replication_role = origin;
+		foreach v_actor in array array[pg_temp.crt_member(v_dana), pg_temp.c4_actor(v_gpt)] loop
+			v_text := pg_temp.crt_save(v_actor, 'mine', pg_temp.crt_file(v_id));
+			perform pg_temp.base_assert(v_text like 'this routine runs on%' and (pg_temp.crt_row(v_id)).status = 'paused',
+				'5: nobody else resumes it by saving it as it is: ' || v_text);
+		end loop;
+		v_text := pg_temp.crt_save(pg_temp.crt_member(v_owner), 'mine', pg_temp.crt_file(v_id));
+		perform pg_temp.base_assert(v_text = 'saved' and (pg_temp.crt_row(v_id)).status = 'active', '5: its owner does: ' || v_text);
+		raise exception 'crt-undo';
+	exception when raise_exception then if sqlerrm <> 'crt-undo' then raise; end if;
+	end;
+	begin
 		v_text := pg_temp.crt_save(pg_temp.crt_member(v_owner), 'mine', pg_temp.crt_file(v_id) || '{"status":"active","title":"Mine again"}');
 		perform pg_temp.base_assert(v_text = 'saved' and (pg_temp.crt_row(v_id)).status = 'active' and pg_temp.crt_login(v_id) = pg_temp.cwf_one()
 			and (pg_temp.crt_version(v_id)).title = 'Mine again', '5: its owner changes it and switches it on: ' || v_text);
@@ -298,6 +331,9 @@ begin
 	v_text := pg_temp.crt_save(pg_temp.c4_actor(v_claude), 'theirs', pg_temp.crt_file(v_gpt_routine) || '{"title":"Other"}');
 	perform pg_temp.base_assert(v_text like 'this routine is not paid by the Claude login this conversation runs on%' and pg_temp.crt_login(v_gpt_routine) is null
 		and pg_temp.crt_version(v_gpt_routine) = v_before, '5: but not what ChatGPT pays for: ' || v_text);
+	v_text := pg_temp.crt_save(pg_temp.crt_member(v_dana), 'theirs', pg_temp.crt_file(v_gpt_routine) || '{"title":"Other"}');
+	perform pg_temp.base_assert(v_text like 'this routine runs on another member''s AI login; choose your Claude login for it%'
+		and pg_temp.crt_version(v_gpt_routine) = v_before, '2: a member with only Claude is told to pick it: ' || v_text);
 	v_text := pg_temp.crt_commit(pg_temp.c4_actor(v_claude), replace(v_move::text, 'mine.md', 'theirs.md')::jsonb);
 	perform pg_temp.base_assert(v_text like 'this routine is not paid by the Claude login%', '5: nor moves it: ' || v_text);
 	v_text := pg_temp.crt_save(pg_temp.c4_actor(v_claude), 'theirs', pg_temp.crt_file(v_gpt_routine) || '{"status":"paused"}');
@@ -308,7 +344,7 @@ rollback to savepoint crt_first;
 
 do $$
 declare v_dana constant uuid := pg_temp.cis_dana(); v_owner uuid := pg_temp.clp_owner(); v_id uuid; v_listener uuid; v_text text; v jsonb;
-	v_gpt uuid := public.qorpera_sponsor_binding_connection(pg_temp.cwf_gpt()); v_binding uuid; v_kind text; v_trigger jsonb;
+	v_gpt uuid := public.qorpera_sponsor_binding_connection(pg_temp.cwf_gpt()); v_binding uuid; v_chosen uuid; v_kind text; v_trigger jsonb;
 begin
 	perform pg_temp.crt_conversation(v_owner, 'gpt-6.2-sol');
 	v_id := pg_temp.crt_new(pg_temp.crt_member(v_owner), 'picked');
@@ -316,6 +352,8 @@ begin
 		'7: one login at a time');
 	v_text := pg_temp.crt_pick(v_owner, v_id, true);
 	perform pg_temp.base_assert(v_text = 'ok' and pg_temp.crt_login(v_id) = pg_temp.cwf_one(), '7: picked onto Claude: ' || v_text);
+	v := pg_temp.cis_member(v_owner, format('select public.qorpera_set_routine_login(p_routine_id => %L, p_claude => true)', v_id));
+	perform pg_temp.base_assert(v #>> '{claude,state}' = 'ok', '7: the pick needs only the routine and the word: ' || v::text);
 	v := pg_temp.crt_read(v_owner, v_id);
 	perform pg_temp.base_assert((v ->> 'canPay')::boolean and v -> 'waitsFor' = 'null'::jsonb and v ->> 'changeReason' = 'pick' and v -> 'claude'
 		= (v -> 'claude') || '{"own":true,"state":"ok","resetsAt":null,"email":"owner@example.test"}'::jsonb, '21: and read as such: ' || v::text);
@@ -347,6 +385,38 @@ begin
 	begin
 		v_text := pg_temp.crt_pick(v_owner, v_id, false, v_gpt);
 		perform pg_temp.base_assert(v_text = 'ok' and pg_temp.crt_login(v_id) is null, '7: and the owner takes it off Claude: ' || v_text);
+		raise exception 'crt-undo';
+	exception when raise_exception then if sqlerrm <> 'crt-undo' then raise; end if;
+	end;
+	begin
+		perform pg_temp.clp_pick(pg_temp.clp_bob(), 'claude-opus-5-5');
+		v := pg_temp.cis_post(v_owner, pg_temp.clp_bob(), 'Until the limit');
+		perform public.qorpera_record_provider_usage_signal(v, 'usage_limit', clock_timestamp() + interval '5 hours');
+		perform pg_temp.cwf_end(v);
+		v := pg_temp.crt_read(v_owner, v_id);
+		perform pg_temp.base_assert(v #>> '{claude,state}' = 'used_up' and v ->> 'waitsFor' = 'usage_limit' and v #>> '{claude,resetsAt}' is not null
+			and pg_temp.crt_payer(v_owner) ->> 'state' = 'used_up' and not (pg_temp.crt_payer(v_owner) ->> 'available')::boolean,
+			'21: at the limit it waits: ' || v::text);
+		v_text := pg_temp.crt_save(pg_temp.crt_member(v_owner), 'picked', pg_temp.crt_file(v_id) || '{"title":"Later"}');
+		perform pg_temp.base_assert(v_text = 'saved' and (pg_temp.crt_row(v_id)).status = 'active' and pg_temp.crt_login(v_id) = pg_temp.cwf_one(),
+			'2: and may still be changed: ' || v_text);
+		perform pg_temp.base_assert(pg_temp.crt_pick(v_owner, v_id, true) = '22023 This login has reached its usage limit', '7: but not picked');
+		raise exception 'crt-undo';
+	exception when raise_exception then if sqlerrm <> 'crt-undo' then raise; end if;
+	end;
+	begin
+		perform pg_temp.cis_refuse(pg_temp.cwf_one());
+		v := pg_temp.crt_read(v_owner, v_id);
+		perform pg_temp.base_assert(v #>> '{claude,state}' = 'sign_in' and v ->> 'waitsFor' = 'sign_in' and not (v ->> 'canPay')::boolean
+			and pg_temp.crt_payer(v_owner) ->> 'state' = 'sign_in' and pg_temp.crt_pick(v_owner, v_id, true) = 'QRC04',
+			'21: without a sign-in too: ' || v::text);
+		v_text := pg_temp.crt_save(pg_temp.crt_member(v_owner), 'picked', pg_temp.crt_file(v_id) || '{"title":"Later"}');
+		perform pg_temp.base_assert(v_text = 'saved' and (pg_temp.crt_row(v_id)).status = 'active' and pg_temp.crt_login(v_id) = pg_temp.cwf_one(),
+			'2: it is kept, and waits: ' || v_text);
+		perform pg_temp.crt_conversation(v_owner, 'claude-opus-5-5');
+		v_text := pg_temp.crt_save(pg_temp.crt_member(v_owner), 'fresh', pg_temp.crt_parse(extensions.gen_random_uuid(), 'Fresh'));
+		perform pg_temp.base_assert(v_text like 'this routine would run on your Claude login, which needs a new sign-in%', '3: a new one is refused: '
+			|| v_text);
 		raise exception 'crt-undo';
 	exception when raise_exception then if sqlerrm <> 'crt-undo' then raise; end if;
 	end;
@@ -397,7 +467,11 @@ begin
 	perform pg_temp.base_assert(v_text = 'saved' and (pg_temp.crt_row(v_id)).status = 'active' and pg_temp.crt_owner(v_id) = v_owner
 		and (pg_temp.crt_version(v_id)).sponsor_binding_id <> v_binding, '2: then a resume takes the login in use: ' || v_text);
 
+	v_chosen := extensions.gen_random_uuid();
+	perform pg_temp.base_assert(pg_temp.crt_choose(v_owner, v_chosen, true) = 'ok', '18: chosen before the switch goes off');
 	perform pg_temp.cis_flags(false);
+	v_text := pg_temp.crt_save(pg_temp.crt_member(v_owner), 'chosen-off', pg_temp.crt_parse(v_chosen, 'Chosen'));
+	perform pg_temp.base_assert(v_text = 'saved' and pg_temp.crt_login(v_chosen) is null, '18: a choice does not outlive the switch: ' || v_text);
 	v := pg_temp.crt_read(v_owner, v_id);
 	perform pg_temp.base_assert(v #>> '{claude,state}' = 'off' and v ->> 'waitsFor' = 'login', '18: switched off');
 	v_binding := (pg_temp.crt_version(v_id)).sponsor_binding_id;
@@ -411,4 +485,116 @@ begin
 	perform pg_temp.base_assert(pg_temp.crt_choose(v_owner, extensions.gen_random_uuid(), true) = 'QRC04', '18: nor is it chosen');
 end $$;
 rollback to savepoint crt_first;
+
+do $$
+declare v_dana constant uuid := pg_temp.cis_dana(); v_owner uuid := pg_temp.clp_owner(); v_talk jsonb; v_gpt jsonb; v_run uuid; v_text text;
+	v_id constant uuid := '14640000-0000-4000-8000-0000000000a1'; v_units jsonb; v_review uuid; v jsonb; v_request public.qorpera_session_turn_requests; v_routine uuid;
+begin
+	perform pg_temp.crt_conversation(v_owner, 'gpt-6.2-sol');
+	v_talk := pg_temp.cis_post(v_dana, pg_temp.cwf_alice(), 'Hire someone');
+	v_gpt := pg_temp.crt_post_gpt(v_owner, pg_temp.cwf_carol(), 'On ChatGPT');
+	v_run := (v_talk ->> 'runId')::uuid;
+	v_units := pg_temp.base_hire('erik', v_id, 'Erik');
+	v_units := jsonb_build_array(jsonb_set(v_units, '{contents,0,file}', pg_temp.c4_stage(v_talk, pg_temp.base_agent_text(v_id, 'Erik'))));
+	v_review := (public.qorpera_record_action_review(v_talk, jsonb_build_object('callId', 'hire-erik', 'tool', 'hire_agent',
+		'effect', 'delegation', 'argumentSha256', repeat('a', 64), 'action', jsonb_build_object('title', 'Hire', 'target', 'erik',
+		'details', '{}'::jsonb), 'decision', 'allow', 'ruleIds', '[]'::jsonb, 'builtIn', 'none', 'reason', 'Fixture verdict.',
+		'proposedRule', null, 'reviewerModel', 'gpt-6-luna')) ->> 'reviewId')::uuid;
+	v_review := (public.qorpera_folder_record_review(v_talk, jsonb_build_object('actionReviewId', v_review, 'tool', 'hire_agent',
+		'argumentSha256', repeat('a', 64), 'units', v_units)) ->> 'reviewId')::uuid;
+	v := public.qorpera_folder_commit(pg_temp.cwf_environment(), pg_temp.c4_actor(v_talk), 'hire-erik', v_units, v_review);
+	perform pg_temp.base_assert(v #>> '{units,0,outcome}' = 'saved', '19: the hire: ' || v::text);
+	perform pg_temp.base_assert(public.qorpera_claude_worker_member_problem(pg_temp.clp_company(), v_run) is null, '18: a conversation''s worker');
+
+	perform pg_temp.crt_payer(v_dana);
+	v_routine := pg_temp.crt_new(pg_temp.crt_member(v_dana), 'source');
+	set local session_replication_role = replica;
+	update public.qorpera_wake_occurrences set wake_kind = 'routine', source_kind = 'schedule', causal_root_id = id, routine_id = v_routine,
+		routine_version = 1
+	where run_id in (v_run, (v_gpt ->> 'runId')::uuid);
+	set local session_replication_role = origin;
+	perform pg_temp.base_assert(public.qorpera_claude_worker_member_problem(pg_temp.clp_company(), v_run) is null,
+		'18: a routine''s run on Claude may send work to Claude Code');
+	v_text := public.qorpera_claude_worker_member_problem(pg_temp.clp_company(), (v_gpt ->> 'runId')::uuid);
+	perform pg_temp.base_assert(v_text like 'Claude Code works on a member''s word%', '18: one on ChatGPT still may not: ' || coalesce(v_text, 'open'));
+	begin
+		set local session_replication_role = replica;
+		update public.qorpera_wake_occurrences set source_kind = 'company-file' where run_id = v_run;
+		set local session_replication_role = origin;
+		perform pg_temp.base_assert(public.qorpera_claude_worker_member_problem(pg_temp.clp_company(), v_run) is not null, '18: nor a listener''s');
+		raise exception 'crt-undo';
+	exception when raise_exception then if sqlerrm <> 'crt-undo' then raise; end if;
+	end;
+	perform pg_temp.base_follow_ups();
+	select request.* into v_request from public.qorpera_session_turn_requests as request
+	join public.qorpera_agent_first_runs as first on first.session_id = request.session_id where first.staff_agent_id = v_id;
+	perform pg_temp.base_assert(v_request.sponsor_binding_id = (pg_temp.cwf_run(v_talk)).sponsor_binding_id,
+		'19: whom it hires starts on the same login: ' || coalesce(to_jsonb(v_request)::text, 'no request'));
+end $$;
+rollback to savepoint crt_first;
+do $$
+declare v_dana constant uuid := pg_temp.cis_dana(); v_owner uuid := pg_temp.clp_owner(); v_id uuid; v_text text; v_sql text; v_routine uuid;
+	v_todo text; v_follow jsonb; v_row public.qorpera_cloud_routines;
+begin
+	perform pg_temp.crt_conversation(v_owner, 'claude-opus-5-5');
+	perform pg_temp.crt_payer(v_owner);
+	v_id := pg_temp.crt_new(pg_temp.crt_member(v_owner), 'legacy');
+	set local session_replication_role = replica;
+	update public.qorpera_cloud_routines set folder_path = null, folder_environment_id = null, folder_path_version = null,
+		folder_commit_id = null, origin = 'member', owner_staff_agent_id = null, routine_key = null where id = v_id;
+	set local session_replication_role = origin;
+	v_sql := 'select public.qorpera_upsert_cloud_routine(%L, %L, extensions.gen_random_uuid(), %L, ''Old'', ''Do it'',
+		''[{"id":"a","kind":"schedule","schedule":{"kind":"interval","everyMinutes":60}}]'', ''medium'', %L, 1, null, ''agent_turn'', ''agent_turn'', true, ''automatic'', null, ''{}'')';
+	v_text := pg_temp.cis_member_error(v_owner, format(v_sql, pg_temp.cwf_environment(), v_id, pg_temp.clp_bob(),
+		(pg_temp.crt_version(v_id)).sponsor_binding_id));
+	perform pg_temp.base_assert(v_text like '42501 cloud routine execution authority%', '9: the older way in takes no Claude login: ' || v_text);
+	perform pg_temp.cis_member(v_owner, format('select public.qorpera_create_surface_automation(%L, ''Wide'', ''Check it'')', pg_temp.clp_company()));
+	set local session_replication_role = replica;
+	update public.qorpera_cloud_routines set client_routine_id = (select id from public.qorpera_surface_automations where title = 'Wide')
+	where id = v_id;
+	set local session_replication_role = origin;
+	v_text := pg_temp.cis_member_error(v_owner, format(v_sql, pg_temp.cwf_environment(), (pg_temp.crt_row(v_id)).client_routine_id,
+		pg_temp.clp_bob(), pg_temp.cwf_gpt()));
+	perform pg_temp.base_assert(v_text like '42501 cloud routine execution authority%', '9: nor an automation''s hidden routine: ' || v_text);
+	perform pg_temp.base_assert(pg_temp.clp_state(format('insert into public.qorpera_cloud_routine_versions select (jsonb_populate_record(
+		null::public.qorpera_cloud_routine_versions, to_jsonb(pinned) || %L)).* from public.qorpera_cloud_routine_versions as pinned
+		where routine_id = %L', jsonb_build_object('version', 99, 'client_version_id', extensions.gen_random_uuid()), v_id)) = '42501',
+		'9: which is on Claude only when the automation is');
+end $$;
+rollback to savepoint crt_first;
+
+do $$
+declare v_dana constant uuid := pg_temp.cis_dana(); v_owner uuid := pg_temp.clp_owner(); v_talk jsonb; v_id uuid; v jsonb; v_saver uuid;
+	v_todo uuid; v_commit uuid; v_row public.qorpera_cloud_routines;
+begin
+	v_talk := pg_temp.cis_post(v_dana, pg_temp.cwf_carol(), 'Look again later');
+	v_id := extensions.gen_random_uuid();
+	perform pg_temp.base_assert(pg_temp.crt_commit(pg_temp.c4_actor(v_talk), pg_temp.crt_unit(pg_temp.crt_path('later', 'carol'),
+		pg_temp.crt_parse(v_id, 'Later', jsonb_build_object('timezone', 'UTC', 'trigger', jsonb_build_object('when', 'once', 'at',
+			to_char((clock_timestamp() + interval '2 days') at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')))))) = 'saved'
+		and pg_temp.crt_owner(v_id) = v_dana, '6: a dynamic routine on Claude');
+	perform pg_temp.cwf_end(v_talk);
+	v := public.qorpera_folder_restore_dynamic_routine_run(v_id, 1);
+	set local session_replication_role = replica;
+	update public.qorpera_cloud_routines set created_at = clock_timestamp() - interval '1 day' where id = v_id;
+	set local session_replication_role = origin;
+	v_row := pg_temp.crt_row(v_id);
+	foreach v_saver in array array[v_owner, v_dana] loop
+		v_todo := extensions.gen_random_uuid();
+		v_commit := extensions.gen_random_uuid();
+		set local session_replication_role = replica;
+		insert into public.qorpera_folder_commits(id, environment_id, operation_key, actor_kind, actor_id, requester_kind, requester_id, units)
+		values (v_commit, pg_temp.cwf_environment(), 'crt-todo-' || v_commit, 'member', v_saver, 'member', v_saver, '[]');
+		insert into public.qorpera_runtime_agent_todos(id, profile_id, environment_id, staff_agent_id, todo_key, title, state,
+			folder_environment_id, folder_path, folder_path_version, folder_commit_id, created_at, updated_at)
+		values (v_todo, pg_temp.clp_company(), pg_temp.cwf_environment(), pg_temp.cwf_carol(), 'todo-' || v_saver, 'Open', 'open',
+			pg_temp.cwf_environment(), 'QorperaOS/agents/carol/todos/todo-' || v_saver || '.md', extensions.gen_random_uuid(), v_commit,
+			clock_timestamp() - interval '3 hours', clock_timestamp() - interval '3 hours');
+		set local session_replication_role = origin;
+		v := public.qorpera_routine_follow_up(v_row, (pg_temp.crt_version(v_id)).triggers -> 0);
+		perform pg_temp.base_assert((v is not null) = (v_saver = v_dana), '6: only its owner''s own work brings a run on Claude forward: '
+			|| coalesce(v::text, 'no'));
+	end loop;
+	perform pg_temp.base_assert(jsonb_array_length(v -> 'todos') = 1, '6: and only that is named: ' || v::text);
+end $$;
 rollback;

@@ -764,7 +764,7 @@ describe("agent todo and worker tools", () => {
 			const calls = f.writerCalls();
 			for (const named of [{ harness: "codex" }, { harness: "gemini" }, {}])
 				expect((await send(`c-${named.harness ?? "none"}`, { ...coding, ...named })).content.text).toContain(
-					"This conversation is on Claude, so its coding runs on Claude Code. Dispatch with harness claude-code.",
+					"This run is on Claude, so its coding runs on Claude Code. Dispatch with harness claude-code.",
 				);
 			expect((await send("w4", { harness: "codex" })).content.text).toContain("Leave harness out");
 			expect(f.writerCalls()).toBe(calls);

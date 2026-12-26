@@ -683,6 +683,41 @@ export function openScheduleAgentSheet(
 		{ type: "submit", class: "btn btn-primary", disabled: closed !== undefined },
 		editing ? t("Save") : t("Create scheduled agent"),
 	);
+	const login = h("div", { class: "surface-schedule-login", hidden: true });
+	let canMove = false;
+	const showLogin = () => {
+		login.hidden = !canMove || targetSelect.value !== "";
+	};
+	targetSelect.addEventListener("change", showLogin);
+	if (existing)
+		void store.otherAutomationLogin(existing).then((other) => {
+			if (!other || !dialog.content.isConnected) return;
+			const move = h(
+				"button",
+				{ type: "button", class: "btn btn-small" },
+				other === "claude" ? t("Run on my Claude login") : t("Run on my ChatGPT login"),
+			);
+			move.addEventListener("click", async () => {
+				if (move.disabled) return;
+				move.disabled = true;
+				status.textContent = "";
+				if (await store.setAutomationLogin(existing.id, other)) {
+					login.replaceChildren(
+						h(
+							"p",
+							{ role: "status" },
+							other === "claude" ? t("Runs on your Claude login.") : t("Runs on your ChatGPT login."),
+						),
+					);
+					return;
+				}
+				move.disabled = false;
+				status.textContent = store.state.error ?? t("That didn't work. Try again.");
+			});
+			login.replaceChildren(move);
+			canMove = true;
+			showLogin();
+		});
 	if (closed) for (const field of [nameInput, promptInput, scheduleInput, targetSelect]) field.disabled = true;
 	const remove =
 		editing && existing && (options?.onDelete || (store.isLocalInteractive && existing.id.startsWith("local-")))
@@ -722,6 +757,7 @@ export function openScheduleAgentSheet(
 		h("label", { class: "surface-create-field" }, h("span", null, t("Prompt")), promptInput),
 		h("label", { class: "surface-create-field" }, h("span", null, t("Schedule")), scheduleInput, presets),
 		h("label", { class: "surface-create-field" }, h("span", null, t("Where results go")), targetSelect),
+		login,
 		store.isLocalInteractive
 			? h(
 					"p",
