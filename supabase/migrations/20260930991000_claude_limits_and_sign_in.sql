@@ -7,6 +7,7 @@ alter table public.qorpera_claude_logins
 	add constraint qorpera_claude_logins_in_use_active check (not in_use or status <> 'revoked'),
 	add column needs_sign_in_at timestamptz,
 	add column model_limit_until timestamptz,
+	add column replaced_by uuid references public.qorpera_claude_logins(id) on delete set null,
 	add constraint qorpera_claude_logins_needs_sign_in check (status <> 'needs_sign_in' or (needs_sign_in_at is not null
 		and key_id is null and encrypted_envelope is null and envelope_sha256 is null and revoked_at is null));
 create index qorpera_claude_logins_needs_sign_in on public.qorpera_claude_logins(needs_sign_in_at)
@@ -22,6 +23,24 @@ begin
 	if v_found <> 1 then raise exception '20260930991000 anchor found % time(s) in %', v_found, p_target; end if;
 	execute replace(v_definition, p_old, p_new);
 end $$;
+
+create function public.qorpera_claude_login_now(p_login_id uuid)
+returns uuid language sql stable security definer set search_path = '' as $$
+	with recursive chain as (
+		select login.id, login.replaced_by from public.qorpera_claude_logins as login where login.id = p_login_id
+		union
+		select next.id, next.replaced_by from chain join public.qorpera_claude_logins as next on next.id = chain.replaced_by
+	)
+	select chain.id from chain where chain.replaced_by is null
+$$;
+create function public.qorpera_claude_worker_login_now(p_worker public.qorpera_runtime_workers)
+returns uuid language sql stable security definer set search_path = '' as $$
+	select case when p_worker.claude_login_id is not null then coalesce(
+		case when p_worker.species = 'coding' then public.qorpera_binding_claude_login(p_worker.owner_sponsor_binding_id)
+			else (select public.qorpera_binding_claude_login(run.sponsor_binding_id) from public.qorpera_execution_runs as run
+				where run.id = p_worker.steering_run_id) end,
+		public.qorpera_claude_login_now(p_worker.claude_login_id)) end
+$$;
 
 create function public.qorpera_run_claude_login(p_run public.qorpera_execution_runs)
 returns public.qorpera_claude_logins language sql stable security definer set search_path = '' as $$
@@ -175,12 +194,11 @@ select pg_temp.cls_replace(
 select pg_temp.cls_replace(
 	'public.qorpera_release_claude_login_renewal(uuid,text,uuid,uuid,text)'::regprocedure,
 	$old$		if v_login.in_use then
-			update public.qorpera_claude_logins set in_use = true
-			where id = (select claude.id from public.qorpera_claude_logins claude
-				where claude.owner_user_id = v_login.owner_user_id and claude.status = 'active' and claude.id <> v_login.id
-				order by public.qorpera_claude_login_used_up_until(claude) is not null, claude.created_at, claude.id limit 1);
-		end if;
-$old$, '');
+$old$, $new$		if v_login.in_use and not public.qorpera_active_bundle_claude_engine() then
+			update public.qorpera_claude_logins set in_use = false
+			where id = v_login.id and exists (select 1 from public.qorpera_claude_logins as other
+				where other.owner_user_id = v_login.owner_user_id and other.status = 'active');
+$new$);
 
 create or replace function public.qorpera_claude_login_in_use_default()
 returns trigger language plpgsql security definer set search_path = '' as $$
@@ -248,6 +266,69 @@ select pg_temp.cls_replace('public.qorpera_folder_parent_continuation(uuid,text)
 $old$, $new$	if public.qorpera_run_waits_for_sign_in(v_run) then return 'pending'; end if;
 	return 'ready';
 $new$);
+
+create or replace function public.qorpera_claude_run_holds(p_owner_user_id uuid, p_login_id uuid default null,
+	p_exclude_worker_id uuid default null)
+returns integer language sql stable security definer set search_path = '' as $$
+	select count(*)::integer
+	from public.qorpera_claude_login_links as link
+	join public.qorpera_claude_logins as login on login.id = link.login_id
+	join public.qorpera_execution_sponsor_reservations as reservation
+		on reservation.provider_connection_id = link.connection_id and reservation.status = 'reserved'
+	where link.owner_user_id = p_owner_user_id and (link.login_id = p_login_id
+			or (p_login_id is null and login.status <> 'needs_sign_in'))
+		and not exists (select 1 from public.qorpera_wake_occurrences as wake
+			join public.qorpera_runtime_workers as worker on worker.id = wake.source_id
+			where wake.run_id = reservation.run_id and wake.source_kind = 'worker-dispatch'
+				and (worker.id = p_exclude_worker_id or exists (select 1 from public.qorpera_claude_worker_leases as lease
+					where lease.owner_user_id = p_owner_user_id and lease.worker_id = worker.id
+						and public.qorpera_claude_worker_lease_live(lease))))
+$$;
+select pg_temp.cls_replace('public.qorpera_claude_worker_active_count(uuid,uuid)'::regprocedure,
+	$old$			and public.qorpera_claude_worker_lease_live(lease))
+		+$old$,
+	$new$			and public.qorpera_claude_worker_lease_live(lease)
+			and not exists (select 1 from public.qorpera_claude_logins as login
+				where login.id = lease.claude_login_id and login.status = 'needs_sign_in'))
+		+$new$);
+
+create or replace function public.qorpera_claude_worker_lease_take(p_worker public.qorpera_runtime_workers, p_wake_id uuid)
+returns boolean language plpgsql security definer set search_path = '' as $$
+declare
+	v_owner uuid := coalesce(p_worker.requested_by_user_id, p_worker.owner_user_id);
+	v_login uuid;
+	v_taken uuid;
+	v_slot integer;
+begin
+	if p_worker.harness is distinct from 'claude-code' or v_owner is null or p_wake_id is null then
+		raise exception 'Only a Claude Code worker takes a Claude Code lease' using errcode = '22023';
+	end if;
+	perform pg_advisory_xact_lock(hashtextextended('qorpera_claude_worker_lease:' || v_owner::text, 0));
+	if public.qorpera_claude_worker_active_count(v_owner, p_worker.id)
+		>= public.qorpera_claude_background_cap(v_owner) then
+		return false;
+	end if;
+	v_login := public.qorpera_claude_worker_login_now(p_worker);
+	-- WHY: the count above keeps the cap; slots past it are for work beside leases that wait for a new sign-in.
+	for v_slot in 1..64 loop
+		insert into public.qorpera_claude_worker_leases as lease (owner_user_id, slot, worker_id, wake_id, claude_login_id)
+		values (v_owner, v_slot, p_worker.id, p_wake_id, v_login)
+		on conflict (owner_user_id, slot) do update set
+			worker_id = excluded.worker_id,
+			wake_id = excluded.wake_id,
+			claude_login_id = excluded.claude_login_id,
+			taken_at = clock_timestamp()
+		where not public.qorpera_claude_worker_lease_live(lease)
+		returning lease.wake_id into v_taken;
+		if v_taken is not distinct from p_wake_id then
+			update public.qorpera_runtime_workers set claude_login_id = v_login
+			where id = p_worker.id and claude_login_id is distinct from v_login;
+			return true;
+		end if;
+		v_taken := null;
+	end loop;
+	return false;
+end $$;
 
 create function public.qorpera_end_unrenewed_claude_logins()
 returns integer language plpgsql security definer set search_path = '' set lock_timeout = '2s' as $$
@@ -404,7 +485,10 @@ $old$, $new$	where claude.id = v_login.id;
 	if p_usage is not null then perform public.qorpera_release_claude_paused_runs(v_login.id, false); end if;
 $new$)) as sides(old, new);
 select pg_temp.cls_replace('public.qorpera_record_claude_run_usage(jsonb,jsonb)'::regprocedure, sides.old, sides.new)
-from (values ($old$ '[]'::jsonb))
+from (values ($old$		v_login := v_worker.claude_login_id;
+$old$, $new$		v_login := public.qorpera_claude_worker_login_now(v_worker);
+$new$),
+	($old$ '[]'::jsonb))
 	where claude.id = v_login
 $old$, $new$ '[]'::jsonb)),
 		model_limit_until = public.qorpera_claude_model_limit(p_usage, claude.model_limit_until, false)
@@ -430,6 +514,7 @@ begin
 	update public.qorpera_claude_logins set usage = v_from.usage, usage_read_at = v_from.usage_read_at,
 		resets = v_from.resets, last_reset = v_from.last_reset, model_limit_until = v_from.model_limit_until
 	where id = p_to;
+	update public.qorpera_claude_logins set replaced_by = p_to where id = p_from;
 	with moved as (
 		update public.qorpera_claude_login_links as link set login_id = p_to
 		from public.qorpera_provider_connections as connection
@@ -441,6 +526,7 @@ begin
 	where id in (select moved.credential_capsule_id from moved);
 	perform 1 from public.qorpera_runtime_workers as worker where worker.claude_login_id = p_from
 	order by worker.id for no key update;
+	perform pg_advisory_xact_lock(hashtextextended('qorpera_claude_worker_lease:' || v_from.owner_user_id::text, 0));
 	update public.qorpera_runtime_workers set claude_login_id = p_to
 	where claude_login_id = p_from and folder_retired_at is null
 		and coalesce(requested_by_user_id, owner_user_id) = v_from.owner_user_id;
@@ -510,13 +596,17 @@ end $$;
 
 select pg_temp.cls_replace('public.qorpera_coding_session_login_state(public.qorpera_runtime_workers)'::regprocedure,
 	$old$	select case
-		when p_worker.harness = 'claude-code' and p_worker.claude_login_id is not null and not exists ($old$,
+		when p_worker.harness = 'claude-code' and p_worker.claude_login_id is not null and not exists (
+			select 1 from public.qorpera_claude_logins claude
+			where claude.id = p_worker.claude_login_id and$old$,
 	$new$	select case
 		when p_worker.harness = 'claude-code' and exists (
 			select 1 from public.qorpera_claude_logins claude
-			where claude.id = p_worker.claude_login_id and claude.status = 'needs_sign_in'
+			where claude.id = public.qorpera_claude_worker_login_now(p_worker) and claude.status = 'needs_sign_in'
 		) then 'needs_sign_in'
-		when p_worker.harness = 'claude-code' and p_worker.claude_login_id is not null and not exists ($new$);
+		when p_worker.harness = 'claude-code' and p_worker.claude_login_id is not null and not exists (
+			select 1 from public.qorpera_claude_logins claude
+			where claude.id = public.qorpera_claude_worker_login_now(p_worker) and$new$);
 
 create function public.qorpera_run_last_signal(p_run_id uuid, p_signal_kind text)
 returns boolean language sql stable security definer set search_path = '' as $$
@@ -606,6 +696,8 @@ do $$
 declare v_function regprocedure;
 begin
 	foreach v_function in array array[
+		'public.qorpera_claude_login_now(uuid)',
+		'public.qorpera_claude_worker_login_now(public.qorpera_runtime_workers)',
 		'public.qorpera_run_claude_login(public.qorpera_execution_runs)',
 		'public.qorpera_run_waits_for_sign_in(public.qorpera_execution_runs)',
 		'public.qorpera_parent_waits_for_sign_in(uuid)',

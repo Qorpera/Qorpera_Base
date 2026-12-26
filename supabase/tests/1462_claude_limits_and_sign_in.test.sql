@@ -459,6 +459,39 @@ begin
 end $$;
 
 savepoint lim_work;
+select pg_temp.lim_keep('second', pg_temp.lim_sign_in('second@example.test')::text) \g /dev/null
+savepoint lim_two;
+do $$
+begin
+	perform pg_temp.lim_refuse(pg_temp.lim_one());
+	perform pg_temp.base_assert((pg_temp.lim_login(pg_temp.lim_one())).in_use
+		and not (pg_temp.lim_login(pg_temp.lim('second')::uuid)).in_use
+		and pg_temp.clp_post(pg_temp.clp_bob(), 'New') = 'QRC04', '5: a member''s other login does not step in by itself');
+	perform pg_temp.base_assert(not public.qorpera_member_may_pick_claude(pg_temp.clp_company(), pg_temp.clp_owner())
+		and public.qorpera_claude_worker_member_problem(pg_temp.clp_company(), pg_temp.lim_run(pg_temp.lim('bob')::jsonb))
+			like '%own Claude sign-in%', '5: nor for new Claude Code work');
+	perform pg_temp.base_assert(pg_temp.clp_state(format('select pg_temp.lim_as(%L, %L)', pg_temp.clp_owner(),
+		format('select public.qorpera_sign_out_claude_login(%L, null)', pg_temp.lim_one()))) = '55000',
+		'5: signing out of the one In use names the next');
+	perform pg_temp.base_claims('service_role');
+	perform pg_temp.lim_as(pg_temp.clp_owner(), format('select public.qorpera_use_claude_login(%L)', pg_temp.lim('second')));
+	perform pg_temp.base_assert((pg_temp.lim_login(pg_temp.lim('second')::uuid)).in_use
+		and pg_temp.clp_post(pg_temp.clp_bob(), 'New') = 'ok', '5: the member can choose it');
+end $$;
+set constraints all immediate;
+set constraints all deferred;
+rollback to savepoint lim_two;
+do $$
+begin
+	perform pg_temp.clp_activate(false);
+	perform pg_temp.lim_refuse(pg_temp.lim_one());
+	perform pg_temp.base_assert((pg_temp.lim_login(pg_temp.lim_one())).status = 'needs_sign_in'
+		and not (pg_temp.lim_login(pg_temp.lim_one())).in_use and (pg_temp.lim_login(pg_temp.lim('second')::uuid)).in_use,
+		'5: while no release runs conversations on Claude, it takes over as before');
+end $$;
+set constraints all immediate;
+set constraints all deferred;
+rollback to savepoint lim_work;
 do $$
 declare v_binding jsonb := pg_temp.lim('bob')::jsonb; v_login public.qorpera_claude_logins; v jsonb; v_id uuid;
 begin
@@ -520,6 +553,45 @@ set constraints all deferred;
 rollback to savepoint lim_waiting;
 select pg_temp.lim_keep('second', pg_temp.lim_sign_in('second@example.test')::text) \g /dev/null
 do $$
+declare v_wake public.qorpera_wake_occurrences; v_other uuid := extensions.gen_random_uuid();
+begin
+	perform pg_temp.base_assert(public.qorpera_claude_worker_active_count(pg_temp.clp_owner()) = 0
+		and public.qorpera_claude_run_holds(pg_temp.clp_owner(), pg_temp.lim_one()) >= 2,
+		'6: work that waits for a sign-in takes none of the member''s slots');
+	insert into public.qorpera_claude_member_parallel_caps(member_user_id, cap) values (pg_temp.clp_owner(), 1);
+	perform pg_temp.clp_pick(pg_temp.lim_dave(), 'claude-opus-5-5');
+	perform pg_temp.base_assert(pg_temp.clp_post(pg_temp.lim_dave(), 'On the other account') = 'ok', '6: a post on it');
+	perform pg_temp.base_materialize();
+	v_wake := pg_temp.clp_newest(pg_temp.lim_dave());
+	perform pg_temp.base_assert(pg_temp.lim_pays((pg_temp.clp_run(v_wake.id)).id) = pg_temp.lim('second')::uuid,
+		'6: starts within a cap of one: ' || to_jsonb(v_wake)::text);
+	perform pg_temp.c4_end_job((pg_temp.clp_run(v_wake.id)).id, 'cancelled');
+	perform pg_temp.base_assert(public.qorpera_claude_worker_lease_take(pg_temp.c4_worker('14620000-0000-4000-8000-0000000000d1'),
+		v_other), '6: so does a worker');
+	perform pg_temp.base_assert(exists (select 1 from public.qorpera_claude_worker_leases where wake_id = v_other and slot = 2)
+		and public.qorpera_claude_worker_lease_live(pg_temp.c4_lease()), '6: beside the lease that waits');
+	delete from public.qorpera_claude_worker_leases where wake_id = v_other;
+end $$;
+select pg_temp.lim_sign_in('owner@example.test') \g /dev/null
+do $$
+declare v_wake public.qorpera_wake_occurrences;
+begin
+	perform pg_temp.base_assert(public.qorpera_claude_worker_active_count(pg_temp.clp_owner()) > 1,
+		'6: back after the sign-in, the waiting work counts again, past the cap');
+	perform pg_temp.base_assert(pg_temp.clp_post(pg_temp.lim_dave(), 'One more') = 'ok', '6: a new post');
+	v_wake := pg_temp.clp_newest(pg_temp.lim_dave());
+	perform pg_temp.base_materialize();
+	select * into v_wake from public.qorpera_wake_occurrences where id = v_wake.id;
+	perform pg_temp.base_assert(v_wake.status = 'queued' and v_wake.run_id is null, '6: waits for a slot: ' || to_jsonb(v_wake)::text);
+	perform pg_temp.lim_ready(pg_temp.lim('paused')::uuid);
+	perform pg_temp.base_assert(pg_temp.lim_pays(pg_temp.lim_run(pg_temp.base_start(null)))
+		= public.qorpera_claude_login_now(pg_temp.lim_one())
+		and pg_temp.lim_pays(pg_temp.lim_run(pg_temp.base_start(null))) = public.qorpera_claude_login_now(pg_temp.lim_one()),
+		'6: while the work that waited goes on');
+end $$;
+rollback to savepoint lim_waiting;
+select pg_temp.lim_keep('second', pg_temp.lim_sign_in('second@example.test')::text) \g /dev/null
+do $$
 begin
 	update public.qorpera_claude_logins set needs_sign_in_at = clock_timestamp() - interval '7 days 1 minute' where id = pg_temp.lim_one();
 	perform pg_temp.lim_sweep();
@@ -561,6 +633,9 @@ begin
 		and pg_temp.lim_recovery(pg_temp.clp_owner(), v_run) -> 'claude_login_ended' = 'true',
 		'6: the member''s own sign-out ends it at once');
 end $$;
+select pg_temp.lim_sign_in('owner@example.test') \g /dev/null
+select pg_temp.base_assert(public.qorpera_claude_worker_login_now(pg_temp.c4_worker('14620000-0000-4000-8000-0000000000d1'))
+	= pg_temp.lim_one(), '6: for good: a later sign-in takes nothing over from it') \g /dev/null
 rollback to savepoint lim_waiting;
 
 select pg_temp.lim_keep('new', pg_temp.lim_sign_in('  Owner@Example.TEST ')::text) \g /dev/null
@@ -679,8 +754,31 @@ begin
 end $$;
 select pg_temp.lim_keep('new', pg_temp.lim_sign_in('owner@example.test')::text) \g /dev/null
 do $$
+declare v_late public.qorpera_runtime_workers; v_coding public.qorpera_runtime_workers;
+begin
+	update public.qorpera_runtime_workers set claude_login_id = pg_temp.lim_one() where id = '14620000-0000-4000-8000-0000000000d2'
+	returning * into v_late;
+	perform pg_temp.base_assert(public.qorpera_claude_worker_login_now(v_late) = pg_temp.lim('new')::uuid
+		and public.qorpera_coding_session_login_state(v_late) is distinct from 'removed',
+		'10: a worker saved with the old login after the sign-in follows the login that pays');
+	v_coding := jsonb_populate_record(v_late, jsonb_build_object('species', 'coding', 'owner_sponsor_binding_id',
+		current_setting('qorpera_test.base_sponsor')::jsonb ->> 'binding_id'));
+	perform pg_temp.base_assert(public.qorpera_claude_worker_login_now(v_coding) = pg_temp.lim('new')::uuid
+		and public.qorpera_claude_worker_login_now(jsonb_populate_record(v_late, jsonb_build_object('steering_run_id',
+			pg_temp.lim_run(pg_temp.lim('plain')::jsonb)))) = pg_temp.lim('new')::uuid,
+		'10: one that ChatGPT pays for follows its account');
+end $$;
+select pg_temp.lim_sign_in('owner@example.test') \g /dev/null
+select pg_temp.base_assert(public.qorpera_claude_login_now(pg_temp.lim_one()) not in (pg_temp.lim_one(), pg_temp.lim('new')::uuid)
+	and (pg_temp.lim_login(public.qorpera_claude_login_now(pg_temp.lim_one()))).status = 'active',
+	'10: through every sign-in since') \g /dev/null
+select pg_temp.lim_keep('new', public.qorpera_claude_login_now(pg_temp.lim_one())::text) \g /dev/null
+do $$
 declare v jsonb := pg_temp.c4_drain();
 begin
+	perform pg_temp.base_assert(exists (select 1 from public.qorpera_claude_worker_leases as lease
+		where lease.worker_id = '14620000-0000-4000-8000-0000000000d2' and lease.claude_login_id = pg_temp.lim('new')::uuid),
+		'10: and its lease names it when it starts: ' || v::text);
 	perform pg_temp.base_assert((pg_temp.c4_worker('14620000-0000-4000-8000-0000000000d1')).completion_state = 'delivered'
 		and (pg_temp.c4_worker('14620000-0000-4000-8000-0000000000d2')).occurrence_id is not null
 		and (pg_temp.c4_worker('14620000-0000-4000-8000-0000000000d2')).claude_login_id = pg_temp.lim('new')::uuid,
