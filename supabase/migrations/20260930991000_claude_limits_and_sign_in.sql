@@ -480,6 +480,8 @@ $new$),
 					is not distinct from lower(nullif(btrim(p_provider_account_email), ''))
 				when 'needs_sign_in' then lower(provider_account_email) = lower(btrim(p_provider_account_email))
 				else false end;
+		update public.qorpera_claude_logins set in_use = false
+		where owner_user_id = v_identity.owner_user_id and in_use and status = 'needs_sign_in' and id <> p_claude_login_id;
 		update public.qorpera_claude_logins set in_use = true
 		where id = p_claude_login_id and not in_use and not exists (select 1 from public.qorpera_claude_logins as held
 			where held.owner_user_id = v_identity.owner_user_id and held.in_use);

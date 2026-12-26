@@ -507,21 +507,13 @@ begin
 end $$;
 savepoint lim_waiting;
 do $$
-declare v_second uuid := pg_temp.lim_sign_in('second@example.test'); v jsonb;
+declare v_second uuid := pg_temp.lim_sign_in('second@example.test');
 begin
-	perform pg_temp.base_assert((pg_temp.lim_login(pg_temp.lim_one())).in_use and not (pg_temp.lim_login(v_second)).in_use
-		and pg_temp.clp_post(pg_temp.clp_bob(), 'New') = 'QRC04', '6: another login does not step in by itself');
-	perform pg_temp.base_assert(not public.qorpera_member_may_pick_claude(pg_temp.clp_company(), pg_temp.clp_owner())
-		and public.qorpera_claude_worker_member_problem(pg_temp.clp_company(), pg_temp.lim_run(pg_temp.lim('bob')::jsonb))
-			like '%own Claude sign-in%', '6: nor for new Claude Code work');
-	perform pg_temp.base_assert(pg_temp.clp_state(format('select pg_temp.lim_as(%L, %L)', pg_temp.clp_owner(),
-		format('select public.qorpera_sign_out_claude_login(%L, null)', pg_temp.lim_one()))) = '55000',
-		'6: signing out of the one In use names the next');
-	perform pg_temp.base_claims('service_role');
-	perform pg_temp.lim_as(pg_temp.clp_owner(), format('select public.qorpera_use_claude_login(%L)', v_second));
+	perform pg_temp.base_assert((pg_temp.lim_login(v_second)).in_use and not (pg_temp.lim_login(pg_temp.lim_one())).in_use
+		and (pg_temp.lim_login(pg_temp.lim_one())).status = 'needs_sign_in', '6: signing in to another account puts that one In use');
 	perform pg_temp.base_assert(pg_temp.clp_post(pg_temp.clp_bob(), 'New') = 'ok'
 		and pg_temp.lim_pays(pg_temp.lim('paused')::uuid) = pg_temp.lim_one(),
-		'6: the member can choose it, and the waiting work stays');
+		'6: it pays for new messages, and the waiting work stays');
 end $$;
 set constraints all immediate;
 set constraints all deferred;
