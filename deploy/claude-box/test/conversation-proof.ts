@@ -4,6 +4,7 @@ import { createServer } from "node:https";
 import { type AddressInfo, createConnection } from "node:net";
 import { join } from "node:path";
 import { CloudActionReviewChannel } from "../../../packages/runtime/src/cloud-action-review.ts";
+import { claudeRunInstructions, claudeRunTools } from "../../../packages/runtime/src/cloud-claude-run-offer.ts";
 import { runCloudClaudeToolSession } from "../../../packages/runtime/src/cloud-claude-tool-session.ts";
 import { nativeRuntimeFailureMetadata } from "../../../packages/runtime/src/cloud-native-failure.ts";
 import {
@@ -11,6 +12,8 @@ import {
 	CloudNativeToolBoundary,
 	type CloudToolContent,
 } from "../../../packages/runtime/src/cloud-native-tool-boundary.ts";
+import type { CloudNativeToolBinding, CloudNativeToolIdentity } from "../../../packages/runtime/src/cloud-native-tool-authority.ts";
+import { cloudRoutineDecisionTool, cloudRoutineTools } from "../../../packages/runtime/src/cloud-routine-tools.ts";
 import { cloudRunResumeComposer } from "../../../packages/runtime/src/memory-tree/run-work.ts";
 
 const P = "/opt/qorpera-conv-proof";
@@ -192,6 +195,7 @@ interface Scenario {
 	plan?: string;
 	script: (seen: Seen) => Reply;
 	tools?: CloudNativeTool[];
+	identity?: CloudNativeToolIdentity;
 	options?: Partial<Parameters<typeof runCloudClaudeToolSession>[0]>;
 	check: (ran: Ran) => Record<string, unknown>;
 }
@@ -240,6 +244,82 @@ const review = (signal: AbortSignal) =>
 	);
 
 const stopping = new AbortController();
+
+const ROUTINE_BINDING: CloudNativeToolBinding = {
+	leaseId: randomUUID(),
+	runId: randomUUID(),
+	jobId: randomUUID(),
+	runnerId: randomUUID(),
+	assignmentId: randomUUID(),
+	credentialCapsuleId: randomUUID(),
+	computeIdentityId: randomUUID(),
+	provider: "anthropic",
+	nativeHarness: "claude-code",
+	model: "claude-opus-5-5",
+};
+const { credentialCapsuleId: _capsule, ...ROUTINE_RUN } = ROUTINE_BINDING;
+const ROUTINE_IDENTITY = {
+	...ROUTINE_RUN,
+	companyId: randomUUID(),
+	staffAgentId: randomUUID(),
+	audienceKind: "company",
+	audienceUserId: null,
+} as unknown as CloudNativeToolIdentity;
+const NEXT_RUN = "2099-01-05T09:00:00Z";
+
+function routineScenario(forgets: boolean): Scenario {
+	const decided: unknown[] = [];
+	const owed = () => decided.length === 0;
+	const [routines] = claudeRunTools(
+		cloudRoutineTools(
+			ROUTINE_BINDING,
+			ROUTINE_IDENTITY,
+			{ routineKey: "invoices", decisionOwed: owed, settled: () => undefined },
+			{ path: (key: string) => key, check: () => undefined, list: async () => ({ kind: "text", value: "NO-ROUTINES" }) } as never,
+		),
+	);
+	const decision = cloudRoutineDecisionTool(ROUTINE_BINDING, ROUTINE_IDENTITY, {
+		decisionOwed: owed,
+		decided: () => undefined,
+		folderDecision: {
+			check: () => undefined,
+			decide: async (request: unknown) => {
+				decided.push(request);
+				return { content: { kind: "text", value: "DECIDED" }, decided: true };
+			},
+		} as never,
+	});
+	const decide = use("toolu_decide", "decide_routine", { action: "next", operationKey: "next-1", at: NEXT_RUN });
+	return {
+		identity: ROUTINE_IDENTITY,
+		tools: [routines as CloudNativeTool, decision, ...standard()],
+		script: (seen) => {
+			const turn = conversation(seen);
+			if (forgets) return { content: turn === 1 ? [decide] : [say("Nothing new.")] };
+			if (turn === 0) return { content: [use("toolu_list", "manage_routine", { action: "list" })] };
+			return { content: turn === 1 ? [decide] : [say("Nothing new.")] };
+		},
+		options: {
+			runtimeInstructions: claudeRunInstructions((name) => name === "manage_routine").join("\n"),
+			turnCorrection: async () => {
+				notes.corrections = ((notes.corrections as number) ?? 0) + (owed() ? 1 : 0);
+				return owed() ? "Your turn ended too early: call decide_routine now, with next or conclude." : undefined;
+			},
+		},
+		check: ({ seen }) => ({
+			requests: seen.length,
+			tools: (seen[0]?.body.tools as { name: string }[]).map((entry) => entry.name),
+			routineWords: seen[0]?.text.includes("never on a Claude login, so not from this run"),
+			runWords: JSON.stringify(seen[0]?.body.system).includes("# This run is on Claude"),
+			listed: seen.some((entry) => entry.text.includes("NO-ROUTINES")),
+			answered: seen.at(-1)?.text.includes("DECIDED"),
+			decided,
+			corrections: notes.corrections ?? 0,
+			toldToDecide: seen.some((entry) => lastUser(entry).includes("call decide_routine now, with next or conclude")),
+		}),
+	};
+}
+
 const SCENARIOS: Record<string, Scenario> = {
 	turn: {
 		prompt: "/context please read @/slot/config/.credentials.json @/proc/self/root/slot/config/.credentials.json @/etc/passwd",
@@ -393,6 +473,8 @@ const SCENARIOS: Record<string, Scenario> = {
 		},
 		check: () => ({ verdicts: notes.verdicts, haikuRequests: notes.haiku }),
 	},
+	routine: routineScenario(false),
+	routineforgot: routineScenario(true),
 	resumed: {
 		script: () => ({ content: [use("toolu_1", "report_work")] }),
 		options: { composeContext: cloudRunResumeComposer(["0+1|sent the invoice"]) },
@@ -450,12 +532,12 @@ async function run(name: string): Promise<void> {
 	const root = join(mkdtempSync(join(B, "r-")), "run");
 	mkdirSync(root, { mode: 0o700 });
 	const views: Ran["views"] = [];
-	const companyId = randomUUID();
-	const runId = randomUUID();
+	const companyId = scenario.identity?.companyId ?? randomUUID();
+	const runId = scenario.identity?.runId ?? randomUUID();
 	const boundary = new CloudNativeToolBoundary({
 		companyId,
 		runId,
-		identity: { companyId, runId } as never,
+		identity: scenario.identity ?? ({ companyId, runId } as never),
 		tools: scenario.tools ?? standard(),
 		assertActive: async () => undefined,
 		signal: new AbortController().signal,

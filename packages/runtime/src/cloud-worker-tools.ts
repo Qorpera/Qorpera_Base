@@ -684,7 +684,7 @@ function buildParentTools(
 					// A coding session: one harness, one repository, read access; it runs for the member who asked.
 					if (options.claudeRuns && a.harness !== "claude-code")
 						throw new CloudToolArgumentRefusal(
-							"This conversation is on Claude, so its coding runs on Claude Code. Dispatch with harness claude-code.",
+							"This run is on Claude, so its coding runs on Claude Code. Dispatch with harness claude-code.",
 						);
 					if (!isCloudCodingHarness(a.harness))
 						throw new CloudToolArgumentRefusal("a coding session needs harness codex, claude-code or gemini");
@@ -768,7 +768,7 @@ function buildParentTools(
 					throw new CloudToolArgumentRefusal("claimedPaths is given only with species coding");
 				else if (options.claudeRuns && a.harness !== undefined && a.harness !== "claude-code")
 					throw new CloudToolArgumentRefusal(
-						"This conversation is on Claude, so its workers run on Claude. Leave harness out.",
+						"This run is on Claude, so its workers run on Claude. Leave harness out.",
 					);
 				else if (a.harness === "claude-code" || a.harness === "codex") request.harness = a.harness;
 				else if (a.harness !== undefined)

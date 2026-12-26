@@ -155,6 +155,7 @@ export {
 	type CloudCompanyFolderProposalUnapplied,
 	type CloudCompanyFolderProposalUnit,
 	type CloudCompanyFolderRoutine,
+	type CloudCompanyFolderRoutineClaude,
 	type CloudCompanyFolderRoutineLogin,
 	type CloudCompanyFolderRoutinePage,
 	type CloudCompanyFolderTodo,

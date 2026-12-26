@@ -18,6 +18,7 @@ import type {
 	CloudCompanyFolderClient,
 	CloudCompanyFolderFileEntry,
 	CloudCompanyFolderRoutine,
+	CloudCompanyFolderRoutineClaude,
 	CloudCompanyFolderUnit,
 } from "./cloud-company-folder-client.ts";
 import { unavailable } from "./cloud-folder-file-tools.ts";
@@ -248,6 +249,7 @@ function shown(routine: CloudCompanyFolderRoutine) {
 		path: routine.path,
 		status: routine.status,
 		...(routine.pauseReason ? { pauseReason: routine.pauseReason } : {}),
+		...(routine.claude ? { claude: routine.claude } : {}),
 		nextRunAt: routine.nextRunAt,
 		runsUsed: routine.occurrences,
 		file: routine.file ? file : null,
@@ -255,7 +257,30 @@ function shown(routine: CloudCompanyFolderRoutine) {
 	};
 }
 
+const RESUME_ON_CLAUDE =
+	"This routine runs on a Claude login, and this run does not: switch it on in a conversation on Claude, or tell the member to do it in your Routines.";
+
+function waitingOnClaude({ own, state }: CloudCompanyFolderRoutineClaude, paused: boolean): string | null {
+	const login = own ? "the member's Claude login" : "its owner's Claude login";
+	if (state === "off")
+		return "It cannot run: Claude pays for no routines in this company right now. Tell the member, who can choose another login for it in your Routines.";
+	if (state === "ended" || (paused && state === "sign_in"))
+		return own
+			? "It cannot run: the member's Claude login no longer pays for it. Tell them to sign in to Claude in Settings; then resume it."
+			: "It cannot run: the Claude login that paid for it no longer does. Its owner can sign in to Claude in Settings and switch it on, or a member can choose their own login for it in your Routines.";
+	if (paused)
+		return own
+			? "It is paused, and the member's Claude login pays for it: resume it if it should still run."
+			: "It is paused: only its owner can switch it on, or a member can choose their own login for it in your Routines.";
+	if (state === "sign_in")
+		return `It waits until ${login} is signed in again in Settings, and then goes on by itself: tell the member.`;
+	return state === "used_up" ? `It waits until the limit of ${login} resets, and then goes on by itself.` : null;
+}
+
 function waiting(routine: CloudCompanyFolderRoutine): string | null {
+	const loginPause = routine.pauseReason === "needs_model_account" || routine.pauseReason === "authorization_failed";
+	if (routine.claude && (routine.status === "active" || (routine.status === "paused" && loginPause)))
+		return waitingOnClaude(routine.claude, routine.status === "paused");
 	if (routine.status !== "paused") return null;
 	if (routine.pauseReason === "needs_model_account")
 		return "It waits: no model account of the member you work for allows unattended runs yet. Tell the member it is a one-time account setting; the routine starts once it is on.";
@@ -531,7 +556,9 @@ export class CloudFolderRoutines {
 				);
 			if (request.action === "resume" && prepared.login === null)
 				return unchanged(
-					"Nothing was changed: no model account of the member you work for allows unattended runs yet, so the routine stays as it is. Tell the member it is a one-time account setting, then resume it again.",
+					indexed?.claude
+						? `Nothing was changed. ${indexed.claude.state === "ok" || indexed.claude.state === "used_up" ? RESUME_ON_CLAUDE : waitingOnClaude(indexed.claude, true)}`
+						: "Nothing was changed: no model account of the member you work for allows unattended runs yet, so the routine stays as it is. Tell the member it is a one-time account setting, then resume it again.",
 				);
 		}
 		const content = await this.#operations.execute({

@@ -595,6 +595,56 @@ it("tells the model what a conflict, a refusal, a waiting change and a routine t
 	expect(unread.next).toBe("Saved. List it (manage_routine list with this routineKey) to see how it runs now.");
 });
 
+it("advises on a missing login by the routine's own login, not the run's", async () => {
+	const f = await fixture(seeded(), {
+		login: () => ({ schema: "qorpera.routine-login/v1", runId: f.identity.runId, login: null }),
+	});
+	const read = f.folder.agentRoutines.bind(f.folder);
+	const resume = async (
+		own: boolean,
+		state: "ok" | "used_up" | "sign_in" | "ended" | "off",
+	): Promise<{ routine: { claude?: unknown }; next: string }> => {
+		f.routineStates.set("inbox", { status: "paused", pauseReason: "needs_model_account" });
+		vi.spyOn(f.folder, "agentRoutines").mockImplementationOnce(async (request, signal) => {
+			const page = await read(request, signal);
+			return { ...page, routines: page.routines.map((routine) => ({ ...routine, claude: { own, state } })) };
+		});
+		const { content } = await f
+			.routines()
+			.change({ action: "resume", operationKey: `r-${own}-${state}`, routineKey: "inbox" }, f.call());
+		return parse(content);
+	};
+	const signedOut = await resume(true, "ended");
+	expect(signedOut.routine.claude).toEqual({ own: true, state: "ended" });
+	expect(signedOut.next).toContain("sign in to Claude in Settings; then resume it");
+	expect((await resume(false, "ended")).next).toContain("Its owner can sign in to Claude in Settings");
+	expect((await resume(true, "off")).next).toContain("Claude pays for no routines in this company right now");
+	expect((await resume(true, "ok")).next).toContain("switch it on in a conversation on Claude");
+	expect(f.commits).toEqual([]);
+	expect(signedOut.next).not.toContain("one-time account setting");
+	const listed = async (status: "active" | "paused", state: "ok" | "used_up" | "sign_in" | "ended") => {
+		const g = await fixture({ folders: [ROUTINES] });
+		const saved = g.folder.agentRoutines.bind(g.folder);
+		vi.spyOn(g.folder, "agentRoutines").mockImplementation(async (request, signal) => {
+			const page = await saved(request, signal);
+			return {
+				...page,
+				routines: page.routines.map((routine) => ({
+					...routine,
+					status,
+					pauseReason: status === "paused" ? "needs_model_account" : null,
+					claude: { own: true, state },
+				})),
+			};
+		});
+		return parse((await g.routines().change(UPSERT, g.call())).content).next;
+	};
+	expect(await listed("active", "ok")).toBe("Saved: tell the member what you set up or changed.");
+	expect(await listed("active", "used_up")).toContain("waits until the limit of the member's Claude login resets");
+	expect(await listed("active", "sign_in")).toContain("signed in again in Settings");
+	expect(await listed("paused", "ended")).toContain("sign in to Claude in Settings; then resume it");
+});
+
 it("lists the routines from the index as many as fit, with a cursor, or one whole", async () => {
 	const long = "Read the inbox. ".repeat(40).trim();
 	const files: Record<string, string> = {};

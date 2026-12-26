@@ -4071,7 +4071,7 @@ describe("Gemini 4 Neon conversation runs", () => {
 			expect(schemas).not.toMatch(wrong);
 		}
 		const staff = kind !== "a worker";
-		expect(system.includes("# This conversation is on Claude")).toBe(staff);
+		expect(system.includes("# This run is on Claude")).toBe(staff);
 		expect(system).not.toMatch(/Interface sessions cannot be started|sessions cannot be started from a conversation/);
 		for (const tool of [
 			"start_surface_session",
@@ -4085,13 +4085,240 @@ describe("Gemini 4 Neon conversation runs", () => {
 		expect(system.includes("needs an answer from the member, ask on a card (ask_member)")).toBe(
 			staff && surfaceFirst,
 		);
-		expect(system.includes("A company-wide Scheduled Agent cannot be saved from a conversation on Claude yet")).toBe(
-			staff && surfaceFirst,
-		);
-		expect(system.includes("Routines cannot be saved or changed from a conversation on Claude yet")).toBe(staff);
-		expect(system).not.toContain("# Standing work");
+		expect(system).not.toMatch(/cannot be saved|cannot be changed|company-wide Scheduled Agent/);
+		expect(system.includes("A routine you save here is paid by that login too")).toBe(staff);
+		expect(system.includes("# Standing work")).toBe(staff);
+		expect(system).not.toMatch(/event for webhooks|file_change for files/);
+		expect(system.includes("save a when_done one on its file")).toBe(staff);
+		if (staff && !surfaceFirst) {
+			expect(system).toContain("Set up your daily planning routine. Then send");
+			expect(system).toContain("If the routine is missing, set it up again.");
+		}
 		if (staff) expect(schemas).toContain("harness claude-code and repository");
 		expect(schemas.includes('"create_surface"')).toBe(staff && surfaceFirst);
+	});
+
+	const ownRoutine = (f: Awaited<ReturnType<typeof claudeFixture>>) => {
+		const { id, routineKey } = f.wake.routine as { id: string; routineKey: string };
+		const path = `QorperaOS/agents/nora/routines/${routineKey}.md`;
+		f.folderFiles.set(
+			path,
+			writeRoutineFile({
+				id,
+				title: "Invoice follow-up",
+				status: "active",
+				trigger: { when: "once", at: "2026-09-02T08:00:00Z" },
+				timezone: "Europe/Copenhagen",
+				ends: null,
+				runs: null,
+				quiet: null,
+				effort: "medium",
+				reply: "optional",
+				conclusion: null,
+				instructions: "Check the inbox and file anything new.",
+			}),
+		);
+		const staged = f.stagedBytes();
+		const saved: { path: string; text: string }[] = [];
+		f.control.beginToolOperation.mockImplementation(async (_binding, input) => ({
+			run_id: f.binding.runId,
+			receipt_id: input.receiptId,
+			state: "executing",
+			result: null,
+			output_snapshot_id: null,
+			proposal_id: null,
+		}));
+		f.control.completeFolderToolOperation.mockImplementation(async (_binding, input) => ({
+			run_id: f.binding.runId,
+			receipt_id: input.receiptId,
+			state: "completed",
+			result: input.result,
+			folder_commit_id: input.folderCommitId,
+		}));
+		const original = f.pathCall.getMockImplementation()!;
+		f.pathCall.mockImplementation(async (method, args, signal) => {
+			if (method === "qorpera_folder_follow_up_run_commit") return { more: false };
+			if (method !== "qorpera_folder_commit") return original(method, args, signal);
+			const units = args.p_units as { op: string; path: string; file: { fileSha256: string } }[];
+			for (const unit of units) saved.push({ path: unit.path, text: staged.get(unit.file.fileSha256) as string });
+			return {
+				schema: "qorpera.folder-commit/v1",
+				commitId: randomUUID(),
+				seq: 2,
+				replay: false,
+				units: units.map((unit, index) => ({
+					unit: index + 1,
+					op: unit.op,
+					path: unit.path,
+					outcome: "saved",
+					version: randomUUID(),
+				})),
+			};
+		});
+		return { path, saved };
+	};
+	const NEXT_RUN = "2099-01-05T09:00:00Z";
+	const decideNext = {
+		id: "decide",
+		name: "decide_routine",
+		input: { action: "next", operationKey: "next-1", at: NEXT_RUN },
+	};
+
+	it("runs a dynamic routine on Claude: its wake is the input, and its decision is saved", async () => {
+		const f = await claudeFixture(
+			async (claude) => {
+				await claude.init();
+				await claude.answer("", [decideNext]);
+				await claude.answer("", [{ id: "final", name: "send_message", input: claudeFinal }]);
+				claude.result();
+			},
+			true,
+			{},
+			"company-dynamic",
+		);
+		const { path, saved } = ownRoutine(f);
+		const result = await f.runtime.execute(f.request, f.identityRoot, new AbortController().signal);
+		expect(result.providerSessionId).toMatch(/^claude-code:/);
+		expect(result.delivery.messageCount).toBe(1);
+		const [claude] = f.boxes;
+		const input = JSON.parse(claude?.heard[0] ?? "{}");
+		expect(input.wake).toMatchObject({
+			kind: "routine",
+			routine: { intent: "Check the inbox and file anything new.", dynamic: true },
+		});
+		expect(claude?.heard).toHaveLength(1);
+		const system = claude?.options.system ?? "";
+		for (const told of [
+			"# This run: your routine",
+			"# This routine is dynamic",
+			"# Standing work",
+			"# This run is on Claude",
+		])
+			expect(system).toContain(told);
+		expect(system).not.toMatch(/conversation is on Claude|codex/i);
+		expect(claude?.offered.map((tool) => tool.name)).toContain("decide_routine");
+		expect(claude?.results.map((entry) => entry.isError)).toEqual([false, false]);
+		expect(saved).toHaveLength(1);
+		expect(saved[0]?.path).toBe(path);
+		expect(saved[0]?.text).toMatch(/2099-01-05T09:/);
+		await expect(readFile(f.evidence, "utf8")).rejects.toThrow();
+	});
+
+	it("asks a Claude run that forgot its routine's decision once, and takes it then", async () => {
+		const f = await claudeFixture(
+			async (claude, message) => {
+				if (message === 1) {
+					await claude.init();
+					await claude.answer("Nothing new.");
+				} else await claude.answer("", [decideNext]);
+				claude.result();
+			},
+			true,
+			{},
+			"company-dynamic",
+		);
+		const { saved } = ownRoutine(f);
+		await f.runtime.execute(f.request, f.identityRoot, new AbortController().signal);
+		expect(f.boxes[0]?.heard).toHaveLength(2);
+		expect(f.boxes[0]?.heard[1]).toContain("call decide_routine now, with next or conclude");
+		expect(f.boxes[0]?.results.map((entry) => entry.isError)).toEqual([false]);
+		expect(saved).toHaveLength(1);
+	});
+
+	it("runs a company-wide Scheduled Agent on Claude with the Co-Founder's planning, and may stay silent", async () => {
+		const f = await claudeFixture(
+			async (claude) => {
+				await claude.init();
+				await claude.answer("All quiet.");
+				claude.result();
+			},
+			true,
+			{},
+			"company-silent",
+			{ surfaceFirst: true },
+		);
+		const result = await f.runtime.execute(f.request, f.identityRoot, new AbortController().signal);
+		expect(result.delivery).toEqual({ messageCount: 0, finalMessageId: null });
+		expect(f.boxes[0]?.heard).toHaveLength(1);
+		const system = f.boxes[0]?.options.system ?? "";
+		expect(system).toContain("Co-Founder Pulse (cofounder-pulse) drives Day-1/Day-2 and ongoing check-ins");
+		expect(system).toContain("Review Scheduled Agents (including cofounder-pulse) with manage_surface_automation");
+		expect(system).not.toMatch(/codex|chatgpt/i);
+		const offered = f.boxes[0]?.offered.map((tool) => tool.name) ?? [];
+		expect(offered).toEqual(expect.arrayContaining(["start_surface_session", "manage_surface_automation"]));
+		for (const absent of ["decide_routine", "send_message", "ask_member"]) expect(offered).not.toContain(absent);
+	});
+
+	it("parks an approval of a routine's run on Claude at once, with nobody there to answer", async () => {
+		const reviewId = randomUUID();
+		const f = await claudeFixture(
+			async (claude) => {
+				await claude.init();
+				await claude.answer("", [
+					{
+						id: "hire",
+						name: "hire_agent",
+						input: {
+							operationKey: "hire-1",
+							name: "Vera",
+							role: "Support",
+							jobDescription: "Answer customers.",
+							firstAssignment: "Read the open mails.",
+						},
+					},
+				]);
+				claude.result();
+			},
+			true,
+			{},
+			"company-silent",
+		);
+		const original = f.pathCall.getMockImplementation()!;
+		const parks: unknown[] = [];
+		f.pathCall.mockImplementation(async (method, args, signal) => {
+			if (method === "qorpera_begin_action_review")
+				return { schema: "qorpera.action-review-begin/v1", state: "pending", reviewId, approverName: "Ada" };
+			if (method === "qorpera_await_action_review") {
+				parks.push(args.p_park);
+				return { schema: "qorpera.action-review-await/v1", state: "parked" };
+			}
+			return original(method, args, signal);
+		});
+		await f.runtime.execute(f.request, f.identityRoot, new AbortController().signal);
+		expect(JSON.stringify(f.boxes[0]?.results[0])).toContain(
+			"APPROVAL_PENDING: The action waits for approval from Ada",
+		);
+		expect(parks).toEqual([true]);
+	});
+
+	it.each([
+		["the plan's limit", 429, "usage_limit"],
+		["a refused sign-in", 401, "sign_in_refused"],
+	])("reports %s of a routine's run on its own login", async (_what, status, signal) => {
+		const resetsAt = Math.floor(Date.now() / 1000) + 3600;
+		const f = await claudeFixture(
+			async (claude) => {
+				await claude.init();
+				if (status === 429)
+					claude.emit({ type: "rate_limit_event", rate_limit_info: { status: "rejected", resetsAt } });
+				claude.result({ is_error: true, api_error_status: status });
+			},
+			true,
+			{},
+			"company-dynamic",
+		);
+		const error = await f.runtime
+			.execute(f.request, f.identityRoot, new AbortController().signal)
+			.catch((caught: unknown) => caught);
+		expect(nativeRuntimeFailureMetadata(error)).toMatchObject({ stage: "claude-engine", usageSignal: signal });
+		expect(rpcCalls(f, "qorpera_record_provider_usage_signal").map(([, args]) => args)).toEqual([
+			{
+				p_binding: f.binding,
+				p_signal_kind: signal,
+				...(status === 429 ? { p_resets_at: new Date(resetsAt * 1000).toISOString() } : {}),
+			},
+		]);
+		expect(f.boxes[0]?.heard).toHaveLength(1);
 	});
 
 	it("starts a paused Claude run's second attempt from its earlier receipts", async () => {
@@ -4638,7 +4865,7 @@ describe("Gemini 4 Neon conversation runs", () => {
 			/company_write|steer_surface_session|manage_worker|send_message|codex|chatgpt/i,
 		);
 		expect(run.claude?.options.system).toContain("you are the independent reviewer");
-		expect(run.claude?.options.system).not.toMatch(/# This conversation is on Claude|codex|chatgpt/i);
+		expect(run.claude?.options.system).not.toMatch(/# This run is on Claude|codex|chatgpt/i);
 		expect(JSON.stringify(run.claude?.results[0]?.content)).toContain("Put the yearly price first.");
 		expect(run.verdicts).toEqual([
 			{
