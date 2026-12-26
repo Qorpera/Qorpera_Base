@@ -210,6 +210,7 @@ const CLAUDE_OUTAGE = phrase(
 	"Claude had too much to do or a server error while this run was working. This is usually brief, and the login is fine.",
 );
 
+const CLAUDE_PASSED_BY = phrase("This waited for a new Claude sign-in. A newer message went on without it.");
 const CLAUDE_LOGIN_ENDED = phrase(
 	"The Claude login that paid for this work is no longer signed in, so the work stopped. Sign in to Claude in Settings → AI subscriptions, or choose another model for this conversation.",
 );
@@ -294,6 +295,7 @@ export function runFailureReason(
 ): string {
 	const kind = classifyRunFailure(lastError, jobStatus, usageLimit, rateLimited, signInRefused);
 	const claude = payer.provider === "anthropic";
+	if ((lastError ?? "").includes("[code=CLAUDE_SIGN_IN_PASSED_BY]")) return t(CLAUDE_PASSED_BY);
 	if (claude && stopped.loginEnded) return t(payer.own === true ? CLAUDE_LOGIN_ENDED : CLAUDE_LOGIN_ENDED_FOR_OTHERS);
 	if (claude && stopped.outage && !usageLimit && !rateLimited && !signInRefused) return t(CLAUDE_OUTAGE);
 	if (kind === "rate_limited" && ownMessage === true)

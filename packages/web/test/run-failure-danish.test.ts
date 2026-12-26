@@ -110,6 +110,18 @@ describe("a run Claude paid for", () => {
 		);
 	});
 
+	it("says that a newer message went on without one that waited for a sign-in", () => {
+		const passed = "A newer message went on without it [code=CLAUDE_SIGN_IN_PASSED_BY]";
+		setLanguagePreference("en");
+		expect(runFailureReason(passed, "failed", false, claude(true))).toBe(
+			"This waited for a new Claude sign-in. A newer message went on without it.",
+		);
+		setLanguagePreference("da");
+		expect(runFailureReason(passed, "failed", false, claude(false))).toBe(
+			"Den ventede på, at der blev logget ind på Claude igen. En nyere besked fortsatte uden den.",
+		);
+	});
+
 	it("leaves ChatGPT and Gemini runs in the words they had", () => {
 		setLanguagePreference("en");
 		for (const own of [true, false])
