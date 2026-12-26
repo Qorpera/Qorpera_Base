@@ -1622,7 +1622,7 @@ export class AppWorkbenchView {
 			return h(
 				"article",
 				{ class: "workbench-msg is-assistant" },
-				h("div", { class: "workbench-msg-body" }, cachedSurfaceMarkdown(message.text)),
+				h("div", { class: "workbench-msg-body" }, cachedSurfaceMarkdown(claudeSessionText(message.text))),
 			);
 		}
 		if (message.authorKind === "agent") {

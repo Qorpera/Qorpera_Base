@@ -277,7 +277,7 @@ function messageRow(
 		return h(
 			"div",
 			{ class: "surface-message is-session", title: fmtTime(message.createdAt) },
-			cachedSurfaceMarkdown(message.text),
+			cachedSurfaceMarkdown(claudeSessionText(message.text)),
 		);
 	if (message.authorKind === "agent") {
 		const label = message.authorLabel?.trim() || "Co-Founder";
