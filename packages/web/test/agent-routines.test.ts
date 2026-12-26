@@ -993,6 +993,7 @@ describe("agent routines section", () => {
 			paused(5, "agent_archived"),
 			paused(6, "something_new"),
 			paused(7),
+			paused(8, "provider_refused"),
 		];
 		// The line says when it runs, then why it waits.
 		const reasons = (root: Element) => rowsOf(root).map((row) => line(row)?.split(" · ").at(-1));
@@ -1006,6 +1007,7 @@ describe("agent routines section", () => {
 			"Paused when its agent was archived",
 			"Paused",
 			"Paused",
+			"Paused: ChatGPT refused its last runs",
 		]);
 		expect(rowsOf(f.view.el).every((row) => row.classList.contains("is-quiet"))).toBe(true);
 		// An active agent's paused routine resumes from its switch as before.

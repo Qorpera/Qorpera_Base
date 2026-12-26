@@ -302,6 +302,10 @@ it("saves over an existing file with its id, its version and its effort, and ans
 	expect(f.logins).toHaveLength(1);
 	expect(f.operationControl.beginToolOperation.mock.calls.length).toBe(begun);
 	// Over the platform's pause it points at resume, and over an ended routine at a later end.
+	f.routineStates.set("inbox", { status: "paused", pauseReason: "provider_refused" });
+	expect(parse((await routines.change({ ...UPSERT, operationKey: "inbox-refused" }, f.call())).content).next).toBe(
+		"Nothing to change: the routine already reads like this. To switch it back on, use resume.",
+	);
 	f.routineStates.set("inbox", { status: "paused", pauseReason: "member" });
 	expect(parse((await routines.change({ ...UPSERT, operationKey: "inbox-3" }, f.call())).content).next).toBe(
 		"Nothing to change: the routine already reads like this. To switch it back on, use resume.",
@@ -365,6 +369,8 @@ it("resumes the platform's pause by saving the file unchanged, and keeps it whil
 	// The same bytes, over the version read.
 	expect(f.text(`${ROUTINES}/inbox.md`)).toBe(text);
 	expect(f.routineStates.has("inbox")).toBe(false);
+	f.routineStates.set("inbox", { status: "paused", pauseReason: "provider_refused" });
+	expect(await resume("resume-refused")).toMatchObject({ outcome: "saved", routine: { status: "active" } });
 	// The wake's refusals of work, in the runtime's words.
 	f.routineStates.set("inbox", { status: "paused", pauseReason: "member" });
 	for (const [kind, words] of [
@@ -568,12 +574,12 @@ it("tells the model what a conflict, a refusal, a waiting change and a routine t
 	// Saved with no paying login: it waits for a model account, and the read-back says so.
 	let states: Map<string, unknown> | undefined;
 	let runId = "";
+	let pauseReason = "needs_model_account";
 	const w = await fixture(
 		{ folders: [ROUTINES] },
 		{
 			hook: (path) => {
-				if (path.endsWith("/inbox.md"))
-					states?.set("inbox", { status: "paused", pauseReason: "needs_model_account" });
+				if (path.endsWith("/inbox.md")) states?.set("inbox", { status: "paused", pauseReason });
 				return null;
 			},
 			login: () => ({ schema: "qorpera.routine-login/v1", runId, login: null }),
@@ -587,6 +593,12 @@ it("tells the model what a conflict, a refusal, a waiting change and a routine t
 		routine: { status: "paused", pauseReason: "needs_model_account" },
 	});
 	expect(waiting.next).toContain("no model account of the member you work for allows unattended runs yet");
+	pauseReason = "provider_refused";
+	const refusedRuns = parse(
+		(await w.routines().change({ ...UPSERT, operationKey: "inbox-refused", title: "Inbox, again" }, w.call()))
+			.content,
+	);
+	expect(refusedRuns.next).toContain("ChatGPT refused its last runs");
 	// A read-back that fails never fails the saved change.
 	const x = await fixture({ folders: [ROUTINES] });
 	vi.spyOn(x.folder, "agentRoutines").mockRejectedValueOnce(new Error("index unavailable"));

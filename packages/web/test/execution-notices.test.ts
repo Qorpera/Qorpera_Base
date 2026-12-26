@@ -289,6 +289,26 @@ describe("company notices", () => {
 		);
 	});
 
+	it("tells a member that ChatGPT refused a routine's runs, and stays quiet for one that only waits for a login", async () => {
+		const routine = (refused: boolean, n: number): MemberNotification => ({
+			...item(n),
+			kind: "routine_needs_model_account",
+			subject: {
+				schema: "routine-needs-model-account",
+				staffAgentId: id(60),
+				routineId: id(61),
+				title: "Morning brief",
+				...(refused ? { refused: true as const } : {}),
+			},
+		});
+		const waits = setup([routine(false, 77)]);
+		await settle();
+		expect(waits.view.el.hidden).toBe(true);
+		const refused = setup([routine(true, 78)]);
+		await settle();
+		expect(refused.view.el.textContent).toContain("Morning brief is paused because ChatGPT refused its last runs.");
+	});
+
 	it("silences operational run_no_progress and machine-capacity notices", async () => {
 		const stalled: MemberNotification = {
 			...item(78),
