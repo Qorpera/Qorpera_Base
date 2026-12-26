@@ -427,6 +427,26 @@ describe("the lines the cloud writes into a session on Claude", () => {
 		expect(await shown("Another line")).toBe("Another line");
 	});
 
+	it("translates a line that the cloud stored as the session's own answer", async () => {
+		setLanguagePreference("da");
+		const line =
+			"The Claude login that pays for this session cannot pay right now. Its owner can sign in to Claude in Settings, then reply here to go on.";
+		const store = await storeOf([
+			paid({}, { state: "failed", messages: [sessionMessage(MESSAGE_IDS[0], "session", line)] }),
+		]);
+		const drawer = new SurfaceSessionDrawer(store, lifetime());
+		store.openDrawer(SURFACE, SESSION);
+		drawer.update(store.state.surfaces[0]!);
+		const answer = drawer.el.querySelector(".surface-message.is-session")!.textContent;
+		expect(answer).not.toContain("cannot pay right now");
+		expect(answer).toContain("Indstillinger");
+		expect(
+			await shown(
+				"These changes overlap, and the Claude login of the member who approved cannot pay for combining them right now. They can sign in to Claude in Settings, then approve again.",
+			),
+		).toContain("godkende igen");
+	});
+
 	it("leaves them as written in English", async () => {
 		expect(await shown(REPAIR)).toBe(REPAIR);
 		expect(await shown(`${NOT_TOLD}The build failed.`)).toBe(`${NOT_TOLD}The build failed.`);
