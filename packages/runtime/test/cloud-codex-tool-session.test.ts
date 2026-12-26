@@ -1111,6 +1111,7 @@ it.each([
 	["diagnostic-binding", "provider_failed"],
 	["terminal-error-notice", "budget_exhausted"],
 	["terminal-http-error", "transport_unavailable"],
+	["terminal-named-rate-error", "transport_unavailable"],
 	["unknown-error-notice", "provider_failed"],
 	["failed-turn", "provider_failed"],
 ])("classifies bound native failure metadata without exposing diagnostic text: %s", async (mode, category) => {
@@ -1812,6 +1813,7 @@ function reviewRun(
 		| "review-no-verdict"
 		| "review-busy-notice"
 		| "review-busy-turn"
+		| "review-busy-named"
 		| "review-busy-retrying"
 		| "review-wrong-tool"
 		| "review-context"
@@ -1950,6 +1952,7 @@ it("tells the review step that a reviewer the provider turned away is busy, so i
 	for (const [mode, busy] of [
 		["review-busy-notice", true],
 		["review-busy-turn", true],
+		["review-busy-named", true],
 		["review-busy-retrying", false],
 	] as const) {
 		const { result, execute, evidence, reviewErrors } = reviewRun(mode);

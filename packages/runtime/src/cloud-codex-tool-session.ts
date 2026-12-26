@@ -586,6 +586,7 @@ function nativeErrorCategory(value: unknown): CloudRuntimeErrorCategory | undefi
 	if (typeof value === "string") {
 		if (["contextWindowExceeded", "sessionBudgetExceeded", "usageLimitExceeded"].includes(value))
 			return "budget_exhausted";
+		if (value === "rateLimitExceeded") return "transport_unavailable";
 		if (CODEX_ERROR_NAMES.includes(value)) return "provider_failed";
 		return undefined;
 	}

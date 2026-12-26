@@ -501,6 +501,10 @@ async function handle(message) {
 			write({ method: "turn/completed", params: { threadId: activeThreadId, turn: { id: activeTurnId, status: retrying ? "completed" : "failed", error: null } } });
 			return;
 		}
+		if (mode === "review-busy-named") {
+			write({ method: "turn/completed", params: { threadId: activeThreadId, turn: { id: activeTurnId, status: "failed", error: { message: "Rate limit", codexErrorInfo: "rateLimitExceeded" } } } });
+			return;
+		}
 		if (mode === "review-busy-turn") {
 			write({ method: "turn/completed", params: { threadId: activeThreadId, turn: { id: activeTurnId, status: "failed", error: { message: "Usage limit", codexErrorInfo: "usageLimitExceeded" } } } });
 			return;
