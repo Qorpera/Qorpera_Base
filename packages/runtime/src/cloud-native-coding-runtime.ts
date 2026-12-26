@@ -2199,7 +2199,11 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 									throw claudeFailure("CODING_CLAUDE_RATE_LIMITED", "provider_failed", "usage_limit");
 								}
 								if (stream.limit && turnedAway)
-									throw claudeFailure("CODING_CLAUDE_RATE_LIMITED", "provider_failed", "rate_limited");
+									throw claudeFailure(
+										claudePays ? "CODING_CLAUDE_BUSY" : "CODING_CLAUDE_RATE_LIMITED",
+										"provider_failed",
+										"rate_limited",
+									);
 								outage = (stream.errorStatus ?? 0) >= 500;
 								if (stream.init === null) {
 									const boxErr = new Error(
