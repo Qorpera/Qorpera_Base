@@ -1083,6 +1083,10 @@ class ClaudeReviewerReading {
 		return event.type === "result" ? event : undefined;
 	}
 
+	async finish(): Promise<void> {
+		await this.#use?.finish();
+	}
+
 	async verdict(result: ClaudeVerdictResult): Promise<unknown> {
 		if (!this.#started) throw new Error("The reviewer gave no verdict");
 		if (!this.#use) return parseClaudeVerdictResult(result);
@@ -1217,6 +1221,7 @@ export class WarmClaudeReviewer {
 		const closing = (async () => {
 			killClaudeBoxChild(session.child);
 			await waitClaudeBoxExit(session.exited);
+			await session.reading.finish();
 			await session.relay?.close().catch(() => undefined);
 			await rm(session.root, { recursive: true, force: true }).catch(() => undefined);
 		})();
@@ -1449,6 +1454,7 @@ async function runClaudeReviewer(
 	let child: ChildProcess | undefined;
 	let exited: Promise<void> | undefined;
 	const kill = (): void => killClaudeBoxChild(child);
+	const reading = new ClaudeReviewerReading(options);
 	try {
 		await prepareReviewerRoot(root, input.instructions, login);
 		let relayPath = options.relayPath;
@@ -1506,7 +1512,6 @@ async function runClaudeReviewer(
 		await exited;
 		signal.throwIfAborted();
 		try {
-			const reading = new ClaudeReviewerReading(options);
 			let result: ClaudeVerdictResult | undefined;
 			for (const line of out.split("\n")) result = reading.line(line) ?? result;
 			if (!result) throw new Error("The reviewer gave no verdict");
@@ -1521,6 +1526,7 @@ async function runClaudeReviewer(
 		signal.removeEventListener("abort", kill);
 		kill();
 		await waitClaudeBoxExit(exited);
+		await reading.finish();
 		await ownedRelay?.close().catch(() => undefined);
 		await rm(root, { recursive: true, force: true }).catch(() => undefined);
 	}

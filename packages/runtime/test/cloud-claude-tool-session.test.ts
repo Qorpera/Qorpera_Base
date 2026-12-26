@@ -650,7 +650,7 @@ describe("a turn paid by an API key", () => {
 			},
 			reportKeyUse: async (report) => {
 				reports.push(report);
-				return input.answer?.(report, reports.length) ?? GO_ON;
+				return input.answer ? input.answer(report, reports.length) : GO_ON;
 			},
 			options: { onLimit: (at) => limits.push(at), ...input.options },
 		});
@@ -812,6 +812,26 @@ describe("a turn paid by an API key", () => {
 		expect(new Set(replaced.reports.map((report) => report.claudeLoginId))).toEqual(
 			new Set(["22222222-2222-4222-8222-222222222222"]),
 		);
+	});
+
+	it("sends the last totals once more when the run's job ended midway", async () => {
+		const job = new AbortController();
+		const ran = await keyed({
+			options: { signal: job.signal },
+			answer: (_report, n) => {
+				if (n > 1) return GO_ON;
+				job.abort(new Error("The job ended"));
+				return {};
+			},
+			script: async (claude) => {
+				await claude.init();
+				await claude.answer("", [{ id: "toolu_1", name: "read_file" }]);
+			},
+		});
+		expect(ran.error).toBeDefined();
+		expect(ran.claude.results).toEqual([]);
+		expect(ran.reports.length).toBeGreaterThan(1);
+		expect(ran.reports.at(-1)?.models).toMatchObject([{ input: 100, output: 7 }]);
 	});
 
 	it("runs no key it cannot meter", async () => {
