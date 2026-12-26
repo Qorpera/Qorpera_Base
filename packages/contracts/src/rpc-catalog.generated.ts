@@ -11,8 +11,8 @@ export interface RpcCatalogEntry {
 export const RPC_CATALOG_META = {
 	migrationCount: 1012,
 	lastMigration: "20260930995000_claude_routines_run.sql",
-	migrationsSha256: "d2f51b24e3a1b832b906376868661f1393e0432c2dee69812d8d62b50c7dba0c",
-	rpcCount: 3272,
+	migrationsSha256: "3e72d35bfa04e0efade428064498ea788b4f83f925eed724a263c0dc25a92ac9",
+	rpcCount: 3273,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -2619,6 +2619,7 @@ export const RPC_CATALOG = {
 	qorpera_run_gives_way: { overloads: [{ r: ["p_run","p_in_person","p_binding_id"], o: [] }], roles: [] },
 	qorpera_run_had_effect: { overloads: [{ r: ["p_run_id"], o: [] }], roles: [] },
 	qorpera_run_head_follows_session_pin: { overloads: [{ r: ["p_run","p_session_snapshot_id"], o: [] }], roles: [] },
+	qorpera_run_held_by_login: { overloads: [{ r: ["p_run"], o: [] }], roles: [] },
 	qorpera_run_image_gemini_key: { overloads: [{ r: ["p_run"], o: [] }], roles: [] },
 	qorpera_run_is_gemini_coding: { overloads: [{ r: ["p_run"], o: [] }], roles: [] },
 	qorpera_run_is_gemini_conversation: { overloads: [{ r: ["p_run"], o: [] }], roles: [] },

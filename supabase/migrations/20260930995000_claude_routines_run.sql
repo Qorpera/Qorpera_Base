@@ -291,6 +291,13 @@ select pg_temp.crr_replace('public.qorpera_routine_occurrence_count(uuid)'::regp
 			join public.qorpera_runner_jobs as job on job.id = run.job_id
 			where run.id = wake.run_id and position('[code=ROUTINE_LOGIN_CHANGED]' in coalesce(job.last_error, '')) > 0))$new$);
 
+create function public.qorpera_run_held_by_login(p_run public.qorpera_execution_runs)
+returns boolean language sql stable security definer set search_path = '' as $$
+	select exists (select 1 from public.qorpera_claude_logins as login where login.status = 'needs_sign_in'
+			and login.id = public.qorpera_binding_claude_login(p_run.sponsor_binding_id))
+		or (not public.qorpera_run_rate_limit_pause(p_run.id) and (public.qorpera_run_usage_pause(p_run.id) is not null
+			or public.qorpera_sponsor_waits_for_usage_limit(p_run.sponsor_binding_id, p_run.sponsor_version)))
+$$;
 create function public.qorpera_end_left_routine_runs(p_routine_id uuid, p_connection_id uuid)
 returns boolean language plpgsql security definer set search_path = '' as $$
 declare v_job uuid; v_ended boolean := false;
@@ -303,10 +310,7 @@ begin
 			and public.qorpera_sponsor_binding_connection(run.sponsor_binding_id) is distinct from p_connection_id
 			and (public.qorpera_binding_claude_login(run.sponsor_binding_id) is not null
 				or exists (select 1 from public.qorpera_claude_login_links as link where link.connection_id = p_connection_id))
-			and (exists (select 1 from public.qorpera_claude_logins as login where login.status = 'needs_sign_in'
-					and login.id = public.qorpera_binding_claude_login(run.sponsor_binding_id))
-				or (not public.qorpera_run_rate_limit_pause(run.id) and (public.qorpera_run_usage_pause(run.id) is not null
-					or public.qorpera_sponsor_waits_for_usage_limit(run.sponsor_binding_id, run.sponsor_version))))
+			and public.qorpera_run_held_by_login(run)
 		order by job.id for update of job skip locked
 	loop
 		perform public.qorpera_terminalize_runner_attempt(v_job, 'failed',
@@ -316,18 +320,18 @@ begin
 	return v_ended;
 end $$;
 create function public.qorpera_end_left_runs()
-returns void language plpgsql security definer set search_path = '' as $$
+returns void language plpgsql security definer set search_path = '' set lock_timeout = '2s' as $$
 declare v_left record;
 begin
 	if not exists (select 1 from public.qorpera_claude_login_links) then return; end if;
 	for v_left in with waiting as materialized (
-			select distinct wake.routine_id, wake.sponsor_binding_id
+			select wake.routine_id, wake.run_id, public.qorpera_sponsor_binding_connection(wake.sponsor_binding_id) as held_by
 			from public.qorpera_runner_jobs as job
 			join public.qorpera_wake_occurrences as wake on wake.run_id = job.run_id and wake.wake_kind = 'routine'
 				and wake.status = 'materialized'
 			where job.status = 'queued'
-		), compared as (
-			select waiting.routine_id, public.qorpera_sponsor_binding_connection(waiting.sponsor_binding_id) as held_by,
+		), compared as materialized (
+			select waiting.routine_id, waiting.run_id, waiting.held_by,
 				public.qorpera_sponsor_binding_connection(payer.binding_id) as connection_id
 			from waiting cross join lateral (
 				select case when routine.folder_path is not null then (select version.sponsor_binding_id
@@ -336,17 +340,24 @@ begin
 					else automation.claude_binding_id end as binding_id
 				from public.qorpera_cloud_routines as routine
 				left join public.qorpera_surface_automations as automation on automation.id = routine.client_routine_id
-				where routine.id = waiting.routine_id and routine.status = 'active'
-					and (routine.folder_path is not null or automation.enabled)
+				where routine.id = waiting.routine_id and routine.status in ('active', 'paused')
+					and (routine.folder_path is not null or automation.id is not null)
 				limit 1) as payer
 		)
-		select compared.routine_id, compared.connection_id from compared
+		select distinct compared.routine_id, compared.connection_id from compared
+		join public.qorpera_execution_runs as run on run.id = compared.run_id
 		where compared.held_by is distinct from compared.connection_id
 			and (public.qorpera_connection_claude_login(compared.held_by) is not null
 				or public.qorpera_connection_claude_login(compared.connection_id) is not null)
+			and public.qorpera_run_held_by_login(run)
+		order by compared.routine_id
 		limit 100
 	loop
-		perform public.qorpera_end_left_routine_runs(v_left.routine_id, v_left.connection_id);
+		begin
+			perform public.qorpera_end_left_routine_runs(v_left.routine_id, v_left.connection_id);
+		exception when others then
+			raise warning 'qorpera_end_left_runs, routine %: % (%)', v_left.routine_id, sqlerrm, sqlstate;
+		end;
 	end loop;
 end $$;
 select pg_temp.crr_replace('public.qorpera_set_routine_login(uuid,uuid,boolean)'::regprocedure,
@@ -627,6 +638,7 @@ begin
 		'public.qorpera_claude_sign_in_missing(uuid,uuid)',
 		'public.qorpera_routine_run_waits(uuid)',
 		'public.qorpera_keep_claude_notice(uuid,text,uuid,text)',
+		'public.qorpera_run_held_by_login(public.qorpera_execution_runs)',
 		'public.qorpera_end_left_routine_runs(uuid,uuid)',
 		'public.qorpera_end_left_runs()',
 		'public.qorpera_surface_automation_left_login()',

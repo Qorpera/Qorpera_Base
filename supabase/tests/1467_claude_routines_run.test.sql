@@ -1064,7 +1064,7 @@ end $$;
 rollback to savepoint crr_clock;
 do $$
 declare v_dana constant uuid := pg_temp.cis_dana(); v_owner uuid := pg_temp.clp_owner(); v_id uuid; v_run jsonb; v_old uuid; v_text text;
-	v_gpt uuid := public.qorpera_sponsor_binding_connection(pg_temp.cwf_gpt()); v_way text;
+	v_gpt uuid := public.qorpera_sponsor_binding_connection(pg_temp.cwf_gpt()); v_way text; v_other uuid; v_beside uuid; v_fails uuid; v_second jsonb;
 begin
 	perform pg_temp.crt_conversation(v_owner, 'gpt-6.2-sol');
 	foreach v_way in array array['to Claude', 'to ChatGPT', 'last run'] loop
@@ -1122,6 +1122,45 @@ begin
 	end;
 	v_id := (pg_temp.cis_member(v_owner, format('select public.qorpera_create_surface_automation(%L, ''Wide'', ''Check it'', ''Every day · 09:00'')',
 		pg_temp.clp_company())) ->> 'id')::uuid;
+	begin
+		perform pg_temp.crr_set(v_id, true);
+		perform pg_temp.crr_expect(v_id, 'started');
+		v_run := pg_temp.cwf_go(pg_temp.crr_waiting(v_id));
+		perform pg_temp.base_assert(pg_temp.crr_set(v_id, false) = 'ok', '33: chosen while it runs, then switched off');
+		v_old := pg_temp.crr_pause(v_run);
+		perform pg_temp.cis_member(v_owner, format('select public.qorpera_toggle_automation(%L, false)', v_id));
+		perform pg_temp.crr_sweep();
+		perform pg_temp.base_assert(pg_temp.crr_left(v_old), '33: a run of one switched off does not wait for the old login either');
+		raise exception 'crr-undo';
+	exception when raise_exception then if sqlerrm <> 'crr-undo' then raise; end if;
+	end;
+	begin
+		perform pg_temp.crr_expect(v_id, 'started');
+		v_run := pg_temp.cwf_go(pg_temp.crr_waiting(v_id));
+		perform pg_temp.base_assert(pg_temp.crr_set(v_id, true) = 'ok', '33: two are left at once');
+		v_other := pg_temp.crt_new(pg_temp.crt_member(v_dana), 'beside', '{"trigger":{"when":"every","minutes":5,"starts":null}}');
+		perform pg_temp.crr_slots(v_other, '{queued}', '33: a second');
+		v_second := pg_temp.cwf_go(pg_temp.crr_of(v_other));
+		v_text := pg_temp.crt_pick(v_owner, v_other, null, v_gpt);
+		perform pg_temp.base_assert(v_text = 'ok', '33: and its login is picked: ' || v_text);
+		v_old := pg_temp.crr_pause(v_run);
+		v_beside := pg_temp.crr_pause(v_second);
+		foreach v_fails in array array[v_other, (select routine_id from public.qorpera_surface_automations where id = v_id)] loop
+			begin
+				alter function public.qorpera_end_left_routine_runs(uuid, uuid) rename to crr_end_left_routine_runs;
+				execute format('create function public.qorpera_end_left_routine_runs(p_routine_id uuid, p_connection_id uuid) returns boolean '
+					|| 'language plpgsql as $f$ begin if p_routine_id = %L then raise exception ''broken''; end if; '
+					|| 'return public.crr_end_left_routine_runs(p_routine_id, p_connection_id); end $f$', v_fails);
+				perform pg_temp.crr_sweep();
+				perform pg_temp.base_assert(pg_temp.crr_left(v_old) = (v_fails = v_other) and pg_temp.crr_left(v_beside) = (v_fails <> v_other),
+					'33: one that fails leaves the other alone');
+				raise exception 'crr-undo';
+			exception when raise_exception then if sqlerrm <> 'crr-undo' then raise; end if;
+			end;
+		end loop;
+		raise exception 'crr-undo';
+	exception when raise_exception then if sqlerrm <> 'crr-undo' then raise; end if;
+	end;
 	foreach v_way in array array['to Claude', 'to ChatGPT', 'stays'] loop
 		begin
 			if v_way <> 'to Claude' then perform pg_temp.crr_set(v_id, true); end if;
