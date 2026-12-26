@@ -494,3 +494,22 @@ begin
 	end loop;
 end $$;
 grant execute on function public.qorpera_set_automation_login(uuid,boolean) to authenticated;
+
+do $$
+declare v_definition text := pg_get_functiondef('public.qorpera_company_state_index_routine(uuid,uuid,uuid,text,uuid,jsonb)'::regprocedure);
+	c_old constant text := $old$folder_retired_at = null, updated_at = statement_timestamp()
+	where id = v_id;
+$old$;
+begin
+	if (length(v_definition) - length(replace(v_definition, c_old, ''))) / length(c_old) <> 1 then
+		raise exception '20260930995000 anchor differs in qorpera_company_state_index_routine'; end if;
+	execute replace(v_definition, c_old, c_old || $new$	if not v_paid and v_reason = 'needs_model_account' then
+		perform public.qorpera_tell_claude_owner(p_profile_id, public.qorpera_claude_binding_owner(v_pay.binding_id),
+			'routine:' || v_id::text, jsonb_build_object('routineId', v_id, 'staffAgentId', v_owner, 'title', p_parse ->> 'title',
+				'claude', paid.state))
+		from (select public.qorpera_claude_binding_state(p_profile_id, v_pay.binding_id) ->> 'state' as state
+			where public.qorpera_binding_claude_login(v_pay.binding_id) is not null) as paid
+		where paid.state in ('ended', 'off');
+	end if;
+$new$);
+end $$;

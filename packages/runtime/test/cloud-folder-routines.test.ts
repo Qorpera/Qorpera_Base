@@ -620,6 +620,7 @@ it("advises on a missing login by the routine's own login, not the run's", async
 	expect((await resume(false, "ended")).next).toContain("Its owner can sign in to Claude in Settings");
 	expect((await resume(true, "off")).next).toContain("Claude pays for no routines in this company right now");
 	expect((await resume(true, "ok")).next).toContain("switch it on in a conversation on Claude");
+	expect((await resume(false, "ok")).next).toContain("only its owner can switch it on");
 	expect(f.commits).toEqual([]);
 	expect(signedOut.next).not.toContain("one-time account setting");
 	const listed = async (status: "active" | "paused", state: "ok" | "used_up" | "sign_in" | "ended") => {

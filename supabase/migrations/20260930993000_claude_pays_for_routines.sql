@@ -141,7 +141,7 @@ returns text language plpgsql stable security definer set search_path = '' as $$
 declare
 	c_stop constant text[] := array['status', 'conclusion'];
 	v_owner uuid; v_run_owner uuid; v_user uuid := coalesce(p_actor ->> 'userId', p_actor ->> 'requesterUserId')::uuid;
-	v_run uuid := (p_actor ->> 'runId')::uuid;
+	v_run uuid := (p_actor ->> 'runId')::uuid; v_own boolean;
 begin
 	if p_actor ->> 'kind' = 'platform' or p_version.routine_id is null or p_row.profile_id is distinct from p_profile_id then
 		return null; end if;
@@ -150,12 +150,17 @@ begin
 	from public.qorpera_execution_runs as run where run.id = v_run and p_actor ->> 'kind' = 'staff_agent';
 	if v_owner is null and v_run_owner is null then return null; end if;
 	if public.qorpera_routine_claude_saver(p_version.sponsor_binding_id, v_user, p_actor ->> 'kind', v_run) then return null; end if;
+	v_own := p_actor ->> 'kind' = 'staff_agent' and public.qorpera_company_state_routine_of_run(v_run) = p_row.id;
+	if v_own and p_parse - 'trigger' = p_prev - 'trigger' and p_parse ->> 'status' = 'active'
+		and p_parse #>> '{trigger,when}' = 'once' then
+		return null; end if;
 	if p_parse is not null and p_prev is not null and p_parse - c_stop = p_prev - c_stop
 		and (p_parse ->> 'status' in ('paused', 'concluded') or (p_parse = p_prev and (p_row.folder_retired_at is not null
 			or p_row.status = 'retired'
 			or not public.qorpera_company_state_routine_restarts(p_row, p_prev, p_parse, p_actor ->> 'kind')))) then
 		return null; end if;
 	return case
+		when v_own then 'a member chose another login for this routine while this run worked: set only its next time, or conclude it'
 		when v_owner is null then 'this routine is not paid by the Claude login this conversation runs on. It can be paused or '
 			|| 'removed from here, or a member can choose its login in the agent''s Routines'
 		when v_owner = v_user then 'this routine runs on a Claude login: change it in a conversation on Claude, or in the '
@@ -225,12 +230,18 @@ select pg_temp.crt_replace('public.qorpera_company_state_routine_saver_pays(publ
 	sides.old, sides.new)
 from (values ($old$	user_id := p_commit.requester_id;
 $old$, $new$	user_id := p_commit.requester_id;
+	if p_commit.run_id is not null and p_commit.sponsor_binding_id is null then
+		select run.sponsor_binding_id, run.sponsor_version into p_commit.sponsor_binding_id, p_commit.sponsor_version
+		from public.qorpera_execution_runs as run where run.id = p_commit.run_id
+			and public.qorpera_binding_claude_login(run.sponsor_binding_id) is not null;
+	end if;
 	if p_current.routine_id is not null and (case when public.qorpera_binding_claude_login(p_current.sponsor_binding_id) is null
 		then p_commit.run_id is not null and public.qorpera_binding_claude_login(p_commit.sponsor_binding_id) is not null
 		else not public.qorpera_routine_claude_saver(p_current.sponsor_binding_id, p_commit.requester_id, p_commit.actor_kind,
 			p_commit.run_id) end) then
 		binding_id := p_current.sponsor_binding_id; version := p_current.sponsor_version; user_id := p_current.created_by_user_id;
-		paid := false;
+		paid := coalesce(public.qorpera_company_state_routine_of_run(p_commit.run_id) = p_current.routine_id, false)
+			and public.qorpera_company_state_routine_paid(p_current);
 		return;
 	end if;
 	if p_current.routine_id is null and p_commit.actor_kind = 'member' and p_clock
