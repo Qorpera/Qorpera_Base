@@ -191,6 +191,24 @@ begin
 	end loop;
 end $$;
 
+create function pg_temp.lim_live(p_staff uuid) returns uuid[] language sql as $$
+	select coalesce(array_agg(run.id), '{}') from public.qorpera_execution_runs as run
+	join public.qorpera_runner_jobs as job on job.id = run.job_id and job.status in ('queued', 'leased')
+	where run.session_id = pg_temp.clp_session(p_staff)
+$$;
+create function pg_temp.lim_passed(p_step text, p_staff uuid, p_run uuid) returns uuid language plpgsql as $$
+declare v_wake public.qorpera_wake_occurrences := pg_temp.clp_newest(p_staff); v_job public.qorpera_runner_jobs := pg_temp.lim_job(p_run);
+begin
+	perform pg_temp.base_assert(v_wake.wake_kind = 'room' and v_wake.run_id is not null
+		and pg_temp.lim_live(p_staff) = array[v_wake.run_id], p_step || ' starts, alone in its conversation: ' || to_jsonb(v_wake)::text);
+	perform pg_temp.base_assert(v_job.status = 'failed'
+		and v_job.last_error = 'A newer message went on without it [code=CLAUDE_SIGN_IN_PASSED_BY]',
+		p_step || ' ends the run that waited: ' || to_jsonb(v_job)::text);
+	return v_wake.run_id;
+end $$;
+create function pg_temp.lim_inline(p_on boolean) returns void language sql as $$
+	update public.qorpera_orchestrator_wake_settings set enabled = p_on
+$$;
 create function pg_temp.lim_moved(p_step text) returns void language plpgsql as $$
 declare v_new uuid := pg_temp.lim('new')::uuid; v_paused public.qorpera_execution_runs; v jsonb; v_id uuid;
 	v_worker uuid := '14620000-0000-4000-8000-0000000000d1'; v_link public.qorpera_claude_login_links;
@@ -260,6 +278,16 @@ declare v_next jsonb := pg_temp.lim_start(pg_temp.lim_run(pg_temp.lim('bob')::js
 begin
 	perform pg_temp.base_assert(pg_temp.lim_open(v_next) ->> 'claudeLoginId' = pg_temp.lim_one()::text,
 		'1: at the reset it goes on with the same login');
+end $$;
+rollback to savepoint lim_waited;
+do $$
+declare v_run uuid := pg_temp.lim_run(pg_temp.lim('bob')::jsonb);
+begin
+	perform pg_temp.clp_pick(pg_temp.clp_bob(), 'gpt-6.2-sol');
+	perform pg_temp.base_assert(pg_temp.clp_post(pg_temp.clp_bob(), 'On GPT') = 'ok', '1: a post on GPT');
+	perform pg_temp.base_materialize();
+	perform pg_temp.base_assert((pg_temp.clp_newest(pg_temp.clp_bob())).status = 'queued'
+		and pg_temp.lim_live(pg_temp.clp_bob()) = array[v_run], '1: waits behind a run at its usage limit, as before');
 end $$;
 rollback to savepoint lim_waited;
 select pg_temp.lim_read(pg_temp.lim_one(), pg_temp.lim_usage(12, p_model => 9)) \g /dev/null
@@ -482,6 +510,30 @@ set constraints all immediate;
 set constraints all deferred;
 rollback to savepoint lim_two;
 do $$
+declare v_binding jsonb := pg_temp.lim('bob')::jsonb; v_review uuid; v jsonb;
+begin
+	perform public.qorpera_record_action_review(v_binding, jsonb_build_object('callId', 'lim-review', 'tool', 'send_email',
+		'effect', 'external', 'argumentSha256', repeat('d', 64), 'action', jsonb_build_object('title', 'Send an email',
+			'target', 'bob@acme.test', 'details', jsonb_build_object('subject', 'Moved')), 'decision', 'ask', 'ruleIds', '[]'::jsonb,
+		'builtIn', 'none', 'reason', 'Unsure.', 'proposedRule', null, 'reviewerModel', 'gpt-6-luna'));
+	select id into strict v_review from public.qorpera_action_reviews where call_id = 'lim-review';
+	perform pg_temp.lim_refuse(pg_temp.lim_one());
+	update public.qorpera_runner_jobs set lease_expires_at = statement_timestamp() - interval '1 second'
+	where run_id = pg_temp.lim_run(v_binding);
+	perform pg_temp.lim_sweep();
+	perform pg_temp.base_assert(pg_temp.clp_state(format('select pg_temp.lim_as(%L, %L)', pg_temp.clp_owner(),
+		format('select public.qorpera_answer_action_review(%L, %L, ''allow_once'', null, null, null)', v_review,
+		extensions.gen_random_uuid()))) = 'QRC04', '5: an approval the waiting login would pay for is refused');
+	perform pg_temp.base_claims('service_role');
+	perform pg_temp.lim_as(pg_temp.clp_owner(), format('select public.qorpera_use_claude_login(%L)', pg_temp.lim('second')));
+	v := pg_temp.lim_as(pg_temp.clp_owner(), format('select public.qorpera_answer_action_review(%L, %L, ''allow_once'', null, null, null)',
+		v_review, extensions.gen_random_uuid()));
+	perform pg_temp.base_materialize();
+	perform pg_temp.base_assert((v ->> 'woke')::boolean and pg_temp.lim_pays(pg_temp.lim_passed('5: an approval on another login',
+		pg_temp.clp_bob(), pg_temp.lim_run(v_binding))) = pg_temp.lim('second')::uuid, '5: which pays for it: ' || v::text);
+end $$;
+rollback to savepoint lim_two;
+do $$
 begin
 	perform pg_temp.clp_activate(false);
 	perform pg_temp.lim_refuse(pg_temp.lim_one());
@@ -539,6 +591,88 @@ begin
 		pg_temp.lim_one(), '14580000-0000-4000-8000-0000000000c2')) = '42501', '5: nothing moves to a login of another account');
 end $$;
 savepoint lim_waiting;
+do $$
+declare v_run uuid := pg_temp.lim_run(pg_temp.lim('bob')::jsonb); v_new uuid; v_inline boolean;
+	v_receipts bigint := (select count(*) from public.qorpera_run_operation_receipts where run_id = v_run and status = 'completed');
+	v_events bigint := (select count(*) from public.qorpera_session_events where session_id = pg_temp.clp_session(pg_temp.clp_bob()));
+begin
+	foreach v_inline in array array[false, true] loop
+		begin
+			perform pg_temp.lim_inline(v_inline);
+			perform pg_temp.clp_pick(pg_temp.clp_bob(), 'gpt-6.2-sol');
+			perform pg_temp.base_assert(pg_temp.clp_post(pg_temp.clp_bob(), 'On GPT') = 'ok', '6: a post on GPT');
+			if not v_inline then
+				perform pg_temp.base_assert(pg_temp.lim_live(pg_temp.clp_bob()) = array[v_run], '6: until it starts nothing ends');
+				perform pg_temp.base_assert(public.qorpera_folder_materialize_due() -> 'items' <> '[]'::jsonb, '6: and it is due');
+				perform pg_temp.base_materialize();
+			end if;
+			v_new := pg_temp.lim_passed('6: a post on GPT', pg_temp.clp_bob(), v_run);
+			perform pg_temp.base_assert((select model_provider from public.qorpera_execution_runs where id = v_new) = 'openai',
+				'6: on GPT');
+			perform pg_temp.base_assert(v_receipts > 0 and (select count(*) from public.qorpera_run_operation_receipts
+					where run_id = v_run and status = 'completed') = v_receipts
+				and (select count(*) from public.qorpera_session_events
+					where session_id = pg_temp.clp_session(pg_temp.clp_bob())) > v_events, '6: its receipts and its message stay');
+			perform pg_temp.base_assert((select status from public.qorpera_wake_occurrences where id = pg_temp.lim('post')::uuid) = 'queued',
+				'6: a post waiting for the same sign-in goes on waiting');
+			perform pg_temp.base_assert(pg_temp.lim_recovery(pg_temp.clp_owner(), v_run) @>
+				'{"sign_in_refused": false, "claude_login_ended": false}', '6: and the app is told no other reason');
+			raise exception 'lim-undo';
+		exception when raise_exception then if sqlerrm <> 'lim-undo' then raise; end if;
+		end;
+	end loop;
+end $$;
+select pg_temp.lim_inline(false) \g /dev/null
+do $$
+declare v_run uuid := pg_temp.lim_run(pg_temp.lim('bob')::jsonb);
+begin
+	perform pg_temp.base_assert(pg_temp.clp_post(pg_temp.clp_bob(), 'On Claude') = 'QRC04', '6: a post on the same login is refused');
+	perform pg_temp.base_materialize();
+	perform pg_temp.base_assert(pg_temp.lim_live(pg_temp.clp_bob()) = array[v_run], '6: and ends nothing');
+end $$;
+select pg_temp.clp_pick(pg_temp.clp_bob(), 'gpt-6.2-sol') \g /dev/null
+select pg_temp.base_assert(pg_temp.clp_post(pg_temp.clp_bob(), 'On GPT') = 'ok', '6: a post on GPT') \g /dev/null
+select pg_temp.lim_sign_in('owner@example.test') \g /dev/null
+do $$
+declare v_run uuid := pg_temp.lim_run(pg_temp.lim('bob')::jsonb); v_wake public.qorpera_wake_occurrences := pg_temp.clp_newest(pg_temp.clp_bob());
+begin
+	perform pg_temp.base_assert(pg_temp.clp_state(format('select public.qorpera_end_passed_by_runs(%L, %L, %L)', v_wake.session_id,
+		v_wake.staff_agent_id, v_wake.sponsor_binding_id)) = '55000', '6: a run its sign-in reached first is not ended');
+	perform pg_temp.base_materialize();
+	perform pg_temp.base_assert(pg_temp.lim_live(pg_temp.clp_bob()) = array[v_run]
+		and (pg_temp.clp_newest(pg_temp.clp_bob())).status = 'queued', '6: it goes on, and the new post waits for it');
+end $$;
+rollback to savepoint lim_waiting;
+select pg_temp.lim_inline(false) \g /dev/null
+select pg_temp.lim_keep('second', pg_temp.lim_sign_in('second@example.test')::text) \g /dev/null
+do $$
+declare v_run uuid := pg_temp.lim_run(pg_temp.lim('bob')::jsonb);
+begin
+	insert into public.qorpera_claude_member_parallel_caps(member_user_id, cap) values (pg_temp.clp_owner(), 1);
+	perform pg_temp.clp_pick(pg_temp.lim_dave(), 'claude-opus-5-5');
+	perform pg_temp.clp_post(pg_temp.lim_dave(), 'Takes the slot');
+	perform pg_temp.base_materialize();
+	perform pg_temp.base_assert(pg_temp.clp_post(pg_temp.clp_bob(), 'On the other account') = 'ok', '6: a post on another Claude login');
+	perform pg_temp.base_materialize();
+	perform pg_temp.base_assert((pg_temp.clp_newest(pg_temp.clp_bob())).status = 'queued'
+		and pg_temp.lim_live(pg_temp.clp_bob()) = array[v_run], '6: that cannot start ends nothing');
+	delete from public.qorpera_claude_member_parallel_caps where member_user_id = pg_temp.clp_owner();
+	perform pg_temp.base_materialize();
+	perform pg_temp.base_assert(pg_temp.lim_pays(pg_temp.lim_passed('6: a post on another Claude login', pg_temp.clp_bob(), v_run))
+		= pg_temp.lim('second')::uuid, '6: on that login');
+end $$;
+rollback to savepoint lim_waiting;
+insert into public.qorpera_claude_sign_in_members(user_id) values (pg_temp.lim_other());
+select pg_temp.lim_keep('other', pg_temp.lim_sign_in('other@example.test', pg_temp.lim_other())::text) \g /dev/null
+do $$
+declare v text := pg_temp.clp_post(pg_temp.clp_bob(), 'From another member', pg_temp.lim_other());
+begin
+	perform pg_temp.base_assert(v = 'ok', '6: another member posts: ' || v);
+	perform pg_temp.base_materialize();
+	perform pg_temp.base_assert(pg_temp.lim_pays(pg_temp.lim_passed('6: another member''s post', pg_temp.clp_bob(),
+		pg_temp.lim_run(pg_temp.lim('bob')::jsonb))) = pg_temp.lim('other')::uuid, '6: on their own login');
+end $$;
+rollback to savepoint lim_waiting;
 do $$
 declare v_second uuid := pg_temp.lim_sign_in('second@example.test');
 begin
