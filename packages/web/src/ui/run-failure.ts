@@ -335,7 +335,7 @@ const CODING_REASONS: Record<RunFailureKind, string> = {
 		"ChatGPT no longer accepts the sign-in of the login that pays for this session. Sign in again in Settings → AI subscriptions. The workspace is kept; a follow-up continues it.",
 	),
 	provider_refused: phrase(
-		"ChatGPT refused or could not answer the session's request. Check the login that pays for it in Settings → AI subscriptions. The workspace is kept; a follow-up continues it.",
+		"ChatGPT refused or could not answer the session's request. The ChatGPT subscription behind it may have ended. Check the login that pays for it in Settings → AI subscriptions. The workspace is kept; a follow-up continues it.",
 	),
 	gemini_cap: phrase(
 		"Your monthly Gemini spend cap was reached. Raise the cap in Settings → AI subscriptions. The workspace is kept; a follow-up continues it.",
@@ -387,7 +387,7 @@ const CODING_REASONS: Record<RunFailureKind, string> = {
 /** The same, for a member who does not own the session, whose owner's login pays for it, or when the web cannot tell. */
 const CODING_REASONS_FOR_OTHERS: Partial<Record<RunFailureKind, string>> = {
 	provider_refused: phrase(
-		"ChatGPT refused or could not answer the session's request. The member whose login pays for it can check that login in Settings → AI subscriptions. The workspace is kept; a follow-up continues it.",
+		"ChatGPT refused or could not answer the session's request. The ChatGPT subscription behind it may have ended. The member whose login pays for it can check that login in Settings → AI subscriptions. The workspace is kept; a follow-up continues it.",
 	),
 	login_unavailable: phrase(
 		"The session could not load the login that pays for it. The member whose login it is can check it in Settings → AI subscriptions. The workspace is kept; a follow-up continues it.",

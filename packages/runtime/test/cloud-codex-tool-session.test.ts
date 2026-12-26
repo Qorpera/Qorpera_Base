@@ -795,6 +795,10 @@ describe("a run on a member's ChatGPT plan (Sign in with ChatGPT)", () => {
 		// A Codex login's 429 stays a rate limit.
 		const codex = await run("terminal-rate-error").result.catch((failure: unknown) => failure);
 		expect(nativeProviderUsageSignal(codex)).toBe("rate_limited");
+		const named = await run("terminal-named-rate-error", { identityRoot }).result.catch(
+			(failure: unknown) => failure,
+		);
+		expect(nativeProviderUsageSignal(named)).toBe("rate_limited");
 	});
 });
 
@@ -809,6 +813,7 @@ it("keeps native failures private", async () => {
 it.each([
 	["terminal-error-notice", "usage_limit"],
 	["terminal-rate-error", "rate_limited"],
+	["terminal-named-rate-error", "rate_limited"],
 	["terminal-http-error", "provider_outage"],
 	["terminal-unauthorized", "sign_in_refused"],
 	["terminal-notice-then-null", undefined],
@@ -826,6 +831,7 @@ it.each([
 it.each([
 	["terminal-error-notice", "usageLimitExceeded"],
 	["terminal-rate-error", "httpConnectionFailed:429"],
+	["terminal-named-rate-error", "rateLimitExceeded"],
 	["terminal-http-error", "httpConnectionFailed:503"],
 	["terminal-unauthorized", "unauthorized"],
 	["terminal-context-error", "contextWindowExceeded"],

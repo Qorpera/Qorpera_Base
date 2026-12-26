@@ -512,7 +512,7 @@ describe("why a coding session's turn failed, in the member's words", () => {
 		// As production stored it (3 November 2026): the session's login was refused by ChatGPT.
 		[
 			`${DID_NOT_FINISH}${BRIDGE("NATIVE_CODEX_TURN_COMPLETION:PROVIDER_FAILED")}`,
-			/^ChatGPT refused or could not answer the session's request\. The member whose login pays for it can check that login in Settings → AI subscriptions\./,
+			/^ChatGPT refused or could not answer the session's request\. The ChatGPT subscription behind it may have ended\. The member whose login pays for it can check that login in Settings → AI subscriptions\./,
 		],
 		[
 			`${DID_NOT_FINISH}${BRIDGE("NATIVE_CODEX_TURN_START:PROVIDER_FAILED")}`,
@@ -556,7 +556,7 @@ describe("a coding session's failed turn, to the member who owns it", () => {
 				mine: true,
 			}),
 		).toBe(
-			"ChatGPT refused or could not answer the session's request. Check the login that pays for it in Settings → AI subscriptions. The workspace is kept; a follow-up continues it.",
+			"ChatGPT refused or could not answer the session's request. The ChatGPT subscription behind it may have ended. Check the login that pays for it in Settings → AI subscriptions. The workspace is kept; a follow-up continues it.",
 		);
 		expect(codingFailureReason(`${DID_NOT_FINISH}${BRIDGE("NATIVE_CREDENTIAL_DOWNLOAD")}`, { mine: true })).toBe(
 			"The session could not load the login that pays for it. Check that login in Settings → AI subscriptions. The workspace is kept; a follow-up continues it.",
@@ -566,7 +566,9 @@ describe("a coding session's failed turn, to the member who owns it", () => {
 			codingFailureReason(`${DID_NOT_FINISH}${BRIDGE("NATIVE_CODEX_TURN_COMPLETION:PROVIDER_FAILED")}`, {
 				mine: false,
 			}),
-		).toMatch(/^ChatGPT refused or could not answer the session's request\. The member whose login pays for it /);
+		).toMatch(
+			/^ChatGPT refused or could not answer the session's request\. The ChatGPT subscription behind it may have ended\. The member whose login pays for it /,
+		);
 	});
 });
 
@@ -580,7 +582,7 @@ describe("a coding session's failed turn, by its code (20260930560000)", () => {
 		],
 		[
 			"NATIVE_CODEX_TURN_COMPLETION:PROVIDER_FAILED",
-			/^ChatGPT refused or could not answer the session's request\. The member whose login pays for it /,
+			/^ChatGPT refused or could not answer the session's request\. The ChatGPT subscription behind it may have ended\. The member whose login pays for it /,
 		],
 		["NATIVE_CODEX_TURN_START:PROVIDER_FAILED", /^Something on Qorpera's side refused one of the session's steps\./],
 		["NATIVE_CODING_SESSION:UNKNOWN", /^Something on Qorpera's side refused one of the session's steps\./],

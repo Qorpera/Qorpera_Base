@@ -868,7 +868,10 @@ class CodexBoundaryRpc {
 	}
 
 	get usageSignal(): NativeRuntimeUsageSignal | null {
-		return this.chatGptPlan && this.#providerUsageSignal === "rate_limited"
+		// WHY: a plan's spent limit can arrive as a bare HTTP 429, but Codex names a passing rate limit on its own.
+		return this.chatGptPlan &&
+			this.#providerUsageSignal === "rate_limited" &&
+			this.#providerErrorToken !== "rateLimitExceeded"
 			? "usage_limit"
 			: this.#providerUsageSignal;
 	}
