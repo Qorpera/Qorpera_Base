@@ -510,10 +510,10 @@ describe("a scheduled agent on a Claude login", () => {
 
 	it("says how it starts again after a sign-out, and who has to sign in", () => {
 		expect(note(running({ state: "ended" }))).toBe(
-			"Its Claude login is signed out. Once you are signed in to Claude in Settings, it starts by itself at its next time",
+			"Its Claude login no longer pays for it. Once you are signed in to Claude in Settings, it starts by itself at its next time",
 		);
 		expect(note(running({ own: false, state: "ended" }))).toBe(
-			"Its Claude login is signed out. Once Sofie is signed in to Claude in Settings, it starts by itself at its next time",
+			"Its Claude login no longer pays for it. Once Sofie is signed in to Claude in Settings, it starts by itself at its next time",
 		);
 		expect(note(running({ state: "off" }))).toBe("Paused: Claude can't run work here right now");
 	});

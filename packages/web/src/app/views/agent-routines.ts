@@ -612,7 +612,7 @@ export class AgentRoutines {
 	}
 	#problem(routine: WebRoutine, on: boolean): string | null {
 		const claude = this.#claudeOf(routine);
-		if (claude) return routineClaudeNote(claude, on) ?? null;
+		if (claude) return routineClaudeNote(claude, on, this.#mayChoose()) ?? null;
 		const paid = this.#payers.get(routine.routineId);
 		return paid && !paid.canPay ? this.#waitWords(paid) : null;
 	}
@@ -1085,7 +1085,7 @@ export class AgentRoutines {
 				? t("Only {name} can change it or turn it on. You can pause it.", { name: claude.ownerName })
 				: null;
 		const other =
-			claude && !editable && !ended && this.#mayChoose() && this.#files.has(routine.routineId)
+			claude && (claude.own || !editable) && !ended && this.#mayChoose() && this.#files.has(routine.routineId)
 				? textButton(
 						claude.own ? t("Use another login") : t("Use my own login"),
 						() => {
@@ -1129,7 +1129,7 @@ export class AgentRoutines {
 	}
 	#claudeHint(onClaude: RoutineClaude | undefined): string {
 		if (onClaude) {
-			const note = routineClaudeNote(onClaude, true);
+			const note = routineClaudeNote(onClaude, true, true);
 			if (note) return note;
 		} else if (!this.#claude?.available) {
 			if (this.#claude?.state !== "used_up") return claudeCannotStart();

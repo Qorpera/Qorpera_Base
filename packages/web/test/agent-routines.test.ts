@@ -4095,11 +4095,11 @@ describe("a routine on a Claude login", () => {
 			[on({ state: "sign_in" }), "The next run waits until you sign in to Claude again"],
 			[
 				on({ state: "ended" }, { status: "paused", pauseReason: "needs_model_account" }),
-				"Paused: your Claude login is signed out. Once you are signed in to Claude in Settings, turn it on again",
+				"Paused: your Claude login no longer pays for it here. Once you are signed in to Claude in Settings, turn it on again",
 			],
 			[on({ state: "off" }), "Paused: Claude can't run work here right now"],
 			[{ ...on(), claude: theirs({ state: "sign_in" }) }, "The next run waits until Sofie signs in to Claude again"],
-			[{ ...on(), claude: theirs({ state: "ended" }) }, "Paused: Sofie's Claude login is signed out"],
+			[{ ...on(), claude: theirs({ state: "ended" }) }, "Paused: Sofie's Claude login no longer pays for it here"],
 			[
 				{ ...on(), claude: theirs({ state: "ended", ownerName: null }) },
 				"Paused: it ran on the Claude login of someone who has left",
@@ -4195,6 +4195,35 @@ describe("a routine on a Claude login", () => {
 		await listed(g.view);
 		editButton(g.view.el).click();
 		expect(g.view.el.textContent).not.toMatch(/Use my own login|You can pause it/);
+	});
+
+	it("lets an owner move their own routine to the Claude login they use now", async () => {
+		const f = page([on({ state: "used_up", email: "a@example.test" })], login({ email: "b@example.test" }), []);
+		await listed(f.view);
+		editButton(f.view.el).click();
+		expect(f.view.el.querySelector(".routine-edit")).not.toBeNull();
+		click(f.view.el, "Use another login");
+		await vi.waitFor(() => expect(f.view.el.querySelector(".routine-login select")).not.toBeNull());
+		const select = field<HTMLSelectElement>(f.view.el, "Login");
+		expect([...select.options].map((option) => option.textContent)).toEqual(["Claude · b@example.test"]);
+		click(f.view.el, "Use this login");
+		await settle();
+		expect(f.routines.setLogin).toHaveBeenCalledWith(ROUTINE_ID, "claude");
+	});
+
+	it("does not ask a member who may only view the company to turn a routine on", async () => {
+		const mine = on({ state: "ended" }, { status: "paused", pauseReason: "needs_model_account" });
+		for (const [language, said] of [
+			["en", "Paused: your Claude login no longer pays for it here"],
+			["da", "På pause: dit Claude-login kan ikke længere betale for den"],
+		] as const) {
+			setLanguagePreference(language);
+			const f = mount([mine], false, [away], false);
+			await listed(f.view);
+			expect(problem(rowsOf(f.view.el)[0]!)).toBe(said);
+			f.stop.abort();
+			document.body.replaceChildren();
+		}
 	});
 
 	it("opens the choice when only the member's Claude login could pay for a resume", async () => {
