@@ -682,7 +682,6 @@ describe("a turn paid by an API key", () => {
 	it.each([
 		["a key, but Claude Code says it runs on a login", true, "none"],
 		["a login, but Claude Code says it runs on a key", false, "ANTHROPIC_API_KEY"],
-		["a key, but Claude Code says a helper gave it", true, "apiKeyHelper"],
 	])("stops before a call runs when it was given %s", async (_what, key, apiKeySource) => {
 		const script: FakeClaudeScript = async (claude) => {
 			await claude.init({ apiKeySource });
@@ -690,6 +689,17 @@ describe("a turn paid by an API key", () => {
 		};
 		const ran = key ? await keyed({ script }) : await session({ script });
 		expect(String(ran.error)).toContain("did not start as Qorpera runs it");
+		expect(ran.claude.results).toEqual([]);
+	});
+
+	it("names the organisation when its settings put a helper's key in place", async () => {
+		const ran = await keyed({
+			script: async (claude) => {
+				await claude.init({ apiKeySource: "apiKeyHelper" });
+				await claude.answer("", [{ id: "toolu_1", name: "read_file" }]);
+			},
+		});
+		expect(String(ran.error)).toContain("Your Anthropic organisation's settings do not allow this.");
 		expect(ran.claude.results).toEqual([]);
 	});
 

@@ -1998,6 +1998,7 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 						};
 						const watching = new AbortController();
 						let watch: Promise<void> | undefined;
+						let resultTimer: ReturnType<typeof setTimeout> | undefined;
 						try {
 							try {
 								await mkdir(loginFolder, { mode: 0o700 });
@@ -2019,7 +2020,6 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 									? new ClaudeWorkerLoginRefresher(logins, loginFolder, login, loginFile)
 									: undefined;
 							const homeStreams = new Set<CloudClaudeHomeStream>();
-							let resultTimer: ReturnType<typeof setTimeout> | undefined;
 							let submittedClosed = false;
 							const closeHomeAfterSubmit = (): void => {
 								if (resultTimer) return;

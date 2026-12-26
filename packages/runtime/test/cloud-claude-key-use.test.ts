@@ -161,6 +161,23 @@ describe("the meter of a key", () => {
 		expect(reports).toHaveLength(2);
 	});
 
+	it("books a resumed process's own use alone, never what the session spent before", async () => {
+		const { made, reports } = meter();
+		const use = made.process("work");
+		use.settle(
+			{
+				total_cost_usd: 2,
+				modelUsage: { "claude-opus-5-5": { inputTokens: 400_000, outputTokens: 20_000 } },
+				model_usage_since_last_result: {
+					"claude-opus-5-5": { inputTokens: 200_000, outputTokens: 10_000, costUSD: 1 },
+				},
+			},
+			true,
+		);
+		await use.report();
+		expect(reports).toMatchObject([{ costMicrousd: 1_000_000, models: [{ input: 200_000, output: 10_000 }] }]);
+	});
+
 	it("stops at the database's word, tells who listens, and is not told to go on again", async () => {
 		const { made } = meter((_report, n) => (n === 2 ? CAP : GO_ON));
 		const heard = vi.fn();
@@ -195,6 +212,27 @@ describe("the meter of a key", () => {
 		expect(reports[1]?.worked).toBe(true);
 		expect(made.stop?.reason).toBe("unanswered");
 		expect(claudeKeyEnd(made, null)).toMatchObject({ signal: null, held: false });
+	});
+
+	it("tells what came in while a report was on its way", async () => {
+		let release: () => void = () => undefined;
+		const slow = new Promise<unknown>((resolve) => {
+			release = () => resolve(GO_ON);
+		});
+		const { made, reports } = meter((_report, n) => (n === 1 ? slow : GO_ON));
+		const use = made.process("work");
+		use.succeeded();
+		const first = use.report();
+		await Promise.resolve();
+		use.settle({ total_cost_usd: 0.5 });
+		use.failed({ kind: "credit" });
+		release();
+		await first;
+		await use.finish();
+		expect(reports.map((report) => [report.costMicrousd, report.problem?.kind ?? null, report.worked])).toEqual([
+			[null, null, true],
+			[500_000, "credit", false],
+		]);
 	});
 
 	it("counts unanswered reports in a row, not in all", async () => {

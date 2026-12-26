@@ -19,11 +19,13 @@ import {
 	CLAUDE_CODE_MINIMUM_VERSION,
 	CLAUDE_CODE_PIN,
 	CLAUDE_WARM_REVIEWER_CONCURRENCY,
+	type ClaudeBoxLogin,
 	ClaudeCodeReviewer,
 	claudeBoxArguments,
 	claudeBoxEnvironment,
 	claudeBoxInvocation,
 	claudeBoxMountOptions,
+	claudeBoxNoChildrenFilter,
 	claudeBoxSettings,
 	claudeBoxStartStage,
 	claudeBoxStdoutLines,
@@ -35,11 +37,13 @@ import {
 	WarmClaudeReviewer,
 	WarmClaudeReviewerPool,
 } from "@qorpera/runtime/cloud-claude-box";
+
 import {
 	CLAUDE_SUBAGENT_GUARD_HOOK_SECONDS,
 	CLAUDE_SUBAGENT_TERMINAL_TOOL_BLOCKED,
 	cloudClaudeSubagentTerminalToolGuard,
 } from "@qorpera/runtime/cloud-claude-home-review";
+import { ClaudeKeyMeter, type ClaudeKeyReport } from "@qorpera/runtime/cloud-claude-key-use";
 import { expect, it, vi } from "vitest";
 
 const root = join(import.meta.dirname, "../../..");
@@ -327,9 +331,13 @@ it("reviews in a box of its own: no tools, no home, no shell, the run's own sign
 	])
 		expect(readOnly).not.toContain(inside);
 	expect(args.slice(args.indexOf("--") + 1)).toEqual([
-		"/usr/bin/node",
+		"/opt/qorpera/node",
 		"/opt/qorpera/native-entry.mjs",
 		`${root}/egress.sock`,
+		"/opt/qorpera/setpriv",
+		"--seccomp-filter",
+		"/opt/qorpera/no-children.bpf",
+		"--",
 		"/opt/claude/claude",
 		...claudeReviewerArguments(CLAUDE_ACTION_REVIEW_MODEL),
 	]);
@@ -958,4 +966,140 @@ it("runs up to maxConcurrency reviews in parallel when configured and recycles w
 	});
 	await pool.close();
 	await expect(pool.review(input, new AbortController().signal)).rejects.toThrow("The reviewer is closed");
+});
+
+it("lets Claude Code make threads and no process, in the kernel's own words", () => {
+	const filter = claudeBoxNoChildrenFilter();
+	const steps = Array.from({ length: filter.length / 8 }, (_, index) => ({
+		code: filter.readUInt16LE(index * 8),
+		matched: filter.readUInt8(index * 8 + 2),
+		otherwise: filter.readUInt8(index * 8 + 3),
+		value: filter.readUInt32LE(index * 8 + 4),
+	}));
+	const asked = (call: number, flags = 0, architecture = 0xc000_003e): number => {
+		const words = new Map([
+			[0, call],
+			[4, architecture],
+			[16, flags],
+		]);
+		let held = 0;
+		for (let at = 0; ; at += 1) {
+			const step = steps[at]!;
+			if (step.code === 0x06) return step.value;
+			if (step.code === 0x20) held = words.get(step.value) ?? 0;
+			if (step.code === 0x54) held = (held & step.value) >>> 0;
+			if (step.code === 0x15) at += held === step.value ? step.matched : step.otherwise;
+			if (step.code === 0x35) at += held >= step.value ? step.matched : step.otherwise;
+		}
+	};
+	const allowed = 0x7fff_0000;
+	const refused = 0x0005_0001;
+	expect(asked(57)).toBe(refused);
+	expect(asked(58)).toBe(refused);
+	expect(asked(56, 0x11)).toBe(refused);
+	expect(asked(56, 0x4000_4111)).toBe(refused);
+	expect(asked(56, 0x003d_0f00)).toBe(allowed);
+	expect(asked(435)).toBe(0x0005_0026);
+	expect(asked(0x4000_0039)).toBe(refused);
+	expect(asked(59)).toBe(allowed);
+	expect(asked(0)).toBe(allowed);
+	expect(asked(0, 0, 0x4000_0003)).toBe(0x8000_0000);
+});
+
+it("stops a reviewer that started on another credential, and holds one whose payer is held", async () => {
+	const temp = await mkdtemp(join(tmpdir(), "qorpera-key-reviewer-"));
+	const key = ["sk-ant", "api03", "testtesttesttesttest"].join("-");
+	const reports: ClaudeKeyReport[] = [];
+	const given: string[] = [];
+	const reviewerOn = (login: ClaudeBoxLogin, apiKeySource: string, result: object, keyMeter?: ClaudeKeyMeter) => {
+		const spawnBox = vi.fn(() => {
+			const child = new EventEmitter() as EventEmitter & Record<string, unknown>;
+			const [stdin, stdout, stderr, third] = [1, 2, 3, 4].map(() => new PassThrough()) as [
+				PassThrough,
+				PassThrough,
+				PassThrough,
+				PassThrough,
+			];
+			third.setEncoding("utf8").on("data", (text: string) => given.push(text));
+			const end = () => {
+				child.exitCode = 0;
+				stdout.end();
+				child.emit("close", 0, null);
+				return true;
+			};
+			Object.assign(child, {
+				pid: 999_999,
+				exitCode: null,
+				signalCode: null,
+				stdio: [stdin, stdout, stderr, third],
+			});
+			child.kill = end;
+			stdin.once("data", () => {
+				stdout.write(`${JSON.stringify({ type: "system", subtype: "init", apiKeySource })}\n`);
+				stdout.write(`${JSON.stringify({ type: "result", ...result })}\n`);
+			});
+			return child as never;
+		});
+		const pool = new WarmClaudeReviewerPool({
+			configuration: CLAUDE_BOX_CONFIGURATION,
+			scratchRoot: temp,
+			relayPath: join(temp, "egress.sock"),
+			login,
+			spawnBox: spawnBox as never,
+			...(keyMeter ? { keyMeter } : {}),
+		});
+		return { pool, spawnBox };
+	};
+	const input = { instructions: "i", prompt: "p", model: "haiku", effort: "low" as const };
+	const signal = AbortSignal.timeout(5_000);
+	const allow = { is_error: false, result: JSON.stringify({ decision: "allow" }), total_cost_usd: 0.001 };
+	const meter = (stop: boolean) =>
+		new ClaudeKeyMeter({
+			claudeLoginId: "22222222-2222-4222-8222-222222222222",
+			remainingMicrousd: 1_000_000,
+			send: async (report) => {
+				reports.push(report);
+				return {
+					schema: "qorpera.claude-key-use/v1",
+					stop,
+					reason: stop ? "credit" : null,
+					holdUntil: null,
+					remainingMicrousd: stop ? 0 : 5,
+				};
+			},
+		});
+	const journal = vi.spyOn(console, "error").mockImplementation(() => undefined);
+	try {
+		for (const [login, source] of [
+			[{ folder: temp }, "ANTHROPIC_API_KEY"],
+			[{ apiKey: key }, "none"],
+		] as const) {
+			const wrong = reviewerOn(login, source, allow, "apiKey" in login ? meter(false) : undefined);
+			await expect(wrong.pool.review(input, signal)).rejects.toThrow("another credential");
+			await wrong.pool.close();
+		}
+		expect(reports).toEqual([]);
+		const good = reviewerOn({ apiKey: key }, "ANTHROPIC_API_KEY", allow, meter(false));
+		expect(await good.pool.review(input, signal)).toEqual({ decision: "allow" });
+		expect(given.at(-1)).toBe(key);
+		expect(JSON.stringify(good.spawnBox.mock.calls)).not.toContain(key);
+		expect(reports.at(-1)).toMatchObject({ part: "review", costMicrousd: 1_000 });
+		await good.pool.close();
+		const broke = reviewerOn(
+			{ apiKey: key },
+			"ANTHROPIC_API_KEY",
+			{ is_error: true, api_error_status: 402 },
+			meter(true),
+		);
+		for (let time = 0; time < 2; time += 1)
+			await expect(broke.pool.review(input, signal)).rejects.toMatchObject({
+				words: "The member's Anthropic account is out of credit",
+			});
+		expect(broke.spawnBox).toHaveBeenCalledTimes(1);
+		expect(reports.at(-1)?.problem).toEqual({ kind: "credit", until: null });
+		await broke.pool.close();
+	} finally {
+		journal.mockRestore();
+		await rm(temp, { recursive: true, force: true });
+	}
 });

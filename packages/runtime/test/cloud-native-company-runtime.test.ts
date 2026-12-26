@@ -1883,6 +1883,80 @@ it.each([
 	},
 );
 
+it.each([
+	["waits", 0],
+	["kept", 1],
+] as const)(
+	"asks for a held key's work back in its queue in a run another login pays for (%s), with no signal and no fallback",
+	async (state, reported) => {
+		const key = ["sk-ant", "api03", "testtesttesttesttest"].join("-");
+		const until = "2099-01-01T00:00:00.000Z";
+		const f = await fixture(
+			"company-claude-worker",
+			false,
+			undefined,
+			false,
+			false,
+			10_000,
+			false,
+			{},
+			{
+				homeChannel: () => ({ open: vi.fn() }) as never,
+				claudeWorker: {
+					logins: {
+						origin: "https://vault.example",
+						runtimeToken: "t".repeat(43),
+						companyId: randomUUID(),
+						holder: () => "holder",
+						fetch: vi.fn(async () =>
+							Response.json({
+								schema: "qorpera.claude-key-for-run/v1",
+								state: "open",
+								claudeLoginId: "22222222-2222-4222-8222-222222222222",
+								version: 1,
+								apiKey: key,
+								remainingMicrousd: 0,
+							}),
+						),
+					},
+				},
+			},
+		);
+		const original = f.pathCall.getMockImplementation()!;
+		f.pathCall.mockImplementation(async (method, args, signal) => {
+			if (method === "qorpera_company_home_available")
+				return {
+					schema: "qorpera.company-home/v1",
+					available: true,
+					machine: "home-a",
+					machineId: "33333333-3333-4333-8333-333333333333",
+				};
+			if (method === "qorpera_claude_worker_run_facts")
+				return { schema: "qorpera.claude-worker-run-facts/v1", member: "Ada", outputs: [] };
+			if (method === "qorpera_report_claude_key_use")
+				return {
+					schema: "qorpera.claude-key-use/v1",
+					stop: true,
+					reason: "cap",
+					holdUntil: until,
+					remainingMicrousd: 0,
+				};
+			if (method === "qorpera_requeue_claude_key_work") return { schema: "qorpera.claude-key-requeue/v1", state };
+			return original(method, args, signal);
+		});
+		const answer = await f.runtime
+			.execute(f.request, f.identityRoot, new AbortController().signal)
+			.catch((error: unknown) => error);
+		const calls = f.pathCall.mock.calls.map(([method]) => String(method));
+		expect(calls.filter((method) => method === "qorpera_requeue_claude_key_work")).toHaveLength(1);
+		expect(calls).not.toContain("qorpera_claude_worker_fall_back");
+		expect(calls).not.toContain("qorpera_record_provider_usage_signal");
+		expect(JSON.stringify(f.pathCall.mock.calls)).not.toContain(key);
+		if (reported) expect(answer).toBeInstanceOf(Error);
+		else expect(answer).toMatchObject({ delivery: { messageCount: 0, finalMessageId: null } });
+	},
+);
+
 // Every database call the Claude Code worker's run makes through the runtime's path control is one a real host can make:
 // in HttpCloudCompanyPathControl's list and in the native host dispatch's (NATIVE_HOST_CALLS). The suite's stand-in path
 // control takes any name, so this asks the real two.
@@ -3858,6 +3932,7 @@ describe("Gemini 4 Neon conversation runs", () => {
 		machines = false,
 	) {
 		const boxes: FakeClaude[] = [];
+		let loginAnswer: Record<string, unknown> | undefined;
 		const f = await fixture(mode, false, undefined, machines, false, 15_000, false, wiring, {
 			...extra,
 			...(claudeWorker
@@ -3869,6 +3944,7 @@ describe("Gemini 4 Neon conversation runs", () => {
 								companyId: "22222222-2222-4222-8222-222222222222",
 								holder: () => "H".repeat(43),
 								fetch: async () => {
+									if (loginAnswer) return Response.json(loginAnswer);
 									const envelope = Buffer.from('{"claudeAiOauth":{}}');
 									return Response.json({
 										schema: "qorpera.claude-login-files-for-run/v1",
@@ -3902,7 +3978,13 @@ describe("Gemini 4 Neon conversation runs", () => {
 				: original(method, args, signal),
 		);
 		await rm(join(f.identityRoot, "codex"), { recursive: true, force: true });
-		return { ...f, boxes };
+		return {
+			...f,
+			boxes,
+			answerLogin: (answer: Record<string, unknown>) => {
+				loginAnswer = answer;
+			},
+		};
 	}
 	const claudeFinal = { idempotencyKey: "claude-final-1", text: "Done.", phase: "final" };
 
@@ -4319,6 +4401,53 @@ describe("Gemini 4 Neon conversation runs", () => {
 			},
 		]);
 		expect(f.boxes[0]?.heard).toHaveLength(1);
+	});
+
+	it("runs a conversation on a member's API key: the words name the key, and its use is reported", async () => {
+		const key = ["sk-ant", "api03", "testtesttesttesttest"].join("-");
+		const until = "2099-01-01T00:00:00.000Z";
+		let stopped = false;
+		const f = await claudeFixture(async (claude) => {
+			await claude.init();
+			stopped = true;
+			await claude.answer("", [
+				{ id: "toolu_1", name: "send_message", input: { ...claudeFinal, phase: "progress" } },
+			]);
+			claude.result();
+		});
+		const original = f.pathCall.getMockImplementation()!;
+		f.pathCall.mockImplementation(async (method, args, signal) => {
+			if (method === "qorpera_report_claude_key_use")
+				return {
+					schema: "qorpera.claude-key-use/v1",
+					stop: stopped,
+					reason: stopped ? "credit" : null,
+					holdUntil: stopped ? until : null,
+					remainingMicrousd: stopped ? 0 : null,
+				};
+			return original(method, args, signal);
+		});
+		f.answerLogin({
+			schema: "qorpera.claude-key-for-run/v1",
+			state: "open",
+			claudeLoginId: "22222222-2222-4222-8222-222222222222",
+			version: 1,
+			apiKey: key,
+			remainingMicrousd: null,
+		});
+		await f.runtime.execute(f.request, f.identityRoot, new AbortController().signal).catch(() => undefined);
+		const system = f.boxes[0]?.options.system ?? "";
+		expect(f.boxes[0]?.options.apiKey).toBe(key);
+		expect(system).toContain("A member's Anthropic API key pays for this run");
+		expect(system).not.toMatch(/Claude login pays|Claude plan|paid by that login/);
+		expect(rpcCalls(f, "qorpera_report_claude_key_use")[0]?.[1]).toMatchObject({
+			p_binding: f.binding,
+			p_report: { schema: "qorpera.claude-key-use-report/v1", part: "turn" },
+		});
+		expect(rpcCalls(f, "qorpera_record_provider_usage_signal").map(([, args]) => args)).toEqual([
+			{ p_binding: f.binding, p_signal_kind: "usage_limit", p_resets_at: until },
+		]);
+		expect(JSON.stringify(f.pathCall.mock.calls)).not.toContain(key);
 	});
 
 	it("starts a paused Claude run's second attempt from its earlier receipts", async () => {

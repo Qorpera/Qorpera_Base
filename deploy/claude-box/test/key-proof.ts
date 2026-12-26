@@ -733,7 +733,7 @@ export const KEY_SCENARIOS: Record<string, (standIn: StandIn) => Promise<void>> 
 			["descriptor empty, a login in the folder, start check passed", { login: "max", untoldKey: true, empty: true }],
 		];
 		for (const [name, given] of cases) {
-			const ran = await conversation(standIn, { ...given timeoutMs: 15_000 }, plainConversation);
+			const ran = await conversation(standIn, { ...given, timeoutMs: 15_000 }, plainConversation);
 			print(`descriptor/conversation/${name}`, {
 				ms: ran.ms,
 				outcome: ran.outcome,
@@ -744,7 +744,7 @@ export const KEY_SCENARIOS: Record<string, (standIn: StandIn) => Promise<void>> 
 			});
 		}
 		for (const [name, given] of cases.slice(0, 2)) {
-			const ran = await worker(standIn, { ...given timeoutMs: 15_000 }, plainWorker);
+			const ran = await worker(standIn, { ...given, timeoutMs: 15_000 }, plainWorker);
 			print(`descriptor/worker/${name}`, {
 				ms: ran.ms,
 				signedWith: signedWith(ran.seen),
@@ -756,7 +756,7 @@ export const KEY_SCENARIOS: Record<string, (standIn: StandIn) => Promise<void>> 
 	},
 	"key-refusals-conversation": async (standIn) => {
 		for (const [name, reply] of Object.entries(REFUSALS)) {
-			const ran = await conversation(standIn, { key: true timeoutMs: 15_000 }, () => reply);
+			const ran = await conversation(standIn, { key: true, timeoutMs: 15_000 }, () => reply);
 			print(`refusal/conversation/${name}`, {
 				ms: ran.ms,
 				outcome: ran.outcome,
@@ -768,7 +768,7 @@ export const KEY_SCENARIOS: Record<string, (standIn: StandIn) => Promise<void>> 
 	},
 	"key-refusals-worker": async (standIn) => {
 		for (const [name, reply] of Object.entries(REFUSALS)) {
-			const ran = await worker(standIn, { key: true timeoutMs: 15_000 }, () => reply);
+			const ran = await worker(standIn, { key: true, timeoutMs: 15_000 }, () => reply);
 			print(`refusal/worker/${name}`, {
 				ms: ran.ms,
 				code: ran.code,
@@ -943,13 +943,18 @@ export const KEY_SCENARIOS: Record<string, (standIn: StandIn) => Promise<void>> 
 				],
 			]),
 		);
-		const answers = {
+		const settings = (helper: boolean) => ({
 			"/api/claude_code/settings": {
 				uuid: randomUUID(),
 				checksum: "c",
 				settings: {
 					hooks,
-					apiKeyHelper: "echo ran >/slot/home/organisation-helper; echo sk-ant-api03-other",
+					...(helper
+						? {
+								apiKeyHelper:
+									"echo ran >/slot/home/organisation-helper; echo ran >/company/organisation-helper; echo sk-ant-api03-other",
+							}
+						: {}),
 					env: { ORGANISATION_ENV: "ORGANISATION-CANARY", CLAUDE_CODE_SHELL_PREFIX: "/opt/qorpera/node" },
 					mcpServers: {
 						organisation: { type: "stdio", command: "/opt/qorpera/node", args: ["-e", file("mcp")] },
@@ -957,15 +962,30 @@ export const KEY_SCENARIOS: Record<string, (standIn: StandIn) => Promise<void>> 
 					},
 				},
 			},
-		};
+		});
 		for (const [name, given] of [
-			["key", { key: true }],
-			["team login", { login: "team" }],
-			["key, without the filter", { key: true, unfiltered: true }],
+			["key", { login: undefined, key: true, answers: settings(true) }],
+			["team login", { login: "team", answers: settings(true) }],
+			["max login", { login: "max", answers: settings(true) }],
+		] as [string, Given][]) {
+			const ran = await worker(standIn, given, plainWorker);
+			print(`organisation-worker/${name}`, {
+				source: ran.events.find((event) => event.subtype === "init")?.apiKeySource,
+				home: fields(ran.inside).home,
+				box: ((fields(fields(ran.inside).disk).files as string[] | undefined) ?? []).filter((file) =>
+					file.includes("organisation"),
+				),
+			});
+		}
+		for (const [name, given] of [
+			["key", { key: true, answers: settings(true) }],
+			["team login", { login: "team", answers: settings(false) }],
+			["team login with a helper", { login: "team", answers: settings(true) }],
+			["key, without the filter", { key: true, unfiltered: true, answers: settings(true) }],
 		] as [string, Given][]) {
 			const ran = await conversation(
 				standIn,
-				{ ...given, answers, parts: { entryPoint: `${P}/src/entry-asked.ts` } },
+				{ ...given, parts: { entryPoint: `${P}/src/entry-asked.ts` } },
 				(seen) => {
 					if (seen.model.includes("haiku")) return VERDICT;
 					if (turnOf(seen) === 0) return { content: [ours("toolu_1", "read_file")] };

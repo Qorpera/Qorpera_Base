@@ -12,6 +12,7 @@ import {
 	launchClaudeConversationBox,
 } from "./cloud-claude-conversation-box.ts";
 import {
+	CLAUDE_HELPER_SOURCE,
 	CLAUDE_KEY_SOURCE,
 	CLAUDE_ORGANISATION_WORDS,
 	type ClaudeKeyEnd,
@@ -395,10 +396,11 @@ class ClaudeConversationTurn implements CloudClaudeMcpTurn {
 		const servers = Array.isArray(event.mcp_servers) ? event.mcp_servers.map(fields) : [];
 		const source = this.#key ? CLAUDE_KEY_SOURCE : "none";
 		if (
-			event.apiKeySource === source &&
-			offered.length < expected.length &&
-			offered.every((name) => expected.includes(name)) &&
-			servers.every((server) => server.name === CLOUD_CLAUDE_MCP_SERVER_NAME && server.status === "connected")
+			event.apiKeySource === CLAUDE_HELPER_SOURCE ||
+			(event.apiKeySource === source &&
+				offered.length < expected.length &&
+				offered.every((name) => expected.includes(name)) &&
+				servers.every((server) => server.name === CLOUD_CLAUDE_MCP_SERVER_NAME && server.status === "connected"))
 		)
 			throw new ClaudeSessionFailure(CLAUDE_ORGANISATION_WORDS, "unavailable_tool");
 		if (

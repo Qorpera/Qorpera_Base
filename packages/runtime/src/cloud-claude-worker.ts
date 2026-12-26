@@ -11,6 +11,7 @@ import {
 	claudeBoxStartStage,
 } from "./cloud-claude-box.ts";
 import {
+	CLAUDE_HELPER_SOURCE,
 	CLAUDE_KEY_SOURCE,
 	CLAUDE_ORGANISATION_WORDS,
 	type ClaudeKeyEnd,
@@ -20,6 +21,7 @@ import {
 	type ClaudeKeyReporter,
 	claudeKeyEnd,
 	claudeKeyFailure,
+	claudeSaidLength,
 	withoutClaudeKeys,
 } from "./cloud-claude-key-use.ts";
 import { type ClaudeLoginFileName, wipeClaudeLoginFolder } from "./cloud-claude-login-renewal.ts";
@@ -375,7 +377,7 @@ export class ClaudeWorkerStream {
 			const parsedUsage = parseClaudeUsageObject(message.usage);
 			if (this.#use && event.parent_tool_use_id && typeof message.id === "string") {
 				this.#use.began(message.id, String(message.model), message.usage);
-				this.#use.said(message.id, JSON.stringify(content).length);
+				this.#use.said(message.id, claudeSaidLength(content));
 				this.#use.succeeded();
 				void this.#use.report();
 			}
@@ -512,6 +514,7 @@ export class ClaudeWorkerStream {
 	}
 
 	startedAs(login: "plan" | "key", allowedMcpTools?: readonly string[]): "as-asked" | "organisation" | "wrong" {
+		if (this.init?.credentialSource === CLAUDE_HELPER_SOURCE) return "organisation";
 		if (this.init?.credentialSource !== (login === "key" ? CLAUDE_KEY_SOURCE : "none")) return "wrong";
 		if (this.toolsAsAllowed(allowedMcpTools)) return "as-asked";
 		const known: readonly string[] = [...CLAUDE_BOX_TOOLS, ...(allowedMcpTools ?? [])];

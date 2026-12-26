@@ -38,6 +38,7 @@ import {
 	claudeKeyFailure,
 	claudeKeyFailureWords,
 	claudeKeyStopWords,
+	claudeSaidLength,
 	withoutClaudeKeys,
 } from "./cloud-claude-key-use.ts";
 import type { CloudClaudePictures } from "./cloud-claude-picture-command.ts";
@@ -1046,6 +1047,12 @@ export function claudeBoxCredentialSource(login: ClaudeBoxLogin): string {
 	return "apiKey" in login ? CLAUDE_KEY_SOURCE : "none";
 }
 
+class ClaudeReviewerCredentialError extends Error {
+	constructor() {
+		super("The reviewer started on another credential");
+	}
+}
+
 class ClaudeReviewerReading {
 	readonly #options: ReviewerRunnerOptions;
 	readonly #use: ClaudeKeyProcess | undefined;
@@ -1065,13 +1072,13 @@ class ClaudeReviewerReading {
 		}
 		if (event.type === "system" && event.subtype === "init") {
 			if (event.apiKeySource !== claudeBoxCredentialSource(this.#options.login))
-				throw new Error("The reviewer started on another credential");
+				throw new ClaudeReviewerCredentialError();
 			this.#started = true;
 		}
 		const message = (event.message ?? {}) as Record<string, unknown>;
 		if (event.type === "assistant" && typeof message.id === "string" && message.model !== "<synthetic>") {
 			this.#use?.began(message.id, String(message.model), message.usage);
-			this.#use?.said(message.id, JSON.stringify(message.content ?? "").length);
+			this.#use?.said(message.id, claudeSaidLength(message.content));
 		}
 		return event.type === "result" ? event : undefined;
 	}
@@ -1369,6 +1376,7 @@ export class WarmClaudeReviewer {
 			if (
 				signal.aborted ||
 				this.#closed ||
+				error instanceof ClaudeReviewerCredentialError ||
 				error instanceof CloudActionReviewBusy ||
 				error instanceof CloudActionReviewHeld
 			)

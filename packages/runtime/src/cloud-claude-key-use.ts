@@ -3,6 +3,7 @@ import { withAbortScopes } from "./abort-scope.ts";
 import type { NativeRuntimeUsageSignal } from "./cloud-native-failure.ts";
 
 export const CLAUDE_KEY_SOURCE = "ANTHROPIC_API_KEY";
+export const CLAUDE_HELPER_SOURCE = "apiKeyHelper";
 export const CLAUDE_KEY_MAX_RETRIES = 2;
 export const CLAUDE_ORGANISATION_WORDS = "Your Anthropic organisation's settings do not allow this.";
 
@@ -173,6 +174,13 @@ interface Response {
 	exact: boolean;
 }
 
+export function claudeSaidLength(content: unknown): number {
+	return (Array.isArray(content) ? content : []).map(fields).reduce((sum, block) => {
+		const said = block.text ?? block.thinking ?? (block.input === undefined ? "" : JSON.stringify(block.input));
+		return sum + (typeof said === "string" ? said.length : 0);
+	}, 0);
+}
+
 export type ClaudeKeyPart = "turn" | "review" | "work";
 
 export interface ClaudeKeyReport {
@@ -213,7 +221,7 @@ export class ClaudeKeyProcess {
 	#cost: number | null = null;
 	#worked = false;
 	#problem: ClaudeKeyProblem | null = null;
-	#told = "";
+	#told = JSON.stringify([[], null]);
 	#telling: Promise<void> = Promise.resolve();
 	#queued: Promise<void> | null = null;
 
@@ -259,13 +267,18 @@ export class ClaudeKeyProcess {
 	}
 
 	settle(result: Record<string, unknown>, resumed = false): void {
-		if (resumed) return;
-		if (typeof result.total_cost_usd === "number" && Number.isFinite(result.total_cost_usd))
-			this.#cost = Math.max(this.#cost ?? 0, Math.ceil(Math.max(0, result.total_cost_usd) * 1_000_000));
-		for (const [model, value] of Object.entries(fields(result.modelUsage))) {
+		const models = fields(resumed ? result.model_usage_since_last_result : result.modelUsage);
+		const dollars = resumed
+			? Object.values(models).reduce<number>((sum, value) => sum + Number(fields(value).costUSD ?? 0), 0)
+			: result.total_cost_usd;
+		if (typeof dollars === "number" && Number.isFinite(dollars))
+			this.#cost = Math.max(this.#cost ?? 0, Math.ceil(Math.max(0, dollars) * 1_000_000));
+		for (const response of this.#responses.values()) if (Object.hasOwn(models, response.model)) response.exact = true;
+		for (const [model, value] of Object.entries(models)) {
 			const usage = fields(value);
 			const write1h = count(usage.cacheCreationEphemeral1hInputTokens);
-			this.#settled.set(model, {
+			const known = this.#settled.get(model);
+			const settled = {
 				input: count(usage.inputTokens),
 				cacheRead: count(usage.cacheReadInputTokens),
 				write5m: Math.max(
@@ -275,6 +288,14 @@ export class ClaudeKeyProcess {
 				write1h,
 				output: count(usage.outputTokens),
 				searches: count(usage.webSearchRequests),
+			};
+			this.#settled.set(model, {
+				input: Math.max(settled.input, known?.input ?? 0),
+				cacheRead: Math.max(settled.cacheRead, known?.cacheRead ?? 0),
+				write5m: Math.max(settled.write5m, known?.write5m ?? 0),
+				write1h: Math.max(settled.write1h, known?.write1h ?? 0),
+				output: Math.max(settled.output, known?.output ?? 0),
+				searches: Math.max(settled.searches, known?.searches ?? 0),
 			});
 		}
 	}
@@ -310,22 +331,29 @@ export class ClaudeKeyProcess {
 		const next = this.#telling.then(async () => {
 			this.#queued = null;
 			const models = this.#models();
-			const now = JSON.stringify([models, this.#cost, this.#problem, this.#worked]);
-			if (now === this.#told && !always) return;
+			const costMicrousd = this.#cost;
+			const problem = this.#problem;
+			const worked = this.#worked;
+			const told = JSON.stringify([models, costMicrousd]);
+			if (told === this.#told && !problem && !worked && !always) return;
+			this.#worked = false;
+			this.#problem = null;
 			const answered = await this.#meter.tell({
 				schema: "qorpera.claude-key-use-report/v1",
 				claudeLoginId: this.#meter.claudeLoginId,
 				processId: this.#processId,
 				part: this.#part,
-				costMicrousd: this.#cost,
+				costMicrousd,
 				models,
-				problem: this.#problem,
-				worked: this.#worked,
+				problem,
+				worked,
 			});
-			if (!answered) return;
-			this.#worked = false;
-			this.#problem = null;
-			this.#told = JSON.stringify([models, this.#cost, null, false]);
+			if (answered) {
+				this.#told = told;
+				return;
+			}
+			this.#worked ||= worked;
+			this.#problem ??= problem;
 		});
 		this.#telling = next;
 		this.#queued = next;
@@ -428,7 +456,19 @@ export class ClaudeKeyMeter {
 
 	async tell(report: ClaudeKeyReport): Promise<boolean> {
 		try {
-			const answered = answer(await withAbortScopes([], (signal) => this.#send(report, signal), this.#reportMs));
+			const answered = answer(
+				await withAbortScopes(
+					[],
+					(signal) =>
+						Promise.race([
+							this.#send(report, signal),
+							new Promise<never>((_resolve, reject) =>
+								signal.addEventListener("abort", () => reject(signal.reason), { once: true }),
+							),
+						]),
+					this.#reportMs,
+				),
+			);
 			this.#unanswered = 0;
 			this.#remaining = answered.remainingMicrousd;
 			if (answered.stop) this.end(answered.stop);
