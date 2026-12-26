@@ -21,17 +21,6 @@ begin
 	return public.qorpera_folder_materialize_company(p_profile, p_limit);
 end $$;
 
-create function pg_temp.shw_run(p_profile uuid)
-returns uuid language plpgsql as $$
-declare v_run uuid;
-begin
-	perform pg_temp.as_service();
-	perform set_config('qorpera.folder_wake_admission', '', true);
-	perform public.qorpera_folder_materialize_company(p_profile, 16);
-	select id into strict v_run from public.qorpera_execution_runs where profile_id = p_profile order by created_at limit 1;
-	return v_run;
-end $$;
-
 do $$
 declare
 	v_claim jsonb := current_setting('qorpera_test.claim')::jsonb;
@@ -67,7 +56,6 @@ declare
 	v_mat jsonb;
 	v_wake public.qorpera_wake_occurrences%rowtype;
 	v_run public.qorpera_execution_runs%rowtype;
-	v_asking_run uuid := pg_temp.shw_run((current_setting('qorpera_test.claim')::jsonb ->> 'profileId')::uuid);
 	v_policy jsonb;
 	v_turn_read jsonb;
 	v_begin jsonb;
@@ -147,7 +135,7 @@ begin
 	) ->> 'sessionId')::uuid;
 
 	v_auto := public.qorpera_native_surface_manage_automation(
-		v_company_a, v_asking_run, 'create', null, 'Daily Identity Check', 'Review identity tokens', 'Daily at 09:00', 'identity', true
+		v_company_a, 'create', null, 'Daily Identity Check', 'Review identity tokens', 'Daily at 09:00', 'identity', true
 	);
 	v_auto_id := (v_auto ->> 'id')::uuid;
 	v_trigger := public.qorpera_surface_trigger_automation(v_auto_id);

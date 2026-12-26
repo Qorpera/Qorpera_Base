@@ -82,11 +82,10 @@ begin
 		v_profile, 'Gemini site', 'gemini-site', 'live_build', 'website', 'globe', '#0a84ff', null, null, false
 	) ->> 'id')::uuid;
 	reset role;
-	perform pg_temp.ccd_materialize(v_profile);
-	select * into strict v_run from public.qorpera_execution_runs where profile_id = v_profile order by created_at limit 1;
+	perform pg_temp.as_service();
 	set local role service_role;
 	v_result := public.qorpera_native_mission_create(
-		v_profile, v_run.id, 'Launch', 'Build the site', null,
+		v_profile, 'Launch', 'Build the site', null,
 		jsonb_build_array(jsonb_build_object('taskKey','site','title','Build','prompt','Build the site','surfaceId',v_surface))
 	);
 	v_session := (v_result #>> '{tasks,0,surfaceSessionId}')::uuid;
