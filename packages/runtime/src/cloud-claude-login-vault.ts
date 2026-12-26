@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { parseRecord, parseUuid, SHA256_HEX_PATTERN } from "@qorpera/contracts";
+import { type ClaudeKeyForRun, openClaudeKeyAnswer } from "./cloud-claude-key-vault.ts";
 import type { CloudClaudeLoginRenewer } from "./cloud-claude-login-renewal.ts";
 import { CLAUDE_LOGIN_FILES, CLAUDE_LOGIN_FILES_SCHEMA } from "./cloud-model-login-sign-in.ts";
 import { type ModelLoginRunBinding, parseModelLoginRunBinding } from "./cloud-model-login-vault.ts";
@@ -173,12 +174,12 @@ export class CloudClaudeLoginVault {
 	async open(
 		request: { readonly binding: ModelLoginRunBinding; readonly knownVersion?: number },
 		signal: AbortSignal,
-	): Promise<ClaudeLoginForRun> {
+	): Promise<ClaudeLoginForRun | ClaudeKeyForRun> {
 		const binding = parseModelLoginRunBinding(request.binding);
 		const known =
 			request.knownVersion === undefined ? undefined : version(request.knownVersion, "Claude login for a run");
 		let opened = await this.#opened(binding, "open", "Claude login for a run", signal, known);
-		if (this.#renewer && !("reason" in opened)) {
+		if (this.#renewer && !("reason" in opened) && !("apiKey" in opened)) {
 			const checked = await this.#renewer.checkForRun(opened.claudeLoginId, known === undefined ? "open" : "poll");
 			if (checked === "pending" && known === undefined)
 				throw markCloudVaultDatabaseFailure(
@@ -188,6 +189,7 @@ export class CloudClaudeLoginVault {
 			if (checked === "reopen")
 				opened = await this.#opened(binding, "open", "Claude login for a run", signal, known);
 		}
+		if ("apiKey" in opened) return opened;
 		if ("reason" in opened)
 			return { schema: "qorpera.claude-login-files-for-run/v1", state: "refused", reason: opened.reason };
 		if ("current" in opened)
@@ -223,7 +225,7 @@ export class CloudClaudeLoginVault {
 		const current = await this.#opened(binding, "seal-back", label, signal);
 		if ("reason" in current)
 			return { schema: "qorpera.claude-login-seal/v1", state: "refused", reason: current.reason };
-		if ("current" in current) throw new Error(`${label} is invalid`);
+		if ("current" in current || "apiKey" in current) throw new Error(`${label} is invalid`);
 		if (current.claudeLoginId !== claudeLoginId) throw new Error("Claude login seal-back names another login");
 		// Another seal came first: nothing is sealed, the newer envelope stays.
 		if (current.version !== baseVersion || current.envelopeSha256 !== request.baseEnvelopeSha256)
@@ -299,6 +301,7 @@ export class CloudClaudeLoginVault {
 		signal: AbortSignal,
 		knownVersion?: number,
 	): Promise<
+		| ClaudeKeyForRun
 		| { readonly reason: ClaudeLoginRefusal }
 		| { readonly current: true; readonly claudeLoginId: string; readonly version: number }
 		| {
@@ -324,6 +327,7 @@ export class CloudClaudeLoginVault {
 				throw new Error(`${label} is invalid`);
 			return { current: true, claudeLoginId: parseUuid(answer.claudeLoginId, label), version: knownVersion };
 		}
+		if (purpose === "open" && Object.hasOwn(answer, "kind")) return openClaudeKeyAnswer(this.#keys, answer, label);
 		exactKeys(
 			answer,
 			[

@@ -387,6 +387,32 @@ it("refuses a wrong Claude code, a code for a Codex sign-in, and a request whose
 	);
 });
 
+it("refuses an Anthropic key pasted as the sign-in code before the database or Claude Code sees it", async () => {
+	const w = vault();
+	const submitCode = vi.fn(async () => ({ status: "unknown" as const }));
+	const helper: ModelLoginSignInHelper = {
+		beginSignIn: vi.fn(async () => ({ status: "awaiting_member" as const, interactionUrl: "https://claude.com/x" })),
+		readSignIn: vi.fn(async () => ({ status: "unknown" as const })),
+		listCompletedSignIns: vi.fn(async () => []),
+		finishSignIn: vi.fn(async () => undefined),
+		submitCode,
+	};
+	const signIns = new CloudModelLoginSignIns({ authority: w.authority, keyring: w.keyring, helper });
+	for (const pasted of [
+		`sk-ant-api03-${"Canary".repeat(6)}`,
+		` sk-ant-admin01-${"Canary".repeat(6)}\n`,
+		`"sk-ant-oat01-${"Canary".repeat(6)}"`,
+		`SK-ANT-api03-${"Canary".repeat(6)}`,
+	]) {
+		const refusal = await signIns.submitClaudeCode(w.code(pasted), signal()).catch((error: unknown) => error);
+		expect(refusal).toBeInstanceOf(ClaudeCodeRefused);
+		expect(String(refusal)).not.toContain("Canary");
+	}
+	expect(submitCode).not.toHaveBeenCalled();
+	expect(helper.finishSignIn).not.toHaveBeenCalled();
+	expect(w.authority.describeModelLoginSignIn).not.toHaveBeenCalled();
+});
+
 it("answers preparing once the route's time is up, and still saves the login it took the code for", async () => {
 	const w = vault();
 	const completed = {
