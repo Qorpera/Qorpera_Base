@@ -433,8 +433,8 @@ begin
 		'7: a second refusal signs out the login In use: ' || (v - 'encryptedEnvelopeBase64')::text);
 	execute 'set constraints all immediate';
 	execute 'set constraints all deferred';
-	perform pg_temp.base_assert(pg_temp.p_in_use() = 'c1:active c3*:needs_sign_in c4:active',
-		'7: no other login becomes the one In use while it waits for a new sign-in: '
+	perform pg_temp.base_assert(pg_temp.p_in_use() = 'c1:active c3:needs_sign_in c4*:active',
+		'7: In use moves to the member''s login that is not used up, and every active login keeps one In use: '
 		|| pg_temp.p_in_use());
 	perform pg_temp.base_assert(pg_temp.p_open(9) = '{"schema":"qorpera.claude-login-for-run/v1","state":"refused","reason":"SIGNED_OUT"}'::jsonb
 		and pg_temp.p_open(7) ->> 'claudeLoginId' = '12870000-0000-4000-8000-0000000000c1',
