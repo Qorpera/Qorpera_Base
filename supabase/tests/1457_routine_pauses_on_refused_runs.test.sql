@@ -27,12 +27,13 @@ begin
 	set local session_replication_role = replica;
 	insert into public.qorpera_runner_jobs(
 		id, profile_id, environment_id, substrate_version_id, client_job_id, required_capability,
-		job_type, payload, created_by_user_id, status, last_error, finished_at, run_id
+		job_type, payload, created_by_user_id, status, last_error, result, finished_at, run_id
 	)
 	values (
 		v_job_id, v_wake.profile_id, v_wake.environment_id, extensions.gen_random_uuid(), extensions.gen_random_uuid(),
 		'agent_turn', 'agent_turn', '{}'::jsonb, v_wake.requested_by_user_id,
-		case when p_status = 'completed' then 'completed' else 'failed' end, p_error, clock_timestamp(), v_run_id
+		case when p_status = 'completed' then 'completed' else 'failed' end, p_error,
+		case when p_status = 'completed' then '{}'::jsonb end, clock_timestamp(), v_run_id
 	);
 	insert into public.qorpera_execution_runs(
 		id, profile_id, environment_id, source_kind, source_id, job_id, substrate_version_id,

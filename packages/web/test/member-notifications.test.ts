@@ -259,9 +259,7 @@ describe("company notices member read", () => {
 		await expect(f.client.acknowledgeNotification(id(101))).rejects.toThrow("Refresh notifications");
 		f = setup();
 		const refused = routineNotice("routine_needs_model_account", 102);
-		f.fetch.mockResolvedValueOnce(
-			Response.json([{ ...refused, subject: { ...refused.subject, refused: true } }]),
-		);
+		f.fetch.mockResolvedValueOnce(Response.json([{ ...refused, subject: { ...refused.subject, refused: true } }]));
 		expect(await f.client.listNotifications()).toMatchObject([{ subject: { refused: true } }]);
 		for (const bad of [
 			{ ...routineNotice("routine_needs_model_account", 100), profile_id: id(99) },
