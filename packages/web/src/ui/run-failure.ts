@@ -533,6 +533,10 @@ function codingClaudeReason(code: string | undefined, mine: boolean): string | u
 			return mine ? CLAUDE_CODING_SIGNED_OUT : CLAUDE_CODING_SIGNED_OUT_FOR_OTHERS;
 		case "CODING_CLAUDE_RATE_LIMITED":
 			return CLAUDE_CODING_RATE_LIMITED;
+		case "CODING_CLAUDE_BUSY":
+			return CLAUDE_CODING_BUSY;
+		case "CODING_CLAUDE_UNAVAILABLE":
+			return CLAUDE_CODING_OUTAGE;
 		case "CODING_CLAUDE_LOGIN_UNAVAILABLE":
 			return (mine ? undefined : CODING_REASONS_FOR_OTHERS.login_unavailable) ?? CODING_REASONS.login_unavailable;
 		case "CODING_CLAUDE_NOT_OPEN":

@@ -3399,7 +3399,7 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 
 	it.each([
 		["a reached plan", [CLAUDE_INIT, PLAN_LIMIT, refusedWith(429)], "CODING_CLAUDE_RATE_LIMITED", "usage_limit", 1],
-		["a busy provider", [CLAUDE_INIT, refusedWith(429)], "CODING_CLAUDE_RATE_LIMITED", "rate_limited", 0],
+		["a busy provider", [CLAUDE_INIT, refusedWith(429)], "CODING_CLAUDE_BUSY", "rate_limited", 0],
 		[
 			"extra usage",
 			[
@@ -3410,7 +3410,7 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 				},
 				refusedWith(429),
 			],
-			"CODING_CLAUDE_RATE_LIMITED",
+			"CODING_CLAUDE_BUSY",
 			"rate_limited",
 			0,
 		],

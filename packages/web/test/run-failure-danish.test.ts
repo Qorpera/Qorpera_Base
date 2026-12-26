@@ -84,6 +84,8 @@ describe("a run Claude paid for", () => {
 				"NATIVE_CLAUDE_ENGINE:PROVIDER_FAILED",
 				"CODING_CLAUDE_SIGNED_OUT",
 				"CODING_CLAUDE_RATE_LIMITED",
+				"CODING_CLAUDE_BUSY",
+				"CODING_CLAUDE_UNAVAILABLE",
 				"CODING_CLAUDE_LOGIN_UNAVAILABLE",
 			])
 				texts.push(codingFailureReason("Stopped", { mine: own, claude: true }, code));
