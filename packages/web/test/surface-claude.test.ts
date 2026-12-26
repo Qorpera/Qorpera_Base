@@ -358,7 +358,7 @@ describe("a session that failed on Claude", () => {
 	it("shows the stored sentence in Danish", async () => {
 		setLanguagePreference("da");
 		expect((await failed({})).said).toBe(
-			"Det Claude-login, der betaler for sessionen, kan ikke betale lige nu. Ejeren kan logge ind på Claude under Indstillinger og så svare her for at gå videre.",
+			"Den Claude-konto, der betaler for sessionen, kan ikke betale lige nu. Ejeren kan se på den under Indstillinger og så svare her for at gå videre.",
 		);
 	});
 });
@@ -410,7 +410,7 @@ describe("the lines the cloud writes into a session on Claude", () => {
 			"Ændringerne overlapper og betales af forskellige konti, så de bliver ikke lagt sammen af sig selv. Læg dem selv sammen for at gå videre.",
 		);
 		const start =
-			"Agenten har ikke fået det at vide, fordi det Claude-login, der betaler for sessionen, ikke kan betale lige nu: ";
+			"Agenten har ikke fået det at vide, fordi den Claude-konto, der betaler for sessionen, ikke kan betale lige nu: ";
 		expect(await shown(`${NOT_TOLD}The build failed in {page}.\nSee line 4.`)).toBe(
 			`${start}The build failed in {page}.\nSee line 4.`,
 		);
@@ -419,12 +419,12 @@ describe("the lines the cloud writes into a session on Claude", () => {
 			await shown(
 				"The Claude plan that pays for this session reached its limit. The work goes on by itself when the limit resets.",
 			),
-		).toContain("når grænsen nulstilles");
+		).toContain("når der er plads igen");
 		expect(
 			await shown(
 				"The Claude login that pays for this session needs a new sign-in. The work goes on by itself after that.",
 			),
-		).toContain("Der skal logges ind igen");
+		).toContain("skal se på den under Indstillinger");
 		expect(
 			await shown(
 				"Claude did not accept the login that pays for this session. The work tries again by itself in a few minutes.",
@@ -453,9 +453,37 @@ describe("the lines the cloud writes into a session on Claude", () => {
 		).toContain("godkende igen");
 	});
 
-	it("leaves them as written in English", async () => {
+	it("shows its own words in English, true for a plan and a key", async () => {
+		const lines = [
+			[
+				"The Claude login that pays for this session cannot pay right now. Its owner can sign in to Claude in Settings, then reply here to go on.",
+				"The Claude account that pays for this session can't pay right now. Its owner can look at it in Settings, then reply here to go on.",
+			],
+			[
+				"The Claude plan that pays for this session reached its limit. The work goes on by itself when the limit resets.",
+				"The Claude account that pays for this session reached its limit. The work goes on by itself when there is room again.",
+			],
+			[
+				"The Claude login that pays for this session needs a new sign-in. The work goes on by itself after that.",
+				"The Claude account that pays for this session needs its owner in Settings. The work goes on by itself after that.",
+			],
+			[
+				"Claude did not accept the login that pays for this session. The work tries again by itself in a few minutes.",
+				"Claude did not accept the account that pays for this session. The work tries again by itself in a few minutes.",
+			],
+			[
+				"These changes overlap, and the Claude login of the member who approved cannot pay for combining them right now. They can sign in to Claude in Settings, then approve again.",
+				"These changes overlap, and the Claude account of the member who approved can't pay for combining them right now. They can look at it in Settings, then approve again.",
+			],
+		] as const;
+		const told =
+			"The agent was not told about this, because the Claude account that pays for this session can't pay right now: ";
+		for (const [stored, words] of lines) {
+			expect(await shown(stored)).toBe(words);
+			expect(await shown(`${NOT_TOLD}${stored}`)).toBe(`${told}${words}`);
+		}
 		expect(await shown(REPAIR)).toBe(REPAIR);
-		expect(await shown(`${NOT_TOLD}The build failed.`)).toBe(`${NOT_TOLD}The build failed.`);
+		expect(await shown(`${NOT_TOLD}The build failed.`)).toBe(`${told}The build failed.`);
 	});
 });
 

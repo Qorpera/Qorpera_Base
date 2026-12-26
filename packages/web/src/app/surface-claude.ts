@@ -5,43 +5,47 @@ import { claudeHoldText, deadClaudeKey } from "../ui/claude-words.ts";
 import { fmtTime } from "../ui/dom.ts";
 import { phrase, t } from "../ui/preferences.ts";
 
-const CANNOT_PAY = phrase(
-	"The Claude login that pays for this session cannot pay right now. Its owner can sign in to Claude in Settings, then reply here to go on.",
-);
-
-const MIXED_PAYERS = phrase(
-	"These changes overlap and are paid for by different accounts, so nothing combines them by itself. Combine them yourself to go on.",
-);
-
-const PLAN_LIMIT = phrase(
-	"The Claude plan that pays for this session reached its limit. The work goes on by itself when the limit resets.",
-);
-
-const NEW_SIGN_IN = phrase(
-	"The Claude login that pays for this session needs a new sign-in. The work goes on by itself after that.",
-);
-
-const TRIES_AGAIN = phrase(
-	"Claude did not accept the login that pays for this session. The work tries again by itself in a few minutes.",
-);
-
-const APPROVER_CANNOT_PAY = phrase(
-	"These changes overlap, and the Claude login of the member who approved cannot pay for combining them right now. They can sign in to Claude in Settings, then approve again.",
-);
-
-const SESSION_LINES = new Set<string>([
-	CANNOT_PAY,
-	MIXED_PAYERS,
-	PLAN_LIMIT,
-	NEW_SIGN_IN,
-	TRIES_AGAIN,
-	APPROVER_CANNOT_PAY,
+const SESSION_LINES = new Map<string, string>([
+	[
+		"The Claude login that pays for this session cannot pay right now. Its owner can sign in to Claude in Settings, then reply here to go on.",
+		phrase(
+			"The Claude account that pays for this session can't pay right now. Its owner can look at it in Settings, then reply here to go on.",
+		),
+	],
+	[
+		"These changes overlap and are paid for by different accounts, so nothing combines them by itself. Combine them yourself to go on.",
+		phrase(
+			"These changes overlap and are paid for by different accounts, so nothing combines them by itself. Combine them yourself to go on.",
+		),
+	],
+	[
+		"The Claude plan that pays for this session reached its limit. The work goes on by itself when the limit resets.",
+		phrase(
+			"The Claude account that pays for this session reached its limit. The work goes on by itself when there is room again.",
+		),
+	],
+	[
+		"The Claude login that pays for this session needs a new sign-in. The work goes on by itself after that.",
+		phrase(
+			"The Claude account that pays for this session needs its owner in Settings. The work goes on by itself after that.",
+		),
+	],
+	[
+		"Claude did not accept the login that pays for this session. The work tries again by itself in a few minutes.",
+		phrase(
+			"Claude did not accept the account that pays for this session. The work tries again by itself in a few minutes.",
+		),
+	],
+	[
+		"These changes overlap, and the Claude login of the member who approved cannot pay for combining them right now. They can sign in to Claude in Settings, then approve again.",
+		phrase(
+			"These changes overlap, and the Claude account of the member who approved can't pay for combining them right now. They can look at it in Settings, then approve again.",
+		),
+	],
 ]);
 
-const AGENT_NOT_TOLD = phrase(
-	"The agent was not told about this, because the Claude login that pays for this session cannot pay right now: {text}",
-);
-const AGENT_NOT_TOLD_START = AGENT_NOT_TOLD.slice(0, -"{text}".length);
+const AGENT_NOT_TOLD_START =
+	"The agent was not told about this, because the Claude login that pays for this session cannot pay right now: ";
 
 export const resetTime = (claude: Pick<SurfaceClaude, "resetsAt">): string | undefined =>
 	claude.resetsAt && Date.parse(claude.resetsAt) > Date.now() ? fmtTime(claude.resetsAt) : undefined;
@@ -249,8 +253,12 @@ export function automationClosedByClaude(automation: SurfaceAutomationSummary): 
 
 export function claudeSessionText(text: string): string {
 	const line = text.trim();
-	if (SESSION_LINES.has(line)) return t(line);
+	const shown = SESSION_LINES.get(line);
+	if (shown) return t(shown);
 	return line.startsWith(AGENT_NOT_TOLD_START)
-		? t(AGENT_NOT_TOLD, { text: claudeSessionText(line.slice(AGENT_NOT_TOLD_START.length)) })
+		? t(
+				"The agent was not told about this, because the Claude account that pays for this session can't pay right now: {text}",
+				{ text: claudeSessionText(line.slice(AGENT_NOT_TOLD_START.length)) },
+			)
 		: text;
 }

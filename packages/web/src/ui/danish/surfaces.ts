@@ -362,8 +362,8 @@ export const SURFACES: Record<string, string> = {
 		"Arbejdet stoppede, fordi du skal logge ind på Claude. Log ind på Claude under Indstillinger → AI-abonnementer, og svar så her for at gå videre.",
 	"The work on Claude stopped before it was done. Reply here to go on.":
 		"Arbejdet på Claude stoppede, før det var færdigt. Svar her for at gå videre.",
-	"The Claude login that pays for this session cannot pay right now. Its owner can sign in to Claude in Settings, then reply here to go on.":
-		"Det Claude-login, der betaler for sessionen, kan ikke betale lige nu. Ejeren kan logge ind på Claude under Indstillinger og så svare her for at gå videre.",
+	"The Claude account that pays for this session can't pay right now. Its owner can look at it in Settings, then reply here to go on.":
+		"Den Claude-konto, der betaler for sessionen, kan ikke betale lige nu. Ejeren kan se på den under Indstillinger og så svare her for at gå videre.",
 	"The next run waits until you sign in to Claude again": "Næste kørsel venter, til du logger ind på Claude igen",
 	"Your Claude login is used up. The next run waits until {time}":
 		"Dit Claude-login er brugt op. Næste kørsel venter indtil {time}",
@@ -372,16 +372,16 @@ export const SURFACES: Record<string, string> = {
 		"Dens Claude-login kan ikke længere betale for den. Når du er logget ind på Claude under Indstillinger, starter den selv næste gang",
 	"These changes overlap and are paid for by different accounts, so nothing combines them by itself. Combine them yourself to go on.":
 		"Ændringerne overlapper og betales af forskellige konti, så de bliver ikke lagt sammen af sig selv. Læg dem selv sammen for at gå videre.",
-	"The Claude plan that pays for this session reached its limit. The work goes on by itself when the limit resets.":
-		"Det Claude-abonnement, der betaler for sessionen, har nået sin grænse. Arbejdet fortsætter af sig selv, når grænsen nulstilles.",
-	"The Claude login that pays for this session needs a new sign-in. The work goes on by itself after that.":
-		"Der skal logges ind igen på det Claude-login, der betaler for sessionen. Derefter fortsætter arbejdet af sig selv.",
-	"Claude did not accept the login that pays for this session. The work tries again by itself in a few minutes.":
-		"Claude godtog ikke det login, der betaler for sessionen. Arbejdet prøver selv igen om få minutter.",
-	"These changes overlap, and the Claude login of the member who approved cannot pay for combining them right now. They can sign in to Claude in Settings, then approve again.":
-		"Ændringerne overlapper, og Claude-login'et hos den, der godkendte, kan ikke betale for at lægge dem sammen lige nu. Vedkommende kan logge ind på Claude under Indstillinger og så godkende igen.",
-	"The agent was not told about this, because the Claude login that pays for this session cannot pay right now: {text}":
-		"Agenten har ikke fået det at vide, fordi det Claude-login, der betaler for sessionen, ikke kan betale lige nu: {text}",
+	"The Claude account that pays for this session reached its limit. The work goes on by itself when there is room again.":
+		"Den Claude-konto, der betaler for sessionen, har nået sin grænse. Arbejdet fortsætter selv, når der er plads igen.",
+	"The Claude account that pays for this session needs its owner in Settings. The work goes on by itself after that.":
+		"Ejeren af den Claude-konto, der betaler for sessionen, skal se på den under Indstillinger. Derefter fortsætter arbejdet selv.",
+	"Claude did not accept the account that pays for this session. The work tries again by itself in a few minutes.":
+		"Claude godtog ikke den konto, der betaler for sessionen. Arbejdet prøver selv igen om få minutter.",
+	"These changes overlap, and the Claude account of the member who approved can't pay for combining them right now. They can look at it in Settings, then approve again.":
+		"Ændringerne overlapper, og Claude-kontoen hos den, der godkendte, kan ikke betale for at lægge dem sammen lige nu. Vedkommende kan se på den under Indstillinger og så godkende igen.",
+	"The agent was not told about this, because the Claude account that pays for this session can't pay right now: {text}":
+		"Agenten har ikke fået det at vide, fordi den Claude-konto, der betaler for sessionen, ikke kan betale lige nu: {text}",
 	"Paused: Claude can't run work here right now": "På pause: Claude kan ikke arbejde her lige nu",
 	"Your ChatGPT login can't pay for this right now. Look at it in Settings → AI subscriptions, then try again.":
 		"Dit ChatGPT-login kan ikke betale for det her lige nu. Se på det under Indstillinger → AI-abonnementer, og prøv så igen.",
