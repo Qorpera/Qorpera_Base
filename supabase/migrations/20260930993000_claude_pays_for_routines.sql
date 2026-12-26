@@ -135,6 +135,13 @@ returns boolean language sql stable security definer set search_path = '' as $$
 			and public.qorpera_claude_binding_owner(run.sponsor_binding_id) = p_user_id)), false)
 $$;
 
+create function public.qorpera_routine_claude_unpaid(p_then text)
+returns text language sql stable security definer set search_path = '' as $$
+	select case when public.qorpera_active_bundle_claude_engine()
+		then 'your Claude login cannot pay for this routine right now; sign in to Claude in Settings, then ' || p_then
+		else 'Claude can''t pay for routines here right now; choose another login for it in the agent''s Routines, or pause it' end
+$$;
+
 create function public.qorpera_routine_claude_save_problem(p_profile_id uuid, p_row public.qorpera_cloud_routines,
 	p_version public.qorpera_cloud_routine_versions, p_prev jsonb, p_parse jsonb, p_actor jsonb)
 returns text language plpgsql stable security definer set search_path = '' as $$
@@ -142,20 +149,31 @@ declare
 	c_stop constant text[] := array['status', 'conclusion'];
 	v_owner uuid; v_run_owner uuid; v_user uuid := coalesce(p_actor ->> 'userId', p_actor ->> 'requesterUserId')::uuid;
 	v_run uuid := (p_actor ->> 'runId')::uuid; v_own boolean;
-	v_shared constant boolean := coalesce((p_actor ->> 'sharedSave')::boolean, false);
-	c_shared constant text := 'other work ran on this machine while this routine was written, so it is not clear whose it is; save it '
+	v_shared boolean := coalesce((p_actor ->> 'sharedSave')::boolean, false);
+	c_shared constant text := 'others have worked on this machine, so it is not clear whose this routine is; save it '
 		|| 'with manage_routine, or in the agent''s Routines';
 begin
-	if v_shared and p_version.routine_id is null then
-		return (select c_shared from public.qorpera_execution_runs as run
-			where run.id = v_run and public.qorpera_binding_claude_login(run.sponsor_binding_id) is not null);
+	if p_version.routine_id is null then
+		if not (v_shared or p_actor ? 'placementId') or not exists (select 1 from public.qorpera_execution_runs as run
+			where run.id = v_run and public.qorpera_binding_claude_login(run.sponsor_binding_id) is not null) then
+			return null; end if;
+	elsif p_actor ->> 'kind' = 'platform' or p_row.profile_id is distinct from p_profile_id then
+		return null;
+	else
+		v_owner := public.qorpera_claude_binding_owner(p_version.sponsor_binding_id);
+		select public.qorpera_claude_binding_owner(run.sponsor_binding_id) into v_run_owner
+		from public.qorpera_execution_runs as run where run.id = v_run and p_actor ->> 'kind' = 'staff_agent';
+		if v_owner is null and v_run_owner is null then return null; end if;
 	end if;
-	if p_actor ->> 'kind' = 'platform' or p_version.routine_id is null or p_row.profile_id is distinct from p_profile_id then
-		return null; end if;
-	v_owner := public.qorpera_claude_binding_owner(p_version.sponsor_binding_id);
-	select public.qorpera_claude_binding_owner(run.sponsor_binding_id) into v_run_owner
-	from public.qorpera_execution_runs as run where run.id = v_run and p_actor ->> 'kind' = 'staff_agent';
-	if v_owner is null and v_run_owner is null then return null; end if;
+	if not v_shared and p_actor ? 'placementId' then
+		v_shared := exists (select 1 from public.qorpera_company_machine_commands as command
+				where command.machine_id = (p_actor ->> 'machineId')::uuid and command.placement_id = (p_actor ->> 'placementId')::uuid
+					and command.requested_by_user_id is distinct from v_user)
+			or exists (select 1 from public.qorpera_company_home_sessions as home
+				where home.machine_id = (p_actor ->> 'machineId')::uuid and home.placement_id = (p_actor ->> 'placementId')::uuid
+					and home.requested_by_user_id is distinct from v_user);
+	end if;
+	if p_version.routine_id is null then return case when v_shared then c_shared end; end if;
 	if not v_shared and public.qorpera_routine_claude_saver(p_version.sponsor_binding_id, v_user, p_actor ->> 'kind', v_run) then
 		return null; end if;
 	v_own := p_actor ->> 'kind' = 'staff_agent' and public.qorpera_company_state_routine_of_run(v_run) = p_row.id;
@@ -216,7 +234,7 @@ $new$),
 			if v_own is distinct from (p_parse ->> 'id')::uuid
 				and public.qorpera_routine_claude_saver(v_version.sponsor_binding_id, v_user, p_actor ->> 'kind', (p_actor ->> 'runId')::uuid)
 				and not exists (select 1 from public.qorpera_company_state_routine_payer(p_profile_id, v_user, v_version.sponsor_binding_id)) then
-				v_problem := 'your Claude login cannot pay for this routine right now; sign in to Claude in Settings, then save again';
+				v_problem := public.qorpera_routine_claude_unpaid('save again');
 			end if;
 		elsif p_actor ->> 'kind' = 'member' and v_version.routine_id is null and v_trigger ->> 'kind' in ('schedule', 'once')
 			and public.qorpera_member_routine_first_payer(p_profile_id, v_user, (p_parse ->> 'id')::uuid) then
@@ -289,7 +307,7 @@ $old$, $new$				select coalesce(public.qorpera_routine_claude_save_problem(v_pro
 					case when p_actor ->> 'kind' <> 'platform' and public.qorpera_binding_claude_login(cv.sponsor_binding_id) is not null
 						and not exists (select 1 from public.qorpera_company_state_routine_payer(v_profile,
 							coalesce(p_actor ->> 'userId', p_actor ->> 'requesterUserId')::uuid, cv.sponsor_binding_id))
-						then 'your Claude login cannot pay for this routine right now; sign in to Claude in Settings, then move it again' end)
+						then public.qorpera_routine_claude_unpaid('move it again') end)
 				into v_claude_problem
 				from public.qorpera_cloud_routines as moved
 				join public.qorpera_cloud_routine_versions as cv on cv.routine_id = moved.id and cv.version = moved.current_version
@@ -304,15 +322,19 @@ $old$, $new$	v_starter_auth jsonb; v_unit_credits text[]; v_credit_no integer; v
 $new$),
 	($old$			v_dec := public.qorpera_folder_structured_decide(p_environment_id, v_hook_actor, v_commit_id, v_no, v_unit, v_eff_path, v_eff_to);
 $old$, $new$			v_unit_actor := v_hook_actor;
-			if v_credits_unit is not null and (v_op = 'move' or v_unit -> 'structured' @> '[{"kind":"routine"}]') then
-				if cardinality(v_unit_credits) = 0 then
+			if v_view.kind = 'test_machine' and (v_op = 'move' or v_unit -> 'structured' @> '[{"kind":"routine"}]') then
+				v_unit_actor := v_hook_actor || jsonb_build_object('machineId', v_view.company_machine_id,
+					'placementId', v_view.placement_id);
+				if v_credits_unit is null then
+					null;
+				elsif cardinality(v_unit_credits) = 0 then
 					if v_starter_auth ->> 'requesterUserId' is distinct from v_hook_actor ->> 'requesterUserId'
 						or v_starter_auth ->> 'runId' is distinct from v_hook_actor ->> 'runId' then
-						v_unit_actor := v_hook_actor || '{"sharedSave":true}'; end if;
+						v_unit_actor := v_unit_actor || '{"sharedSave":true}'; end if;
 				elsif exists (select 1 from unnest(v_unit_credits) as credited(id)
 					where v_credits -> credited.id ->> 'requesterUserId' is distinct from v_hook_actor ->> 'requesterUserId'
 						or v_credits -> credited.id ->> 'runId' is distinct from v_hook_actor ->> 'runId') then
-					v_unit_actor := v_hook_actor || '{"sharedSave":true}';
+					v_unit_actor := v_unit_actor || '{"sharedSave":true}';
 				end if;
 			end if;
 			v_dec := public.qorpera_folder_structured_decide(p_environment_id, v_unit_actor, v_commit_id, v_no, v_unit, v_eff_path, v_eff_to);
@@ -406,15 +428,14 @@ $new$),
 	($old$or p_routine_id is null or p_connection_id is null then$old$,
 	$new$or p_routine_id is null
 		or (p_connection_id is null) <> coalesce(p_claude, false) then$new$),
-	($old$	-- A member's action in the core's order: the pause read,$old$, $new$	if p_claude then
-		if not exists (select 1 from public.qorpera_profile_members as member where member.profile_id = v_routine.profile_id
-			and member.user_id = v_user and member.role in ('owner', 'admin', 'contributor')) then
-			raise exception 'Routine is unavailable' using errcode = '42501'; end if;
+	($old$	select * into v_connection from public.qorpera_provider_connections
+	where id = p_connection_id and$old$, $new$	if p_claude then
 		v_claude := (public.qorpera_member_claude_selection(v_routine.profile_id, v_user) ->> 'sponsorBindingId')::uuid;
 		if v_claude is null then perform public.qorpera_refuse_claude_unavailable(); end if;
 		p_connection_id := public.qorpera_sponsor_binding_connection(v_claude);
 	end if;
-	-- A member's action in the core's order: the pause read,$new$),
+	select * into v_connection from public.qorpera_provider_connections
+	where id = p_connection_id and$new$),
 	($old$	select * into v_pay from public.qorpera_company_state_routine_payer(v_routine.profile_id, v_requester, v_binding);
 	if v_pay.binding_id is null or$old$, $new$	v_binding := coalesce(v_claude, v_binding);
 	select * into v_pay from public.qorpera_company_state_routine_payer(v_routine.profile_id, v_requester, v_binding);
@@ -559,6 +580,7 @@ begin
 		'public.qorpera_member_claude_may_pay(uuid,uuid)',
 		'public.qorpera_member_routine_first_payer(uuid,uuid,uuid)',
 		'public.qorpera_routine_claude_saver(uuid,uuid,text,uuid)',
+		'public.qorpera_routine_claude_unpaid(text)',
 		'public.qorpera_routine_claude_save_problem(uuid,public.qorpera_cloud_routines,public.qorpera_cloud_routine_versions,jsonb,jsonb,jsonb)',
 		'public.qorpera_routine_version_claude_payer_guard()',
 		'public.qorpera_routine_claude_json(uuid,uuid)',

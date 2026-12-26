@@ -345,6 +345,7 @@ rollback to savepoint crt_first;
 do $$
 declare v_dana constant uuid := pg_temp.cis_dana(); v_owner uuid := pg_temp.clp_owner(); v_id uuid; v_listener uuid; v_text text; v jsonb;
 	v_gpt uuid := public.qorpera_sponsor_binding_connection(pg_temp.cwf_gpt()); v_binding uuid; v_chosen uuid; v_kind text; v_trigger jsonb;
+	c_off constant text := 'Claude can''t pay for routines here right now; choose another login for it in the agent''s Routines, or pause it';
 begin
 	perform pg_temp.crt_conversation(v_owner, 'gpt-6.2-sol');
 	v_id := pg_temp.crt_new(pg_temp.crt_member(v_owner), 'picked');
@@ -481,13 +482,21 @@ begin
 	perform pg_temp.base_assert(v #>> '{claude,state}' = 'off' and v ->> 'waitsFor' = 'login', '18: switched off');
 	v_binding := (pg_temp.crt_version(v_id)).sponsor_binding_id;
 	v_text := pg_temp.crt_save(pg_temp.crt_member(v_owner), 'picked', pg_temp.crt_file(v_id) || '{"title":"Off"}');
-	perform pg_temp.base_assert(v_text like 'your Claude login cannot pay%' and (pg_temp.crt_version(v_id)).sponsor_binding_id = v_binding,
+	perform pg_temp.base_assert(v_text = c_off and (pg_temp.crt_version(v_id)).sponsor_binding_id = v_binding,
 		'18: it stays where it is: ' || v_text);
+	v_text := pg_temp.crt_commit(pg_temp.crt_member(v_owner), jsonb_build_object('op', 'move', 'from', pg_temp.crt_path('picked'),
+		'to', pg_temp.crt_path('picked', 'alice')));
+	perform pg_temp.base_assert(v_text = c_off, '18: nor is it moved: ' || v_text);
 	perform pg_temp.crt_conversation(v_owner, 'claude-opus-5-5');
 	perform pg_temp.base_assert(pg_temp.crt_payer(v_owner) is null or pg_temp.crt_payer(v_owner) = 'null'::jsonb, '18: Claude is not offered');
 	perform pg_temp.base_assert(pg_temp.crt_login(pg_temp.crt_new(pg_temp.crt_member(v_owner), 'off')) is null,
 		'18: a stored Claude default does not stop a save on ChatGPT');
 	perform pg_temp.base_assert(pg_temp.crt_choose(v_owner, extensions.gen_random_uuid(), true) = 'QRC04', '18: nor is it chosen');
+	perform pg_temp.base_assert(pg_temp.crt_pick(v_owner, v_id, true) = 'QRC04', '18: nor picked');
+	perform pg_temp.base_assert(pg_temp.crt_commit(pg_temp.crt_member(v_owner), jsonb_build_object('op', 'delete', 'path',
+		pg_temp.crt_path('picked'))) = 'saved', '18: removed');
+	perform pg_temp.base_assert(pg_temp.crt_pick(v_owner, v_id, true) = '42501 Routine is unavailable',
+		'18: the pick enters the company and holds the routine before it links a login');
 end $$;
 rollback to savepoint crt_first;
 
@@ -757,5 +766,37 @@ begin
 		null::public.qorpera_cloud_routine_versions, to_jsonb(pinned) || %L)).* from public.qorpera_cloud_routine_versions as pinned
 		where routine_id = %L', jsonb_build_object('version', 99, 'client_version_id', extensions.gen_random_uuid()), v_id)) = '42501',
 		'25: nor is one written there, on the very login the automation stores');
+end $$;
+rollback to savepoint crt_first;
+
+create function pg_temp.crt_worked(p_machine uuid, p_placement uuid, p_user uuid) returns void language plpgsql as $$
+begin
+	set local session_replication_role = replica;
+	insert into public.qorpera_company_machine_commands(id, machine_id, run_id, staff_agent_id, placement_id, command_head, notify, started_at,
+		sent_at, requested_by_user_id, ended_at, state, exit_code)
+	values (extensions.gen_random_uuid(), p_machine, extensions.gen_random_uuid(), pg_temp.clp_bob(), p_placement, 'npm test', false,
+		clock_timestamp(), clock_timestamp(), p_user, clock_timestamp(), 'succeeded', 0);
+	set local session_replication_role = origin;
+end $$;
+do $$
+declare v_dana constant uuid := pg_temp.cis_dana(); v_owner uuid := pg_temp.clp_owner(); v_id uuid := extensions.gen_random_uuid();
+	v_machine uuid := extensions.gen_random_uuid(); v_now uuid := extensions.gen_random_uuid(); v_run jsonb; v_actor jsonb; v_text text;
+	v_change jsonb := '{"instructions":"Something else."}';
+begin
+	perform pg_temp.crt_conversation(v_owner, 'claude-opus-5-5');
+	perform pg_temp.clp_pick(pg_temp.clp_bob(), 'claude-opus-5-5');
+	v_run := pg_temp.cis_post(v_owner, pg_temp.clp_bob(), 'Keep an eye on it');
+	perform pg_temp.base_assert(pg_temp.crt_save(pg_temp.c4_actor(v_run), 'mine', pg_temp.crt_parse(v_id, 'Mine')) = 'saved'
+		and pg_temp.crt_owner(v_id) = v_owner, '26: a routine on Claude');
+	v_actor := pg_temp.crt_view(v_owner, (v_run ->> 'runId')::uuid) || jsonb_build_object('machineId', v_machine, 'placementId', v_now);
+	perform pg_temp.crt_worked(v_machine, v_now, v_owner);
+	perform pg_temp.crt_worked(v_machine, extensions.gen_random_uuid(), v_dana);
+	v_text := pg_temp.crt_rule(v_actor, 'mine', pg_temp.crt_file(v_id) || v_change);
+	perform pg_temp.base_assert(v_text = 'ok', '26: alone on the disk its owner''s run changes it: ' || v_text);
+	perform pg_temp.crt_worked(v_machine, v_now, v_dana);
+	v_text := pg_temp.crt_rule(v_actor, 'mine', pg_temp.crt_file(v_id) || v_change);
+	perform pg_temp.base_assert(v_text like 'others have worked on this machine,%', '26: but not after another member worked there: ' || v_text);
+	v_text := pg_temp.crt_rule(v_actor, 'mine', pg_temp.crt_file(v_id) || '{"status":"paused"}');
+	perform pg_temp.base_assert(v_text = 'ok', '26: where it may still be paused: ' || v_text);
 end $$;
 rollback;
