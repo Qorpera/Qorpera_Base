@@ -373,7 +373,7 @@ end $$;
 do $$
 declare v_talk jsonb := current_setting('qorpera_test.cwf_talk')::jsonb; v_run uuid := (v_talk ->> 'runId')::uuid;
 	v_gpt uuid := (pg_temp.c4_alice() ->> 'runId')::uuid; v_company uuid := pg_temp.clp_company(); v_call text; v_automation uuid;
-	v_missions integer; v_sessions integer; v_automations integer;
+	v_missions integer; v_sessions integer; v_automations integer; v_state text;
 begin
 	select count(*) into v_missions from public.qorpera_missions;
 	select count(*) into v_sessions from public.qorpera_surface_sessions;
@@ -388,8 +388,10 @@ begin
 		'qorpera_native_surface_manage_automation(%1$L, ''update'', %3$L, null, null, null, null, true, %2$L)',
 		'qorpera_native_spawn_cross_surface_session(%1$L, extensions.gen_random_uuid(), ''shop'', ''Build it'', p_run_id => %2$L)',
 		'qorpera_native_surface_steer_session(%1$L, extensions.gen_random_uuid(), ''Go on'', p_run_id => %2$L)'] loop
-		perform pg_temp.base_assert(pg_temp.clp_state('select public.' || format(v_call, v_company, v_run, v_automation)) = '55000',
-			'4: refused from a Claude conversation: ' || v_call);
+		v_state := pg_temp.clp_state('select public.' || format(v_call, v_company, v_run, v_automation));
+		perform pg_temp.base_assert(v_state = case when v_call like '%mission_create%' then 'ok' when v_call like '%manage_automation%'
+			then '55000' else 'P0002' end, '4: from a Claude conversation all but a company-wide automation, or another payer''s, is open: '
+			|| v_call || ' ' || v_state);
 		perform pg_temp.base_assert(pg_temp.clp_state('select public.' || format(v_call, v_company, null, v_automation)) = '42501'
 			and pg_temp.clp_state('select public.' || format(v_call, v_company, extensions.gen_random_uuid(), v_automation)) = '42501'
 			and pg_temp.clp_state('select public.' || format(v_call, extensions.gen_random_uuid(), v_gpt, v_automation)) = '42501',
@@ -419,10 +421,11 @@ begin
 	perform pg_temp.base_assert((select not enabled and next_run_at is null from public.qorpera_surface_automations
 		where id = v_automation), '4: a Claude conversation may stop an automation');
 	perform public.qorpera_native_surface_manage_automation(v_company, 'delete', v_automation, p_run_id => v_run);
-	perform pg_temp.base_assert((select count(*) from public.qorpera_missions) = v_missions + 1
+	perform pg_temp.base_assert((select count(*) from public.qorpera_missions) = v_missions + 2
+		and (select count(*) from public.qorpera_missions where claude_binding_id is not null) = 1
 		and (select count(*) from public.qorpera_surface_sessions) = v_sessions
 		and (select count(*) from public.qorpera_surface_automations) = v_automations,
-		'4: only what the GPT conversation asked for is there');
+		'4: only what each conversation may ask for is there');
 end $$;
 
 do $$
@@ -1081,7 +1084,9 @@ begin
 		v_state := pg_temp.cwf_host(v_talk, v_name, v_arguments);
 		perform pg_temp.base_assert(v_state in ('ok', 'P0002'), '15: a host that names no run is served for a GPT run: ' || v_name || ' ' || v_state);
 		v_state := pg_temp.cwf_host(v_paid, v_name, v_arguments);
-		perform pg_temp.base_assert(v_state = '55000', '15: and refused for one on Claude: ' || v_name || ' ' || v_state);
+		perform pg_temp.base_assert(v_state = case v_name when 'qorpera_native_mission_create' then 'ok'
+			when 'qorpera_native_surface_manage_automation' then '55000' else 'P0002' end, '15: and for one on Claude, which may not save a '
+			|| 'company-wide automation: ' || v_name || ' ' || v_state);
 		v_state := pg_temp.cwf_host(v_paid, v_name, v_arguments || jsonb_build_object('p_run_id', v_talk ->> 'runId'));
 		perform pg_temp.base_assert(v_state = '42501' and pg_temp.cwf_host(v_paid, v_name, v_arguments || '{"p_run_id":null}') = '42501',
 			'15: which cannot name another: ' || v_name || ' ' || v_state);
@@ -1102,7 +1107,7 @@ end $$;
 select pg_temp.base_assert(not has_function_privilege('authenticated', fn.oid, 'execute')
 	and not has_function_privilege('service_role', fn.oid, 'execute')
 	and not has_function_privilege('qorpera_secret_broker', fn.oid, 'execute'), '16: no role calls ' || fn.proname)
-from pg_proc fn where fn.pronamespace = 'public'::regnamespace and fn.proname in ('qorpera_refuse_claude_interface_work',
+from pg_proc fn where fn.pronamespace = 'public'::regnamespace and fn.proname in (
 	'qorpera_card_run', 'qorpera_input_card_run', 'qorpera_member_claude_run', 'qorpera_session_wants_claude',
 	'qorpera_conversation_payer', 'qorpera_assert_conversation_payer', 'qorpera_claude_run_choice',
 	'qorpera_member_may_talk_on_claude', 'qorpera_member_claude_conversation_default_open', 'qorpera_member_claude_state',
