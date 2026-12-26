@@ -11,8 +11,8 @@ export interface RpcCatalogEntry {
 export const RPC_CATALOG_META = {
 	migrationCount: 1012,
 	lastMigration: "20260930995000_claude_routines_run.sql",
-	migrationsSha256: "fc7838dd1ee2dd452ac2bcc8d219a095310abb27278e3dd2e491db941978812a",
-	rpcCount: 3270,
+	migrationsSha256: "d2f51b24e3a1b832b906376868661f1393e0432c2dee69812d8d62b50c7dba0c",
+	rpcCount: 3272,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -985,6 +985,7 @@ export const RPC_CATALOG = {
 	qorpera_enable_company_path_gateway_v2: { overloads: [{ r: ["p_environment_id","p_snapshot_id","p_authorized_user_id","p_organization_documents"], o: [] }], roles: ["service_role"] },
 	qorpera_end_company_machine_commands: { overloads: [{ r: ["p_machine","p_state"], o: ["p_ended"] }], roles: [] },
 	qorpera_end_left_routine_runs: { overloads: [{ r: ["p_routine_id","p_connection_id"], o: [] }], roles: [] },
+	qorpera_end_left_runs: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_end_passed_by_runs: { overloads: [{ r: ["p_session_id","p_staff_agent_id","p_in_person","p_binding_id"], o: [] }], roles: [] },
 	qorpera_end_unrenewed_claude_logins: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_enforce_agent_send_event: { overloads: [{ r: [], o: [] }], roles: [] },
@@ -2580,6 +2581,7 @@ export const RPC_CATALOG = {
 	qorpera_routine_claude_save_problem: { overloads: [{ r: ["p_profile_id","p_row","p_version","p_prev","p_parse","p_actor"], o: [] }], roles: [] },
 	qorpera_routine_claude_saver: { overloads: [{ r: ["p_binding_id","p_user_id","p_actor_kind","p_run_id"], o: [] }], roles: [] },
 	qorpera_routine_claude_stops: { overloads: [{ r: ["p_routine","p_version"], o: [] }], roles: [] },
+	qorpera_routine_claude_unpaid: { overloads: [{ r: ["p_then"], o: [] }], roles: [] },
 	qorpera_routine_conclusion_follows_status: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_routine_decision_pending: { overloads: [{ r: ["p_run_id"], o: [] }], roles: [] },
 	qorpera_routine_expired_while_paused: { overloads: [{ r: [], o: [] }], roles: [] },
