@@ -2399,7 +2399,9 @@ member who may run Claude Code, pins the pick on its run (`claude_model`,
 (`claude: {model, effort}`); the GPT front of that turn runs on its default
 path (the agent's model mapping, else the provider default) at the bundle's
 default effort, at the conversation's speed: the picked model and effort never
-reach Codex. The agent hands real work to a Claude Code worker; the pick counts
+reach Codex (while a release declares `claudeEngine`, Claude runs the turn
+instead: section 17, 2026-12-26 amendment). The agent hands real work to a
+Claude Code worker; the pick counts
 as the member asking for Claude Code. Work that carries on a chain whose first
 run was pinned (a worker's report, a machine event or check-in: a wake with an
 origin run, never a worker's own run) keeps that pick while its member may
@@ -2556,14 +2558,16 @@ ChatGPT login is switched off. Claude logins are never moved.
    hand-off to an agent that works for another member stays the starter's.
 4. **What it does not pay for yet.** Routines, scheduled agents, light asks,
    coding sessions, Interface sessions, proposal reviews, and work an event or
-   a file change starts. A run on a Claude login that asks for a routine, a
-   coding session (a follow-up to one too) or an Interface session is refused;
-   no other account pays instead. A human task such a run made stays unpaid
-   until a member chooses to pay for it. An Interface session that exists
-   already keeps its own payer rule (2026-11-23 amendment).
+   a file change starts. A run on a Claude login that saves, changes or moves a
+   routine, or asks for a coding session (a follow-up to one too) or an
+   Interface session, is refused; no other account pays instead. A human task
+   such a run made stays unpaid until a member chooses to pay for it. An
+   Interface session that exists already keeps its own payer rule (2026-11-23
+   amendment).
 5. **Whose it is.** Only the login's owner, in a company where they are an
    owner, admin or contributor, on the Claude sign-in list, served by the vault
-   that keeps the login. Another member cannot retry a run it paid for. This holds at the run's start and at every tool call.
+   that keeps the login. This holds at the run's start and at every tool call.
+   Another member cannot retry a run it paid for.
    Signing out ends the runs it pays for. Leaving the company does too.
 6. **Slots.** A run holds one of its owner's Claude slots from when it is made
    until it ends, beside their workers and coding sessions. A quarter of the

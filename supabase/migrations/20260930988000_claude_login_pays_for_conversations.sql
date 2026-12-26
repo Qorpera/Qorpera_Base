@@ -84,8 +84,6 @@ returns trigger language plpgsql security definer set search_path = '' as $$
 begin
 	if coalesce(new.model_id not in ('claude-fable-5-2', 'claude-opus-5-5'), true) then
 		new.claude_engine := false;
-	elsif public.qorpera_active_bundle_claude_engine() then
-		new.claude_engine := true;
 	end if;
 	return new;
 end $$;
@@ -125,7 +123,7 @@ begin
 	select login.* into v_login from public.qorpera_claude_logins as login
 	where login.id = p_login_id and login.owner_user_id = p_user_id and login.status = 'active'
 		and login.principal_id = public.qorpera_company_account_vault(p_profile_id)
-	for key share skip locked;
+	for share;
 	if not found then return; end if;
 	insert into public.qorpera_member_compute_identities (
 		profile_id, ownership_kind, owner_user_id, client_identity_id, display_name, policy
@@ -369,7 +367,8 @@ begin
 		select wake.source_id into v_worker from public.qorpera_wake_occurrences as wake
 		where wake.id = p_run.source_id and wake.source_kind = 'worker-dispatch';
 		if exists (select 1 from public.qorpera_claude_worker_leases as lease
-			where lease.owner_user_id = v_owner and lease.worker_id = v_worker and lease.wake_id = p_run.source_id) then
+			where lease.owner_user_id = v_owner and lease.worker_id = v_worker and lease.wake_id = p_run.source_id
+				and public.qorpera_claude_worker_lease_live(lease)) then
 			return true;
 		end if;
 	end if;
@@ -675,6 +674,53 @@ select pg_temp.clp_replace('public.qorpera_record_claude_run_usage(jsonb,jsonb)'
 		where wake.run_id = public.qorpera_run_binding_id(p_binding, 'runId') and wake.source_kind = 'worker-dispatch')
 	for update;
 	v_run := public.qorpera_native_tool_locked_run(p_binding);$new$);
+select pg_temp.clp_replace(
+	'public.qorpera_company_state_routine_rules(uuid,uuid,jsonb,text,jsonb,boolean)'::regprocedure,
+	$old$	if v_owner is null and not p_owner_in_unit then$old$,
+	$new$	if p_actor ->> 'kind' = 'staff_agent' and exists (select 1 from public.qorpera_execution_runs run
+		where run.id = (p_actor ->> 'runId')::uuid
+			and public.qorpera_binding_claude_login(run.sponsor_binding_id) is not null) then
+		v_problem := 'a routine cannot be saved from a conversation on Claude yet; ask the member to save it, or to use another model';
+	elsif v_owner is null and not p_owner_in_unit then$new$);
+select pg_temp.clp_replace(
+	'public.qorpera_folder_structured_decide(uuid,jsonb,uuid,integer,jsonb,text,text)'::regprocedure,
+	$old$				if (p_actor ->> 'kind' = 'member'
+						or (p_actor ->> 'kind' = 'staff_agent' and jsonb_typeof(p_actor -> 'runId') is distinct from 'string'))$old$,
+	$new$				if p_actor ->> 'kind' = 'staff_agent' and exists (select 1 from public.qorpera_execution_runs run
+					where run.id = (p_actor ->> 'runId')::uuid
+						and public.qorpera_binding_claude_login(run.sponsor_binding_id) is not null) then
+					return jsonb_build_object('ok', false, 'reason', 'structured_rule', 'problems', jsonb_build_array(
+						public.qorpera_company_state_problem('value', null, null,
+							'a routine cannot be moved from a conversation on Claude yet; ask the member to move it'))); end if;
+				if (p_actor ->> 'kind' = 'member'
+						or (p_actor ->> 'kind' = 'staff_agent' and jsonb_typeof(p_actor -> 'runId') is distinct from 'string'))$new$);
+select pg_temp.clp_replace('public.qorpera_claude_worker_default_login(uuid,uuid,uuid,uuid)'::regprocedure,
+	$old$ and login.in_use
+$old$,
+	$new$
+		and login.id is not distinct from coalesce((select public.qorpera_binding_claude_login(paid.sponsor_binding_id)
+			from public.qorpera_execution_runs paid where paid.id = p_run_id), case when login.in_use then login.id end)
+$new$);
+select pg_temp.clp_replace(target.fn, sides.old, sides.new)
+from (select fn.oid::regprocedure as fn from pg_proc as fn where fn.pronamespace = 'public'::regnamespace
+	and fn.proname = 'qorpera_company_state_index_worker') as target,
+	(values ($old$claude_login_id = public.qorpera_claude_worker_login(p_profile_id, v_commit.requester_id),$old$,
+		$new$claude_login_id = coalesce((select public.qorpera_binding_claude_login(paid.sponsor_binding_id)
+					from public.qorpera_execution_runs paid where paid.id = v_commit.run_id),
+					public.qorpera_claude_worker_login(p_profile_id, v_commit.requester_id)),$new$),
+	($old$claude_login_id = public.qorpera_claude_worker_login(p_profile_id, v_worker.requested_by_user_id),$old$,
+		$new$claude_login_id = coalesce((select public.qorpera_binding_claude_login(paid.sponsor_binding_id)
+					from public.qorpera_execution_runs paid where paid.id = v_commit.run_id),
+					public.qorpera_claude_worker_login(p_profile_id, v_worker.requested_by_user_id)),$new$)) as sides(old, new);
+select pg_temp.clp_replace(target.fn,
+	$old$	perform pg_advisory_xact_lock(hashtextextended('qorpera.claude_logins:' || v_user::text, 0));
+$old$,
+	$new$	perform pg_advisory_xact_lock(hashtextextended('qorpera.claude_logins:' || v_user::text, 0));
+	perform 1 from public.qorpera_claude_logins as held where held.owner_user_id = v_user and held.status = 'active'
+	order by held.id for update;
+$new$)
+from (values ('public.qorpera_sign_out_claude_login(uuid,uuid)'::regprocedure),
+	('public.qorpera_use_claude_login(uuid)'::regprocedure)) as target(fn);
 drop function pg_temp.clp_replace(regprocedure, text, text);
 
 create function public.qorpera_native_login_run_binding(p_binding jsonb, p_provider text, p_native_harness text)

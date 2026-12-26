@@ -49,7 +49,7 @@ returns text language sql as $$
 	select pg_temp.clp_state(format('select pg_temp.base_post(%L, %L, %L, %L)', p_user, p_staff, p_text, p_binding))
 $$;
 create function pg_temp.clp_newest(p_staff uuid) returns public.qorpera_wake_occurrences language sql as $$
-	select * from public.qorpera_wake_occurrences where staff_agent_id = p_staff order by created_at desc, id desc limit 1
+	select * from public.qorpera_wake_occurrences where staff_agent_id = p_staff order by scheduled_for desc, id desc limit 1
 $$;
 create function pg_temp.clp_run(p_wake uuid) returns public.qorpera_execution_runs language sql as $$
 	select run.* from public.qorpera_execution_runs run join public.qorpera_wake_occurrences wake on wake.run_id = run.id
@@ -187,8 +187,10 @@ begin
 	perform pg_temp.base_assert(pg_temp.clp_post(v_dave, 'Pay with Claude', pg_temp.clp_owner(), v_binding) = '42501',
 		'5: a conversation on GPT refuses a Claude login');
 	select count(*) into v_before from public.qorpera_wake_occurrences;
+	perform pg_temp.base_assert(not exists (select 1 from public.qorpera_member_claude_payer(pg_temp.clp_company(),
+		'92400000-0000-4000-8000-000000000002')), '5: another member has no Claude login to pay with there');
 	perform pg_temp.base_assert(pg_temp.clp_post(pg_temp.clp_bob(), 'Me too', '92400000-0000-4000-8000-000000000002')
-		in ('QRC04', '42501'), '5: another member posting there does not spend the owner''s login');
+		in ('QRC04', '42501'), '5: and does not spend the owner''s');
 	begin
 		update public.qorpera_claude_logins set status = 'revoked', revoked_at = statement_timestamp(), key_id = null,
 			encrypted_envelope = null, envelope_sha256 = null, in_use = false where owner_user_id = pg_temp.clp_owner();
@@ -300,6 +302,15 @@ begin
 		perform pg_temp.base_assert(exists (select 1 from public.qorpera_folder_human_task_wakes mark where mark.task_id = v_task
 			and mark.state = 'unpaid' and mark.problem = 'no_payer') and not exists (select 1 from public.qorpera_wake_occurrences
 			where source_kind = 'human-task' and source_id = v_task), '9: and no other account pays when it is due: ' || v::text);
+		set local session_replication_role = replica;
+		update public.qorpera_folder_human_task_wakes set state = 'pending', problem = null where task_id = v_task;
+		set local session_replication_role = origin;
+		perform public.qorpera_folder_admit_wakes(pg_temp.clp_company());
+		perform pg_temp.base_assert(pg_temp.clp_state(format('insert into public.qorpera_wake_occurrences(id, profile_id, environment_id,
+			wake_kind, source_kind, source_id, trigger_id, occurrence_key, scheduled_for, not_before) select %L, %L, %L, ''agent'',
+			''human-task'', %L, ''human-task'', occurrence_key, now(), now() from public.qorpera_folder_human_task_wakes where task_id = %L',
+			extensions.gen_random_uuid(), pg_temp.clp_company(), v_environment, v_task, v_task)) = '42501',
+			'9: nor when its wake is made by any other path');
 		raise exception 'clp-undo';
 	exception when raise_exception then if sqlerrm <> 'clp-undo' then raise; end if;
 	end;
@@ -349,12 +360,116 @@ begin
 	exception when raise_exception then if sqlerrm <> 'clp-undo' then raise; end if;
 	end;
 	perform pg_temp.base_claims('service_role');
+
+	v := jsonb_build_object('kind', 'staff_agent', 'staffAgentId', pg_temp.clp_bob(), 'requesterUserId', pg_temp.clp_owner(),
+		'audience', jsonb_build_object('kind', 'company'), 'sessionKind', 'in_house', 'runId', v_run.id);
+	perform pg_temp.base_assert(position('conversation on Claude' in public.qorpera_company_state_routine_rules(v_environment,
+		pg_temp.clp_company(), v, 'qorperaos/agents/bob/routines/daily.md', '{"id":"14580000-0000-4000-8000-0000000000f1"}', true)
+		#>> '{problems,0,message}') > 0, '9: a routine is refused, a new one or a change to one another account pays for');
+	perform pg_temp.base_assert(coalesce(position('conversation on Claude' in public.qorpera_company_state_routine_rules(v_environment,
+		pg_temp.clp_company(), v || jsonb_build_object('runId', pg_temp.c4_alice() ->> 'runId'),
+		'qorperaos/agents/bob/routines/daily.md', '{"id":"14580000-0000-4000-8000-0000000000f1"}', true)
+		#>> '{problems,0,message}'), 0) = 0, '9: but not from a conversation on GPT');
+
+	begin
+		set local session_replication_role = replica;
+		update public.qorpera_execution_runs set sponsor_binding_id = v_run.sponsor_binding_id
+		where id = (pg_temp.c4_alice() ->> 'runId')::uuid;
+		set local session_replication_role = origin;
+		perform set_config('qorpera.folder_worker', '{"action":"dispatch","species":"coding","harness":"codex","access":"read"}', true);
+		perform pg_temp.base_assert(public.qorpera_company_state_worker_rules(v_environment, pg_temp.clp_company(),
+			v || jsonb_build_object('staffAgentId', '92400000-0000-4000-8000-000000000030', 'runId', pg_temp.c4_alice() ->> 'runId'),
+			null, public.qorpera_folder_key('QorperaOS/agents/alice/todos/onboarding/pdf/brief.md'),
+			pg_temp.c4_brief(extensions.gen_random_uuid()), '{}') #>> '{problems,0,message}'
+			= 'coding from a conversation on Claude is not open yet', '9: the agent is told that coding is not open');
+		raise exception 'clp-undo';
+	exception when raise_exception then if sqlerrm <> 'clp-undo' then raise; end if;
+	end;
+
+	begin
+		perform pg_temp.clp_clear();
+		set local session_replication_role = replica;
+		update public.qorpera_provider_connections set status = 'disabled' where owner_user_id = pg_temp.clp_owner() and provider = 'openai';
+		set local session_replication_role = origin;
+		perform pg_temp.base_assert(public.qorpera_member_first_run_sponsor(pg_temp.clp_company(), pg_temp.clp_owner()) is null,
+			'9: a member with no ChatGPT login');
+		perform pg_temp.clp_pick('92400000-0000-4000-8000-000000000032', 'claude-opus-5-5');
+		perform pg_temp.base_claims('authenticated', pg_temp.clp_owner());
+		v := public.qorpera_start_agent_first_run(v_environment, '92400000-0000-4000-8000-000000000032');
+		perform pg_temp.base_claims('service_role');
+		perform pg_temp.base_assert(v ->> 'state' = 'started', '9: starts an agent on Claude alone: ' || v::text);
+		raise exception 'clp-undo';
+	exception when raise_exception then if sqlerrm <> 'clp-undo' then raise; end if;
+	end;
+	perform pg_temp.base_claims('service_role');
+end $$;
+
+do $$
+declare v_binding jsonb := current_setting('qorpera_test.clp_binding')::jsonb; v_run public.qorpera_execution_runs;
+	v_gpt uuid := (current_setting('qorpera_test.base_sponsor')::jsonb ->> 'binding_id')::uuid; v_wake public.qorpera_wake_occurrences;
+	v_card uuid := extensions.gen_random_uuid(); v_review uuid;
+begin
+	select * into v_run from public.qorpera_execution_runs where id = (v_binding ->> 'runId')::uuid;
+	perform pg_temp.base_assert((select payer.binding_id from public.qorpera_starter_sponsor(pg_temp.clp_company(), pg_temp.clp_owner(),
+		pg_temp.clp_bob(), v_run.sponsor_binding_id) payer) = v_run.sponsor_binding_id,
+		'10: whatever follows a run on Claude is offered that login');
+
+	perform public.qorpera_append_native_interaction_request((v_binding ->> 'leaseId')::uuid, v_run.id, v_run.job_id,
+		(v_binding ->> 'runnerId')::uuid, (v_binding ->> 'assignmentId')::uuid, (v_binding ->> 'credentialCapsuleId')::uuid,
+		(v_binding ->> 'computeIdentityId')::uuid, 'anthropic', 'claude-code', v_card, '{"schema":"qorpera.interaction/v1",
+		"surface":"question","title":"Which?","payload":{"options":[{"label":"A","value":"a"},{"label":"B","value":"b"}]}}');
+	perform public.qorpera_record_action_review(v_binding, jsonb_build_object('callId', 'clp-review', 'tool', 'send_email',
+		'effect', 'external', 'argumentSha256', repeat('d', 64), 'action', jsonb_build_object('title', 'Send an email',
+			'target', 'bob@acme.test', 'details', jsonb_build_object('subject', 'Moved')), 'decision', 'ask', 'ruleIds', '[]'::jsonb,
+		'builtIn', 'none', 'reason', 'Unsure.', 'proposedRule', null, 'reviewerModel', 'gpt-6-luna'));
+	select id into strict v_review from public.qorpera_action_reviews where run_id = v_run.id and call_id = 'clp-review';
+	set local session_replication_role = replica;
+	update public.qorpera_action_reviews set held_until = clock_timestamp() - interval '1 minute' where id = v_review;
+	set local session_replication_role = origin;
+
+	perform pg_temp.base_claims('authenticated', pg_temp.clp_owner());
+	perform public.qorpera_answer_interaction(v_run.session_id, extensions.gen_random_uuid(), v_card, 'answered', '{"values":["a"]}', v_gpt, 1);
+	perform pg_temp.base_claims('service_role');
+	v_wake := pg_temp.clp_newest(pg_temp.clp_bob());
+	perform pg_temp.base_assert(v_wake.wake_kind = 'room' and v_wake.sponsor_binding_id = v_run.sponsor_binding_id,
+		'10: an answered question goes on with the Claude login');
+	perform pg_temp.base_claims('authenticated', pg_temp.clp_owner());
+	perform public.qorpera_answer_action_review(v_review, extensions.gen_random_uuid(), 'allow_once', null, null, null);
+	perform pg_temp.base_claims('service_role');
+	perform pg_temp.base_assert((pg_temp.clp_newest(pg_temp.clp_bob())).id <> v_wake.id
+		and (pg_temp.clp_newest(pg_temp.clp_bob())).sponsor_binding_id = v_run.sponsor_binding_id,
+		'10: an approval too, for a member with no other account');
+
+	begin
+		perform pg_temp.c4_end_job(v_run.id, 'failed');
+		perform pg_temp.base_assert(pg_temp.clp_post(pg_temp.clp_bob(), 'Fails') = 'ok', '10: a post that fails');
+		v_wake := pg_temp.clp_newest(pg_temp.clp_bob());
+		set local session_replication_role = replica;
+		update public.qorpera_wake_occurrences set status = 'cancelled', finished_at = clock_timestamp()
+		where status = 'queued' and id <> v_wake.id;
+		set local session_replication_role = origin;
+		perform pg_temp.base_materialize();
+		perform pg_temp.c4_end_job((pg_temp.clp_run(v_wake.id)).id, 'failed');
+		perform pg_temp.base_claims('authenticated', pg_temp.clp_owner());
+		perform public.qorpera_retry_room_delivery((pg_temp.clp_run(v_wake.id)).id, v_gpt, 1);
+		perform pg_temp.base_claims('service_role');
+		perform pg_temp.base_assert((pg_temp.clp_newest(pg_temp.clp_bob())).id <> v_wake.id
+			and (pg_temp.clp_newest(pg_temp.clp_bob())).sponsor_binding_id = v_run.sponsor_binding_id,
+			'10: and a retry');
+		raise exception 'clp-undo';
+	exception when raise_exception then if sqlerrm <> 'clp-undo' then raise; end if;
+	end;
+	perform pg_temp.base_claims('service_role');
 end $$;
 
 do $$
 declare v_wake public.qorpera_wake_occurrences; v_binding jsonb := current_setting('qorpera_test.clp_binding')::jsonb;
 begin
+	insert into public.qorpera_session_models(session_id, model_id, reasoning_effort, version, updated_by_user_id)
+	values (pg_temp.clp_session('92400000-0000-4000-8000-000000000033'), 'claude-opus-5-5', 'high', 1, pg_temp.clp_owner());
 	perform pg_temp.clp_activate(false);
+	perform pg_temp.base_assert(not public.qorpera_session_wants_claude(pg_temp.clp_session('92400000-0000-4000-8000-000000000033')),
+		'7: a conversation Claude never ran in is as before');
 	perform pg_temp.base_assert(pg_temp.clp_post(pg_temp.clp_bob(), 'Engine off again') = 'QRC04',
 		'7: with the engine off again a Claude conversation is refused, never sent to ChatGPT');
 	perform pg_temp.base_assert(public.qorpera_describe_native_tool_authority(v_binding) #>> '{identity,provider}' = 'anthropic',
