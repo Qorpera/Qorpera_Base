@@ -8,12 +8,16 @@ import {
 	CLAUDE_BOX_PATHS,
 	CLAUDE_WARM_REVIEWER_CONCURRENCY,
 	type ClaudeBoxConfiguration,
+	type ClaudeBoxSpending,
 	type ClaudeCodeBoxOptions,
 	ClaudeCodeReviewer,
 	checkClaudeCodePin,
 	claudeBoxEnvironment,
+	claudeBoxSecret,
 	claudeBoxStdoutLines,
 	claudeBoxSystem,
+	claudeBudgetArguments,
+	giveClaudeBoxSecret,
 	killClaudeBoxChild,
 	WarmClaudeReviewerPool,
 	waitClaudeBoxExit,
@@ -53,6 +57,7 @@ export function claudeConversationSettings(): string {
 export function claudeConversationArguments(options: {
 	readonly model: CloudRuntimeClaudeModel;
 	readonly effort: CloudRuntimeClaudeEffort;
+	readonly spending?: ClaudeBoxSpending;
 }): string[] {
 	if (!Object.hasOwn(CLOUD_RUNTIME_CLAUDE_MODELS, options.model)) throw new Error("Invalid Claude model");
 	if (!CLOUD_RUNTIME_CLAUDE_EFFORTS.includes(options.effort)) throw new Error("Invalid Claude effort");
@@ -83,15 +88,22 @@ export function claudeConversationArguments(options: {
 		options.effort,
 		"--max-turns",
 		String(CLAUDE_CONVERSATION_MAX_TURNS),
+		...claudeBudgetArguments(options.spending?.maxBudgetUsd),
 	];
 }
 
-export function claudeConversationEnvironment(extraCa = false): Record<string, string> {
+export function claudeConversationEnvironment(
+	extraCa = false,
+	login: "folder" | "key" = "folder",
+	spending: ClaudeBoxSpending = {},
+): Record<string, string> {
 	const { CLAUDE_CODE_SHELL_PREFIX: _prefix, ...environment } = claudeBoxEnvironment({
-		login: "folder",
+		login,
 		extraCa,
 		mcp: true,
 		ownContextOnly: true,
+		...(spending.maxRetries !== undefined ? { maxRetries: spending.maxRetries } : {}),
+		...(spending.cacheTtl ? { cacheTtl: spending.cacheTtl } : {}),
 	});
 	return {
 		...environment,
@@ -129,6 +141,8 @@ export function claudeConversationInvocation(options: {
 	readonly relayPath: string;
 	readonly mcpSocketPath: string;
 	readonly loginFolder: string;
+	readonly keyOnDescriptor?: boolean;
+	readonly spending?: ClaudeBoxSpending;
 	readonly model: CloudRuntimeClaudeModel;
 	readonly effort: CloudRuntimeClaudeEffort;
 	readonly extraCa?: string;
@@ -158,11 +172,13 @@ export function claudeConversationInvocation(options: {
 		CLAUDE_BOX_PATHS.home,
 		"--tmpfs",
 		"/tmp",
-		...Object.entries(claudeConversationEnvironment(Boolean(options.extraCa))).flatMap(([name, value]) => [
-			"--setenv",
-			name,
-			value,
-		]),
+		...Object.entries(
+			claudeConversationEnvironment(
+				Boolean(options.extraCa),
+				options.keyOnDescriptor ? "key" : "folder",
+				options.spending,
+			),
+		).flatMap(([name, value]) => ["--setenv", name, value]),
 		"--chdir",
 		CLAUDE_BOX_PATHS.home,
 		"--remount-ro",
@@ -189,6 +205,8 @@ export interface ClaudeConversationBoxOptions {
 	readonly configuration?: ClaudeBoxConfiguration;
 	readonly scratchRoot: string;
 	readonly loginFolder: string;
+	readonly apiKey?: string;
+	readonly spending?: ClaudeBoxSpending;
 	readonly mcpSocketPath: string;
 	readonly system: string;
 	readonly model: CloudRuntimeClaudeModel;
@@ -224,7 +242,8 @@ export async function startClaudeConversationBox(
 	options: ClaudeConversationBoxOptions & { readonly configuration: ClaudeBoxConfiguration },
 	spawnBox: typeof spawn,
 ): Promise<ClaudeConversationBox> {
-	const { configuration, scratchRoot, loginFolder } = options;
+	const { configuration, scratchRoot, loginFolder, apiKey } = options;
+	const secret = apiKey === undefined ? undefined : claudeBoxSecret({ apiKey });
 	if (!options.system || Buffer.byteLength(options.system) > CLAUDE_CONVERSATION_SYSTEM_MAX_BYTES)
 		throw new Error("Invalid Claude instructions");
 	if (!isAbsolute(loginFolder) || loginFolder.startsWith(`${scratchRoot}/`))
@@ -285,7 +304,7 @@ export async function startClaudeConversationBox(
 				configuration,
 				scratchRoot,
 				relayPath: relay.path,
-				login: { folder: loginFolder },
+				login: apiKey === undefined ? { folder: loginFolder } : { apiKey },
 				...(options.proof ? { proof: options.proof } : {}),
 				spawnBox,
 				maxRetries: REVIEWER_RETRIES,
@@ -310,6 +329,8 @@ export async function startClaudeConversationBox(
 				relayPath: relay.path,
 				mcpSocketPath: options.mcpSocketPath,
 				loginFolder,
+				keyOnDescriptor: secret !== undefined,
+				...(options.spending ? { spending: options.spending } : {}),
 				model: options.model,
 				effort: options.effort,
 				...(options.proof?.extraCa ? { extraCa: options.proof.extraCa } : {}),
@@ -317,11 +338,12 @@ export async function startClaudeConversationBox(
 			{
 				cwd: scratchRoot,
 				env: { PATH: "/usr/bin:/bin", LANG: "C.UTF-8" },
-				stdio: ["pipe", "pipe", "pipe"],
+				stdio: ["pipe", "pipe", "pipe", secret !== undefined ? "pipe" : "ignore"],
 				detached: true,
 			},
 		);
 		child = launched;
+		if (secret !== undefined) giveClaudeBoxSecret(launched.stdio[3] as Writable, secret);
 		const exited = new Promise<void>((resolve) => {
 			launched.once("error", () => resolve());
 			launched.once("close", () => resolve());

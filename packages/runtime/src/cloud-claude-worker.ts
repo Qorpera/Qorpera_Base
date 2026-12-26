@@ -521,6 +521,7 @@ export interface ClaudeWorkerOpenedLogin {
 	readonly envelopeSha256: string;
 	readonly files: ReadonlyMap<ClaudeLoginFileName, Buffer>;
 	readonly fileSha256: Readonly<Partial<Record<ClaudeLoginFileName, string>>>;
+	readonly apiKey?: string;
 }
 
 export interface ClaudeWorkerLogins {

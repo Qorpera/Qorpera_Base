@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { withAbortScopes } from "./abort-scope.ts";
 import type { CloudActionReviewChannel } from "./cloud-action-review.ts";
-import { CLAUDE_CODE_PIN } from "./cloud-claude-box.ts";
+import { CLAUDE_CODE_PIN, type ClaudeBoxSpending } from "./cloud-claude-box.ts";
 import {
 	type ClaudeConversationBox,
 	type ClaudeConversationBoxOptions,
@@ -76,6 +76,7 @@ export interface CloudClaudeSessionHost {
 	readonly configuration?: ClaudeConversationBoxOptions["configuration"];
 	readonly proof?: ClaudeConversationBoxOptions["proof"];
 	readonly launch?: LaunchClaudeConversationBox;
+	readonly spending?: ClaudeBoxSpending;
 }
 
 export interface CloudClaudeSessionOptions {
@@ -158,6 +159,7 @@ class ClaudeConversationTurn implements CloudClaudeMcpTurn {
 	readonly #signal: AbortSignal;
 	readonly #tools: () => readonly string[];
 	readonly #threadId: string;
+	readonly #paidBy: () => string;
 	readonly #span?: CloudRuntimeObservationSpan;
 	readonly #failed = deferred<never>();
 	readonly #calls = new Map<string, { readonly message: ModelMessage; readonly name: string }>();
@@ -184,11 +186,13 @@ class ClaudeConversationTurn implements CloudClaudeMcpTurn {
 		threadId: string,
 		tools: () => readonly string[],
 		span: CloudRuntimeObservationSpan | undefined,
+		paidBy: () => string,
 	) {
 		this.#options = options;
 		this.#signal = signal;
 		this.#threadId = threadId;
 		this.#tools = tools;
+		this.#paidBy = paidBy;
 		this.#span = span;
 	}
 
@@ -354,7 +358,7 @@ class ClaudeConversationTurn implements CloudClaudeMcpTurn {
 			servers[0]?.name !== CLOUD_CLAUDE_MCP_SERVER_NAME ||
 			servers[0]?.status !== "connected" ||
 			event.model !== this.#options.model ||
-			event.apiKeySource !== "none" ||
+			event.apiKeySource !== this.#paidBy() ||
 			typeof event.session_id !== "string"
 		)
 			throw new ClaudeSessionFailure("Claude Code did not start as Qorpera runs it", "unavailable_tool");
@@ -597,12 +601,14 @@ async function runSession(
 	const ending = new AbortController();
 	const turnSignal = AbortSignal.any([signal, ending.signal]);
 	let bridge: CloudClaudeMcpBridge | undefined;
+	let apiKeySource = "none";
 	const turn = new ClaudeConversationTurn(
 		options,
 		turnSignal,
 		threadId,
 		() => bridge?.declaredMcpToolNames ?? [],
 		span,
+		() => apiKeySource,
 	);
 	let scratchRoot: string | undefined;
 	let box: ClaudeConversationBox | undefined;
@@ -616,6 +622,7 @@ async function runSession(
 	};
 	try {
 		const opened = await openLogin(options, folder, signal);
+		if (opened.apiKey !== undefined) apiKeySource = "ANTHROPIC_API_KEY";
 		await options.beforeModelStart?.(signal);
 		const opening: CloudCodexOpening = options.opening
 			? await options.opening(signal)
@@ -630,7 +637,7 @@ async function runSession(
 			claudeConversationLoginFile,
 		);
 		watch = (async () => {
-			while (!turnSignal.aborted && !refresher.ended) {
+			while (!turnSignal.aborted && !refresher.ended && opened.apiKey === undefined) {
 				await delay(options.refreshMs ?? LOGIN_REFRESH_MS, undefined, { signal: turnSignal, ref: false }).catch(
 					() => undefined,
 				);
@@ -653,6 +660,8 @@ async function runSession(
 			box = await launch({
 				scratchRoot,
 				loginFolder: folder,
+				...(opened.apiKey !== undefined ? { apiKey: opened.apiKey } : {}),
+				...(options.host.spending ? { spending: options.host.spending } : {}),
 				mcpSocketPath: bridge.socketPath,
 				system,
 				model: options.model,

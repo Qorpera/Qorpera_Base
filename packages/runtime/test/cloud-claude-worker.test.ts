@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
 	CLAUDE_BOX_TOOLS,
+	type ClaudeBoxLogin,
 	type ClaudeCodeBox,
 	claudeBoxArguments,
 	claudeBoxInvocation,
@@ -378,12 +379,7 @@ function standInBox(lines: string[], during?: (folder: string) => Promise<void>,
 		note?: string;
 	} = {};
 	const launch = vi.fn(
-		async (options: {
-			login: { token: string } | { folder: string };
-			prompt: string;
-			systemNote?: string;
-			signal: AbortSignal;
-		}) => {
+		async (options: { login: ClaudeBoxLogin; prompt: string; systemNote?: string; signal: AbortSignal }) => {
 			if (!("folder" in options.login)) throw new Error("folder login expected");
 			const folder = options.login.folder;
 			seen.folder = folder;

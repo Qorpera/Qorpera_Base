@@ -216,6 +216,8 @@ export function claudeBoxArguments(
 		systemNote?: boolean;
 		mcpConfig?: boolean;
 		resumeSessionId?: string;
+		partialMessages?: boolean;
+		maxBudgetUsd?: number;
 	} = {},
 ): string[] {
 	if (options.model !== undefined && !/^[A-Za-z0-9._:[\]-]{1,128}$/.test(options.model))
@@ -235,6 +237,7 @@ export function claudeBoxArguments(
 		"-p",
 		"--output-format",
 		"stream-json",
+		...(options.partialMessages ? ["--include-partial-messages"] : []),
 		"--verbose",
 		"--permission-mode",
 		"bypassPermissions",
@@ -249,11 +252,47 @@ export function claudeBoxArguments(
 		...(options.systemNote ? ["--append-system-prompt-file", CLAUDE_BOX_PATHS.systemNote] : []),
 		...(options.model ? ["--model", options.model] : []),
 		...(options.effort ? ["--effort", options.effort] : []),
+		...claudeBudgetArguments(options.maxBudgetUsd),
 		...(options.resumeSessionId ? ["--resume", options.resumeSessionId] : []),
 	];
 }
 
-export type ClaudeBoxLogin = { readonly token: string } | { readonly folder: string };
+export type ClaudeBoxLogin = { readonly token: string } | { readonly apiKey: string } | { readonly folder: string };
+export type ClaudeBoxInvocationLogin = "token" | "key" | { readonly folder: string };
+
+export interface ClaudeBoxSpending {
+	readonly maxRetries?: number;
+	readonly maxBudgetUsd?: number;
+	readonly cacheTtl?: "5m" | "1h";
+}
+
+const CLAUDE_API_KEY = /^sk-ant-api03-[A-Za-z0-9_-]{1,512}$/;
+
+export function claudeBoxSecret(login: ClaudeBoxLogin): string | undefined {
+	if ("folder" in login) return undefined;
+	if ("token" in login) {
+		if (!/^[\x21-\x7e]{1,16384}$/.test(login.token)) throw new Error("Invalid Claude sign-in token");
+		return login.token;
+	}
+	if (!CLAUDE_API_KEY.test(login.apiKey)) throw new Error("Invalid Anthropic API key");
+	return login.apiKey;
+}
+
+export function claudeBoxInvocationLogin(login: ClaudeBoxLogin): ClaudeBoxInvocationLogin {
+	if ("folder" in login) return { folder: login.folder };
+	return "token" in login ? "token" : "key";
+}
+
+export function claudeBudgetArguments(maxBudgetUsd: number | undefined): string[] {
+	if (maxBudgetUsd === undefined) return [];
+	if (!Number.isFinite(maxBudgetUsd) || maxBudgetUsd <= 0) throw new Error("Invalid Claude budget");
+	return ["--max-budget-usd", String(maxBudgetUsd)];
+}
+
+export function giveClaudeBoxSecret(pipe: Writable, secret: string): void {
+	pipe.on("error", () => undefined);
+	pipe.end(secret);
+}
 
 export const CLAUDE_BOX_SYSTEM_NOTE_MAX_BYTES = 65_536;
 const CLAUDE_TMP_DIR_PATH = /^\/tmp\/[A-Za-z0-9._-]{1,64}$/;
@@ -264,13 +303,14 @@ function assertClaudeTmpDir(tmpDir: string): void {
 }
 
 export function claudeBoxEnvironment(options: {
-	login: "token" | "folder";
+	login: "token" | "key" | "folder";
 	extraCa?: boolean;
 	mcp?: boolean;
 	tmpDir?: string;
 	ownContextOnly?: true;
 	noAccountMemory?: true;
 	maxRetries?: number;
+	cacheTtl?: "5m" | "1h";
 }): Record<string, string> {
 	if (options.tmpDir !== undefined) assertClaudeTmpDir(options.tmpDir);
 	return {
@@ -303,6 +343,8 @@ export function claudeBoxEnvironment(options: {
 		...(options.ownContextOnly || options.noAccountMemory ? { CLAUDE_CODE_DISABLE_ORG_MEMORY: "1" } : {}),
 		...(options.maxRetries !== undefined ? { CLAUDE_CODE_MAX_RETRIES: String(options.maxRetries) } : {}),
 		...(options.login === "token" ? { CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR: "3" } : {}),
+		...(options.login === "key" ? { CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR: "3" } : {}),
+		...(options.cacheTtl ? { CLAUDE_CODE_PROMPT_CACHE_TTL: options.cacheTtl } : {}),
 		...(options.extraCa ? { NODE_EXTRA_CA_CERTS: CLAUDE_BOX_PATHS.extraCa } : {}),
 	};
 }
@@ -439,7 +481,7 @@ export function claudeBoxInvocation(options: {
 	relayPath: string;
 	shellSocket: string;
 	owner: { uid: number; gid: number };
-	login: "token" | { folder: string };
+	login: ClaudeBoxInvocationLogin;
 	weakening?: ClaudeBoxProofWeakening;
 	extraCa?: string;
 	model?: string;
@@ -454,11 +496,12 @@ export function claudeBoxInvocation(options: {
 	tmpDir?: string;
 	noAccountMemory?: true;
 	resumeSessionId?: string;
+	spending?: ClaudeBoxSpending;
 }): { command: string; args: string[] } {
 	const c = options.configuration;
 	const s = scratchPaths(options.scratchRoot);
-	const login = options.login === "token" ? "token" : "folder";
-	const config = options.login === "token" ? s.config : options.login.folder;
+	const login = typeof options.login === "string" ? options.login : "folder";
+	const config = typeof options.login === "string" ? s.config : options.login.folder;
 	const { folders, cwd } = resolveBoxFoldersAndCwd(options.homeFolders, options.cwd);
 	const guardTools = normalizeSubagentGuardTools(options.subagentGuardTools);
 	const hasHookBinary = Boolean(options.reviewHook) || guardTools.length > 0;
@@ -529,6 +572,8 @@ export function claudeBoxInvocation(options: {
 			mcp: options.mcp !== undefined,
 			...(options.tmpDir !== undefined ? { tmpDir: options.tmpDir } : {}),
 			...(options.noAccountMemory ? { noAccountMemory: true as const } : {}),
+			...(options.spending?.maxRetries !== undefined ? { maxRetries: options.spending.maxRetries } : {}),
+			...(options.spending?.cacheTtl ? { cacheTtl: options.spending.cacheTtl } : {}),
 		}),
 	))
 		box.push("--setenv", name, value);
@@ -548,6 +593,8 @@ export function claudeBoxInvocation(options: {
 			tools: options.tools,
 			systemNote: options.systemNote,
 			mcpConfig: options.mcp !== undefined,
+			partialMessages: options.login === "key",
+			...(options.spending?.maxBudgetUsd !== undefined ? { maxBudgetUsd: options.spending.maxBudgetUsd } : {}),
 			...(options.resumeSessionId !== undefined ? { resumeSessionId: options.resumeSessionId } : {}),
 		}),
 	);
@@ -719,7 +766,7 @@ function reviewerInvocationArgs(
 		configuration: ClaudeBoxConfiguration;
 		root: string;
 		relayPath: string;
-		login: "token" | { folder: string };
+		login: ClaudeBoxInvocationLogin;
 		extraCa?: string;
 		model: string;
 		maxRetries?: number;
@@ -747,7 +794,7 @@ function reviewerInvocationArgs(
 		CLAUDE_BOX_PATHS.systemNote,
 		...(options.extraCa ? ["--ro-bind", options.extraCa, CLAUDE_BOX_PATHS.extraCa] : []),
 		"--bind",
-		options.login === "token" ? r.config : options.login.folder,
+		typeof options.login === "string" ? r.config : options.login.folder,
 		CLAUDE_BOX_PATHS.config,
 		"--bind",
 		r.home,
@@ -755,7 +802,7 @@ function reviewerInvocationArgs(
 		"--tmpfs",
 		"/tmp",
 	];
-	const login = options.login === "token" ? "token" : "folder";
+	const login = typeof options.login === "string" ? options.login : "folder";
 	for (const [name, value] of Object.entries(
 		claudeBoxEnvironment({
 			login,
@@ -784,7 +831,7 @@ export function claudeReviewerInvocation(options: {
 	configuration: ClaudeBoxConfiguration;
 	root: string;
 	relayPath: string;
-	login: "token" | { folder: string };
+	login: ClaudeBoxInvocationLogin;
 	extraCa?: string;
 	model: string;
 	maxRetries?: number;
@@ -796,7 +843,7 @@ export function claudeWarmReviewerInvocation(options: {
 	configuration: ClaudeBoxConfiguration;
 	root: string;
 	relayPath: string;
-	login: "token" | { folder: string };
+	login: ClaudeBoxInvocationLogin;
 	extraCa?: string;
 	model: string;
 	maxRetries?: number;
@@ -887,7 +934,7 @@ interface ReviewerRunnerOptions {
 	maxRetries?: number;
 }
 
-async function prepareReviewerRoot(root: string, instructions: string, token: string | undefined): Promise<void> {
+async function prepareReviewerRoot(root: string, instructions: string, login: ClaudeBoxInvocationLogin): Promise<void> {
 	const uid = process.getuid?.() ?? 0;
 	const gid = process.getgid?.() ?? uid;
 	const r = reviewerPaths(root);
@@ -900,7 +947,8 @@ async function prepareReviewerRoot(root: string, instructions: string, token: st
 			flag: "wx",
 		}),
 		writeFile(r.group, `claude:x:${gid}:\n`, { mode: 0o400, flag: "wx" }),
-		...(token !== undefined
+		...(login === "key" ? [mkdir(r.config, { mode: 0o700 })] : []),
+		...(login === "token"
 			? [
 					mkdir(r.config, { mode: 0o700 }).then(() =>
 						writeFile(
@@ -1014,13 +1062,14 @@ export class WarmClaudeReviewer {
 	}
 
 	async #start(input: ReviewInput, signal: AbortSignal): Promise<WarmClaudeReviewerSession> {
-		const token = "token" in this.#options.login ? this.#options.login.token : undefined;
+		const secret = claudeBoxSecret(this.#options.login);
+		const login = claudeBoxInvocationLogin(this.#options.login);
 		const root = await mkdtemp(join(this.#options.scratchRoot, "rw"));
 		let ownedRelay: Awaited<ReturnType<typeof startNativeCodexEgress>> | undefined;
 		let child: ChildProcess | undefined;
 		let exited: Promise<void> | undefined;
 		try {
-			await prepareReviewerRoot(root, input.instructions, token);
+			await prepareReviewerRoot(root, input.instructions, login);
 			let relayPath = this.#options.relayPath;
 			if (!relayPath) {
 				ownedRelay = await startNativeCodexEgress({
@@ -1038,7 +1087,7 @@ export class WarmClaudeReviewer {
 					configuration: this.#options.configuration,
 					root,
 					relayPath,
-					login: token !== undefined ? "token" : { folder: (this.#options.login as { folder: string }).folder },
+					login,
 					...(this.#options.proof?.extraCa ? { extraCa: this.#options.proof.extraCa } : {}),
 					model: input.model,
 					...(this.#options.maxRetries !== undefined ? { maxRetries: this.#options.maxRetries } : {}),
@@ -1046,7 +1095,7 @@ export class WarmClaudeReviewer {
 				{
 					cwd: root,
 					env: { PATH: "/usr/bin:/bin", LANG: "C.UTF-8" },
-					stdio: ["pipe", "pipe", "pipe", token !== undefined ? "pipe" : "ignore"],
+					stdio: ["pipe", "pipe", "pipe", secret !== undefined ? "pipe" : "ignore"],
 					detached: true,
 				},
 			);
@@ -1056,11 +1105,7 @@ export class WarmClaudeReviewer {
 				launched.once("close", () => resolve());
 			});
 			const stdio = launched.stdio as unknown as readonly (Readable | Writable | null)[];
-			if (token !== undefined) {
-				const tokenPipe = stdio[3] as Writable;
-				tokenPipe.on("error", () => undefined);
-				tokenPipe.end(token);
-			}
+			if (secret !== undefined) giveClaudeBoxSecret(stdio[3] as Writable, secret);
 			const stdin = stdio[0] as Writable;
 			stdin.on("error", () => undefined);
 			let err = "";
@@ -1226,14 +1271,15 @@ async function runClaudeReviewer(
 	input: ReviewInput,
 	signal: AbortSignal,
 ): Promise<unknown> {
-	const token = "token" in options.login ? options.login.token : undefined;
+	const secret = claudeBoxSecret(options.login);
+	const login = claudeBoxInvocationLogin(options.login);
 	const root = await mkdtemp(join(options.scratchRoot, "r"));
 	let ownedRelay: Awaited<ReturnType<typeof startNativeCodexEgress>> | undefined;
 	let child: ChildProcess | undefined;
 	let exited: Promise<void> | undefined;
 	const kill = (): void => killClaudeBoxChild(child);
 	try {
-		await prepareReviewerRoot(root, input.instructions, token);
+		await prepareReviewerRoot(root, input.instructions, login);
 		let relayPath = options.relayPath;
 		if (!relayPath) {
 			ownedRelay = await startNativeCodexEgress({
@@ -1251,7 +1297,7 @@ async function runClaudeReviewer(
 				configuration: options.configuration,
 				root,
 				relayPath,
-				login: token !== undefined ? "token" : { folder: (options.login as { folder: string }).folder },
+				login,
 				...(options.proof?.extraCa ? { extraCa: options.proof.extraCa } : {}),
 				model: input.model,
 				...(options.maxRetries !== undefined ? { maxRetries: options.maxRetries } : {}),
@@ -1259,7 +1305,7 @@ async function runClaudeReviewer(
 			{
 				cwd: root,
 				env: { PATH: "/usr/bin:/bin", LANG: "C.UTF-8" },
-				stdio: ["pipe", "pipe", "pipe", token !== undefined ? "pipe" : "ignore"],
+				stdio: ["pipe", "pipe", "pipe", secret !== undefined ? "pipe" : "ignore"],
 				detached: true,
 			},
 		);
@@ -1270,11 +1316,7 @@ async function runClaudeReviewer(
 		});
 		signal.addEventListener("abort", kill, { once: true });
 		const stdio = launched.stdio as unknown as readonly (Readable | Writable | null)[];
-		if (token !== undefined) {
-			const tokenPipe = stdio[3] as Writable;
-			tokenPipe.on("error", () => undefined);
-			tokenPipe.end(token);
-		}
+		if (secret !== undefined) giveClaudeBoxSecret(stdio[3] as Writable, secret);
 		const stdin = stdio[0] as Writable;
 		stdin.on("error", () => undefined);
 		stdin.end(input.prompt);
@@ -1394,6 +1436,7 @@ export interface ClaudeCodeBoxOptions {
 	tmpDir?: string;
 	noAccountMemory?: true;
 	resumeSessionId?: string;
+	spending?: ClaudeBoxSpending;
 	signal: AbortSignal;
 	review?: {
 		readonly gate: CloudCodexHomeReview;
@@ -1478,8 +1521,7 @@ async function startBox(
 	progress.stage = "arguments";
 	const configuration = options.configuration;
 	const login = options.login;
-	const token = "token" in login ? login.token : undefined;
-	if (token !== undefined && !/^[\x21-\x7e]{1,16384}$/.test(token)) throw new Error("Invalid Claude sign-in token");
+	const secret = claudeBoxSecret(login);
 	claudeBoxArguments({
 		model: options.model,
 		effort: options.effort,
@@ -1620,7 +1662,7 @@ async function startBox(
 				{ mode: 0o400, flag: "wx" },
 			);
 		}
-		if (token !== undefined)
+		if ("token" in login)
 			await writeFile(
 				join(s.config, ".claude.json"),
 				`${JSON.stringify({ hasCompletedOnboarding: true, bypassPermissionsModeAccepted: true })}\n`,
@@ -1697,7 +1739,8 @@ async function startBox(
 			relayPath: relay.path,
 			shellSocket: shell.socketPath,
 			owner: { uid, gid },
-			login: token !== undefined ? "token" : { folder: (login as { folder: string }).folder },
+			login: claudeBoxInvocationLogin(login),
+			...(options.spending ? { spending: options.spending } : {}),
 			weakening: options.proof?.weakening,
 			extraCa: options.proof?.extraCa,
 			model: options.model,
@@ -1716,7 +1759,7 @@ async function startBox(
 		const child = spawnBox(invocation.command, invocation.args, {
 			cwd: options.scratchRoot,
 			env: { PATH: "/usr/bin:/bin", LANG: "C.UTF-8" },
-			stdio: ["pipe", "pipe", "pipe", token !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
+			stdio: ["pipe", "pipe", "pipe", secret !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
 			detached: true,
 		});
 		const stdio = child.stdio as unknown as readonly (Readable | Writable | null)[];
@@ -1745,11 +1788,7 @@ async function startBox(
 		const stop = (): void => void close();
 		options.signal.addEventListener("abort", stop, { once: true });
 		cleanups.push(async () => options.signal.removeEventListener("abort", stop));
-		if (token !== undefined) {
-			const tokenPipe = stdio[3] as Writable;
-			tokenPipe.on("error", () => undefined);
-			tokenPipe.end(token);
-		}
+		if (secret !== undefined) giveClaudeBoxSecret(stdio[3] as Writable, secret);
 		const toMount = stdio[4] as Writable;
 		const fromMount = stdio[5] as Readable;
 		toMount.on("error", () => undefined);
