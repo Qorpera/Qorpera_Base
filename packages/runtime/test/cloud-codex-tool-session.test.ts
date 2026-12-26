@@ -788,6 +788,26 @@ describe("a run on a member's ChatGPT plan (Sign in with ChatGPT)", () => {
 		expect(await disposeCloudCodexSpares(identityRoot)).toBe(1);
 	});
 
+	it.each([
+		["compact-rate-limit", "usage-limit"],
+		["compact-named-rate-limit", "rate-limit"],
+	])("stops a plan run's side call on %s as a %s", async (mode, reason) => {
+		const identityRoot = await planRoot();
+		const compactor = new MemoryCompactChannel();
+		let failure: unknown;
+		const { result } = run(mode, {
+			identityRoot,
+			compactor,
+			closing: async (signal) => {
+				const thread = await compactor.call("PRIVATE_COMPACT_SYSTEM", signal);
+				failure = await thread.send("PRIVATE_WINDOW_1", signal).catch((error: unknown) => error);
+			},
+		});
+		await expect(result).resolves.toMatchObject({ providerSessionId: "thread_fixture" });
+		expect(failure).toBeInstanceOf(MemoryCompactStop);
+		expect((failure as MemoryCompactStop).reason).toBe(reason);
+	});
+
 	it("takes a plan run's 429 for the plan's usage limit, which stops the work", async () => {
 		const identityRoot = await planRoot();
 		const error = await run("terminal-rate-error", { identityRoot }).result.catch((failure: unknown) => failure);
@@ -795,6 +815,10 @@ describe("a run on a member's ChatGPT plan (Sign in with ChatGPT)", () => {
 		// A Codex login's 429 stays a rate limit.
 		const codex = await run("terminal-rate-error").result.catch((failure: unknown) => failure);
 		expect(nativeProviderUsageSignal(codex)).toBe("rate_limited");
+		const named = await run("terminal-named-rate-error", { identityRoot }).result.catch(
+			(failure: unknown) => failure,
+		);
+		expect(nativeProviderUsageSignal(named)).toBe("rate_limited");
 	});
 });
 
@@ -809,6 +833,7 @@ it("keeps native failures private", async () => {
 it.each([
 	["terminal-error-notice", "usage_limit"],
 	["terminal-rate-error", "rate_limited"],
+	["terminal-named-rate-error", "rate_limited"],
 	["terminal-http-error", "provider_outage"],
 	["terminal-unauthorized", "sign_in_refused"],
 	["terminal-notice-then-null", undefined],
@@ -826,6 +851,7 @@ it.each([
 it.each([
 	["terminal-error-notice", "usageLimitExceeded"],
 	["terminal-rate-error", "httpConnectionFailed:429"],
+	["terminal-named-rate-error", "rateLimitExceeded"],
 	["terminal-http-error", "httpConnectionFailed:503"],
 	["terminal-unauthorized", "unauthorized"],
 	["terminal-context-error", "contextWindowExceeded"],
@@ -1085,6 +1111,7 @@ it.each([
 	["diagnostic-binding", "provider_failed"],
 	["terminal-error-notice", "budget_exhausted"],
 	["terminal-http-error", "transport_unavailable"],
+	["terminal-named-rate-error", "transport_unavailable"],
 	["unknown-error-notice", "provider_failed"],
 	["failed-turn", "provider_failed"],
 ])("classifies bound native failure metadata without exposing diagnostic text: %s", async (mode, category) => {
@@ -1786,6 +1813,7 @@ function reviewRun(
 		| "review-no-verdict"
 		| "review-busy-notice"
 		| "review-busy-turn"
+		| "review-busy-named"
 		| "review-busy-retrying"
 		| "review-wrong-tool"
 		| "review-context"
@@ -1924,6 +1952,7 @@ it("tells the review step that a reviewer the provider turned away is busy, so i
 	for (const [mode, busy] of [
 		["review-busy-notice", true],
 		["review-busy-turn", true],
+		["review-busy-named", true],
 		["review-busy-retrying", false],
 	] as const) {
 		const { result, execute, evidence, reviewErrors } = reviewRun(mode);
@@ -2136,6 +2165,7 @@ it("refuses the compactor any tool and answers its outputs as unavailable", asyn
 it.each([
 	["compact-usage-limit", "usage-limit", undefined],
 	["compact-rate-limit", "rate-limit", undefined],
+	["compact-named-rate-limit", "rate-limit", undefined],
 	["compact-outage", "outage", undefined],
 	["compact-failed", "Native compaction did not complete", { input: 300, cached: 50, output: 20 }],
 	["compact-large", "Native compaction reply too large", undefined],
