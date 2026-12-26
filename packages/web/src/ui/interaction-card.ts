@@ -81,6 +81,8 @@ export interface InteractionCardContext {
 	reworking?: boolean;
 	round?: DecisionRound;
 	vote?: { answerer: string; own?: true; pick?: (value: string) => void };
+	typed?: string | undefined;
+	onTyped?: (text: string) => void;
 	answer: (outcome: InteractionOutcome, answer: Record<string, JsonValue>) => Promise<void>;
 	openComputer?: () => void;
 	provideSecret?: (value: string) => Promise<void>;
@@ -292,13 +294,14 @@ function mailAddressParts(
 	isBusy: () => boolean,
 	use: (handle: string, refused: (text: string) => void) => void,
 	signal: AbortSignal,
+	typed: string | undefined,
 ): { body: HTMLElement[]; actions: HTMLElement[] } {
 	const suggestions = [...new Set(options.map((option) => option.value).filter((value) => MAIL_HANDLE.test(value)))];
 	const able = calls?.canChoose === true;
 	const input = h("input", {
 		type: "text",
 		class: "interaction-address-handle",
-		value: suggestions[0] ?? "",
+		value: typed ?? suggestions[0] ?? "",
 		maxlength: String(HANDLE_MAX_CHARACTERS),
 		autocomplete: "off",
 		autocapitalize: "none",
@@ -662,6 +665,7 @@ export function renderInteractionCard(item: InteractionCardItem, context: Intera
 				isBusy,
 				(handle, refused) => {
 					if (busy || !context.mailAddress) return;
+					context.onTyped?.(handle);
 					setBusy(true);
 					void context.mailAddress.choose(handle).then(
 						() => {
@@ -679,6 +683,7 @@ export function renderInteractionCard(item: InteractionCardItem, context: Intera
 					);
 				},
 				cardAbort.signal,
+				context.typed,
 			);
 			body.push(...parts.body);
 			actions.push(
@@ -755,6 +760,7 @@ export function renderInteractionCard(item: InteractionCardItem, context: Intera
 					? (h("input", {
 							type: "text",
 							class: "interaction-field",
+							value: context.typed ?? "",
 							placeholder: t("Something else…"),
 							"aria-label": t("Your own answer"),
 							onkeydown: (event: KeyboardEvent) => {
@@ -767,13 +773,21 @@ export function renderInteractionCard(item: InteractionCardItem, context: Intera
 			const sendOwn = () => {
 				if (busy) return;
 				const value = field?.value.trim();
-				if (value) answer("answered", { values: [value] });
+				if (!value) return;
+				context.onTyped?.(value);
+				answer("answered", { values: [value] });
 			};
 			let own: HTMLElement | null = field;
 			if (field && asking && !multi) {
 				const sendOwnButton = h(
 					"button",
-					{ type: "button", class: "interaction-send", "aria-label": t("Send"), disabled: true, onclick: sendOwn },
+					{
+						type: "button",
+						class: "interaction-send",
+						"aria-label": t("Send"),
+						disabled: !context.typed,
+						onclick: sendOwn,
+					},
 					icon("send"),
 				) as HTMLButtonElement;
 				field.addEventListener("input", () => {
@@ -805,6 +819,7 @@ export function renderInteractionCard(item: InteractionCardItem, context: Intera
 			const field = h("input", {
 				type: "password",
 				class: "interaction-field interaction-secret",
+				value: context.typed ?? "",
 				autocomplete: "off",
 				placeholder: t("Paste your {label}", { label: label.toLowerCase() }),
 				"aria-label": label,
@@ -812,6 +827,7 @@ export function renderInteractionCard(item: InteractionCardItem, context: Intera
 			const save = () => {
 				const value = field.value;
 				if (!value.trim() || busy || !context.provideSecret) return;
+				context.onTyped?.(value);
 				setBusy(true);
 				void context.provideSecret(value).then(
 					() => {

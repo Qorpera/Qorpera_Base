@@ -44,6 +44,17 @@ begin
 	where singleton;
 end $$;
 
+create function pg_temp.spe_run(p_profile uuid)
+returns uuid language plpgsql as $$
+declare v_run uuid;
+begin
+	perform pg_temp.as_service();
+	perform set_config('qorpera.folder_wake_admission', '', true);
+	perform public.qorpera_folder_materialize_company(p_profile, 16);
+	select id into strict v_run from public.qorpera_execution_runs where profile_id = p_profile order by created_at limit 1;
+	return v_run;
+end $$;
+
 do $$
 declare
 	v_claim jsonb := current_setting('qorpera_test.claim')::jsonb;
@@ -51,6 +62,7 @@ declare
 	v_contrib constant uuid := '14040000-0000-4000-8000-000000000002';
 	v_company uuid := (v_claim ->> 'profileId')::uuid;
 	v_env uuid;
+	v_asking_run uuid := pg_temp.spe_run((current_setting('qorpera_test.claim')::jsonb ->> 'profileId')::uuid);
 	v_cofounder uuid;
 	v_surface uuid;
 	v_sess_pre uuid;
@@ -88,9 +100,9 @@ begin
 		'qorpera_surface_escalations is private to security definer functions'
 	);
 	perform pg_temp.spe_assert(
-		has_function_privilege('service_role', 'public.qorpera_native_surface_steer_session(uuid,uuid,text,text,uuid,text)', 'EXECUTE')
-		and not has_function_privilege('authenticated', 'public.qorpera_native_surface_steer_session(uuid,uuid,text,text,uuid,text)', 'EXECUTE')
-		and not has_function_privilege('anon', 'public.qorpera_native_surface_steer_session(uuid,uuid,text,text,uuid,text)', 'EXECUTE'),
+		has_function_privilege('service_role', 'public.qorpera_native_surface_steer_session(uuid,uuid,uuid,text,text,uuid,text)', 'EXECUTE')
+		and not has_function_privilege('authenticated', 'public.qorpera_native_surface_steer_session(uuid,uuid,uuid,text,text,uuid,text)', 'EXECUTE')
+		and not has_function_privilege('anon', 'public.qorpera_native_surface_steer_session(uuid,uuid,uuid,text,text,uuid,text)', 'EXECUTE'),
 		'qorpera_native_surface_steer_session is service_role only'
 	);
 	perform pg_temp.spe_assert(
@@ -313,7 +325,7 @@ begin
 	perform set_config('request.jwt.claims', '{"role":"service_role"}', true);
 	set local role service_role;
 	v_steered := public.qorpera_native_surface_steer_session(
-		v_company, v_sess_input, 'Highlight the Pro tier first.', 'Co-Founder', null
+		v_company, v_asking_run, v_sess_input, 'Highlight the Pro tier first.', 'Co-Founder', null
 	);
 	reset role;
 	select * into strict v_sess_row from public.qorpera_surface_sessions where id = v_sess_input;
@@ -357,7 +369,7 @@ begin
 	perform set_config('request.jwt.claims', '{"role":"service_role"}', true);
 	set local role service_role;
 	v_steered := public.qorpera_native_surface_steer_session(
-		v_company, v_sess_contrib, 'Adjust spacing for desktop.', 'Operations Lead', null
+		v_company, v_asking_run, v_sess_contrib, 'Adjust spacing for desktop.', 'Operations Lead', null
 	);
 	reset role;
 	update public.qorpera_surfaces set source_kind = 'folder', folder_root = 'website' where id = v_surface;
@@ -431,7 +443,7 @@ begin
 	perform set_config('request.jwt.claims', '{"role":"service_role"}', true);
 	set local role service_role;
 	v_steered := public.qorpera_native_surface_steer_session(
-		v_company, v_sess_merge, 'Tighten the hero headline on this change.', 'Co-Founder', v_change_1
+		v_company, v_asking_run, v_sess_merge, 'Tighten the hero headline on this change.', 'Co-Founder', v_change_1
 	);
 	reset role;
 	perform pg_temp.spe_assert(
@@ -454,7 +466,7 @@ begin
 	perform set_config('request.jwt.claims', '{"role":"service_role"}', true);
 	set local role service_role;
 	v_steered := public.qorpera_native_surface_steer_session(
-		v_company, v_sess_merge, 'Follow-up note while queued.', 'Co-Founder', null, 'queue'
+		v_company, v_asking_run, v_sess_merge, 'Follow-up note while queued.', 'Co-Founder', null, 'queue'
 	);
 	reset role;
 	perform pg_temp.spe_assert(
@@ -467,7 +479,7 @@ begin
 		perform set_config('request.jwt.claims', '{"role":"service_role"}', true);
 		set local role service_role;
 		perform public.qorpera_native_surface_steer_session(
-			v_company, v_sess_fail, 'Wrong change.', 'Co-Founder', v_change_1
+			v_company, v_asking_run, v_sess_fail, 'Wrong change.', 'Co-Founder', v_change_1
 		);
 	exception when others then
 		v_errcode := sqlstate;
@@ -483,7 +495,7 @@ begin
 	perform set_config('request.jwt.claims', '{"role":"service_role"}', true);
 	set local role service_role;
 	v_steered := public.qorpera_native_surface_steer_session(
-		v_company, v_sess_ready, 'Steer idle ready session.', 'Co-Founder', null
+		v_company, v_asking_run, v_sess_ready, 'Steer idle ready session.', 'Co-Founder', null
 	);
 	reset role;
 	perform pg_temp.spe_assert(
@@ -495,7 +507,7 @@ begin
 	perform set_config('request.jwt.claims', '{"role":"service_role"}', true);
 	set local role service_role;
 	v_steered := public.qorpera_native_surface_steer_session(
-		v_company, v_sess_ready, 'Steer completed session.', 'Co-Founder', null
+		v_company, v_asking_run, v_sess_ready, 'Steer completed session.', 'Co-Founder', null
 	);
 	reset role;
 	perform pg_temp.spe_assert(
@@ -509,7 +521,7 @@ begin
 		perform set_config('request.jwt.claims', '{"role":"service_role"}', true);
 		set local role service_role;
 		perform public.qorpera_native_surface_steer_session(
-			v_company, v_sess_discarded, 'Wake discarded session.', 'Co-Founder', null
+			v_company, v_asking_run, v_sess_discarded, 'Wake discarded session.', 'Co-Founder', null
 		);
 	exception when others then
 		v_errcode := sqlstate;
@@ -523,7 +535,7 @@ begin
 		perform set_config('request.jwt.claims', '{"role":"service_role"}', true);
 		set local role service_role;
 		perform public.qorpera_native_surface_steer_session(
-			v_company, v_sess_discarded, 'Wake internal session.', 'Co-Founder', null
+			v_company, v_asking_run, v_sess_discarded, 'Wake internal session.', 'Co-Founder', null
 		);
 	exception when others then
 		v_errcode := sqlstate;

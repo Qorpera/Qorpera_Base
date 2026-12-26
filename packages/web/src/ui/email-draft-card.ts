@@ -1,5 +1,6 @@
 import type { EmailDraftContent, EmailDraftEditor, EmailDraftState } from "../cloud/email-drafts.ts";
 import { interactionState } from "../cloud/interactions.ts";
+import { claudeRefused } from "../cloud/payer.ts";
 import { stoppedCardNote } from "./card-notes.ts";
 import { button, h } from "./dom.ts";
 import type { InteractionCardContext, InteractionCardItem } from "./interaction-card.ts";
@@ -154,6 +155,7 @@ export function renderEmailDraftCard(item: InteractionCardItem, context: Interac
 				.then(accept, (error: unknown) => {
 					if (editor.state?.status === "sent" || editor.state?.status === "discarded") return;
 					editor.error = error instanceof Error ? error.message : t("The email action could not be confirmed.");
+					if (claudeRefused(error)) return;
 					// Any lost response can leave an admitted action pending. Recover that
 					// exact action before accepting edits or a different member click.
 					editor.unconfirmedAction = action;

@@ -860,7 +860,7 @@ describe("conversation lifecycle regressions", () => {
 		expect(write.mock.calls[1]![1]).toBe(retained.clientInputId);
 		expect(retained.clientRequestId).toBe(retained.clientInputId);
 		expect(write.mock.calls[1]![5]).toEqual(write.mock.calls[0]![5]);
-		expect(write.mock.calls[1]![5]?.sponsorVersion).toBe(1);
+		expect(write.mock.calls[1]![5]).toMatchObject({ sponsorVersion: 1 });
 		expect(write.mock.calls[1]![4]?.[0]).toBe(file);
 		expect(state.get().retrySend).toBeUndefined();
 	});
@@ -914,7 +914,7 @@ describe("conversation lifecycle regressions", () => {
 		controller.setExecutionSponsor(session.sessionId, updated, id(80));
 		expect(await controller.sendPrompt(session.sessionId, "Edited draft")).toBe(true);
 		expect(write.mock.calls[1]![1]).not.toBe(failedId);
-		expect(write.mock.calls[1]![5]?.sponsorVersion).toBe(2);
+		expect(write.mock.calls[1]![5]).toMatchObject({ sponsorVersion: 2 });
 		expect(write.mock.calls[1]![4]?.[0]).toBe(file);
 	});
 	it("refuses abandoning replay during submission or after losing session write authority", () => {

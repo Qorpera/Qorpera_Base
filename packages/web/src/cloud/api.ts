@@ -72,6 +72,7 @@ import {
 	parseWorkerRunControl,
 	UUID_PATTERN,
 } from "./parse.ts";
+import { CLAUDE_PAYER, type PayerChoice, payerArgs } from "./payer.ts";
 import {
 	acceptPhoneCallTerms,
 	answerPhoneCallQuestion,
@@ -642,14 +643,14 @@ export class CloudApi {
 			.then((value) => parseRunResolution(value, id, "retry"));
 	}
 
-	retryRoomDelivery(runId: string, sponsorBindingId: string, sponsorVersion: number): Promise<void> {
+	retryRoomDelivery(runId: string, payer: PayerChoice): Promise<void> {
 		const id = requiredUuid(runId, "Run id");
-		if (!Number.isSafeInteger(sponsorVersion) || sponsorVersion < 1) throw new Error("Model account is invalid.");
+		if (payer !== CLAUDE_PAYER && (!Number.isSafeInteger(payer.sponsorVersion) || payer.sponsorVersion < 1))
+			throw new Error("Model account is invalid.");
 		return this.cloud
 			.rpc("qorpera_retry_room_delivery", {
 				p_run_id: id,
-				p_sponsor_binding_id: requiredUuid(sponsorBindingId, "Model account"),
-				p_sponsor_version: sponsorVersion,
+				...payerArgs(payer),
 			})
 			.then((value) => parseRoomDeliveryRetry(value, id));
 	}
@@ -949,7 +950,7 @@ export class CloudApi {
 		interactionId: string,
 		outcome: string,
 		answer: Record<string, JsonValue> = {},
-		sponsor?: { sponsorBindingId: string; sponsorVersion: number },
+		payer?: PayerChoice,
 	): Promise<SessionInputReceipt> {
 		return this.cloud
 			.rpc("qorpera_answer_interaction", {
@@ -958,12 +959,7 @@ export class CloudApi {
 				p_interaction_id: requiredUuid(interactionId, "Interaction id"),
 				p_outcome: outcome,
 				p_answer: answer,
-				...(sponsor
-					? {
-							p_sponsor_binding_id: requiredUuid(sponsor.sponsorBindingId, "Sponsor binding id"),
-							p_sponsor_version: sponsor.sponsorVersion,
-						}
-					: {}),
+				...payerArgs(payer),
 			})
 			.then(parseSessionInputReceipt);
 	}
@@ -973,7 +969,7 @@ export class CloudApi {
 		clientInputId: string,
 		answer: ActionReviewAnswer,
 		ruleText: string | undefined,
-		sponsor?: { sponsorBindingId: string; sponsorVersion: number },
+		payer?: PayerChoice,
 	): Promise<ActionReviewReceipt> {
 		return this.cloud
 			.rpc("qorpera_answer_action_review", {
@@ -981,12 +977,7 @@ export class CloudApi {
 				p_client_input_id: requiredUuid(clientInputId, "Client input id"),
 				p_answer: answer,
 				...(ruleText === undefined ? {} : { p_rule_text: ruleText }),
-				...(sponsor
-					? {
-							p_sponsor_binding_id: requiredUuid(sponsor.sponsorBindingId, "Sponsor binding id"),
-							p_sponsor_version: sponsor.sponsorVersion,
-						}
-					: {}),
+				...payerArgs(payer),
 			})
 			.then(parseActionReviewReceipt);
 	}

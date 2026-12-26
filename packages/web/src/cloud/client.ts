@@ -407,6 +407,12 @@ export function translateCloudErrors(translate: (source: string) => string): voi
 	t = translate;
 }
 
+export function claudeRefusal(): string {
+	return t(
+		"Claude can't answer you here right now. Sign in to Claude in Settings → AI subscriptions, or choose another model for this conversation.",
+	);
+}
+
 export function connectionLost(error: unknown): boolean {
 	if (!(error instanceof Error)) return false;
 	return (
@@ -417,6 +423,7 @@ export function connectionLost(error: unknown): boolean {
 export function describeError(error: unknown): string {
 	if (connectionLost(error)) return t("Qorpera can't be reached right now. Check your connection and try again.");
 	if (error instanceof CloudRpcError) {
+		if (error.code === "QRC04") return claudeRefusal();
 		if (error.missing) return `${error.rpc} is not deployed on this cloud yet.`;
 		if (error.denied) {
 			return error.message.trim() ? error.message : "The cloud refused this operation for your account.";

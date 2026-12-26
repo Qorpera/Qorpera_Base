@@ -91,6 +91,15 @@ describe("the list of platform updates", () => {
 			).toBe(true);
 	});
 
+	it("tells the Co-Founder who answers a conversation on Claude", () => {
+		const said = (id: string) => PLATFORM_UPDATES.find((entry) => entry.id === id)?.text ?? "";
+		expect(said("claude-answers-conversations")).toContain("is now answered by Claude");
+		expect(said("claude-answers-conversations")).toContain("it never moves to another login");
+		expect(said("claude-in-conversations")).toContain(
+			"Where their Claude login pays for conversations, Claude answers there itself",
+		);
+	});
+
 	it("tells the Co-Founder that a session is reviewed and approved as a whole", () => {
 		const update = PLATFORM_UPDATES.find((entry) => entry.id === "sessions-approved-whole");
 		expect(update?.kind).toBe("behaviour");

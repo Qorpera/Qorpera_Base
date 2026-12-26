@@ -289,7 +289,7 @@ describe("default models transport", () => {
 });
 
 describe("DefaultModelsView", () => {
-	it("excludes Claude from conversational options and unpreviewable Gemini models from voice options, clamps max coding effort off Claude, and sends only changed fields", async () => {
+	it("offers Claude for conversations where the cloud lists it and leaves unpreviewable Gemini models out of voice options, clamps max coding effort off Claude, and sends only changed fields", async () => {
 		let state = sampleDefaults({
 			conversationModel: "gpt-6.3-astra",
 			storedConversationModel: null,
@@ -349,7 +349,13 @@ describe("DefaultModelsView", () => {
 		const voiceModel = view.el.querySelector<HTMLSelectElement>('[data-role="voice-model"]')!;
 		const voiceName = view.el.querySelector<HTMLSelectElement>('[data-role="voice-name"]')!;
 		const imageModel = view.el.querySelector<HTMLSelectElement>('[data-role="image-model"]')!;
-		expect([...convModel.options].map((opt) => opt.value)).toEqual(["gpt-6.3-astra", "gpt-6.2-sol", "gemini-4-neon"]);
+		expect([...convModel.options].map((opt) => opt.value)).toEqual([
+			"gpt-6.3-astra",
+			"gpt-6.2-sol",
+			"claude-opus-5-5",
+			"claude-fable-5-2",
+			"gemini-4-neon",
+		]);
 		expect([...codingModel.options].map((opt) => opt.value)).toEqual([
 			"claude-opus-5-5",
 			"claude-fable-5-2",
@@ -443,12 +449,12 @@ describe("DefaultModelsView", () => {
 		controller.abort();
 	});
 
-	it("marks a legacy stored Claude conversational model unavailable and clamps max effort when switching off it", async () => {
+	it("marks a stored Claude conversational model unavailable where the cloud does not list it and clamps max effort when switching off it", async () => {
 		const state = sampleDefaults({
 			conversationModel: "claude-opus-5-5",
 			storedConversationModel: "claude-opus-5-5",
 			conversationEffort: "max",
-			conversationModels: ["gpt-6.3-astra", "gpt-6.2-sol", "claude-opus-5-5", "gemini-4-neon"],
+			conversationModels: ["gpt-6.3-astra", "gpt-6.2-sol", "gemini-4-neon"],
 		});
 		const client: WebDefaultModels = {
 			read: vi.fn(async () => state),
@@ -484,6 +490,36 @@ describe("DefaultModelsView", () => {
 			},
 			expect.any(AbortSignal),
 		);
+		controller.abort();
+	});
+
+	it("saves Claude as the conversation default and shows it chosen", async () => {
+		const conversationModels = ["gpt-6.3-astra", "claude-opus-5-5"];
+		const client: WebDefaultModels = {
+			read: vi.fn(async () => sampleDefaults({ storedConversationModel: null, conversationModels })),
+			set: vi.fn(async () =>
+				sampleDefaults({
+					conversationModel: "claude-opus-5-5",
+					storedConversationModel: "claude-opus-5-5",
+					conversationModels,
+					version: 2,
+				}),
+			),
+		};
+		const controller = new AbortController();
+		const view = new DefaultModelsView(client, controller.signal);
+		document.body.append(view.el);
+		await settle();
+		const select = () => view.el.querySelector<HTMLSelectElement>('[data-role="conversation-model"]')!;
+		select().value = "claude-opus-5-5";
+		select().dispatchEvent(new Event("change"));
+		await settle();
+		expect(client.set).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({ conversationModel: "claude-opus-5-5", expectedVersion: 1 }),
+			expect.any(AbortSignal),
+		);
+		expect(select().value).toBe("claude-opus-5-5");
+		expect(select().selectedOptions[0]?.disabled).toBe(false);
 		controller.abort();
 	});
 

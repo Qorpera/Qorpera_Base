@@ -165,6 +165,9 @@ export const CLOUD_WORKER_TOOL_DESCRIPTION = [
 	"Coding sessions (species coding, with harness and repository; access stays read): a session runs for the member who asked, on their own account, on an isolated machine, and ends each turn with a landed change, a report-only finish (when HEAD still equals the session's baseSha with no open pull request, such as a read-only inspection), or a blocker question back to you. Between turns it stands by on its machine with what it left running; the machine sleeps after a quiet period, which stops those programs and keeps the files, and only a busy program keeps it awake (a session busy for hours after a turn brings you check-ins). Members never interact with coding sessions directly; you own every coding session, steer or unblock it with followup, archive it when done, and only ask the member in your own thread when their decision is genuinely required.",
 ].join("\n");
 
+const CODING_HARNESS = "Coding sessions (species coding, with harness and repository;";
+const CLAUDE_RUN_CODING_HARNESS = "Coding sessions (species coding, with harness claude-code and repository;";
+
 /** Without company machines (no node serves them yet), the description names none. */
 const CLOUD_WORKER_TOOL_DESCRIPTION_WITHOUT_MACHINES = CLOUD_WORKER_TOOL_DESCRIPTION.replace(
 	", tests or builds on the company's machines (a worker starts and uses machines as you do, and waits for its own commands)",
@@ -201,6 +204,7 @@ export function cloudWorkerTools(
 	 * workers as files. */
 	options: {
 		machines?: boolean;
+		claudeRuns?: boolean;
 		folderTodos: CloudFolderTodos;
 		folderWorkers: CloudFolderWorkers;
 	},
@@ -296,7 +300,7 @@ export function cloudWorkerTools(
 		};
 		const todoKey = workerDelegationTodo(wake.payload);
 		if (!todoKey || identity.audienceKind !== "company") return [report];
-		const [, worker] = buildParentTools(options, assertContext, folderTodos, folderWorkers);
+		const [, worker] = buildParentTools({ ...options, delegated: true }, assertContext, folderTodos, folderWorkers);
 		const fields = (worker.inputSchema as { properties: Record<string, JsonValue> }).properties;
 		const required = [
 			"action",
@@ -329,7 +333,11 @@ export function cloudWorkerTools(
 					const input = object(value, allowed, required);
 					if (input.action !== "dispatch" || input.todoKey !== todoKey)
 						throw new CloudToolArgumentRefusal("A worker can only delegate on its assigned todo");
-					return worker.parseArguments({ ...input, harness: "codex", revival: "batch" });
+					return worker.parseArguments({
+						...input,
+						...(options.claudeRuns ? {} : { harness: "codex" }),
+						revival: "batch",
+					});
 				},
 			},
 		];
@@ -339,7 +347,7 @@ export function cloudWorkerTools(
 }
 
 function buildParentTools(
-	options: { machines?: boolean },
+	options: { machines?: boolean; claudeRuns?: boolean; delegated?: boolean },
 	assertContext: (context: CloudToolContext) => void,
 	folderTodos: CloudFolderTodos,
 	folderWorkers: CloudFolderWorkers,
@@ -434,12 +442,19 @@ function buildParentTools(
 		},
 	};
 
+	// WHY: the folder core takes a delegating worker only with harness codex, which there means the run's own engine; on a
+	// Claude login that engine is Claude, so the agent never names it.
+	const onOwnEngine = (request: Record<string, unknown>): Record<string, unknown> =>
+		options.claudeRuns && request.action === "dispatch" && (request.allowSubworkers || options.delegated)
+			? { ...request, harness: "codex" }
+			: request;
+	const shared = options.machines ? CLOUD_WORKER_TOOL_DESCRIPTION : CLOUD_WORKER_TOOL_DESCRIPTION_WITHOUT_MACHINES;
 	const worker: CloudNativeTool = {
 		name: "manage_worker" satisfies CloudRuntimeToolOperation,
 		source: "runtime",
 		parallelRead: (value) =>
 			value !== null && typeof value === "object" && !Array.isArray(value) && value.action === "status",
-		description: options.machines ? CLOUD_WORKER_TOOL_DESCRIPTION : CLOUD_WORKER_TOOL_DESCRIPTION_WITHOUT_MACHINES,
+		description: options.claudeRuns ? shared.replace(CODING_HARNESS, CLAUDE_RUN_CODING_HARNESS) : shared,
 		inputSchema: {
 			type: "object",
 			additionalProperties: false,
@@ -495,14 +510,16 @@ function buildParentTools(
 				species: { type: "string", enum: ["in-house", "coding"] },
 				allowSubworkers: {
 					type: "boolean",
-					description:
-						"Allow an in-house Codex worker with write access to delegate on its todo, up to two levels.",
+					description: options.claudeRuns
+						? "Allow an in-house worker with write access and no harness to delegate on its todo, up to two levels."
+						: "Allow an in-house Codex worker with write access to delegate on its todo, up to two levels.",
 				},
 				harness: {
 					type: "string",
-					enum: [...CLOUD_CODING_HARNESSES],
-					description:
-						"Use gemini only for coding when set as the member’s coding default. For other workers, claude-code: Claude Code does the work instead of a run of you, on your machine and on the asking member's own Claude sign-in, up to the member's parallel limit (extras queue). Use it when the member requests Claude Code or picked Claude for this conversation. Give it write access. It has your rights on the machine and company files. saveTo sets an output folder without restricting access.",
+					enum: options.claudeRuns ? ["claude-code"] : [...CLOUD_CODING_HARNESSES],
+					description: options.claudeRuns
+						? "Leave it out for a worker: workers run on Claude as you do. A coding session always takes claude-code. For a worker, name claude-code only when the work needs Claude Code's own shell and file tools on your agent's machine, with write access; it is refused when there is no such machine."
+						: "Use gemini only for coding when set as the member’s coding default. For other workers, claude-code: Claude Code does the work instead of a run of you, on your machine and on the asking member's own Claude sign-in, up to the member's parallel limit (extras queue). Use it when the member requests Claude Code or picked Claude for this conversation. Give it write access. It has your rights on the machine and company files. saveTo sets an output folder without restricting access.",
 				},
 				repository: {
 					type: "object",
@@ -519,8 +536,7 @@ function buildParentTools(
 							type: "string",
 							minLength: 1,
 							maxLength: 39,
-							description:
-								"On qorpera, a short lowercase area such as company. Never surfaces or a repo bound whole to an Interface (use start_surface_session; monorepo subfolders leave other folders open).",
+							description: `On qorpera, a short lowercase area such as company. Never surfaces or a repo bound whole to an Interface (${options.claudeRuns ? "its sessions cannot be started from a conversation on Claude yet" : "use start_surface_session"}; monorepo subfolders leave other folders open).`,
 						},
 						name: {
 							type: "string",
@@ -624,9 +640,15 @@ function buildParentTools(
 				if (a.allowSubworkers !== undefined && typeof a.allowSubworkers !== "boolean")
 					throw new CloudToolArgumentRefusal("allowSubworkers must be a boolean");
 				if (a.allowSubworkers) {
-					if (a.access !== "write" || a.species === "coding" || a.harness !== "codex")
+					if (
+						a.access !== "write" ||
+						a.species === "coding" ||
+						a.harness !== (options.claudeRuns ? undefined : "codex")
+					)
 						throw new CloudToolArgumentRefusal(
-							"allowSubworkers needs an in-house worker with harness codex and write access",
+							options.claudeRuns
+								? "allowSubworkers needs an in-house worker with write access and no harness"
+								: "allowSubworkers needs an in-house worker with harness codex and write access",
 						);
 					request.allowSubworkers = true;
 				}
@@ -659,6 +681,10 @@ function buildParentTools(
 					throw new CloudToolArgumentRefusal("species must be in-house or coding");
 				if (a.species === "coding") {
 					// A coding session: one harness, one repository, read access; it runs for the member who asked.
+					if (options.claudeRuns && a.harness !== "claude-code")
+						throw new CloudToolArgumentRefusal(
+							"This conversation is on Claude, so its coding runs on Claude Code. Dispatch with harness claude-code.",
+						);
 					if (!isCloudCodingHarness(a.harness))
 						throw new CloudToolArgumentRefusal("a coding session needs harness codex, claude-code or gemini");
 					if (a.access !== "read")
@@ -688,7 +714,7 @@ function buildParentTools(
 						}
 						if (repository.owner.toLowerCase() === "surfaces") {
 							throw new CloudToolArgumentRefusal(
-								"Repositories under surfaces/<slug> (and repositories bound whole to a company Interface) belong to that Interface and must be changed through start_surface_session or steer_surface_session, not manage_worker.",
+								`Repositories under surfaces/<slug> (and repositories bound whole to a company Interface) belong to that Interface and must be changed through ${options.claudeRuns ? "its own sessions, which cannot be started from a conversation on Claude yet. Tell the member" : "start_surface_session or steer_surface_session, not manage_worker"}.`,
 							);
 						}
 					}
@@ -739,6 +765,10 @@ function buildParentTools(
 					throw new CloudToolArgumentRefusal("repository is given only with species coding");
 				else if (a.claimedPaths !== undefined)
 					throw new CloudToolArgumentRefusal("claimedPaths is given only with species coding");
+				else if (options.claudeRuns && a.harness !== undefined && a.harness !== "claude-code")
+					throw new CloudToolArgumentRefusal(
+						"This conversation is on Claude, so its workers run on Claude. Leave harness out.",
+					);
 				else if (a.harness === "claude-code" || a.harness === "codex") request.harness = a.harness;
 				else if (a.harness !== undefined)
 					throw new CloudToolArgumentRefusal("harness must be codex or claude-code");
@@ -757,7 +787,7 @@ function buildParentTools(
 			// An agent's workers are folders of its todos; the folder core decides each save.
 			return request.action === "status"
 				? folderWorkers.status(request as CloudFolderWorkerStatus, context, fitsOneResult)
-				: folderWorkers.change(request as unknown as CloudFolderWorkerChange, context);
+				: folderWorkers.change(onOwnEngine(request) as unknown as CloudFolderWorkerChange, context);
 		},
 	};
 	return [todo, worker];

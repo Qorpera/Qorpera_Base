@@ -3852,9 +3852,12 @@ describe("Gemini 4 Neon conversation runs", () => {
 		claudeWorker = true,
 		wiring: { home?: boolean } = {},
 		mode = "company-runtime",
+		extra: Partial<ConstructorParameters<typeof CloudNativeCompanyRuntime>[0]> = {},
+		machines = false,
 	) {
 		const boxes: FakeClaude[] = [];
-		const f = await fixture(mode, false, undefined, false, false, 15_000, false, wiring, {
+		const f = await fixture(mode, false, undefined, machines, false, 15_000, false, wiring, {
+			...extra,
 			...(claudeWorker
 				? {
 						claudeWorker: {
@@ -3961,8 +3964,137 @@ describe("Gemini 4 Neon conversation runs", () => {
 		await expect(readFile(without.evidence, "utf8")).rejects.toThrow();
 	});
 
+	const codingWake = (wake: { payload: Record<string, unknown> }, harness: string) => ({
+		...wake,
+		payload: {
+			...wake.payload,
+			species: "coding",
+			...(harness === "claude-code" ? { harness } : {}),
+			coding: {
+				harness,
+				repository: { host: "github.com", owner: "acme", name: "shop", baseBranch: "main" },
+				branch: `qorpera/coding/${wake.payload.workerId}`,
+				baseSha: null,
+				harnessSessionRef: null,
+				sequence: wake.payload.sequence,
+			},
+		},
+	});
+
+	it("hands a Claude Code coding session on a Claude login to the coding driver, and records its plan's limit", async () => {
+		const resetsAt = new Date(Date.now() + 3600_000).toISOString();
+		const execute = vi.fn(async (...given: unknown[]): Promise<never> => {
+			const context = given[3] as { onClaudeLimit?: (at: string) => void };
+			context.onClaudeLimit?.(resetsAt);
+			throw tagNativeRuntimeFailure(
+				new Error("CODING_CLAUDE_RATE_LIMITED"),
+				"coding-session",
+				"provider_failed",
+				"usage_limit",
+			);
+		});
+		const f = await claudeFixture(async () => undefined, true, {}, "company-worker", { coding: { execute } });
+		const original = f.pathCall.getMockImplementation()!;
+		f.pathCall.mockImplementation(async (method, args, signal) => {
+			const answer = await original(method, args, signal);
+			return method === "qorpera_read_native_wake"
+				? codingWake(answer as { payload: Record<string, unknown> }, "claude-code")
+				: answer;
+		});
+		await expect(f.runtime.execute(f.request, f.identityRoot, new AbortController().signal)).rejects.toThrow(
+			"CODING_CLAUDE_RATE_LIMITED",
+		);
+		expect(execute).toHaveBeenCalledTimes(1);
+		const context = execute.mock.calls[0]?.[3] as Record<string, unknown>;
+		expect(context.claude).toEqual({ model: "claude-opus-5-5", effort: "high" });
+		for (const absent of ["pictures", "voice", "gemini", "inboxMail"]) expect(context).not.toHaveProperty(absent);
+		expect(rpcCalls(f, "qorpera_record_provider_usage_signal").map(([, args]) => args)).toMatchObject([
+			{ p_signal_kind: "usage_limit", p_resets_at: resetsAt },
+		]);
+		await expect(readFile(f.evidence, "utf8")).rejects.toThrow();
+	});
+
 	it.each([
-		["a coding session", "company-worker"],
+		["the Co-Founder", "company-runtime", true],
+		["the Co-Founder outside Surface-First", "company-runtime", false],
+		["a worker", "company-worker", true],
+	])("tells %s on Claude only what holds there", async (kind, mode, surfaceFirst) => {
+		let schemas = "";
+		const f = await claudeFixture(
+			async (claude) => {
+				await claude.init();
+				schemas = JSON.stringify(await claude.tools());
+				claude.result({ is_error: true, api_error_status: 500 });
+			},
+			true,
+			{},
+			mode,
+			{ surfaceFirst },
+			true,
+		);
+		await f.runtime.execute(f.request, f.identityRoot, new AbortController().signal).catch(() => undefined);
+		const system = f.boxes[0]?.options.system ?? "";
+		expect(system).toContain("You have no web search tool");
+		for (const wrong of [
+			/codex/i,
+			/web\.run/,
+			/picked Claude/,
+			/your machine is up/,
+			/tracked human tasks/,
+			/(?:start|steer)_surface_session|manage_mission|manage_surface_automation|spawn_cross_surface_session/,
+			/subagent_|narrate_app|make_picture/,
+		]) {
+			expect(system).not.toMatch(wrong);
+			expect(schemas).not.toMatch(wrong);
+		}
+		const staff = kind !== "a worker";
+		expect(system.includes("# This conversation is on Claude")).toBe(staff);
+		expect(system.includes("Interface sessions cannot be started or steered from a conversation on Claude yet")).toBe(
+			staff && surfaceFirst,
+		);
+		expect(system.includes("Routines cannot be saved or changed from a conversation on Claude yet")).toBe(staff);
+		expect(system).not.toContain("# Standing work");
+		if (staff) expect(schemas).toContain("harness claude-code and repository");
+		expect(schemas.includes('"create_surface"')).toBe(staff && surfaceFirst);
+	});
+
+	it("starts a paused Claude run's second attempt from its earlier receipts", async () => {
+		const receipt = { receiptId: randomUUID(), logicalOperationKey: "mail_send:intro", status: "completed" };
+		const f = await claudeFixture(async (claude) => {
+			await claude.init();
+			await claude.answer("", [{ id: "toolu_1", name: "send_message", input: claudeFinal }]);
+			claude.result();
+		});
+		const original = f.pathCall.getMockImplementation()!;
+		f.pathCall.mockImplementation(async (method, args, signal) => {
+			if (method === "qorpera_memory_run_resume_receipts")
+				return {
+					schema: "qorpera.memory-run-resume-receipts/v1",
+					why: "limit_reset",
+					receipts: [receipt],
+					completedOmitted: 0,
+				};
+			if (method === "qorpera_memory_run_resume_record")
+				return {
+					schema: "qorpera.memory-run-resume-record/v1",
+					why: "limit_reset",
+					stepsRead: 0,
+					unknownCalls: [],
+				};
+			return original(method, args, signal);
+		});
+		const result = await f.runtime.execute(f.request, f.identityRoot, new AbortController().signal);
+		expect(result.delivery.messageCount).toBe(1);
+		const [first] = f.boxes[0]?.heard ?? [];
+		expect(first).toContain("mail_send:intro");
+		expect(first).toContain(receipt.receiptId);
+		expect(first).toContain('"schema":"qorpera.native-company-context/v2"');
+		expect(f.boxes[0]?.heard).toHaveLength(1);
+	});
+
+	it.each([
+		["a Codex coding session", "company-worker"],
+		["a Gemini coding session", "company-worker"],
 		["a light ask", "compact"],
 		["an Interface session", "compact"],
 	])("refuses %s on a Claude login, also where Claude Code runs", async (kind, mode) => {
@@ -3973,22 +4105,7 @@ describe("Gemini 4 Neon conversation runs", () => {
 			const answer = await original(method, args, signal);
 			if (method !== "qorpera_read_native_wake" || kind === "a light ask") return answer;
 			const wake = answer as { source: Record<string, unknown>; payload: Record<string, unknown> };
-			if (kind === "a coding session")
-				return {
-					...wake,
-					payload: {
-						...wake.payload,
-						species: "coding",
-						coding: {
-							harness: "codex",
-							repository: { host: "github.com", owner: "acme", name: "shop", baseBranch: "main" },
-							branch: `qorpera/coding/${wake.payload.workerId}`,
-							baseSha: null,
-							harnessSessionRef: null,
-							sequence: wake.payload.sequence,
-						},
-					},
-				};
+			if (kind.endsWith("coding session")) return codingWake(wake, kind.includes("Codex") ? "codex" : "gemini");
 			const leaseToken = randomUUID();
 			return {
 				...wake,

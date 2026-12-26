@@ -23,6 +23,7 @@ import type { ChatGptPlanReturn, ChatGptPlanSignIn } from "./chatgpt-plan-sign-i
 import { type Cloud, CloudRpcError } from "./client.ts";
 import { parseCloudConfig } from "./deployment-config.ts";
 import { UUID_PATTERN } from "./parse.ts";
+import { claudeRefused, parseSessionClaude, type SessionClaude } from "./payer.ts";
 import { parseScopedCloudOrigin, postScopedCloudRpc } from "./scoped-rpc.ts";
 
 export interface WebNativeProviderLoginInput {
@@ -49,6 +50,7 @@ export interface WebClaudeLogin {
 	createdAt: string;
 	clientConnectionId: string;
 	inUse?: boolean;
+	needsSignIn?: boolean;
 	usedUpUntil?: string;
 	usage?: WebClaudeUsage;
 	resets?: WebClaudeResets;
@@ -261,6 +263,7 @@ function parseClaudeLogins(value: unknown): WebClaudeLogins {
 			...(resets ? { resets } : {}),
 			...(lastReset ? { lastReset } : {}),
 			...(entry.inUse === true ? { inUse: true } : {}),
+			...(entry.status === "needs_sign_in" ? { needsSignIn: true } : {}),
 			...(typeof entry.usedUpUntil === "string" ? { usedUpUntil: entry.usedUpUntil } : {}),
 		});
 	}
@@ -362,6 +365,7 @@ export interface WebNativeSubscription {
 	beginProviderLogin(input: WebNativeProviderLoginInput, signal?: AbortSignal): Promise<WebNativeProviderLogin>;
 	listConnections(signal?: AbortSignal): Promise<WebExecutionConnections>;
 	refreshAccountMetadata?(signal?: AbortSignal, force?: boolean, known?: NativeExecutionConnections): Promise<void>;
+	sessionClaude?(sessionId: string, signal?: AbortSignal): Promise<SessionClaude | undefined>;
 	selectSessionAccount?(sessionId: string, signal?: AbortSignal): Promise<string | undefined>;
 	chooseSessionAccount?(sessionId: string, connectionId: string, signal?: AbortSignal): Promise<string>;
 	countSessionsOnAccount?(connectionId: string, signal?: AbortSignal): Promise<number>;
@@ -507,6 +511,15 @@ export function createWebNativeSubscription(
 							response.status,
 						);
 				}
+				if (method === "qorpera_request_session_turn_v2") {
+					const failure = await readError();
+					if (failure.code === "QRC04")
+						throw new CloudRpcError(
+							method,
+							{ message: "Claude is not available to you in this conversation.", code: failure.code },
+							response.status,
+						);
+				}
 				if (method === "qorpera_begin_claude_login_read") {
 					const failure = await readError();
 					if (failure.code && /^[0-9A-Z]{5}$/.test(failure.code))
@@ -525,6 +538,7 @@ export function createWebNativeSubscription(
 			if (
 				error instanceof CloudRpcError &&
 				(error.denied ||
+					claudeRefused(error) ||
 					(method === "qorpera_begin_native_account_refresh" && error.code === "55000") ||
 					method === "qorpera_begin_claude_login_read")
 			)
@@ -961,6 +975,13 @@ export function createWebNativeSubscription(
 				checked.throwIfAborted();
 				current();
 			}),
+		sessionClaude: async (sessionId, signal) => {
+			if (!UUID_PATTERN.test(sessionId)) throw new Error("Invalid conversation account request.");
+			const value = await rpc("qorpera_get_session_model", { p_session_id: sessionId }, signal, sessionId);
+			if (!value || typeof value !== "object" || (value as Record<string, unknown>).session_id !== sessionId)
+				throw new Error("Invalid conversation model response.");
+			return parseSessionClaude((value as Record<string, unknown>).claude);
+		},
 		selectSessionAccount: async (sessionId, signal) => {
 			if (!UUID_PATTERN.test(sessionId)) throw new Error("Invalid conversation account request.");
 			const value = await rpc(

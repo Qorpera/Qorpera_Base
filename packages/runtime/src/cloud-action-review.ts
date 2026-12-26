@@ -10,6 +10,7 @@ import {
 	POSTGRES_UUID_ANY_CASE_PATTERN as UUID,
 } from "@qorpera/contracts";
 import { withAbortScopes } from "./abort-scope.ts";
+import { claudeRunWords } from "./cloud-claude-run-offer.ts";
 import { cloudConnectorOperation } from "./cloud-connector-catalog.ts";
 import { cloudControlBackoffMs, cloudControlPause, cloudControlRetryable } from "./cloud-control-errors.ts";
 import { cloudScriptContentsIncomplete } from "./cloud-machine-script-review.ts";
@@ -2043,11 +2044,12 @@ export function cloudActionReviewMandate(
 	context: CloudNativeCompanyContext,
 	wake: CloudWakeEnvelope | null,
 	vision: string | null,
-	options: { readonly surfaceFirst?: boolean } = {},
+	options: { readonly surfaceFirst?: boolean; readonly claudeRuns?: boolean } = {},
 ): string {
 	const routine = wake?.routine?.intent ?? context.origin?.routineIntent ?? null;
 	const job = context.jobSpecification.content.text.trim();
-	const cofounderMandate = options.surfaceFirst === true ? SURFACE_FIRST_COFOUNDER_MANDATE : COFOUNDER_MANDATE;
+	const shared = options.surfaceFirst === true ? SURFACE_FIRST_COFOUNDER_MANDATE : COFOUNDER_MANDATE;
+	const cofounderMandate = options.claudeRuns ? claudeRunWords(shared) : shared;
 	const head = [
 		`Job description (the agent's agent.md):\n${job ? bounded(job, MANDATE_JOB_BYTES) : "(none)"}`,
 		...(routine ? [`Routine instructions:\n${bounded(routine, MANDATE_ROUTINE_BYTES)}`] : []),

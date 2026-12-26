@@ -1137,6 +1137,7 @@ export class CodingSessionElement {
 						usageLimit: flag(event.body, "usageLimit"),
 						paidByChatgptPlan: flag(event.body, "paidByChatgptPlan"),
 						mine: this.#options.viewerOwns(this.#session),
+						claude: session.harness === "claude-code",
 					};
 					note(
 						h(

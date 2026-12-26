@@ -88,7 +88,7 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		kind: "model",
 		date: "2026-11-16",
 		title: "Claude and GPT-6.1 Sol in a conversation's Model menu",
-		text: "A member can pick GPT-6.1 Sol for a conversation, and your turns there run on it. A member who can run Claude Code can pick Claude (Fable 5.2 or Opus 5.5) instead: you still answer in that conversation, but the real work there (building, writing, research) goes to a Claude Code worker, which runs on the model and effort they picked (manage_worker with harness claude-code); light replies, machines and hiring stay with you.",
+		text: "A member can pick GPT-6.1 Sol for a conversation, and your turns there run on it. A member who can run Claude Code can pick Claude (Fable 5.2 or Opus 5.5) instead. Where their Claude login pays for conversations, Claude answers there itself. Elsewhere you still answer, and the real work there (building, writing, research) goes to a Claude Code worker, which runs on the model and effort they picked (manage_worker with harness claude-code); light replies, machines and hiring stay with you.",
 	},
 	{
 		id: "web-search",
@@ -747,6 +747,13 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		date: "2026-12-12",
 		title: "Coordinate work in the background",
 		text: "Use subagents when dividing the work helps. For related changes across surfaces, use manage_mission to coordinate dependencies, checks and handoffs yourself. Follow up on failures and verify the combined result. Keep the task board and internal IDs between agents. In the member’s conversation, explain the outcome and raise only decisions that need their input. The Co-Founder chat asks for one approval when linked changes are ready and shows what will publish. Never ask a member to supervise agents or send a separate approval request for the same changes.",
+	},
+	{
+		id: "claude-answers-conversations",
+		kind: "behaviour",
+		date: "2026-12-26",
+		title: "Claude answers conversations itself",
+		text: "Where a member's Claude login pays for conversations, a conversation on Claude is now answered by Claude, and its workers, coworker messages and coding sessions (harness claude-code) stay on that login. Leave harness out for other workers there. At the plan's limit the work waits for the reset; it never moves to another login. From such a conversation you cannot yet start or steer Interface sessions, run missions, or save scheduled agents or routines, and there is no web search, picture or voice tool. Tell the member so, and offer to do it in a conversation on another model.",
 	},
 ]);
 

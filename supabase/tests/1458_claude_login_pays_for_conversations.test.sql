@@ -166,7 +166,7 @@ begin
 	perform pg_temp.base_assert(not exists (select 1 from public.qorpera_company_state_routine_payer(pg_temp.clp_company(),
 		pg_temp.clp_owner(), v_parent.sponsor_binding_id)), '4: a routine finds no payer rather than another account');
 	perform pg_temp.base_assert(pg_temp.clp_state(format('select public.qorpera_coding_owner_payer(%L, %L, ''codex'', %L)',
-		pg_temp.clp_company(), pg_temp.clp_owner(), v_parent.sponsor_binding_id)) = '55000', '4: coding is refused, not paid by ChatGPT');
+		pg_temp.clp_company(), pg_temp.clp_owner(), v_parent.sponsor_binding_id)) = '55000', '4: coding on Codex is refused, not paid by ChatGPT');
 	perform pg_temp.base_assert(not exists (select 1 from public.qorpera_starter_sponsor(pg_temp.clp_company(), pg_temp.clp_owner(),
 		pg_temp.clp_bob(), null) payer where pg_temp.clp_login_of(payer.binding_id) is not null),
 		'4: work with no Claude conversation behind it never picks a Claude login');
@@ -267,7 +267,7 @@ begin
 			wake_kind, source_kind, source_id, staff_agent_id, parent_run_id, trigger_id, occurrence_key, scheduled_for, not_before, payload)
 			values (%L, %L, %L, ''agent'', ''worker-dispatch'', %L, %L, %L, ''worker-dispatch'', ''clp-coding'', now(), now(), ''{}'')',
 			extensions.gen_random_uuid(), pg_temp.clp_company(), v_environment, v_worker, pg_temp.clp_bob(), v_run.id)) = '55000',
-			'9: a follow-up to a coding session is refused, not paid by the account it began on');
+			'9: a follow-up to a coding session ChatGPT pays for is refused');
 
 		v_wake := pg_temp.clp_newest('92400000-0000-4000-8000-000000000032');
 		set local session_replication_role = replica;
@@ -402,7 +402,8 @@ begin
 			v || jsonb_build_object('staffAgentId', '92400000-0000-4000-8000-000000000030', 'runId', pg_temp.c4_alice() ->> 'runId'),
 			null, public.qorpera_folder_key('QorperaOS/agents/alice/todos/onboarding/pdf/brief.md'),
 			pg_temp.c4_brief(extensions.gen_random_uuid()), '{}') #>> '{problems,0,message}'
-			= 'coding from a conversation on Claude is not open yet', '9: the agent is told that coding is not open');
+			= 'This conversation is on Claude, so its coding runs on Claude Code. Dispatch with harness claude-code.',
+			'9: the agent is told how to code from there');
 		raise exception 'clp-undo';
 	exception when raise_exception then if sqlerrm <> 'clp-undo' then raise; end if;
 	end;
@@ -523,7 +524,8 @@ begin
 	insert into public.qorpera_session_models(session_id, model_id, reasoning_effort, version, updated_by_user_id)
 	values (pg_temp.clp_session('92400000-0000-4000-8000-000000000033'), 'claude-opus-5-5', 'high', 1, pg_temp.clp_owner());
 	perform pg_temp.clp_activate(false);
-	perform pg_temp.base_assert(not public.qorpera_session_wants_claude(pg_temp.clp_session('92400000-0000-4000-8000-000000000033')),
+	perform pg_temp.base_assert(not public.qorpera_session_wants_claude(pg_temp.clp_session('92400000-0000-4000-8000-000000000033'),
+		pg_temp.clp_owner()),
 		'7: a conversation Claude never ran in is as before');
 	perform pg_temp.base_assert(pg_temp.clp_post(pg_temp.clp_bob(), 'Engine off again') = 'QRC04',
 		'7: with the engine off again a Claude conversation is refused, never sent to ChatGPT');
