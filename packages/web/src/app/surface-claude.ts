@@ -11,6 +11,16 @@ const MIXED_PAYERS = phrase(
 	"These changes overlap and are paid for by different accounts, so nothing combines them by itself. Combine them yourself to go on.",
 );
 
+const PLAN_LIMIT = phrase(
+	"The Claude plan that pays for this session reached its limit. The work goes on by itself when the limit resets.",
+);
+
+const NEW_SIGN_IN = phrase(
+	"The Claude login that pays for this session needs a new sign-in. The work goes on by itself after that.",
+);
+
+const SESSION_LINES = new Set<string>([CANNOT_PAY, MIXED_PAYERS, PLAN_LIMIT, NEW_SIGN_IN]);
+
 const AGENT_NOT_TOLD = phrase(
 	"The agent was not told about this, because the Claude login that pays for this session cannot pay right now: {text}",
 );
@@ -143,7 +153,7 @@ export function automationClosedByClaude(automation: SurfaceAutomationSummary): 
 
 export function claudeSessionText(text: string): string {
 	const line = text.trim();
-	if (line === CANNOT_PAY || line === MIXED_PAYERS) return t(line);
+	if (SESSION_LINES.has(line)) return t(line);
 	return line.startsWith(AGENT_NOT_TOLD_START)
 		? t(AGENT_NOT_TOLD, { text: claudeSessionText(line.slice(AGENT_NOT_TOLD_START.length)) })
 		: text;

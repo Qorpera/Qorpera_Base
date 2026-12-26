@@ -404,6 +404,10 @@ export const SURFACES: Record<string, string> = {
 		"Arbejdet stoppede, før det var færdigt. Det kørte på et Claude-login fra en, der ikke er her længere. Start din egen session for at gå videre.",
 	"These changes overlap and are paid for by different accounts, so nothing combines them by itself. Combine them yourself to go on.":
 		"Ændringerne overlapper og betales af forskellige konti, så de bliver ikke lagt sammen af sig selv. Læg dem selv sammen for at gå videre.",
+	"The Claude plan that pays for this session reached its limit. The work goes on by itself when the limit resets.":
+		"Det Claude-abonnement, der betaler for sessionen, har nået sin grænse. Arbejdet fortsætter af sig selv, når grænsen nulstilles.",
+	"The Claude login that pays for this session needs a new sign-in. The work goes on by itself after that.":
+		"Der skal logges ind igen på det Claude-login, der betaler for sessionen. Derefter fortsætter arbejdet af sig selv.",
 	"The agent was not told about this, because the Claude login that pays for this session cannot pay right now: {text}":
 		"Agenten har ikke fået det at vide, fordi det Claude-login, der betaler for sessionen, ikke kan betale lige nu: {text}",
 	"Paused: Claude can't run work here right now": "På pause: Claude kan ikke arbejde her lige nu",

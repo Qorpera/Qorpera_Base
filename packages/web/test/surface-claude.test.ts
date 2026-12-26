@@ -414,6 +414,16 @@ describe("the lines the cloud writes into a session on Claude", () => {
 			`${start}The build failed in {page}.\nSee line 4.`,
 		);
 		expect(await shown(`${NOT_TOLD}${REPAIR}`)).toContain("Læg dem selv sammen");
+		expect(
+			await shown(
+				"The Claude plan that pays for this session reached its limit. The work goes on by itself when the limit resets.",
+			),
+		).toContain("når grænsen nulstilles");
+		expect(
+			await shown(
+				"The Claude login that pays for this session needs a new sign-in. The work goes on by itself after that.",
+			),
+		).toContain("Der skal logges ind igen");
 		expect(await shown("Another line")).toBe("Another line");
 	});
 
