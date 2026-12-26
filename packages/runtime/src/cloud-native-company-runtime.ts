@@ -306,6 +306,8 @@ import { MemoryCompactChannel, MemoryCompactLane, MemoryCompactStop } from "./me
 const CLOUD_CLAUDE_USAGE_MS = 10_000;
 const CLOUD_CLAUDE_USAGE_EVERY_MS = 60_000;
 
+const CLAUDE_SURFACE_TURN_CLOSED =
+	"This session runs on a Claude login, and Qorpera cannot run it on Claude here right now. Nothing was changed. Reply here to try again later.";
 export const CLAUDE_WORKER_NOT_CARRIED =
 	"Claude Code workers run in their own composition, which this node does not carry; nothing ran on Codex";
 
@@ -1090,6 +1092,25 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 				});
 			}
 			if (wake.kind === "agent" && wake.source.kind === "surface-session") {
+				if (isClaudeRun)
+					await createControlPlaneSessionCompletionPort(this.#paths, context.identity.companyId)
+						.completeSessionTurn(
+							{
+								sessionId: String(wake.payload.surfaceSessionId),
+								leaseToken: String(wake.payload.leaseToken),
+								state: "failed",
+								replyText: CLAUDE_SURFACE_TURN_CLOSED,
+								question: null,
+								notePaths: null,
+								branchHeadSha: null,
+							},
+							signal,
+						)
+						.catch((error: unknown) =>
+							console.error(
+								`The session was not told it cannot run on Claude (${cloudRuntimeErrorCategory(error, signal)})`,
+							),
+						);
 				assertNativeEngine(binding.nativeHarness);
 				stage = "native-tools";
 				composition.finish("succeeded", { outputBytes: 0 });
@@ -1665,7 +1686,6 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 							request: cloudActionReviewRequest(context, wake),
 							mandate: cloudActionReviewMandate(context, wake, vision && "text" in vision ? vision.text : null, {
 								surfaceFirst: this.#surfaceFirst,
-								claudeRuns: isClaudeRun,
 							}),
 							holdMs: ["human", "room", "first-run"].includes(wake.kind) ? CLOUD_ACTION_REVIEW_HOLD_MS : 0,
 							connectorEffects,
@@ -1706,11 +1726,10 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 							const surfaceFilePolicy: SurfaceFilePolicy | undefined =
 								this.#surfaceFirst && identity.audienceKind === "company"
 									? work.isWorker
-										? { mode: "worker", ...(isClaudeRun ? { claudeRuns: true } : {}) }
+										? { mode: "worker" }
 										: {
 												mode: "cofounder",
 												allowExplicitMemberDoc: memberExplicitlyRequestedDocument(context, wake),
-												...(isClaudeRun ? { claudeRuns: true } : {}),
 											}
 									: undefined;
 							const runTools: CloudNativeTool[] = [
