@@ -27,6 +27,7 @@ import {
 	type ClaudeWorkerOpenedLogin,
 	type ClaudeWorkerTokenUsage,
 	claudeBoxFailureCode,
+	claudePlanLimitReset,
 	claudeWorkerScratchPrefix,
 	openClaudeLoginWhenRenewed,
 	parseClaudeUsageObject,
@@ -66,7 +67,6 @@ const WHOLE_MESSAGE_STOPS: readonly string[] = ["tool_use", "end_turn", "stop_se
 const CUT_OFF_CALL =
 	"MESSAGE_CUT_OFF: your message broke off before it was whole, so this call did not run and changed nothing. Make it again if you still need it.";
 const PNG_DATA_URL_PREFIX = "data:image/png;base64,";
-const LIMIT_RESET_MAX_MS = 89 * 24 * 60 * 60_000;
 
 export const CLAUDE_CONVERSATION_INSTRUCTIONS =
 	"# Where this runs\nYou may see a note about a working directory, a platform and a shell. It describes an empty sandbox that only carries your messages: there is nothing of the company in it and you cannot reach it. Everything you read or do for the company goes through your tools.";
@@ -367,8 +367,8 @@ class ClaudeConversationTurn implements CloudClaudeMcpTurn {
 		if (usage) this.#options.onUsage?.(usage);
 		this.#planLimit = claudePlanLimitReached(info);
 		if (!this.#planLimit) return;
-		const at = typeof info.resetsAt === "number" ? info.resetsAt * 1000 : Number.NaN;
-		if (at > Date.now() && at < Date.now() + LIMIT_RESET_MAX_MS) this.#options.onLimit?.(new Date(at).toISOString());
+		const resetsAt = claudePlanLimitReset(info);
+		if (resetsAt) this.#options.onLimit?.(resetsAt);
 	}
 
 	#stream(event: Fields, abandoned: boolean): void {

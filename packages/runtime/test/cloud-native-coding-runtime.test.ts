@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { mkdir, mkdtemp, rm, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat } from "node:fs/promises";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -26,6 +26,7 @@ import {
 	type CloudNativeCodingTurnContext,
 	parseCloudCodingTurnContext,
 } from "../src/cloud-native-coding-runtime.ts";
+import { nativeRuntimeFailureMetadata } from "../src/cloud-native-failure.ts";
 import { CHATGPT_PLAN_DIRECTORY } from "../src/cloud-native-isolation.ts";
 import type { NativeCompanyExecutionRequest } from "../src/cloud-native-provider-host.ts";
 import { nativeProviderFailureCode } from "../src/cloud-native-provider-service.ts";
@@ -3308,6 +3309,183 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 		} finally {
 			await rm(parent, { recursive: true, force: true });
 		}
+	});
+
+	const CLAUDE_INIT = {
+		type: "system",
+		subtype: "init",
+		session_id: "s-paid",
+		model: "claude-opus-5-5",
+		tools: [...CLAUDE_BOX_TOOLS, "mcp__qorpera__coding_finish", "mcp__qorpera__coding_ask"],
+	};
+	const RESETS_AT = Math.floor(Date.now() / 1000) + 3600;
+	const PLAN_LIMIT = { type: "rate_limit_event", rate_limit_info: { status: "rejected", resetsAt: RESETS_AT } };
+	const refusedWith = (status: number) => ({
+		type: "result",
+		subtype: "error_during_execution",
+		is_error: true,
+		api_error_status: status,
+	});
+
+	async function claudeTurn(input: { paid: boolean; events?: readonly object[]; open?: ClaudeWorkerLogins["open"] }) {
+		const parent = await mkdtemp(join(tmpdir(), "qcc-paid-"));
+		const identityRoot = join(parent, "id");
+		await mkdir(identityRoot, { mode: 0o700 });
+		const f = fixture();
+		f.coding.harness = "claude-code";
+		Object.assign(f.coding, { claude: { model: "claude-fable-5-2", effort: "low" } });
+		Object.assign(f.turn.wake.payload, { harness: "claude-code", coding: { harness: "claude-code" } });
+		if (input.paid) {
+			const paid = { provider: "anthropic", nativeHarness: "claude-code", model: "claude-opus-5-5" } as const;
+			Object.assign(f.binding, paid);
+			Object.assign(f.authority.identity, paid);
+			f.turn.claude = { model: "claude-opus-5-5", effort: "high" };
+		}
+		const limits: string[] = [];
+		f.turn.onClaudeLimit = (resetsAt) => limits.push(resetsAt);
+		const files: Record<string, string> = {};
+		const launch = vi.fn(async (options: ClaudeCodeBoxOptions) => {
+			const folder = "folder" in options.login ? options.login.folder : "";
+			for (const name of [".credentials.json", ".claude.json"])
+				files[name] = await readFile(join(folder, name), "utf8");
+			return {
+				lines: (async function* () {
+					for (const event of input.events ?? []) yield JSON.stringify(event);
+				})(),
+				exited: Promise.resolve(1),
+				stderr: () => "",
+				overflowed: () => false,
+				shell: {} as ClaudeCodeBox["shell"],
+				close: vi.fn().mockResolvedValue(undefined),
+			};
+		});
+		const runtime = new CloudNativeCodingRuntime({
+			control: f.control,
+			gateway: f.gatewayFactory,
+			command: ["/pinned/codex"],
+			binarySha256: CLOUD_RUNTIME_NATIVE_BINARY_SHA256,
+			claude: {
+				channel: () => ({ open: vi.fn() }),
+				logins: {
+					open:
+						input.open ??
+						(async () => ({
+							claudeLoginId: randomUUID(),
+							version: 1,
+							envelopeSha256: "c".repeat(64),
+							files: new Map([
+								[
+									".credentials.json",
+									Buffer.from(
+										'{"claudeAiOauth":{"accessToken":"t","scopes":["user:inference","user:profile"]}}',
+									),
+								],
+								[".claude.json", Buffer.from('{"oauthAccount":{"emailAddress":"member@example.test"}}')],
+							]),
+							fileSha256: {},
+						})),
+				},
+				launch,
+				busyRetryMs: 1,
+			},
+		});
+		const error = await runtime
+			.execute(f.request, identityRoot, f.context.signal, f.turn)
+			.catch((caught: unknown) => caught);
+		const left = await readdir(identityRoot);
+		await rm(parent, { recursive: true, force: true });
+		return { error, limits, files, launch, left };
+	}
+
+	it.each([
+		["a reached plan", [CLAUDE_INIT, PLAN_LIMIT, refusedWith(429)], "CODING_CLAUDE_RATE_LIMITED", "usage_limit", 1],
+		["a busy provider", [CLAUDE_INIT, refusedWith(429)], "CODING_CLAUDE_RATE_LIMITED", "rate_limited", 0],
+		[
+			"extra usage",
+			[
+				CLAUDE_INIT,
+				{
+					type: "rate_limit_event",
+					rate_limit_info: { status: "rejected", isUsingOverage: true, resetsAt: RESETS_AT },
+				},
+				refusedWith(429),
+			],
+			"CODING_CLAUDE_RATE_LIMITED",
+			"rate_limited",
+			0,
+		],
+		["a refused sign-in", [CLAUDE_INIT, refusedWith(401)], "CODING_CLAUDE_SIGNED_OUT", "sign_in_refused", 0],
+		["an outage", [CLAUDE_INIT, refusedWith(529)], "CODING_CLAUDE_UNAVAILABLE", "provider_outage", 0],
+		[
+			"a limit it got past",
+			[
+				CLAUDE_INIT,
+				{ type: "assistant", error: "rate_limit", message: { content: [] } },
+				{ type: "result", subtype: "success", is_error: false, result: "" },
+			],
+			"CODING_TURN_ENDED_WITHOUT_SUBMISSION",
+			undefined,
+			0,
+		],
+	])("signals %s only when a Claude login pays", async (_what, events, message, signal, resets) => {
+		const paid = await claudeTurn({ paid: true, events });
+		expect((paid.error as Error).message).toBe(message);
+		expect(nativeRuntimeFailureMetadata(paid.error)?.usageSignal).toBe(signal);
+		expect(paid.limits).toEqual(resets ? [new Date(RESETS_AT * 1000).toISOString()] : []);
+		expect(paid.left).toEqual([]);
+
+		const chatGpt = await claudeTurn({ paid: false, events });
+		expect((chatGpt.error as Error).message).toMatch(/^CODING_/);
+		expect(nativeRuntimeFailureMetadata(chatGpt.error)).toBeUndefined();
+		expect(chatGpt.limits).toEqual([]);
+		expect(runCloudNativeRunToolSession).not.toHaveBeenCalled();
+	});
+
+	it("signals a login that does not open only when it pays", async () => {
+		const signedOut = async () => ({ refused: "SIGNED_OUT" }) as const;
+		const notOpen = async () => ({ refused: "NOT_OPEN" }) as const;
+		const silent = async () => {
+			throw Object.assign(new Error("no answer"), { code: "ECONNRESET" });
+		};
+		const seen = async (open: ClaudeWorkerLogins["open"], paid: boolean) => {
+			const { error } = await claudeTurn({ paid, open });
+			return [nativeProviderFailureCode(error), nativeRuntimeFailureMetadata(error)?.usageSignal];
+		};
+		expect(await seen(signedOut, true)).toEqual(["CODING_CLAUDE_SIGNED_OUT", "sign_in_refused"]);
+		expect(await seen(notOpen, true)).toEqual(["CODING_CLAUDE_NOT_OPEN", null]);
+		expect(await seen(silent, true)).toEqual(["NATIVE_CREDENTIAL_DOWNLOAD:TIMEOUT", null]);
+		expect(await seen(signedOut, false)).toEqual(["CODING_CLAUDE_SIGNED_OUT", undefined]);
+		expect(await seen(notOpen, false)).toEqual(["CODING_CLAUDE_NOT_OPEN", undefined]);
+		expect(await seen(silent, false)).toEqual(["CODING_CLAUDE_LOGIN_UNAVAILABLE", undefined]);
+	});
+
+	it("runs the paid model and keeps the account's email and memory out of a turn a Claude login pays for", async () => {
+		const paid = await claudeTurn({ paid: true, events: [CLAUDE_INIT, refusedWith(429)] });
+		expect(paid.launch.mock.calls[0]?.[0]).toMatchObject({
+			model: "claude-opus-5-5",
+			effort: "high",
+			noAccountMemory: true,
+		});
+		expect(paid.files[".claude.json"]).not.toContain("member@example.test");
+		expect(paid.files[".credentials.json"]).toContain("user:inference");
+		expect(paid.files[".credentials.json"]).not.toContain("user:profile");
+
+		const chatGpt = await claudeTurn({ paid: false, events: [CLAUDE_INIT, refusedWith(429)] });
+		expect(chatGpt.launch.mock.calls[0]?.[0]).toMatchObject({ model: "claude-fable-5-2", effort: "low" });
+		expect(chatGpt.launch.mock.calls[0]?.[0]).not.toHaveProperty("noAccountMemory");
+		expect(chatGpt.files[".claude.json"]).toContain("member@example.test");
+	});
+
+	it("refuses a Codex coding turn on a Claude login before it reads the turn", async () => {
+		const f = fixture();
+		const paid = { provider: "anthropic", nativeHarness: "claude-code", model: "claude-opus-5-5" } as const;
+		Object.assign(f.binding, paid);
+		Object.assign(f.authority.identity, paid);
+		await expect(f.runtime.execute(f.request, "/nowhere", f.context.signal, f.turn)).rejects.toThrow(
+			"no engine for a turn a Claude login pays for",
+		);
+		expect(f.call.mock.calls.map(([method]) => method)).toEqual(["qorpera_authorize_coding_turn"]);
+		expect(runCloudNativeRunToolSession).not.toHaveBeenCalled();
 	});
 
 	it("stops the Claude box immediately after durable submission and refuses post-submission channel opens", async () => {

@@ -11,7 +11,11 @@ import {
 	claudeBoxStartStage,
 } from "./cloud-claude-box.ts";
 import { type ClaudeLoginFileName, wipeClaudeLoginFolder } from "./cloud-claude-login-renewal.ts";
-import { type ClaudeLoginUsage, claudeUsageFromRateLimitInfo } from "./cloud-claude-login-usage.ts";
+import {
+	type ClaudeLoginUsage,
+	claudePlanLimitReached,
+	claudeUsageFromRateLimitInfo,
+} from "./cloud-claude-login-usage.ts";
 import { CLAUDE_PICTURE_NOTE } from "./cloud-claude-picture-command.ts";
 import { cloudHomeRefusalWords } from "./cloud-codex-home.ts";
 import { CloudHomeChannelRefused } from "./cloud-home-channel.ts";
@@ -230,6 +234,14 @@ export function parseClaudeUsageObject(value: unknown): ClaudeWorkerTokenUsage |
 	};
 }
 
+const LIMIT_RESET_MAX_MS = 89 * 24 * 60 * 60_000;
+
+export function claudePlanLimitReset(info: unknown): string | undefined {
+	const resetsAt = info && typeof info === "object" ? (info as { resetsAt?: unknown }).resetsAt : undefined;
+	const at = typeof resetsAt === "number" ? resetsAt * 1000 : Number.NaN;
+	return at > Date.now() && at < Date.now() + LIMIT_RESET_MAX_MS ? new Date(at).toISOString() : undefined;
+}
+
 export class ClaudeWorkerStream {
 	readonly #now: () => number;
 	readonly #open = new Map<
@@ -246,6 +258,8 @@ export class ClaudeWorkerStream {
 	init: { readonly sessionId: string; readonly model: string; readonly tools: readonly string[] } | null = null;
 	result: ClaudeWorkerResult | null = null;
 	limit: { readonly words: string; toolsAfter: number } | null = null;
+	planLimit: { readonly resetsAt: string | null } | null = null;
+	errorStatus: number | null = null;
 	signedOut = false;
 	beforeInit = false;
 	usage: ClaudeLoginUsage | null = null;
@@ -318,6 +332,9 @@ export class ClaudeWorkerStream {
 		}
 		if (event.type === "rate_limit_event") {
 			this.usage = claudeUsageFromRateLimitInfo(event.rate_limit_info) ?? this.usage;
+			this.planLimit = claudePlanLimitReached(event.rate_limit_info)
+				? { resetsAt: claudePlanLimitReset(event.rate_limit_info) ?? null }
+				: null;
 			return [];
 		}
 		const message = (event.message ?? {}) as Record<string, unknown>;
@@ -429,6 +446,8 @@ export class ClaudeWorkerStream {
 				...(permissionDenials !== undefined ? { permissionDenials } : {}),
 				...(usage ? { usage } : {}),
 			};
+			if (this.result.isError && typeof event.api_error_status === "number")
+				this.errorStatus = event.api_error_status;
 			if (this.result.isError && (event.api_error_status === 429 || (text && LIMIT.test(text))))
 				this.limit ??= { words: limitWords(text || "Claude Code's plan limit is reached"), toolsAfter: 0 };
 			if (this.result.isError && (event.api_error_status === 401 || (text && SIGNED_OUT.test(text))))
