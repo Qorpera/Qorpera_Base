@@ -95,8 +95,17 @@ create or replace function public.qorpera_reconcile_runner_orchestrator(p_orches
 returns jsonb language plpgsql security definer set search_path = '' as $$
 declare v_result jsonb := public.qorpera_reconcile_runner_orchestrator_without_sponsored_turns(p_orchestrator_id);
 begin
-	perform public.qorpera_close_claude_notices();
-	perform public.qorpera_end_left_runs();
+	-- WHY: this pass serves every company, so a fault in these two steps must not undo it.
+	begin
+		perform public.qorpera_close_claude_notices();
+	exception when others then
+		raise warning 'qorpera_close_claude_notices: % (%)', sqlerrm, sqlstate;
+	end;
+	begin
+		perform public.qorpera_end_left_runs();
+	exception when others then
+		raise warning 'qorpera_end_left_runs: % (%)', sqlerrm, sqlstate;
+	end;
 	return v_result;
 end $$;
 

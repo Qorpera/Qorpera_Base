@@ -1210,4 +1210,16 @@ begin
 	perform pg_temp.base_assert(pg_temp.clp_login_of((pg_temp.crr_waiting(v_id)).sponsor_binding_id) = v_login, '35: and goes on there');
 end $$;
 rollback to savepoint crr_clock;
+
+create or replace function public.qorpera_close_claude_notices() returns void language plpgsql security definer
+set search_path = '' as $$ begin raise exception 'broken notices'; end $$;
+create or replace function public.qorpera_end_left_runs() returns void language plpgsql security definer
+set search_path = '' as $$ begin raise exception 'broken runs'; end $$;
+do $$
+begin
+	perform pg_temp.crr_sweep();
+	perform pg_temp.base_assert(public.qorpera_reconcile_runner_orchestrator('92400000-0000-4000-8000-000000000092') is not null,
+		'36: a fault in the Claude steps does not stop the regular pass');
+end $$;
+rollback to savepoint crr_clock;
 rollback;
