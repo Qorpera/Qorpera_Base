@@ -358,6 +358,23 @@ select pg_temp.cis_replace('public.qorpera_surface_claim_pending_jobs_for_lane(i
 	$old$'sponsor', public.qorpera_surface_resolve_sponsor(c.profile_id, case when c.turn_member_initiated is false then null::uuid else coalesce(c.turn_requested_by_user_id, c.created_by_user_id) end),$old$,
 	$new$'sponsor', case when c.claude_binding_id is null then public.qorpera_surface_resolve_sponsor(c.profile_id, case when c.turn_member_initiated is false then null::uuid else coalesce(c.turn_requested_by_user_id, c.created_by_user_id) end) end,$new$);
 
+create function public.qorpera_claude_turn_refused_until(p_worker public.qorpera_runtime_workers)
+returns timestamptz language plpgsql volatile security definer set search_path = '' as $$
+declare v_waits integer;
+begin
+	if coalesce(p_worker.result ->> 'reason', '') !~ '(^|:)CODING_CLAUDE_SIGNED_OUT$' then return null; end if;
+	select count(*)::integer into v_waits from public.qorpera_coding_session_turns as turn
+	where turn.worker_id = p_worker.id and turn.sequence < p_worker.sequence
+		and turn.settled_at > clock_timestamp() - interval '2 hours'
+		and turn.sequence > coalesce((select max(other.sequence) from public.qorpera_coding_session_turns as other
+			where other.worker_id = p_worker.id and other.sequence < p_worker.sequence
+				and coalesce(other.outcome ->> 'reason', '') !~ '(^|:)CODING_CLAUDE_SIGNED_OUT$'), 0);
+	if v_waits >= coalesce((select settings.rate_limit_waits from public.qorpera_member_rate_limit_settings as settings), 0) then
+		return null;
+	end if;
+	return clock_timestamp() + (array[1, 2, 4, 8, 15])[least(v_waits + 1, 5)] * interval '1 minute' * (0.8 + 0.4 * random());
+end $$;
+
 create function public.qorpera_surface_claude_turns_wait(p_now timestamptz, p_cap integer)
 returns boolean language plpgsql security definer set search_path = '' as $$
 declare v_waiting uuid[]; v_sessions uuid[];
@@ -375,7 +392,17 @@ begin
 				else public.qorpera_claude_binding_state(session.profile_id, session.claude_binding_id) ->> 'state'
 					in ('used_up', 'sign_in') end
 		order by waiting.worker_id limit greatest(1, coalesce(p_cap, 1)) for update of waiting skip locked) as kept;
-	if v_waiting is null then return false; end if;
+	if v_waiting is null then
+		update public.qorpera_surface_reconciliations set expires_at = p_now + interval '24 hours'
+		where id in (select repair.id from public.qorpera_surface_sessions as session
+			join public.qorpera_surface_reconciliations as repair on repair.session_id = session.id
+				and repair.status in ('queued', 'running') and repair.expires_at <= p_now + interval '20 hours'
+			join public.qorpera_coding_sessions as working on working.worker_id = session.worker_id
+				and working.phase in ('preparing', 'running', 'publishing') and working.lease_until > p_now
+			where session.claude_binding_id is not null and session.state = 'reconciling_running'
+			order by repair.id limit greatest(1, coalesce(p_cap, 1)) for update of repair skip locked);
+		return found;
+	end if;
 	update public.qorpera_coding_sessions set waits_checked_at = p_now where worker_id = any(v_waiting);
 	update public.qorpera_surface_reconciliations set expires_at = greatest(expires_at, p_now + interval '24 hours')
 	where id in (select repair.id from public.qorpera_surface_reconciliations as repair
@@ -404,6 +431,8 @@ select pg_temp.cis_replace('public.qorpera_surface_sync_coding_completion(public
 from (values ($old$	v_sync_head_sha text;
 begin$old$, $new$	v_sync_head_sha text;
 	v_spent integer;
+	v_state text;
+	v_refused_until timestamptz;
 begin$new$),
 	($old$			where id = v_surf_session.id;
 		end if;
@@ -418,10 +447,14 @@ begin$new$),
 		);
 $old$, $new$			where id = v_surf_session.id;
 		end if;
-		if v_surf_session.claude_binding_id is not null
-			and p_worker.result ->> 'reason' in ('usage_limit', 'login_needs_sign_in')
-			and public.qorpera_claude_binding_state(v_surf_session.profile_id, v_surf_session.claude_binding_id) ->> 'state'
-				in ('used_up', 'sign_in') then
+		if v_surf_session.claude_binding_id is not null then
+			v_state := public.qorpera_claude_binding_state(v_surf_session.profile_id, v_surf_session.claude_binding_id) ->> 'state';
+			if v_state in ('ok', 'used_up', 'sign_in') then
+				v_refused_until := public.qorpera_claude_turn_refused_until(p_worker);
+			end if;
+		end if;
+		if v_refused_until is not null or (p_worker.result ->> 'reason' in ('usage_limit', 'login_needs_sign_in')
+			and v_state in ('used_up', 'sign_in')) then
 			v_spent := v_surf_session.retry_count;
 			update public.qorpera_surface_sessions set retry_count = 0 where id = v_surf_session.id;
 		end if;
@@ -431,6 +464,8 @@ $old$, $new$			where id = v_surf_session.id;
 			case when v_spent is null then p_summary
 				when p_worker.result ->> 'reason' = 'usage_limit' then 'The Claude plan that pays for this session reached its limit. '
 					|| 'The work goes on by itself when the limit resets.'
+				when v_refused_until is not null then 'Claude did not accept the login that pays for this session. '
+					|| 'The work tries again by itself in a few minutes.'
 				else 'The Claude login that pays for this session needs a new sign-in. The work goes on by itself after that.' end,
 			null,
 			null,
@@ -438,7 +473,7 @@ $old$, $new$			where id = v_surf_session.id;
 			v_surf_session.lease_token
 		);
 		if v_spent is not null then
-			update public.qorpera_surface_sessions set retry_count = v_spent
+			update public.qorpera_surface_sessions set retry_count = v_spent, lease_expires_at = v_refused_until
 			where id = v_surf_session.id and state in ('queued', 'reconciling') and retry_count = 1;
 		end if;
 $new$)) as sides(old, new);
@@ -640,6 +675,20 @@ begin
 	return null;
 end $$;
 
+create function public.qorpera_surface_repair_held_up(p_session_id uuid, p_member_user_id uuid)
+returns public.qorpera_surface_sessions language sql volatile security definer set search_path = '' as $$
+	select session.* from public.qorpera_surface_sessions as session
+	where session.id = p_session_id and session.is_internal and session.state in ('reconciling', 'reconciling_running')
+		and case when session.claude_binding_id is null then false
+			else public.qorpera_claude_binding_owner(session.claude_binding_id) is distinct from p_member_user_id
+				and public.qorpera_claude_binding_state(session.profile_id, session.claude_binding_id) ->> 'state' <> 'ok' end
+		and not exists (select 1 from public.qorpera_wake_occurrences as wake
+			join public.qorpera_execution_runs as run on run.id = wake.run_id
+			join public.qorpera_runner_jobs as job on job.id = run.job_id and job.run_id = run.id
+			where wake.id = session.wake_id and job.status = 'leased' and job.lease_expires_at > clock_timestamp())
+	for update of session skip locked
+$$;
+
 create function public.qorpera_surface_note_unpaid_repair(p_change_ids uuid[])
 returns void language plpgsql security definer set search_path = '' as $$
 declare v_session record;
@@ -691,31 +740,87 @@ end $$;
 
 select pg_temp.cis_arguments(
 	'public.qorpera_surface_enqueue_silent_reconciliation(uuid,uuid[],text[],uuid,boolean,boolean)'::regprocedure,
-	'p_retry_failed boolean DEFAULT false', 'p_in_person boolean DEFAULT true');
+	'p_retry_failed boolean DEFAULT false', 'p_in_person boolean DEFAULT true, p_follows_session_id uuid DEFAULT NULL::uuid');
 select pg_temp.cis_replace(
-	'public.qorpera_surface_enqueue_silent_reconciliation(uuid,uuid[],text[],uuid,boolean,boolean,boolean)'::regprocedure,
+	'public.qorpera_surface_enqueue_silent_reconciliation(uuid,uuid[],text[],uuid,boolean,boolean,boolean,uuid)'::regprocedure,
 	sides.old, sides.new)
 from (values ($old$	v_sup record;
 begin$old$, $new$	v_sup record;
 	v_claude uuid;
 	v_claude_model text;
 	v_claude_effort text;
+	v_in_person boolean := coalesce(p_in_person, true);
+	v_follows public.qorpera_surface_sessions%rowtype;
+	v_held public.qorpera_surface_sessions%rowtype;
 begin$new$),
+	($old$	if v_existing.id is not null and v_existing.expires_at > v_now then
+$old$, $new$	if v_existing.status in ('queued', 'running') and v_in_person and exists (select 1 from public.qorpera_profile_members as member
+		where member.profile_id = v_surface.profile_id and member.user_id = p_requester_user_id) then
+		v_held := public.qorpera_surface_repair_held_up(v_existing.session_id, p_requester_user_id);
+		if v_held.id is not null then
+			v_claude := public.qorpera_surface_repair_payer(v_surface.profile_id, v_ordered_ids, p_requester_user_id, true);
+			if v_claude is not null and public.qorpera_claude_binding_state(v_surface.profile_id, v_claude) ->> 'state' <> 'ok'
+				and public.qorpera_claude_binding_state(v_surface.profile_id, v_held.claude_binding_id) ->> 'state'
+					not in ('ended', 'off') then
+				v_held := null;
+			else
+				v_auto_approve := v_auto_approve or v_existing.auto_approve_after;
+				v_auto_publish := v_auto_publish or v_existing.auto_publish_after;
+				update public.qorpera_surface_sessions set state = 'discarded', lease_token = null, lease_expires_at = null,
+					wake_id = null, closed_at = v_now, updated_at = v_now
+				where id = v_held.id;
+			end if;
+		end if;
+	end if;
+	if v_existing.id is not null and v_held.id is null and (v_existing.expires_at > v_now
+		or (v_existing.status in ('queued', 'running') and exists (select 1 from public.qorpera_surface_sessions as session
+			where session.id = v_existing.session_id and session.claude_binding_id is not null
+				and session.state in ('reconciling', 'reconciling_running')))) then
+$new$),
 	($old$		) into v_requester;
 	end if;
 $old$, $new$		) into v_requester;
 	end if;
-	v_claude := public.qorpera_surface_repair_payer(v_surface.profile_id, v_ordered_ids,
-		case when v_explicit_member then v_requester end, coalesce(p_in_person, true));
-	if v_claude is not null then
+	if not v_in_person then
+		select session.* into v_follows from public.qorpera_surface_sessions as session
+		where session.id = coalesce(p_follows_session_id, (select repair.session_id from public.qorpera_surface_reconciliations as repair
+				where repair.surface_id = p_surface_id and repair.composition_key <> v_comp_key and repair.status in ('queued', 'running')
+					and repair.selected_change_ids @> v_ordered_ids and repair.selected_change_ids <@ v_ordered_ids
+				order by repair.created_at desc, repair.id desc limit 1))
+			and (session.claude_binding_id is not null or coalesce((session.origin_ref ->> 'inPerson')::boolean, false));
+	end if;
+	if v_follows.claude_binding_id is not null then
+		v_claude := v_follows.claude_binding_id;
+		v_claude_model := v_follows.claude_model;
+		v_claude_effort := v_follows.claude_effort;
 		v_requester := public.qorpera_claude_binding_owner(v_claude);
-		v_explicit_member := v_explicit_member and (coalesce(p_in_person, true) or p_requester_user_id = v_requester);
-		select coalesce(worker.claude_model, session.claude_model), coalesce(worker.claude_effort, session.claude_effort)
-		into v_claude_model, v_claude_effort
-		from public.qorpera_surface_changes as change
+		v_in_person := coalesce((v_follows.origin_ref ->> 'inPerson')::boolean, false);
+		v_explicit_member := v_explicit_member and p_requester_user_id = v_requester;
+	elsif v_follows.id is not null and v_follows.created_by_user_id is not null and exists (
+		select 1 from public.qorpera_surface_changes as change
 		join public.qorpera_surface_sessions as session on session.id = change.session_id and session.claude_binding_id is not null
-		left join public.qorpera_runtime_workers as worker on worker.id = session.worker_id
-		where change.id = any(v_ordered_ids) order by change.created_at desc, change.seq desc limit 1;
+		where change.id = any(v_ordered_ids)) then
+		v_claude := null;
+		v_requester := v_follows.created_by_user_id;
+		v_in_person := true;
+		v_explicit_member := v_explicit_member and p_requester_user_id = v_requester;
+	elsif v_follows.id is not null then
+		v_claude := null;
+		v_in_person := v_explicit_member and v_requester is not distinct from v_follows.created_by_user_id;
+	else
+		v_in_person := v_in_person and v_explicit_member;
+		v_claude := public.qorpera_surface_repair_payer(v_surface.profile_id, v_ordered_ids,
+			case when v_explicit_member then v_requester end, v_in_person);
+		if v_claude is not null then
+			v_requester := public.qorpera_claude_binding_owner(v_claude);
+			v_explicit_member := v_explicit_member and (v_in_person or p_requester_user_id = v_requester);
+			select coalesce(worker.claude_model, session.claude_model), coalesce(worker.claude_effort, session.claude_effort)
+			into v_claude_model, v_claude_effort
+			from public.qorpera_surface_changes as change
+			join public.qorpera_surface_sessions as session on session.id = change.session_id and session.claude_binding_id is not null
+			left join public.qorpera_runtime_workers as worker on worker.id = session.worker_id
+			where change.id = any(v_ordered_ids) order by change.created_at desc, change.seq desc limit 1;
+		end if;
 	end if;
 $new$),
 	($old$		created_by_user_id, turn_requested_by_user_id, state, base_sha, has_active_chat, is_internal
@@ -724,7 +829,10 @@ $new$),
 	)$new$),
 	($old$			'silent', true,
 $old$, $new$			'silent', true,
-			'inPerson', v_explicit_member and coalesce(p_in_person, true),
+			'inPerson', v_in_person,
+$new$),
+	($old$		case when v_explicit_member then 'member' else 'cofounder' end,
+$old$, $new$		case when v_explicit_member or v_in_person then 'member' else 'cofounder' end,
 $new$),
 	($old$v_surface.live_head_sha), false, true
 	)$old$, $new$v_surface.live_head_sha), false, true,
@@ -739,7 +847,8 @@ from (values ($old$								v_rec.created_by_user_id,
 $old$, $new$								v_rec.created_by_user_id,
 								true,
 								false,
-								coalesce((v_session.origin_ref ->> 'inPerson')::boolean, false)
+								false,
+								v_session.id
 $new$),
 	($old$							'changeIds', to_jsonb(v_rec.selected_change_ids),
 							'autoPublish', (v_surface.auto_publish or coalesce(v_rec.auto_publish_after, false))
@@ -753,7 +862,8 @@ $new$),
 $old$, $new$									v_rec.created_by_user_id,
 									true,
 									true,
-									coalesce((v_session.origin_ref ->> 'inPerson')::boolean, false)
+									false,
+									v_session.id
 $new$)) as sides(old, new);
 select pg_temp.cis_replace('public.qorpera_surface_complete_preview(uuid,text,text,uuid,jsonb,text,uuid)'::regprocedure,
 	$old$		exception when others then
@@ -784,7 +894,34 @@ select pg_temp.cis_replace('public.qorpera_surface_complete_merge(uuid,text,text
 from (values ('v_job.requested_by_user_id, true, false', $new$v_job.requested_by_user_id, true, false, not v_direct_apply_job
 							and coalesce((v_job.payload ->> 'inPerson')::boolean, true)$new$),
 	('v_job.requested_by_user_id, true, true', $new$v_job.requested_by_user_id, true, true, not v_direct_apply_job
-							and coalesce((v_job.payload ->> 'inPerson')::boolean, true)$new$)) as sides(old, new);
+							and coalesce((v_job.payload ->> 'inPerson')::boolean, true)$new$),
+	($old$	v_direct_apply_job boolean := false;
+$old$, $new$	v_direct_apply_job boolean := false;
+	v_claude_refused boolean := false;
+$new$),
+	($old$				exception when others then
+					v_rec := null;
+$old$, $new$				exception when others then
+					v_rec := null;
+					v_claude_refused := sqlstate = 'PGRST' and sqlerrm like '%"QRC04"%';
+$new$),
+	($old$				elsif v_rec.id is null or v_rec.status in ('failed', 'ready') then
+					insert into public.qorpera_surface_session_messages(profile_id, session_id, author_kind, body)
+					select distinct
+						v_job.profile_id,
+						affected.sid,
+						'system',
+						'Could not apply this change automatically. Try approving again.'
+$old$, $new$				elsif v_rec.id is null or v_rec.status in ('failed', 'ready') then
+					insert into public.qorpera_surface_session_messages(profile_id, session_id, author_kind, body)
+					select distinct
+						v_job.profile_id,
+						affected.sid,
+						'system',
+						case when v_claude_refused then 'These changes overlap, and the Claude login of the member who approved cannot pay '
+							|| 'for combining them right now. They can sign in to Claude in Settings, then approve again.'
+							else 'Could not apply this change automatically. Try approving again.' end
+$new$)) as sides(old, new);
 select pg_temp.cis_replace('public.qorpera_surface_enqueue_chain_reconciliation(uuid,uuid)'::regprocedure,
 	$old$	exception when others then
 		null;$old$,
@@ -977,7 +1114,9 @@ create function public.qorpera_surface_automation_waits(p_automation_id uuid)
 returns boolean language sql stable security definer set search_path = '' as $$
 	select exists (select 1 from public.qorpera_surface_sessions as session
 		where session.origin_ref ->> 'automationId' = p_automation_id::text and session.claude_binding_id is not null
-			and session.state in ('queued', 'running', 'reconciling', 'reconciling_running'))
+			and session.state in ('queued', 'running', 'reconciling', 'reconciling_running')
+			and public.qorpera_claude_binding_owner(session.claude_binding_id) = (select automation.owner_user_id
+				from public.qorpera_surface_automations as automation where automation.id = p_automation_id))
 $$;
 create or replace function public.qorpera_native_surface_manage_automation(p_profile_id uuid, p_action text,
 	p_automation_id uuid default null, p_title text default null, p_prompt text default null,
@@ -1218,6 +1357,8 @@ begin
 		'public.qorpera_surface_repair_payer(uuid,uuid[],uuid,boolean)',
 		'public.qorpera_surface_note_unpaid_repair(uuid[])',
 		'public.qorpera_surface_hold_unpaid_repair(uuid,uuid[],text[])',
+		'public.qorpera_surface_repair_held_up(uuid,uuid)',
+		'public.qorpera_claude_turn_refused_until(public.qorpera_runtime_workers)',
 		'public.qorpera_interface_mission_takes_payer(uuid,uuid,jsonb)',
 		'public.qorpera_surface_automation_claude_binding(public.qorpera_surface_automations)',
 		'public.qorpera_surface_automation_waits(uuid)'

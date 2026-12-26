@@ -230,7 +230,7 @@ begin
 		and not has_function_privilege('anon', 'public.qorpera_surface_reconciliation_key(public.qorpera_surfaces,uuid[])', 'EXECUTE')
 		and not has_function_privilege('authenticated', 'public.qorpera_surface_reconciliation_key(public.qorpera_surfaces,uuid[])', 'EXECUTE')
 		and not has_function_privilege('service_role', 'public.qorpera_surface_reconciliation_key(public.qorpera_surfaces,uuid[])', 'EXECUTE')
-		and not has_function_privilege('authenticated', 'public.qorpera_surface_enqueue_silent_reconciliation(uuid,uuid[],text[],uuid,boolean,boolean,boolean)', 'EXECUTE')
+		and not has_function_privilege('authenticated', 'public.qorpera_surface_enqueue_silent_reconciliation(uuid,uuid[],text[],uuid,boolean,boolean,boolean,uuid)', 'EXECUTE')
 		and not has_function_privilege('anon', 'public.qorpera_ensure_surface_reconciliation(uuid,uuid[],text[],boolean)', 'EXECUTE')
 		and has_function_privilege('authenticated', 'public.qorpera_ensure_surface_reconciliation(uuid,uuid[],text[],boolean)', 'EXECUTE'),
 		'reconciliation table and helpers are locked down while ensure_surface_reconciliation is authenticated-only'

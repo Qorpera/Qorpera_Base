@@ -518,12 +518,13 @@ begin
 		perform pg_temp.cwf_end(pg_temp.cwf_go(v_wake));
 	end loop;
 end $$;
-create function pg_temp.cis_fail(p_turn jsonb) returns void language plpgsql as $$
+create function pg_temp.cis_fail(p_turn jsonb, p_code text default null) returns void language plpgsql as $$
 begin
 	perform pg_temp.c4_end_job((p_turn ->> 'runId')::uuid, 'failed');
 	perform pg_temp.cis_service(format('select to_jsonb(public.qorpera_complete_coding_turn(p_worker_id => %L, p_lease_token => %L,
-		p_outcome => ''failed'', p_summary => ''The coding turn did not finish.''))', p_turn ->> 'worker',
-		(select lease_token from public.qorpera_coding_sessions where worker_id = (p_turn ->> 'worker')::uuid)));
+		p_outcome => ''failed'', p_summary => %L))', p_turn ->> 'worker',
+		(select lease_token from public.qorpera_coding_sessions where worker_id = (p_turn ->> 'worker')::uuid),
+		'The coding turn did not finish' || coalesce(': refused [code=' || p_code || ']', '.')));
 end $$;
 create function pg_temp.cis_limit(p_turn jsonb) returns void language sql as $$
 	select public.qorpera_record_provider_usage_signal(p_turn - array['worker', 'surfaceLease'], 'usage_limit',
@@ -994,6 +995,24 @@ begin
 		raise exception 'cis-undo';
 	exception when raise_exception then if sqlerrm <> 'cis-undo' then raise; end if;
 	end;
+	begin
+		v_turn := pg_temp.cis_turn(v_repair.id);
+		perform pg_temp.cis_limit(v_turn);
+		update public.qorpera_coding_sessions set lease_until = clock_timestamp() + interval '40 hours'
+		where worker_id = (v_turn ->> 'worker')::uuid;
+		perform pg_temp.cis_later(30);
+		select * into strict v_rec from public.qorpera_surface_reconciliations where session_id = v_repair.id;
+		perform pg_temp.base_assert(v_rec.expires_at > clock_timestamp() + interval '30 hours' and v_rec.auto_approve_after,
+			'28: nor does one whose turn has begun: ' || to_jsonb(v_rec)::text);
+		update public.qorpera_surface_reconciliations set expires_at = clock_timestamp() - interval '1 hour' where id = v_rec.id;
+		v := pg_temp.cis_member(v_owner, format('select public.qorpera_ensure_surface_reconciliation(%L, %L::uuid[], array[''src/api.ts''], false)',
+			pg_temp.cis('portal'), array[v_one]));
+		select * into strict v_rec from public.qorpera_surface_reconciliations where id = v_rec.id;
+		perform pg_temp.base_assert(v ->> 'id' = v_rec.id::text and v_rec.session_id = v_repair.id and v_rec.auto_approve_after
+			and v_rec.expires_at > clock_timestamp(), '28: and a look does not start it over without its approval: ' || to_jsonb(v_rec)::text);
+		raise exception 'cis-undo';
+	exception when raise_exception then if sqlerrm <> 'cis-undo' then raise; end if;
+	end;
 	perform pg_temp.cis_refuse(pg_temp.cis('login')::uuid);
 	v := pg_temp.cis_enqueue(v_repair.id);
 	perform pg_temp.cis_later(30);
@@ -1126,6 +1145,18 @@ begin
 		perform pg_temp.base_assert(v_text = '55000 This automation is still working on its last run. It can start again when that is done.'
 			and pg_temp.cis_service(format('select public.qorpera_surface_trigger_automation(%L)', v_theirs)) ->> 'status' = 'started',
 			'25: nor is another started by hand: ' || v_text);
+		begin
+			update public.qorpera_member_default_models set coding_model = 'claude-opus-5-5' where user_id = v_owner;
+			perform pg_temp.cis_member(v_dana, format('select public.qorpera_offer_surface_automation(%L, %L)', v_mine, v_owner));
+			perform pg_temp.cis_member(v_owner, format('select public.qorpera_answer_surface_automation_offer(%L, true)',
+				(select id from public.qorpera_surface_automation_offers where automation_id = v_mine and status = 'open')));
+			update public.qorpera_surface_automations set next_run_at = clock_timestamp() - interval '1 minute' where id = v_mine;
+			perform pg_temp.cis_service('select public.qorpera_surface_claim_due_automations(16)');
+			perform pg_temp.base_assert(exists (select 1 from public.qorpera_surface_sessions where origin_ref ->> 'automationId' = v_mine::text
+				and pg_temp.cis_owner(id) = v_owner), '29: the last owner''s waiting run does not stop the new owner''s');
+			raise exception 'cis-undo';
+		exception when raise_exception then if sqlerrm <> 'cis-undo' then raise; end if;
+		end;
 		perform pg_temp.cis_member(v_dana, format('select public.qorpera_discard_surface_session(%L)', v_session));
 		update public.qorpera_surface_automations set next_run_at = clock_timestamp() - interval '1 minute' where id = v_mine;
 		perform pg_temp.cis_service('select public.qorpera_surface_claim_due_automations(16)');
@@ -1164,6 +1195,197 @@ begin
 	perform pg_temp.base_assert((pg_temp.cis_automation(v_mine)).status = 'idle' and pg_temp.cis_binding(v_session) <> v_binding
 		and pg_temp.cis_binding(v_session) = (pg_temp.cis_automation(v_mine)).claude_binding_id and pg_temp.cis_paid(pg_temp.cis_binding(v_session)),
 		'26: and by itself when it is next due');
+end $$;
+rollback to savepoint cis_people;
+
+do $$
+declare v_dana constant uuid := pg_temp.cis_dana(); v_session uuid; v_turn jsonb; v_round integer; v_row public.qorpera_surface_sessions;
+	v jsonb; v_wait interval;
+begin
+	v_session := pg_temp.cis_start(v_dana, 'Refused');
+	for v_round in 1..7 loop
+		v_turn := pg_temp.cis_turn(v_session);
+		perform public.qorpera_record_provider_usage_signal(v_turn - array['worker', 'surfaceLease'], 'sign_in_refused');
+		perform pg_temp.cis_fail(v_turn, 'CODING_CLAUDE_SIGNED_OUT');
+		v_row := pg_temp.cis_session(v_session);
+		v_wait := v_row.lease_expires_at - clock_timestamp();
+		if v_round <= 5 then
+			perform pg_temp.base_assert(v_row.state = 'queued' and v_row.retry_count = 0
+				and v_wait between (array[1, 2, 4, 8, 15])[v_round] * interval '45 seconds' and (array[1, 2, 4, 8, 15])[v_round] * interval '75 seconds'
+				and pg_temp.cis_line(v_session) like '%tries again by itself in a few minutes.' and pg_temp.cis_read(v_dana, v_session) ->> 'state' = 'ok',
+				'30: a refused sign-in waits a while and spends nothing, round ' || v_round || ': ' || to_jsonb(v_row)::text);
+			v := pg_temp.cis_claim('sessions');
+			perform pg_temp.base_assert((pg_temp.cis_session(v_session)).state = 'queued', '30: so it cannot loop at once');
+			if v_round = 1 then
+				begin
+					update public.qorpera_surface_sessions set lease_expires_at = clock_timestamp() where id = v_session;
+					v_turn := pg_temp.cis_turn(v_session);
+					perform pg_temp.cis_checks(v_session, v_turn, 'passed');
+					perform pg_temp.cis_done(v_turn, '2');
+					perform pg_temp.base_assert((pg_temp.cis_session(v_session)).state = 'ready', '30: and goes on when the login works again');
+					raise exception 'cis-undo';
+				exception when raise_exception then if sqlerrm <> 'cis-undo' then raise; end if;
+				end;
+			end if;
+			update public.qorpera_surface_sessions set lease_expires_at = clock_timestamp() where id = v_session;
+		else
+			perform pg_temp.base_assert(v_row.retry_count = 1 and v_row.lease_expires_at is null
+				and v_row.state = case v_round when 6 then 'queued' else 'failed' end, '30: after five it spends its retry and ends, round '
+				|| v_round || ': ' || to_jsonb(v_row)::text);
+		end if;
+	end loop;
+end $$;
+rollback to savepoint cis_people;
+
+create function pg_temp.cis_look(p_user uuid, p_changes uuid[], p_press boolean) returns public.qorpera_surface_sessions language plpgsql as $$
+declare v jsonb; v_row public.qorpera_surface_sessions;
+begin
+	v := pg_temp.cis_member(p_user, format('select public.qorpera_ensure_surface_reconciliation(%L, %L::uuid[], array[''src/a.ts''], %L)',
+		pg_temp.cis('shop'), p_changes, p_press));
+	select session.* into v_row from public.qorpera_surface_reconciliations as repair
+	join public.qorpera_surface_sessions as session on session.id = repair.session_id where repair.id = (v ->> 'id')::uuid;
+	return v_row;
+end $$;
+create function pg_temp.cis_base(p_digit text) returns void language sql as $$
+	update public.qorpera_surfaces set live_head_sha = repeat(p_digit, 40) where id = pg_temp.cis('shop')::uuid
+$$;
+do $$
+declare v_dana constant uuid := pg_temp.cis_dana(); v_owner uuid := pg_temp.clp_owner(); v_mine uuid[]; v_theirs uuid[]; v_held public.qorpera_surface_sessions;
+	v_new public.qorpera_surface_sessions; v_text text; v_turn jsonb; v jsonb; v_press text; v_talk jsonb; v_session uuid; v_job jsonb; v_change uuid;
+begin
+	insert into public.qorpera_member_default_models(user_id, coding_model, coding_effort) values (v_owner, 'gpt-6.2-sol', 'high');
+	v_mine := array[pg_temp.cis_change(pg_temp.cis_start(v_dana, 'One'), 'One', '2', 'src/a.ts', true),
+		pg_temp.cis_change(pg_temp.cis_start(v_dana, 'Two'), 'Two', '3', 'src/a.ts', true)];
+	v_theirs := array[pg_temp.cis_change(pg_temp.cis_start(v_owner, 'Three'), 'Three', '4', 'src/a.ts', true),
+		pg_temp.cis_change(pg_temp.cis_start(v_owner, 'Four'), 'Four', '5', 'src/a.ts', true)];
+	begin
+		perform public.qorpera_surface_enqueue_silent_reconciliation(pg_temp.cis('shop')::uuid, v_mine, array['src/a.ts'], null, true);
+		select * into strict v_held from public.qorpera_surface_sessions where is_internal;
+		perform pg_temp.base_assert((pg_temp.cis_look(v_owner, v_mine, true)).id = v_held.id, '31: a press leaves a repair alone while its login can pay');
+		begin
+			v_turn := pg_temp.cis_turn(v_held.id);
+			perform pg_temp.cis_limit(v_turn);
+			perform pg_temp.base_assert((pg_temp.cis_look(v_owner, v_mine, true)).id = v_held.id, '31: or its run is still at work');
+			perform pg_temp.cis_fail(v_turn);
+			v_new := pg_temp.cis_look(v_owner, v_mine, true);
+			perform pg_temp.base_assert(v_new.id <> v_held.id and v_new.claude_binding_id is null, '31: but not once that stopped at the limit');
+			raise exception 'cis-undo';
+		exception when raise_exception then if sqlerrm <> 'cis-undo' then raise; end if;
+		end;
+		perform pg_temp.cis_refuse(pg_temp.cis('login')::uuid);
+		v := pg_temp.cis_enqueue(v_held.id);
+		perform pg_temp.base_assert((pg_temp.cis_look(v_dana, v_mine, true)).id = v_held.id and (pg_temp.cis_look(v_owner, v_mine, false)).id = v_held.id,
+			'31: its owner''s press, or a look, changes nothing while it waits');
+		begin
+			perform pg_temp.cis_member(v_dana, format('select to_jsonb(public.qorpera_sign_out_claude_login(%L))', pg_temp.cis('login')));
+			perform pg_temp.cis_sign_in(v_dana, 'other@example.test');
+			perform pg_temp.base_assert((pg_temp.cis_look(v_dana, v_mine, true)).id = v_held.id, '31: nor does it once the login ended');
+			raise exception 'cis-undo';
+		exception when raise_exception then if sqlerrm <> 'cis-undo' then raise; end if;
+		end;
+		v_press := format('select public.qorpera_ensure_surface_reconciliation(%L, %L::uuid[], array[''src/a.ts''], true)', pg_temp.cis('shop'), v_mine);
+		begin
+			update public.qorpera_member_default_models set coding_model = 'claude-opus-5-5' where user_id = v_owner;
+			begin
+				perform pg_temp.cis_refuse(pg_temp.cwf_one());
+				v_text := pg_temp.cis_member_error(v_owner, v_press);
+				perform pg_temp.base_assert(v_text = 'QRC04' and (pg_temp.cis_session(v_held.id)).state = 'reconciling_running'
+					and (select session_id from public.qorpera_surface_reconciliations) = v_held.id,
+					'31: one who presses without a login that can pay is told so, and the repair waits on: ' || v_text);
+				raise exception 'cis-undo';
+			exception when raise_exception then if sqlerrm <> 'cis-undo' then raise; end if;
+			end;
+			begin
+				perform pg_temp.clp_pick(pg_temp.clp_bob(), 'claude-opus-5-5');
+				v_talk := pg_temp.cis_post(v_owner, pg_temp.clp_bob(), 'Until the limit');
+				perform pg_temp.cis_limit(v_talk);
+				perform pg_temp.base_assert((pg_temp.cis_look(v_owner, v_mine, true)).id = v_held.id, '31: nor is one that waits swapped for another');
+				raise exception 'cis-undo';
+			exception when raise_exception then if sqlerrm <> 'cis-undo' then raise; end if;
+			end;
+			perform pg_temp.base_assert(pg_temp.cis_owner((pg_temp.cis_look(v_owner, v_mine, true)).id) = v_owner, '31: a login that can pay takes over');
+			raise exception 'cis-undo';
+		exception when raise_exception then if sqlerrm <> 'cis-undo' then raise; end if;
+		end;
+		v_new := pg_temp.cis_look(v_owner, v_mine, true);
+		perform pg_temp.base_assert(v_new.id <> v_held.id and v_new.claude_binding_id is null and v_new.created_by_user_id = v_owner
+			and (pg_temp.cis_session(v_held.id)).state = 'discarded'
+			and (select auto_approve_after and status = 'queued' from public.qorpera_surface_reconciliations),
+			'31: a teammate who presses does not wait for a login that is not theirs, and the approval stands: ' || to_jsonb(v_new)::text);
+		perform pg_temp.base_assert((pg_temp.cis_look(v_dana, v_mine, true)).id = v_new.id, '31: and the next press does not undo it');
+		perform pg_temp.cis_base('a');
+		v_held := pg_temp.cis_look(v_dana, v_mine, false);
+		perform pg_temp.base_assert(v_held.id <> v_new.id and v_held.claude_binding_id is null and v_held.created_by_user_id = v_owner,
+			'32: when the base moves, what a teammate took on ChatGPT stays theirs: ' || to_jsonb(v_held)::text);
+		raise exception 'cis-undo';
+	exception when raise_exception then if sqlerrm <> 'cis-undo' then raise; end if;
+	end;
+	begin
+		v_held := pg_temp.cis_look(v_dana, v_theirs, true);
+		perform pg_temp.base_assert(pg_temp.cis_paid(v_held.claude_binding_id), '32: a repair pressed on Claude');
+		foreach v_text in array array['look', 'preview'] loop
+			perform pg_temp.cis_base(case v_text when 'look' then 'a' else 'b' end);
+			if v_text = 'look' then
+				v_new := pg_temp.cis_look(v_owner, v_theirs, false);
+			else
+				perform public.qorpera_surface_enqueue_silent_reconciliation(pg_temp.cis('shop')::uuid, v_theirs, array['src/a.ts'], null, false, false, false);
+				select session.* into strict v_new from public.qorpera_surface_sessions as session
+				join public.qorpera_surface_reconciliations as repair on repair.session_id = session.id and repair.status = 'queued';
+			end if;
+			perform pg_temp.base_assert(v_new.id <> v_held.id and v_new.claude_binding_id = v_held.claude_binding_id
+				and v_new.created_by_user_id = v_dana and (v_new.origin_ref ->> 'inPerson')::boolean
+				and v_new.claude_model is not distinct from v_held.claude_model, '32: stays on it when the base moves, by ' || v_text || ': '
+				|| to_jsonb(v_new)::text);
+		end loop;
+		perform pg_temp.cis_base('c');
+		update public.qorpera_member_default_models set coding_model = null where user_id = v_owner;
+		v := pg_temp.cis_enqueue(v_new.id);
+		perform public.qorpera_surface_enqueue_silent_reconciliation(pg_temp.cis('shop')::uuid, v_theirs, array['src/a.ts'], v_owner, true, false, true);
+		select session.* into strict v_new from public.qorpera_surface_sessions as session
+		join public.qorpera_surface_reconciliations as repair on repair.session_id = session.id and repair.status = 'queued';
+		perform pg_temp.base_assert(pg_temp.cis_owner(v_new.id) = v_owner, '32: while a press decides by who presses');
+		raise exception 'cis-undo';
+	exception when raise_exception then if sqlerrm <> 'cis-undo' then raise; end if;
+	end;
+	begin
+		v_held := pg_temp.cis_look(v_owner, v_theirs, true);
+		perform pg_temp.cis_base('a');
+		v_new := pg_temp.cis_look(v_dana, v_theirs, false);
+		perform pg_temp.base_assert(v_held.claude_binding_id is null and v_new.claude_binding_id is null and v_new.created_by_user_id = v_dana
+			and not (v_new.origin_ref ->> 'inPerson')::boolean, '32: and what is all ChatGPT''s is done as before: ' || to_jsonb(v_new)::text);
+		raise exception 'cis-undo';
+	exception when raise_exception then if sqlerrm <> 'cis-undo' then raise; end if;
+	end;
+	begin
+		v_held := pg_temp.cis_look(v_dana, v_theirs, true);
+		perform public.qorpera_surface_enqueue_silent_reconciliation(pg_temp.cis('shop')::uuid, v_theirs, array['src/a.ts'], v_dana, true);
+		insert into public.qorpera_member_default_models(user_id, coding_model, coding_effort) values (v_dana, 'gpt-6.2-sol', 'high')
+		on conflict (user_id) do update set coding_model = excluded.coding_model;
+		perform pg_temp.cis_base('a');
+		perform public.qorpera_record_surface_change(v_held.id, 'Both', 'Both', 'git_range', repeat('1', 40), repeat('9', 40),
+			'{}'::uuid[], array['src/a.ts'], null, null, true);
+		select session.* into strict v_new from public.qorpera_surface_sessions as session
+		join public.qorpera_surface_reconciliations as repair on repair.session_id = session.id and repair.status = 'queued';
+		perform pg_temp.base_assert(v_new.id <> v_held.id and v_new.claude_binding_id = v_held.claude_binding_id,
+			'32: nor does one that starts over decide again: ' || to_jsonb(v_new)::text);
+		raise exception 'cis-undo';
+	exception when raise_exception then if sqlerrm <> 'cis-undo' then raise; end if;
+	end;
+
+	v_session := pg_temp.cis_start(v_owner, 'Lands', 'portal');
+	v_turn := pg_temp.cis_turn(v_session);
+	v_change := pg_temp.cis_change(v_session, 'Lands', '6', 'src/b.ts');
+	perform pg_temp.cis_done(v_turn, '6');
+	perform pg_temp.cis_member(v_owner, format('select public.qorpera_approve_surface_change(%L, false)', v_change));
+	delete from public.qorpera_member_default_models where user_id = v_owner;
+	perform pg_temp.cis_refuse(pg_temp.cwf_one());
+	select item into strict v_job from jsonb_array_elements(pg_temp.cis_claim('code_repo') -> 'merges') as item
+	where item ->> 'surfaceId' = pg_temp.cis('portal');
+	perform pg_temp.cis_service(format('select public.qorpera_surface_complete_merge(%L, ''conflicted'', %L, null, %L,
+		array[''src/b.ts''], ''Conflict'', null, %L)', v_job ->> 'jobId', repeat('1', 40), v_change, v_job ->> 'leaseToken'));
+	perform pg_temp.base_assert(pg_temp.cis_line(v_session) = 'These changes overlap, and the Claude login of the member who approved cannot pay '
+		|| 'for combining them right now. They can sign in to Claude in Settings, then approve again.', '33: a landing that Claude cannot repair says why: '
+		|| pg_temp.cis_line(v_session));
 end $$;
 rollback to savepoint cis_people;
 
@@ -1393,6 +1615,7 @@ begin
 			'qorpera_surface_claude_unavailable', 'qorpera_surface_claude_turns_wait', 'qorpera_surface_repair_payer',
 			'qorpera_surface_note_unpaid_repair', 'qorpera_surface_automation_claude_binding', 'qorpera_surface_automation_waits',
 			'qorpera_surface_hold_unpaid_repair', 'qorpera_interface_mission_takes_payer',
+			'qorpera_surface_repair_held_up', 'qorpera_claude_turn_refused_until',
 			'qorpera_surface_enqueue_silent_reconciliation') loop
 			perform pg_temp.base_assert(not has_function_privilege(v_role, v_function, 'execute'), '19: ' || v_role || ' calls ' || v_function);
 		end loop;
