@@ -56,6 +56,7 @@ import { renderInteractionCard } from "../../ui/interaction-card.ts";
 import { interfaceChangeText, renderInterfaceChangeLine } from "../../ui/interface-change-line.ts";
 import { interfaceEmblem } from "../../ui/interface-emblem.ts";
 import { matchesKey } from "../../ui/keys.ts";
+import type { MailAddressCalls } from "../../ui/mail-address.ts";
 import { appCard, type LinkedSite, markdown, markdownBubbles } from "../../ui/markdown.ts";
 import { findMentions, type MentionTarget, matchTargets, mentionParts, mentionQuery } from "../../ui/mentions.ts";
 import { easing, foldFrom, leave, playOnce, reducedMotion } from "../../ui/motion.ts";
@@ -611,6 +612,7 @@ export class ConversationView {
 	#continueNote: { runId: string; text: string } | undefined;
 	/** An approval card's Always allow editor, by review id: kept across re-renders. */
 	readonly #reviewDrafts = new Map<string, ActionReviewDraft>();
+	readonly #typedAnswers = new Map<string, string>();
 	/** The approval card to give focus after the thread redraws (it was just answered). */
 	#focusReview: string | undefined;
 	/** Every item of the last render by its id: a redraw keeps the nodes of unchanged items. */
@@ -1605,6 +1607,18 @@ export class ConversationView {
 
 	/** Record the member's answer to a card; the card shows it at once and the
 	 * error, if any, above the composer with the other conversation notices. */
+	#mailAddressCalls(interactionId: string): MailAddressCalls {
+		const calls = this.#company.mailAddressCalls(this.#sessionId, interactionId);
+		return {
+			...calls,
+			choose: async (handle) => {
+				const address = await calls.choose(handle);
+				this.#typedAnswers.delete(interactionId);
+				return address;
+			},
+		};
+	}
+
 	async #answerInteraction(
 		interactionId: string,
 		outcome: Parameters<CompanyController["answerInteraction"]>[2],
@@ -1612,6 +1626,7 @@ export class ConversationView {
 	): Promise<void> {
 		try {
 			await this.#company.answerInteraction(this.#sessionId, interactionId, outcome, answer);
+			this.#typedAnswers.delete(interactionId);
 		} catch {
 			// The controller keeps the reason in the conversation state.
 		}
@@ -3808,6 +3823,8 @@ export class ConversationView {
 								...(waitingFigure ? { figure: waitingFigure } : {}),
 								...(this.#actions.folderImage ? { image: this.#actions.folderImage } : {}),
 								...(this.#actions.folderApp ? { app: this.#actions.folderApp } : {}),
+								typed: this.#typedAnswers.get(item.id),
+								onTyped: (text) => this.#typedAnswers.set(item.id, text),
 								answer: async (outcome, answer) => {
 									// The take-over card's I'm done gives the agent's desktop back first; the answer then wakes the agent, whose
 									// looks are let in again (20260930713000).
@@ -3849,14 +3866,14 @@ export class ConversationView {
 									: {}),
 								...(item.request.surface === "secret" && answers
 									? {
-											provideSecret: (value: string) =>
-												this.#company.provideSecret(this.#sessionId, item.id, item.request, value),
+											provideSecret: async (value: string) => {
+												await this.#company.provideSecret(this.#sessionId, item.id, item.request, value);
+												this.#typedAnswers.delete(item.id);
+											},
 											savesForCompany: this.#company.secretSavedForCompany(item.request),
 										}
 									: {}),
-								...(address && answers
-									? { mailAddress: this.#company.mailAddressCalls(this.#sessionId, item.id) }
-									: {}),
+								...(address && answers ? { mailAddress: this.#mailAddressCalls(item.id) } : {}),
 								...(item.request.surface === "github_autosync"
 									? { githubAutosync: this.#company.githubAutosync() }
 									: {}),

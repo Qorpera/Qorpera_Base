@@ -13,7 +13,7 @@ import {
 	type OpenDraft,
 } from "../cloud/open-decisions.ts";
 import type { OpenQuestion } from "../cloud/open-questions.ts";
-import { claudeCanPay } from "../cloud/payer.ts";
+import { claudeMayPayCard } from "../cloud/payer.ts";
 import type { ActionReviewAnswer } from "../cloud/review-rules.ts";
 import { selectSessionExecutionSponsor } from "../cloud/session-input.ts";
 import type { JsonValue } from "../cloud/types.ts";
@@ -304,7 +304,7 @@ export class OpenQuestions {
 			try {
 				const claude = await this.#accounts.sessionClaude(sessionId, this.#company.signal);
 				if (!claude) break;
-				if (claude.runs && claudeCanPay(claude)) onClaude.push(sessionId);
+				if (claudeMayPayCard(claude)) onClaude.push(sessionId);
 			} catch {}
 		}
 		return onClaude;

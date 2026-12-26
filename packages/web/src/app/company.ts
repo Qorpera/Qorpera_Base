@@ -39,6 +39,7 @@ import { UUID_PATTERN } from "../cloud/parse.ts";
 import {
 	CLAUDE_PAYER,
 	claudeCanPay,
+	claudeMayPayCard,
 	claudeRefused,
 	type PayerChoice,
 	type SessionClaude,
@@ -195,10 +196,24 @@ export function needsModelAccount(error: unknown): boolean {
 	return /sponsor|model account/i.test(error instanceof Error ? error.message : "");
 }
 
+class CardLoginNeeded extends Error {
+	constructor() {
+		super(
+			t(
+				"To answer here you need a ChatGPT login, or Claude chosen for this conversation. Add a login in Settings → AI subscriptions, or choose Claude as the model.",
+			),
+		);
+	}
+}
+
 export function sessionPayer(
 	conversation: Pick<ConversationState, "claude" | "executionSponsor">,
 ): SessionPayer | undefined {
 	return conversation.claude?.runs ? CLAUDE_PAYER : conversation.executionSponsor;
+}
+
+function cardPayer(conversation: Pick<ConversationState, "claude" | "executionSponsor">): SessionPayer | undefined {
+	return sessionPayer(conversation) ?? (claudeMayPayCard(conversation.claude) ? CLAUDE_PAYER : undefined);
 }
 
 function payerChoice(payer: SessionPayer): PayerChoice {
@@ -3383,7 +3398,7 @@ export class CompanyController {
 			sessionId,
 			interactionId,
 			await this.#emailDraftClient
-				.act(sessionId, interactionId, action, content, this.#answerPayer(sessionId))
+				.act(sessionId, interactionId, action, content, this.#cardPayer(sessionId))
 				.catch((error: unknown) => {
 					throw claudeRefusedAnswer(error);
 				}),
@@ -3407,20 +3422,16 @@ export class CompanyController {
 			return state;
 		try {
 			this.assertCanSend(sessionId);
-			await this.#api.answerInteraction(
-				sessionId,
-				state.actionId,
-				interactionId,
-				state.status,
-				{},
-				this.#answerPayer(sessionId),
+			const { actionId, status } = state;
+			await this.#payCard(sessionId, this.#cardPayer(sessionId), (payer) =>
+				this.#api.answerInteraction(sessionId, actionId, interactionId, status, {}, payer),
 			);
 			void this.loadConversation(sessionId);
 			void this.refreshActivity();
 			this.#watchWork(20_000);
 			return { ...state, notificationPending: false };
 		} catch (error) {
-			if (acted && claudeRefused(error))
+			if (acted && (claudeRefused(error) || error instanceof CardLoginNeeded))
 				this.conversation(sessionId).set({ interactionError: describeError(error) });
 			return state;
 		}
@@ -3473,14 +3484,13 @@ export class CompanyController {
 	): Promise<void> {
 		this.assertCanSend(sessionId);
 		await this.#submitCardAnswer(sessionId, interactionId, { outcome, answer }, async () => {
-			const payer = this.#answerPayer(sessionId);
-			return this.#api
-				.answerInteraction(sessionId, crypto.randomUUID(), interactionId, outcome, answer, payer)
-				.catch((error: unknown) => {
-					if (error instanceof CloudRpcError && error.missing)
-						throw new Error(t("Answering cards here is not available yet. Reply in a message instead."));
-					throw error;
-				});
+			return this.#payCard(sessionId, this.#cardPayer(sessionId), (payer) =>
+				this.#api.answerInteraction(sessionId, crypto.randomUUID(), interactionId, outcome, answer, payer),
+			).catch((error: unknown) => {
+				if (error instanceof CloudRpcError && error.missing)
+					throw new Error(t("Answering cards here is not available yet. Reply in a message instead."));
+				throw error;
+			});
 		});
 	}
 
@@ -3504,14 +3514,14 @@ export class CompanyController {
 			reviewId,
 			{ outcome: answer === "deny" ? "declined" : "approved", answer: { answer } },
 			async () => {
-				const selected = sessionPayer(this.conversation(sessionId).get());
-				return this.#api
-					.answerActionReview(reviewId, crypto.randomUUID(), answer, ruleText, selected && payerChoice(selected))
-					.catch((error: unknown) => {
-						if (error instanceof CloudRpcError && error.missing)
-							throw new Error(t("Approvals are not available here yet. Reply in a message instead."));
-						throw error;
-					});
+				const selected = cardPayer(this.conversation(sessionId).get());
+				return this.#payCard(sessionId, selected && payerChoice(selected), (payer) =>
+					this.#api.answerActionReview(reviewId, crypto.randomUUID(), answer, ruleText, payer),
+				).catch((error: unknown) => {
+					if (error instanceof CloudRpcError && error.missing)
+						throw new Error(t("Approvals are not available here yet. Reply in a message instead."));
+					throw error;
+				});
 			},
 			{ reloadOnError: true },
 		);
@@ -3551,10 +3561,25 @@ export class CompanyController {
 		return proposals.length === page.proposals.length ? page : { ...page, proposals };
 	}
 
-	#answerPayer(sessionId: string): PayerChoice {
-		const payer = sessionPayer(this.conversation(sessionId).get());
+	#cardPayer(sessionId: string): PayerChoice {
+		const payer = cardPayer(this.conversation(sessionId).get());
 		if (!payer) throw new Error(t("Select an active model account, then try again."));
 		return payerChoice(payer);
+	}
+
+	async #payCard<P extends PayerChoice | undefined, T>(
+		sessionId: string,
+		payer: P,
+		send: (payer: P) => Promise<T>,
+	): Promise<T> {
+		const cardDecides = payer === CLAUDE_PAYER && this.conversation(sessionId).get().claude?.runs !== true;
+		try {
+			return await send(payer);
+		} catch (error) {
+			if (cardDecides && error instanceof CloudRpcError && error.code === "42501" && needsModelAccount(error))
+				throw new CardLoginNeeded();
+			throw error;
+		}
 	}
 
 	#claudeCannotPay(sessionId: string): boolean {
@@ -3565,7 +3590,7 @@ export class CompanyController {
 	#assertAnswerPayer(sessionId: string): void {
 		if (this.#claudeCannotPay(sessionId))
 			throw new CloudRpcError("qorpera_answer_interaction", { code: "QRC04", message: claudeRefusal() }, 409);
-		this.#answerPayer(sessionId);
+		this.#cardPayer(sessionId);
 	}
 
 	secretSavedForCompany(request: InteractionRequest): boolean {

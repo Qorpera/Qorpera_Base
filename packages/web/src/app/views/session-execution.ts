@@ -768,6 +768,17 @@ export class SessionExecutionView {
 				: undefined
 			: (handedOff?.connectionId ??
 				(kept ? (keeps && sendable.includes(kept.connectionId) ? kept.connectionId : undefined) : available[0]));
+		if (
+			!next &&
+			this.#serverSelection &&
+			conversation.claude?.state === "ready" &&
+			this.#observed.connections.some(
+				(connection) => connection.connectionId === kept?.connectionId && refusedSignIn(connection),
+			)
+		) {
+			this.#company.setExecutionSponsor(this.#sessionId, this.#observed);
+			return;
+		}
 		if (!next || (next === kept?.connectionId && !handedOff && this.#accountCanSend())) return;
 		try {
 			this.#company.setExecutionSponsor(this.#sessionId, this.#observed, next);

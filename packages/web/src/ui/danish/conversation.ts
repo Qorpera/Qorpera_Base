@@ -554,6 +554,8 @@ export const CONVERSATION: Record<string, string> = {
 		"Claude godtager ikke længere loginnet for {email}. Log ind igen under Indstillinger → AI-abonnementer, eller vælg en anden model til denne samtale.",
 	"Claude no longer accepts your sign-in. Sign in again in Settings → AI subscriptions, or choose another model for this conversation.":
 		"Claude godtager ikke længere dit login. Log ind igen under Indstillinger → AI-abonnementer, eller vælg en anden model til denne samtale.",
+	"To answer here you need a ChatGPT login, or Claude chosen for this conversation. Add a login in Settings → AI subscriptions, or choose Claude as the model.":
+		"For at svare her skal du have et ChatGPT-login, eller Claude skal være valgt til samtalen. Tilføj et login under Indstillinger → AI-abonnementer, eller vælg Claude som model.",
 	"Claude is out of usage": "Claude-forbruget er brugt op",
 	"Claude is out of usage until {time}": "Claude-forbruget er brugt op indtil {time}",
 	"{account} is used up. Keep going with {other}": "{account} er brugt op. Fortsæt med {other}",

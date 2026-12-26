@@ -111,6 +111,7 @@ interface Shared {
 	readonly decided: Decided[];
 	readonly holds: Map<string, HeldTimer>;
 	readonly errors: Map<string, string>;
+	readonly typed: Map<string, string>;
 	readonly docks: Set<() => void>;
 }
 
@@ -154,6 +155,7 @@ export class DecisionDock {
 	readonly #decided: Decided[];
 	readonly #holds: Map<string, HeldTimer>;
 	readonly #errors: Map<string, string>;
+	readonly #typed: Map<string, string>;
 	readonly #docks: Set<() => void>;
 	readonly #redraw = () => this.#draw();
 	readonly #listeners = new Set<() => void>();
@@ -192,12 +194,13 @@ export class DecisionDock {
 		this.#host = host;
 		let shared = SHARED.get(host.questions);
 		if (!shared) {
-			shared = { decided: [], holds: new Map(), errors: new Map(), docks: new Set() };
+			shared = { decided: [], holds: new Map(), errors: new Map(), typed: new Map(), docks: new Set() };
 			SHARED.set(host.questions, shared);
 		}
 		this.#decided = shared.decided;
 		this.#holds = shared.holds;
 		this.#errors = shared.errors;
+		this.#typed = shared.typed;
 		this.#docks = shared.docks;
 		this.#docks.add(this.#redraw);
 		this.el = h("aside", { class: "decision-dock", "aria-label": t("Decisions for you"), hidden: true });
@@ -702,6 +705,8 @@ export class DecisionDock {
 								...(this.#host.image ? { image: this.#host.image } : {}),
 								...(this.#host.app ? { app: this.#host.app } : {}),
 								...(address ? { mailAddress: this.#mailAddress(current, stageAbort.signal) } : {}),
+								typed: this.#typed.get(id),
+								onTyped: (text) => this.#typed.set(id, text),
 								answer: async (outcome, value) =>
 									this.#hold({ decision: current, outcome, value, at: Date.now(), state: "held" }),
 							},
@@ -964,6 +969,7 @@ export class DecisionDock {
 						state: "sent",
 					});
 				}
+				this.#typed.delete(id);
 				this.#host.questions.forget(id);
 				void this.#host.questions.refresh();
 				if (this.#current === id) this.#current = undefined;
@@ -1178,6 +1184,7 @@ export class DecisionDock {
 			return;
 		}
 		entry.state = "sent";
+		this.#typed.delete(id);
 		this.#host.questions.forget(id);
 		void this.#host.questions.refresh();
 		this.#everyDock();

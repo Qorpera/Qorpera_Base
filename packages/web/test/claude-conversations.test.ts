@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { webcrypto } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CompanyController } from "../src/app/company.ts";
 import { OpenQuestions } from "../src/app/open-questions.ts";
@@ -6,6 +7,7 @@ import { createConversationStarter } from "../src/app/start-conversation.ts";
 import { tellAgent } from "../src/app/tell-agent.ts";
 import { ConversationView } from "../src/app/views/conversation.ts";
 import { CloudRpcError, claudeRefusal, translateCloudErrors } from "../src/cloud/client.ts";
+import type { InteractionRequest } from "../src/cloud/interactions.ts";
 import type { WebClaudeLogin, WebNativeSubscription } from "../src/cloud/native-subscription.ts";
 import { asOpenCards } from "../src/cloud/open-decisions.ts";
 import { parseRunRecovery, parseStaffExecutionActivity } from "../src/cloud/parse.ts";
@@ -385,6 +387,180 @@ describe("the cloud's refusal of Claude", () => {
 	});
 });
 
+describe("a card in a thread where GPT answers, for a member with only a ready Claude login", () => {
+	const GPT: SessionClaude = { runs: false, state: "ready", email: "me@example.com" };
+	const NEEDED =
+		"To answer here you need a ChatGPT login, or Claude chosen for this conversation. Add a login in Settings → AI subscriptions, or choose Claude as the model.";
+	const noLogin = (rpc = "qorpera_answer_interaction") =>
+		new CloudRpcError(rpc, { code: "42501", message: "Room sponsor is unavailable" }, 403);
+	const show = (f: Opened, request: InteractionRequest) =>
+		f.conversation.set({
+			projection: {
+				...f.conversation.get().projection,
+				items: [
+					{ kind: "interaction", id: id(60), sequence: 1, actorUserId: userA.id, createdAt: timestamp, request },
+				],
+			},
+		});
+
+	it("leaves it to the cloud whether Claude pays for the answer and the approval, but still takes no new message", async () => {
+		const f = await open({ claude: GPT });
+		const answer = vi.spyOn(f.api, "answerInteraction").mockResolvedValue({ inputId: id(121), position: 1 });
+		await f.company.answerInteraction(session.sessionId, id(60), "answered", { values: ["A"] });
+		expect(answer.mock.calls[0]![5]).toBe(CLAUDE_PAYER);
+		const review = vi.spyOn(f.api, "answerActionReview").mockRejectedValue(new Error("stop"));
+		await expect(f.company.answerActionReview(session.sessionId, id(61), "allow_once")).rejects.toThrow();
+		expect(review.mock.calls[0]![4]).toBe(CLAUDE_PAYER);
+		expect(await f.company.sendPrompt(session.sessionId, "Hello")).toBe(false);
+		expect(f.write).not.toHaveBeenCalled();
+		expect(f.conversation.get().sendError).toBe("Select an active model account before sending.");
+	});
+
+	it("asks for a login or for Claude in the thread when the cloud refuses, and marks nothing for sending again", async () => {
+		const f = await open({ claude: GPT });
+		vi.spyOn(f.api, "answerInteraction").mockRejectedValue(noLogin());
+		await expect(f.company.answerInteraction(session.sessionId, id(60), "answered")).rejects.toThrow(NEEDED);
+		expect(f.conversation.get().interactionError).toBe(NEEDED);
+		vi.spyOn(f.api, "answerActionReview").mockRejectedValue(noLogin("qorpera_answer_action_review"));
+		await expect(f.company.answerActionReview(session.sessionId, id(61), "deny")).rejects.toThrow(NEEDED);
+		expect(f.conversation.get().interactionAnswers).toBeUndefined();
+		expect(f.conversation.get().retrySend).toBeUndefined();
+	});
+
+	it("keeps the cloud's other refusals as they were", async () => {
+		const f = await open({ claude: GPT });
+		vi.spyOn(f.api, "answerInteraction").mockRejectedValue(
+			new CloudRpcError(
+				"qorpera_answer_interaction",
+				{ code: "42501", message: "Only a member of this thread can wake its agent" },
+				403,
+			),
+		);
+		await expect(f.company.answerInteraction(session.sessionId, id(60), "answered")).rejects.toThrow();
+		expect(f.conversation.get().interactionError).toContain("only members of the agent's thread can do that");
+	});
+
+	it.each([
+		["used up", { usedUp: true }],
+		["ready", {}],
+	])("answers on a ChatGPT login that is %s", async (_name, login) => {
+		const f = await open({ claude: GPT, connections: chatgpt(login) });
+		const answer = vi.spyOn(f.api, "answerInteraction").mockResolvedValue({ inputId: id(121), position: 1 });
+		await f.company.answerInteraction(session.sessionId, id(60), "answered");
+		expect(answer.mock.calls[0]![5]).toMatchObject({ sponsorBindingId: id(100) });
+	});
+
+	it("lets go of a ChatGPT login whose sign-in is refused", async () => {
+		const login = chatgpt();
+		const f = await open({ claude: GPT, connections: login });
+		expect(f.conversation.get().executionSponsor).toBeDefined();
+		vi.mocked(f.native.listConnections).mockResolvedValue(chatgpt({ refused: true }) as never);
+		await look();
+		expect(f.conversation.get().executionSponsor).toBeUndefined();
+		const answer = vi.spyOn(f.api, "answerInteraction").mockResolvedValue({ inputId: id(121), position: 1 });
+		await f.company.answerInteraction(session.sessionId, id(60), "answered");
+		expect(answer.mock.calls[0]![5]).toBe(CLAUDE_PAYER);
+	});
+
+	it.each(["used_up", "sign_in", "none"] as const)("asks for a login as before when Claude is %s", async (state) => {
+		const f = await open({ claude: { runs: false, state } });
+		const answer = vi.spyOn(f.api, "answerInteraction");
+		await expect(f.company.answerInteraction(session.sessionId, id(60), "answered")).rejects.toThrow(
+			"Select an active model account, then try again.",
+		);
+		expect(answer).not.toHaveBeenCalled();
+	});
+
+	it("keeps the typed answer in the card through a refusal, and lets it go once it is taken", async () => {
+		const f = await open({ claude: GPT });
+		const answer = vi.spyOn(f.api, "answerInteraction").mockRejectedValueOnce(noLogin());
+		show(f, { surface: "question", title: "Which?", payload: { options: [{ label: "A" }], allowCustom: true } });
+		await settle();
+		const field = () => f.view.el.querySelector<HTMLInputElement>(".interaction-card .interaction-field");
+		field()!.value = "My own words";
+		field()!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", cancelable: true }));
+		await settle();
+		expect(answer.mock.calls[0]!.slice(3, 6)).toEqual(["answered", { values: ["My own words"] }, CLAUDE_PAYER]);
+		expect(field()!.value).toBe("My own words");
+		expect(f.view.el.textContent).toContain(NEEDED);
+		answer.mockResolvedValueOnce({ inputId: id(121), position: 1 });
+		field()!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", cancelable: true }));
+		await settle();
+		expect(answer).toHaveBeenCalledTimes(2);
+		expect(field()).toBeNull();
+	});
+
+	it("keeps a pasted secret in its field when the answer is refused after the secret was saved", async () => {
+		const f = await open({ claude: GPT });
+		vi.spyOn(f.api, "listSecretConnections").mockResolvedValue([]);
+		vi.spyOn(f.api, "beginSecretCapture").mockResolvedValue({} as never);
+		const capture = vi.spyOn(f.api, "captureSecret").mockResolvedValue({ secretId: id(64) } as never);
+		vi.spyOn(f.api, "answerInteraction").mockRejectedValue(noLogin());
+		show(f, { surface: "secret", title: "Key", payload: { name: "KEY", connectorId: "vault", label: "Key" } });
+		await settle();
+		const field = () => f.view.el.querySelector<HTMLInputElement>(".interaction-secret")!;
+		field().value = "made-up-value";
+		field().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", cancelable: true }));
+		await settle();
+		await settle();
+		expect(capture).toHaveBeenCalledOnce();
+		expect(f.conversation.get().interactionError).toBe(NEEDED);
+		expect(field().value).toBe("made-up-value");
+	});
+});
+
+describe("an email that was sent while telling the agent was refused", () => {
+	it.each([
+		["Claude cannot pay", READY, refused("qorpera_answer_interaction"), REFUSAL],
+		[
+			"no login pays for this card",
+			{ runs: false, state: "ready" } as SessionClaude,
+			new CloudRpcError(
+				"qorpera_answer_interaction",
+				{ code: "42501", message: "Room sponsor is unavailable" },
+				403,
+			),
+			"To answer here you need a ChatGPT login, or Claude chosen for this conversation. Add a login in Settings → AI subscriptions, or choose Claude as the model.",
+		],
+	])("stays sent, says the agent was not told, and sends no email again: %s", async (_name, claude, refusal, said) => {
+		vi.stubGlobal("crypto", webcrypto);
+		cleanups.push(() => vi.unstubAllGlobals());
+		const f = await open({ claude });
+		const content = { to: ["a@example.com"], cc: [], subject: "Hi", body: "Hello" };
+		const state = (status: string, actionId: string) => ({
+			schema: "qorpera.email-draft-state/v1",
+			companyId: profileA.profileId,
+			from: "me@example.com",
+			content,
+			status,
+			actionId,
+			...(status === "sent" ? { messageId: "message", notificationPending: true } : { phase: "pending" }),
+			...(status === "sending" ? { brokerOrigin: "https://broker.example.com" } : {}),
+		});
+		let actionId = "";
+		vi.mocked(f.cloud.rpc).mockImplementation(async (name, args) => {
+			if (name !== "qorpera_prepare_email_draft_action") return state("sent", actionId);
+			expect(args).toMatchObject({ p_sponsor_binding_id: null, p_sponsor_version: null });
+			actionId = String(args?.p_client_action_id);
+			return state("sending", actionId);
+		});
+		const provider = vi.fn(async () => Response.json(state("sent", actionId)));
+		vi.stubGlobal("fetch", provider);
+		const answer = vi.spyOn(f.api, "answerInteraction").mockRejectedValue(refusal);
+		expect(await f.company.actEmailDraft(session.sessionId, id(62), "send", content)).toMatchObject({
+			status: "sent",
+			notificationPending: true,
+		});
+		expect(answer.mock.calls[0]!.slice(1)).toEqual([actionId, id(62), "sent", {}, CLAUDE_PAYER]);
+		expect(f.conversation.get().interactionError).toBe(said);
+		expect(f.conversation.get().retrySend).toBeUndefined();
+		answer.mockResolvedValue({ inputId: id(121), position: 1 });
+		expect(await f.company.loadEmailDraft(session.sessionId, id(62))).toMatchObject({ notificationPending: false });
+		expect(answer.mock.calls[1]![1]).toBe(actionId);
+		expect(provider).toHaveBeenCalledOnce();
+	});
+});
+
 describe("nulls to the cloud for a Claude payer", () => {
 	it("goes with a retry, a card answer and an approval", async () => {
 		const f = fixture();
@@ -483,7 +659,7 @@ describe("notes, questions and new conversations with only a Claude login", () =
 		expect(f.accounts.selectSessionAccount).not.toHaveBeenCalled();
 	});
 
-	it("answers a question from a conversation on Claude, and only votes in one where GPT answers", async () => {
+	it("answers a question wherever Claude is ready, and only votes where it is not", async () => {
 		const f = member();
 		const question = {
 			interactionId: id(60),
@@ -505,7 +681,7 @@ describe("notes, questions and new conversations with only a Claude login", () =
 		expect(answer.mock.calls[0]![5]).toBe(CLAUDE_PAYER);
 
 		const gpt = member();
-		gpt.accounts.sessionClaude.mockResolvedValue({ runs: false, state: "ready" });
+		gpt.accounts.sessionClaude.mockResolvedValue({ runs: false, state: "none" });
 		vi.spyOn(gpt.company, "listCompanyOpenDecisions").mockResolvedValue([
 			{ ...asOpenCards([question])[0]!, votes: [] },
 		]);
@@ -514,6 +690,20 @@ describe("notes, questions and new conversations with only a Claude login", () =
 		await others.refresh();
 		await settle();
 		expect(others.canAnswer(session.sessionId)).toBe(false);
+
+		const ready = member();
+		ready.accounts.sessionClaude.mockResolvedValue({ runs: false, state: "ready" });
+		vi.spyOn(ready.company, "listCompanyOpenDecisions").mockResolvedValue([
+			{ ...asOpenCards([question])[0]!, votes: [] },
+		]);
+		const sent = vi.spyOn(ready.api, "answerInteraction").mockResolvedValue({ inputId: id(121), position: 1 });
+		const third = new OpenQuestions(ready.company, ready.accounts);
+		cleanups.push(() => third.dispose());
+		await third.refresh();
+		await settle();
+		expect(third.canAnswer(session.sessionId)).toBe(true);
+		await third.answer(question, "answered", { values: ["A"] });
+		expect(sent.mock.calls[0]![5]).toBe(CLAUDE_PAYER);
 	});
 
 	function starter(f: ReturnType<typeof member>, conversationDefault = "claude-opus-5-5") {
