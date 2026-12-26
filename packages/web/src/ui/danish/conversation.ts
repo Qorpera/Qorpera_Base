@@ -554,8 +554,14 @@ export const CONVERSATION: Record<string, string> = {
 		"Claude godtager ikke længere loginnet for {email}. Log ind igen under Indstillinger → AI-abonnementer, eller vælg en anden model til denne samtale.",
 	"Claude no longer accepts your sign-in. Sign in again in Settings → AI subscriptions, or choose another model for this conversation.":
 		"Claude godtager ikke længere dit login. Log ind igen under Indstillinger → AI-abonnementer, eller vælg en anden model til denne samtale.",
-	"To answer here you need a ChatGPT login, or Claude chosen for this conversation. Add a login in Settings → AI subscriptions, or choose Claude as the model.":
-		"For at svare her skal du have et ChatGPT-login, eller Claude skal være valgt til samtalen. Tilføj et login under Indstillinger → AI-abonnementer, eller vælg Claude som model.",
+	"This needs a ChatGPT login, or Claude chosen for this conversation. Add a login in Settings → AI subscriptions, or choose Claude as the model.":
+		"Det kræver et ChatGPT-login, eller at Claude er valgt til samtalen. Tilføj et login under Indstillinger → AI-abonnementer, eller vælg Claude som model.",
+	"This came from work on Claude, so it needs a Claude sign-in. Sign in to Claude in Settings → AI subscriptions, or write a message in the conversation instead.":
+		"Det kommer fra arbejde på Claude, så det kræver et Claude-login. Log ind på Claude under Indstillinger → AI-abonnementer, eller skriv en besked i samtalen i stedet.",
+	"This conversation now runs on another model. Try again to go on with it.":
+		"Samtalen kører nu på en anden model. Prøv igen for at fortsætte med den.",
+	"This conversation now runs on another model. Press Send again.":
+		"Samtalen kører nu på en anden model. Tryk på Send igen.",
 	"Claude is out of usage": "Claude-forbruget er brugt op",
 	"Claude is out of usage until {time}": "Claude-forbruget er brugt op indtil {time}",
 	"{account} is used up. Keep going with {other}": "{account} er brugt op. Fortsæt med {other}",
