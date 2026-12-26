@@ -11,6 +11,7 @@ export type MemberNotificationSubject =
 			claude: (typeof CLAUDE_STOPS)[number];
 			title: string;
 			automation: boolean;
+			over?: true;
 	  }
 	| {
 			schema: "qorpera.member-notification.provider-usage-limit/v1";
@@ -188,6 +189,7 @@ function notification(value: unknown, profileId: string): MemberNotification {
 			claude,
 			title: s.title,
 			automation: typeof s.automationId === "string",
+			...(s.over === true ? { over: true as const } : {}),
 		};
 	} else if (kind === "provider_usage_limit" && s.schema === "qorpera.member-notification.provider-usage-limit/v1") {
 		if (typeof s.provider !== "string" || !/^[a-z][a-z0-9_-]{0,63}$/.test(s.provider)) throw invalid();

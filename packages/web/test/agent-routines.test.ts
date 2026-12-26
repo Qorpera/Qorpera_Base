@@ -3892,17 +3892,136 @@ describe("a routine on a Claude login", () => {
 	});
 
 	it("says why Claude can't pay instead of taking ChatGPT, and keeps the draft when it is refused", async () => {
-		const f = page([], login({ available: false, state: "used_up", resetsAt: RESET }));
+		const f = page([], login({ available: false, state: "sign_in" }));
 		await openEditor(f.view, "New routine");
 		expect(runsOn(f.view).querySelector(".routine-account")?.textContent).toBe("Claude · me@example.test");
-		expect(runsOn(f.view).querySelector(".routine-hint")?.textContent).toBe(
-			`Your Claude login is used up until ${fmtTime(RESET)}. Choose another login, or save the routine then.`,
-		);
+		expect(runsOn(f.view).querySelector(".routine-hint")?.textContent).toBe(REFUSED);
 		f.routines.save.mockRejectedValue(refused());
 		write(f.view);
 		click(f.view.el, "Save");
 		await vi.waitFor(() => expect(status(f.view.el)).toBe(REFUSED));
 		expect(field(f.view.el, "Routine name").value).toBe("Weekly close");
+	});
+
+	it("saves a new routine on a used-up login, and says that its runs wait", async () => {
+		for (const [resetsAt, said] of [
+			[RESET, `Your Claude login is used up until ${fmtTime(RESET)}. Runs wait until then.`],
+			[null, "Your Claude login is used up. Runs wait until it resets."],
+		] as const) {
+			const f = page([], login({ available: false, state: "used_up", resetsAt }));
+			await openEditor(f.view, "New routine");
+			expect(runsOn(f.view).querySelector(".routine-hint")?.textContent).toBe(said);
+			write(f.view);
+			click(f.view.el, "Save");
+			await settle();
+			expect(saved(f)).toEqual({ recorded: true, by: "claude" });
+			f.stop.abort();
+			document.body.replaceChildren();
+		}
+	});
+
+	it("resumes and edits on another Claude login that is only used up", async () => {
+		const paused = on({ state: "ended" }, { status: "paused", pauseReason: "needs_model_account" });
+		const other = login({ available: false, state: "used_up", resetsAt: RESET, email: "b@example.test" });
+		const f = page([paused], other);
+		await listed(f.view);
+		f.view.el.querySelector<HTMLElement>(".routine-switch")!.click();
+		await vi.waitFor(() =>
+			expect(f.routines.setEnabled).toHaveBeenCalledWith(paused, "claude", true, expect.any(String)),
+		);
+		f.stop.abort();
+		document.body.replaceChildren();
+
+		const g = page([paused], other);
+		await openEditor(g.view);
+		field(g.view.el, "Routine name").value = "Morning digest";
+		click(g.view.el, "Save");
+		await settle();
+		expect(saved(g)).toEqual({ recorded: undefined, by: "claude" });
+	});
+
+	it("lets a contributor pause and resume a routine on their own Claude login, and no other", async () => {
+		for (const [item, enabled] of [
+			[on(), false],
+			[on({}, { status: "paused", pauseReason: "member" }), true],
+			[on({ state: "ended" }, { status: "paused", pauseReason: "needs_model_account" }), true],
+		] as const) {
+			const f = page([item], login(), [], false);
+			await listed(f.view);
+			const lever = f.view.el.querySelector<HTMLElement>(".routine-switch")!;
+			expect(lever.classList.contains("is-locked")).toBe(false);
+			lever.click();
+			await vi.waitFor(() =>
+				expect(f.routines.setEnabled).toHaveBeenCalledWith(
+					item,
+					enabled ? "claude" : undefined,
+					enabled,
+					expect.any(String),
+				),
+			);
+			f.stop.abort();
+			document.body.replaceChildren();
+		}
+		const theirRoutine: WebRoutine = { ...on(), claude: theirs() };
+		for (const [item, write] of [
+			[routine(), true],
+			[theirRoutine, true],
+			[on(), false],
+		] as const) {
+			const f = mount([item], false, [away], write);
+			await listed(f.view);
+			const lever = f.view.el.querySelector<HTMLElement>(".routine-switch")!;
+			expect(lever.title).toBe("Only owners and admins can pause or resume routines.");
+			lever.click();
+			await settle();
+			expect(f.routines.setEnabled).not.toHaveBeenCalled();
+			f.stop.abort();
+			document.body.replaceChildren();
+		}
+	});
+
+	it("offers the member's Claude login again for a routine that stopped without one", async () => {
+		const f = page([on({}, { status: "paused", pauseReason: "needs_model_account" })], login(), [], false);
+		await listed(f.view);
+		editButton(f.view.el).click();
+		click(f.view.el, "Use another login");
+		await vi.waitFor(() => expect(f.view.el.querySelector(".routine-login select")).not.toBeNull());
+		expect(field<HTMLSelectElement>(f.view.el, "Login").value).toBe("claude");
+	});
+
+	it("tells a member whose only login is Claude what it waits for, never to connect an account", async () => {
+		const teammates: WebRoutine = { ...on(), claude: theirs() };
+		for (const [own, said] of [
+			[
+				login({ available: false, state: "used_up", resetsAt: RESET }),
+				`Your Claude login is used up until ${fmtTime(RESET)}. Try again then.`,
+			],
+			[login({ available: false, state: "used_up" }), "Your Claude login is used up. Try again when it resets."],
+			[login({ available: false, state: "sign_in" }), REFUSED],
+		] as const) {
+			const f = page([teammates], own, []);
+			await listed(f.view);
+			editButton(f.view.el).click();
+			click(f.view.el, "Use my own login");
+			await vi.waitFor(() =>
+				expect(f.view.el.querySelector(".routine-login [role=status]")?.textContent).toBe(said),
+			);
+			f.stop.abort();
+			document.body.replaceChildren();
+
+			const g = page([routine({ status: "paused" })], own, []);
+			await listed(g.view);
+			g.view.el.querySelector<HTMLElement>(".routine-switch")!.click();
+			await vi.waitFor(() => expect(g.view.el.querySelector(".surface-status")?.textContent).toBe(said));
+			g.stop.abort();
+			document.body.replaceChildren();
+
+			const h = page([routine()], own, []);
+			await openEditor(h.view);
+			expect(runsOn(h.view).textContent).toContain(said);
+			h.stop.abort();
+			document.body.replaceChildren();
+		}
 	});
 
 	it("opens a routine on its own login, and moves it only when the member picks another", async () => {
@@ -4102,8 +4221,20 @@ describe("a routine on a Claude login", () => {
 					document.body.replaceChildren();
 				}
 		for (const own of [login(), login({ available: false, state: "used_up", resetsAt: RESET })]) {
-			const f = page([], own);
+			const f = page([], own, []);
 			await openEditor(f.view, "Ny rutine");
+			f.stop.abort();
+			document.body.replaceChildren();
+		}
+		const mine: WebRoutine = { ...on(), claude: theirs() };
+		for (const resetsAt of [RESET, null]) {
+			const f = page([mine], login({ available: false, state: "used_up", resetsAt }), []);
+			await listed(f.view);
+			editButton(f.view.el).click();
+			click(f.view.el, "Brug mit eget login");
+			await vi.waitFor(() =>
+				expect(f.view.el.querySelector(".routine-login [role=status]")?.textContent).toContain("er brugt op"),
+			);
 			f.stop.abort();
 			document.body.replaceChildren();
 		}

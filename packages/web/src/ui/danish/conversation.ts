@@ -538,6 +538,10 @@ export const CONVERSATION: Record<string, string> = {
 	"This conversation's model account can't be used right now. Check it in Settings → AI subscriptions.":
 		"Samtalens modelkonto kan ikke bruges lige nu. Se den under Indstillinger → AI-abonnementer.",
 	"Choose a login to continue.": "Vælg et login for at fortsætte.",
+	"The last run of {title} did not happen, because your Claude login is signed out.":
+		"Den sidste kørsel af {title} blev ikke til noget, fordi dit Claude-login er logget ud.",
+	"The last run of {title} did not happen, because Claude can't run work here right now.":
+		"Den sidste kørsel af {title} blev ikke til noget, fordi Claude ikke kan arbejde her lige nu.",
 	"{title} waits for you to sign in to Claude again.": "{title} venter på, at du logger ind på Claude igen.",
 	"{title} is paused. Claude can't run work here right now.":
 		"{title} er sat på pause. Claude kan ikke arbejde her lige nu.",

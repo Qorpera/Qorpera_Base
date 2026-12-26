@@ -130,8 +130,14 @@ export const AGENTS: Record<string, string> = {
 	"This routine runs on your own account that works while you're away.":
 		"Rutinen kører på din egen konto, der arbejder, mens du er væk.",
 	"It runs on your Claude login, also while you're away.": "Den kører på dit Claude-login, også mens du er væk.",
-	"Your Claude login is used up until {time}. Choose another login, or save the routine then.":
-		"Dit Claude-login er brugt op indtil {time}. Vælg et andet login, eller gem rutinen til den tid.",
+	"Your Claude login is used up until {time}. Runs wait until then.":
+		"Dit Claude-login er brugt op indtil {time}. Kørslerne venter til da.",
+	"Your Claude login is used up. Runs wait until it resets.":
+		"Dit Claude-login er brugt op. Kørslerne venter, til det nulstilles.",
+	"Your Claude login is used up until {time}. Try again then.":
+		"Dit Claude-login er brugt op indtil {time}. Prøv igen til den tid.",
+	"Your Claude login is used up. Try again when it resets.":
+		"Dit Claude-login er brugt op. Prøv igen, når det er nulstillet.",
 	"{name}'s Claude login": "{name}s Claude-login",
 	"The Claude login of someone who has left": "Et Claude-login fra en, der ikke er her længere",
 	"Only {name} can change it or turn it on. You can pause it.":

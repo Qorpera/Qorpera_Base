@@ -67,6 +67,10 @@ function sentence(
 		case "claude-routine-waits": {
 			const { title } = subject;
 			if (subject.claude === "sign_in") return t("{title} waits for you to sign in to Claude again.", { title });
+			if (subject.over)
+				return subject.claude === "off"
+					? t("The last run of {title} did not happen, because Claude can't run work here right now.", { title })
+					: t("The last run of {title} did not happen, because your Claude login is signed out.", { title });
 			if (subject.claude === "off") return t("{title} is paused. Claude can't run work here right now.", { title });
 			return subject.automation
 				? t(
@@ -443,7 +447,10 @@ export class ExecutionNotices {
 			dismiss.dataset.action = "dismiss-notification";
 			if (this.#acking) dismiss.setAttribute("aria-disabled", "true");
 			const signIn =
-				this.#openSubscriptions && item?.subject.schema === "claude-routine-waits" && item.subject.claude !== "off"
+				this.#openSubscriptions &&
+				item?.subject.schema === "claude-routine-waits" &&
+				item.subject.claude !== "off" &&
+				!item.subject.over
 					? button(t("Settings"), () => this.#openSubscriptions?.(), { small: true })
 					: null;
 			if (signIn) signIn.dataset.action = "open-subscriptions";

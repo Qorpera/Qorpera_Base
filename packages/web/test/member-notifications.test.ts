@@ -281,14 +281,14 @@ describe("company notices member read", () => {
 			Response.json([
 				waits({ routineId: id(71), staffAgentId: id(70), claude: "sign_in", private: "hidden" }, 100),
 				waits({ automationId: id(72), routineId: null, claude: "ended" }, 101),
-				waits({ routineId: id(71), automationId: null, claude: "off" }, 102),
+				waits({ routineId: id(71), automationId: null, claude: "off", over: true }, 102),
 				waits({ routineId: id(71), staffAgentId: id(70), claude: null }, 103),
 			]),
 		);
 		expect((await f.client.listNotifications()).map((item) => item.subject)).toEqual([
 			{ schema: "claude-routine-waits", claude: "sign_in", title: "Morning brief", automation: false },
 			{ schema: "claude-routine-waits", claude: "ended", title: "Morning brief", automation: true },
-			{ schema: "claude-routine-waits", claude: "off", title: "Morning brief", automation: false },
+			{ schema: "claude-routine-waits", claude: "off", title: "Morning brief", automation: false, over: true },
 			{
 				schema: "routine-needs-model-account",
 				staffAgentId: id(70),

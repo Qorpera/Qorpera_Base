@@ -44,7 +44,7 @@ import {
 	timeZoneOption,
 } from "../../ui/preferences.ts";
 import type { CompanyController } from "../company.ts";
-import { claudeCannotStart, routineClaudeNote, routineClosedByClaude } from "../surface-claude.ts";
+import { claudeCannotStart, resetTime, routineClaudeNote, routineClosedByClaude } from "../surface-claude.ts";
 import type { WorkspaceActions } from "../workspace-actions.ts";
 import { type HooksClient, HooksView } from "./settings-hooks.ts";
 
@@ -707,6 +707,7 @@ export class AgentRoutines {
 		const known = this.#files.has(id);
 		const claude = this.#claudeOf(routine);
 		const closed = claude && !on ? routineClosedByClaude(claude) : undefined;
+		const may = manage || this.#paysItself(claude);
 		lever.setAttribute("aria-checked", String(on && !ended));
 		lever.title = ended
 			? routine.status === "concluded"
@@ -714,13 +715,13 @@ export class AgentRoutines {
 				: t("This routine has ended")
 			: !known
 				? t("This routine can't be changed from here")
-				: !manage
+				: !may
 					? t("Only owners and admins can pause or resume routines.")
 					: (closed ??
 						(archived && !on ? t("Reactivate the agent first") : on ? t("Pause routine") : t("Resume routine")));
 		if (this.#moving === id) lever.setAttribute("aria-busy", "true");
 		else lever.removeAttribute("aria-busy");
-		const locked = ended || !known || !manage || closed !== undefined || (archived && !on);
+		const locked = ended || !known || !may || closed !== undefined || (archived && !on);
 		lever.classList.toggle("is-locked", locked);
 		if (locked || (this.#held() && this.#moving !== id)) lever.setAttribute("aria-disabled", "true");
 		else lever.removeAttribute("aria-disabled");
@@ -774,6 +775,9 @@ export class AgentRoutines {
 	#mayChoose(): boolean {
 		const access = this.#access;
 		return access ? (access.canWrite ?? access.canManage)() : false;
+	}
+	#paysItself(claude: RoutineClaude | undefined): boolean {
+		return claude?.own === true && this.#mayChoose();
 	}
 	#rowFor(id: string): HTMLElement | undefined {
 		return [...this.el.querySelectorAll<HTMLElement>(".routine-row")].find((item) => item.dataset.routineId === id);
@@ -833,7 +837,8 @@ export class AgentRoutines {
 	}
 	async #claudeStops(claude: RoutineClaude): Promise<string> {
 		const now = await this.#access!.routines.claude();
-		if (now?.available || (claude.state !== "ended" && claude.state !== "off")) return "";
+		if (now?.available || now?.state === "used_up") return "";
+		if (claude.state !== "ended" && claude.state !== "off") return "";
 		return claude.state === "off" ? t("Claude can't run work here right now.") : claudeCannotStart();
 	}
 	async #toggle(routine: WebRoutine): Promise<void> {
@@ -841,7 +846,8 @@ export class AgentRoutines {
 		if (
 			this.#busy ||
 			this.#editing ||
-			!this.#access?.canManage() ||
+			!this.#access ||
+			!(this.#access.canManage() || this.#paysItself(this.#claudeOf(routine))) ||
 			!this.#files.has(routine.routineId) ||
 			routine.status === "expired" ||
 			routine.status === "concluded" ||
@@ -897,8 +903,9 @@ export class AgentRoutines {
 				payer = this.#accounts.find((item) => canPayForRoutine(item, listening));
 				if (!payer) {
 					failed = true;
-					offer = !listening && (await this.#access.routines.claude())?.available === true;
-					if (!offer) failure = this.#noLogin(listening);
+					const own = listening ? null : await this.#access.routines.claude();
+					offer = own?.available === true;
+					if (!offer) failure = this.#noLogin(listening, own);
 				}
 			}
 			if (!failed) await this.#access.routines.setEnabled(routine, payer, enabled, crypto.randomUUID());
@@ -931,11 +938,12 @@ export class AgentRoutines {
 	}
 	/** What to do when none of the member's accounts can pay for a routine (`listening`: one that starts on a file
 	 * change or a webhook). */
-	#noLogin(listening: boolean): string {
+	#noLogin(listening: boolean, claude: MemberRoutineClaude | null): string {
 		return !this.#accounts.length
-			? t(
-					"Connect a model account in Settings first; a routine runs on the account of the member who last saved it.",
-				)
+			? (this.#onlyClaude(claude) ??
+					t(
+						"Connect a model account in Settings first; a routine runs on the account of the member who last saved it.",
+					))
 			: listening
 				? t("A ChatGPT plan can't pay for routines that start on a file change or a webhook.")
 				: t("Turn on “Work while you're away” for this ChatGPT plan in Settings first.");
@@ -957,14 +965,15 @@ export class AgentRoutines {
 		}
 		const accounts = this.#accounts.filter((item) => canPayForRoutine(item, listening));
 		const claude = this.#claudeOf(routine);
-		const already = claude?.own && claude.state === "ok" && claude.email === this.#claude?.email;
+		const stopped = routine.status === "paused" && routine.pauseReason === "needs_model_account";
+		const already = !stopped && claude?.own && claude.state === "ok" && claude.email === this.#claude?.email;
 		const own: RoutineLogin[] = this.#claude?.available && !already ? [CLAUDE_PAYER] : [];
 		const logins = claude ? [...own, ...accounts] : [...accounts, ...own];
 		this.#choosing = {
 			routineId: routine.routineId,
 			logins,
 			chosen: logins[0] ? loginId(logins[0]) : "",
-			note: logins.length ? "" : this.#noLogin(listening),
+			note: logins.length ? "" : this.#noLogin(listening, this.#claude),
 			asked,
 		};
 		this.#navigate();
@@ -1123,14 +1132,21 @@ export class AgentRoutines {
 			const note = routineClaudeNote(onClaude, true);
 			if (note) return note;
 		} else if (!this.#claude?.available) {
-			const resets = this.#claude?.state === "used_up" ? this.#claude.resetsAt : null;
-			return resets && Date.parse(resets) > Date.now()
-				? t("Your Claude login is used up until {time}. Choose another login, or save the routine then.", {
-						time: fmtTime(resets),
-					})
-				: claudeCannotStart();
+			if (this.#claude?.state !== "used_up") return claudeCannotStart();
+			const time = resetTime(this.#claude);
+			return time
+				? t("Your Claude login is used up until {time}. Runs wait until then.", { time })
+				: t("Your Claude login is used up. Runs wait until it resets.");
 		}
 		return t("It runs on your Claude login, also while you're away.");
+	}
+	#onlyClaude(claude: MemberRoutineClaude | null): string | undefined {
+		if (!claude || claude.available || this.#accounts.length) return undefined;
+		if (claude.state !== "used_up") return claudeCannotStart();
+		const time = resetTime(claude);
+		return time
+			? t("Your Claude login is used up until {time}. Try again then.", { time })
+			: t("Your Claude login is used up. Try again when it resets.");
 	}
 	/** Opens the composer on a new routine, or on a routine's file as it is now: the read whose version a save names.
 	 * `notice` stands on its status line, such as why the form opened again. */
@@ -1352,7 +1368,7 @@ export class AgentRoutines {
 			withClaude
 				? t("Choose a login")
 				: !this.#accounts.length
-					? t("Connect a model account in Settings first.")
+					? (this.#onlyClaude(claude) ?? t("Connect a model account in Settings first."))
 					: listening
 						? t("A ChatGPT plan can't pay for routines that start on a file change or a webhook.")
 						: t("Turn on “Work while you're away” for this ChatGPT plan in Settings first.");
@@ -1403,9 +1419,10 @@ export class AgentRoutines {
 								{ class: "routine-hint" },
 								this.#accounts.length
 									? noPayer()
-									: t(
-											"Connect a model account in Settings → AI subscriptions first. A routine runs on a member's own account.",
-										),
+									: (this.#onlyClaude(claude) ??
+											t(
+												"Connect a model account in Settings → AI subscriptions first. A routine runs on a member's own account.",
+											)),
 							),
 						];
 		const intervalFields = h("div", { class: "routine-every" }, t("Every"), every, unit);

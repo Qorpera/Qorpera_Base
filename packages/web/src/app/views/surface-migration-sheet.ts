@@ -617,9 +617,10 @@ const SCHEDULE_PRESETS: readonly string[] = [
 
 export function openScheduleAgentSheet(
 	store: SurfacesStore,
-	existing?: SurfaceAutomationSummary,
+	opened?: SurfaceAutomationSummary,
 	options?: { readonly onDelete?: () => void },
 ): void {
+	const existing = opened && (store.state.automations.find((item) => item.id === opened.id) ?? opened);
 	const editing = Boolean(existing);
 	const titleText = editing ? t("Scheduled agent") : t("New scheduled agent");
 	const dialog = new SurfaceDialog(titleText, "surface-sheet surface-schedule-sheet", () => undefined);
