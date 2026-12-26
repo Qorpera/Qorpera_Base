@@ -52,6 +52,7 @@ select pg_temp.acct_assert(not exists (
 	select table_id::regclass::text from reached
 	except
 	select unnest(array['qorpera_account_presence', 'qorpera_claude_login_links', 'qorpera_claude_logins', 'qorpera_claude_sign_in_members',
+		'qorpera_claude_keys', 'qorpera_claude_key_opens', 'qorpera_claude_key_spend', 'qorpera_claude_key_tickets',
 		-- Which of a member's Claude Code workers runs on their Claude plan now (20260930770000): the member's own lease.
 		'qorpera_claude_member_parallel_caps',
 		'qorpera_claude_worker_leases',
