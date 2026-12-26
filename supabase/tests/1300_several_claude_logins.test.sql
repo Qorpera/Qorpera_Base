@@ -54,9 +54,8 @@ do $$
 declare v_role text;
 begin
 	foreach v_role in array array['anon', 'service_role', 'qorpera_secret_broker'] loop
-		perform pg_temp.base_assert(not has_function_privilege(v_role, 'public.qorpera_use_claude_login(uuid)', 'execute')
-			and not has_function_privilege(v_role, 'public.qorpera_sign_out_claude_login(uuid,uuid)', 'execute')
-			and not has_function_privilege(v_role, 'public.qorpera_sign_out_claude_login(uuid)', 'execute')
+		perform pg_temp.base_assert(not has_function_privilege(v_role, 'public.qorpera_use_claude_login(uuid,boolean)', 'execute')
+			and not has_function_privilege(v_role, 'public.qorpera_sign_out_claude_login(uuid,uuid,boolean,boolean)', 'execute')
 			and not has_function_privilege(v_role,
 				'public.qorpera_begin_claude_login_read(uuid,uuid,uuid,text,boolean,text)', 'execute'),
 			v_role || ' moves, signs out or reads a member''s Claude login');
@@ -69,9 +68,8 @@ begin
 			and not has_function_privilege(v_role, 'public.qorpera_claude_login_in_use_held()', 'execute'),
 			v_role || ' calls the inner Claude login functions');
 	end loop;
-	perform pg_temp.base_assert(has_function_privilege('authenticated', 'public.qorpera_use_claude_login(uuid)', 'execute')
-		and has_function_privilege('authenticated', 'public.qorpera_sign_out_claude_login(uuid,uuid)', 'execute')
-		and has_function_privilege('authenticated', 'public.qorpera_sign_out_claude_login(uuid)', 'execute')
+	perform pg_temp.base_assert(has_function_privilege('authenticated', 'public.qorpera_use_claude_login(uuid,boolean)', 'execute')
+		and has_function_privilege('authenticated', 'public.qorpera_sign_out_claude_login(uuid,uuid,boolean,boolean)', 'execute')
 		and has_function_privilege('authenticated',
 			'public.qorpera_begin_claude_login_read(uuid,uuid,uuid,text,boolean,text)', 'execute')
 		and has_function_privilege('authenticated',
