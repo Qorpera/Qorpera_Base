@@ -379,8 +379,33 @@ export const SURFACES: Record<string, string> = {
 		"Arbejdet på Claude stoppede, før det var færdigt. Svar her for at gå videre.",
 	"The Claude login that pays for this session cannot pay right now. Its owner can sign in to Claude in Settings, then reply here to go on.":
 		"Det Claude-login, der betaler for sessionen, kan ikke betale lige nu. Ejeren kan logge ind på Claude under Indstillinger og så svare her for at gå videre.",
-	"Paused: sign in to Claude again": "På pause: log ind på Claude igen",
-	"Paused: {name} needs to sign in to Claude again": "På pause: {name} skal logge ind på Claude igen",
+	"The next run waits until you sign in to Claude again": "Næste kørsel venter, til du logger ind på Claude igen",
+	"The next run waits until {name} signs in to Claude again":
+		"Næste kørsel venter, til {name} logger ind på Claude igen",
+	"Your Claude login is used up. The next run waits until {time}":
+		"Dit Claude-login er brugt op. Næste kørsel venter indtil {time}",
+	"{name}'s Claude login is used up. The next run waits until {time}":
+		"{name}s Claude-login er brugt op. Næste kørsel venter indtil {time}",
+	"The next run waits until your Claude login resets": "Næste kørsel venter, til dit Claude-login nulstilles",
+	"The next run waits until {name}'s Claude login resets": "Næste kørsel venter, til {name}s Claude-login nulstilles",
+	"Its Claude login is signed out. Once you are signed in to Claude in Settings, it starts by itself at its next time":
+		"Dens Claude-login er logget ud. Når du er logget ind på Claude under Indstillinger, starter den selv næste gang",
+	"Its Claude login is signed out. Once {name} is signed in to Claude in Settings, it starts by itself at its next time":
+		"Dens Claude-login er logget ud. Når {name} er logget ind på Claude under Indstillinger, starter den selv næste gang",
+	"Paused: it ran on the Claude login of someone who has left":
+		"På pause: den kørte på et Claude-login fra en, der ikke er her længere",
+	"This ran on the Claude login of someone who has left. Make a new one to go on.":
+		"Den kørte på et Claude-login fra en, der ikke er her længere. Lav en ny for at gå videre.",
+	"This session ran on the Claude login of someone who has left.":
+		"Sessionen kørte på et Claude-login fra en, der ikke er her længere.",
+	"This session ran on the Claude login of someone who has left. Start your own session to go on.":
+		"Sessionen kørte på et Claude-login fra en, der ikke er her længere. Start din egen session for at gå videre.",
+	"The work stopped before it was done. It ran on the Claude login of someone who has left. Start your own session to go on.":
+		"Arbejdet stoppede, før det var færdigt. Det kørte på et Claude-login fra en, der ikke er her længere. Start din egen session for at gå videre.",
+	"These changes overlap and are paid for by different accounts, so nothing combines them by itself. Combine them yourself to go on.":
+		"Ændringerne overlapper og betales af forskellige konti, så de bliver ikke lagt sammen af sig selv. Læg dem selv sammen for at gå videre.",
+	"The agent was not told about this, because the Claude login that pays for this session cannot pay right now: {text}":
+		"Agenten har ikke fået det at vide, fordi det Claude-login, der betaler for sessionen, ikke kan betale lige nu: {text}",
 	"Paused: Claude can't run work here right now": "På pause: Claude kan ikke arbejde her lige nu",
 	"This runs on {name}'s Claude login. Only {name} can change it or turn it on.":
 		"Den kører på {name}s Claude-login. Kun {name} kan ændre den eller slå den til.",

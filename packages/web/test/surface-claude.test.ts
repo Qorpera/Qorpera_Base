@@ -362,6 +362,67 @@ describe("a session that failed on Claude", () => {
 	});
 });
 
+describe("a session on the Claude login of someone who has left", () => {
+	const gone = { own: false, ownerName: null } as const;
+	const LEFT = "This session ran on the Claude login of someone who has left.";
+
+	it("uses whole sentences, and never says that they can go on", () => {
+		expect(closedByClaude(paid(gone))).toBe(`${LEFT} Start your own session to go on.`);
+		for (const state of SURFACE_CLAUDE_STATES) {
+			expect(claudeLine(paid({ ...gone, state }, { state: "running" }))).toBe(LEFT);
+			expect(claudeLine(paid({ ...gone, state }, { state: "failed" }))).toBe(
+				"The work stopped before it was done. It ran on the Claude login of someone who has left. Start your own session to go on.",
+			);
+		}
+	});
+
+	it("reads as whole sentences in Danish too", () => {
+		setLanguagePreference("da");
+		expect(closedByClaude(paid(gone))).toBe(
+			"Sessionen kørte på et Claude-login fra en, der ikke er her længere. Start din egen session for at gå videre.",
+		);
+		expect(claudeLine(paid(gone, { state: "failed" }))).toBe(
+			"Arbejdet stoppede, før det var færdigt. Det kørte på et Claude-login fra en, der ikke er her længere. Start din egen session for at gå videre.",
+		);
+		expect(untranslated()).toEqual([]);
+	});
+});
+
+describe("the lines the cloud writes into a session on Claude", () => {
+	const REPAIR =
+		"These changes overlap and are paid for by different accounts, so nothing combines them by itself. Combine them yourself to go on.";
+	const NOT_TOLD =
+		"The agent was not told about this, because the Claude login that pays for this session cannot pay right now: ";
+	async function shown(text: string) {
+		const store = await storeOf([
+			paid({}, { state: "ready", messages: [sessionMessage(MESSAGE_IDS[0], "system", text)] }),
+		]);
+		const drawer = new SurfaceSessionDrawer(store, lifetime());
+		store.openDrawer(SURFACE, SESSION);
+		drawer.update(store.state.surfaces[0]!);
+		return drawer.el.querySelector(".surface-system-text")!.textContent;
+	}
+
+	it("shows them in Danish, and keeps the rest of the line as it was written", async () => {
+		setLanguagePreference("da");
+		expect(await shown(REPAIR)).toBe(
+			"Ændringerne overlapper og betales af forskellige konti, så de bliver ikke lagt sammen af sig selv. Læg dem selv sammen for at gå videre.",
+		);
+		const start =
+			"Agenten har ikke fået det at vide, fordi det Claude-login, der betaler for sessionen, ikke kan betale lige nu: ";
+		expect(await shown(`${NOT_TOLD}The build failed in {page}.\nSee line 4.`)).toBe(
+			`${start}The build failed in {page}.\nSee line 4.`,
+		);
+		expect(await shown(`${NOT_TOLD}${REPAIR}`)).toContain("Læg dem selv sammen");
+		expect(await shown("Another line")).toBe("Another line");
+	});
+
+	it("leaves them as written in English", async () => {
+		expect(await shown(REPAIR)).toBe(REPAIR);
+		expect(await shown(`${NOT_TOLD}The build failed.`)).toBe(`${NOT_TOLD}The build failed.`);
+	});
+});
+
 describe("a scheduled agent on a Claude login", () => {
 	const base: SurfaceAutomationSummary = {
 		id: id(10),
@@ -390,14 +451,68 @@ describe("a scheduled agent on a Claude login", () => {
 			joinedAt: "2026-11-23T08:00:00.000Z",
 		},
 	];
+	const running = (more: Partial<SurfaceClaude>) => ({ ...on(more), enabled: true });
 	const note = (automation: SurfaceAutomationSummary) =>
 		automationOwnerView(automation, id(2), "contributor", members).note;
 
-	it("says why it is paused, and keeps today's words without Claude", () => {
-		expect(note(on({ state: "sign_in" }))).toBe("Paused: sign in to Claude again");
-		expect(note(on({ own: false, state: "ended" }))).toBe("Paused: Sofie needs to sign in to Claude again");
-		expect(note(on({ state: "off" }))).toBe("Paused: Claude can't run work here right now");
+	it("says that the next run waits, never that it is paused, while the login only waits", () => {
+		const time = fmtTime(RESET);
+		expect(note(running({ state: "sign_in" }))).toBe("The next run waits until you sign in to Claude again");
+		expect(note(running({ own: false, state: "sign_in" }))).toBe(
+			"The next run waits until Sofie signs in to Claude again",
+		);
+		expect(note(running({ state: "used_up", resetsAt: RESET }))).toBe(
+			`Your Claude login is used up. The next run waits until ${time}`,
+		);
+		expect(note(running({ own: false, state: "used_up", resetsAt: RESET }))).toBe(
+			`Sofie's Claude login is used up. The next run waits until ${time}`,
+		);
+		expect(note(running({ state: "used_up" }))).toBe("The next run waits until your Claude login resets");
+		expect(note(running({ own: false, state: "used_up" }))).toBe(
+			"The next run waits until Sofie's Claude login resets",
+		);
+	});
+
+	it("says how it starts again after a sign-out, and who has to sign in", () => {
+		expect(note(running({ state: "ended" }))).toBe(
+			"Its Claude login is signed out. Once you are signed in to Claude in Settings, it starts by itself at its next time",
+		);
+		expect(note(running({ own: false, state: "ended" }))).toBe(
+			"Its Claude login is signed out. Once Sofie is signed in to Claude in Settings, it starts by itself at its next time",
+		);
+		expect(note(running({ state: "off" }))).toBe("Paused: Claude can't run work here right now");
+	});
+
+	it("has Danish for every state, for the owner, a teammate and someone who has left", () => {
+		setLanguagePreference("da");
+		for (const own of [true, false])
+			for (const ownerName of ["Sofie", null])
+				for (const state of SURFACE_CLAUDE_STATES)
+					for (const resetsAt of [RESET, null]) {
+						const said = note(running({ own, ownerName, state, resetsAt })) ?? "";
+						expect(said).not.toMatch(/ChatGPT|undefined|null|\{/);
+						if (state === "sign_in" || state === "used_up")
+							expect(said.startsWith("På pause")).toBe(!own && ownerName === null);
+					}
+		expect(untranslated()).toEqual([]);
+	});
+
+	it("blames no login for one that is fine or switched off, and keeps today's words without Claude", () => {
+		expect(note(running({ state: "ok" }))).toBeUndefined();
+		expect(note(on({ state: "ended" }))).toBeUndefined();
 		expect(note(base)).toBe("Paused: no model account pays for it");
+	});
+
+	it("shows the cloud's own words when it refuses for another reason", async () => {
+		const words = "An earlier run still waits. This one was not started.";
+		const store = await storeOf([], {
+			toggleAutomation: vi.fn(async () => {
+				throw new CloudSurfacesError(words, "55000");
+			}),
+		});
+		store.store.set({ automations: [on({})] });
+		expect(await store.toggleAutomation(base.id, true)).toBe(false);
+		expect(store.state.error).toBe(words);
 	});
 
 	function sheet(store: SurfacesStore, existing?: SurfaceAutomationSummary) {

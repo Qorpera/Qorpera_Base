@@ -26,10 +26,11 @@ import {
 import { conversationTimestampLabel } from "../../ui/conversation-timestamps.ts";
 import { h, icon } from "../../ui/dom.ts";
 import { phrase, t } from "../../ui/preferences.ts";
-import { claudeCannotStart } from "../surface-claude.ts";
+import { claudeCannotStart, claudeLine, waitsForClaude } from "../surface-claude.ts";
 import { isExternallyHostedWebsite } from "../surface-kinds.ts";
 import {
 	hasConflictedChange,
+	isRunningSession,
 	type LayerPublishRun,
 	layerProposals,
 	type SurfaceLayer,
@@ -934,7 +935,9 @@ export class SurfaceSitePanel {
 			? t("Needs a fix")
 			: working
 				? mark.label || session.currentActivity?.trim() || t("Building")
-				: mark.mark === "is-failed" || mark.mark === "is-asking"
+				: mark.mark === "is-failed" ||
+						mark.mark === "is-asking" ||
+						(isRunningSession(session) && waitsForClaude(session))
 					? mark.label
 					: conversationTimestampLabel(new Date(layerTime(layer)));
 		const title = session.title || session.prompt;
@@ -2714,13 +2717,15 @@ export class SurfaceSitePanel {
 		if (domain.status === "tls_active") return 3;
 		if (domain.status === "dns_verified") return 2;
 		const session = this.#cfSessionId ? this.#host.store.session(this.#cfSessionId) : undefined;
-		return session && sessionMark(session).mark === "is-running" ? 0 : 1;
+		return session && isRunningSession(session) ? 0 : 1;
 	}
 
 	#cloudflareRun(loaded: Loaded): HTMLElement {
 		const at = this.#cloudflareAt();
 		const session = this.#cfSessionId ? this.#host.store.session(this.#cfSessionId) : undefined;
 		const failed = session?.state === "failed";
+		const waits = session && at === 0 && isRunningSession(session) && waitsForClaude(session);
+		const doing = waits ? -1 : at;
 		return h(
 			"div",
 			{ class: "surface-site-pending", role: "status" },
@@ -2728,15 +2733,20 @@ export class SurfaceSitePanel {
 			...this.#cloudflareSteps(loaded).map((step) =>
 				h(
 					"div",
-					{ class: `surface-site-step${at > step.at ? " is-done" : at === step.at ? " is-doing" : ""}` },
+					{ class: `surface-site-step${at > step.at ? " is-done" : doing === step.at ? " is-doing" : ""}` },
 					h(
 						"span",
 						{ class: "surface-site-step-mark", "aria-hidden": "true" },
-						at > step.at ? icon("check") : at === step.at ? h("span", { class: "surface-site-spinner" }) : null,
+						at > step.at
+							? icon("check")
+							: doing === step.at
+								? h("span", { class: "surface-site-spinner" })
+								: null,
 					),
 					h("span", null, step.label),
 				),
 			),
+			waits ? h("span", { class: "surface-site-note" }, claudeLine(session)) : null,
 			failed
 				? h(
 						"span",
@@ -2747,7 +2757,7 @@ export class SurfaceSitePanel {
 			h(
 				"div",
 				{ class: "surface-site-actions" },
-				failed || at >= 1
+				failed || waits || at >= 1
 					? h(
 							"button",
 							{
