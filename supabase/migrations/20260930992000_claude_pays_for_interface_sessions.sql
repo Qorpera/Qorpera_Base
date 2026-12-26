@@ -419,6 +419,8 @@ select pg_temp.cis_replace('public.qorpera_surface_expire_coding_sessions(timest
 begin
 $old$, $new$	v_expired boolean;
 begin
+	-- WHY: it holds coding-session and repair rows, and the rest of this pass waits for workers, which every other path
+	-- locks before those. So the pass ends here; the next one, seconds later, does the rest.
 	if public.qorpera_surface_claude_turns_wait(p_now, p_cap) then return; end if;
 $new$);
 
@@ -589,7 +591,8 @@ $new$);
 select pg_temp.cis_replace('public.qorpera_surface_emit_cofounder_escalation(uuid,text,text,jsonb)'::regprocedure,
 	$old$(%)', v_esc.id, sqlerrm, sqlstate;
 $old$, $new$(%)', v_esc.id, sqlerrm, sqlstate;
-		if v_session.claude_binding_id is not null and p_reason <> 'verification_requested' then
+		if v_session.claude_binding_id is not null and p_reason <> 'verification_requested'
+			and public.qorpera_claude_binding_state(v_session.profile_id, v_session.claude_binding_id) ->> 'state' in ('ended', 'off') then
 			insert into public.qorpera_surface_session_messages(profile_id, session_id, author_kind, body)
 			values (v_session.profile_id, v_session.id, 'system', left('The agent was not told about this, because the Claude login '
 				|| 'that pays for this session cannot pay right now: ' || v_text, 4000));
@@ -597,7 +600,11 @@ $old$, $new$(%)', v_esc.id, sqlerrm, sqlstate;
 $new$);
 
 select pg_temp.cis_replace('public.qorpera_reply_surface_session(uuid,text,boolean,uuid,text)'::regprocedure, sides.old, sides.new)
-from (values ($old$'interrupt');
+from (values ($old$			pending_steer = true,
+$old$, $new$			pending_steer = true,
+			lease_expires_at = case when state = 'queued' and claude_binding_id is not null then null else lease_expires_at end,
+$new$),
+	($old$'interrupt');
 begin$old$, $new$'interrupt');
 	v_claude uuid;
 begin$new$),
@@ -623,7 +630,11 @@ $new$),
 
 select pg_temp.cis_replace('public.qorpera_native_surface_steer_session(uuid,uuid,text,text,uuid,text,uuid)'::regprocedure,
 	sides.old, sides.new)
-from (values ($old$	v_job_id uuid;
+from (values ($old$			pending_steer = true,
+$old$, $new$			pending_steer = true,
+			lease_expires_at = case when state = 'queued' and claude_binding_id is not null then null else lease_expires_at end,
+$new$),
+	($old$	v_job_id uuid;
 begin
 	perform public.qorpera_refuse_claude_interface_work(p_profile_id, p_run_id, true);
 $old$, $new$	v_job_id uuid;
@@ -689,6 +700,21 @@ returns public.qorpera_surface_sessions language sql volatile security definer s
 	for update of session skip locked
 $$;
 
+create function public.qorpera_surface_member_can_pay(p_surface public.qorpera_surfaces, p_user_id uuid)
+returns boolean language plpgsql volatile security definer set search_path = '' as $$
+begin
+	if p_surface.source_kind = 'code_repo'
+		or (p_surface.source_kind in ('folder', 'native_ops') and public.qorpera_surface_studio_ops_coding_ready()) then
+		return coalesce(public.qorpera_surface_resolve_coding_sponsor(p_surface.profile_id,
+			(select cofounder.environment_id from public.qorpera_company_cofounders as cofounder
+				where cofounder.profile_id = p_surface.profile_id limit 1), p_user_id, true) ->> 'status' = 'ok', false);
+	end if;
+	return nullif(public.qorpera_surface_resolve_sponsor(p_surface.profile_id, p_user_id) ->> 'sponsorBindingId', '') is not null;
+exception when others then
+	raise warning 'qorpera_surface_member_can_pay: % (%)', sqlerrm, sqlstate;
+	return false;
+end $$;
+
 create function public.qorpera_surface_note_unpaid_repair(p_change_ids uuid[])
 returns void language plpgsql security definer set search_path = '' as $$
 declare v_session record;
@@ -749,7 +775,7 @@ begin$old$, $new$	v_sup record;
 	v_claude uuid;
 	v_claude_model text;
 	v_claude_effort text;
-	v_in_person boolean := coalesce(p_in_person, true);
+	v_in_person boolean := coalesce(p_in_person, true) and p_requester_user_id is not null;
 	v_follows public.qorpera_surface_sessions%rowtype;
 	v_held public.qorpera_surface_sessions%rowtype;
 begin$new$),
@@ -759,9 +785,8 @@ $old$, $new$	if v_existing.status in ('queued', 'running') and v_in_person and e
 		v_held := public.qorpera_surface_repair_held_up(v_existing.session_id, p_requester_user_id);
 		if v_held.id is not null then
 			v_claude := public.qorpera_surface_repair_payer(v_surface.profile_id, v_ordered_ids, p_requester_user_id, true);
-			if v_claude is not null and public.qorpera_claude_binding_state(v_surface.profile_id, v_claude) ->> 'state' <> 'ok'
-				and public.qorpera_claude_binding_state(v_surface.profile_id, v_held.claude_binding_id) ->> 'state'
-					not in ('ended', 'off') then
+			if not (case when v_claude is null then public.qorpera_surface_member_can_pay(v_surface, p_requester_user_id)
+				else public.qorpera_claude_binding_state(v_surface.profile_id, v_claude) ->> 'state' = 'ok' end) then
 				v_held := null;
 			else
 				v_auto_approve := v_auto_approve or v_existing.auto_approve_after;
@@ -781,6 +806,7 @@ $new$),
 	end if;
 $old$, $new$		) into v_requester;
 	end if;
+	v_in_person := v_in_person and v_explicit_member;
 	if not v_in_person then
 		select session.* into v_follows from public.qorpera_surface_sessions as session
 		where session.id = coalesce(p_follows_session_id, (select repair.session_id from public.qorpera_surface_reconciliations as repair
@@ -808,7 +834,6 @@ $old$, $new$		) into v_requester;
 		v_claude := null;
 		v_in_person := v_explicit_member and v_requester is not distinct from v_follows.created_by_user_id;
 	else
-		v_in_person := v_in_person and v_explicit_member;
 		v_claude := public.qorpera_surface_repair_payer(v_surface.profile_id, v_ordered_ids,
 			case when v_explicit_member then v_requester end, v_in_person);
 		if v_claude is not null then
@@ -1358,6 +1383,7 @@ begin
 		'public.qorpera_surface_note_unpaid_repair(uuid[])',
 		'public.qorpera_surface_hold_unpaid_repair(uuid,uuid[],text[])',
 		'public.qorpera_surface_repair_held_up(uuid,uuid)',
+		'public.qorpera_surface_member_can_pay(public.qorpera_surfaces,uuid)',
 		'public.qorpera_claude_turn_refused_until(public.qorpera_runtime_workers)',
 		'public.qorpera_interface_mission_takes_payer(uuid,uuid,jsonb)',
 		'public.qorpera_surface_automation_claude_binding(public.qorpera_surface_automations)',

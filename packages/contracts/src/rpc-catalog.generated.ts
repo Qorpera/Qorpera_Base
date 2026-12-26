@@ -11,8 +11,8 @@ export interface RpcCatalogEntry {
 export const RPC_CATALOG_META = {
 	migrationCount: 1010,
 	lastMigration: "20260930992000_claude_pays_for_interface_sessions.sql",
-	migrationsSha256: "a56d697ee3f1cae6f6c8520c2501ba5d47623b56fbcd233b6430e8946b327198",
-	rpcCount: 3244,
+	migrationsSha256: "5a1bb3bd5c7e65f8abc3fdd20e6ef12c7871f61ba993fdc65d7d28f7744621cb",
+	rpcCount: 3245,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -3056,6 +3056,7 @@ export const RPC_CATALOG = {
 	qorpera_surface_load_folder_snapshot: { overloads: [{ r: ["p_profile_id","p_surface_id"], o: ["p_change_id","p_snapshot_id"] }], roles: ["service_role"] },
 	qorpera_surface_lock_coding_workers_for_sessions: { overloads: [{ r: ["p_session_ids"], o: [] }], roles: [] },
 	qorpera_surface_machine_placement_hint: { overloads: [{ r: ["p_profile_id"], o: ["p_target_density"] }], roles: [] },
+	qorpera_surface_member_can_pay: { overloads: [{ r: ["p_surface","p_user_id"], o: [] }], roles: [] },
 	qorpera_surface_member_may_publish: { overloads: [{ r: ["p_profile_id","p_user_id"], o: [] }], roles: [] },
 	qorpera_surface_merge_folder_patch_ops: { overloads: [{ r: ["p_folder_root","p_existing_ops","p_new_ops"], o: ["p_existing_base_files"] }], roles: [] },
 	qorpera_surface_migration_checklist: { overloads: [{ r: ["p_company_id"], o: [] }], roles: ["authenticated","service_role"] },

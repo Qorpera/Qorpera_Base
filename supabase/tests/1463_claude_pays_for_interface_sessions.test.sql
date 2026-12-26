@@ -574,6 +574,18 @@ begin
 	perform pg_temp.base_assert(v_read ->> 'state' = p_state and (v_read -> 'resetsAt' <> 'null'::jsonb) = (p_state = 'used_up')
 		and (v_read ->> 'own')::boolean, p_step || ': and says why: ' || v_read::text);
 end $$;
+create function pg_temp.cis_conflict(p_changes uuid[], p_user uuid) returns public.qorpera_surface_previews language plpgsql as $$
+declare v_preview uuid; v_job jsonb; v_row public.qorpera_surface_previews;
+begin
+	v_preview := (pg_temp.cis_member(p_user, format('select public.qorpera_set_preview_selection(%L, %L::uuid[], null, ''{}''::uuid[], ''/'')',
+		pg_temp.cis('shop'), p_changes)) #>> '{primary,previewId}')::uuid;
+	select item into strict v_job from jsonb_array_elements(pg_temp.cis_claim('code_repo') -> 'previews') as item
+	where item ->> 'previewId' = v_preview::text;
+	perform pg_temp.cis_service(format('select public.qorpera_surface_complete_preview(%L, ''conflicted'', null, null, %L, null, %L)',
+		v_preview, jsonb_build_object('paths', '["src/a.ts"]'::jsonb, 'changeIds', to_jsonb(p_changes)), v_job ->> 'leaseToken'));
+	select * into v_row from public.qorpera_surface_previews where id = v_preview;
+	return v_row;
+end $$;
 savepoint cis_people;
 do $$
 declare v_dana constant uuid := pg_temp.cis_dana(); v_owner uuid := pg_temp.clp_owner(); v_session uuid; v jsonb; v_text text; v_model text;
@@ -849,6 +861,21 @@ begin
 	exception when raise_exception then if sqlerrm <> 'cis-undo' then raise; end if;
 	end;
 
+	begin
+		create function pg_temp.cis_no_wake() returns trigger language plpgsql as $f$ begin raise exception 'no room'; end $f$;
+		create trigger cis_no_wake before insert on public.qorpera_wake_occurrences for each row
+			when (new.source_kind = 'surface-escalation') execute function pg_temp.cis_no_wake();
+		v_session := pg_temp.cis_start(v_dana, 'Asks');
+		v := pg_temp.cis_enqueue(v_session);
+		perform pg_temp.cis_service(format('select public.qorpera_surface_complete_session_turn(%L, ''needs_input'', ''Which?'', null,
+			null, null, %L)', v_session, v ->> 'leaseToken'));
+		perform pg_temp.base_assert((pg_temp.cis_session(v_session)).state = 'needs_input'
+			and exists (select 1 from public.qorpera_surface_escalations where session_id = v_session and wake_id is null)
+			and not exists (select 1 from public.qorpera_surface_session_messages where session_id = v_session
+				and body like 'The agent was not told%'), '14: a report that fails for another reason does not blame the login');
+		raise exception 'cis-undo';
+	exception when raise_exception then if sqlerrm <> 'cis-undo' then raise; end if;
+	end;
 	v_session := pg_temp.cis_start(v_dana, 'Signed out');
 	v_other := pg_temp.cis_start(v_dana, 'Signed out while waiting');
 	v := pg_temp.cis_enqueue(v_other);
@@ -1216,6 +1243,24 @@ begin
 				'30: a refused sign-in waits a while and spends nothing, round ' || v_round || ': ' || to_jsonb(v_row)::text);
 			v := pg_temp.cis_claim('sessions');
 			perform pg_temp.base_assert((pg_temp.cis_session(v_session)).state = 'queued', '30: so it cannot loop at once');
+			if v_round = 2 then
+				begin
+					perform pg_temp.cis_member(v_dana, format('select public.qorpera_reply_surface_session(%L, ''Go on'', true, null, ''queue'')', v_session));
+					v := pg_temp.cis_claim('sessions');
+					perform pg_temp.base_assert((pg_temp.cis_session(v_session)).state = 'running', '35: but its owner''s reply starts it at once');
+					raise exception 'cis-undo';
+				exception when raise_exception then if sqlerrm <> 'cis-undo' then raise; end if;
+				end;
+				begin
+					v := pg_temp.cis_post(v_dana, pg_temp.cwf_alice(), 'Go on with it');
+					perform pg_temp.cis_host(v, 'qorpera_native_surface_steer_session',
+						jsonb_build_object('p_session_id', v_session, 'p_message', 'Go on', 'p_mode', 'queue'));
+					v := pg_temp.cis_claim('sessions');
+					perform pg_temp.base_assert((pg_temp.cis_session(v_session)).state = 'running', '35: and so does a steer');
+					raise exception 'cis-undo';
+				exception when raise_exception then if sqlerrm <> 'cis-undo' then raise; end if;
+				end;
+			end if;
 			if v_round = 1 then
 				begin
 					update public.qorpera_surface_sessions set lease_expires_at = clock_timestamp() where id = v_session;
@@ -1237,6 +1282,14 @@ begin
 end $$;
 rollback to savepoint cis_people;
 
+create function pg_temp.cis_repair() returns public.qorpera_surface_sessions language sql as $$
+	select session.* from public.qorpera_surface_sessions as session
+	join public.qorpera_surface_reconciliations as repair on repair.session_id = session.id and repair.status = 'queued'
+$$;
+create function pg_temp.cis_rebase(p_change uuid) returns void language sql as $$
+	select pg_temp.cis_service(format('select public.qorpera_surface_update_rebased_changes(%L, %L, null, ''[]'', %L, array[''src/a.ts''])',
+		pg_temp.cis('shop'), (select session_id from public.qorpera_surface_changes where id = p_change), p_change))::text::void
+$$;
 create function pg_temp.cis_look(p_user uuid, p_changes uuid[], p_press boolean) returns public.qorpera_surface_sessions language plpgsql as $$
 declare v jsonb; v_row public.qorpera_surface_sessions;
 begin
@@ -1317,6 +1370,52 @@ begin
 		v_held := pg_temp.cis_look(v_dana, v_mine, false);
 		perform pg_temp.base_assert(v_held.id <> v_new.id and v_held.claude_binding_id is null and v_held.created_by_user_id = v_owner,
 			'32: when the base moves, what a teammate took on ChatGPT stays theirs: ' || to_jsonb(v_held)::text);
+		perform pg_temp.cis_base('b');
+		perform pg_temp.cis_conflict(v_mine, v_dana);
+		v_new := pg_temp.cis_repair();
+		perform pg_temp.base_assert(v_new.id <> v_held.id and v_new.claude_binding_id is null and v_new.created_by_user_id = v_owner,
+			'32: also when a preview meets the conflict: ' || to_jsonb(v_new)::text);
+		raise exception 'cis-undo';
+	exception when raise_exception then if sqlerrm <> 'cis-undo' then raise; end if;
+	end;
+	begin
+		perform pg_temp.cis_rebase(v_mine[1]);
+		v_held := pg_temp.cis_repair();
+		perform pg_temp.base_assert(pg_temp.cis_paid(v_held.claude_binding_id), '32: a rebase that conflicts is repaired on the login');
+		perform pg_temp.cis_refuse(pg_temp.cis('login')::uuid);
+		v := pg_temp.cis_enqueue(v_held.id);
+		begin
+			delete from public.qorpera_member_default_models where user_id = v_owner;
+			set local session_replication_role = replica;
+			update public.qorpera_provider_connections set status = 'disabled' where provider = 'openai';
+			update public.qorpera_claude_logins set in_use = false where owner_user_id = v_owner;
+			set local session_replication_role = origin;
+			perform pg_temp.base_assert(public.qorpera_member_interface_payer(pg_temp.clp_company(), v_owner) is null
+				and (pg_temp.cis_look(v_owner, v_mine[1:1], true)).id = v_held.id
+				and (pg_temp.cis_session(v_held.id)).state = 'reconciling_running', '34: one who has nothing to pay with takes nothing over');
+			perform pg_temp.cis_member(v_dana, format('select to_jsonb(public.qorpera_sign_out_claude_login(%L))', pg_temp.cis('login')));
+			perform pg_temp.base_assert(pg_temp.cis_read(v_dana, v_held.id) ->> 'state' = 'ended'
+				and (pg_temp.cis_look(v_owner, v_mine[1:1], true)).id = v_held.id, '34: not even from a login that ended');
+			raise exception 'cis-undo';
+		exception when raise_exception then if sqlerrm <> 'cis-undo' then raise; end if;
+		end;
+		v_held := pg_temp.cis_look(v_owner, v_mine[1:1], true);
+		perform pg_temp.base_assert(v_held.claude_binding_id is null, '32: which a teammate takes over');
+		perform pg_temp.cis_base('a');
+		perform pg_temp.cis_rebase(v_mine[1]);
+		v_new := pg_temp.cis_repair();
+		perform pg_temp.base_assert(v_new.id <> v_held.id and v_new.claude_binding_id is null and v_new.created_by_user_id = v_owner
+			and (v_new.origin_ref ->> 'inPerson')::boolean, '32: and the next rebase does not take back: ' || to_jsonb(v_new)::text);
+		raise exception 'cis-undo';
+	exception when raise_exception then if sqlerrm <> 'cis-undo' then raise; end if;
+	end;
+	begin
+		v_held := pg_temp.cis_look(v_dana, v_theirs[1:1], true);
+		perform pg_temp.cis_base('a');
+		perform pg_temp.cis_rebase(v_theirs[1]);
+		v_new := pg_temp.cis_repair();
+		perform pg_temp.base_assert(v_new.id <> v_held.id and v_new.claude_binding_id = v_held.claude_binding_id
+			and v_new.created_by_user_id = v_dana, '32: nor does a rebase move a repair pressed on Claude: ' || to_jsonb(v_new)::text);
 		raise exception 'cis-undo';
 	exception when raise_exception then if sqlerrm <> 'cis-undo' then raise; end if;
 	end;
@@ -1328,9 +1427,8 @@ begin
 			if v_text = 'look' then
 				v_new := pg_temp.cis_look(v_owner, v_theirs, false);
 			else
-				perform public.qorpera_surface_enqueue_silent_reconciliation(pg_temp.cis('shop')::uuid, v_theirs, array['src/a.ts'], null, false, false, false);
-				select session.* into strict v_new from public.qorpera_surface_sessions as session
-				join public.qorpera_surface_reconciliations as repair on repair.session_id = session.id and repair.status = 'queued';
+				perform pg_temp.cis_conflict(v_theirs, v_owner);
+				v_new := pg_temp.cis_repair();
 			end if;
 			perform pg_temp.base_assert(v_new.id <> v_held.id and v_new.claude_binding_id = v_held.claude_binding_id
 				and v_new.created_by_user_id = v_dana and (v_new.origin_ref ->> 'inPerson')::boolean
@@ -1389,18 +1487,6 @@ begin
 end $$;
 rollback to savepoint cis_people;
 
-create function pg_temp.cis_conflict(p_changes uuid[], p_user uuid) returns public.qorpera_surface_previews language plpgsql as $$
-declare v_preview uuid; v_job jsonb; v_row public.qorpera_surface_previews;
-begin
-	v_preview := (pg_temp.cis_member(p_user, format('select public.qorpera_set_preview_selection(%L, %L::uuid[], null, ''{}''::uuid[], ''/'')',
-		pg_temp.cis('shop'), p_changes)) #>> '{primary,previewId}')::uuid;
-	select item into strict v_job from jsonb_array_elements(pg_temp.cis_claim('code_repo') -> 'previews') as item
-	where item ->> 'previewId' = v_preview::text;
-	perform pg_temp.cis_service(format('select public.qorpera_surface_complete_preview(%L, ''conflicted'', null, null, %L, null, %L)',
-		v_preview, jsonb_build_object('paths', '["src/a.ts"]'::jsonb, 'changeIds', to_jsonb(p_changes)), v_job ->> 'leaseToken'));
-	select * into v_row from public.qorpera_surface_previews where id = v_preview;
-	return v_row;
-end $$;
 do $$
 declare v_dana constant uuid := pg_temp.cis_dana(); v_owner uuid := pg_temp.clp_owner(); v_mine uuid; v_theirs uuid; v_one uuid;
 	v_two uuid; v_three uuid; v_row public.qorpera_surface_previews; v_repair uuid; v_text text; v jsonb;
@@ -1615,7 +1701,7 @@ begin
 			'qorpera_surface_claude_unavailable', 'qorpera_surface_claude_turns_wait', 'qorpera_surface_repair_payer',
 			'qorpera_surface_note_unpaid_repair', 'qorpera_surface_automation_claude_binding', 'qorpera_surface_automation_waits',
 			'qorpera_surface_hold_unpaid_repair', 'qorpera_interface_mission_takes_payer',
-			'qorpera_surface_repair_held_up', 'qorpera_claude_turn_refused_until',
+			'qorpera_surface_repair_held_up', 'qorpera_claude_turn_refused_until', 'qorpera_surface_member_can_pay',
 			'qorpera_surface_enqueue_silent_reconciliation') loop
 			perform pg_temp.base_assert(not has_function_privilege(v_role, v_function, 'execute'), '19: ' || v_role || ' calls ' || v_function);
 		end loop;
