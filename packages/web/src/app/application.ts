@@ -2766,6 +2766,7 @@ export function mountApplication(
 					render();
 				},
 				() => openSettings("ai-subscriptions"),
+				() => controller.store.get().team?.capabilities.write === true,
 			);
 			notices = createdNotices;
 			executionNotices.append(createdNotices.el);

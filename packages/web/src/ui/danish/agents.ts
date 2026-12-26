@@ -144,9 +144,11 @@ export const AGENTS: Record<string, string> = {
 		"Kun {name} kan ændre den eller slå den til. Du kan sætte den på pause.",
 	"Use my own login": "Brug mit eget login",
 	"Use another login": "Brug et andet login",
-	"Paused: your Claude login is signed out. Once you are signed in to Claude in Settings, turn it on again":
-		"På pause: dit Claude-login er logget ud. Slå den til igen, når du er logget ind på Claude under Indstillinger",
-	"Paused: {name}'s Claude login is signed out": "På pause: {name}s Claude-login er logget ud",
+	"Paused: your Claude login no longer pays for it here. Once you are signed in to Claude in Settings, turn it on again":
+		"På pause: dit Claude-login kan ikke længere betale for den. Slå den til igen, når du er logget ind på Claude under Indstillinger",
+	"Paused: your Claude login no longer pays for it here": "På pause: dit Claude-login kan ikke længere betale for den",
+	"Paused: {name}'s Claude login no longer pays for it here":
+		"På pause: {name}s Claude-login kan ikke længere betale for den",
 	"This ran on the Claude login of someone who has left. Open it to use your own login.":
 		"Den kørte på et Claude-login fra en, der ikke er her længere. Åbn den for at bruge dit eget login.",
 	"The routine could not be saved. Your draft is still here.": "Rutinen kunne ikke gemmes. Din kladde er her stadig.",

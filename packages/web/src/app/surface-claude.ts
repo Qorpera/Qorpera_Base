@@ -159,10 +159,10 @@ export function automationClaudeNote(automation: SurfaceAutomationSummary): stri
 		case "ended":
 			return own
 				? t(
-						"Its Claude login is signed out. Once you are signed in to Claude in Settings, it starts by itself at its next time",
+						"Its Claude login no longer pays for it. Once you are signed in to Claude in Settings, it starts by itself at its next time",
 					)
 				: t(
-						"Its Claude login is signed out. Once {name} is signed in to Claude in Settings, it starts by itself at its next time",
+						"Its Claude login no longer pays for it. Once {name} is signed in to Claude in Settings, it starts by itself at its next time",
 						{ name: ownerName ?? "" },
 					);
 		case "off":
@@ -172,16 +172,17 @@ export function automationClaudeNote(automation: SurfaceAutomationSummary): stri
 	}
 }
 
-export function routineClaudeNote(claude: SurfaceClaude, running: boolean): string | undefined {
+export function routineClaudeNote(claude: SurfaceClaude, running: boolean, canWrite: boolean): string | undefined {
 	const { own, ownerName } = claude;
 	if (!own && ownerName === null) return t("Paused: it ran on the Claude login of someone who has left");
 	switch (claude.state) {
 		case "ended":
-			return own
+			if (!own) return t("Paused: {name}'s Claude login no longer pays for it here", { name: ownerName ?? "" });
+			return canWrite
 				? t(
-						"Paused: your Claude login is signed out. Once you are signed in to Claude in Settings, turn it on again",
+						"Paused: your Claude login no longer pays for it here. Once you are signed in to Claude in Settings, turn it on again",
 					)
-				: t("Paused: {name}'s Claude login is signed out", { name: ownerName ?? "" });
+				: t("Paused: your Claude login no longer pays for it here");
 		case "off":
 			return t("Paused: Claude can't run work here right now");
 		default:

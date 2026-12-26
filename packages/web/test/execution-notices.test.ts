@@ -578,7 +578,7 @@ describe("work that waits for the member's Claude login", () => {
 		subject: { schema: "claude-routine-waits", claude, title: "Morning brief", automation },
 	});
 	afterEach(() => setLanguagePreference("system"));
-	function show(notice: MemberNotification) {
+	function show(notice: MemberNotification, canWrite = true) {
 		const client = {
 			listNotifications: vi.fn(async () => [notice]),
 			acknowledgeNotification: vi.fn(async () => ({ ...notice, acknowledgedAt: timestamp })),
@@ -586,7 +586,7 @@ describe("work that waits for the member's Claude login", () => {
 		const open = vi.fn();
 		const none = undefined;
 		const signal = new AbortController().signal;
-		const view = new ExecutionNotices(client, signal, none, none, none, none, none, open);
+		const view = new ExecutionNotices(client, signal, none, none, none, none, none, open, () => canWrite);
 		document.body.append(view.el);
 		cleanup.push(() => view.dispose());
 		return { client, open, view };
@@ -596,11 +596,11 @@ describe("work that waits for the member's Claude login", () => {
 			[claudeNotice("sign_in"), "Morning brief waits for you to sign in to Claude again."],
 			[
 				claudeNotice("ended"),
-				"Morning brief is paused because your Claude login is signed out. Once you are signed in to Claude, turn it on again.",
+				"Morning brief is paused because your Claude login no longer pays for it here. Once you are signed in to Claude in Settings, turn it on again.",
 			],
 			[
 				claudeNotice("ended", true),
-				"Morning brief is paused because your Claude login is signed out. It goes on by itself once you are signed in to Claude.",
+				"Morning brief is paused because your Claude login no longer pays for it here. It goes on by itself once you are signed in to Claude in Settings.",
 			],
 		] as const) {
 			const f = show(notice);
@@ -613,20 +613,43 @@ describe("work that waits for the member's Claude login", () => {
 			f.view.dispose();
 		}
 	});
+	it("says that an automation goes on by itself once Claude is switched on again", async () => {
+		const f = show(claudeNotice("off", true));
+		await settle();
+		expect(f.view.el.querySelector("p")?.textContent).toBe(
+			"Morning brief is paused because Claude can't run work here right now. It goes on by itself when Claude works here again.",
+		);
+	});
+	it("asks nothing of a member who may only view the company", async () => {
+		for (const [state, said] of [
+			["ended", "Morning brief is paused because your Claude login no longer pays for it here."],
+			["off", "Morning brief was paused because Claude could not run work here."],
+		] as const) {
+			const f = show(claudeNotice(state), false);
+			await settle();
+			expect(f.view.el.querySelector("p")?.textContent).toBe(said);
+			expect(action("open-subscriptions")).toBeNull();
+			f.view.dispose();
+		}
+	});
 	it("says that the last run of a routine that is over did not finish, and asks for nothing", async () => {
 		const over = (claude: "ended" | "off"): MemberNotification => ({
 			...claudeNotice(claude),
 			subject: { schema: "claude-routine-waits", claude, title: "Morning brief", automation: false, over: true },
 		});
 		for (const [language, state, said] of [
-			["en", "ended", "The last run of Morning brief did not finish, because your Claude login is signed out."],
-			["en", "off", "The last run of Morning brief did not finish, because Claude can't run work here right now."],
-			["da", "ended", "Den sidste kørsel af Morning brief blev ikke færdig, fordi dit Claude-login er logget ud."],
+			[
+				"en",
+				"ended",
+				"The last run of Morning brief did not finish, because your Claude login no longer pays for it here.",
+			],
+			["en", "off", "The last run of Morning brief did not finish, because Claude could not run work here."],
 			[
 				"da",
-				"off",
-				"Den sidste kørsel af Morning brief blev ikke færdig, fordi Claude ikke kan arbejde her lige nu.",
+				"ended",
+				"Den sidste kørsel af Morning brief blev ikke færdig, fordi dit Claude-login ikke længere kan betale for den.",
 			],
+			["da", "off", "Den sidste kørsel af Morning brief blev ikke færdig, fordi Claude ikke kunne arbejde her."],
 		] as const) {
 			setLanguagePreference(language);
 			const f = show(over(state));
@@ -640,7 +663,7 @@ describe("work that waits for the member's Claude login", () => {
 		const off = show(claudeNotice("off"));
 		await settle();
 		expect(off.view.el.querySelector("p")?.textContent).toBe(
-			"Morning brief is paused. Claude can't run work here right now.",
+			"Morning brief was paused because Claude could not run work here. Turn it on again once Claude works here.",
 		);
 		expect(action("open-subscriptions")).toBeNull();
 		off.view.dispose();
@@ -649,7 +672,9 @@ describe("work that waits for the member's Claude login", () => {
 			for (const automation of [false, true]) {
 				const f = show(claudeNotice(state, automation));
 				await settle();
-				expect(f.view.el.querySelector("p")?.textContent).toMatch(/^Morning brief (venter på|er sat på pause)/);
+				expect(f.view.el.querySelector("p")?.textContent).toMatch(
+					/^Morning brief (venter på|er sat på pause|blev sat på pause)/,
+				);
 				f.view.dispose();
 			}
 		expect(untranslated()).toEqual([]);

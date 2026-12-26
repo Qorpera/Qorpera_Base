@@ -540,17 +540,23 @@ export const CONVERSATION: Record<string, string> = {
 	"This conversation's model account can't be used right now. Check it in Settings → AI subscriptions.":
 		"Samtalens modelkonto kan ikke bruges lige nu. Se den under Indstillinger → AI-abonnementer.",
 	"Choose a login to continue.": "Vælg et login for at fortsætte.",
-	"The last run of {title} did not finish, because your Claude login is signed out.":
-		"Den sidste kørsel af {title} blev ikke færdig, fordi dit Claude-login er logget ud.",
-	"The last run of {title} did not finish, because Claude can't run work here right now.":
-		"Den sidste kørsel af {title} blev ikke færdig, fordi Claude ikke kan arbejde her lige nu.",
+	"The last run of {title} did not finish, because your Claude login no longer pays for it here.":
+		"Den sidste kørsel af {title} blev ikke færdig, fordi dit Claude-login ikke længere kan betale for den.",
+	"The last run of {title} did not finish, because Claude could not run work here.":
+		"Den sidste kørsel af {title} blev ikke færdig, fordi Claude ikke kunne arbejde her.",
 	"{title} waits for you to sign in to Claude again.": "{title} venter på, at du logger ind på Claude igen.",
-	"{title} is paused. Claude can't run work here right now.":
-		"{title} er sat på pause. Claude kan ikke arbejde her lige nu.",
-	"{title} is paused because your Claude login is signed out. It goes on by itself once you are signed in to Claude.":
-		"{title} er sat på pause, fordi dit Claude-login er logget ud. Den fortsætter selv, når du er logget ind på Claude.",
-	"{title} is paused because your Claude login is signed out. Once you are signed in to Claude, turn it on again.":
-		"{title} er sat på pause, fordi dit Claude-login er logget ud. Slå den til igen, når du er logget ind på Claude.",
+	"{title} is paused because Claude can't run work here right now.":
+		"{title} er sat på pause, fordi Claude ikke kan arbejde her lige nu.",
+	"It goes on by itself when Claude works here again.": "Den fortsætter selv, når Claude virker her igen.",
+	"{title} was paused because Claude could not run work here.":
+		"{title} blev sat på pause, fordi Claude ikke kunne arbejde her.",
+	"Turn it on again once Claude works here.": "Slå den til igen, når Claude virker her.",
+	"{title} is paused because your Claude login no longer pays for it here.":
+		"{title} er sat på pause, fordi dit Claude-login ikke længere kan betale for den.",
+	"It goes on by itself once you are signed in to Claude in Settings.":
+		"Den fortsætter selv, når du er logget ind på Claude under Indstillinger.",
+	"Once you are signed in to Claude in Settings, turn it on again.":
+		"Slå den til igen, når du er logget ind på Claude under Indstillinger.",
 	"Your login {account} reached its usage limit, and the work it paid for stopped. It does not go on by itself.":
 		"Dit login {account} har nået sin forbrugsgrænse, og det arbejde, det betalte for, er stoppet. Det fortsætter ikke af sig selv.",
 	"Your login reached its usage limit, and the work it paid for stopped. It does not go on by itself.":
