@@ -1,4 +1,5 @@
 import type { WebMemberConnection, WebNativeSubscription } from "../cloud/native-subscription.ts";
+import { claudeCanPay } from "../cloud/payer.ts";
 import type { HostedStaffAgent } from "../cloud/types.ts";
 import { appNoteLead, splitAppNote } from "../cloud/wall-reply.ts";
 import { t } from "../ui/preferences.ts";
@@ -100,7 +101,7 @@ export async function chooseThreadAccount(
 			if (now.sending || now.retrySend) return;
 			company.setSessionClaude(sessionId, claude);
 			if (claude?.runs) return;
-			claudeReady = claude?.state === "ready";
+			claudeReady = claude !== undefined && claudeCanPay(claude);
 		} catch {
 			/* WHY: The database picks Claude by itself; without this read a ChatGPT login is chosen as before. */
 		}

@@ -771,7 +771,8 @@ export class SessionExecutionView {
 		if (
 			!next &&
 			this.#serverSelection &&
-			conversation.claude?.state === "ready" &&
+			conversation.claude !== undefined &&
+			claudeCanPay(conversation.claude) &&
 			this.#observed.connections.some(
 				(connection) => connection.connectionId === kept?.connectionId && refusedSignIn(connection),
 			)

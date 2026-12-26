@@ -58,10 +58,6 @@ export function claudeCanPay(claude: SessionClaude): boolean {
 	return claude.state === "ready" || claude.state === "used_up";
 }
 
-export function claudeMayPayCard(claude: SessionClaude | undefined): boolean {
-	return claude !== undefined && (claude.runs ? claudeCanPay(claude) : claude.state === "ready");
-}
-
 export function claudeRefused(error: unknown): boolean {
 	return error instanceof CloudRpcError && error.code === "QRC04";
 }

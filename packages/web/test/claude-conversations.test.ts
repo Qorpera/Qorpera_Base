@@ -318,13 +318,22 @@ describe("the cloud's refusal of Claude", () => {
 		expect(f.conversation.get().sendError).toBeUndefined();
 	});
 
-	it("drops the retry of an uncertain message once the cloud refuses it", async () => {
+	it("keeps an uncertain message's request and its warning when the cloud refuses the retry", async () => {
 		const f = await open({ claude: READY });
 		f.write.mockRejectedValueOnce(new Error("Lost reply")).mockRejectedValueOnce(refused());
 		expect(await f.company.sendPrompt(session.sessionId, "Again")).toBe(false);
 		expect(f.conversation.get().retrySend?.executionSponsor).toBe(CLAUDE_PAYER);
 		expect(await f.company.sendPrompt(session.sessionId, "Again")).toBe(false);
-		expect(f.conversation.get()).toMatchObject({ draft: "Again", sendError: REFUSAL });
+		const first = f.write.mock.calls[0]![1];
+		expect(f.conversation.get()).toMatchObject({
+			draft: "Again",
+			sendError: REFUSAL,
+			retrySend: { clientInputId: first, text: "Again" },
+		});
+		await settle();
+		expect(f.view.el.textContent).toContain("The earlier message may already have been accepted.");
+		expect(await f.company.sendPrompt(session.sessionId, "Again")).toBe(true);
+		expect(f.write.mock.calls.map((call) => call[1])).toEqual([first, first, first]);
 		expect(f.conversation.get().retrySend).toBeUndefined();
 	});
 
@@ -387,10 +396,199 @@ describe("the cloud's refusal of Claude", () => {
 	});
 });
 
+describe("a thread someone else moved from Claude to GPT", () => {
+	const denied = () =>
+		new CloudRpcError(
+			"qorpera_post_company_room_message",
+			{ code: "42501", message: "You do not have permission to post in this room." },
+			403,
+		);
+	const CHANGED = "This conversation now runs on another model. Press Send again.";
+	function cloudSays(claude: SessionClaude | undefined, status = 200) {
+		const fetch = vi.fn(async (_url: string | URL | Request) =>
+			Response.json(
+				{ session_id: session.sessionId, model_id: "gpt-6.3-astra", version: 1, ...(claude ? { claude } : {}) },
+				{ status },
+			),
+		);
+		vi.stubGlobal("fetch", fetch);
+		cleanups.push(() => vi.unstubAllGlobals());
+		return fetch;
+	}
+
+	it("keeps the draft, says the model changed, and sends on the ChatGPT login the next time", async () => {
+		const f = await open({ claude: READY, connections: chatgpt() });
+		const read = cloudSays({ runs: false, state: "ready" });
+		f.write.mockRejectedValueOnce(denied());
+		expect(await f.company.sendPrompt(session.sessionId, "Hello")).toBe(false);
+		expect(String(read.mock.calls[0]![0])).toContain("/qorpera_get_session_model");
+		expect(f.conversation.get()).toMatchObject({ draft: "Hello", sendError: CHANGED, claude: { runs: false } });
+		expect(f.conversation.get().retrySend).toBeUndefined();
+		expect(await f.company.sendPrompt(session.sessionId, "Hello")).toBe(true);
+		expect(f.write.mock.calls[1]![5]).toMatchObject({ sponsorBindingId: id(100) });
+	});
+
+	it("keeps an uncertain message's request, and its retry goes on the ChatGPT login too", async () => {
+		const f = await open({ claude: READY, connections: chatgpt() });
+		cloudSays({ runs: false, state: "ready" });
+		f.write.mockRejectedValueOnce(new Error("Lost reply")).mockRejectedValueOnce(denied());
+		await f.company.sendPrompt(session.sessionId, "Hello");
+		await f.company.sendPrompt(session.sessionId, "Hello");
+		const first = f.write.mock.calls[0]![1];
+		expect(f.conversation.get()).toMatchObject({ sendError: CHANGED, retrySend: { clientInputId: first } });
+		expect(await f.company.sendPrompt(session.sessionId, "Hello")).toBe(true);
+		expect(f.write.mock.calls[2]![1]).toBe(first);
+		expect(f.write.mock.calls[2]![5]).toMatchObject({ sponsorBindingId: id(100) });
+	});
+
+	it("says there is no permission only where Claude still answers, and nothing of it when the model cannot be read", async () => {
+		const f = await open({ claude: READY, connections: chatgpt() });
+		cloudSays(READY);
+		f.write.mockRejectedValue(denied());
+		await f.company.sendPrompt(session.sessionId, "Hello");
+		expect(f.conversation.get().sendError).toBe("You do not have permission to post in this room.");
+		const unread = await open({ claude: READY, connections: chatgpt() });
+		cloudSays(undefined, 500);
+		unread.write.mockRejectedValue(denied());
+		await unread.company.sendPrompt(session.sessionId, "Hello");
+		expect(unread.conversation.get()).toMatchObject({
+			draft: "Hello",
+			sendError: "The message could not be confirmed. Try again.",
+		});
+	});
+
+	it("says the same on a card, whose next answer goes on the ChatGPT login", async () => {
+		const f = await open({ claude: READY, connections: chatgpt() });
+		cloudSays({ runs: false, state: "none" });
+		const answer = vi
+			.spyOn(f.api, "answerInteraction")
+			.mockRejectedValueOnce(
+				new CloudRpcError(
+					"qorpera_answer_interaction",
+					{ code: "42501", message: "Room sponsor is unavailable" },
+					403,
+				),
+			)
+			.mockResolvedValue({ inputId: id(121), position: 1 });
+		await expect(f.company.answerInteraction(session.sessionId, id(60), "answered")).rejects.toThrow(
+			"This conversation now runs on another model. Try again to go on with it.",
+		);
+		await f.company.answerInteraction(session.sessionId, id(60), "answered");
+		expect(answer.mock.calls[1]![5]).toMatchObject({ sponsorBindingId: id(100) });
+	});
+});
+
+describe("a card from work on Claude in a thread that is on another model now", () => {
+	const FROM_CLAUDE =
+		"This came from work on Claude, so it needs a Claude sign-in. Sign in to Claude in Settings → AI subscriptions, or write a message in the conversation instead.";
+	const GONE: SessionClaude = { runs: false, state: "none" };
+	const run: HostedStaffExecutionActivity = {
+		runId: id(70),
+		staffAgentId: staff.id,
+		sourceKind: "room_delivery",
+		jobStatus: "failed",
+		activity: "needs_attention",
+		updatedAt: timestamp,
+	};
+
+	it("asks for a Claude sign-in or a message, never for another model, on a card, an approval and a retry", async () => {
+		const f = await open({ claude: GONE, connections: chatgpt() });
+		vi.spyOn(f.api, "answerInteraction").mockRejectedValue(refused("qorpera_answer_interaction"));
+		await expect(f.company.answerInteraction(session.sessionId, id(60), "answered")).rejects.toThrow(FROM_CLAUDE);
+		expect(f.conversation.get().interactionError).toBe(FROM_CLAUDE);
+		vi.spyOn(f.api, "answerActionReview").mockRejectedValue(refused("qorpera_answer_action_review"));
+		await expect(f.company.answerActionReview(session.sessionId, id(61), "deny")).rejects.toThrow(FROM_CLAUDE);
+		f.company.store.set({ activity: [run] });
+		vi.spyOn(f.api, "retryRoomDelivery").mockRejectedValue(refused("qorpera_retry_room_delivery"));
+		await f.company.retryFailedRun(run.runId, session.sessionId);
+		expect(f.company.store.get().runRetries?.[run.runId]).toEqual({ pending: false, error: FROM_CLAUDE });
+	});
+
+	it("saves no secret for it once the app knows: from the run, or from an earlier refusal", async () => {
+		const request = { surface: "secret", title: "Key", payload: { name: "KEY", connectorId: "vault" } } as const;
+		const f = await open({ claude: GONE, connections: chatgpt() });
+		const list = vi.spyOn(f.api, "listSecretConnections").mockResolvedValue([]);
+		vi.spyOn(f.api, "beginSecretCapture").mockResolvedValue({} as never);
+		const capture = vi.spyOn(f.api, "captureSecret").mockResolvedValue({ secretId: id(64) } as never);
+		vi.spyOn(f.api, "answerInteraction").mockRejectedValue(refused("qorpera_answer_interaction"));
+		const provide = (card: string) => f.company.provideSecret(session.sessionId, card, request, "made-up");
+		await expect(provide(id(63))).rejects.toThrow(FROM_CLAUDE);
+		await expect(provide(id(63))).rejects.toThrow(FROM_CLAUDE);
+		expect(capture).toHaveBeenCalledOnce();
+		list.mockClear();
+		f.conversation.set({
+			projection: {
+				...f.conversation.get().projection,
+				items: [
+					{
+						kind: "interaction",
+						id: id(65),
+						sequence: 1,
+						actorUserId: userA.id,
+						createdAt: timestamp,
+						runId: run.runId,
+						request,
+					},
+				],
+			},
+		});
+		f.company.store.set({
+			recoveries: {
+				[run.runId]: {
+					runId: run.runId,
+					sourceKind: "room_delivery",
+					jobStatus: "failed",
+					provider: "anthropic",
+					own: true,
+					unsettledOperations: 0,
+				},
+			},
+		});
+		await expect(provide(id(65))).rejects.toThrow(FROM_CLAUDE);
+		expect(list).not.toHaveBeenCalled();
+	});
+
+	it("lets Claude pay for Try again on a delivered answer without a ChatGPT login", async () => {
+		const f = await open({ claude: { runs: false, state: "used_up" } });
+		f.company.store.set({ activity: [run] });
+		const retry = vi.spyOn(f.api, "retryRoomDelivery").mockResolvedValue();
+		await f.company.retryFailedRun(run.runId, session.sessionId);
+		expect(retry).toHaveBeenCalledExactlyOnceWith(run.runId, CLAUDE_PAYER);
+	});
+
+	it("keeps Try again on an agent's first run when the cloud refuses Claude, with the reason", async () => {
+		const f = await open({ claude: { runs: true, state: "none" } });
+		const first = { ...run, sourceKind: "session_turn" as const };
+		const recovery: HostedRunRecovery = {
+			runId: run.runId,
+			sourceKind: "session_turn",
+			jobStatus: "failed",
+			provider: "anthropic",
+			own: true,
+			loginEnded: true,
+			requestedByUserId: userA.id,
+			unsettledOperations: 0,
+		};
+		vi.spyOn(f.api, "listStaffActivity").mockResolvedValue([first]);
+		vi.spyOn(f.api, "getRunRecovery").mockResolvedValue(recovery);
+		f.company.store.set({ activity: [first], recoveries: { [run.runId]: recovery } });
+		await settle();
+		const button = () => f.view.el.querySelector<HTMLButtonElement>('.run-failure [data-action="retry-run"]');
+		const retry = vi
+			.spyOn(f.api, "retryFailedRun")
+			.mockRejectedValue(refused("qorpera_resolve_failed_execution_run"));
+		button()!.click();
+		await settle();
+		expect(retry).toHaveBeenCalledExactlyOnceWith(run.runId);
+		expect(f.view.el.querySelector(".run-failure-error")!.textContent).toBe(REFUSAL);
+		expect(button()!.textContent).toBe("Try again");
+	});
+});
+
 describe("a card in a thread where GPT answers, for a member with only a ready Claude login", () => {
 	const GPT: SessionClaude = { runs: false, state: "ready", email: "me@example.com" };
 	const NEEDED =
-		"To answer here you need a ChatGPT login, or Claude chosen for this conversation. Add a login in Settings → AI subscriptions, or choose Claude as the model.";
+		"This needs a ChatGPT login, or Claude chosen for this conversation. Add a login in Settings → AI subscriptions, or choose Claude as the model.";
 	const noLogin = (rpc = "qorpera_answer_interaction") =>
 		new CloudRpcError(rpc, { code: "42501", message: "Room sponsor is unavailable" }, 403);
 	const show = (f: Opened, request: InteractionRequest) =>
@@ -462,7 +660,14 @@ describe("a card in a thread where GPT answers, for a member with only a ready C
 		expect(answer.mock.calls[0]![5]).toBe(CLAUDE_PAYER);
 	});
 
-	it.each(["used_up", "sign_in", "none"] as const)("asks for a login as before when Claude is %s", async (state) => {
+	it("counts a used-up Claude like a ready one: the answer waits for the reset", async () => {
+		const f = await open({ claude: { runs: false, state: "used_up", resetsAt: RESET } });
+		const answer = vi.spyOn(f.api, "answerInteraction").mockResolvedValue({ inputId: id(121), position: 1 });
+		await f.company.answerInteraction(session.sessionId, id(60), "answered");
+		expect(answer.mock.calls[0]![5]).toBe(CLAUDE_PAYER);
+	});
+
+	it.each(["sign_in", "none"] as const)("asks for a login as before when Claude is %s", async (state) => {
 		const f = await open({ claude: { runs: false, state } });
 		const answer = vi.spyOn(f.api, "answerInteraction");
 		await expect(f.company.answerInteraction(session.sessionId, id(60), "answered")).rejects.toThrow(
@@ -520,7 +725,7 @@ describe("an email that was sent while telling the agent was refused", () => {
 				{ code: "42501", message: "Room sponsor is unavailable" },
 				403,
 			),
-			"To answer here you need a ChatGPT login, or Claude chosen for this conversation. Add a login in Settings → AI subscriptions, or choose Claude as the model.",
+			"This needs a ChatGPT login, or Claude chosen for this conversation. Add a login in Settings → AI subscriptions, or choose Claude as the model.",
 		],
 	])("stays sent, says the agent was not told, and sends no email again: %s", async (_name, claude, refusal, said) => {
 		vi.stubGlobal("crypto", webcrypto);
@@ -704,6 +909,81 @@ describe("notes, questions and new conversations with only a Claude login", () =
 		expect(third.canAnswer(session.sessionId)).toBe(true);
 		await third.answer(question, "answered", { values: ["A"] });
 		expect(sent.mock.calls[0]![5]).toBe(CLAUDE_PAYER);
+	});
+
+	it("decides thread by thread who can answer, also for a member with a ChatGPT login", async () => {
+		const f = member();
+		const other = id(17);
+		const listed = (sessionId: string, interactionId: string) => ({
+			...asOpenCards([
+				{
+					interactionId,
+					sessionId,
+					staffAgentId: staff.id,
+					createdAt: timestamp,
+					request: { surface: "question", title: "Which?", payload: { options: [{ label: "A" }] } },
+				} as never,
+			])[0]!,
+			votes: [],
+		});
+		vi.spyOn(f.company, "listCompanyOpenDecisions").mockResolvedValue([
+			listed(session.sessionId, id(60)),
+			listed(other, id(61)),
+		]);
+		let claude: SessionClaude = { runs: true, state: "none" };
+		const accounts = {
+			listConnections: vi.fn(async () => chatgpt()),
+			selectSessionAccount: vi.fn(async () => id(90)),
+			sessionClaude: vi.fn(
+				async (sessionId: string): Promise<SessionClaude | undefined> =>
+					sessionId === other ? { runs: false, state: "none" } : claude,
+			),
+		};
+		const questions = new OpenQuestions(f.company, accounts);
+		cleanups.push(() => questions.dispose());
+		await questions.refresh();
+		await settle();
+		expect([questions.canAnswer(session.sessionId), questions.canAnswer(other)]).toEqual([false, true]);
+		claude = { runs: true, state: "ready" };
+		const later = Date.now() + 11_000;
+		vi.spyOn(Date, "now").mockReturnValue(later);
+		await questions.refresh();
+		await settle();
+		expect(questions.canAnswer(session.sessionId)).toBe(true);
+		expect(accounts.listConnections).toHaveBeenCalledOnce();
+	});
+
+	it("asks for no thread's model again where the cloud says nothing of Claude", async () => {
+		const f = member();
+		vi.spyOn(f.company, "listCompanyOpenDecisions").mockResolvedValue([
+			{
+				...asOpenCards([
+					{
+						interactionId: id(60),
+						sessionId: session.sessionId,
+						staffAgentId: staff.id,
+						createdAt: timestamp,
+						request: { surface: "question", title: "Which?", payload: { options: [{ label: "A" }] } },
+					} as never,
+				])[0]!,
+				votes: [],
+			},
+		]);
+		const accounts = {
+			listConnections: vi.fn(async () => chatgpt()),
+			selectSessionAccount: vi.fn(async () => id(90)),
+			sessionClaude: vi.fn(async (): Promise<SessionClaude | undefined> => undefined),
+		};
+		const questions = new OpenQuestions(f.company, accounts);
+		cleanups.push(() => questions.dispose());
+		await questions.refresh();
+		await settle();
+		const later = Date.now() + 11_000;
+		vi.spyOn(Date, "now").mockReturnValue(later);
+		await questions.refresh();
+		await settle();
+		expect(questions.canAnswer(session.sessionId)).toBe(true);
+		expect(accounts.sessionClaude).toHaveBeenCalledOnce();
 	});
 
 	function starter(f: ReturnType<typeof member>, conversationDefault = "claude-opus-5-5") {
