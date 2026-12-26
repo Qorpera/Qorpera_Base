@@ -8,7 +8,6 @@ begin
 	end if;
 end $$;
 
--- One scheduled start of the agent, its run ended as p_status with p_error.
 create function pg_temp.rprr_run(p_auto uuid, p_status text, p_error text, p_signal text default null)
 returns uuid language plpgsql as $$
 declare
@@ -92,7 +91,6 @@ begin
 	select id into strict v_auto from public.qorpera_surface_automations
 	where profile_id = v_company and key = 'cofounder-pulse';
 
-	-- 1. A burst of refusals counts but does not pause: work that waited through an outage starts all at once.
 	for i in 1..4 loop
 		v_routine := pg_temp.rprr_run(v_auto, 'requires_review', c_refused);
 	end loop;
@@ -100,13 +98,11 @@ begin
 	perform pg_temp.rprr_assert(v_row.status = 'active' and v_row.provider_refusals = 4
 		and v_row.provider_refused_since is not null, 'a burst within a day leaves the routine active');
 
-	-- 2. A completed run starts the count again.
 	perform pg_temp.rprr_run(v_auto, 'completed', null);
 	select * into strict v_row from public.qorpera_cloud_routines where id = v_routine;
 	perform pg_temp.rprr_assert(v_row.provider_refusals = 0 and v_row.provider_refused_since is null,
 		'a completed run forgets the refusals');
 
-	-- 3. What passes by itself, and a failure of another kind, never counts.
 	perform pg_temp.rprr_run(v_auto, 'requires_review', c_refused, 'provider_outage');
 	perform pg_temp.rprr_run(v_auto, 'requires_review', c_refused, 'rate_limited');
 	perform pg_temp.rprr_run(v_auto, 'requires_review', c_refused, 'usage_limit');
@@ -114,7 +110,6 @@ begin
 	select * into strict v_row from public.qorpera_cloud_routines where id = v_routine;
 	perform pg_temp.rprr_assert(v_row.provider_refusals = 0, 'limits, outages and other failures do not count');
 
-	-- 4. Three in a row over a day pause the routine, switch the scheduled agent off and tell the member who pays once.
 	perform pg_temp.rprr_run(v_auto, 'requires_review', c_refused);
 	perform pg_temp.rprr_run(v_auto, 'requires_review', c_refused);
 	update public.qorpera_cloud_routines set provider_refused_since = clock_timestamp() - interval '25 hours'
@@ -131,7 +126,6 @@ begin
 	perform pg_temp.rprr_assert(v_notice.user_id = v_anna and (v_notice.subject ->> 'refused')::boolean
 		and v_notice.subject ->> 'title' <> '' and v_notice.subject ? 'staffAgentId', 'the member who pays is told');
 
-	-- 5. Switching the agent on again starts from zero.
 	perform set_config('request.jwt.claims', jsonb_build_object('role', 'authenticated', 'sub', v_anna)::text, true);
 	set local role authenticated;
 	perform public.qorpera_toggle_automation(v_auto, true);

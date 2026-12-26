@@ -34,7 +34,6 @@ export type MemberNotificationSubject =
 			staffAgentId: string;
 			routineId: string;
 			title: string;
-			/** Its runs started and the model provider refused them. */
 			refused?: true;
 	  }
 	| {

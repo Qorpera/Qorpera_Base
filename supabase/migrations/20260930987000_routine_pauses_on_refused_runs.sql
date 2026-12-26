@@ -1,14 +1,3 @@
--- A routine whose runs the model provider refuses pauses and tells the member who pays (26 December 2026: from
--- 19 December every scheduled run was refused within seconds of its start, and each routine went on trying).
---
--- qorpera_routine_authorization_outcome pauses a routine that cannot START three times in a row. A run that starts and
--- is then refused ends its wake as 'requires_review' and was counted nowhere.
---
--- Three refused runs in a row, the first at least a day before the last, pause the routine as 'needs_model_account'.
--- The day keeps a burst apart from a lasting refusal: work that waited through an outage starts all at once.
--- A completed run or a resume starts the count again. Usage limits, rate limits and provider outages pass by
--- themselves and never count.
-
 alter table public.qorpera_cloud_routines
 	add column provider_refusals integer not null default 0 check (provider_refusals >= 0),
 	add column provider_refused_since timestamptz,
@@ -57,6 +46,7 @@ begin
 	set provider_refusals = provider_refusals + 1, provider_refused_since = coalesce(provider_refused_since, v_now)
 	where id = new.routine_id
 	returning * into v_routine;
+	-- WHY: the day keeps a burst apart from a lasting refusal, since work that waited through an outage starts all at once.
 	if v_routine.id is null or v_routine.status <> 'active' or v_routine.provider_refusals < 3
 		or v_routine.provider_refused_since > v_now - interval '1 day' then
 		return null;
