@@ -8,6 +8,7 @@ import { SESSION_PROMPT_SCHEMA } from "./api.ts";
 import type { Cloud } from "./client.ts";
 import { createWebNativeSubscription, type WebNativeSubscription } from "./native-subscription.ts";
 import { UUID_PATTERN } from "./parse.ts";
+import { CLAUDE_PAYER } from "./payer.ts";
 import { type MessageQuote, parseQuotes } from "./quotes.ts";
 import { createWebRoomMessages, type WebRoomMessages } from "./room-messages.ts";
 import { parseScopedCloudOrigin } from "./scoped-rpc.ts";
@@ -21,6 +22,8 @@ export interface SessionExecutionSponsor {
 	readonly computeIdentityId: string;
 	readonly workerClass: "managed_sandbox";
 }
+
+export type SessionPayer = SessionExecutionSponsor | typeof CLAUDE_PAYER;
 
 export function selectSessionExecutionSponsor(
 	observed: NativeExecutionConnections,
@@ -71,7 +74,7 @@ export type SessionInputWriter = (
 	text: string,
 	signal: AbortSignal,
 	files?: readonly File[],
-	executionSponsor?: SessionExecutionSponsor,
+	payer?: SessionPayer,
 	roomTarget?: RoomMessageTarget,
 	quotes?: readonly MessageQuote[],
 ) => Promise<Pick<SessionTurnRequestResult, "inputId">>;
@@ -88,7 +91,7 @@ export function createWebSessionInputWriter(
 		throw new Error("Invalid member input configuration.");
 	let roomMessages: WebRoomMessages | undefined;
 	let nativeSubscription: WebNativeSubscription | undefined;
-	return (sessionId, clientInputId, text, signal, files = [], executionSponsor, roomTarget, quotes = []) => {
+	return (sessionId, clientInputId, text, signal, files = [], payer, roomTarget, quotes = []) => {
 		const room = roomTarget ? { ...roomTarget } : undefined;
 		const quoted = quotes.length
 			? parseQuotes(
@@ -108,15 +111,16 @@ export function createWebSessionInputWriter(
 					throw new Error("Message is empty or too large.");
 				if (quotes.length && !quoted) throw new Error("Message quotes are invalid.");
 				if (
-					!executionSponsor ||
-					!UUID_PATTERN.test(executionSponsor.sponsorBindingId) ||
-					!UUID_PATTERN.test(executionSponsor.computeIdentityId) ||
-					!Number.isSafeInteger(executionSponsor.sponsorVersion) ||
-					executionSponsor.sponsorVersion < 1 ||
-					executionSponsor.workerClass !== "managed_sandbox"
+					!payer ||
+					(payer !== CLAUDE_PAYER &&
+						(!UUID_PATTERN.test(payer.sponsorBindingId) ||
+							!UUID_PATTERN.test(payer.computeIdentityId) ||
+							!Number.isSafeInteger(payer.sponsorVersion) ||
+							payer.sponsorVersion < 1 ||
+							payer.workerClass !== "managed_sandbox"))
 				)
 					throw new Error("Select an active model account before sending.");
-				const sponsor = { ...executionSponsor };
+				const sponsor = payer === CLAUDE_PAYER ? undefined : { ...payer };
 				const issue = sessionAttachmentIssue(files);
 				if (issue) throw new Error(issue);
 				const check = () => {
@@ -160,8 +164,9 @@ export function createWebSessionInputWriter(
 							text,
 							...(images.length ? { images } : {}),
 							...(quoted ? { quotes: quoted } : {}),
-							sponsorBindingId: sponsor.sponsorBindingId,
-							sponsorVersion: sponsor.sponsorVersion,
+							payer: sponsor
+								? { sponsorBindingId: sponsor.sponsorBindingId, sponsorVersion: sponsor.sponsorVersion }
+								: CLAUDE_PAYER,
 							skipDiscovery: true,
 						},
 						deadline,
@@ -183,10 +188,14 @@ export function createWebSessionInputWriter(
 						clientRequestId: clientInputId,
 						body: { schema: SESSION_PROMPT_SCHEMA, text, images, ...(quoted ? { quotes: quoted } : {}) },
 						sponsorMode: "member_connection",
-						sponsorBindingId: sponsor.sponsorBindingId,
-						sponsorVersion: sponsor.sponsorVersion,
-						computeIdentityId: sponsor.computeIdentityId,
-						workerClass: sponsor.workerClass,
+						...(sponsor
+							? {
+									sponsorBindingId: sponsor.sponsorBindingId,
+									sponsorVersion: sponsor.sponsorVersion,
+									computeIdentityId: sponsor.computeIdentityId,
+									workerClass: sponsor.workerClass,
+								}
+							: {}),
 					},
 					deadline,
 				);

@@ -58,6 +58,7 @@ export class QuestionDock {
 	readonly #held = new Map<string, Held>();
 	readonly #timers = new Map<string, ReturnType<typeof setTimeout>>();
 	readonly #errors = new Map<string, string>();
+	readonly #typed = new Map<string, string>();
 	#watched: { sessionId: string; stop: () => void } | undefined;
 	#shownKey = "";
 	#count = 0;
@@ -267,6 +268,8 @@ export class QuestionDock {
 				...(this.#host.image ? { image: this.#host.image } : {}),
 				...(this.#host.app ? { app: this.#host.app } : {}),
 				...(address ? { mailAddress: this.#mailAddress(current, cardAbort.signal) } : {}),
+				typed: this.#typed.get(current.interactionId),
+				onTyped: (text) => this.#typed.set(current.interactionId, text),
 				answer: (outcome, value) => this.#answer(current, outcome, value),
 			},
 		);
@@ -326,6 +329,7 @@ export class QuestionDock {
 					}
 					throw error;
 				}
+				this.#typed.delete(question.interactionId);
 				if (this.#lifetime.signal.aborted) return address;
 				const answer = this.#host.questions.conversationState(question.sessionId)?.interactionAnswers?.[
 					question.interactionId.toLowerCase()
@@ -361,6 +365,7 @@ export class QuestionDock {
 			}
 			throw error;
 		}
+		this.#typed.delete(question.interactionId);
 		if (this.#lifetime.signal.aborted) return;
 		const answer = this.#host.questions.conversationState(question.sessionId)?.interactionAnswers?.[
 			question.interactionId.toLowerCase()

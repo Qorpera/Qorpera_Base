@@ -41,6 +41,94 @@ describe("a run ChatGPT no longer accepts the login's sign-in for, in Danish", (
 	});
 });
 
+describe("a run Claude paid for", () => {
+	const until = () => new Date(Date.now() + 90_000).toISOString();
+	const claude = (own: boolean) => ({ own, provider: "anthropic" as const });
+	const ENGINE = "Native provider bridge request failed (422) [code=NATIVE_CLAUDE_ENGINE:PROVIDER_FAILED]";
+	const errors = [
+		undefined,
+		ENGINE,
+		REFUSED,
+		"Execution provider connection was revoked",
+		"Not signed in",
+		"Native provider bridge request failed (422) [code=NATIVE_CREDENTIAL_DOWNLOAD]",
+		"Native provider bridge request failed (422) [code=NATIVE_CLAUDE_ENGINE:TIMEOUT]",
+		"Native provider bridge request failed (422) [code=NATIVE_CLAUDE_ENGINE:TRANSPORT_UNAVAILABLE]",
+	];
+
+	it.each(["en", "da"] as const)("names no other provider in any text, own or another member's, in %s", (language) => {
+		expect(setLanguagePreference(language)).toBe(true);
+		const texts: string[] = [];
+		for (const own of [true, false]) {
+			for (const error of errors)
+				for (const [usage, rate, signIn] of [
+					[false, false, false],
+					[true, false, false],
+					[false, true, false],
+					[false, false, true],
+				])
+					for (const message of [true, false])
+						for (const stopped of [{}, { outage: true }, { loginEnded: true }])
+							texts.push(runFailureReason(error, "failed", usage, claude(own), rate, message, signIn, stopped));
+			for (const [rate, signIn] of [
+				[false, false],
+				[true, false],
+				[false, true],
+			])
+				texts.push(
+					runWaitingReason(until(), claude(own), rate, signIn),
+					runWaitingReason(until(), claude(own), rate, signIn, true),
+				);
+			for (const code of [
+				"provider_outage",
+				"NATIVE_CLAUDE_ENGINE:PROVIDER_FAILED",
+				"CODING_CLAUDE_SIGNED_OUT",
+				"CODING_CLAUDE_RATE_LIMITED",
+				"CODING_CLAUDE_LOGIN_UNAVAILABLE",
+			])
+				texts.push(codingFailureReason("Stopped", { mine: own, claude: true }, code));
+			texts.push(codingFailureReason("Stopped", { mine: own, claude: true, usageLimit: true }));
+		}
+		for (const text of new Set(texts)) expect(text).not.toMatch(/ChatGPT|OpenAI|Codex|Gemini|Google/);
+		expect(untranslated()).toEqual([]);
+	});
+
+	it("says what the member can do, and tells anyone else who can", () => {
+		setLanguagePreference("en");
+		expect(runFailureReason(ENGINE, "failed", false, claude(true))).toBe(
+			"Claude refused or could not answer this run's request. Check the login that pays for it in Settings → AI subscriptions, or choose another model for this conversation.",
+		);
+		expect(runFailureReason(ENGINE, "failed", false, claude(false), false, false, true)).toBe(
+			"Claude no longer accepts the sign-in of the login that pays for this run, so the work stopped. The member whose login it is can sign in again in Settings → AI subscriptions.",
+		);
+		expect(
+			runFailureReason(undefined, "failed", false, claude(true), false, false, false, { loginEnded: true }),
+		).toBe(
+			"The Claude login that paid for this work is no longer signed in, so the work stopped. Sign in to Claude in Settings → AI subscriptions, or choose another model for this conversation.",
+		);
+	});
+
+	it("leaves ChatGPT and Gemini runs in the words they had", () => {
+		setLanguagePreference("en");
+		for (const own of [true, false])
+			for (const provider of ["openai", "google"] as const)
+				for (const error of [REFUSED, "Execution provider connection was revoked", "x [code=GEMINI_API:OUTAGE]"])
+					for (const [rate, signIn] of [
+						[false, false],
+						[true, false],
+						[false, true],
+					]) {
+						expect(runFailureReason(error, "failed", false, { own, provider }, rate, true, signIn)).toBe(
+							runFailureReason(error, "failed", false, { own }, rate, true, signIn),
+						);
+						expect(runWaitingReason(until(), { own, provider }, rate, signIn)).toBe(
+							runWaitingReason(until(), { own }, rate, signIn),
+						);
+					}
+		expect(runWaitingReason(until(), { own: true, provider: "openai" }, true)).toContain("ChatGPT is busy");
+	});
+});
+
 describe("Claude Code coding session failures, in Danish", () => {
 	it("translates runtime-emitted Claude coding failure messages cleanly", () => {
 		expect(setLanguagePreference("da")).toBe(true);

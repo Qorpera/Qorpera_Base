@@ -56,6 +56,7 @@ import { renderInteractionCard } from "../../ui/interaction-card.ts";
 import { interfaceChangeText, renderInterfaceChangeLine } from "../../ui/interface-change-line.ts";
 import { interfaceEmblem } from "../../ui/interface-emblem.ts";
 import { matchesKey } from "../../ui/keys.ts";
+import type { MailAddressCalls } from "../../ui/mail-address.ts";
 import { appCard, type LinkedSite, markdown, markdownBubbles } from "../../ui/markdown.ts";
 import { findMentions, type MentionTarget, matchTargets, mentionParts, mentionQuery } from "../../ui/mentions.ts";
 import { easing, foldFrom, leave, playOnce, reducedMotion } from "../../ui/motion.ts";
@@ -66,6 +67,7 @@ import { quietScroll } from "../../ui/quiet-scroll.ts";
 import { ReceivedAttachments } from "../../ui/received-attachments.ts";
 import {
 	classifyRunFailure,
+	claudeLoginEnded,
 	manageUsageLink,
 	planUsageLimitReason,
 	runFailureCard,
@@ -610,6 +612,7 @@ export class ConversationView {
 	#continueNote: { runId: string; text: string } | undefined;
 	/** An approval card's Always allow editor, by review id: kept across re-renders. */
 	readonly #reviewDrafts = new Map<string, ActionReviewDraft>();
+	readonly #typedAnswers = new Map<string, string>();
 	/** The approval card to give focus after the thread redraws (it was just answered). */
 	#focusReview: string | undefined;
 	/** Every item of the last render by its id: a redraw keeps the nodes of unchanged items. */
@@ -698,6 +701,7 @@ export class ConversationView {
 					actions.nativeSubscription,
 					() => this.update(),
 					AbortSignal.any([this.#lifetime.signal, company.signal]),
+					actions.sessionModel ? () => this.#models : undefined,
 				)
 			: undefined;
 		this.#composer = h("textarea", {
@@ -1603,6 +1607,18 @@ export class ConversationView {
 
 	/** Record the member's answer to a card; the card shows it at once and the
 	 * error, if any, above the composer with the other conversation notices. */
+	#mailAddressCalls(interactionId: string): MailAddressCalls {
+		const calls = this.#company.mailAddressCalls(this.#sessionId, interactionId);
+		return {
+			...calls,
+			choose: async (handle) => {
+				const address = await calls.choose(handle);
+				this.#typedAnswers.delete(interactionId);
+				return address;
+			},
+		};
+	}
+
 	async #answerInteraction(
 		interactionId: string,
 		outcome: Parameters<CompanyController["answerInteraction"]>[2],
@@ -1610,6 +1626,7 @@ export class ConversationView {
 	): Promise<void> {
 		try {
 			await this.#company.answerInteraction(this.#sessionId, interactionId, outcome, answer);
+			this.#typedAnswers.delete(interactionId);
 		} catch {
 			// The controller keeps the reason in the conversation state.
 		}
@@ -3806,6 +3823,8 @@ export class ConversationView {
 								...(waitingFigure ? { figure: waitingFigure } : {}),
 								...(this.#actions.folderImage ? { image: this.#actions.folderImage } : {}),
 								...(this.#actions.folderApp ? { app: this.#actions.folderApp } : {}),
+								typed: this.#typedAnswers.get(item.id),
+								onTyped: (text) => this.#typedAnswers.set(item.id, text),
 								answer: async (outcome, answer) => {
 									// The take-over card's I'm done gives the agent's desktop back first; the answer then wakes the agent, whose
 									// looks are let in again (20260930713000).
@@ -3847,14 +3866,14 @@ export class ConversationView {
 									: {}),
 								...(item.request.surface === "secret" && answers
 									? {
-											provideSecret: (value: string) =>
-												this.#company.provideSecret(this.#sessionId, item.id, item.request, value),
+											provideSecret: async (value: string) => {
+												await this.#company.provideSecret(this.#sessionId, item.id, item.request, value);
+												this.#typedAnswers.delete(item.id);
+											},
 											savesForCompany: this.#company.secretSavedForCompany(item.request),
 										}
 									: {}),
-								...(address && answers
-									? { mailAddress: this.#company.mailAddressCalls(this.#sessionId, item.id) }
-									: {}),
+								...(address && answers ? { mailAddress: this.#mailAddressCalls(item.id) } : {}),
 								...(item.request.surface === "github_autosync"
 									? { githubAutosync: this.#company.githubAutosync() }
 									: {}),
@@ -4588,7 +4607,12 @@ export class ConversationView {
 			recovery?.usageLimit === true &&
 			recovery.paidByChatgptPlan === true &&
 			recovery.requestedByUserId === this.#company.userId.toLowerCase();
-		const payer = recovery ? this.#execution?.payer(recovery.sponsorBindingId) : undefined;
+		const paidByClaude = recovery?.provider === "anthropic";
+		const payer = paidByClaude
+			? { own: recovery.own === true, provider: recovery.provider }
+			: recovery
+				? this.#execution?.payer(recovery.sponsorBindingId)
+				: undefined;
 		const usageLimit =
 			recovery !== undefined &&
 			!proposalId &&
@@ -4601,6 +4625,8 @@ export class ConversationView {
 			usageLimit &&
 			payer?.own === true &&
 			recovery?.paidByChatgptPlan !== true &&
+			!paidByClaude &&
+			this.#execution?.onClaude !== true &&
 			canWrite &&
 			this.#actions.sendMessage &&
 			runId
@@ -4613,10 +4639,12 @@ export class ConversationView {
 			usageLimit &&
 			payer?.own !== true &&
 			recovery?.paidByChatgptPlan !== true &&
+			!paidByClaude &&
 			payerId &&
 			payerId !== this.#company.userId.toLowerCase()
 				? company.team?.members.find((member) => member.userId.toLowerCase() === payerId)?.displayName
 				: undefined;
+		const loginEnded = recovery !== undefined && paidByClaude && claudeLoginEnded(recovery);
 		const reason = proposalId
 			? t("Its changes wait for your decision.")
 			: ownPlanLimit
@@ -4635,6 +4663,10 @@ export class ConversationView {
 							(recovery.sourceKind === "session_turn" || recovery.sourceKind === "room_delivery") &&
 								recovery.requestedByUserId === this.#company.userId.toLowerCase(),
 							recovery.signInRefused,
+							{
+								...(recovery.providerOutage ? { outage: true } : {}),
+								...(loginEnded ? { loginEnded: true } : {}),
+							},
 						)
 					: undefined;
 		const continuing = this.#continuing?.runId === runId ? this.#continuing?.connectionId : undefined;
@@ -4654,6 +4686,7 @@ export class ConversationView {
 				recovery.usageLimit,
 				recovery.rateLimited,
 				recovery.signInRefused,
+				paidByClaude && (recovery.providerOutage === true || loginEnded),
 			);
 		const key = JSON.stringify([
 			runId,
@@ -4771,13 +4804,21 @@ export class ConversationView {
 	#renderWaitingRun(session: HostedSession | undefined, runId: string, paused: PausedRun): void {
 		const company = this.#company.store.get();
 		const agentName = this.#company.staffById(session?.staffAgentId ?? "")?.displayName ?? t("The agent");
-		const payer = this.#execution?.payer(paused.sponsorBindingId);
+		const paidByClaude = paused.provider === "anthropic";
+		const payer = paidByClaude
+			? { own: paused.own === true, provider: paused.provider }
+			: this.#execution?.payer(paused.sponsorBindingId);
 		const canWrite = company.team?.capabilities.write === true && !company.accessLost && session?.status === "open";
 		// Only where the cloud can make the move (qorpera_move_paused_run): never a routine's run or one that no longer
 		// resumes, never onto or off a ChatGPT plan, and only onto a login that may work while its member is away when the
 		// paying one may.
 		const logins =
-			payer?.own === true && paused.movable && !paused.rateLimited && !paused.paidByChatgptPlan && canWrite
+			payer?.own === true &&
+			paused.movable &&
+			!paidByClaude &&
+			!paused.rateLimited &&
+			!paused.paidByChatgptPlan &&
+			canWrite
 				? (this.#execution?.continueLogins(
 						paused.sponsorBindingId,
 						(connection) =>
@@ -4786,7 +4827,11 @@ export class ConversationView {
 				: [];
 		const payerId = paused.requestedByUserId?.toLowerCase();
 		const payerName =
-			payer?.own !== true && !paused.paidByChatgptPlan && payerId && payerId !== this.#company.userId.toLowerCase()
+			payer?.own !== true &&
+			!paused.paidByChatgptPlan &&
+			!paidByClaude &&
+			payerId &&
+			payerId !== this.#company.userId.toLowerCase()
 				? company.team?.members.find((member) => member.userId.toLowerCase() === payerId)?.displayName
 				: undefined;
 		const title = t("{name} is waiting to go on", { name: agentName });
@@ -4799,6 +4844,7 @@ export class ConversationView {
 			},
 			paused.rateLimited,
 			paused.signInRefused,
+			paused.needsSignIn,
 		);
 		const moving = this.#continuing?.runId === runId ? this.#continuing.connectionId : undefined;
 		const note = this.#continueNote?.runId === runId ? this.#continueNote.text : undefined;

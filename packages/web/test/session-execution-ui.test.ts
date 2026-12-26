@@ -1687,7 +1687,9 @@ describe("conversation execution account", () => {
 		refresh();
 		await settle();
 		expect(f.sponsor()).toMatchObject({ connectionId: id(91), sponsorVersion: 2 });
-		expect(f.company.conversation(session.sessionId).get().retrySend?.executionSponsor.sponsorVersion).toBe(2);
+		expect(f.company.conversation(session.sessionId).get().retrySend?.executionSponsor).toMatchObject({
+			sponsorVersion: 2,
+		});
 	});
 
 	it("explicitly releases a failed attempt while preserving the draft, the files and the conversation's account", async () => {

@@ -857,8 +857,7 @@ export class ConnectionsView {
 	}
 	async #signOutClaude(login: WebClaudeLogin, next?: WebClaudeLogin): Promise<void> {
 		if (this.#working || this.#lifetime.signal.aborted || !this.#client.signOutClaude) return;
-		const others = (this.#claude?.logins ?? []).filter((item) => item.loginId !== login.loginId);
-		if (login.inUse && others.length && !next) {
+		if (login.inUse && !next && this.#claudeLeaving !== login.loginId) {
 			this.#claudeLeaving = login.loginId;
 			this.#draw();
 			return;
@@ -1105,15 +1104,15 @@ export class ConnectionsView {
 		const several = logins.length > 1;
 		const working = this.#working === `claude:${login.loginId}`;
 		const using = this.#claudeReset?.loginId === login.loginId && this.#claudeReset.phase === "using";
-		const others = logins.filter((item) => item.loginId !== login.loginId);
-		const leaving = this.#claudeLeaving === login.loginId && login.inUse === true && others.length > 0;
+		const others = logins.filter((item) => item.loginId !== login.loginId && !item.needsSignIn);
+		const leaving = this.#claudeLeaving === login.loginId && login.inUse === true;
 		const signOut = button(working ? t("Signing out…") : t("Sign out"), () => void this.#signOutClaude(login), {
 			disabled: Boolean(this.#working) || !this.#client.signOutClaude || using || leaving,
 		});
 		signOut.dataset.focusKey = `claude:${login.loginId}`;
 		const switching = this.#working === `claude-use:${login.loginId}`;
 		const use =
-			several && !login.inUse
+			several && !login.inUse && !login.needsSignIn
 				? button(switching ? t("Switching…") : t("Use this"), () => void this.#useClaude(login), {
 						disabled: Boolean(this.#working) || !this.#client.useClaude,
 					})
@@ -1130,16 +1129,29 @@ export class ConnectionsView {
 						h(
 							"small",
 							null,
-							others.length === 1
-								? t("New Claude work moves to {email}. Work already running keeps this login until it ends.", {
-										email: others[0]!.providerAccountEmail ?? t("your other Claude login"),
-									})
-								: t("Pick the login new Claude work uses. Work already running keeps this one until it ends."),
+							!others.length
+								? t("Chats this login pays for stop right away, also work that is running or waiting.")
+								: others.length === 1
+									? t(
+											"New Claude work moves to {email}. Chats this login pays for stop right away, also work that is running or waiting.",
+											{ email: others[0]!.providerAccountEmail ?? t("your other Claude login") },
+										)
+									: t(
+											"Pick the login new Claude work uses. Chats this login pays for stop right away, also work that is running or waiting.",
+										),
 						),
 					),
 					h(
 						"div",
 						{ class: "connection-actions" },
+						...(others.length
+							? []
+							: [
+									button(t("Sign out"), () => void this.#signOutClaude(login), {
+										primary: true,
+										disabled: Boolean(this.#working),
+									}),
+								]),
 						...others.map((other) =>
 							button(
 								others.length === 1
@@ -1177,9 +1189,10 @@ export class ConnectionsView {
 						? t("Not in use. New Claude work goes to the login marked In use.")
 						: t("Claude chats and Claude Code work, in all your companies. Never routines."),
 				),
+				login.needsSignIn ? h("small", { role: "status" }, t("Claude no longer accepts this sign-in.")) : null,
 			),
-			h("div", { class: "connection-actions" }, use, signOut),
-			...(this.#claudeReadable() || login.usage ? this.#claudeUsage(login, using) : []),
+			h("div", { class: "connection-actions" }, login.needsSignIn ? this.#signInAgain("anthropic") : use, signOut),
+			...(!login.needsSignIn && (this.#claudeReadable() || login.usage) ? this.#claudeUsage(login, using) : []),
 			this.#claudeParallelCapControl(login, logins),
 			leave,
 		);
@@ -1411,17 +1424,17 @@ export class ConnectionsView {
 					: h("div", { class: "connection-usage muted" }, t("Usage unavailable")),
 		);
 	}
-	#signInAgain(): HTMLElement {
-		const openai = this.#attempts.get("openai");
-		const again = button(t("Sign in again"), () => void this.#connect("openai"), {
+	#signInAgain(provider: Provider = "openai"): HTMLElement {
+		const attempt = this.#attempts.get(provider);
+		const again = button(t("Sign in again"), () => void this.#connect(provider), {
 			disabled:
 				this.#loading ||
 				!this.#client.onboardingAvailable ||
 				!this.#begin ||
-				Boolean(openai?.starting || openai?.login),
+				Boolean(attempt?.starting || attempt?.login),
 		});
 		again.dataset.action = "sign-in-again";
-		again.dataset.focusKey = "sign-in-again";
+		again.dataset.focusKey = provider === "openai" ? "sign-in-again" : `sign-in-again:${provider}`;
 		return again;
 	}
 	#shown(): readonly WebMemberConnection[] {

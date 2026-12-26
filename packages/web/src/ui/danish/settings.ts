@@ -307,10 +307,13 @@ export const SETTINGS: Record<string, string> = {
 	"Not in use. New Claude work goes to the login marked In use.":
 		"Ikke i brug. Nyt Claude-arbejde går til det login, der er markeret I brug.",
 	"Sign out of this Claude login?": "Log ud af dette Claude-login?",
-	"New Claude work moves to {email}. Work already running keeps this login until it ends.":
-		"Nyt Claude-arbejde flytter til {email}. Arbejde, der allerede kører, beholder dette login, til det er færdigt.",
-	"Pick the login new Claude work uses. Work already running keeps this one until it ends.":
-		"Vælg det login, nyt Claude-arbejde skal bruge. Arbejde, der allerede kører, beholder dette, til det er færdigt.",
+	"Chats this login pays for stop right away, also work that is running or waiting.":
+		"Chats, som dette login betaler for, stopper med det samme, også arbejde, der er i gang eller venter.",
+	"New Claude work moves to {email}. Chats this login pays for stop right away, also work that is running or waiting.":
+		"Nyt Claude-arbejde flytter til {email}. Chats, som dette login betaler for, stopper med det samme, også arbejde, der er i gang eller venter.",
+	"Pick the login new Claude work uses. Chats this login pays for stop right away, also work that is running or waiting.":
+		"Vælg det login, nyt Claude-arbejde skal bruge. Chats, som dette login betaler for, stopper med det samme, også arbejde, der er i gang eller venter.",
+	"Claude no longer accepts this sign-in.": "Claude godtager ikke længere dette login.",
 	"Use {email}": "Brug {email}",
 	"The Claude login could not be switched. Try again.": "Claude-login kunne ikke skiftes. Prøv igen.",
 	"1 reset": "1 nulstilling",

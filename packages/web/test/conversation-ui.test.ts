@@ -1829,7 +1829,7 @@ describe("conversation UI boundaries", () => {
 		retryButton()!.focus();
 		retryButton()!.click();
 		await settle();
-		expect(retry).toHaveBeenCalledExactlyOnceWith(run.runId, sponsor.sponsorBindingId, sponsor.sponsorVersion);
+		expect(retry).toHaveBeenCalledExactlyOnceWith(run.runId, sponsor);
 		expect(retryButton()?.textContent).toBe("Trying again…");
 		expect(retryButton()?.getAttribute("aria-disabled")).toBe("true");
 		// A second click while it runs does nothing, and the button keeps focus across the redraw.

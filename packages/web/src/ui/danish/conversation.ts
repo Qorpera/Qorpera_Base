@@ -243,6 +243,36 @@ export const CONVERSATION: Record<string, string> = {
 		"ChatGPT godtager ikke længere det login, der betaler for kørslen, så arbejdet stoppede. Det medlem, der ejer loginnet, kan logge ind igen under Indstillinger → AI-abonnementer.",
 	"ChatGPT did not accept this login's sign-in. Qorpera is renewing it, and the work tries again by itself in a few minutes.":
 		"ChatGPT godtog ikke loginnet. Qorpera fornyer det, og arbejdet prøver igen af sig selv om et par minutter.",
+	"Your message didn't go through: Claude got too many requests at once. The login is fine.":
+		"Din besked gik ikke igennem: Claude fik for mange forespørgsler på én gang. Loginnet er i orden.",
+	"Claude turned this run away because too many requests came at once. The login is fine.":
+		"Claude afviste kørslen, fordi der kom for mange forespørgsler på én gang. Loginnet er i orden.",
+	"Claude is busy with too many requests at once. This work waits a few minutes and then tries again by itself. The login is fine.":
+		"Claude har travlt med for mange forespørgsler på én gang. Arbejdet venter et par minutter og prøver så igen af sig selv. Loginnet er i orden.",
+	"Claude no longer accepts this login's sign-in, so the work stopped. Sign in again in Settings → AI subscriptions.":
+		"Claude godtager ikke længere loginnet, så arbejdet stoppede. Log ind igen under Indstillinger → AI-abonnementer.",
+	"Claude no longer accepts the sign-in of the login that pays for this run, so the work stopped. The member whose login it is can sign in again in Settings → AI subscriptions.":
+		"Claude godtager ikke længere det login, der betaler for kørslen, så arbejdet stoppede. Det medlem, der ejer loginnet, kan logge ind igen under Indstillinger → AI-abonnementer.",
+	"Claude did not accept this login's sign-in. The work waits a few minutes and then tries again by itself.":
+		"Claude godtog ikke loginnet. Arbejdet venter et par minutter og prøver så igen af sig selv.",
+	"Claude no longer accepts the login that pays for this work. The work waits until {time}. Sign in again with the same account in Settings → AI subscriptions, and it goes on.":
+		"Claude godtager ikke længere det login, der betaler for arbejdet. Arbejdet venter indtil {time}. Log ind igen med den samme konto under Indstillinger → AI-abonnementer, så fortsætter det.",
+	"Claude no longer accepts the login that pays for this work. The work waits until {time}. It goes on when the member whose login it is signs in again in Settings → AI subscriptions.":
+		"Claude godtager ikke længere det login, der betaler for arbejdet. Arbejdet venter indtil {time}. Det fortsætter, når det medlem, der ejer loginnet, logger ind igen under Indstillinger → AI-abonnementer.",
+	"Claude refused or could not answer this run's request. Check the login that pays for it in Settings → AI subscriptions, or choose another model for this conversation.":
+		"Claude afviste eller kunne ikke besvare kørslens forespørgsel. Tjek det login, der betaler for den, under Indstillinger → AI-abonnementer, eller vælg en anden model til denne samtale.",
+	"Claude refused or could not answer this run's request. The member whose login pays for it can check that login in Settings → AI subscriptions.":
+		"Claude afviste eller kunne ikke besvare kørslens forespørgsel. Det medlem, hvis login betaler for den, kan tjekke loginnet under Indstillinger → AI-abonnementer.",
+	"Claude had too much to do or a server error while this run was working. This is usually brief, and the login is fine.":
+		"Claude havde for meget at lave eller en serverfejl, mens kørslen arbejdede. Det går som regel hurtigt over, og loginnet er i orden.",
+	"The Claude login that paid for this work is no longer signed in, so the work stopped. Sign in to Claude in Settings → AI subscriptions, or choose another model for this conversation.":
+		"Det Claude-login, der betalte for arbejdet, er ikke længere logget ind, så arbejdet stoppede. Log ind på Claude under Indstillinger → AI-abonnementer, eller vælg en anden model til denne samtale.",
+	"The Claude login that paid for this work is no longer signed in, so the work stopped. The member whose login it was can sign in again in Settings → AI subscriptions.":
+		"Det Claude-login, der betalte for arbejdet, er ikke længere logget ind, så arbejdet stoppede. Det medlem, der ejede loginnet, kan logge ind igen under Indstillinger → AI-abonnementer.",
+	"The run could not load the Claude login that pays for it. Check that login in Settings → AI subscriptions, or choose another model for this conversation.":
+		"Kørslen kunne ikke hente det Claude-login, der betaler for den. Tjek loginnet under Indstillinger → AI-abonnementer, eller vælg en anden model til denne samtale.",
+	"Your Claude login needs to be connected again in Settings → AI subscriptions.":
+		"Dit Claude-login skal forbindes igen under Indstillinger → AI-abonnementer.",
 	"The run lost its connection while it was working. This is usually brief.":
 		"Kørslen mistede forbindelsen, mens den arbejdede. Det går som regel hurtigt over.",
 	"The run could not load the login that pays for it. Check that login in Settings → AI subscriptions, or choose another login for this conversation.":
@@ -291,6 +321,11 @@ export const CONVERSATION: Record<string, string> = {
 	"Switch to GPT": "Skift til GPT",
 	"GPT answers light messages. Claude Code does the work, on your Claude plan.":
 		"GPT svarer på lette beskeder. Claude Code gør arbejdet, på dit Claude-abonnement.",
+	"Claude answers here, on your Claude plan.": "Claude svarer her, på dit Claude-abonnement.",
+	"Claude is not available to you here. Sign in to Claude in Settings → AI subscriptions.":
+		"Du kan ikke bruge Claude her. Log ind på Claude under Indstillinger → AI-abonnementer.",
+	"With Claude picked, everyone who writes here needs their own Claude login.":
+		"Når Claude er valgt, skal alle, der skriver her, have deres eget Claude-login.",
 	"Gemini 4 Neon answers this conversation using your Gemini API key.":
 		"Gemini 4 Neon svarer i denne samtale med din Gemini-API-nøgle.",
 	"Your monthly Gemini spend cap was reached. Raise it in Settings or switch models.":
@@ -513,6 +548,15 @@ export const CONVERSATION: Record<string, string> = {
 	"Out of usage until {time}": "Forbruget er brugt op indtil {time}",
 	"Out of usage": "Forbruget er brugt op",
 	"Keep going with {account}": "Fortsæt med {account}",
+	"Claude can't answer you here right now. Sign in to Claude in Settings → AI subscriptions, or choose another model for this conversation.":
+		"Claude kan ikke svare dig her lige nu. Log ind på Claude under Indstillinger → AI-abonnementer, eller vælg en anden model til denne samtale.",
+	"Claude no longer accepts the sign-in for {email}. Sign in again in Settings → AI subscriptions, or choose another model for this conversation.":
+		"Claude godtager ikke længere loginnet for {email}. Log ind igen under Indstillinger → AI-abonnementer, eller vælg en anden model til denne samtale.",
+	"Claude no longer accepts your sign-in. Sign in again in Settings → AI subscriptions, or choose another model for this conversation.":
+		"Claude godtager ikke længere dit login. Log ind igen under Indstillinger → AI-abonnementer, eller vælg en anden model til denne samtale.",
+	"To answer here you need a ChatGPT login, or Claude chosen for this conversation. Add a login in Settings → AI subscriptions, or choose Claude as the model.":
+		"For at svare her skal du have et ChatGPT-login, eller Claude skal være valgt til samtalen. Tilføj et login under Indstillinger → AI-abonnementer, eller vælg Claude som model.",
+	"Claude is out of usage": "Claude-forbruget er brugt op",
 	"Claude is out of usage until {time}": "Claude-forbruget er brugt op indtil {time}",
 	"{account} is used up. Keep going with {other}": "{account} er brugt op. Fortsæt med {other}",
 	"New Claude work now uses {account}": "Nyt Claude-arbejde bruger nu {account}",
@@ -533,6 +577,8 @@ export const CONVERSATION: Record<string, string> = {
 	"Login: {account}": "Login: {account}",
 	"Pays for your messages in this conversation. Applies from your next message.":
 		"Betaler for dine beskeder i denne samtale. Gælder fra din næste besked.",
+	"Pays for all your new Claude work, in every conversation and company.":
+		"Betaler for alt dit nye Claude-arbejde, i alle samtaler og virksomheder.",
 	"Pays for your messages in this group chat. Applies from your next message.":
 		"Betaler for dine beskeder i denne gruppechat. Gælder fra din næste besked.",
 

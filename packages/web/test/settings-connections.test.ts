@@ -2480,7 +2480,7 @@ describe("several Claude logins, one In use", () => {
 		const strip = claudeLoginCard(id(70))!.querySelector<HTMLElement>(".connection-resets.is-ready")!;
 		expect(strip.querySelector("strong")!.textContent).toBe("Sign out of this Claude login?");
 		expect(strip.querySelector("small")!.textContent).toBe(
-			"New Claude work moves to home@example.com. Work already running keeps this login until it ends.",
+			"New Claude work moves to home@example.com. Chats this login pays for stop right away, also work that is running or waiting.",
 		);
 		expect(buttons(strip)).toEqual(["Sign out", "Cancel"]);
 		press(strip, "Cancel");
@@ -2511,9 +2511,38 @@ describe("several Claude logins, one In use", () => {
 		await settle();
 		const strip = claudeLoginCard(id(70))!.querySelector<HTMLElement>(".connection-resets")!;
 		expect(strip.querySelector("small")!.textContent).toBe(
-			"Pick the login new Claude work uses. Work already running keeps this one until it ends.",
+			"Pick the login new Claude work uses. Chats this login pays for stop right away, also work that is running or waiting.",
 		);
 		expect(buttons(strip)).toEqual(["Use home@example.com", "Use spare@example.com", "Cancel"]);
+	});
+
+	it("warns before the only login is signed out, and signs out on the second press", async () => {
+		const { client } = await several([{ ...work }]);
+		press(claudeLoginCard(id(70))!, "Sign out");
+		await settle();
+		expect(client.signOutClaude).not.toHaveBeenCalled();
+		const strip = claudeLoginCard(id(70))!.querySelector<HTMLElement>(".connection-resets.is-ready")!;
+		expect(strip.querySelector("small")!.textContent).toBe(
+			"Chats this login pays for stop right away, also work that is running or waiting.",
+		);
+		expect(buttons(strip)).toEqual(["Sign out", "Cancel"]);
+		press(strip, "Sign out");
+		await settle();
+		expect(client.signOutClaude).toHaveBeenCalledExactlyOnceWith(id(70), expect.any(AbortSignal), undefined);
+	});
+
+	it("says a login Claude no longer accepts needs a new sign-in, and never offers it as the next one", async () => {
+		const { client } = await several([{ ...work }, { ...home, needsSignIn: true }, { ...spare }]);
+		const refused = claudeLoginCard(id(72))!;
+		expect(refused.querySelector('[role="status"]')!.textContent).toBe("Claude no longer accepts this sign-in.");
+		expect(buttons(refused)).toEqual(["Sign in again", "Sign out"]);
+		press(claudeLoginCard(id(70))!, "Sign out");
+		await settle();
+		const strip = claudeLoginCard(id(70))!.querySelector<HTMLElement>(".connection-resets")!;
+		expect(strip.textContent).toContain("New Claude work moves to spare@example.com.");
+		press(refused, "Sign in again");
+		await settle();
+		expect(vi.mocked(client.beginProviderLogin).mock.calls[0]![0].provider).toBe("anthropic");
 	});
 
 	it("says so when Use this could not switch the login, and keeps the tag where it was", async () => {

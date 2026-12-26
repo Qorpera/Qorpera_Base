@@ -7,7 +7,9 @@ import {
 } from "../cloud/company-folder-writes.ts";
 import type { WebNativeSubscription } from "../cloud/native-subscription.ts";
 import { UUID_PATTERN } from "../cloud/parse.ts";
+import type { SessionClaude } from "../cloud/payer.ts";
 import { type SessionExecutionSponsor, selectSessionExecutionSponsor } from "../cloud/session-input.ts";
+import { modelProvider } from "../cloud/session-model.ts";
 import { t } from "../ui/preferences.ts";
 import { type CompanyController, draftReplaced } from "./company.ts";
 import type { WorkspaceActions } from "./workspace-actions.ts";
@@ -18,7 +20,11 @@ import type { WorkspaceActions } from "./workspace-actions.ts";
  * (folder core C4, P34a-2); the commit's hook opens its room and conversation. */
 export function createConversationStarter(options: {
 	company: CompanyController;
-	native: Pick<WebNativeSubscription, "listConnections" | "selectSessionAccount" | "refreshAccountMetadata">;
+	native: Pick<
+		WebNativeSubscription,
+		"listConnections" | "selectSessionAccount" | "refreshAccountMetadata" | "sessionClaude"
+	>;
+	conversationDefault?: (signal: AbortSignal) => Promise<string>;
 	folder: (signal: AbortSignal) => WebMemberFolder;
 	current: () => void;
 	send: (sessionId: string, text: string, signal: AbortSignal) => Promise<boolean>;
@@ -59,22 +65,40 @@ export function createConversationStarter(options: {
 		}
 		busy = true;
 		try {
-			if (options.native.refreshAccountMetadata) {
-				await options.native.refreshAccountMetadata(signal);
+			const claudeWillAnswer = async (): Promise<boolean> => {
+				try {
+					const thread = ids.length === 1 ? company.primarySessionFor(ids[0]!) : undefined;
+					if (thread && options.native.sessionClaude)
+						return (await options.native.sessionClaude(thread.sessionId, signal))?.runs === true;
+					const model = await options.conversationDefault?.(signal);
+					return model !== undefined && modelProvider(model) === "anthropic";
+				} catch {
+					return false;
+				}
+			};
+			let sponsor: SessionExecutionSponsor | undefined;
+			try {
+				if (options.native.refreshAccountMetadata) {
+					await options.native.refreshAccountMetadata(signal);
+					check();
+				}
+				const observed = await options.native.listConnections(signal);
+				check();
+				for (const connection of observed.connections) {
+					try {
+						sponsor = selectSessionExecutionSponsor(observed, connection.connectionId, company.userId);
+						break;
+					} catch {
+						// Check account availability before creating a conversation.
+					}
+				}
+				if (!sponsor)
+					throw new Error(t("Connect a model account in Settings → AI subscriptions to send messages."));
+			} catch (error) {
+				check();
+				if (!(await claudeWillAnswer())) throw error;
 				check();
 			}
-			const observed = await options.native.listConnections(signal);
-			check();
-			let sponsor: SessionExecutionSponsor | undefined;
-			for (const connection of observed.connections) {
-				try {
-					sponsor = selectSessionExecutionSponsor(observed, connection.connectionId, company.userId);
-					break;
-				} catch {
-					// Check account availability before creating a conversation.
-				}
-			}
-			if (!sponsor) throw new Error(t("Connect a model account in Settings → AI subscriptions to send messages."));
 			let sessionId: string;
 			if (ids.length === 1) {
 				sessionId = await company.openStaffConversation(company.staffById(ids[0]!)!);
@@ -139,7 +163,15 @@ export function createConversationStarter(options: {
 					throw new Error(t("The group chat is still opening. Send again to retry the same conversation."));
 				sessionId = session.sessionId;
 			}
-			if (options.native.selectSessionAccount) {
+			let claude: SessionClaude | undefined;
+			if (options.native.sessionClaude) {
+				claude = await options.native.sessionClaude(sessionId, signal).catch(() => undefined);
+				check();
+				company.setSessionClaude(sessionId, claude);
+			}
+			if (!claude?.runs && !sponsor)
+				throw new Error(t("Connect a model account in Settings → AI subscriptions to send messages."));
+			if (options.native.selectSessionAccount && !claude?.runs) {
 				const connectionId = await options.native.selectSessionAccount(sessionId, signal);
 				check();
 				if (!connectionId)

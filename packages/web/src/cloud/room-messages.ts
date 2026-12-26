@@ -1,6 +1,7 @@
 import { isRecord, isUuidAnyCase } from "@qorpera/contracts";
 import { withScopedCloudDeadline } from "./abort-scope.ts";
 import { type Cloud, CloudRpcError } from "./client.ts";
+import { CLAUDE_PAYER, claudeRefused, type PayerChoice, payerArgs } from "./payer.ts";
 import { type MessageQuote, parseQuotes } from "./quotes.ts";
 import { fetchScopedCloudRpc, parseScopedCloudOrigin } from "./scoped-rpc.ts";
 
@@ -12,8 +13,7 @@ export interface RoomMessageInput {
 	text: string;
 	images?: readonly { objectSha256: string; bytes: number; mediaType: string }[];
 	quotes?: readonly MessageQuote[];
-	sponsorBindingId: string;
-	sponsorVersion: number;
+	payer: PayerChoice;
 	// WHY: Skip qorpera_list_company_rooms when roomId already came from the session scope; post RPC enforces authority.
 	skipDiscovery?: boolean;
 }
@@ -69,8 +69,7 @@ export function createWebRoomMessages(
 									"text",
 									"images",
 									"quotes",
-									"sponsorBindingId",
-									"sponsorVersion",
+									"payer",
 									"skipDiscovery",
 								].includes(key),
 						)
@@ -96,7 +95,7 @@ export function createWebRoomMessages(
 						request.sessionId,
 						request.environmentId,
 						request.clientInputId,
-						request.sponsorBindingId,
+						...(request.payer === CLAUDE_PAYER ? [] : [request.payer.sponsorBindingId]),
 					])
 						roomUuid(value);
 					if (
@@ -104,8 +103,8 @@ export function createWebRoomMessages(
 						!request.text.trim() ||
 						request.text.includes("\0") ||
 						new TextEncoder().encode(request.text).length > 65536 ||
-						!Number.isSafeInteger(request.sponsorVersion) ||
-						request.sponsorVersion < 1
+						(request.payer !== CLAUDE_PAYER &&
+							(!Number.isSafeInteger(request.payer.sponsorVersion) || request.payer.sponsorVersion < 1))
 					)
 						throw new Error("Room message is invalid.");
 					const quotes = request.quotes?.length ? parseQuotes(request.quotes, request.text) : undefined;
@@ -123,11 +122,18 @@ export function createWebRoomMessages(
 							deadline,
 							checkCurrent: () => current(request.sessionId),
 							authErrorMessage: "Room member account changed.",
-							onStatus: (response) => {
+							onStatus: async (response, readError) => {
 								if (response.status === 401 || response.status === 403)
 									throw new CloudRpcError(
 										method,
 										{ message: "You do not have permission to post in this room.", code: "42501" },
+										response.status,
+									);
+								const failure = await readError();
+								if (failure.code === "QRC04")
+									throw new CloudRpcError(
+										method,
+										{ message: "Claude is not available to you in this conversation.", code: failure.code },
 										response.status,
 									);
 								throw new Error("Room response is unavailable.");
@@ -169,8 +175,7 @@ export function createWebRoomMessages(
 								images: images.map((image) => ({ ...image })),
 								...(quotes ? { quotes } : {}),
 							},
-							p_sponsor_binding_id: request.sponsorBindingId,
-							p_sponsor_version: request.sponsorVersion,
+							...payerArgs(request.payer),
 						}),
 					);
 					if (
@@ -204,7 +209,7 @@ export function createWebRoomMessages(
 					return result;
 				})
 				.catch((error: unknown) => {
-					if (error instanceof CloudRpcError && error.denied) throw error;
+					if (error instanceof CloudRpcError && (error.denied || claudeRefused(error))) throw error;
 					throw new Error("Room message could not be confirmed. Refresh the conversation before trying again.");
 				});
 		},
