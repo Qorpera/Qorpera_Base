@@ -1,0 +1,449 @@
+// @vitest-environment jsdom
+import {
+	CloudSurfacesError,
+	SURFACE_CLAUDE_STATES,
+	type SurfaceClaude,
+	surfaceClaude,
+} from "@qorpera/cloud-client/surfaces";
+import type { SurfaceAutomationSummary, SurfaceSession, SurfaceSummary } from "@qorpera/contracts";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { automationOwnerView } from "../src/app/automation-owner.ts";
+import { claudeCannotStart, claudeLine, closedByClaude } from "../src/app/surface-claude.ts";
+import type { SurfacesStore } from "../src/app/surfaces-store.ts";
+import { AppWorkbenchView } from "../src/app/views/app-workbench-view.ts";
+import { SurfaceAgentsWindow } from "../src/app/views/surface-agents-window.ts";
+import { crewLook } from "../src/app/views/surface-crew.ts";
+import { openScheduleAgentSheet } from "../src/app/views/surface-migration-sheet.ts";
+import { SurfaceSessionDrawer, sessionMark } from "../src/app/views/surface-session-drawer.ts";
+import { SurfaceView } from "../src/app/views/surface-view.ts";
+import { fmtTime } from "../src/ui/dom.ts";
+import { setLanguagePreference, untranslated } from "../src/ui/preferences.ts";
+import { id, settle } from "./fixtures.ts";
+import {
+	CHANGES,
+	fakeClient,
+	MESSAGE_IDS,
+	SESSION,
+	SURFACE,
+	session,
+	sessionMessage,
+	storeWith,
+	summary,
+	workspace,
+} from "./surface-fixtures.ts";
+
+const RESET = "2099-01-01T00:00:00.000Z";
+const REFUSED =
+	"Your Claude login can't pay for this right now. Sign in to Claude in Settings → AI subscriptions, then try again.";
+const TEAMMATE = "This session runs on Sofie's Claude login. Start your own session to go on.";
+const app: SurfaceSummary = summary({
+	slug: "web-app",
+	kind: "web_app",
+	icon: "spark",
+	repositoryKey: "qorpera/app-a",
+	repositorySubpath: "packages/web",
+	defaultBranch: "main",
+});
+const cleanups: (() => void)[] = [];
+
+beforeEach(() => {
+	setLanguagePreference("en");
+	localStorage.clear();
+});
+afterEach(() => {
+	for (const cleanup of cleanups.splice(0).reverse()) cleanup();
+	document.body.replaceChildren();
+	setLanguagePreference("system");
+	vi.restoreAllMocks();
+});
+
+const claude = (more: Partial<SurfaceClaude> = {}): SurfaceClaude => ({
+	own: true,
+	state: "ok",
+	resetsAt: null,
+	ownerName: "Sofie",
+	...more,
+});
+function paid(more: Partial<SurfaceClaude> = {}, overrides: Partial<SurfaceSession> = {}): SurfaceSession {
+	return { ...session([], overrides), claude: claude(more) } as SurfaceSession;
+}
+const refused = () => Promise.reject(new CloudSurfacesError("Words of the server", "QRC04"));
+
+async function storeOf(
+	sessions: readonly SurfaceSession[],
+	client: Parameters<typeof fakeClient>[0] = {},
+	surface = summary(),
+): Promise<SurfacesStore> {
+	const store = storeWith(
+		fakeClient({
+			listSurfaces: vi.fn(async () => [surface]),
+			getSurfaceWorkspace: vi.fn(async () => workspace(sessions, { surface })),
+			...client,
+		}),
+	);
+	cleanups.push(() => store.dispose());
+	await store.load();
+	await store.openSurface(surface.slug);
+	return store;
+}
+function lifetime(): AbortSignal {
+	const abort = new AbortController();
+	cleanups.push(() => abort.abort());
+	return abort.signal;
+}
+
+describe("whose Claude login pays for a session", () => {
+	const time = fmtTime(RESET);
+	const lines: Record<SurfaceClaude["state"], readonly [string, string]> = {
+		ok: ["Runs on your Claude login.", "Runs on Sofie's Claude login."],
+		used_up: [
+			`Your Claude login is used up until ${time}. Work here waits until then.`,
+			`Sofie's Claude login is used up until ${time}. Work here waits until then.`,
+		],
+		sign_in: [
+			"Work here waits for you to sign in to Claude again in Settings → AI subscriptions.",
+			"Work here waits for Sofie to sign in to Claude again.",
+		],
+		slots: [
+			"Your Claude login is busy with other work. Work here starts when there is room.",
+			"Sofie's Claude login is busy with other work. Work here starts when there is room.",
+		],
+		ended: [
+			"Your Claude login is signed out, so work here has stopped. Sign in to Claude in Settings → AI subscriptions, then reply here to go on.",
+			"Sofie's Claude login is signed out, so work here has stopped.",
+		],
+		off: ["Claude can't run work here right now.", "Claude can't run work here right now."],
+	};
+
+	it.each(SURFACE_CLAUDE_STATES)("says it to the owner and to a teammate: %s", (state) => {
+		const resetsAt = state === "used_up" ? RESET : null;
+		expect(claudeLine(paid({ state, resetsAt }, { state: "running" }))).toBe(lines[state][0]);
+		expect(claudeLine(paid({ own: false, state, resetsAt }, { state: "running" }))).toBe(lines[state][1]);
+	});
+
+	it("says it in Danish, for a failed session and a teammate without a name too", () => {
+		setLanguagePreference("da");
+		for (const own of [true, false])
+			for (const state of SURFACE_CLAUDE_STATES)
+				for (const at of ["running", "failed"] as const)
+					for (const resetsAt of [RESET, null]) {
+						const said = claudeLine(paid({ own, state, resetsAt, ownerName: null }, { state: at }))!;
+						expect(said).not.toMatch(/ChatGPT|OpenAI|Codex/);
+					}
+		expect(closedByClaude(paid({ own: false }))).toBe(
+			"Sessionen kører på Sofies Claude-login. Start din egen session for at gå videre.",
+		);
+		expect(claudeCannotStart()).toBe(
+			"Dit Claude-login kan ikke betale for det lige nu. Log ind på Claude under Indstillinger → AI-abonnementer, og prøv igen.",
+		);
+		expect(untranslated()).toEqual([]);
+	});
+
+	it("says nothing on a session Claude does not pay for, or one that is over", () => {
+		expect(claudeLine(session([], { state: "running" }))).toBeUndefined();
+		expect(closedByClaude(session([]))).toBeUndefined();
+		expect(claudeLine(paid({}, { state: "completed" }))).toBeUndefined();
+		expect(sessionMark(session([], { state: "running" }))).toEqual({ mark: "is-running", label: "" });
+		expect(crewLook(session([], { state: "running" })).label).toBe("Working");
+	});
+
+	it("does not call a waiting session working", () => {
+		for (const state of ["used_up", "sign_in", "slots"] as const) {
+			expect(sessionMark(paid({ state }, { state: "running" }))).toEqual({ mark: "", label: "Waiting" });
+			expect(crewLook(paid({ state }, { state: "queued" })).label).toBe("Waiting");
+		}
+		expect(crewLook(paid({}, { state: "running" })).label).toBe("Working");
+	});
+});
+
+describe("a refusal of Claude on an Interface", () => {
+	it("shows one sentence and keeps no dead retry: start, reply, retry, hand-off, reconcile", async () => {
+		const start = vi.fn(refused);
+		const reply = vi.fn(refused);
+		const store = await storeOf([paid({}, { state: "failed" })], {
+			startSurfaceSession: start,
+			replySurfaceSession: reply,
+			spawnCrossSurfaceSession: vi.fn(refused),
+			reconcileChanges: vi.fn(refused),
+			ensureSurfaceReconciliation: vi.fn(refused),
+		});
+		const said = async (work: Promise<unknown>) => {
+			const result = await work;
+			const error = store.state.error;
+			store.clearError();
+			return [Boolean(result), error];
+		};
+		expect(await said(store.startSession(SURFACE, "Build it"))).toEqual([false, REFUSED]);
+		expect(await said(store.reply(SESSION, "Go on"))).toEqual([false, REFUSED]);
+		expect(await said(store.retrySession(SESSION))).toEqual([false, REFUSED]);
+		expect(
+			await said(
+				store.spawnCrossSurfaceSession({
+					sourceSurfaceId: SURFACE,
+					targetSurfaceSlug: "website",
+					prompt: "Carry on",
+				}),
+			),
+		).toEqual([false, REFUSED]);
+		expect(await said(store.reconcileChanges(SURFACE, [CHANGES[0]]))).toEqual([false, REFUSED]);
+		expect(await said(store.ensureReconciliation(SURFACE, [CHANGES[0]], [], true))).toEqual([false, REFUSED]);
+		expect(store.state.notes).toEqual([]);
+		expect(store.state.busy).toEqual({});
+		reply.mockResolvedValueOnce(paid({}, { state: "running" }) as never);
+		expect(await store.reply(SESSION, "Go on")).toBe(true);
+	});
+
+	it("keeps other refusals in the words they had", async () => {
+		const store = await storeOf([session([])], {
+			startSurfaceSession: vi.fn(async () => {
+				throw new CloudSurfacesError("Another refusal", "55000");
+			}),
+		});
+		await store.startSession(SURFACE, "Build it");
+		expect(store.state.error).toBe("Another refusal");
+	});
+
+	it("leaves the typed text in the workbench, for a new session and for a reply", async () => {
+		const store = await storeOf(
+			[paid({}, { state: "ready" })],
+			{ startSurfaceSession: vi.fn(refused), replySurfaceSession: vi.fn(refused) },
+			app,
+		);
+		const view = new AppWorkbenchView({ store, mount: () => undefined, openMigration: () => undefined }, lifetime());
+		document.body.append(view.el);
+		const send = async (text: string) => {
+			view.update(store.state.surfaces[0]!);
+			const input = view.el.querySelector<HTMLTextAreaElement>(".workbench-composer-input")!;
+			input.value = text;
+			input.dispatchEvent(new Event("input", { bubbles: true }));
+			view.el
+				.querySelector<HTMLFormElement>(".workbench-composer")!
+				.dispatchEvent(new Event("submit", { cancelable: true, bubbles: true }));
+			await settle();
+			return input.value;
+		};
+		store.selectTrack(app.id, null);
+		expect(await send("Build it")).toBe("Build it");
+		store.selectTrack(app.id, SESSION);
+		expect(await send("Go on")).toBe("Go on");
+		expect(store.state.error).toBe(REFUSED);
+	});
+
+	it("puts the first request of a new Interface back in its field", async () => {
+		const store = await storeOf([], {
+			createSurface: vi.fn(async () => summary()),
+			startSurfaceSession: vi.fn(refused),
+		});
+		await store.createSurface({ title: "Website", archetype: "live_build", initialPrompt: "Build a shop" });
+		await settle();
+		const view = new SurfaceView({ store, mount: () => undefined, openMigration: () => undefined }, "website");
+		cleanups.push(() => view.dispose());
+		document.body.append(view.el);
+		view.update();
+		const values = [...view.el.querySelectorAll<HTMLTextAreaElement>("textarea")].map((input) => input.value);
+		expect(values).toContain("Build a shop");
+		expect(store.takeUnsentStart(SURFACE)).toBeUndefined();
+	});
+});
+
+describe("a teammate in a session on someone else's Claude login", () => {
+	const theirs = paid(
+		{ own: false },
+		{ state: "needs_input", question: { text: "Blue or red?", options: ["Blue", "Red"] } },
+	);
+
+	it("finds the reply field and the answers closed in the drawer, with the sentence", async () => {
+		const reply = vi.fn(refused);
+		const store = await storeOf([theirs], { replySurfaceSession: reply });
+		const drawer = new SurfaceSessionDrawer(store, lifetime());
+		document.body.append(drawer.el);
+		store.openDrawer(SURFACE, SESSION);
+		drawer.update(store.state.surfaces[0]!);
+		const input = drawer.el.querySelector<HTMLInputElement>(".surface-drawer-input")!;
+		expect([input.disabled, input.placeholder]).toEqual([true, TEAMMATE]);
+		expect(drawer.el.querySelector(".surface-drawer-working")!.textContent).toBe("Runs on Sofie's Claude login.");
+		for (const answer of drawer.el.querySelectorAll<HTMLButtonElement>(".surface-answer"))
+			expect(answer.disabled).toBe(true);
+		await settle();
+		expect(await store.reply(SESSION, "Blue")).toBe(false);
+		expect(store.state.error).toBe(TEAMMATE);
+		expect(reply).not.toHaveBeenCalled();
+	});
+
+	it("finds them closed in the workbench and the agents window", async () => {
+		const store = await storeOf([theirs], {}, app);
+		const view = new AppWorkbenchView({ store, mount: () => undefined, openMigration: () => undefined }, lifetime());
+		document.body.append(view.el);
+		store.selectTrack(app.id, SESSION);
+		view.update(store.state.surfaces[0]!);
+		const input = view.el.querySelector<HTMLTextAreaElement>(".workbench-composer-input")!;
+		expect([input.disabled, input.placeholder]).toEqual([true, TEAMMATE]);
+		expect(view.el.querySelector(".workbench-composer-length")!.textContent).toBe("Runs on Sofie's Claude login.");
+		for (const answer of view.el.querySelectorAll<HTMLButtonElement>(".workbench-answer"))
+			expect(answer.disabled).toBe(true);
+
+		const agents = new SurfaceAgentsWindow(store, lifetime());
+		agents.update(store.state.surfaces[0]!);
+		const reply = agents.el.querySelector<HTMLInputElement>(".surface-agent-reply-input")!;
+		expect([reply.disabled, reply.placeholder]).toEqual([true, TEAMMATE]);
+		expect(agents.el.textContent).toContain("Runs on Sofie's Claude login.");
+	});
+
+	it("leaves the owner's field and answers open, and an ordinary session as it was", async () => {
+		for (const [listed, line] of [
+			[{ ...theirs, claude: claude() } as SurfaceSession, "Runs on your Claude login."],
+			[session([], { state: "needs_input", question: theirs.question }), undefined],
+		] as const) {
+			const store = await storeOf([listed]);
+			const drawer = new SurfaceSessionDrawer(store, lifetime());
+			store.openDrawer(SURFACE, SESSION);
+			drawer.update(store.state.surfaces[0]!);
+			const input = drawer.el.querySelector<HTMLInputElement>(".surface-drawer-input")!;
+			expect([input.disabled, input.placeholder]).toEqual([false, "Steer this session…"]);
+			expect(drawer.el.querySelector<HTMLButtonElement>(".surface-answer")!.disabled).toBe(false);
+			expect(drawer.el.querySelector(".surface-drawer-working")?.textContent).toBe(line);
+		}
+	});
+});
+
+describe("a session that failed on Claude", () => {
+	const STORED =
+		"The Claude login that pays for this session cannot pay right now. Its owner can sign in to Claude in Settings, then reply here to go on.";
+	async function failed(more: Partial<SurfaceClaude>) {
+		const messages = [sessionMessage(MESSAGE_IDS[0], "system", STORED)];
+		const store = await storeOf([paid(more, { state: "failed", messages })]);
+		const drawer = new SurfaceSessionDrawer(store, lifetime());
+		document.body.append(drawer.el);
+		store.openDrawer(SURFACE, SESSION);
+		drawer.update(store.state.surfaces[0]!);
+		return {
+			text: drawer.el.querySelector(".surface-failed p")!.textContent,
+			retry: drawer.el.querySelector<HTMLButtonElement>('[data-act="retry-session"]')!,
+			said: drawer.el.querySelector(".surface-system-text")!.textContent,
+		};
+	}
+
+	it("names Claude and asks its owner to reply", async () => {
+		const plain = await failed({});
+		expect(plain.text).toBe("The work on Claude stopped before it was done. Reply here to go on.");
+		expect(plain.retry.disabled).toBe(false);
+		expect((await failed({ state: "ended" })).text).toBe(
+			"The work stopped because Claude needs you to sign in. Sign in to Claude in Settings → AI subscriptions, then reply here to go on.",
+		);
+	});
+
+	it("tells a teammate who can go on, with no Retry to press", async () => {
+		const theirs = await failed({ own: false, state: "ended" });
+		expect(theirs.text).toBe(
+			"The work on Sofie's Claude login stopped before it was done. Only Sofie can go on here.",
+		);
+		expect(theirs.retry.disabled).toBe(true);
+	});
+
+	it("shows the stored sentence in Danish", async () => {
+		setLanguagePreference("da");
+		expect((await failed({})).said).toBe(
+			"Det Claude-login, der betaler for sessionen, kan ikke betale lige nu. Ejeren kan logge ind på Claude under Indstillinger og så svare her for at gå videre.",
+		);
+	});
+});
+
+describe("a scheduled agent on a Claude login", () => {
+	const base: SurfaceAutomationSummary = {
+		id: id(10),
+		key: "tidy",
+		title: "Tidy",
+		prompt: "Tidy the shop",
+		scheduleSummary: "Every day · 09:00",
+		targetSurfaceSlug: "website",
+		outputMode: "surface_session",
+		enabled: false,
+		status: "needs_attention",
+		lastRunAt: null,
+		lastOutcomeSummary: null,
+		nextRunAt: null,
+		ownable: true,
+		ownerUserId: id(1),
+		offer: null,
+	};
+	const on = (more: Partial<SurfaceClaude>) => ({ ...base, claude: claude(more) }) as SurfaceAutomationSummary;
+	const members = [
+		{
+			userId: id(1),
+			email: "sofie@example.test",
+			displayName: "Sofie",
+			role: "owner" as const,
+			joinedAt: "2026-11-23T08:00:00.000Z",
+		},
+	];
+	const note = (automation: SurfaceAutomationSummary) =>
+		automationOwnerView(automation, id(2), "contributor", members).note;
+
+	it("says why it is paused, and keeps today's words without Claude", () => {
+		expect(note(on({ state: "sign_in" }))).toBe("Paused: sign in to Claude again");
+		expect(note(on({ own: false, state: "ended" }))).toBe("Paused: Sofie needs to sign in to Claude again");
+		expect(note(on({ state: "off" }))).toBe("Paused: Claude can't run work here right now");
+		expect(note(base)).toBe("Paused: no model account pays for it");
+	});
+
+	function sheet(store: SurfacesStore, existing?: SurfaceAutomationSummary) {
+		const dialog = HTMLDialogElement.prototype;
+		dialog.showModal ??= function (this: HTMLDialogElement) {
+			this.open = true;
+		};
+		dialog.close ??= function (this: HTMLDialogElement) {
+			this.open = false;
+		};
+		openScheduleAgentSheet(store, existing);
+		const el = document.querySelector<HTMLElement>(".surface-schedule-sheet")!;
+		return {
+			el,
+			name: el.querySelector<HTMLInputElement>("input.surface-create-input")!,
+			prompt: el.querySelector<HTMLTextAreaElement>("textarea.surface-create-prompt")!,
+			save: el.querySelector<HTMLButtonElement>('button[type="submit"]')!,
+			status: () => el.querySelector(".surface-sheet-status")!.textContent,
+		};
+	}
+
+	it("keeps what was typed when Claude cannot pay for it", async () => {
+		const store = await storeOf([], { createAutomation: vi.fn(refused), toggleAutomation: vi.fn(refused) });
+		const open = sheet(store);
+		open.name.value = "Tidy";
+		open.prompt.value = "Tidy the shop";
+		open.el.querySelector("form")!.dispatchEvent(new Event("submit", { cancelable: true }));
+		await settle();
+		expect([open.name.value, open.prompt.value, open.status(), open.save.disabled]).toEqual([
+			"Tidy",
+			"Tidy the shop",
+			REFUSED,
+			false,
+		]);
+		store.clearError();
+		store.store.set({ automations: [on({})] });
+		expect(await store.toggleAutomation(base.id, true)).toBe(false);
+		expect(store.state.error).toBe(REFUSED);
+	});
+
+	it("lets a teammate turn it off but not on, and change nothing in it", async () => {
+		const said = "This runs on Sofie's Claude login. Only Sofie can change it or turn it on.";
+		const toggle = vi.fn(async () => on({ own: false }));
+		const store = await storeOf([], { toggleAutomation: toggle });
+		store.store.set({ automations: [on({ own: false })] });
+		expect(await store.toggleAutomation(base.id, true)).toBe(false);
+		expect(store.state.error).toBe(said);
+		expect(toggle).not.toHaveBeenCalled();
+		expect(await store.toggleAutomation(base.id, false)).toBe(true);
+		const open = sheet(store, on({ own: false }));
+		expect([open.name.disabled, open.prompt.disabled, open.save.disabled, open.status()]).toEqual([
+			true,
+			true,
+			true,
+			said,
+		]);
+	});
+});
+
+it("reads the payer off an item and nothing off one without it", () => {
+	expect(surfaceClaude(paid({ state: "slots" }))?.state).toBe("slots");
+	expect(surfaceClaude(session([]))).toBeUndefined();
+});

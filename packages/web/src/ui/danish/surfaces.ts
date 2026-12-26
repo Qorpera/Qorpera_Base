@@ -343,6 +343,47 @@ export const SURFACES: Record<string, string> = {
 	"This session failed. Retry to try again.": "Denne session mislykkedes. Prøv igen for at fortsætte.",
 	"Merging “{title}”…": "Fletter “{title}”…",
 	"{name}'s turn": "{name}s tur",
+
+	"Your Claude login can't pay for this right now. Sign in to Claude in Settings → AI subscriptions, then try again.":
+		"Dit Claude-login kan ikke betale for det lige nu. Log ind på Claude under Indstillinger → AI-abonnementer, og prøv igen.",
+	"This session runs on {name}'s Claude login. Start your own session to go on.":
+		"Sessionen kører på {name}s Claude-login. Start din egen session for at gå videre.",
+	"Runs on your Claude login.": "Kører på dit Claude-login.",
+	"Runs on {name}'s Claude login.": "Kører på {name}s Claude-login.",
+	"Your Claude login is used up until {time}. Work here waits until then.":
+		"Dit Claude-login er brugt op indtil {time}. Arbejdet her venter så længe.",
+	"{name}'s Claude login is used up until {time}. Work here waits until then.":
+		"{name}s Claude-login er brugt op indtil {time}. Arbejdet her venter så længe.",
+	"Your Claude login is used up. Work here waits until it resets.":
+		"Dit Claude-login er brugt op. Arbejdet her venter, til det nulstilles.",
+	"{name}'s Claude login is used up. Work here waits until it resets.":
+		"{name}s Claude-login er brugt op. Arbejdet her venter, til det nulstilles.",
+	"Work here waits for you to sign in to Claude again in Settings → AI subscriptions.":
+		"Arbejdet her venter på, at du logger ind på Claude igen under Indstillinger → AI-abonnementer.",
+	"Work here waits for {name} to sign in to Claude again.":
+		"Arbejdet her venter på, at {name} logger ind på Claude igen.",
+	"Your Claude login is busy with other work. Work here starts when there is room.":
+		"Dit Claude-login har travlt med andet arbejde. Arbejdet her starter, når der er plads.",
+	"{name}'s Claude login is busy with other work. Work here starts when there is room.":
+		"{name}s Claude-login har travlt med andet arbejde. Arbejdet her starter, når der er plads.",
+	"Your Claude login is signed out, so work here has stopped. Sign in to Claude in Settings → AI subscriptions, then reply here to go on.":
+		"Dit Claude-login er logget ud, så arbejdet her er stoppet. Log ind på Claude under Indstillinger → AI-abonnementer, og svar så her for at gå videre.",
+	"{name}'s Claude login is signed out, so work here has stopped.":
+		"{name}s Claude-login er logget ud, så arbejdet her er stoppet.",
+	"Claude can't run work here right now.": "Claude kan ikke arbejde her lige nu.",
+	"The work on {name}'s Claude login stopped before it was done. Only {name} can go on here.":
+		"Arbejdet på {name}s Claude-login stoppede, før det var færdigt. Kun {name} kan gå videre her.",
+	"The work stopped because Claude needs you to sign in. Sign in to Claude in Settings → AI subscriptions, then reply here to go on.":
+		"Arbejdet stoppede, fordi du skal logge ind på Claude. Log ind på Claude under Indstillinger → AI-abonnementer, og svar så her for at gå videre.",
+	"The work on Claude stopped before it was done. Reply here to go on.":
+		"Arbejdet på Claude stoppede, før det var færdigt. Svar her for at gå videre.",
+	"The Claude login that pays for this session cannot pay right now. Its owner can sign in to Claude in Settings, then reply here to go on.":
+		"Det Claude-login, der betaler for sessionen, kan ikke betale lige nu. Ejeren kan logge ind på Claude under Indstillinger og så svare her for at gå videre.",
+	"Paused: sign in to Claude again": "På pause: log ind på Claude igen",
+	"Paused: {name} needs to sign in to Claude again": "På pause: {name} skal logge ind på Claude igen",
+	"Paused: Claude can't run work here right now": "På pause: Claude kan ikke arbejde her lige nu",
+	"This runs on {name}'s Claude login. Only {name} can change it or turn it on.":
+		"Den kører på {name}s Claude-login. Kun {name} kan ændre den eller slå den til.",
 	"Note to {names}": "Note til {names}",
 	"Teammates to write to": "Kolleger at skrive til",
 	"A teammate left you a note": "En kollega har skrevet en note til dig",

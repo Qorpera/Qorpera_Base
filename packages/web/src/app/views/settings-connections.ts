@@ -1130,14 +1130,16 @@ export class ConnectionsView {
 							"small",
 							null,
 							!others.length
-								? t("Chats this login pays for stop right away, also work that is running or waiting.")
+								? t(
+										"Chats and Interface sessions this login pays for stop right away, also work that is running or waiting.",
+									)
 								: others.length === 1
 									? t(
-											"New Claude work moves to {email}. Chats this login pays for stop right away, also work that is running or waiting.",
+											"New Claude work moves to {email}. Chats and Interface sessions this login pays for stop right away, also work that is running or waiting.",
 											{ email: others[0]!.providerAccountEmail ?? t("your other Claude login") },
 										)
 									: t(
-											"Pick the login new Claude work uses. Chats this login pays for stop right away, also work that is running or waiting.",
+											"Pick the login new Claude work uses. Chats and Interface sessions this login pays for stop right away, also work that is running or waiting.",
 										),
 						),
 					),
@@ -1187,7 +1189,7 @@ export class ConnectionsView {
 					{ class: "connection-scope" },
 					several && !login.inUse
 						? t("Not in use. New Claude work goes to the login marked In use.")
-						: t("Claude chats and Claude Code work, in all your companies. Never routines."),
+						: t("Claude chats, Claude Code work and Interface sessions, in all your companies. Never routines."),
 				),
 				login.needsSignIn ? h("small", { role: "status" }, t("Claude no longer accepts this sign-in.")) : null,
 			),
@@ -1706,7 +1708,7 @@ export class ConnectionsView {
 							connect.dataset.focusKey = `connect:${provider.id}`;
 							return connect;
 						})(),
-						h("small", null, t("Claude chats and Claude Code work. Never routines.")),
+						h("small", null, t("Claude chats, Claude Code work and Interface sessions. Never routines.")),
 					)
 				: null;
 		return h(

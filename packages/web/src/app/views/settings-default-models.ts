@@ -591,9 +591,13 @@ export class DefaultModelsView {
 						h(
 							"small",
 							null,
-							t(
-								"Default for background workers, coding sessions, Studio, and Ops. Routines keep using your ChatGPT login.",
-							),
+							convModels.some((id) => modelProvider(id) === "anthropic")
+								? t(
+										"Default for background workers, coding sessions, Studio, and Ops. With a Claude model, the Interface sessions you start run on your Claude login. Routines keep using your ChatGPT login.",
+									)
+								: t(
+										"Default for background workers, coding sessions, Studio, and Ops. Routines keep using your ChatGPT login.",
+									),
 						),
 					),
 					h("div", { class: "default-model-controls" }, codingModelSelect, codingEffortSelect),

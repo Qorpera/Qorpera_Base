@@ -26,6 +26,7 @@ import {
 import { conversationTimestampLabel } from "../../ui/conversation-timestamps.ts";
 import { h, icon } from "../../ui/dom.ts";
 import { phrase, t } from "../../ui/preferences.ts";
+import { claudeCannotStart } from "../surface-claude.ts";
 import { isExternallyHostedWebsite } from "../surface-kinds.ts";
 import {
 	hasConflictedChange,
@@ -2974,7 +2975,10 @@ export class SurfaceSitePanel {
 		this.#cfSessionId = session?.id;
 		if (!session) {
 			this.#add = "dns";
-			this.#addProblem = t("The records could not be added on Cloudflare. Add them yourself instead.");
+			this.#addProblem =
+				this.#host.store.state.error === claudeCannotStart()
+					? claudeCannotStart()
+					: t("The records could not be added on Cloudflare. Add them yourself instead.");
 		}
 		this.#paint(true);
 	}

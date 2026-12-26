@@ -1,6 +1,7 @@
 import type { SurfaceSummary } from "@qorpera/contracts";
 import { h, icon } from "../../ui/dom.ts";
 import { t } from "../../ui/preferences.ts";
+import { closedByClaude } from "../surface-claude.ts";
 import {
 	isLayerUpdating,
 	isOpenChange,
@@ -408,17 +409,19 @@ export class LayerProposalPicker {
 				h("span", { class: "surface-site-note" }, t("This discards these versions without requesting more work.")),
 			);
 		}
+		const closed = closedByClaude(version?.session);
+		const locked = disabled || closed !== undefined;
 		const submit = action(
 			"send-brief",
 			this.#pending === "send" ? t("Sending…") : version ? t("Send changes") : t("Send new brief"),
 			() => void this.#run(surface, proposal, "send", version),
-			disabled || !this.#brief.value.trim(),
+			locked || !this.#brief.value.trim(),
 			true,
 		);
-		this.#brief.disabled = disabled;
+		this.#brief.disabled = locked;
 		this.#brief.oninput = () => {
 			if (this.#active) this.#drafts.set(this.#active, this.#brief.value);
-			submit.disabled = disabled || !this.#brief.value.trim();
+			submit.disabled = locked || !this.#brief.value.trim();
 		};
 		this.#brief.onkeydown = (event) => {
 			if (event.key === "Enter" && (event.metaKey || event.ctrlKey) && !event.isComposing) {
@@ -448,9 +451,10 @@ export class LayerProposalPicker {
 			h(
 				"span",
 				{ class: "surface-site-note" },
-				version
-					? t("Only {letter} changes. The other versions stay open.", { letter: version.letter })
-					: t("A new brief replaces these versions."),
+				closed ??
+					(version
+						? t("Only {letter} changes. The other versions stay open.", { letter: version.letter })
+						: t("A new brief replaces these versions.")),
 			),
 		);
 	}

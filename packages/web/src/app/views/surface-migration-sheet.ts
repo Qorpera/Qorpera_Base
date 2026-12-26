@@ -10,6 +10,7 @@ import {
 	surfaceFigureChoices,
 	surfaceFigureIcon,
 } from "../../ui/surface-figure.ts";
+import { automationClosedByClaude } from "../surface-claude.ts";
 import { type SurfaceKind, surfaceKindFigure, surfaceKindSubtitle } from "../surface-kinds.ts";
 import { migrationPending, type SurfacesStore } from "../surfaces-store.ts";
 import { createCodeSourceFields } from "./surface-repo-picker.ts";
@@ -659,7 +660,7 @@ export function openScheduleAgentSheet(
 					type: "button",
 					class: "surface-schedule-pill",
 					onclick: () => {
-						scheduleInput.value = label;
+						if (!scheduleInput.disabled) scheduleInput.value = label;
 					},
 				},
 				label,
@@ -675,12 +676,14 @@ export function openScheduleAgentSheet(
 			h("option", { value: surface.slug, selected: existing?.targetSurfaceSlug === surface.slug }, surface.title),
 		),
 	);
-	const status = h("p", { class: "surface-sheet-status", role: "status" });
+	const closed = existing && automationClosedByClaude(existing);
+	const status = h("p", { class: "surface-sheet-status", role: "status" }, closed);
 	const submit = h(
 		"button",
-		{ type: "submit", class: "btn btn-primary" },
+		{ type: "submit", class: "btn btn-primary", disabled: closed !== undefined },
 		editing ? t("Save") : t("Create scheduled agent"),
 	);
+	if (closed) for (const field of [nameInput, promptInput, scheduleInput, targetSelect]) field.disabled = true;
 	const remove =
 		editing && existing && (options?.onDelete || (store.isLocalInteractive && existing.id.startsWith("local-")))
 			? (() => {
