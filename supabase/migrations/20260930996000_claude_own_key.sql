@@ -474,6 +474,302 @@ $old$, ''),
 					and (login.kind = 'plan' or public.qorpera_active_bundle_claude_keys()))$new$)
 ) as caller(target, old, new);
 
+create function public.qorpera_member_claude_key_in_use(p_user_id uuid)
+returns uuid language sql stable security definer set search_path = '' as $$
+	select login.id from public.qorpera_claude_logins as login
+	where login.owner_user_id = p_user_id and login.in_use and login.kind = 'api_key' and login.status <> 'revoked'
+$$;
+create function public.qorpera_member_codes_on_claude(p_user_id uuid)
+returns boolean language sql stable security definer set search_path = '' as $$
+	select exists (select 1 from public.qorpera_member_default_models as chosen where chosen.user_id = p_user_id
+		and chosen.coding_model in ('claude-fable-5-2', 'claude-opus-5-5'))
+$$;
+create function public.qorpera_claude_same_kind(p_binding_id uuid, p_user_id uuid)
+returns boolean language sql stable security definer set search_path = '' as $$
+	select exists (select 1 from public.qorpera_claude_logins as chosen
+		join public.qorpera_claude_logins as former on former.kind = chosen.kind
+			and former.id = public.qorpera_binding_claude_login(p_binding_id)
+		where chosen.owner_user_id = p_user_id and chosen.in_use and chosen.status <> 'revoked')
+$$;
+create function public.qorpera_claude_key_told(p_login_id uuid)
+returns jsonb language sql stable security definer set search_path = '' as $$
+	select coalesce((select jsonb_build_object('kind', 'api_key', 'keyHint', key.key_hint,
+			'holdReason', public.qorpera_claude_key_hold(login.id) -> 'reason')
+		from public.qorpera_claude_logins as login join public.qorpera_claude_keys as key on key.login_id = login.id
+		where login.id = p_login_id and login.kind = 'api_key' and login.owner_user_id = auth.uid()), '{}'::jsonb)
+$$;
+
+alter table public.qorpera_surface_sessions
+	add column steered_by_run_id uuid references public.qorpera_execution_runs(id) on delete set null;
+create index qorpera_surface_sessions_steered_by_run on public.qorpera_surface_sessions(steered_by_run_id)
+	where steered_by_run_id is not null;
+
+create function public.qorpera_surface_turn_run(p_session public.qorpera_surface_sessions)
+returns uuid language sql immutable set search_path = '' as $$
+	select case when p_session.turn_member_initiated is false then p_session.steered_by_run_id
+		when p_session.turn_member_initiated then null else p_session.parent_run_id end
+$$;
+create function public.qorpera_run_may_spend_claude_key(p_run_id uuid)
+returns boolean language plpgsql stable security definer set search_path = '' as $$
+declare v_run uuid := p_run_id; v_wake public.qorpera_wake_occurrences%rowtype; v_next uuid;
+begin
+	for v_depth in 1 .. 64 loop
+		if v_run is null then return true; end if;
+		select wake.* into v_wake from public.qorpera_wake_occurrences as wake where wake.run_id = v_run;
+		if not found then return true; end if;
+		if v_wake.source_kind in ('company-file', 'event', 'human-task', 'code-change', 'app-unhealthy', 'data-change')
+			or public.qorpera_listener_source(v_wake.source_kind) then return false; end if;
+		v_next := coalesce(v_wake.parent_run_id,
+			(select public.qorpera_surface_turn_run(session) from public.qorpera_surface_escalations as escalation
+				join public.qorpera_surface_sessions as session on session.id = escalation.session_id
+				where escalation.wake_id = v_wake.id limit 1),
+			(select public.qorpera_surface_turn_run(session) from public.qorpera_surface_sessions as session
+				where session.id = (public.qorpera_run_worker(v_run)).surface_session_id));
+		v_run := v_next;
+	end loop;
+	return false;
+end $$;
+create function public.qorpera_surface_may_spend_claude_key(p_session public.qorpera_surface_sessions, p_user_id uuid)
+returns boolean language sql stable security definer set search_path = '' as $$
+	select coalesce(case when public.qorpera_surface_turn_member_initiated(p_session)
+			then public.qorpera_surface_turn_requester(p_session) = p_user_id
+		else (public.qorpera_surface_turn_requester(p_session) = p_user_id
+				and coalesce((p_session.origin_ref ->> 'inPerson')::boolean, true)
+			or exists (select 1 from public.qorpera_execution_runs as run
+				where run.id = public.qorpera_surface_turn_run(p_session) and run.requested_by_user_id = p_user_id))
+			and public.qorpera_run_may_spend_claude_key(public.qorpera_surface_turn_run(p_session)) end, false)
+$$;
+create function public.qorpera_coding_claude_key_problem(p_profile_id uuid, p_owner_user_id uuid, p_run_id uuid)
+returns text language sql stable security definer set search_path = '' as $$
+	select case when not public.qorpera_member_codes_on_claude(p_owner_user_id) then format('Claude Code would run on %1$s''s own '
+			|| 'Anthropic API key, which bills them. It does that only when %1$s has chosen Claude for Coding & working in Settings, '
+			|| 'Default models: ask them, or go on without Claude Code.', named.name)
+		when not public.qorpera_run_may_spend_claude_key(p_run_id) then format('This work was started by a file, an event or '
+			|| 'another change, and %s''s own Anthropic API key pays only for what they start: go on without Claude Code.', named.name) end
+	from (select public.qorpera_claude_worker_member_name(p_profile_id, p_owner_user_id) as name) as named
+	where public.qorpera_member_claude_key_in_use(p_owner_user_id) is not null
+$$;
+
+do $$
+declare v_target regprocedure;
+begin
+	select fn.oid into strict v_target from pg_proc as fn where fn.pronamespace = 'public'::regnamespace
+		and fn.proname = 'qorpera_native_surface_steer_session';
+	execute replace(pg_get_functiondef(v_target), 'turn_member_initiated = false,',
+		'turn_member_initiated = false, steered_by_run_id = p_run_id,');
+end $$;
+
+create function pg_temp.cok_arguments(p_target regprocedure, p_old text, p_new text)
+returns void language plpgsql as $$
+declare v_definition text := pg_get_functiondef(p_target); v_name name; v_new regprocedure;
+begin
+	if (length(v_definition) - length(replace(v_definition, p_old, ''))) / length(p_old) <> 1 then
+		raise exception '20260930996000 arguments differ in %', p_target; end if;
+	select fn.proname into v_name from pg_proc as fn where fn.oid = p_target;
+	execute format('drop function %s', p_target);
+	execute replace(v_definition, p_old, p_new);
+	select fn.oid::regprocedure into strict v_new from pg_proc as fn
+	where fn.pronamespace = 'public'::regnamespace and fn.proname = v_name;
+	execute format('revoke all on function %s from public, anon, authenticated, service_role, qorpera_secret_broker', v_new);
+end $$;
+select pg_temp.cok_arguments('public.qorpera_surface_resolve_coding_sponsor(uuid,uuid,uuid,boolean,text,boolean)'::regprocedure,
+	'p_require_preferred boolean DEFAULT false)', 'p_require_preferred boolean DEFAULT false, p_may_spend_key boolean DEFAULT false)');
+select pg_temp.cok_arguments('public.qorpera_routine_claude_unpaid(text)'::regprocedure, '(p_then text)', '(p_then text, p_binding_id uuid)');
+drop function pg_temp.cok_arguments(regprocedure, text, text);
+create or replace function public.qorpera_routine_claude_unpaid(p_then text, p_binding_id uuid)
+returns text language sql stable security definer set search_path = '' as $$
+	select case when not public.qorpera_active_bundle_claude_engine()
+			or (public.qorpera_binding_claude_key(p_binding_id) is not null and not public.qorpera_active_bundle_claude_keys())
+		then 'Claude can''t pay for routines here right now; choose another login for it in the agent''s Routines, or pause it'
+		when public.qorpera_binding_claude_key(p_binding_id) is not null
+		then 'the Anthropic API key this routine runs on cannot pay for it; add a new key in Settings or choose another login for it '
+			|| 'in the agent''s Routines, then ' || p_then
+		else 'your Claude login cannot pay for this routine right now; sign in to Claude in Settings, then ' || p_then end
+$$;
+
+select pg_temp.cok_replace('public.qorpera_claude_worker_member_problem(uuid,uuid)'::regprocedure,
+	'v_member uuid; v_name text;', 'v_member uuid; v_name text; v_key public.qorpera_claude_logins%rowtype;');
+select pg_temp.cok_replace(picker.target::regprocedure, picker.old, picker.new) from (values
+	('public.qorpera_company_state_routine_rules(uuid,uuid,jsonb,text,jsonb,boolean)', $old$qorpera_routine_claude_unpaid('save again')$old$,
+		$new$qorpera_routine_claude_unpaid('save again', v_version.sponsor_binding_id)$new$),
+	('public.qorpera_folder_structured_decide(uuid,jsonb,uuid,integer,jsonb,text,text)',
+		$old$qorpera_routine_claude_unpaid('move it again')$old$, $new$qorpera_routine_claude_unpaid('move it again', cv.sponsor_binding_id)$new$),
+	('public.qorpera_coding_claude_login(uuid,uuid)', $old$		and login.in_use
+$old$, $new$		and login.in_use
+		and (login.kind = 'plan' or public.qorpera_member_codes_on_claude(p_owner_user_id))
+$new$),
+	('public.qorpera_claude_worker_login(uuid,uuid)', $old$	if v_login is null then$old$,
+		$new$	if public.qorpera_claude_login_is_key(v_login) and not public.qorpera_member_codes_on_claude(p_member_user_id) then
+		raise exception '%', public.qorpera_coding_claude_key_problem(p_profile_id, p_member_user_id, null) using errcode = '55000'; end if;
+	if v_login is null then$new$),
+	('public.qorpera_claude_worker_member_problem(uuid,uuid)', $old$	if not exists (select 1 from public.qorpera_claude_sign_in_members allowed$old$,
+		$new$	select login.* into v_key from public.qorpera_claude_logins as login where login.owner_user_id = v_member
+		and login.kind = 'api_key' and login.status <> 'revoked'
+		and login.id = coalesce(public.qorpera_binding_claude_login(v_run.sponsor_binding_id),
+			public.qorpera_member_claude_key_in_use(v_member));
+	if v_key.id is not null then
+		if not public.qorpera_claude_login_open_here(v_key.id, p_profile_id) then
+			return 'Claude Code is not open in this company yet: dispatch this worker without Claude Code'; end if;
+		if v_key.status <> 'active' then
+			return format('%1$s''s own Anthropic API key no longer works. Ask %1$s to add a new one in Settings, '
+				|| 'or dispatch this worker without Claude Code.', v_name); end if;
+		return case when public.qorpera_binding_claude_login(v_run.sponsor_binding_id) is null
+			then public.qorpera_coding_claude_key_problem(p_profile_id, v_member, v_run.id) end;
+	end if;
+	if not exists (select 1 from public.qorpera_claude_sign_in_members allowed$new$),
+	('public.qorpera_claude_worker_fall_back(jsonb,text,jsonb)', $old$		or not v_worker.harness_default or$old$,
+		$new$		or public.qorpera_claude_login_is_key(v_worker.claude_login_id)
+		or not v_worker.harness_default or$new$),
+	('public.qorpera_company_state_worker_rules(uuid,uuid,jsonb,uuid,text,jsonb,jsonb)', $old$			elsif v_species = 'coding' and v_request ->> 'harness' = 'codex'
+$old$, $new$			elsif v_species = 'coding' and v_request ->> 'harness' = 'claude-code'
+				and public.qorpera_binding_claude_login(v_run.sponsor_binding_id) is null
+				and public.qorpera_coding_claude_key_problem(p_profile_id, (p_actor ->> 'requesterUserId')::uuid, v_run.id) is not null then
+				v_problem := public.qorpera_coding_claude_key_problem(p_profile_id, (p_actor ->> 'requesterUserId')::uuid, v_run.id);
+			elsif v_species = 'coding' and v_request ->> 'harness' = 'codex'
+				and public.qorpera_coding_claude_key_problem(p_profile_id, (p_actor ->> 'requesterUserId')::uuid, v_run.id) is null
+$new$),
+	('public.qorpera_company_state_worker_rules(uuid,uuid,jsonb,uuid,text,jsonb,jsonb)', $old$			elsif v_worker.species = 'coding' and v_worker.harness = 'claude-code' and v_worker.claude_login_id is not null
+$old$, $new$			elsif v_worker.species = 'coding' and v_worker.harness = 'claude-code'
+				and public.qorpera_binding_claude_login(v_run.sponsor_binding_id) is null
+				and public.qorpera_coding_claude_key_problem(p_profile_id, v_worker.owner_user_id, v_run.id) is not null then
+				v_problem := public.qorpera_coding_claude_key_problem(p_profile_id, v_worker.owner_user_id, v_run.id);
+			elsif v_worker.species = 'coding' and v_worker.harness = 'claude-code' and v_worker.claude_login_id is not null
+$new$),
+	('public.qorpera_surface_resolve_coding_sponsor(uuid,uuid,uuid,boolean,text,boolean,boolean)',
+		$old$	v_default := public.qorpera_member_coding_default(p_profile_id, p_owner_user_id);
+$old$, $new$	v_default := public.qorpera_member_coding_default(p_profile_id, p_owner_user_id);
+	if v_default ->> 'harness' = 'claude-code' and p_may_spend_key is not true
+		and public.qorpera_member_claude_key_in_use(p_owner_user_id) is not null then
+		v_default := v_default || '{"harness":"codex","model":"gpt-6.3-astra","explicit":false}'; end if;
+$new$),
+	('public.qorpera_surface_resolve_coding_sponsor(uuid,uuid,uuid,boolean,text,boolean,boolean)',
+		$old$			v_claude_login := public.qorpera_coding_claude_login(p_profile_id, p_owner_user_id);
+$old$, $new$			v_claude_login := public.qorpera_coding_claude_login(p_profile_id, p_owner_user_id);
+			if p_may_spend_key is not true and public.qorpera_claude_login_is_key(v_claude_login) then v_claude_login := null; end if;
+$new$),
+	('public.qorpera_surface_enqueue_session_run(uuid,uuid)', $old$				v_coding_session.harness,
+				v_worker.id is not null
+			);$old$, $new$				v_coding_session.harness,
+				v_worker.id is not null,
+				public.qorpera_surface_may_spend_claude_key(v_session, v_requester)
+			);$new$),
+	('public.qorpera_reply_surface_session(uuid,text,boolean,uuid,text)', $old$			v_session.worker_id is not null
+		) ->> 'status'$old$, $new$			v_session.worker_id is not null, true
+		) ->> 'status'$new$),
+	('public.qorpera_surface_automation_payer_problem(uuid,uuid,text)', $old$			p_owner_user_id,
+			false
+		);$old$, $new$			p_owner_user_id,
+			false, p_may_spend_key => true
+		);$new$),
+	('public.qorpera_surface_member_can_pay(public.qorpera_surfaces,uuid)', 'limit 1), p_user_id, true);',
+		'limit 1), p_user_id, true, p_may_spend_key => true);'),
+	('public.qorpera_member_interface_payer(uuid,uuid)', $old$login.in_use and login.status = 'needs_sign_in')$old$,
+		$new$login.in_use and login.status = 'needs_sign_in' and login.kind = 'plan')$new$),
+	('public.qorpera_member_routine_first_payer(uuid,uuid,uuid)', $old$		or not exists (select 1 from public.qorpera_company_state_routine_payer(p_profile_id, p_user_id, null));$old$,
+		$new$		or (public.qorpera_member_claude_key_in_use(p_user_id) is null
+			and not exists (select 1 from public.qorpera_company_state_routine_payer(p_profile_id, p_user_id, null)));$new$),
+	('public.qorpera_surface_automation_claude_binding(public.qorpera_surface_automations)',
+		$old$	v_binding := (public.qorpera_member_claude_selection($old$,
+		$new$	if not public.qorpera_claude_same_kind(p_automation.claude_binding_id, p_automation.owner_user_id) then return null; end if;
+	v_binding := (public.qorpera_member_claude_selection($new$),
+	('public.qorpera_company_state_routine_payer(uuid,uuid,uuid)',
+		'from public.qorpera_member_claude_linked_binding(p_profile_id, p_user_id) as linked;',
+		'from public.qorpera_member_claude_linked_binding(p_profile_id, p_user_id) as linked
+				where public.qorpera_claude_same_kind(p_prefer_binding, p_user_id);'),
+	('public.qorpera_claude_binding_for_owner(uuid,uuid,uuid)', $old$	v_binding := (public.qorpera_member_claude_selection($old$,
+		$new$	if not public.qorpera_claude_same_kind(p_binding_id, p_owner_user_id) then
+		perform public.qorpera_refuse_claude_unavailable(); end if;
+	v_binding := (public.qorpera_member_claude_selection($new$),
+	('public.qorpera_resolve_failed_execution_run(uuid,text)', $old$			v_payer := public.qorpera_member_claude_selection($old$,
+		$new$			if not public.qorpera_claude_same_kind(v_request.sponsor_binding_id, v_request.requested_by_user_id) then
+				perform public.qorpera_refuse_claude_unavailable(); end if;
+			v_payer := public.qorpera_member_claude_selection($new$),
+	('public.qorpera_answer_surface_automation_offer(uuid,boolean)', $old$			if v_row.target_surface_slug is not null then$old$,
+		$new$			if public.qorpera_member_claude_key_in_use(v_offer.to_user_id) is not null then
+				v_claude := null;
+			elsif v_row.target_surface_slug is not null then$new$),
+	('public.qorpera_complete_claude_login_sign_in(uuid,text,uuid,text,uuid,text,text,text,text,text)',
+		$old$		where held.owner_user_id = v_identity.owner_user_id and held.status <> 'revoked'
+			and held.principal_id$old$, $new$		where held.owner_user_id = v_identity.owner_user_id and held.status <> 'revoked' and held.kind = 'plan'
+			and held.principal_id$new$),
+	('public.qorpera_complete_claude_login_sign_in(uuid,text,uuid,text,uuid,text,text,text,text,text)',
+		'where owner_user_id = v_identity.owner_user_id and id <> p_claude_login_id
+',
+		$new$where owner_user_id = v_identity.owner_user_id and id <> p_claude_login_id and kind = 'plan'
+$new$),
+	('public.qorpera_complete_claude_login_sign_in(uuid,text,uuid,text,uuid,text,text,text,text,text)',
+		$old$and in_use and status = 'needs_sign_in' and id <> p_claude_login_id;$old$,
+		$new$and in_use and status = 'needs_sign_in' and id <> p_claude_login_id
+			and kind = 'plan';$new$),
+	('public.qorpera_end_unrenewed_claude_logins()',
+		$old$					where claude.owner_user_id = v_due.owner_user_id and claude.status = 'active'
+$old$, $new$					where claude.owner_user_id = v_due.owner_user_id and claude.status = 'active'
+						and claude.kind = (select ended.kind from public.qorpera_claude_logins as ended where ended.id = v_due.id)
+$new$),
+	('public.qorpera_release_claude_login_renewal(uuid,text,uuid,uuid,text)',
+		$old$where other.owner_user_id = v_login.owner_user_id and other.status = 'active');$old$,
+		$new$where other.owner_user_id = v_login.owner_user_id and other.status = 'active'
+					and other.kind = v_login.kind);$new$),
+	('public.qorpera_release_claude_login_renewal(uuid,text,uuid,uuid,text)',
+		$old$and claude.status = 'active' and claude.id <> v_login.id
+$old$, $new$and claude.status = 'active' and claude.id <> v_login.id
+					and claude.kind = v_login.kind
+$new$),
+	('public.qorpera_take_claude_login_renewal(uuid,text,uuid,text)',
+		$old$	where login.id = p_claude_login_id and login.principal_id = v_principal.id and login.status = 'active'
+$old$, $new$	where login.id = p_claude_login_id and login.principal_id = v_principal.id and login.status = 'active' and login.kind = 'plan'
+$new$),
+	('public.qorpera_take_idle_claude_login_renewal(uuid,text)',
+		$old$		where login.principal_id = v_principal.id and login.status = 'active'
+$old$, $new$		where login.principal_id = v_principal.id and login.status = 'active' and login.kind = 'plan'
+$new$),
+	('public.qorpera_seal_claude_login_back(uuid,text,jsonb,uuid,bigint,text,text,text,text)',
+		$old$	if v_login.id is distinct from p_claude_login_id then$old$, $new$	if v_login.id is distinct from p_claude_login_id or v_login.kind <> 'plan' then$new$),
+	('public.qorpera_claude_login_opened(uuid,text,jsonb,boolean)', $old$	v_refusal := $old$,
+		$new$	if v_login.kind = 'api_key' and not p_at_work then
+		raise exception 'Claude login is unavailable to this run' using errcode = '42501'; end if;
+	v_refusal := $new$),
+	('public.qorpera_begin_claude_login_read(uuid,uuid,uuid,text,boolean,text)',
+		$old$claude.owner_user_id = auth.uid() and claude.status = 'active'
+$old$, $new$claude.owner_user_id = auth.uid() and claude.status = 'active' and claude.kind = 'plan'
+$new$),
+	('public.qorpera_claude_login_read_request(uuid,text,uuid,text,boolean)', $old$	if v_login.id is null or v_login.status <> 'active' or$old$,
+		$new$	if v_login.id is null or v_login.status <> 'active' or v_login.kind <> 'plan' or$new$),
+	('public.qorpera_claude_login_readable(uuid,uuid)', $old$			where claude.owner_user_id = p_user_id and claude.status = 'active'
+$old$, $new$			where claude.owner_user_id = p_user_id and claude.status = 'active' and claude.kind = 'plan'
+$new$),
+	('public.qorpera_close_claude_notices()', $old$notice.subject ? 'automationId' and public.qorpera_active_bundle_claude_engine()$old$,
+		$new$notice.subject ? 'automationId' and public.qorpera_claude_binding_state(notice.profile_id,
+					automation.claude_binding_id) ->> 'state' <> 'off'$new$),
+	('public.qorpera_close_claude_notices()', $old$login.in_use and login.status = 'active')))$old$,
+		$new$login.in_use and login.status = 'active')
+							and public.qorpera_claude_same_kind(automation.claude_binding_id, automation.owner_user_id)))$new$),
+	('public.qorpera_member_claude_state(uuid,uuid)', $old$		'resetsAt', v_resets);$old$,
+		$new$		'resetsAt', v_resets) || case when v_state <> 'none' then public.qorpera_claude_key_told(v_login.id) else '{}'::jsonb end;$new$),
+	('public.qorpera_claude_binding_json(uuid,uuid,uuid)', $old$member.user_id = (v_paid ->> 'owner')::uuid));$old$,
+		$new$member.user_id = (v_paid ->> 'owner')::uuid))
+		|| public.qorpera_claude_key_told((v_paid ->> 'login')::uuid);$new$),
+	('public.qorpera_member_routine_payer(uuid)', $old$'email', v_login.provider_account_email, 'resetsAt', v_paid -> 'resetsAt') end);$old$,
+		$new$'email', v_login.provider_account_email, 'resetsAt', v_paid -> 'resetsAt')
+			|| public.qorpera_claude_key_told(v_login.id) end);$new$),
+	('public.qorpera_run_provider_json(public.qorpera_execution_runs)', $old$				and sponsor.sponsor_kind = 'member_connection'), false))$old$,
+		$new$				and sponsor.sponsor_kind = 'member_connection'), false))
+		|| public.qorpera_claude_key_told(public.qorpera_binding_claude_login(p_run.sponsor_binding_id))$new$),
+	('public.qorpera_coding_session_view(public.qorpera_coding_sessions,public.qorpera_runtime_workers)',
+		$old$				and demand.suspended_at is null))$old$, $new$				and demand.suspended_at is null))
+		|| case when p_worker.harness = 'claude-code' then coalesce((select told.key || jsonb_build_object('holdUntil',
+				public.qorpera_claude_key_hold(told.login) -> 'until')
+			from (select worked.login, public.qorpera_claude_key_told(worked.login) as key
+				from (select public.qorpera_claude_worker_login_now(p_worker) as login) as worked) as told
+			where told.key <> '{}'::jsonb), '{}'::jsonb) else '{}'::jsonb end$new$),
+	('public.qorpera_redact_webhook_secrets(text)', $old$	if strpos(v_text, 'whsec') > 0 then$old$, $new$	if strpos(v_text, 'sk') > 0 and strpos(v_text, 'ant') > 0 then
+		v_text := regexp_replace(v_text, 'sk(?:-|%2[Dd]|\\{1,2}u002[Dd])ant(?:-|%2[Dd]|\\{1,2}u002[Dd])(?:api|admin|oat|ort)'
+			|| '(?:[0-9]{2,4}(?:-|%2[Dd]|\\{1,2}u002[Dd])|(?:-|%2[Dd]|\\{1,2}u002[Dd])(?=[a-z0-9_-]{0,64}[A-Z]))'
+			|| '(?:[A-Za-z0-9_-]|%2[Dd]|%5[Ff]|\\{1,2}u00(?:2[Dd]|5[Ff])){16,}', 'sk-ant-[REDACTED]', 'g');
+	end if;
+	if strpos(v_text, 'whsec') > 0 then$new$)
+) as picker(target, old, new);
+
 drop function pg_temp.cok_replace(regprocedure, text, text);
 
 do $$
@@ -485,6 +781,14 @@ begin
 		'public.qorpera_claude_login_open_here(uuid,uuid)',
 		'public.qorpera_claude_login_is_key(uuid)',
 		'public.qorpera_binding_claude_key(uuid)',
+		'public.qorpera_member_claude_key_in_use(uuid)',
+		'public.qorpera_member_codes_on_claude(uuid)',
+		'public.qorpera_claude_same_kind(uuid,uuid)',
+		'public.qorpera_claude_key_told(uuid)',
+		'public.qorpera_surface_turn_run(public.qorpera_surface_sessions)',
+		'public.qorpera_run_may_spend_claude_key(uuid)',
+		'public.qorpera_surface_may_spend_claude_key(public.qorpera_surface_sessions,uuid)',
+		'public.qorpera_coding_claude_key_problem(uuid,uuid,uuid)',
 		'public.qorpera_claude_key_month_spend(public.qorpera_claude_keys)',
 		'public.qorpera_claude_key_hold(uuid)',
 		'public.qorpera_claude_key_trouble(uuid)',
