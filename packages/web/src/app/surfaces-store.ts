@@ -9,6 +9,7 @@ import {
 	type ApplySurfaceMigrationInput,
 	type BindSurfaceRepositoryInput,
 	type CloudSurfacesClient,
+	CloudSurfacesError,
 	type ConnectSurfaceWebsiteInput,
 	type GrantSurfaceAppSecretInput,
 	isMissingSurfaceRpcError,
@@ -54,6 +55,7 @@ import { phrase, t } from "../ui/preferences.ts";
 import { type SurfaceFigureId, surfaceFigureIcon } from "../ui/surface-figure.ts";
 import { deepEqual } from "./deep-equal.ts";
 import { Store } from "./state.ts";
+import { automationClosedByClaude, claudeCannotStart, closedByClaude } from "./surface-claude.ts";
 import {
 	isAppWorkbenchSurface,
 	isDirectApplySurface,
@@ -1990,6 +1992,7 @@ export function localWorkspace(surface: SurfaceSummary): SurfaceWorkspace {
 }
 
 function describe(error: unknown): string {
+	if (error instanceof CloudSurfacesError && error.code === "QRC04") return claudeCannotStart();
 	return error instanceof Error && error.message ? error.message : String(error);
 }
 
@@ -4278,6 +4281,14 @@ export class SurfacesStore {
 		return this.isLocalInteractive;
 	}
 
+	readonly #unsentStarts = new Map<string, string>();
+
+	takeUnsentStart(surfaceId: string): string | undefined {
+		const text = this.#unsentStarts.get(surfaceId);
+		this.#unsentStarts.delete(surfaceId);
+		return text;
+	}
+
 	async createSurface(input: CreateSurfaceInput): Promise<SurfaceSummary | undefined> {
 		const title = input.title.trim();
 		if (!title) return undefined;
@@ -4327,7 +4338,12 @@ export class SurfacesStore {
 			}));
 			this.#navigateSurface(created.slug);
 			const prompt = input.initialPrompt?.trim();
-			if (prompt && this.canStartSessions(created)) void this.startSession(created.id, prompt);
+			if (prompt && this.canStartSessions(created))
+				void this.startSession(created.id, prompt).then((started) => {
+					if (started || this.#options.signal.aborted) return;
+					this.#unsentStarts.set(created.id, prompt);
+					this.store.notify();
+				});
 			return created;
 		}
 		const sortOrder = this.state.surfaces.filter((surface) => surface.group === "products").length;
@@ -5921,6 +5937,11 @@ export class SurfacesStore {
 		}
 		const targetChangeId = changeId?.trim() || undefined;
 		const existing = this.session(sessionId);
+		const closed = closedByClaude(existing);
+		if (closed) {
+			this.store.set({ error: closed });
+			return false;
+		}
 		if (this.isLocalInteractive && existing && isLocalSurfaceId(existing.surfaceId)) {
 			const now = new Date().toISOString();
 			const refMatch = message.match(/^Re:\s*\[([^\]]+)\]\s*\n([\s\S]*)$/);
@@ -7783,6 +7804,12 @@ export class SurfacesStore {
 	}
 
 	async toggleAutomation(automationId: string, enabled: boolean): Promise<boolean> {
+		const automation = this.state.automations.find((item) => item.id === automationId);
+		const closed = enabled && automation ? automationClosedByClaude(automation) : undefined;
+		if (closed) {
+			this.store.set({ error: closed });
+			return false;
+		}
 		if (this.isLocalInteractive && automationId.startsWith("local-")) {
 			this.store.set((state) => ({
 				automations: state.automations.map((item) => (item.id === automationId ? { ...item, enabled } : item)),

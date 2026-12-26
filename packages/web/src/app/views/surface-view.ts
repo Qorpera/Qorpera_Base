@@ -2772,6 +2772,12 @@ export class SurfaceView {
 	}
 
 	#drawChrome(surface: SurfaceSummary): void {
+		const unsent = this.#input.value ? undefined : this.#host.store.takeUnsentStart(surface.id);
+		if (unsent) {
+			this.#input.value = unsent;
+			growToText(this.#input);
+			this.#syncSend();
+		}
 		const store = this.#host.store;
 		const state = store.state;
 		const look = store.lookOf(surface);

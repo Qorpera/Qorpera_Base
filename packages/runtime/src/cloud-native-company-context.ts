@@ -1357,7 +1357,7 @@ export function compileCloudNativeCompanyInstructions(
 			cloudOfferedTools(parts?.tools),
 			situation && context.agentKind === "cofounder" && !worker ? cloudCoFounderPlanningRun(situation) : undefined,
 		).map(words),
-		...(parts?.claudeRuns && !worker ? [claudeRunInstructions(standing(cloudOfferedTools(parts.tools)))] : []),
+		...(parts?.claudeRuns && !worker ? claudeRunInstructions(cloudOfferedTools(parts.tools)) : []),
 		...(context.claude && !parts?.claudeRuns && !worker && cloudOfferedTools(parts?.tools)("manage_worker")
 			? [cloudClaudeChoiceInstructions(context.claude)]
 			: []),

@@ -269,6 +269,7 @@ export async function prepareSurfaceCodingWorkspace(options: {
 	readonly inboxMail?: SurfaceInboxMailToolsPort;
 	readonly pictures?: CloudPictureChannel;
 	readonly isClaudeTurn: boolean;
+	readonly captionsOnly?: boolean;
 	readonly newDisk: boolean;
 	readonly signal: AbortSignal;
 }): Promise<PreparedSurfaceCodingWorkspace> {
@@ -281,6 +282,7 @@ export async function prepareSurfaceCodingWorkspace(options: {
 		inboxMail,
 		pictures,
 		isClaudeTurn,
+		captionsOnly = false,
 		newDisk,
 		signal,
 	} = options;
@@ -512,6 +514,7 @@ export async function prepareSurfaceCodingWorkspace(options: {
 		chainMode: surfaceSession.chainMode === true,
 		hasOmittedBases: (surfaceSession.omittedBaseChanges?.length ?? 0) > 0,
 		hasMakePicture,
+		captionsOnly,
 	});
 	const turnBrief = rewriteSurfaceReplyMentions(
 		buildSurfaceTurnBrief({
@@ -609,7 +612,7 @@ export async function prepareSurfaceCodingWorkspace(options: {
 							})
 					: undefined);
 			const narrateTool =
-				!isInternalReconciliation && voicePort
+				!isInternalReconciliation && voicePort && !captionsOnly
 					? [
 							createNarrateExplainerTool({
 								sessionId: surfaceSession.sessionId,

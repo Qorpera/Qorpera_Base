@@ -181,6 +181,64 @@ export interface SurfacePreviewPassGrant {
 	readonly memberPass: string;
 }
 
+export const SURFACE_CLAUDE_STATES = ["ok", "used_up", "sign_in", "slots", "ended", "off"] as const;
+
+export interface SurfaceClaude {
+	readonly own: boolean;
+	readonly state: (typeof SURFACE_CLAUDE_STATES)[number];
+	readonly resetsAt: string | null;
+	readonly ownerName: string | null;
+}
+
+function parseSurfaceClaude(value: unknown, label: string): SurfaceClaude | undefined {
+	if (value === undefined || value === null) return undefined;
+	const raw = value as Record<string, unknown>;
+	const state = SURFACE_CLAUDE_STATES.find((item) => item === raw.state);
+	const { own } = raw;
+	const resetsAt = raw.resetsAt ?? null;
+	const ownerName = raw.ownerName ?? null;
+	if (
+		typeof value !== "object" ||
+		typeof own !== "boolean" ||
+		!state ||
+		(resetsAt !== null && (typeof resetsAt !== "string" || !Number.isFinite(Date.parse(resetsAt)))) ||
+		(ownerName !== null && (typeof ownerName !== "string" || ownerName.length > 256))
+	)
+		throw new CloudSurfacesError(`Invalid ${label}.claude`);
+	return { own, state, resetsAt, ownerName: ownerName?.trim() || null };
+}
+
+const claudePayers = (item: object): { claude?: unknown } => item as { claude?: unknown };
+
+export function surfaceClaude(item: SurfaceSession | SurfaceAutomationSummary): SurfaceClaude | undefined {
+	return claudePayers(item).claude as SurfaceClaude | undefined;
+}
+
+function withClaude<T extends object>(parsed: T, raw: unknown, label: string): T {
+	const claude = parseSurfaceClaude(claudePayers(raw as object).claude, label);
+	return claude ? { ...parsed, claude } : parsed;
+}
+
+function sessionOf(data: unknown): SurfaceSession {
+	return withClaude(parseSurfaceSession(data, "session"), data, "session");
+}
+
+function summaryOf(data: unknown, label = "automation"): SurfaceAutomationSummary {
+	return withClaude(parseSurfaceAutomationSummary(data, label), data, label);
+}
+
+function workspaceOf(data: unknown): SurfaceWorkspace {
+	const workspace = parseSurfaceWorkspace(data, "workspace");
+	const raw = data as { activeSessions: unknown[]; recentHistory: unknown[] };
+	const paid = (sessions: readonly SurfaceSession[], rows: readonly unknown[], label: string) =>
+		sessions.map((session, index) => withClaude(session, rows[index], `workspace.${label}[${index}]`));
+	return {
+		...workspace,
+		activeSessions: paid(workspace.activeSessions, raw.activeSessions, "activeSessions"),
+		recentHistory: paid(workspace.recentHistory, raw.recentHistory, "recentHistory"),
+	};
+}
+
 function surfaceImageRows(
 	images: readonly SurfaceImageRef[],
 ): { objectSha256: string; bytes: number; mediaType: string }[] {
@@ -190,7 +248,7 @@ function surfaceImageRows(
 function automationOf(data: unknown, name: string): SurfaceAutomationSummary {
 	if (!data || typeof data !== "object" || Array.isArray(data))
 		throw new CloudSurfacesError(`Invalid ${name} payload`);
-	return parseSurfaceAutomationSummary((data as Record<string, unknown>).automation, "automation");
+	return summaryOf((data as Record<string, unknown>).automation);
 }
 
 function publishingSnapshot(review: SurfaceSummary) {
@@ -330,7 +388,7 @@ export class CloudSurfacesClient {
 
 	async getSurfaceWorkspace(surfaceId: string, signal?: AbortSignal): Promise<SurfaceWorkspace> {
 		const data = await this.#rpc("qorpera_get_surface_workspace", { p_surface_id: surfaceId }, signal);
-		return parseSurfaceWorkspace(data, "workspace");
+		return workspaceOf(data);
 	}
 
 	async archiveSurface(surfaceId: string, signal?: AbortSignal): Promise<SurfaceSummary> {
@@ -397,7 +455,7 @@ export class CloudSurfacesClient {
 						signal,
 					)
 				: await this.#rpc("qorpera_start_surface_session", args, signal);
-		return parseSurfaceSession(data, "session");
+		return sessionOf(data);
 	}
 
 	async replySurfaceSession(
@@ -424,7 +482,7 @@ export class CloudSurfacesClient {
 			? { ...baseArgs, p_client_input_id: attach.clientInputId, p_images: surfaceImageRows(attach.images) }
 			: baseArgs;
 		const data = await this.#rpc(rpcName, args, signal);
-		return parseSurfaceSession(data, "session");
+		return sessionOf(data);
 	}
 
 	async noteSurfaceSession(
@@ -442,7 +500,7 @@ export class CloudSurfacesClient {
 			},
 			signal,
 		);
-		return parseSurfaceSession(data, "session");
+		return sessionOf(data);
 	}
 
 	async unseenSurfaceNotes(companyId: string, signal?: AbortSignal): Promise<SurfaceUnseenNote[]> {
@@ -468,7 +526,7 @@ export class CloudSurfacesClient {
 			},
 			signal,
 		);
-		return parseSurfaceSession(data, "session");
+		return sessionOf(data);
 	}
 
 	async approveSurfaceChange(
@@ -484,7 +542,7 @@ export class CloudSurfacesClient {
 			},
 			signal,
 		);
-		return parseSurfaceSession(data, "session");
+		return sessionOf(data);
 	}
 
 	async #applyReview(
@@ -519,7 +577,7 @@ export class CloudSurfacesClient {
 			},
 			signal,
 		);
-		return parseSurfaceSession(data, "session");
+		return sessionOf(data);
 	}
 
 	async approveSessionAll(sessionId: string, signal?: AbortSignal, review?: SessionApproval): Promise<SurfaceSession> {
@@ -528,7 +586,7 @@ export class CloudSurfacesClient {
 			return this.#applyReview(review, "approve_all", null, signal);
 		}
 		const data = await this.#rpc("qorpera_approve_session_all", { p_session_id: sessionId }, signal);
-		return parseSurfaceSession(data, "session");
+		return sessionOf(data);
 	}
 
 	async discardSurfaceChange(
@@ -545,7 +603,7 @@ export class CloudSurfacesClient {
 			},
 			signal,
 		);
-		return parseSurfaceSession(data, "session");
+		return sessionOf(data);
 	}
 
 	async chooseSurfaceChangeOption(
@@ -555,7 +613,7 @@ export class CloudSurfacesClient {
 	): Promise<SurfaceSession> {
 		if (review) return this.#applyReview(review, "choose_option", changeId, signal);
 		const data = await this.#rpc("qorpera_choose_surface_change_option", { p_change_id: changeId }, signal);
-		return parseSurfaceSession(data, "session");
+		return sessionOf(data);
 	}
 
 	async discardSurfaceOptionGroup(
@@ -574,7 +632,7 @@ export class CloudSurfacesClient {
 			},
 			signal,
 		);
-		return parseSurfaceSession(data, "session");
+		return sessionOf(data);
 	}
 
 	async discardSurfaceSession(
@@ -591,12 +649,12 @@ export class CloudSurfacesClient {
 			},
 			signal,
 		);
-		return parseSurfaceSession(data, "session");
+		return sessionOf(data);
 	}
 
 	async undoSurfaceChange(changeId: string, signal?: AbortSignal): Promise<SurfaceSession> {
 		const data = await this.#rpc("qorpera_undo_surface_change", { p_change_id: changeId }, signal);
-		return parseSurfaceSession(data, "session");
+		return sessionOf(data);
 	}
 
 	async chooseExploration(
@@ -617,7 +675,7 @@ export class CloudSurfacesClient {
 			},
 			signal,
 		);
-		return parseSurfaceSession(data, "session");
+		return sessionOf(data);
 	}
 
 	async discardExploration(
@@ -649,7 +707,7 @@ export class CloudSurfacesClient {
 			},
 			signal,
 		);
-		return parseSurfaceSession(data, "session");
+		return sessionOf(data);
 	}
 
 	async ensureSurfaceReconciliation(
@@ -684,7 +742,7 @@ export class CloudSurfacesClient {
 			},
 			signal,
 		);
-		return parseSurfaceSession(data, "session");
+		return sessionOf(data);
 	}
 
 	async setPreviewSelection(
@@ -737,7 +795,7 @@ export class CloudSurfacesClient {
 			},
 			signal,
 		);
-		return parseSurfaceSession(data, "session");
+		return sessionOf(data);
 	}
 
 	async combineSurfaceTracks(
@@ -766,7 +824,7 @@ export class CloudSurfacesClient {
 			},
 			signal,
 		);
-		return parseSurfaceSession(data, "session");
+		return sessionOf(data);
 	}
 
 	async getSurfaceSessionArtifact(artifactId: string, signal?: AbortSignal): Promise<SurfaceSessionArtifact> {
@@ -789,7 +847,7 @@ export class CloudSurfacesClient {
 			},
 			signal,
 		);
-		return parseSurfaceSession(data, "session");
+		return sessionOf(data);
 	}
 
 	async publishSurface(surfaceId: string, signal?: AbortSignal, review?: SurfaceSummary): Promise<SurfaceSummary> {
@@ -933,7 +991,7 @@ export class CloudSurfacesClient {
 	async listAutomations(companyId: string, signal?: AbortSignal): Promise<SurfaceAutomationSummary[]> {
 		const data = await this.#rpc("qorpera_list_automations", { p_company_id: companyId }, signal);
 		if (!Array.isArray(data)) throw new CloudSurfacesError("Invalid qorpera_list_automations payload");
-		return data.map((item, index) => parseSurfaceAutomationSummary(item, `automations[${index}]`));
+		return data.map((item, index) => summaryOf(item, `automations[${index}]`));
 	}
 
 	async toggleAutomation(
@@ -949,7 +1007,7 @@ export class CloudSurfacesClient {
 			},
 			signal,
 		);
-		return parseSurfaceAutomationSummary(data, "automation");
+		return summaryOf(data);
 	}
 
 	async createAutomation(
@@ -968,7 +1026,7 @@ export class CloudSurfacesClient {
 			},
 			signal,
 		);
-		return parseSurfaceAutomationSummary(data, "automation");
+		return summaryOf(data);
 	}
 
 	async updateAutomation(
@@ -988,7 +1046,7 @@ export class CloudSurfacesClient {
 			},
 			signal,
 		);
-		return parseSurfaceAutomationSummary(data, "automation");
+		return summaryOf(data);
 	}
 
 	async offerAutomation(

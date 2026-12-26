@@ -1,14 +1,15 @@
 import type { SurfaceSession, SurfaceSummary } from "@qorpera/contracts";
 import { h, icon } from "../../ui/dom.ts";
 import { t } from "../../ui/preferences.ts";
+import { claudeLine, claudeSessionText, closedByClaude, waitsForClaude } from "../surface-claude.ts";
 import { isRunningSession, isVerifyingSession, type SurfacesStore } from "../surfaces-store.ts";
 
-type AgentDisplayStatus = "working" | "applying" | "needs_input" | "failed" | "replied";
+type AgentDisplayStatus = "working" | "waiting" | "applying" | "needs_input" | "failed" | "replied";
 
 function agentStatusOf(session: SurfaceSession): AgentDisplayStatus {
 	if (session.state === "needs_input") return "needs_input";
 	if (session.state === "failed") return "failed";
-	if (isRunningSession(session)) return "working";
+	if (isRunningSession(session)) return waitsForClaude(session) ? "waiting" : "working";
 	if (session.changes.some((change) => change.status === "merging")) return "applying";
 	return "replied";
 }
@@ -17,6 +18,8 @@ function statusLabelOf(status: AgentDisplayStatus): string {
 	switch (status) {
 		case "working":
 			return t("Working");
+		case "waiting":
+			return t("Waiting");
 		case "applying":
 			return t("Applying");
 		case "needs_input":
@@ -32,7 +35,7 @@ function latestAgentExcerpt(session: SurfaceSession): string | null {
 	for (let index = session.messages.length - 1; index >= 0; index -= 1) {
 		const message = session.messages[index]!;
 		if (message.authorKind === "member" || message.authorKind === "note") continue;
-		const cleaned = message.text.replace(/\s+/g, " ").trim();
+		const cleaned = claudeSessionText(message.text).replace(/\s+/g, " ").trim();
 		if (cleaned) return cleaned.length <= 260 ? cleaned : `${cleaned.slice(0, 257).trimEnd()}…`;
 	}
 	return null;
@@ -54,6 +57,7 @@ function replyPlaceholderFor(status: AgentDisplayStatus): string {
 		case "failed":
 			return t("Reply to retry…");
 		case "working":
+		case "waiting":
 		case "applying":
 			return t("Steer this agent…");
 		case "replied":
@@ -181,7 +185,9 @@ export class SurfaceAgentsWindow {
 		const statuses = sessions.map((session) => ({ session, status: agentStatusOf(session) }));
 		const needsInputCount = statuses.filter((entry) => entry.status === "needs_input").length;
 		const failedCount = statuses.filter((entry) => entry.status === "failed").length;
-		const workingCount = statuses.filter((entry) => entry.status === "working" || entry.status === "applying").length;
+		const workingCount = statuses.filter(
+			(entry) => entry.status === "working" || entry.status === "waiting" || entry.status === "applying",
+		).length;
 		const repliedCount = statuses.filter((entry) => entry.status === "replied").length;
 
 		const attentionItems = statuses
@@ -245,6 +251,8 @@ export class SurfaceAgentsWindow {
 				progressSummaryOf(session),
 				session.question,
 				latestAgentExcerpt(session),
+				claudeLine(session) ?? null,
+				closedByClaude(session) ?? null,
 				Boolean(state.busy[`reply:${session.id}`]),
 				Boolean(state.busy[`stop-turn:${session.id}`]),
 				Boolean(state.busy[`discard-session:${session.id}`]),
@@ -347,7 +355,9 @@ export class SurfaceAgentsWindow {
 
 		this.#list.replaceChildren(
 			...statuses.map(({ session, status }) => {
-				const isWorking = status === "working";
+				const isWorking = status === "working" || status === "waiting";
+				const payer = claudeLine(session);
+				const closed = closedByClaude(session);
 				const isBusy =
 					Boolean(state.busy[`reply:${session.id}`]) ||
 					Boolean(state.busy[`stop-turn:${session.id}`]) ||
@@ -359,8 +369,8 @@ export class SurfaceAgentsWindow {
 					type: "text",
 					class: "surface-agent-reply-input",
 					value: draft,
-					placeholder: replyPlaceholderFor(status),
-					disabled: !canReply || isBusy,
+					placeholder: closed ?? replyPlaceholderFor(status),
+					disabled: !canReply || isBusy || closed !== undefined,
 					"data-session": session.id,
 					"aria-label": t("Reply to {title}", { title: session.title }),
 				});
@@ -402,6 +412,7 @@ export class SurfaceAgentsWindow {
 								),
 					),
 					session.currentActivity ? h("p", { class: "surface-agent-activity" }, session.currentActivity) : null,
+					payer ? h("p", { class: "surface-agent-activity" }, payer) : null,
 					progress ? h("p", { class: "surface-agent-progress" }, progress) : null,
 					status === "needs_input" && session.question
 						? h(
@@ -418,7 +429,7 @@ export class SurfaceAgentsWindow {
 													{
 														type: "button",
 														class: "btn btn-small surface-agent-option",
-														disabled: !canReply || isBusy,
+														disabled: !canReply || isBusy || closed !== undefined,
 														"data-agents-act": "option",
 														"data-session": session.id,
 														"data-option": option,
@@ -442,7 +453,7 @@ export class SurfaceAgentsWindow {
 									{
 										type: "submit",
 										class: "surface-agent-reply-send",
-										disabled: isBusy,
+										disabled: isBusy || closed !== undefined,
 										"aria-label": t("Send reply"),
 										title: t("Send reply"),
 									},

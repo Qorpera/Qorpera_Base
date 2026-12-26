@@ -24,6 +24,7 @@ import {
 	type CloudCodingNativeControl,
 	CloudNativeCodingRuntime,
 	type CloudNativeCodingTurnContext,
+	claudeCodingBrief,
 	parseCloudCodingTurnContext,
 } from "../src/cloud-native-coding-runtime.ts";
 import { nativeRuntimeFailureMetadata } from "../src/cloud-native-failure.ts";
@@ -48,6 +49,7 @@ import {
 } from "../src/cloud-runtime-observability.ts";
 import { SITE_NAME_RULE } from "../src/cloud-site-tools.ts";
 import { SURFACE_ASK_OPTIONS_SCHEMA, surfaceAskButtonRules } from "../src/cloud-surface-tools.ts";
+import { buildSurfaceTurnBrief } from "../src/cloud-surface-turn-context.ts";
 import type { CloudWakeEnvelope } from "../src/cloud-wake-bus.ts";
 import { folderWriterFixture } from "./fixtures/folder-writer-fixture.ts";
 import { nativeToolAuthorityFixture } from "./fixtures/native-tool-authority-fixture.ts";
@@ -3475,6 +3477,37 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 		expect(chatGpt.launch.mock.calls[0]?.[0]).not.toHaveProperty("noAccountMemory");
 		expect(chatGpt.files[".claude.json"]).toContain("member@example.test");
 	});
+
+	it.each([false, true])(
+		"names no command tool a paid Claude turn lacks in its brief (reconciling: %s)",
+		(reconciling) => {
+			const brief = buildSurfaceTurnBrief({
+				sessionId: randomUUID(),
+				surfaceSlug: "website",
+				surfaceTitle: "Website",
+				sourceKind: "code_repo",
+				briefMarkdown: null,
+				repositoryKey: "surfaces/website",
+				folderRoot: null,
+				explorationVariantLabel: null,
+				identityContext: null,
+				sharedAssets: null,
+				pointToChangeTarget: null,
+				conflictPaths: reconciling ? ["index.html"] : [],
+				conflictDetails: [],
+				previewBaseChanges: [],
+				openChanges: [],
+				resolvedChanges: [],
+				isInternalReconciliation: reconciling,
+			});
+			expect(brief).toContain("coding_run_command");
+			const told = claudeCodingBrief(brief);
+			expect(told).not.toContain("coding_run_command");
+			expect(told).toContain(
+				reconciling ? "(its commands, with Bash, when" : "run its commands yourself with Bash before",
+			);
+		},
+	);
 
 	it("refuses a Codex coding turn on a Claude login before it reads the turn", async () => {
 		const f = fixture();

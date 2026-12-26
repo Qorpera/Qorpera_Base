@@ -11,6 +11,7 @@ import { confirmDialog, fmtTime, h, icon, personAvatar, replace } from "../../ui
 import { leadingMentions, type MentionTarget, matchTargets, mentionQuery } from "../../ui/mentions.ts";
 import { t } from "../../ui/preferences.ts";
 import { uiScale } from "../../ui/scale.ts";
+import { claudeFailure, claudeLine, claudeSessionText, closedByClaude, waitsForClaude } from "../surface-claude.ts";
 import type { SurfaceLook } from "../surface-kinds.ts";
 import {
 	changeDeliverables,
@@ -217,7 +218,8 @@ function memberBubble(
 	);
 }
 
-function formatSystemMessage(text: string): { readonly text: string; readonly positive: boolean } {
+function formatSystemMessage(stored: string): { readonly text: string; readonly positive: boolean } {
+	const text = claudeSessionText(stored);
 	if (text.startsWith(DISCARDED_CHANGE_NOTE)) {
 		return { text: t("Discarded “{title}”", { title: text.slice(DISCARDED_CHANGE_NOTE.length) }), positive: false };
 	}
@@ -318,7 +320,8 @@ export function sessionMark(session: SurfaceSession): { readonly mark: string; r
 	if (session.state === "failed") return { mark: "is-failed", label: t("Failed") };
 	if (isVerifyingSession(session)) return { mark: "is-running", label: t("Verifying") };
 	if (session.state === "needs_input" || session.question) return { mark: "is-asking", label: t("Needs you") };
-	if (isRunningSession(session)) return { mark: "is-running", label: "" };
+	if (isRunningSession(session))
+		return waitsForClaude(session) ? { mark: "", label: t("Waiting") } : { mark: "is-running", label: "" };
 	if (hasConflictedChange(session)) return { mark: "is-failed", label: t("Needs a fix") };
 	const open = session.changes.filter(isOpenChange);
 	if (groupSessionChanges(open).some((entry) => entry.kind === "option_group"))
@@ -328,6 +331,8 @@ export function sessionMark(session: SurfaceSession): { readonly mark: string; r
 }
 
 function failedSessionDetail(session: SurfaceSession): string {
+	const claude = claudeFailure(session);
+	if (claude) return claude;
 	const detail = [...session.messages]
 		.reverse()
 		.find((message) => (message.authorKind === "system" || message.authorKind === "session") && message.text.trim())
@@ -585,6 +590,11 @@ export class SurfaceSessionDrawer {
 							to.map((target) => target.id),
 						)
 						.then(restoreOnFailure);
+					return;
+				}
+				const closed = closedByClaude(session);
+				if (closed) {
+					store.store.set({ error: closed });
 					return;
 				}
 				if (this.#images.problem) return;
@@ -1488,8 +1498,8 @@ export class SurfaceSessionDrawer {
 		this.#shown = deps;
 		this.#focusedHeadDeps = undefined;
 		this.#focusedTailDeps = undefined;
-		this.#input.placeholder = t("Steer this session…");
-		this.#input.setAttribute("aria-label", t("Steer this session…"));
+		this.#input.placeholder = closedByClaude(picked) ?? t("Steer this session…");
+		this.#input.setAttribute("aria-label", this.#input.placeholder);
 		this.#send.setAttribute("aria-label", t("Send"));
 
 		this.#head.className = "surface-drawer-head";
@@ -1635,11 +1645,13 @@ export class SurfaceSessionDrawer {
 		if (!state.layered[session.surfaceId] && state.unseenNotes[session.id]) store.seeNotes(session.id);
 		if (sameDeps(this.#shown, deps)) return;
 		this.#shown = deps;
-		this.#input.placeholder = state.layered[session.surfaceId]
-			? store.teammates().length
-				? t("Ask for a revision or @ a teammate…")
-				: t("Ask for a revision…")
-			: t("Steer this session…");
+		this.#input.placeholder =
+			closedByClaude(session) ??
+			(state.layered[session.surfaceId]
+				? store.teammates().length
+					? t("Ask for a revision or @ a teammate…")
+					: t("Ask for a revision…")
+				: t("Steer this session…"));
 		this.#input.setAttribute("aria-label", this.#input.placeholder);
 		this.#send.setAttribute("aria-label", t("Send"));
 		const hasOutputs = this.#sessionOutputs(session, resolvedSurface, ownedNotes).length > 0;
@@ -1682,6 +1694,8 @@ export class SurfaceSessionDrawer {
 		}
 		const tailDeps: readonly unknown[] = [
 			layered,
+			claudeLine(session),
+			closedByClaude(session),
 			this.#canWrite(),
 			session.id,
 			session.state,
@@ -1749,7 +1763,9 @@ export class SurfaceSessionDrawer {
 			if (surface && standaloneNotes.length > 0) parts.push(...this.#noteButtons(standaloneNotes));
 			if (unplaced.length > 0) parts.push(this.#deliverableButtons(look, unplaced));
 		}
-		if (isRunningSession(session) && session.state !== "needs_input")
+		const payer = session.state === "failed" ? undefined : claudeLine(session);
+		if (payer) parts.push(h("p", { class: "surface-drawer-working", role: "status" }, payer));
+		if (isRunningSession(session) && session.state !== "needs_input" && !waitsForClaude(session))
 			parts.push(
 				h(
 					"p",
@@ -1821,7 +1837,10 @@ export class SurfaceSessionDrawer {
 						{
 							type: "button",
 							class: "btn btn-small",
-							disabled: Boolean(store.state.busy[`reply:${session.id}`]) || !this.#canWrite(),
+							disabled:
+								Boolean(store.state.busy[`reply:${session.id}`]) ||
+								!this.#canWrite() ||
+								closedByClaude(session) !== undefined,
 							"data-act": "retry-session",
 							"data-session": session.id,
 						},
@@ -1846,7 +1865,7 @@ export class SurfaceSessionDrawer {
 									type: "button",
 									class: `surface-answer${index === 0 ? " is-first" : ""}`,
 									"data-act": "answer",
-									disabled: !this.#canWrite(),
+									disabled: !this.#canWrite() || closedByClaude(session) !== undefined,
 									"data-answer": option,
 								},
 								option,

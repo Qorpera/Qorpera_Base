@@ -997,10 +997,18 @@ const STUDIO_PAGE_RULES = [
 	STUDIO_NUMBERS_TAB_RULE,
 ];
 
-const STUDIO_EXPLAINER_SCHEMA =
+const STUDIO_EXPLAINER_VOICE =
+	'Stage `breakdowns/<slug>/scenes.js` with `stage_surface_patch`, then call `narrate_explainer` with `scenesPath: "breakdowns/<slug>/scenes.js"` to record spoken clips in the member\'s configured Voice model and profile. Whenever you stage `tour.json` or `breakdowns/<slug>/scenes.js`, synthesize `voice/clips.json` via `narrate_explainer` in the same session, and never claim voice narration exists if `narrate_explainer` was not run or failed. ';
+const STUDIO_EXPLAINER_CAPTIONS =
+	"Stage `breakdowns/<slug>/scenes.js` with `stage_surface_patch`. The video plays with its captions alone. ";
+
+const STUDIO_NO_VOICE =
+	"This session has no voice: narrate_explainer is not here, also where a skill names it. Tours, talks and breakdowns play with their captions, so never say one is narrated; when the founder asks for a voice, say that a session on Claude cannot record one yet.";
+
+const studioExplainerSchema = (captionsOnly: boolean): string =>
 	'`breakdowns/<slug>/scenes.js` (plus optional `breakdowns/<slug>/explainer.json` with `{ "title": "..." }` for 3Blue1Brown-style animated explainer videos rendered natively in the Breakdowns tab, or on any tab via an `explainer` block in `layout.json`): ' +
 	"When a founder asks for a video, walkthrough, or animated breakdown of UX, product mechanics, flows, or strategy, NEVER stage an animated SVG or dump a script into `voice.md` or `brief.md`. " +
-	'Stage `breakdowns/<slug>/scenes.js` with `stage_surface_patch`, then call `narrate_explainer` with `scenesPath: "breakdowns/<slug>/scenes.js"` to record spoken clips in the member\'s configured Voice model and profile. Whenever you stage `tour.json` or `breakdowns/<slug>/scenes.js`, synthesize `voice/clips.json` via `narrate_explainer` in the same session, and never claim voice narration exists if `narrate_explainer` was not run or failed. ' +
+	(captionsOnly ? STUDIO_EXPLAINER_CAPTIONS : STUDIO_EXPLAINER_VOICE) +
 	'The Studio player creates `V` (1600×900 dark stage) and calls `V.start()` automatically — `scenes.js` only adds chapters and scenes (`V.part("Chapter")`, `V.scene((s) => { ... })`), never `new Video(...)` or `V.start()`. ' +
 	"Primitives: `s.box({x,y,w,h,label,sub,color,dash})`, `s.text({x,y,str,size,color,font})`, `s.number({x,y,from,size,fmt})`, `s.bar({x,y,w,h,dir,scale})`, `s.icon({name,x,y,label,color})` (`person`, `bot`, `house`, `bus`, `card`, `coin`, `server`, `db`, `cloud`, `lock`, `doc`, `clock`, `shield`, `globe`, `mail`, `bolt`), `s.arrow(from,to,{color,bend,label})`, `s.line({d,head:false})`. " +
 	"Animations inside `s.say(caption, ...anims)`: `s.create(m)`, `s.write(t)`, `s.fadeIn(m)`, `s.fadeOut(m)`, `s.dim(m,0.3)`, `s.move(m,x,y)`, `s.scale(m,k)`, `s.indicate(m)`, `s.value(m,to)`, `s.flow(arrow,sec,{count})`, `s.camera(x,y,zoom)`, `s.all(fn,items,sec)`, `{w:true}` to overlap. " +
@@ -1074,12 +1082,17 @@ function describeStudioPage(
 	folderRoot: string,
 	voiceModel?: string | null,
 	voiceName?: string | null,
+	captionsOnly = false,
 ): string {
 	const layoutFile = `${folderRoot}/${SURFACE_LAYOUT_PATH}`;
 	const rules = `How the page works:\n${STUDIO_PAGE_RULES.map((rule) => `- ${rule}`).join("\n")}`;
 	const blocks = `## Blocks\n${describeSurfaceBlocks()}`;
+	const explainerSchema = studioExplainerSchema(captionsOnly);
+	const tourFormat = captionsOnly
+		? `${STUDIO_TOUR_FORMAT.replace(/ Call `narrate_explainer`.*$/, "")}\n${STUDIO_NO_VOICE}`
+		: STUDIO_TOUR_FORMAT;
 	const voiceGuidance =
-		voiceModel && voiceName
+		voiceModel && voiceName && !captionsOnly
 			? `The member's configured Voice preference is ${voiceModel} (${voiceName}); narrate_explainer uses it automatically.`
 			: "";
 	if (view.page === "none") return "This interface's page is not drawn from a layout.";
@@ -1087,8 +1100,8 @@ function describeStudioPage(
 		return `## This page\nThis interface is a reading page, not drawn from a layout: it presents every *.report.json article and standalone .html document in ${folderRoot}/. Write each report, essay, or blog post as its own *.report.json article (or self-contained .html when bespoke layout is requested) in its own stage_surface_patch call rather than raw Markdown.\n\n## File formats\n${SURFACE_REPORT_FORMAT}`;
 	}
 	if (view.page === "unknown") {
-		const explainerBlock = voiceGuidance ? `${STUDIO_EXPLAINER_SCHEMA} ${voiceGuidance}` : STUDIO_EXPLAINER_SCHEMA;
-		return `${rules}\n\n${blocks}\n\n## This page\nIts layout is not known for this turn; read ${layoutFile} if it exists before you change the page's shape.\n\n## File formats\n${explainerBlock}\n${STUDIO_TOUR_FORMAT}`;
+		const explainerBlock = voiceGuidance ? `${explainerSchema} ${voiceGuidance}` : explainerSchema;
+		return `${rules}\n\n${blocks}\n\n## This page\nIts layout is not known for this turn; read ${layoutFile} if it exists before you change the page's shape.\n\n## File formats\n${explainerBlock}\n${tourFormat}`;
 	}
 	const source = view.own
 		? `Drawn from ${layoutFile}:`
@@ -1097,8 +1110,8 @@ function describeStudioPage(
 			: `No ${layoutFile} yet, so the page shows the ${view.starter} starter:`;
 	const formats = [
 		...describeSurfaceFormats(view.layout),
-		voiceGuidance ? `${STUDIO_EXPLAINER_SCHEMA} ${voiceGuidance}` : STUDIO_EXPLAINER_SCHEMA,
-		STUDIO_TOUR_FORMAT,
+		voiceGuidance ? `${explainerSchema} ${voiceGuidance}` : explainerSchema,
+		tourFormat,
 	];
 	return (
 		`${rules}\n\n${blocks}\n\n## This page\n${source}\n${JSON.stringify(view.layout)}` +
@@ -1122,7 +1135,12 @@ export function buildFolderSurfaceInstructions(
 	notesRoot: string,
 	view: SurfaceStudioPageView,
 	skill: CloudStudioSkill | null,
-	options?: { readonly chainMode?: boolean; readonly hasOmittedBases?: boolean; readonly hasMakePicture?: boolean },
+	options?: {
+		readonly chainMode?: boolean;
+		readonly hasOmittedBases?: boolean;
+		readonly hasMakePicture?: boolean;
+		readonly captionsOnly?: boolean;
+	},
 ): string {
 	if (input.isInternal && input.state === "reconciling") {
 		if (options?.hasOmittedBases) {
@@ -1166,7 +1184,7 @@ export function buildFolderSurfaceInstructions(
 			: "") +
 		` The company's vision, the text its founders approved, is ${COMPANY_VISION_PATH}: read it whole with company_read before work that rests on why the company exists or who it is for.` +
 		"\n\n" +
-		describeStudioPage(view, folderRoot, input.voiceModel, input.voiceName) +
+		describeStudioPage(view, folderRoot, input.voiceModel, input.voiceName, options?.captionsOnly) +
 		describeStudioSkill(view, skill)
 	);
 }
