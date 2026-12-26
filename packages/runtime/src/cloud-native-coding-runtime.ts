@@ -28,6 +28,7 @@ import {
 import type { CloudClaudeHomeChannel } from "./cloud-claude-home-shell.ts";
 import type { ClaudeLoginUsage } from "./cloud-claude-login-usage.ts";
 import { CLOUD_CLAUDE_MCP_SERVER_NAME, CloudClaudeMcpBridge } from "./cloud-claude-mcp-bridge.ts";
+import { claudeConversationLoginFile } from "./cloud-claude-tool-session.ts";
 import {
 	ClaudeWorkerLoginRefresher,
 	type ClaudeWorkerLogins,
@@ -69,8 +70,18 @@ import {
 	cloudNativeContextWithPromptCacheKey,
 	cloudNativePromptCacheKey,
 } from "./cloud-native-context-composition.ts";
+import {
+	assertNativeEngine,
+	type NativeRuntimeFailureStage,
+	type NativeRuntimeUsageSignal,
+	tagNativeRuntimeFailure,
+} from "./cloud-native-failure.ts";
 import type { NativeIsolationConfiguration } from "./cloud-native-isolation.ts";
-import type { NativeCloudExecutionDriver, NativeCompanyExecutionRequest } from "./cloud-native-provider-host.ts";
+import {
+	credentialDownloadLost,
+	type NativeCloudExecutionDriver,
+	type NativeCompanyExecutionRequest,
+} from "./cloud-native-provider-host.ts";
 import { type CloudNativeRunToolAdapters, runCloudNativeRunToolSession } from "./cloud-native-run-tool-session.ts";
 import {
 	CLOUD_RUN_ROW_READ_MS,
@@ -99,8 +110,13 @@ import { CloudPictureChannel } from "./cloud-picture-channel.ts";
 import { createChatGptPlanImageLane } from "./cloud-run-picture-lane.ts";
 import { NATIVE_AUTHORITY_LEASE_SECONDS } from "./cloud-runner-broker.ts";
 import { assertCloudRuntimeBundle } from "./cloud-runtime-bundle.ts";
-import type { CloudRuntimeObservability, CloudRuntimeToolOperation } from "./cloud-runtime-observability.ts";
+import type {
+	CloudRuntimeErrorCategory,
+	CloudRuntimeObservability,
+	CloudRuntimeToolOperation,
+} from "./cloud-runtime-observability.ts";
 import {
+	type CloudRuntimeClaudeChoice,
 	type CloudRuntimeGeminiEffort,
 	type CloudRuntimeGeminiModel,
 	isCloudRuntimeClaudeChoice,
@@ -188,6 +204,8 @@ export interface CloudNativeCodingTurnContext {
 	attachPicturesToCodex?: boolean;
 	voice?: CloudVoiceChannel;
 	gemini?: CloudCodingGeminiSession;
+	claude?: CloudRuntimeClaudeChoice;
+	onClaudeLimit?: (resetsAt: string) => void;
 	subagentExecutor?: CloudSubagentExecutor;
 	pathControl?: Pick<CloudCompanyPathControl, "call">;
 }
@@ -828,6 +846,15 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 			throw new Error("CODING_TURN_ALREADY_SUBMITTED");
 		const isClaudeTurn = initial.coding.harness === "claude-code";
 		const isGeminiTurn = initial.coding.harness === "gemini";
+		const claudePays = binding.nativeHarness === "claude-code";
+		if (!isClaudeTurn) assertNativeEngine(binding.nativeHarness);
+		const claudeFailure = (
+			message: string,
+			category: CloudRuntimeErrorCategory,
+			usageSignal: NativeRuntimeUsageSignal | null = null,
+			stage: NativeRuntimeFailureStage = "coding-session",
+		): Error =>
+			claudePays ? tagNativeRuntimeFailure(new Error(message), stage, category, usageSignal) : new Error(message);
 		const telemetry = context.observability?.telemetry;
 		telemetry?.update({
 			runKind: "coding",
@@ -1778,11 +1805,13 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 		};
 		if (isClaudeTurn) {
 			const claudeHost = this.#claude as CloudCodingClaudeHost;
-			const claudeChoice = isCloudRuntimeClaudeChoice(initial.coding.claude)
+			const workerChoice = isCloudRuntimeClaudeChoice(initial.coding.claude)
 				? initial.coding.claude
 				: isCloudRuntimeClaudeChoice(wake.payload.claude)
 					? wake.payload.claude
 					: undefined;
+			const claudeChoice = claudePays && workerChoice?.model !== binding.model ? context.claude : workerChoice;
+			if (claudePays && claudeChoice?.model !== binding.model) throw new Error("CODING_TURN_SCOPE_DIFFERS");
 			const run = await CloudNativeToolRun.open(
 				binding,
 				codingControlPlane,
@@ -1853,16 +1882,21 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 						let opened: Awaited<ReturnType<ClaudeWorkerLogins["open"]>>;
 						try {
 							opened = await openClaudeLoginWhenRenewed(logins, turnSignal, claudeHost.busyRetryMs);
-						} catch {
+						} catch (error) {
 							turnSignal.throwIfAborted();
-							throw new Error("CODING_CLAUDE_LOGIN_UNAVAILABLE");
+							if (claudePays && credentialDownloadLost(error))
+								throw claudeFailure("The login vault did not answer", "timeout", null, "credential-download");
+							throw claudeFailure("CODING_CLAUDE_LOGIN_UNAVAILABLE", "authority_unavailable");
 						}
-						if ("refused" in opened) {
-							throw new Error(
-								opened.refused === "SIGNED_OUT" ? "CODING_CLAUDE_SIGNED_OUT" : "CODING_CLAUDE_NOT_OPEN",
-							);
-						}
-						if ("current" in opened) throw new Error("CODING_CLAUDE_LOGIN_UNAVAILABLE");
+						if ("refused" in opened)
+							throw opened.refused === "SIGNED_OUT"
+								? claudeFailure("CODING_CLAUDE_SIGNED_OUT", "authority_unavailable", "sign_in_refused")
+								: claudeFailure("CODING_CLAUDE_NOT_OPEN", "authority_unavailable");
+						if ("current" in opened)
+							throw claudeFailure("CODING_CLAUDE_LOGIN_UNAVAILABLE", "authority_unavailable");
+						const loginFile = claudePays
+							? claudeConversationLoginFile
+							: (_name: string, bytes: Buffer): Buffer => bytes;
 						const login = opened;
 						const loginFolder = join(identityRoot, "claude-login");
 						let scratchRoot: string | undefined;
@@ -1900,14 +1934,17 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 								await mkdir(loginFolder, { mode: 0o700 });
 								scratchRoot = await mkdtemp(claudeWorkerScratchPrefix(identityRoot));
 								for (const [name, bytes] of login.files)
-									await writeFile(join(loginFolder, name), bytes, { mode: 0o600, flag: "wx" });
+									await writeFile(join(loginFolder, name), loginFile(name, bytes), {
+										mode: 0o600,
+										flag: "wx",
+									});
 							} catch {
 								turnSignal.throwIfAborted();
 								throw new Error("CODING_CLAUDE_LOGIN_UNAVAILABLE");
 							} finally {
 								for (const bytes of login.files.values()) bytes.fill(0);
 							}
-							const refresher = new ClaudeWorkerLoginRefresher(logins, loginFolder, login);
+							const refresher = new ClaudeWorkerLoginRefresher(logins, loginFolder, login, loginFile);
 							let submittedClosed = false;
 							const stopAfterSubmit = (): void => {
 								if (!submittedClosed && box) {
@@ -1971,6 +2008,7 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 							let resumeSessionId: string | undefined;
 							let latestInit: ClaudeWorkerStream["init"] = null;
 							let lastRecoveryError: Error | undefined;
+							let outage = false;
 							for (let attempt = 0; attempt <= maxRecoveryAttempts; attempt += 1) {
 								const isRecoveryAttempt = attempt > 0;
 								const attemptPrompt = isRecoveryAttempt
@@ -1998,6 +2036,7 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 										prompt: attemptPrompt,
 										systemNote,
 										signal: turnSignal,
+										...(claudePays ? { noAccountMemory: true as const } : {}),
 										...(resumeSessionId ? { resumeSessionId } : {}),
 										...(claudeChoice ? { model: claudeChoice.model, effort: claudeChoice.effort } : {}),
 										...(claudeHost.configuration ? { configuration: claudeHost.configuration } : {}),
@@ -2152,8 +2191,16 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 									throw new Error("CODING_TURN_TIMED_OUT");
 								turnSignal.throwIfAborted();
 								if (overflowed) throw new Error("CODING_CLAUDE_OUTPUT_LIMIT");
-								if (stream.signedOut) throw new Error("CODING_CLAUDE_SIGNED_OUT");
-								if (stream.limit) throw new Error("CODING_CLAUDE_RATE_LIMITED");
+								const turnedAway = !claudePays || stream.result === null || stream.result.isError;
+								if (stream.signedOut && turnedAway)
+									throw claudeFailure("CODING_CLAUDE_SIGNED_OUT", "provider_failed", "sign_in_refused");
+								if (claudePays && turnedAway && stream.planLimit && (stream.errorStatus ?? 429) === 429) {
+									if (stream.planLimit.resetsAt) context.onClaudeLimit?.(stream.planLimit.resetsAt);
+									throw claudeFailure("CODING_CLAUDE_RATE_LIMITED", "provider_failed", "usage_limit");
+								}
+								if (stream.limit && turnedAway)
+									throw claudeFailure("CODING_CLAUDE_RATE_LIMITED", "provider_failed", "rate_limited");
+								outage = (stream.errorStatus ?? 0) >= 500;
 								if (stream.init === null) {
 									const boxErr = new Error(
 										exitCode !== undefined && Number.isInteger(exitCode) && exitCode > 0 && exitCode < 256
@@ -2171,6 +2218,8 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 								}
 								if (!resumeSessionId) break;
 							}
+							if (claudePays && outage)
+								throw claudeFailure("CODING_CLAUDE_UNAVAILABLE", "provider_failed", "provider_outage");
 							throw new Error(
 								"CODING_TURN_ENDED_WITHOUT_SUBMISSION",
 								lastRecoveryError ? { cause: lastRecoveryError } : undefined,

@@ -1331,6 +1331,7 @@ export function createControlPlaneSurfaceToolsPort(
 					p_schedule_summary: request.scheduleSummary,
 					p_target_surface_slug: request.targetSurfaceSlug,
 					p_enabled: request.enabled,
+					p_run_id: context.runId,
 				},
 				context.signal,
 			);

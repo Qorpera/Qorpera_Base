@@ -5,6 +5,7 @@ import { osPath, osRelative } from "@qorpera/cloud-client/company-state-files";
 import { isUuid, isUuidAnyCase, type JsonValue } from "@qorpera/contracts";
 import type { CloudAgentHead } from "./cloud-agent-head.ts";
 import { CLOUD_FOLDER_LINK_EXAMPLE } from "./cloud-agent-mouth.ts";
+import { claudeRunInstructions, claudeRunWords } from "./cloud-claude-run-offer.ts";
 import type { CloudCompanyPathControl } from "./cloud-company-path-gateway.ts";
 import { type CloudAgentMemoryBlock, unavailableCloudAgentMemory } from "./cloud-memory-tools.ts";
 import {
@@ -1347,6 +1348,7 @@ export function compileCloudNativeCompanyInstructions(
 ): string {
 	const worker = wake?.source.kind === "worker-dispatch";
 	const situation = roleSituation(parts);
+	const words = parts?.claudeRuns ? claudeRunWords : (text: string): string => text;
 	return [
 		cloudNativeStableInstructions(context, parts, worker),
 		...wakeInstructions(
@@ -1354,7 +1356,8 @@ export function compileCloudNativeCompanyInstructions(
 			context.continuation !== null,
 			cloudOfferedTools(parts?.tools),
 			situation && context.agentKind === "cofounder" && !worker ? cloudCoFounderPlanningRun(situation) : undefined,
-		),
+		).map(words),
+		...(parts?.claudeRuns && !worker ? [claudeRunInstructions(standing(cloudOfferedTools(parts.tools)))] : []),
 		...(context.claude && !parts?.claudeRuns && !worker && cloudOfferedTools(parts?.tools)("manage_worker")
 			? [cloudClaudeChoiceInstructions(context.claude)]
 			: []),
@@ -1396,7 +1399,9 @@ export function cloudNativeStableInstructions(
 ): string {
 	const has = standing(cloudOfferedTools(parts?.tools));
 	const surfaceFirst = !worker && (parts?.surfaceFirst ?? isSurfaceFirstTools(has));
-	return [
+	const words = parts?.claudeRuns ? claudeRunWords : (text: string): string => text;
+	const standingWork: CloudOfferedTool = (tool) => !(parts?.claudeRuns && tool === "manage_routine") && has(tool);
+	const platform = [
 		...protocolFront(has, worker, surfaceFirst),
 		...(worker
 			? []
@@ -1404,8 +1409,11 @@ export function cloudNativeStableInstructions(
 					`\n${cloudRuntimeHireBehavior(context.agentKind, roleSituation(parts))}`,
 					...protocolMiddle(has, surfaceFirst),
 				]),
-		...situationSections(has, worker, !worker && needsBankSetup(context)),
+		...situationSections(standingWork, worker, !worker && needsBankSetup(context)),
 		...protocolGuard(has, worker, surfaceFirst),
+	].join("\n");
+	return [
+		words(platform),
 		...(parts ? [headProtocol(has), parts.head, ...(parts.views ? [parts.views] : [])] : []),
 	].join("\n");
 }

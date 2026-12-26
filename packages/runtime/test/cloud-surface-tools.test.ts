@@ -1257,6 +1257,7 @@ describe("cloud surface runtime tools", () => {
 		expect(senses.automations).toHaveLength(1);
 		expect(senses.automations[0]?.key).toBe("weekly-copy-audit");
 
+		const automationContext = toolContext();
 		const created = await port.manageAutomation(
 			companyId,
 			{
@@ -1268,7 +1269,7 @@ describe("cloud surface runtime tools", () => {
 				targetSurfaceSlug: "website",
 				enabled: true,
 			},
-			toolContext(),
+			automationContext,
 		);
 		expect(calls[1]).toEqual({
 			method: "qorpera_native_surface_manage_automation",
@@ -1281,6 +1282,7 @@ describe("cloud surface runtime tools", () => {
 				p_schedule_summary: "Every Monday · 09:00",
 				p_target_surface_slug: "website",
 				p_enabled: true,
+				p_run_id: automationContext.runId,
 			},
 		});
 		expect(created).toMatchObject({ id: automationId, key: "weekly-copy-audit", enabled: true });
@@ -1430,6 +1432,13 @@ describe("cloud surface runtime tools", () => {
 		expect(surfaceMandate).toContain("without member approval is not");
 		expect(surfaceMandate).not.toContain("hires the team");
 		expect(surfaceMandate).not.toContain("weekday planning routine");
+
+		const claudeMandate = cloudActionReviewMandate(cofounderContext, null, vision, {
+			surfaceFirst: true,
+			claudeRuns: true,
+		});
+		expect(claudeMandate).toContain("creates and archives product or custom surfaces");
+		expect(claudeMandate).not.toMatch(/start_surface_session|manage_surface_automation/);
 
 		const legacyDefaultMandate = cloudActionReviewMandate(cofounderContext, null, vision);
 		const legacyExplicitFalseMandate = cloudActionReviewMandate(cofounderContext, null, vision, {
