@@ -209,6 +209,19 @@ begin
 	perform pg_temp.p911_assert(pg_temp.p911_told('1', e) = 1, 'the owner is told');
 end $$;
 
+do $$
+declare e uuid := '91100000-0000-4000-8000-0000000000e4'; c public.qorpera_routine_payer_changes;
+begin
+	perform pg_temp.expect(pg_temp.commit(pg_temp.owner(), 'p911-0008', jsonb_build_array(pg_temp.routine('QorperaOS/agents/nora/routines/handed.md',
+		pg_temp.rparse(e, 'Handed', pg_temp.every())))), 1, 'saved');
+	perform pg_temp.expect(pg_temp.commit(pg_temp.mem(), 'p911-0009', jsonb_build_array(pg_temp.move('QorperaOS/agents/nora/routines/handed.md',
+		'QorperaOS/agents/otto/routines/handed.md'))), 1, 'saved');
+	select * into strict c from public.qorpera_routine_payer_changes where routine_id = e;
+	perform pg_temp.p911_assert(c.reason = 'save' and c.changed_by_user_id = '70700000-0000-4000-8000-000000000002'
+		and (pg_temp.rv(e)).sponsor_binding_id = '70800000-0000-4000-8000-0000000000b2' and pg_temp.p911_told('1', e) = 1,
+		'a handover to another agent that changes the payer is recorded, and the owner told: ' || to_jsonb(c)::text);
+end $$;
+
 -- 8. An agent's routine is prepared only on the login its run pays with.
 do $$
 declare v_run jsonb := pg_temp.routine_run('91100000-0000-4000-8000-0000000000e2'); r public.qorpera_execution_runs;
