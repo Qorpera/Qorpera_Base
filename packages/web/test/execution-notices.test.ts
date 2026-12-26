@@ -621,11 +621,7 @@ describe("work that waits for the member's Claude login", () => {
 		for (const [language, state, said] of [
 			["en", "ended", "The last run of Morning brief did not finish, because your Claude login is signed out."],
 			["en", "off", "The last run of Morning brief did not finish, because Claude can't run work here right now."],
-			[
-				"da",
-				"ended",
-				"Den sidste kørsel af Morning brief blev ikke færdig, fordi dit Claude-login er logget ud.",
-			],
+			["da", "ended", "Den sidste kørsel af Morning brief blev ikke færdig, fordi dit Claude-login er logget ud."],
 			[
 				"da",
 				"off",
