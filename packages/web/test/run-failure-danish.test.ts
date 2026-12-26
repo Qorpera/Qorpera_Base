@@ -122,6 +122,21 @@ describe("a run Claude paid for", () => {
 		);
 	});
 
+	it("says that a routine's run ended because another login pays now", () => {
+		const changed =
+			"Another login pays for this work now, so this run ended where it waited [code=ROUTINE_LOGIN_CHANGED]";
+		for (const provider of ["openai", "anthropic"] as const) {
+			setLanguagePreference("en");
+			expect(runFailureReason(changed, "failed", false, { own: true, provider })).toBe(
+				"This waited for the login that paid for it. Another login pays for this work now, so this run ended and the next one starts on the new login.",
+			);
+			setLanguagePreference("da");
+			expect(runFailureReason(changed, "failed", false, { own: false, provider })).toBe(
+				"Den ventede på det login, der betalte for den. Et andet login betaler nu for arbejdet, så denne kørsel sluttede, og den næste starter på det nye login.",
+			);
+		}
+	});
+
 	it("leaves ChatGPT and Gemini runs in the words they had", () => {
 		setLanguagePreference("en");
 		for (const own of [true, false])

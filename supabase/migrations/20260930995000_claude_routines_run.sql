@@ -21,7 +21,7 @@ begin
 	if p_user_id is null or (p_since is not null and exists (select 1 from public.qorpera_member_notifications as told
 		where told.profile_id = p_profile_id and told.user_id = p_user_id and told.kind = 'routine_needs_model_account'
 			and told.dedupe_key = p_key and told.created_at >= p_since
-			and told.subject ->> 'claude' = p_subject ->> 'claude')) then
+			and told.subject ->> 'claude' = p_subject ->> 'claude' and not told.subject ? 'closed')) then
 		return;
 	end if;
 	insert into public.qorpera_member_notifications as notice (profile_id, user_id, kind, subject, dedupe_key)
@@ -39,29 +39,59 @@ returns void language sql security definer set search_path = '' as $$
 		and subject ? 'claude'
 $$;
 
-create function public.qorpera_close_claude_sign_in_notices()
-returns void language sql security definer set search_path = '' as $$
-	update public.qorpera_member_notifications set acknowledged_at = clock_timestamp()
-	where id in (
-		select notice.id from public.qorpera_member_notifications as notice
-		where notice.kind = 'routine_needs_model_account' and notice.acknowledged_at is null and notice.subject ? 'claude'
-			and notice.subject ->> 'claude' = 'sign_in'
-			and exists (select 1 from public.qorpera_claude_logins as login where login.owner_user_id = notice.user_id
-				and login.status = 'active' and login.id = (
-				public.qorpera_claude_binding_state(notice.profile_id, coalesce(
-					(select version.sponsor_binding_id from public.qorpera_cloud_routines as routine
-						join public.qorpera_cloud_routine_versions as version on version.routine_id = routine.id
-							and version.version = routine.current_version
-						where routine.id = (notice.subject ->> 'routineId')::uuid),
-					(select automation.claude_binding_id from public.qorpera_surface_automations as automation
-						where automation.id = (notice.subject ->> 'automationId')::uuid))) ->> 'login')::uuid)
-		limit 500 for update skip locked)
+create function public.qorpera_claude_sign_in_missing(p_profile_id uuid, p_binding_id uuid)
+returns uuid language sql stable security definer set search_path = '' as $$
+	select login.owner_user_id from (select public.qorpera_claude_binding_state(p_profile_id, p_binding_id) as state) as paid
+	join public.qorpera_claude_logins as login on login.id = (paid.state ->> 'login')::uuid and login.status = 'needs_sign_in'
+	where paid.state ->> 'state' in ('sign_in', 'off')
 $$;
+create function public.qorpera_routine_run_waits(p_routine_id uuid)
+returns boolean language sql stable security definer set search_path = '' as $$
+	select exists (select 1 from public.qorpera_wake_occurrences as wake where wake.routine_id = p_routine_id
+		and (wake.status = 'queued' or (wake.status = 'materialized' and public.qorpera_wake_run_live(wake.run_id))))
+$$;
+
+create function public.qorpera_close_claude_notices()
+returns void language sql security definer set search_path = '' as $$
+	update public.qorpera_member_notifications as closed set acknowledged_at = clock_timestamp(),
+		subject = case when closed.subject ->> 'claude' = 'off' then closed.subject || '{"closed":true}' else closed.subject end
+	where closed.id in (
+		select notice.id from public.qorpera_member_notifications as notice
+		left join public.qorpera_cloud_routines as routine on routine.id = (notice.subject ->> 'routineId')::uuid
+		left join public.qorpera_cloud_routine_versions as version on version.routine_id = routine.id
+			and version.version = routine.current_version
+		left join public.qorpera_surface_automations as automation on automation.id = (notice.subject ->> 'automationId')::uuid
+		where notice.kind = 'routine_needs_model_account' and notice.acknowledged_at is null and notice.subject ? 'claude'
+			and case notice.subject ->> 'claude'
+				when 'off' then notice.subject ? 'automationId' and public.qorpera_active_bundle_claude_engine()
+				when 'sign_in' then public.qorpera_claude_sign_in_missing(notice.profile_id,
+						coalesce(version.sponsor_binding_id, automation.claude_binding_id)) is null
+					and (exists (select 1 from public.qorpera_claude_logins as login where login.status = 'active' and login.id =
+							public.qorpera_binding_claude_login(coalesce(version.sponsor_binding_id, automation.claude_binding_id)))
+						or not coalesce(automation.enabled, routine.status = 'active'
+							or (routine.status = 'expired' and public.qorpera_routine_run_waits(routine.id)), false))
+				else false end
+		limit 500 for update of notice skip locked)
+$$;
+create function public.qorpera_keep_claude_notice(p_profile_id uuid, p_key text, p_binding_id uuid, p_title text)
+returns void language plpgsql security definer set search_path = '' as $$
+declare v_missing uuid := public.qorpera_claude_sign_in_missing(p_profile_id, p_binding_id);
+begin
+	update public.qorpera_member_notifications as notice
+	set acknowledged_at = case when keeps.it then null else clock_timestamp() end,
+		subject = case when keeps.it then notice.subject || jsonb_build_object('title', p_title) else notice.subject end
+	from (select open.id, coalesce(open.user_id = v_missing and open.subject ->> 'claude' = 'sign_in', false) as it
+		from public.qorpera_member_notifications as open
+		where open.profile_id = p_profile_id and open.dedupe_key = p_key and open.kind = 'routine_needs_model_account'
+			and open.acknowledged_at is null and open.subject ? 'claude') as keeps
+	where notice.id = keeps.id and notice.acknowledged_at is null;
+end $$;
+
 create or replace function public.qorpera_reconcile_runner_orchestrator(p_orchestrator_id uuid)
 returns jsonb language plpgsql security definer set search_path = '' as $$
 declare v_result jsonb := public.qorpera_reconcile_runner_orchestrator_without_sponsored_turns(p_orchestrator_id);
 begin
-	perform public.qorpera_close_claude_sign_in_notices();
+	perform public.qorpera_close_claude_notices();
 	return v_result;
 end $$;
 
@@ -164,10 +194,14 @@ create trigger qorpera_wake_routine_claude_notice after update of status on publ
 create function public.qorpera_routine_claude_notice_done()
 returns trigger language plpgsql security definer set search_path = '' as $$
 begin
-	if new.status = 'expired' and new.current_version = old.current_version and exists (
-		select 1 from public.qorpera_wake_occurrences as wake where wake.routine_id = new.id
-			and (wake.status = 'queued' or (wake.status = 'materialized' and public.qorpera_wake_run_live(wake.run_id)))) then
+	if new.status = 'expired' and new.current_version = old.current_version and public.qorpera_routine_run_waits(new.id) then
 		return null; end if;
+	if new.status in ('active', 'paused') then
+		perform public.qorpera_keep_claude_notice(new.profile_id, 'routine:' || new.id::text, version.sponsor_binding_id, version.title)
+		from public.qorpera_cloud_routine_versions as version
+		where version.routine_id = new.id and version.version = new.current_version;
+		return null;
+	end if;
 	perform public.qorpera_clear_claude_notice(new.profile_id, 'routine:' || new.id::text);
 	return null;
 end $$;
@@ -178,7 +212,11 @@ create trigger qorpera_cloud_routine_claude_notice after update of status, curre
 create function public.qorpera_surface_automation_claude_notice_done()
 returns trigger language plpgsql security definer set search_path = '' as $$
 begin
-	perform public.qorpera_clear_claude_notice(old.profile_id, 'automation:' || old.id::text);
+	if tg_op = 'UPDATE' then
+		perform public.qorpera_keep_claude_notice(new.profile_id, 'automation:' || new.id::text, new.claude_binding_id, new.title);
+	else
+		perform public.qorpera_clear_claude_notice(old.profile_id, 'automation:' || old.id::text);
+	end if;
 	return null;
 end $$;
 create trigger qorpera_surface_automation_claude_notice after update of owner_user_id, claude_binding_id, enabled
@@ -233,7 +271,63 @@ $new$)) as sides(old, new);
 
 select pg_temp.crr_replace('public.qorpera_routine_occurrence_count(uuid)'::regprocedure,
 	$old$where wake.routine_id = p_routine_id$old$, $new$where wake.routine_id = p_routine_id
-		and not (wake.status = 'cancelled' and wake.blocked_reason is not distinct from 'A newer check of this routine came first')$new$);
+		and not (wake.status = 'cancelled' and wake.blocked_reason is not distinct from 'A newer check of this routine came first')
+		and not (wake.status in ('failed', 'requires_review') and exists (select 1 from public.qorpera_execution_runs as run
+			join public.qorpera_runner_jobs as job on job.id = run.job_id
+			where run.id = wake.run_id and position('[code=ROUTINE_LOGIN_CHANGED]' in coalesce(job.last_error, '')) > 0))$new$);
+
+create function public.qorpera_end_left_routine_runs(p_routine_id uuid, p_connection_id uuid)
+returns boolean language plpgsql security definer set search_path = '' as $$
+declare v_job uuid; v_ended boolean := false;
+begin
+	for v_job in select job.id from public.qorpera_wake_occurrences as wake
+		join public.qorpera_execution_runs as run on run.id = wake.run_id
+		join public.qorpera_runner_jobs as job on job.id = run.job_id
+		where wake.routine_id = p_routine_id and wake.wake_kind = 'routine' and wake.status = 'materialized'
+			and job.status = 'queued'
+			and public.qorpera_sponsor_binding_connection(run.sponsor_binding_id) is distinct from p_connection_id
+			and (public.qorpera_binding_claude_login(run.sponsor_binding_id) is not null
+				or exists (select 1 from public.qorpera_claude_login_links as link where link.connection_id = p_connection_id))
+			and (exists (select 1 from public.qorpera_claude_logins as login where login.status = 'needs_sign_in'
+					and login.id = public.qorpera_binding_claude_login(run.sponsor_binding_id))
+				or (not public.qorpera_run_rate_limit_pause(run.id) and (public.qorpera_run_usage_pause(run.id) is not null
+					or public.qorpera_sponsor_waits_for_usage_limit(run.sponsor_binding_id, run.sponsor_version))))
+		order by job.id for update of job skip locked
+	loop
+		perform public.qorpera_terminalize_runner_attempt(v_job, 'failed',
+			'Another login pays for this work now, so this run ended where it waited [code=ROUTINE_LOGIN_CHANGED]', false);
+		v_ended := true;
+	end loop;
+	return v_ended;
+end $$;
+select pg_temp.crr_replace('public.qorpera_set_routine_login(uuid,uuid,boolean)'::regprocedure,
+	$old$	v_status := v_routine.status; v_reason := v_routine.pause_reason;
+$old$, $new$	v_status := v_routine.status; v_reason := v_routine.pause_reason;
+	if public.qorpera_end_left_routine_runs(v_routine.id, p_connection_id) then
+		if v_status = 'expired' and public.qorpera_routine_occurrence_count(v_routine.id) < v_routine.max_occurrences
+			and (v_routine.expires_at is null or v_routine.expires_at > statement_timestamp()) then
+			v_status := 'active';
+		end if;
+	end if;
+$new$);
+create function public.qorpera_surface_automation_left_login()
+returns trigger language plpgsql security definer set search_path = '' as $$
+begin
+	perform public.qorpera_end_left_routine_runs(new.routine_id, public.qorpera_sponsor_binding_connection(new.claude_binding_id));
+	return null;
+end $$;
+create trigger qorpera_surface_automation_left_login after update of owner_user_id, claude_binding_id
+	on public.qorpera_surface_automations for each row when (new.owner_user_id is not null and new.routine_id is not null
+		and (old.claude_binding_id is not null or new.claude_binding_id is not null)
+		and (old.owner_user_id, old.claude_binding_id) is distinct from (new.owner_user_id, new.claude_binding_id))
+	execute function public.qorpera_surface_automation_left_login();
+select pg_temp.crr_replace(target.fn, target.old, target.new)
+from (values ('public.qorpera_get_execution_run_recovery(uuid)'::regprocedure, $old$		'usage_limit', exists ($old$,
+		$new$		'usage_limit', position('[code=ROUTINE_LOGIN_CHANGED]' in coalesce(v_job.last_error, '')) = 0 and exists ($new$),
+	('public.qorpera_run_sign_in_refused(uuid)'::regprocedure,
+		$old$and position('[code=CLAUDE_SIGN_IN_PASSED_BY]' in coalesce(job.last_error, '')) = 0$old$,
+		$new$and position('[code=CLAUDE_SIGN_IN_PASSED_BY]' in coalesce(job.last_error, '')) = 0
+					and position('[code=ROUTINE_LOGIN_CHANGED]' in coalesce(job.last_error, '')) = 0$new$)) as target(fn, old, new);
 
 select pg_temp.crr_replace('public.qorpera_claude_run_admitted(public.qorpera_execution_runs,uuid)'::regprocedure,
 	$old$			else false end
@@ -480,7 +574,12 @@ begin
 	foreach v_function in array array[
 		'public.qorpera_tell_claude_owner(uuid,uuid,text,jsonb,timestamptz)',
 		'public.qorpera_clear_claude_notice(uuid,text)',
-		'public.qorpera_close_claude_sign_in_notices()',
+		'public.qorpera_close_claude_notices()',
+		'public.qorpera_claude_sign_in_missing(uuid,uuid)',
+		'public.qorpera_routine_run_waits(uuid)',
+		'public.qorpera_keep_claude_notice(uuid,text,uuid,text)',
+		'public.qorpera_end_left_routine_runs(uuid,uuid)',
+		'public.qorpera_surface_automation_left_login()',
 		'public.qorpera_routine_claude_stops(public.qorpera_cloud_routines,public.qorpera_cloud_routine_versions)',
 		'public.qorpera_routine_wake_claude_notice()',
 		'public.qorpera_routine_claude_notice_done()',

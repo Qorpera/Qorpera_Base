@@ -1491,7 +1491,8 @@ that names them is void.
   `claudeEngine`): the owner of an automation without an Interface puts it on their Claude login in use (true) or back
   on their ChatGPT login (false). It answers the automation itself, as the summaries above, with `claude: {own, state,
   resetsAt, ownerName}` while it is on a Claude login; `state` is `ok`, `used_up`, `sign_in`, `slots`, `ended` or `off`.
-  A run that still waits on the login it leaves gives way to the next one. Refusals: 42501 (not its owner), `QRC04`
+  A run that waits on the login it leaves, also midway, gives way to the next one; a run at work goes on. One that
+  ends midway has `[code=ROUTINE_LOGIN_CHANGED]` in its `last_error`. The same holds when a routine's login is picked. Refusals: 42501 (not its owner), `QRC04`
   (Claude cannot pay), 22023 (it has an Interface, or no ChatGPT login of theirs can pay).
 - A new automation without an Interface goes to its maker's Claude login by the rule for a new routine. Taking its
   Interface away keeps it on Claude. A yes to an offer moves one on Claude without an Interface to the new owner's
@@ -1502,8 +1503,10 @@ that names them is void.
   run: subject `{routineId?, automationId?, staffAgentId?, title, claude: "sign_in" | "ended" | "off", over?: true}`.
   With `sign_in` its run waits for a new sign-in; with `ended` or `off` it stopped. `over: true` means the routine had
   already ended and its last run did not finish, so there is nothing to turn on again. One notice is open for each; it
-  changes when `claude` or `over` does. It closes when the routine or automation runs, is switched on, is moved or is
-  deleted, when the routine is changed, concluded or ends, and, with `sign_in`, once that login is signed in again.
+  changes when `claude` or `over` does. With `sign_in` it stays as long as the login that pays still needs that sign-in,
+  whatever is saved, paused or switched on meanwhile, and closes once it does not. The others close when the routine or
+  automation runs, is switched on, changed or moved, and, with `off`, for an automation once Claude works again. Each
+  closes when the routine or automation is deleted, concluded or ends.
   Without `claude` the notice is as before.
 
 ### Member chats (20260930715000_member_messages)

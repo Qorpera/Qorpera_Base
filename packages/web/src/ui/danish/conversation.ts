@@ -267,6 +267,8 @@ export const CONVERSATION: Record<string, string> = {
 		"Claude havde for meget at lave eller en serverfejl, mens kørslen arbejdede. Det går som regel hurtigt over, og loginnet er i orden.",
 	"This waited for a new Claude sign-in. A newer message went on without it.":
 		"Den ventede på, at der blev logget ind på Claude igen. En nyere besked fortsatte uden den.",
+	"This waited for the login that paid for it. Another login pays for this work now, so this run ended and the next one starts on the new login.":
+		"Den ventede på det login, der betalte for den. Et andet login betaler nu for arbejdet, så denne kørsel sluttede, og den næste starter på det nye login.",
 	"The Claude login that paid for this work is no longer signed in, so the work stopped. Sign in to Claude in Settings → AI subscriptions, or choose another model for this conversation.":
 		"Det Claude-login, der betalte for arbejdet, er ikke længere logget ind, så arbejdet stoppede. Log ind på Claude under Indstillinger → AI-abonnementer, eller vælg en anden model til denne samtale.",
 	"The Claude login that paid for this work is no longer signed in, so the work stopped. The member whose login it was can sign in again in Settings → AI subscriptions.":
