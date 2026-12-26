@@ -2399,7 +2399,9 @@ member who may run Claude Code, pins the pick on its run (`claude_model`,
 (`claude: {model, effort}`); the GPT front of that turn runs on its default
 path (the agent's model mapping, else the provider default) at the bundle's
 default effort, at the conversation's speed: the picked model and effort never
-reach Codex. The agent hands real work to a Claude Code worker; the pick counts
+reach Codex (while a release declares `claudeEngine`, Claude runs the turn
+instead: section 17, 2026-12-26 amendment). The agent hands real work to a
+Claude Code worker; the pick counts
 as the member asking for Claude Code. Work that carries on a chain whose first
 run was pinned (a worker's report, a machine event or check-in: a wake with an
 origin run, never a worker's own run) keeps that pick while its member may
@@ -2519,7 +2521,8 @@ carries that member as the run's requester; the payer for follow-up work is
 the requester's own login with room left (the parent run's first), else a
 company account whose kind can run, else the requester's own used-up login
 (whose run then stops at the limit, 2026-10-01 amendment), else nothing, and the work
-does not start. Claude logins never pay for agent work. An agent's standing
+does not start. A Claude login pays only as the 2026-12-26 amendment below
+says. An agent's standing
 execution authority names a company account only; it never pays with a
 member's login. A coding session runs for the member who asked, on their
 account; the model cannot name another member. A member cannot ask another
@@ -2536,6 +2539,45 @@ as a new version of each binding with the same owner and kind; routine wakes
 and coding turns then take the binding's newest same-owner version that can
 pay, so a routine or coding session keeps working after the member's old
 ChatGPT login is switched off. Claude logins are never moved.
+
+2026-12-26 amendment: a Claude login pays for its owner's conversations
+(founder, 26 December: "Let a Claude login pay for agent work"). This replaces
+"Claude logins never pay for agent work". Migration `20260930988000`.
+
+1. **The conversation's model decides who pays.** In a conversation on a Claude
+   model, the Claude login its poster has In use pays, and Claude runs the
+   turn. The database chooses it; a payer the client names is ignored there. In
+   any other conversation a Claude login is refused.
+2. **It never falls back.** Without a Claude login that can pay, the message is
+   refused (`QRC04`) and nothing is queued. It never moves to a ChatGPT login
+   or a company account. A member posting in a conversation on Claude needs a
+   Claude login of their own.
+3. **What follows stays on it.** Coworker messages, workers and their reports,
+   machine events and check-ins stay on the login their parent run used, and on
+   its model. Work and waiting work never move on or off a Claude login. A
+   hand-off to an agent that works for another member stays the starter's.
+4. **What it does not pay for yet.** Routines, scheduled agents, light asks,
+   coding sessions, Interface sessions, proposal reviews, and work an event or
+   a file change starts. A run on a Claude login that saves, changes or moves a
+   routine, or asks for a coding session (a follow-up to one too) or an
+   Interface session, is refused; no other account pays instead. A human task
+   such a run made stays unpaid until a member chooses to pay for it. An
+   Interface session that exists already keeps its own payer rule (2026-11-23
+   amendment).
+5. **Whose it is.** Only the login's owner, in a company where they are an
+   owner, admin or contributor, on the Claude sign-in list, served by the vault
+   that keeps the login. This holds at the run's start and at every tool call.
+   Another member cannot retry a run it paid for.
+   Signing out ends the runs it pays for. Leaving the company does too.
+6. **Slots.** A run holds one of its owner's Claude slots from when it is made
+   until it ends, beside their workers and coding sessions. A quarter of the
+   slots, at most four, are kept for conversations.
+7. **Off by default.** It is open only while the active release's model policy
+   declares `claudeEngine: "conversation"`. No release does: the engine that
+   runs such a turn does not exist yet, and the native host refuses one
+   (`NATIVE_CLAUDE_ENGINE`). A conversation that ran on Claude stays refused
+   when a later release takes the declaration away, until its member picks
+   another model. Runs already at work finish.
 
 2026-10-01 amendment: a usage limit stops the run (founder decision, Sign in
 with ChatGPT choice 3). When the login paying for a run reaches its usage
@@ -4309,8 +4351,9 @@ which makes nodes symmetric for every member. Design:
    "who pays" work has landed (follow-up work paid by the member who started
    it, a company API account for work no member started). Until then a vault
    login serves exactly the runs its node login served.
-7. **Claude logins stay out.** Anthropic subscription logins are not kept in
-   the vault until Anthropic confirms it in writing.
+7. **Claude logins.** The vault keeps them (2026-11-04, migration
+   `20260930564000`), and opens one for a Claude Code worker's run or for a run
+   that login pays for (2026-12-26 amendment, section 17), never for another.
 8. **Superseded, per login.** For a login kept in the vault: the 2026-09-16
    rule "Runs follow the member's identity home", the 2026-09-17 identity
    recovery inside a member login, the login custody paragraph of the
@@ -5310,7 +5353,7 @@ Formats, limits and the build order: `deploy/first-node/RUNTIME-INTERFACES.md`.
       - a ChatGPT plan pays only for work its own member starts, and no other member's activity triggers calls on it
         (2026-10-01 amendment), so it never pays for work alone. On a plan login, supervision brings the cards and
         the personal rules; the payment follows today's rule;
-      - a Claude login never pays for agent work;
+      - a Claude login never pays for work alone (2026-12-26 amendment);
       - work stops at a usage limit.
 
       Where the supervisor's login may not pay, today's rule applies. A member's own messages still run on that

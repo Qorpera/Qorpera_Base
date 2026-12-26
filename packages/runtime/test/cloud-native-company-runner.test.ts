@@ -148,6 +148,17 @@ it("accepts a silent private completion for a wake run and leaves reply obligati
 	).rejects.toThrow("invalid private completion receipt");
 });
 
+it("hands on a run a Claude login pays for, and refuses a mixed pair", async () => {
+	const { options, startCompany } = fixture();
+	const claude = { ...options.authority, provider: "anthropic", nativeHarness: "claude-code" as const };
+	await executeNativeCompanyRunnerJob({ ...options, authority: claude });
+	expect(startCompany).toHaveBeenCalledTimes(1);
+	await expect(
+		executeNativeCompanyRunnerJob({ ...options, authority: { ...claude, provider: "openai" } }),
+	).rejects.toThrow("no fallback is permitted");
+	expect(startCompany).toHaveBeenCalledTimes(1);
+});
+
 it("does not downgrade when the bridge has no governed execution endpoint", async () => {
 	const f = fixture();
 	await expect(

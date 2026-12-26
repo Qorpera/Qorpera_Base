@@ -9,6 +9,7 @@ import {
 import { type JsonValue, parseRecord, UUID_ANY_CASE_PATTERN as UUID_PATTERN } from "@qorpera/contracts";
 import { withAbortScopes } from "./abort-scope.ts";
 import { isNativeHostPublishableKey } from "./cloud-native-host-dispatch.ts";
+import { cloudNativePayer } from "./cloud-native-tool-authority.ts";
 import type { CloudRunnerNativeAuthority } from "./cloud-runner-broker.ts";
 import type { CloudRunnerSandboxGuarantees, CloudRunnerSandboxProcess } from "./cloud-runner-sandbox.ts";
 
@@ -275,8 +276,7 @@ export class HttpNativeProviderComputerBridge implements NativeProviderComputerB
 		if (
 			!this.#bridgeToken ||
 			authority.authenticationMode !== "native_subscription" ||
-			authority.provider !== "openai" ||
-			authority.nativeHarness !== "codex-cli" ||
+			!cloudNativePayer(authority.provider, authority.nativeHarness) ||
 			!UUID_PATTERN.test(job.jobId) ||
 			!Number.isSafeInteger(job.attemptCount) ||
 			job.attemptCount < 1 ||

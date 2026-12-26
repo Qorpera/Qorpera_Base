@@ -58,6 +58,23 @@ function after<T>(ms: number, value: T): Promise<T> {
 	return new Promise((resolve) => setTimeout(() => resolve(value), ms));
 }
 
+it("reads a run a Claude login pays for, and only a provider with its own program", () => {
+	const { binding, authority } = nativeToolAuthorityFixture();
+	const claude = { provider: "anthropic", nativeHarness: "claude-code", model: "claude-opus-5-5" } as const;
+	const paid = parseCloudNativeToolBinding({ ...binding, ...claude });
+	expect(paid).toMatchObject(claude);
+	const answered = { ...authority, identity: { ...authority.identity, ...claude } };
+	expect(parseCloudNativeToolAuthority(answered, paid).identity).toMatchObject(claude);
+	expect(() => parseCloudNativeToolAuthority(authority, paid)).toThrow("does not match its run");
+	expect(() => parseCloudNativeToolAuthority(answered, binding)).toThrow("does not match its run");
+	for (const mixed of [
+		{ provider: "openai", nativeHarness: "claude-code" },
+		{ provider: "anthropic", nativeHarness: "codex-cli" },
+		{ provider: "google", nativeHarness: "codex-cli" },
+	])
+		expect(() => parseCloudNativeToolBinding({ ...binding, ...mixed })).toThrow("Invalid cloud tool binding");
+});
+
 it("projects distinct cloud principals without credentials or model-selectable authority", async () => {
 	const { run, binding, authority, reader } = await admit();
 	expect(run.identity).toEqual(authority.identity);

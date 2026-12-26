@@ -3022,7 +3022,15 @@ it("does not fall back to local context or another harness when cloud context is
 			f.identityRoot,
 			new AbortController().signal,
 		),
+	).rejects.toThrow("no engine for a turn a Claude login pays for");
+	await expect(
+		f.runtime.execute(
+			{ ...f.request, authority: { ...f.request.authority, provider: "anthropic" } },
+			f.identityRoot,
+			new AbortController().signal,
+		),
 	).rejects.toThrow("Invalid cloud tool binding");
+	await expect(readFile(f.evidence)).rejects.toMatchObject({ code: "ENOENT" });
 });
 
 it.each([
