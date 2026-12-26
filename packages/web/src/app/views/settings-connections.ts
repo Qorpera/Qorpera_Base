@@ -1130,14 +1130,16 @@ export class ConnectionsView {
 							"small",
 							null,
 							!others.length
-								? t("Work this login pays for stops right away, also work that is waiting.")
+								? t(
+										"Chats and waiting work on this login stop. Claude Code work already running may finish first.",
+									)
 								: others.length === 1
 									? t(
-											"New Claude work moves to {email}. Work this login pays for stops right away, also work that is waiting.",
+											"New Claude work moves to {email}. Chats and waiting work on this login stop. Claude Code work already running may finish first.",
 											{ email: others[0]!.providerAccountEmail ?? t("your other Claude login") },
 										)
 									: t(
-											"Pick the login new Claude work uses. Work this login pays for stops right away, also work that is waiting.",
+											"Pick the login new Claude work uses. Chats and waiting work on this login stop. Claude Code work already running may finish first.",
 										),
 						),
 					),

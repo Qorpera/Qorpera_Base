@@ -307,12 +307,12 @@ export const SETTINGS: Record<string, string> = {
 	"Not in use. New Claude work goes to the login marked In use.":
 		"Ikke i brug. Nyt Claude-arbejde går til det login, der er markeret I brug.",
 	"Sign out of this Claude login?": "Log ud af dette Claude-login?",
-	"Work this login pays for stops right away, also work that is waiting.":
-		"Arbejde, som dette login betaler for, stopper med det samme, også arbejde, der venter.",
-	"New Claude work moves to {email}. Work this login pays for stops right away, also work that is waiting.":
-		"Nyt Claude-arbejde flytter til {email}. Arbejde, som dette login betaler for, stopper med det samme, også arbejde, der venter.",
-	"Pick the login new Claude work uses. Work this login pays for stops right away, also work that is waiting.":
-		"Vælg det login, nyt Claude-arbejde skal bruge. Arbejde, som dette login betaler for, stopper med det samme, også arbejde, der venter.",
+	"Chats and waiting work on this login stop. Claude Code work already running may finish first.":
+		"Samtaler og ventende arbejde på dette login stopper. Claude Code-arbejde, der allerede kører, kan nå at blive færdigt.",
+	"New Claude work moves to {email}. Chats and waiting work on this login stop. Claude Code work already running may finish first.":
+		"Nyt Claude-arbejde flytter til {email}. Samtaler og ventende arbejde på dette login stopper. Claude Code-arbejde, der allerede kører, kan nå at blive færdigt.",
+	"Pick the login new Claude work uses. Chats and waiting work on this login stop. Claude Code work already running may finish first.":
+		"Vælg det login, nyt Claude-arbejde skal bruge. Samtaler og ventende arbejde på dette login stopper. Claude Code-arbejde, der allerede kører, kan nå at blive færdigt.",
 	"Claude no longer accepts this sign-in.": "Claude godtager ikke længere dette login.",
 	"Use {email}": "Brug {email}",
 	"The Claude login could not be switched. Try again.": "Claude-login kunne ikke skiftes. Prøv igen.",
