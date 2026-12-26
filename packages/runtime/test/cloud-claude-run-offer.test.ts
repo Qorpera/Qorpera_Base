@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { cloudActionReviewMandate } from "../src/cloud-action-review.ts";
-import { CLAUDE_RUN_WORDS, claudeRunTools, claudeRunToolsOnDemand } from "../src/cloud-claude-run-offer.ts";
+import {
+	CLAUDE_RUN_WORDS,
+	claudeRunInstructions,
+	claudeRunTools,
+	claudeRunToolsOnDemand,
+} from "../src/cloud-claude-run-offer.ts";
 import {
 	CLOUD_COMPANY_RUNTIME_INSTRUCTIONS,
 	compileCloudNativeCompanyInstructions,
@@ -31,32 +36,41 @@ describe("what a run on a Claude login is offered and told", () => {
 		for (const [words] of CLAUDE_RUN_WORDS) expect(text.includes(words), words).toBe(true);
 	});
 
-	it("lists and removes routines, and says that none can be saved, changed or moved", async () => {
+	it("offers all of manage_routine but the triggers a Claude login never pays for", async () => {
 		const { staff } = await catalogs();
 		const { tools } = claudeRunToolsOnDemand(staff, "cofounder");
+		const shared = staff.find((tool) => tool.name === "manage_routine");
 		const routine = tools.find((tool) => tool.name === "manage_routine");
-		expect(routine?.description).toContain(
-			"A routine cannot be saved, changed or moved from a conversation on Claude yet",
-		);
-		expect(routine?.description).not.toMatch(/upsert|pause and resume|conclude|trigger/);
-		expect(Object.keys(routine?.inputSchema.properties ?? {})).toEqual([
-			"action",
-			"operationKey",
-			"routineKey",
-			"cursor",
-		]);
-		expect(routine?.parseArguments({ action: "list" })).toEqual({ action: "list" });
-		expect(routine?.parseArguments({ action: "remove", operationKey: "r-1", routineKey: "weekly" })).toMatchObject({
-			action: "remove",
+		expect(routine?.inputSchema).toEqual(shared?.inputSchema);
+		for (const kept of ["- upsert:", "- pause and resume:", "- conclude:", "- when_done:", "- every (minutes)"])
+			expect(routine?.description).toContain(kept);
+		expect(routine?.description).not.toMatch(/hookId|wakes you once with what changed|checks_failed|crash-loops/);
+		expect(routine?.description).toContain("never on a Claude login, so not from this run");
+		const upsert = {
+			action: "upsert",
+			operationKey: "r-1",
 			routineKey: "weekly",
+			title: "Weekly report",
+			intent: "Write the report.",
+		};
+		expect(routine?.parseArguments({ ...upsert, trigger: { kind: "every", minutes: 60 } })).toMatchObject({
+			action: "upsert",
 		});
-		for (const action of ["upsert", "pause", "resume", "conclude"])
-			expect(() => routine?.parseArguments({ action, operationKey: "r-2", routineKey: "weekly" })).toThrow(
-				"cannot be saved, changed or moved",
-			);
-		expect(tools.find((tool) => tool.name === "more_tools")?.description).toContain(
-			"- manage_routine: list or remove your routines (action,operationKey?,routineKey?,cursor?)",
+		const listening = { ...upsert, trigger: { kind: "file_change", path: "sales", timeZone: "UTC" } };
+		expect(shared?.parseArguments(listening)).toMatchObject({ trigger: { kind: "listener" } });
+		expect(() => routine?.parseArguments(listening)).toThrow("needs another AI login");
+		expect(tools.find((tool) => tool.name === "list_hooks")?.description).not.toContain("trigger kind event");
+	});
+
+	it("says no more that routines or Scheduled Agents are closed", () => {
+		const told = claudeRunInstructions(() => true).concat(
+			claudeRunInstructions((tool) => tool !== "verify_surface_session"),
 		);
+		const text = told.join("\n");
+		expect(text).toContain("# This run is on Claude");
+		expect(text).toContain("A routine you save here is paid by that login too");
+		expect(text).toContain("once a todo or human task is done (when_done)");
+		expect(text).not.toMatch(/conversation is on Claude|cannot be saved|company-wide/);
 	});
 
 	it("offers every tool the Co-Founder has, the Interface session tools too", async () => {

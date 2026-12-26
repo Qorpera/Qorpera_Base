@@ -53,8 +53,9 @@ const ROUTINE_SPEC = compileKeySpec(
 		"cursor",
 		"file",
 	],
-	["instructionsTruncated"],
+	["instructionsTruncated", "claude"],
 );
+const ROUTINE_CLAUDE_STATES = ["ok", "used_up", "sign_in", "ended", "off"] as const;
 const WORKER_SPEC = compileKeySpec(
 	[
 		"workerKey",
@@ -123,7 +124,13 @@ export interface CloudCompanyFolderRoutine {
 	readonly folderVersion: string;
 	readonly file: Readonly<Record<string, unknown>> | null;
 	readonly instructionsTruncated?: true;
+	readonly claude?: CloudCompanyFolderRoutineClaude;
 	readonly cursor: string;
+}
+
+export interface CloudCompanyFolderRoutineClaude {
+	readonly own: boolean;
+	readonly state: (typeof ROUTINE_CLAUDE_STATES)[number];
 }
 
 export interface CloudCompanyFolderRoutinePage {
@@ -336,6 +343,13 @@ export function parseAgentWorkers(raw: unknown, expectedTodoKey: string): CloudC
 	return { workers, moreWorkers, nextCursor };
 }
 
+function routineClaude(value: unknown): CloudCompanyFolderRoutineClaude {
+	const { own, state } = folderRecord(value, ["own", "state"]);
+	const known = ROUTINE_CLAUDE_STATES.find((name) => name === state);
+	if (typeof own !== "boolean" || !known) invalid();
+	return { own, state: known };
+}
+
 export function parseAgentRoutines(
 	raw: unknown,
 	expectedRoutineKey: string | undefined,
@@ -374,6 +388,7 @@ export function parseAgentRoutines(
 			folderVersion: folderUuid(routine.folderVersion),
 			file: routine.file as Readonly<Record<string, unknown>> | null,
 			...(routine.instructionsTruncated ? { instructionsTruncated: true as const } : {}),
+			...(routine.claude === undefined ? {} : { claude: routineClaude(routine.claude) }),
 			cursor: folderUuid(routine.cursor),
 		};
 	});

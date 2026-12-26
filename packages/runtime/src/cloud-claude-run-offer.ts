@@ -22,7 +22,7 @@ export const CLAUDE_RUN_WORDS: readonly (readonly [string, string])[] = [
 	['"ChatGPT was overloaded and the coding run stopped', '"Claude was overloaded and the coding run stopped'],
 	[
 		"coworker replies, card answers, and tracked human tasks all wake you when ready.",
-		"coworker replies, and card answers all wake you when ready. A human task does not wake you from a conversation on Claude: look at it when you next run, and never promise to follow it up by yourself.",
+		"coworker replies, and card answers all wake you when ready. A human task wakes you only through a routine: save a when_done one on its file when you mean to follow it up.",
 	],
 	[
 		"- Work a member asks Claude Code to do: dispatch a worker with harness claude-code (runs on that member's Claude sign-in). Otherwise omit harness unless a member asks for codex: write workers automatically run in parallel on Claude Code (up to that member's configured parallel limit while available and your machine is up; extras queue rather than failing) and fall back to Codex otherwise.",
@@ -39,28 +39,25 @@ export const CLAUDE_RUN_WORDS: readonly (readonly [string, string])[] = [
 	["running on a full-capability company machine with read access", "with read access"],
 	[
 		"Each agent works for one member whose ChatGPT plan carries its work; a new hire works for the founder who hired it.",
-		"Each agent works for one member, whose ChatGPT login carries its routines and other unattended work; a new hire works for the founder who hired it, and what follows from this conversation runs on their Claude login.",
+		"Each agent works for one member, whose ChatGPT login carries the work others hand it; a new hire works for the founder who hired it. What you start or save in this run, its routines too, is paid by the Claude login this run is on.",
 	],
-	[
-		"Keep your daily planning routine running on weekday mornings in the founders' time zone (first run on the next weekday morning), maintaining operations/company-plan.md as one living plan. If the routine is missing, set it up again.",
-		"Maintain operations/company-plan.md as one living plan.",
-	],
-	["Set up your daily planning routine. Then send", "Then send"],
-	[
-		"start your first assignment if you have one, and set up the routines that keep each responsibility moving unasked (dynamic ones while learning the area; fixed schedules once the work follows the clock); then send a brief, warm intro covering what you set up.",
-		"and start your first assignment if you have one; then send a brief, warm intro covering what you started.",
-	],
-	[" Later, keep your routines covering your responsibilities.", ""],
 	[
 		"Real software lives in a coding session (manage_worker, species coding) with",
-		"Real software lives in a coding session (manage_worker, species coding, harness claude-code: the only one a conversation on Claude can start) with",
+		"Real software lives in a coding session (manage_worker, species coding, harness claude-code: the only one a run on Claude can start) with",
 	],
-	["to workers or a routine so members", "to workers so members"],
-	["note it as a todo or routine", "note it as a todo"],
-	["(a worker, a routine, or a todo)", "(a worker or a todo)"],
-	["(a worker, routine, or todo)", "(a worker or a todo)"],
-	["machines, routines, todos, workers)", "machines, todos, workers)"],
-	["schedule or change recurring work", "list or remove your routines"],
+	[
+		"the right trigger: event for webhooks and mail, file_change for files others maintain, every or weekly",
+		"the right trigger: every or weekly",
+	],
+	[
+		"- file_change: each saved change under path, a company path you can read (match exact or subtree), wakes you once with what changed, never your own.\n- event: what other services send to a hook or mailbox (hookId from list_hooks; only, its event types): each run gets up to 20 new events.\n- code_change: triggers on landed, undone, checks_failed, or conflict for a repo (owner, name) with optional paths globs.\n- app_unhealthy: triggers when a hosted app (site slug or id) fails health checks or crash-loops.\n- data_change: triggers on Company Database table changes (database, optional tables and operations).",
+		"- file_change, event, code_change, app_unhealthy and data_change: never on a Claude login, so not from this run.",
+	],
+	["file_change and event listen from their last save, which drops what was not delivered yet. ", ""],
+	[
+		"A routine wakes on a hook's events with manage_routine, trigger kind event and the hook's id.",
+		"A routine on a Claude login cannot wake on a hook's events: that needs a member with another AI login.",
+	],
 ];
 
 export function claudeRunWords(text: string): string {
@@ -72,32 +69,16 @@ function claudeRunTool(tool: CloudNativeTool): CloudNativeTool {
 	return description === tool.description ? tool : { ...tool, description };
 }
 
-const ROUTINES_CLOSED =
-	"A routine cannot be saved, changed or moved from a conversation on Claude yet. Tell the member, who can ask for it in a conversation on another model.";
-const ROUTINE_ACTIONS: readonly unknown[] = ["list", "remove"];
-const ROUTINE_FIELDS = ["action", "operationKey", "routineKey", "cursor"];
+const LISTENER_CLOSED =
+	"a Claude login pays only for work its member starts, so a routine on it runs on a clock, at a time you choose, or when a todo or human task is done; one that wakes on files, events, code, an app or data needs another AI login";
 
 function claudeRunRoutineTool(tool: CloudNativeTool): CloudNativeTool {
-	const fields = tool.inputSchema.properties as Record<string, JsonValue>;
 	return {
-		...tool,
-		description: [
-			`Your own routines, as they stand. ${ROUTINES_CLOSED}`,
-			"Actions:",
-			"- list: your routines a page at a time (cursor), or one whole by routineKey. For one paused with pauseReason needs_model_account or authorization_failed it says what it waits for and what to tell the member.",
-			"- remove: delete its file and free its name (operationKey and routineKey).",
-		].join("\n"),
-		inputSchema: {
-			...tool.inputSchema,
-			properties: {
-				...Object.fromEntries(ROUTINE_FIELDS.map((name) => [name, fields[name] as JsonValue])),
-				action: { type: "string", enum: ROUTINE_ACTIONS as string[] },
-			},
-		},
+		...claudeRunTool(tool),
 		parseArguments(value) {
-			if (!ROUTINE_ACTIONS.includes((value as { action?: unknown } | null)?.action))
-				throw new CloudToolArgumentRefusal(ROUTINES_CLOSED);
-			return tool.parseArguments(value);
+			const parsed = tool.parseArguments(value) as { readonly trigger?: { readonly kind?: unknown } };
+			if (parsed.trigger?.kind === "listener") throw new CloudToolArgumentRefusal(LISTENER_CLOSED);
+			return parsed as JsonValue;
 		},
 	};
 }
@@ -117,21 +98,16 @@ export function claudeRunToolsOnDemand(
 export function claudeRunInstructions(has: (tool: string) => boolean): string[] {
 	if (has("verify_surface_session")) return [];
 	const lines = [
-		"\n# This conversation is on Claude",
+		"\n# This run is on Claude",
 		"A member's Claude login pays for this run and for what follows from it: the workers, coworkers, coding sessions and Interface sessions you start here run on Claude too.",
 		...(has("steer_surface_session") && has("ask_member")
 			? [
 					"- When an Interface session on Claude needs an answer from the member, ask on a card (ask_member), never only in your message: an answer in plain text may run on another model, which cannot steer the session.",
 				]
 			: []),
-		...(has("manage_surface_automation")
-			? [
-					"- A company-wide Scheduled Agent cannot be saved from a conversation on Claude yet: give each one the Interface it works on (targetSurfaceSlug).",
-				]
-			: []),
 		...(has("manage_routine")
 			? [
-					"- Routines cannot be saved or changed from a conversation on Claude yet: manage_routine only lists and removes them. Where these instructions or a file call for a routine, say so instead of promising one; a member can ask for it in a conversation on another model.",
+					"- A routine you save here is paid by that login too. It runs on a clock, at a time you choose, or once a todo or human task is done (when_done), never on files, events, code or data changes. One that manage_routine lists without claude, or with claude.own false, is paid by another login: from here you can only pause, conclude or remove it.",
 				]
 			: []),
 		...(has("save_app") || has("create_surface")
