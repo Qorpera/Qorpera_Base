@@ -424,6 +424,8 @@ insert into api_function_allowlist(signature, anon, authenticated, reason) value
 	('public.qorpera_set_member_picture(text)', false, true, 'member: auth.uid() + membership/ownership'),
 	('public.qorpera_set_provider_connection_status(uuid,uuid,text)', false, true, 'member: auth.uid() + membership/ownership'),
 	('public.qorpera_set_provider_execution_policy(text,text,text,text,text,integer,text,text)', true, true, 'internal: auth.role() = service_role; anon only through the platform default, authenticated only through the platform default'),
+	('public.qorpera_retry_claude_key(uuid)', false, true, 'member: auth.uid() + the key''s owner; ends a hold Anthropic''s answer put on their own Claude API key (20260930997000)'),
+	('public.qorpera_set_claude_key_cap(uuid,bigint,boolean)', false, true, 'member: auth.uid() + the key''s owner; the monthly limit of their own Claude API key (20260930997000)'),
 	('public.qorpera_set_automation_login(uuid,boolean)', false, true, 'member: qorpera_assert_surface_member(profile, true) + the automation''s owner; which of their own logins pays for one without an Interface (20260930995000)'),
 	('public.qorpera_set_routine_login(uuid,uuid,boolean)', false, true, 'member: auth.uid() + write access to the routine''s file; own login, their Claude login, or a company account for owners and admins (20260930095000, 20260930993000)'),
 	('public.qorpera_set_runtime_browser_grant(jsonb,uuid,uuid,bigint,bigint,boolean)', false, true, 'member: auth.uid() + membership/ownership'),

@@ -258,6 +258,18 @@ opens it. Clients never call it; anything but a live, unredeemed pass answers nu
   it is; a company account's notice does not. Its `resetsAt` is the signal's reset:
   when the provider names none, the latest reset still ahead of a full window in
   the login's newest usage reading.
+- What a member's own Claude API key may spend (20260930997000; off until a release declares `claudeKeys`).
+  - `qorpera_set_claude_key_cap(p_login_id, p_monthly_cap_cents, p_no_limit)`: the owner's monthly limit in cents (100 to
+    10000000), or no limit; never both or neither (22023). Raising it lets waiting work go on at once.
+    `qorpera_retry_claude_key(p_login_id)` ends a hold that Anthropic's answer caused; it never passes the member's own
+    limit. Both answer the login as `qorpera_list_claude_logins` lists it. Anyone but the owner: 42501.
+  - The month is UTC. The amount is Qorpera's estimate from published prices: it only rises, and it goes along when the
+    key is replaced or added again. Work stops at the first report past the limit, so it can pass it a little.
+  - Notice `claude_key_held`: subject `{loginId, keyHint, reason, until}`, for the key's owner in each company that uses it.
+    `reason` is `cap`, `credit`, `own_limit`, `anthropic_cap`, `busy` or `refused`; `until` is a time or null. `credit` and
+    `own_limit` stay until Claude answers again, the owner tries again or the key is replaced, also while work tries in
+    between. One the owner put away does not come back for the same trouble. `refused` is left out while a routine or an
+    automation says it. A notice about a routine or an automation on a key carries `kind: "api_key"`.
 - `qorpera_grant_cloud_connector` — Step 7 (bundle v87): grants every
   operation of one company-owned connection (Gmail, Google Drive, GitHub) to
   all active agents (`p_staff_agent_ids` null, marks the connection shared so

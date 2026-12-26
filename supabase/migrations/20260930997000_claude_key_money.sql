@@ -205,7 +205,7 @@ begin
 		where login_id = p_login_id returning * into v_key;
 	end if;
 	if v_reason is null then
-		update public.qorpera_member_notifications set acknowledged_at = clock_timestamp(), subject = subject || '{"closed":true}'
+		update public.qorpera_member_notifications set acknowledged_at = clock_timestamp()
 		where user_id = v_login.owner_user_id and kind = 'claude_key_held' and dedupe_key = v_dedupe and acknowledged_at is null;
 		return;
 	end if;
@@ -218,7 +218,7 @@ begin
 	where link.login_id = p_login_id and link.owner_user_id = v_login.owner_user_id
 		and not exists (select 1 from public.qorpera_member_notifications as told where told.profile_id = link.profile_id
 			and told.user_id = v_login.owner_user_id and told.kind = 'claude_key_held' and told.dedupe_key = v_dedupe
-			and told.acknowledged_at is not null and told.subject ->> 'reason' = v_reason and not told.subject ? 'closed'
+			and told.acknowledged_at is not null and told.subject ->> 'reason' = v_reason
 			and told.acknowledged_at >= v_key.notice_since)
 	on conflict (profile_id, user_id, kind, dedupe_key) where acknowledged_at is null
 	do update set subject = excluded.subject, created_at = case when notice.subject ->> 'reason' = excluded.subject ->> 'reason'

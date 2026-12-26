@@ -171,8 +171,6 @@ begin
 	perform pg_temp.cwf_end(v_run);
 	perform pg_temp.kmo_report(v_run, v_key, v_two, pg_temp.kmo_used('claude-opus-5-5', '{"input":200000}'));
 	perform pg_temp.base_assert(pg_temp.kmo_spend(v_key) = 1600000, '9: the last words of a run that has just ended count');
-	update public.qorpera_native_provider_connection_lease_history set released_at = clock_timestamp() - interval '25 hours'
-	where lease_id = (v_run ->> 'leaseId')::uuid;
 	update public.qorpera_native_provider_connection_leases set released_at = clock_timestamp() - interval '25 hours'
 	where id = (v_run ->> 'leaseId')::uuid;
 	perform pg_temp.base_assert(pg_temp.kmo_refused(v_run, pg_temp.kmo_body(v_key, v_two)) = '42501', '9: a day later they do not');
@@ -286,6 +284,15 @@ begin
 		'14: once put away it stays away, and the card still says it');
 	perform pg_temp.kmo_pause(v_run, (v ->> 'holdUntil')::timestamptz);
 	perform pg_temp.base_assert(pg_temp.kmo_waits(v_run), '10: its run waits');
+	perform pg_temp.kmo_report(v_run, v_key, extensions.gen_random_uuid(), pg_temp.kmo_used('claude-opus-5-5', '{"input":1000}'));
+	begin
+		perform pg_temp.base_assert(pg_temp.kmo_spend(v_key) = 4080, '9: the last words of an attempt that paused count: ' || pg_temp.kmo_spend(v_key));
+		update public.qorpera_native_provider_connection_lease_history set released_at = clock_timestamp() - interval '25 hours'
+		where lease_id = (v_run ->> 'leaseId')::uuid;
+		perform pg_temp.base_assert(pg_temp.kmo_refused(v_run, pg_temp.kmo_body(v_key, extensions.gen_random_uuid())) = '42501', '9: for a day');
+		raise exception 'kmo-undo';
+	exception when raise_exception then if sqlerrm <> 'kmo-undo' then raise; end if;
+	end;
 	v := pg_temp.cis_member(v_kim, format('select public.qorpera_retry_claude_key(%L)', v_key));
 	perform pg_temp.base_assert(v -> 'hold' = 'null'::jsonb and v -> 'trouble' = 'null'::jsonb and not pg_temp.kmo_waits(v_run)
 		and pg_temp.kmo_state(v_run) = 'ok', '11: Try again lets it go on: ' || v::text);
@@ -514,6 +521,13 @@ begin
 	perform pg_temp.kmo_finish(pg_temp.kmo_take(), 'ok');
 	perform pg_temp.base_assert(pg_temp.kmo_drain() = 1 and (pg_temp.cwf_worker_wake(v_home)).occurrence_key like '%:1:held:1',
 		'13: checked, it goes on');
+	v_turn := pg_temp.cwf_go(pg_temp.cwf_worker_wake(v_home));
+	perform pg_temp.kmo_open(v_turn);
+	perform pg_temp.cis_member(v_owner, format('select public.qorpera_sign_out_claude_login(%L, p_none => true)', v_key));
+	perform pg_temp.base_assert(pg_temp.kmo_report(v_turn, v_key, extensions.gen_random_uuid()) ->> 'reason' = 'removed'
+		and pg_temp.kmo_open(v_turn) ->> 'reason' = 'SIGNED_OUT', '9: a removed key stops also where ChatGPT pays');
+	v := pg_temp.cis_service(format('select public.qorpera_requeue_claude_key_work(%L)', v_turn));
+	perform pg_temp.base_assert(v ->> 'state' = 'kept', '9: and its work waits for nothing: ' || v::text);
 end $$;
 rollback to savepoint kmo_dead;
 
