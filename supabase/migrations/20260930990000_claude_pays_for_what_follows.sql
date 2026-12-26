@@ -161,6 +161,33 @@ begin
 	end loop;
 end $$;
 
+select pg_temp.cwf_replace('public.qorpera_native_host_dispatch(uuid,text,text,jsonb,text)'::regprocedure,
+	$old$	-- The call: identifiers through %I$old$,
+	$new$	if p_name in ('qorpera_native_mission_create', 'qorpera_native_mission_add_tasks',
+			'qorpera_native_surface_manage_automation', 'qorpera_native_spawn_cross_surface_session',
+			'qorpera_native_surface_steer_session')
+		and not p_args ? 'p_run_id' and 'p_run_id' = any(v_function.proargnames) then
+		p_args := p_args || jsonb_build_object('p_run_id', v_run.id);
+	end if;
+
+	-- The call: identifiers through %I$new$);
+
+create function public.qorpera_claude_payer_full(p_run public.qorpera_execution_runs, p_connection_id uuid)
+returns boolean language plpgsql volatile security definer set search_path = '' as $$
+begin
+	if public.qorpera_connection_claude_login(p_connection_id) is null then return false; end if;
+	return not public.qorpera_claude_run_slot_free(p_run, p_connection_id)
+		or (select count(*) from public.qorpera_execution_sponsor_reservations as reservation
+			where reservation.provider_connection_id = p_connection_id and reservation.status = 'reserved')
+			>= (select (version.quota_policy ->> 'max_concurrent_runs')::integer
+				from public.qorpera_provider_connection_versions as version
+				where version.connection_id = p_connection_id order by version.version desc limit 1);
+end $$;
+select pg_temp.cwf_replace('public.qorpera_folder_materialize_company(uuid,integer)'::regprocedure,
+	$old$				raise exception 'The selected sponsor quota or model authority is unavailable' using errcode = 'QFM01';$old$,
+	$new$				raise exception 'The selected sponsor quota or model authority is unavailable' using errcode =
+					case when public.qorpera_claude_payer_full(v_run, v_connection.id) then '55000' else 'QFM01' end;$new$);
+
 select pg_temp.cwf_replace('public.qorpera_claude_worker_resolve(uuid,uuid,uuid)'::regprocedure,
 	$old$	if v_worker.species = 'in-house' and v_worker.access = 'write'
 $old$,
@@ -833,7 +860,9 @@ $new$),
 $old$, $new$			when v_claude and v_code ~ 'CODING_CLAUDE_(SIGNED_OUT|NOT_OPEN|LOGIN_UNAVAILABLE)$' then
 				'Claude did not accept the login that pays for this session, so the coding turn stopped.' || v_claude_tail
 			when v_claude and v_code ~ 'CODING_CLAUDE_RATE_LIMITED$' then
-				'Claude had no room for more work on the login that pays for this session, so the coding turn stopped.'
+				'The Claude plan that pays for this session reached its limit, so the coding turn stopped.'
+			when v_code ~ 'CODING_CLAUDE_BUSY$' then
+				'Claude was too busy to take this coding session''s work, so the coding turn stopped. The login is fine.'
 			-- The runtime's own codes that name what happened, not machinery (the web's run-failure.ts reads them so).
 $new$),
 	($old$			else 'This coding session''s login cannot pay for work right now, so its turn could not run.' end || v_tail;
@@ -867,6 +896,7 @@ declare v_function regprocedure;
 begin
 	foreach v_function in array array[
 		'public.qorpera_refuse_claude_interface_work(uuid,uuid,boolean)',
+		'public.qorpera_claude_payer_full(public.qorpera_execution_runs,uuid)',
 		'public.qorpera_card_run(uuid,uuid)',
 		'public.qorpera_input_card_run(uuid)',
 		'public.qorpera_member_claude_run(uuid,uuid)',

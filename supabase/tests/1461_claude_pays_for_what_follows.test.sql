@@ -585,6 +585,12 @@ begin
 		v := public.qorpera_coding_turn_failure(v_row, 'The coding turn did not finish: refused [code=CODING_CLAUDE_SIGNED_OUT]');
 		perform pg_temp.base_assert(v ->> 'summary' like 'Claude did not accept the login%sign in to Claude again%'
 			and v ->> 'summary' not like '%ChatGPT%', '8: a refused sign-in names Claude: ' || v::text);
+		v := public.qorpera_coding_turn_failure(v_row, 'The coding turn did not finish: refused [code=CODING_CLAUDE_BUSY]');
+		perform pg_temp.base_assert(v ->> 'reason' = 'CODING_CLAUDE_BUSY' and v ->> 'summary' = 'Claude was too busy to take this coding '
+			|| 'session''s work, so the coding turn stopped. The login is fine. The files the turn wrote stay in the session''s workspace as '
+			|| 'it left them; a follow-up turn continues from them.', '8: a busy Claude is not a full plan: ' || v::text);
+		v := public.qorpera_coding_turn_failure(v_row, 'The coding turn did not finish: refused [code=CODING_CLAUDE_RATE_LIMITED]');
+		perform pg_temp.base_assert(v ->> 'summary' like 'The Claude plan that pays for this session reached its limit%', '8: which is said apart');
 		raise exception 'cwf-undo';
 	exception when raise_exception then if sqlerrm <> 'cwf-undo' then raise; end if;
 	end;
@@ -795,6 +801,19 @@ create function pg_temp.cwf_first_request(p_staff uuid) returns public.qorpera_s
 	select request.* from public.qorpera_session_turn_requests request
 	join public.qorpera_agent_first_runs first_run on first_run.input_id = request.input_id where first_run.staff_agent_id = p_staff
 $$;
+create function pg_temp.cwf_cap(p_cap integer) returns void language sql as $$
+	insert into public.qorpera_claude_member_parallel_caps(member_user_id, cap) values (pg_temp.clp_owner(), p_cap)
+	on conflict (member_user_id) do update set cap = excluded.cap
+$$;
+create function pg_temp.cwf_waiting(p_staff uuid[]) returns integer language sql as $$
+	select count(*)::integer from unnest(p_staff) as hired(id), lateral pg_temp.cwf_first_request(hired.id) as request
+	join public.qorpera_session_inputs input on input.id = request.input_id
+	where request.status = 'queued' and request.failure_reason is null and input.failed_at is null
+$$;
+create function pg_temp.cwf_started(p_staff uuid[]) returns uuid[] language sql as $$
+	select array_agg(run.id order by run.id) from unnest(p_staff) as hired(id), lateral pg_temp.cwf_first_request(hired.id) as request
+	join public.qorpera_execution_runs run on run.source_id = request.id where run.model_provider = 'anthropic'
+$$;
 create function pg_temp.cwf_stays_on_gpt(p_staff uuid, p_name text) returns void language plpgsql as $$
 declare v_request public.qorpera_session_turn_requests := pg_temp.cwf_first_request(p_staff); v_run public.qorpera_execution_runs;
 begin
@@ -954,29 +973,110 @@ begin
 end $$;
 
 do $$
-declare v_talk jsonb; v_session uuid := pg_temp.clp_session(pg_temp.cwf_carol());
+declare v_talk jsonb; v_one constant uuid[] := array['14610000-0000-4000-8000-0000000000a7']::uuid[]; v_run uuid;
+	v_team constant uuid[] := array['14610000-0000-4000-8000-0000000000a8', '14610000-0000-4000-8000-0000000000a9',
+		'14610000-0000-4000-8000-0000000000aa']::uuid[]; v_request public.qorpera_session_turn_requests;
 begin
-	perform pg_temp.base_assert(pg_temp.cwf_defaults('gpt-6.2-sol', 'medium') = 'ok', '14: a member on GPT');
+	perform pg_temp.clp_clear();
+	perform pg_temp.cwf_cap(1);
+	perform pg_temp.base_assert(public.qorpera_claude_run_holds(pg_temp.clp_owner()) = 0, '14: no slot is held');
+	v_talk := pg_temp.cwf_post(pg_temp.cwf_alice(), 'Hire one with one slot');
+	perform pg_temp.cwf_hire(v_talk, 'solo-hire', v_one[1]);
+	perform pg_temp.base_materialize();
+	perform pg_temp.base_materialize();
+	perform pg_temp.base_assert(pg_temp.cwf_waiting(v_one) = 1 and pg_temp.cwf_started(v_one) is null,
+		'14: a hire waits while the run that made it holds the only slot: ' || to_jsonb(pg_temp.cwf_first_request(v_one[1]))::text);
+	perform pg_temp.cwf_end(v_talk);
+	perform pg_temp.base_materialize();
+	perform pg_temp.base_assert(pg_temp.cwf_waiting(v_one) = 0 and cardinality(pg_temp.cwf_started(v_one)) = 1,
+		'14: and starts when it is free: ' || to_jsonb(pg_temp.cwf_first_request(v_one[1]))::text);
+	v_run := (pg_temp.cwf_started(v_one))[1];
+	perform pg_temp.base_start(v_run);
+	perform pg_temp.c4_end_job(v_run, 'failed');
+
+	v_talk := pg_temp.cwf_post(pg_temp.cwf_alice(), 'Hold the slot');
+	v_request := pg_temp.cwf_first_request(v_one[1]);
+	perform pg_temp.base_claims('authenticated', pg_temp.clp_owner());
+	perform public.qorpera_resolve_failed_execution_run(v_run, 'retry');
+	perform pg_temp.base_claims('service_role');
+	perform pg_temp.base_materialize();
+	select request.* into strict v_request from public.qorpera_session_turn_requests request where request.retry_of_request_id = v_request.id;
+	perform pg_temp.base_assert(v_request.status = 'queued', '14: a retry waits too: ' || to_jsonb(v_request)::text);
+	perform pg_temp.cwf_end(v_talk);
+	perform pg_temp.base_materialize();
+	select run.id into v_run from public.qorpera_execution_runs run where run.source_id = v_request.id;
+	perform pg_temp.base_assert(v_run is not null, '14: and goes on');
+	perform pg_temp.c4_end_job(v_run, 'cancelled');
+
+	perform pg_temp.cwf_cap(2);
+	v_talk := pg_temp.cwf_post(pg_temp.cwf_alice(), 'Hire three with two slots');
+	perform pg_temp.cwf_hire(v_talk, 'team-one', v_team[1]);
+	perform pg_temp.cwf_hire(v_talk, 'team-two', v_team[2]);
+	perform pg_temp.cwf_hire(v_talk, 'team-three', v_team[3]);
+	perform pg_temp.base_materialize();
+	perform pg_temp.base_assert(cardinality(pg_temp.cwf_started(v_team)) = 1 and pg_temp.cwf_waiting(v_team) = 2, '14: one beside the run');
+	perform pg_temp.cwf_end(v_talk);
+	perform pg_temp.base_materialize();
+	perform pg_temp.base_assert(cardinality(pg_temp.cwf_started(v_team)) = 2 and pg_temp.cwf_waiting(v_team) = 1, '14: two after it');
+	perform pg_temp.clp_clear();
+	perform pg_temp.base_materialize();
+	perform pg_temp.base_assert(cardinality(pg_temp.cwf_started(v_team)) = 3 and pg_temp.cwf_waiting(v_team) = 0, '14: and none is lost');
+	perform pg_temp.clp_clear();
+	delete from public.qorpera_claude_member_parallel_caps where member_user_id = pg_temp.clp_owner();
+end $$;
+
+create function pg_temp.cwf_host(p_binding jsonb, p_name text, p_args jsonb) returns text language plpgsql as $$
+begin
+	set local session_replication_role = replica;
+	update public.qorpera_runner_jobs set lease_token_sha256 = encode(extensions.digest(convert_to('cwf-host-lease-token', 'utf8'), 'sha256'), 'hex')
+	where id = (p_binding ->> 'jobId')::uuid;
+	set local session_replication_role = origin;
+	return pg_temp.clp_state(format('select public.qorpera_native_host_call(%L, ''cwf-host-lease-token'', %L, %L)',
+		p_binding ->> 'jobId', p_name, p_args || jsonb_build_object('p_profile_id', pg_temp.clp_company())));
+end $$;
+do $$
+declare v_talk jsonb; v_session uuid := pg_temp.clp_session(pg_temp.cwf_carol()); v_paid jsonb; v_calls jsonb; v_name text;
+	v_arguments jsonb; v_state text; v_missing constant uuid := extensions.gen_random_uuid();
+begin
+	perform pg_temp.base_assert(pg_temp.cwf_defaults('gpt-6.2-sol', 'medium') = 'ok', '15: a member on GPT');
 	v_talk := pg_temp.cwf_post(pg_temp.cwf_carol(), 'On GPT');
+	v_calls := jsonb_build_object('qorpera_native_mission_create', '{"p_title":"Shop","p_goal":"Build it"}'::jsonb,
+		'qorpera_native_mission_add_tasks', jsonb_build_object('p_mission_id', v_missing, 'p_tasks', '[]'::jsonb),
+		'qorpera_native_surface_manage_automation', '{"p_action":"create","p_title":"Second","p_prompt":"Check more"}'::jsonb,
+		'qorpera_native_spawn_cross_surface_session', jsonb_build_object('p_source_surface_id', v_missing,
+			'p_target_surface_slug', 'shop', 'p_prompt', 'Build it'),
+		'qorpera_native_surface_steer_session', jsonb_build_object('p_session_id', v_missing, 'p_message', 'Go on'));
+	perform pg_temp.clp_pick(pg_temp.cwf_alice(), 'claude-opus-5-5');
+	v_paid := pg_temp.cwf_post(pg_temp.cwf_alice(), 'On Claude beside it');
+	for v_name, v_arguments in select key, value from jsonb_each(v_calls) loop
+		v_state := pg_temp.cwf_host(v_talk, v_name, v_arguments);
+		perform pg_temp.base_assert(v_state in ('ok', 'P0002'), '15: a host that names no run is served for a GPT run: ' || v_name || ' ' || v_state);
+		v_state := pg_temp.cwf_host(v_paid, v_name, v_arguments);
+		perform pg_temp.base_assert(v_state = '55000', '15: and refused for one on Claude: ' || v_name || ' ' || v_state);
+		v_state := pg_temp.cwf_host(v_paid, v_name, v_arguments || jsonb_build_object('p_run_id', v_talk ->> 'runId'));
+		perform pg_temp.base_assert(v_state = '42501' and pg_temp.cwf_host(v_paid, v_name, v_arguments || '{"p_run_id":null}') = '42501',
+			'15: which cannot name another: ' || v_name || ' ' || v_state);
+	end loop;
+	perform pg_temp.cwf_end(v_paid);
 	perform pg_temp.base_assert((pg_temp.cwf_run(v_talk)).model_provider = 'openai' and (pg_temp.cwf_run(v_talk)).model_id = 'gpt-6.2-sol'
 		and (pg_temp.cwf_run(v_talk)).model_selection = 'member_default' and (pg_temp.cwf_run(v_talk)).reasoning_effort = 'medium'
 		and (pg_temp.cwf_run(v_talk)).claude_model is null
-		and (pg_temp.cwf_run(v_talk)).sponsor_binding_id = pg_temp.cwf_gpt(), '14: keeps its model and login');
+		and (pg_temp.cwf_run(v_talk)).sponsor_binding_id = pg_temp.cwf_gpt(), '15: keeps its model and login');
 	perform pg_temp.cwf_end(v_talk);
 	perform pg_temp.base_claims('authenticated', pg_temp.clp_owner());
 	perform public.qorpera_set_session_model(v_session, null, 0, 'high');
 	perform pg_temp.base_claims('service_role');
 	perform pg_temp.base_assert((select model_id from public.qorpera_session_models where session_id = v_session) = 'gpt-6.2-sol',
-		'14: and an effort is saved with the default''s model');
+		'15: and an effort is saved with the default''s model');
 end $$;
 
 select pg_temp.base_assert(not has_function_privilege('authenticated', fn.oid, 'execute')
 	and not has_function_privilege('service_role', fn.oid, 'execute')
-	and not has_function_privilege('qorpera_secret_broker', fn.oid, 'execute'), '15: no role calls ' || fn.proname)
+	and not has_function_privilege('qorpera_secret_broker', fn.oid, 'execute'), '16: no role calls ' || fn.proname)
 from pg_proc fn where fn.pronamespace = 'public'::regnamespace and fn.proname in ('qorpera_refuse_claude_interface_work',
 	'qorpera_card_run', 'qorpera_input_card_run', 'qorpera_member_claude_run', 'qorpera_session_wants_claude',
 	'qorpera_conversation_payer', 'qorpera_assert_conversation_payer', 'qorpera_claude_run_choice',
 	'qorpera_member_may_talk_on_claude', 'qorpera_member_claude_conversation_default_open', 'qorpera_member_claude_state',
-	'qorpera_claude_coding_payer', 'qorpera_input_follows_default', 'qorpera_member_claude_selection', 'qorpera_refuse_claude_unavailable') \g /dev/null
+	'qorpera_claude_coding_payer', 'qorpera_input_follows_default', 'qorpera_member_claude_selection', 'qorpera_claude_payer_full', 'qorpera_refuse_claude_unavailable') \g /dev/null
 
 rollback;
