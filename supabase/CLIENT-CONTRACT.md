@@ -1209,8 +1209,9 @@ Built switched off with plan logins. Show none of it while plan logins are switc
     before a resume.
   - `qorpera_choose_routine_payer(p_profile_id, p_routine_id, p_claude)` records the caller's choice for a new routine
     before its first save; `p_routine_id` is the id written in the routine's file. It answers as the call above. The
-    choice is used once and forgotten after a day. Refusals: `QRC04` (Claude cannot pay), 22023 (the routine exists),
-    42501 (not an editor).
+    choice is used once and forgotten after a day. Refusals: `QRC04` (the caller has no Claude login in use that is
+    signed in and usable here), 22023 (the routine exists), 42501 (not an editor). At a usage limit the choice is
+    taken and the first run waits for the reset.
   - `qorpera_set_routine_login(p_routine_id, p_claude => true)` moves a routine to the caller's Claude login in use;
     leave `p_connection_id` out. Refusals beside those above: `QRC04`, 42501 "A Claude login cannot pay for a listener".
     A Claude login is never named by its connection (22023).

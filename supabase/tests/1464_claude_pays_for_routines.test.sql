@@ -401,6 +401,11 @@ begin
 		perform pg_temp.base_assert(v_text = 'saved' and (pg_temp.crt_row(v_id)).status = 'active' and pg_temp.crt_login(v_id) = pg_temp.cwf_one(),
 			'2: and may still be changed: ' || v_text);
 		perform pg_temp.base_assert(pg_temp.crt_pick(v_owner, v_id, true) = '22023 This login has reached its usage limit', '7: but not picked');
+		v_chosen := extensions.gen_random_uuid();
+		perform pg_temp.base_assert(pg_temp.crt_choose(v_owner, v_chosen, true) = 'ok', '3: a choice at the limit is taken');
+		v_text := pg_temp.crt_save(pg_temp.crt_member(v_owner), 'at-the-limit', pg_temp.crt_parse(v_chosen, 'At the limit'));
+		perform pg_temp.base_assert(v_text = 'saved' and pg_temp.crt_login(v_chosen) = pg_temp.cwf_one()
+			and (pg_temp.crt_row(v_chosen)).status = 'active', '3: and so is the first save, which waits: ' || v_text);
 		raise exception 'crt-undo';
 	exception when raise_exception then if sqlerrm <> 'crt-undo' then raise; end if;
 	end;
@@ -597,5 +602,104 @@ begin
 			|| coalesce(v::text, 'no'));
 	end loop;
 	perform pg_temp.base_assert(jsonb_array_length(v -> 'todos') = 1, '6: and only that is named: ' || v::text);
+end $$;
+rollback to savepoint crt_first;
+
+create function pg_temp.crt_uncredited() returns trigger language plpgsql as $$
+begin
+	new.sponsor_binding_id := null;
+	new.sponsor_version := null;
+	return new;
+end $$;
+do $$
+declare v_dana constant uuid := pg_temp.cis_dana(); v_owner uuid := pg_temp.clp_owner(); v_who uuid; v_talk jsonb; v_id uuid; v_text text;
+	v_theirs uuid;
+begin
+	perform pg_temp.crt_conversation(v_owner, 'gpt-6.2-sol');
+	v_theirs := pg_temp.crt_new(pg_temp.crt_member(v_owner), 'machine-theirs');
+	perform pg_temp.clp_pick(pg_temp.clp_bob(), 'claude-opus-5-5');
+	create trigger crt_uncredited before insert on public.qorpera_folder_commits for each row execute function pg_temp.crt_uncredited();
+	foreach v_who in array array[v_owner, v_dana] loop
+		v_talk := pg_temp.cis_post(v_who, case v_who when v_owner then pg_temp.clp_bob() else pg_temp.cwf_alice() end, 'Write a routine on a machine');
+		v_id := extensions.gen_random_uuid();
+		v_text := pg_temp.crt_save(pg_temp.c4_actor(v_talk), 'machine-' || v_who, pg_temp.crt_parse(v_id, 'By machine'));
+		perform pg_temp.base_assert(v_text = 'saved' and exists (select 1 from public.qorpera_folder_commits where sponsor_binding_id is null
+				and run_id = (v_talk ->> 'runId')::uuid)
+			and (pg_temp.crt_version(v_id)).sponsor_binding_id = (pg_temp.cwf_run(v_talk)).sponsor_binding_id
+			and (pg_temp.crt_row(v_id)).status = 'active', '22: a run on Claude that saves through a machine someone else started pays itself: '
+			|| v_text || coalesce(to_jsonb(pg_temp.crt_version(v_id))::text, ''));
+		if v_who = v_owner then
+			v_text := pg_temp.crt_save(pg_temp.c4_actor(v_talk), 'machine-theirs', pg_temp.crt_file(v_theirs) || '{"title":"Other"}');
+			perform pg_temp.base_assert(v_text like 'this routine is not paid by the Claude login%', '22: and changes no other payer''s: ' || v_text);
+		end if;
+	end loop;
+end $$;
+rollback to savepoint crt_first;
+
+create function pg_temp.crt_once(p_id uuid, p_ahead interval, p_extra jsonb default '{}') returns jsonb language sql as $$
+	select pg_temp.crt_parse(p_id, 'Next', jsonb_build_object('timezone', 'UTC', 'trigger', jsonb_build_object('when', 'once', 'at',
+		to_char((clock_timestamp() + p_ahead) at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'))) || p_extra)
+$$;
+create function pg_temp.crt_working(p_id uuid) returns jsonb language plpgsql as $$
+declare v jsonb := public.qorpera_folder_restore_dynamic_routine_run(p_id, (pg_temp.crt_row(p_id)).current_version);
+begin
+	perform pg_temp.base_assert(v ->> 'status' = 'inserted', '23: its run is queued: ' || v::text);
+	set local session_replication_role = replica;
+	update public.qorpera_wake_occurrences set not_before = clock_timestamp() - interval '1 minute' where routine_id = p_id and status = 'queued';
+	set local session_replication_role = origin;
+	return pg_temp.cwf_go((select wake from public.qorpera_wake_occurrences as wake where wake.routine_id = p_id and wake.status = 'queued'));
+end $$;
+do $$
+declare v_dana constant uuid := pg_temp.cis_dana(); v_owner uuid := pg_temp.clp_owner(); v_id uuid; v_run jsonb; v_text text; v_kind text;
+	v_picked public.qorpera_cloud_routine_versions; v_now public.qorpera_cloud_routine_versions; v_notices jsonb;
+begin
+	perform pg_temp.crt_conversation(v_owner, 'gpt-6.2-sol');
+	begin
+		v_id := extensions.gen_random_uuid();
+		v_run := pg_temp.cis_post(v_dana, pg_temp.cwf_carol(), 'Keep an eye on it');
+		perform pg_temp.base_assert(pg_temp.crt_save(pg_temp.c4_actor(v_run), 'next', pg_temp.crt_once(v_id, interval '2 hours')) = 'saved',
+			'23: a dynamic routine on Claude');
+		perform pg_temp.cwf_end(v_run);
+		v_run := pg_temp.crt_working(v_id);
+		perform pg_temp.cis_flags(false);
+		v_text := pg_temp.crt_save(pg_temp.c4_actor(v_run), 'next', pg_temp.crt_once(v_id, interval '3 hours'));
+		select jsonb_agg(subject) into v_notices from public.qorpera_member_notifications where user_id = v_dana
+			and kind = 'routine_needs_model_account' and dedupe_key = 'routine:' || v_id;
+		perform pg_temp.base_assert(v_text = 'saved' and (pg_temp.crt_row(v_id)).pause_reason = 'needs_model_account'
+			and pg_temp.crt_owner(v_id) = v_dana and jsonb_array_length(v_notices) = 1 and v_notices #>> '{0,claude}' = 'off'
+			and v_notices #>> '{0,title}' = 'Next' and v_notices #>> '{0,routineId}' = v_id::text,
+			'23: its run decides after the switch went off, and the owner is told that it paused: ' || v_text || coalesce(v_notices::text, ' none'));
+		raise exception 'crt-undo';
+	exception when raise_exception then if sqlerrm <> 'crt-undo' then raise; end if;
+	end;
+	foreach v_kind in array array['off Claude', 'onto Claude', 'to a teammate'] loop
+		begin
+			v_id := extensions.gen_random_uuid();
+			if v_kind <> 'onto Claude' then perform pg_temp.clp_pick(pg_temp.clp_bob(), 'claude-opus-5-5'); end if;
+			v_run := pg_temp.cis_post(v_owner, pg_temp.clp_bob(), 'Keep an eye on it');
+			perform pg_temp.base_assert(pg_temp.crt_save(pg_temp.c4_actor(v_run), 'next', pg_temp.crt_once(v_id, interval '2 hours')) = 'saved'
+				and (pg_temp.crt_login(v_id) is null) = (v_kind = 'onto Claude'), '24: a dynamic routine, ' || v_kind);
+			perform pg_temp.cwf_end(v_run);
+			v_run := pg_temp.crt_working(v_id);
+			v_text := case v_kind when 'off Claude' then pg_temp.crt_pick(v_owner, v_id, false,
+					public.qorpera_sponsor_binding_connection(pg_temp.cwf_gpt()))
+				when 'onto Claude' then pg_temp.crt_pick(v_owner, v_id, true) else pg_temp.crt_pick(v_dana, v_id, true) end;
+			perform pg_temp.base_assert(v_text = 'ok', '24: picked ' || v_kind || ' while its run works: ' || v_text);
+			v_picked := pg_temp.crt_version(v_id);
+			v_text := pg_temp.crt_save(pg_temp.c4_actor(v_run), 'next', pg_temp.crt_file(v_id)
+				|| jsonb_build_object('trigger', pg_temp.crt_once(v_id, interval '3 hours') -> 'trigger', 'title', 'Something else'));
+			perform pg_temp.base_assert(v_text like 'a member chose another login for this routine while this run worked%'
+				and pg_temp.crt_version(v_id) = v_picked, '24: the run changes nothing else: ' || v_text);
+			v_text := pg_temp.crt_save(pg_temp.c4_actor(v_run), 'next', pg_temp.crt_file(v_id)
+				|| jsonb_build_object('trigger', pg_temp.crt_once(v_id, interval '3 hours') -> 'trigger'));
+			v_now := pg_temp.crt_version(v_id);
+			perform pg_temp.base_assert(v_text = 'saved' and v_now.version = v_picked.version + 1
+				and v_now.sponsor_binding_id = v_picked.sponsor_binding_id and v_now.created_by_user_id = v_picked.created_by_user_id
+				and v_now.triggers <> v_picked.triggers and (pg_temp.crt_row(v_id)).status = 'active',
+				'24: it sets the next time, on the login picked, ' || v_kind || ': ' || v_text || to_jsonb(v_now)::text);
+			raise exception 'crt-undo';
+		exception when raise_exception then if sqlerrm <> 'crt-undo' then raise; end if;
+		end;
+	end loop;
 end $$;
 rollback;

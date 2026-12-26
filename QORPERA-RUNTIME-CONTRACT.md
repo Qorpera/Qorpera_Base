@@ -2710,7 +2710,9 @@ Migrations `20260930993000` and `20260930995000`. Off until a release declares
    routine a member saves on a clock goes to their Claude login when they chose
    that for it, when Claude is their model for conversations, or when no other
    login of theirs can pay. Otherwise the rules above choose, and never Claude.
-   When Claude is meant but cannot pay, the save is refused.
+   When Claude is meant but the member has no Claude login that is signed in and
+   usable here, the save is refused. At a usage limit it is accepted, and the
+   first run waits for the reset.
 2. **It never moves by itself.** An edit, a hand-over to another agent, a resume
    or a teammate's act never moves it to ChatGPT or a company account. Only a
    person's own pick of a login does. That pick is recorded, and the member who
