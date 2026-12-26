@@ -16,6 +16,8 @@ export class FakeClaude {
 	readonly results: { id: string; content: unknown; isError: boolean }[] = [];
 	offered: { name: string; description: string }[] = [];
 	closed = false;
+	model?: string;
+	stopReason = "tool_use";
 	#messages = 0;
 	#lines: string[] = [];
 	#wake: () => void = () => undefined;
@@ -99,7 +101,10 @@ export class FakeClaude {
 	async answer(text: string, calls: readonly Call[] = [], stop = true): Promise<void> {
 		const id = `msg_${++this.#messages}`;
 		const stream = (event: Event) => this.emit({ type: "stream_event", event });
-		stream({ type: "message_start", message: { id, usage: { input_tokens: 100, output_tokens: 1 } } });
+		stream({
+			type: "message_start",
+			message: { id, model: this.model ?? this.options.model, usage: { input_tokens: 100, output_tokens: 1 } },
+		});
 		if (text) {
 			stream({ type: "content_block_start", content_block: { type: "text" } });
 			this.emit({ type: "assistant", message: { id, model: "m", content: [{ type: "text", text }] } });
@@ -119,7 +124,7 @@ export class FakeClaude {
 			});
 		}
 		if (!stop) return;
-		stream({ type: "message_delta", usage: { output_tokens: 7 } });
+		stream({ type: "message_delta", delta: { stop_reason: this.stopReason }, usage: { output_tokens: 7 } });
 		stream({ type: "message_stop" });
 		for (const call of calls) await this.call(call);
 	}

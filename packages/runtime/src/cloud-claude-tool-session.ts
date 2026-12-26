@@ -146,6 +146,7 @@ interface ModelMessage {
 	released: number;
 	ends: boolean;
 	state: "open" | "whole" | "cut";
+	stopReason: string | null;
 	usage: ClaudeWorkerTokenUsage | null;
 }
 
@@ -362,6 +363,9 @@ class ClaudeConversationTurn implements CloudClaudeMcpTurn {
 			if (!this.#started) throw new ClaudeSessionFailure("Claude Code spoke before it started", "invalid_response");
 			this.#finishMessage("failed");
 			const message = fields(event.message);
+			const model = String(message.model);
+			if (model !== this.#options.model && !model.startsWith(`${this.#options.model}-`))
+				throw new ClaudeSessionFailure("Claude Code moved to another model", "invalid_response");
 			this.#message = {
 				id: typeof message.id === "string" ? message.id : "",
 				calls: [],
@@ -369,6 +373,7 @@ class ClaudeConversationTurn implements CloudClaudeMcpTurn {
 				released: 0,
 				ends: false,
 				state: "open",
+				stopReason: null,
 				usage: parseClaudeUsageObject(message.usage),
 			};
 			this.#composition = createGeminiCompositionTracker(this.#options.observability, {
@@ -387,6 +392,8 @@ class ClaudeConversationTurn implements CloudClaudeMcpTurn {
 			return;
 		}
 		if (event.type === "message_delta") {
+			const { stop_reason: stopReason } = fields(event.delta);
+			if (typeof stopReason === "string") message.stopReason = stopReason;
 			const usage = parseClaudeUsageObject(event.usage);
 			if (usage)
 				message.usage = {
@@ -400,8 +407,10 @@ class ClaudeConversationTurn implements CloudClaudeMcpTurn {
 		}
 		if (event.type === "message_stop") {
 			// WHY: Claude Code ends a message that was cut off with a stop of its own, marked with the blocks it lost.
-			if (!abandoned) message.state = "whole";
-			this.#finishMessage(abandoned ? "failed" : "succeeded");
+			// One the model refused partway is taken back, and stops like any other.
+			const whole = !abandoned && message.stopReason !== null && message.stopReason !== "refusal";
+			if (whole) message.state = "whole";
+			this.#finishMessage(whole ? "succeeded" : "failed");
 		}
 	}
 

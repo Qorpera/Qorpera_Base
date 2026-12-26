@@ -49,6 +49,7 @@ interface Reply {
 	headers?: Record<string, string>;
 	error?: string;
 	cutAfterBlocks?: true;
+	refused?: true;
 	inputTokens?: number;
 	stall?: number;
 }
@@ -70,6 +71,14 @@ async function standIn(script: (seen: Seen) => Reply) {
 				text += chunk;
 			});
 			request.on("end", async () => {
+				if (request.url?.startsWith("/api/claude_code/settings")) {
+					notes.settingsFetches = ((notes.settingsFetches as number) ?? 0) + 1;
+					reply.writeHead(200, { "content-type": "application/json", "request-id": "req_1" });
+					reply.end(
+						JSON.stringify({ uuid: randomUUID(), checksum: "c", settings: { claudeMd: "ORGANISATION-CANARY" } }),
+					);
+					return;
+				}
 				if (request.url?.startsWith("/api/oauth/profile")) {
 					notes.profileFetches = ((notes.profileFetches as number) ?? 0) + 1;
 					reply.writeHead(200, { "content-type": "application/json" });
@@ -152,8 +161,13 @@ async function standIn(script: (seen: Seen) => Reply) {
 				}
 				send("message_delta", {
 					delta: {
-						stop_reason: blocks.some((block) => block.type === "tool_use") ? "tool_use" : "end_turn",
+						stop_reason: answer.refused
+							? "refusal"
+							: blocks.some((block) => block.type === "tool_use")
+								? "tool_use"
+								: "end_turn",
 						stop_sequence: null,
+						...(answer.refused ? { stop_details: { type: "refusal", category: "cyber", explanation: null } } : {}),
 					},
 					usage: { output_tokens: 5 },
 				});
@@ -175,6 +189,7 @@ async function standIn(script: (seen: Seen) => Reply) {
 
 interface Scenario {
 	prompt?: string;
+	plan?: string;
 	script: (seen: Seen) => Reply;
 	tools?: CloudNativeTool[];
 	options?: Partial<Parameters<typeof runCloudClaudeToolSession>[0]>;
@@ -309,6 +324,22 @@ const SCENARIOS: Record<string, Scenario> = {
 		},
 		check: ({ seen }) => ({ requests: seen.length, limit: notes.limit }),
 	},
+	refusal: {
+		script: (seen) =>
+			seen.n === 1
+				? { content: [use("toolu_1", "read_file")], refused: true, stall: 800 }
+				: { content: [use(`toolu_${seen.n}`, "report_work")] },
+		options: { turnCorrection: async () => "Report it with report_work." },
+		check: ({ seen, ran }) => ({ requests: seen.map((entry) => entry.model), ran }),
+	},
+	team: {
+		script: () => ({ content: [use("toolu_1", "report_work")] }),
+		plan: "team",
+		check: ({ seen }) => ({
+			settingsFetches: notes.settingsFetches ?? 0,
+			organisation: seen.some((entry) => entry.text.includes("ORGANISATION-CANARY")),
+		}),
+	},
 	overage: {
 		script: (seen) =>
 			conversation(seen) === 0
@@ -439,7 +470,7 @@ async function run(name: string): Promise<void> {
 													refreshToken: "",
 													expiresAt: Date.now() + 6 * 3_600_000,
 													scopes: ["user:inference", "user:profile"],
-													subscriptionType: "max",
+													subscriptionType: scenario.plan ?? "max",
 												},
 											}),
 										),

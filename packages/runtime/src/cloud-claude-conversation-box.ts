@@ -91,13 +91,15 @@ export function claudeConversationEnvironment(extraCa = false): Record<string, s
 		login: "folder",
 		extraCa,
 		mcp: true,
-		attachments: false,
+		ownContextOnly: true,
 	});
 	return {
 		...environment,
 		MCP_TOOL_TIMEOUT: String(TOOL_WAIT_MS),
 		// WHY: a request made again without streaming has no end of message, and no call runs before that.
 		CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK: "1",
+		CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK: "1",
+		CLAUDE_CODE_NO_MODEL_FALLBACK: "1",
 	};
 }
 

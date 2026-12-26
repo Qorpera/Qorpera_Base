@@ -239,6 +239,10 @@ describe("runCloudClaudeToolSession", () => {
 				script: async (claude) => {
 					await claude.init();
 					await claude.answer("", [{ id: "toolu_1", name: "read_file" }], false);
+					claude.emit({
+						type: "stream_event",
+						event: { type: "message_delta", delta: { stop_reason: "tool_use" } },
+					});
 					claude.emit({ type: "stream_event", event: { type: "message_stop" } });
 					await claude.call(call, meta);
 				},
@@ -271,6 +275,34 @@ describe("runCloudClaudeToolSession", () => {
 		expect(ran.claude.results).toMatchObject([{ id: "toolu_1", isError: true }]);
 		expect(JSON.stringify(ran.claude.results[0]?.content)).toContain("did not run and changed nothing");
 		expect(ran.views.map(({ frame }) => frame.outputs.map((output) => output.callId))).toEqual([[], ["toolu_1"]]);
+	});
+
+	it("runs no call of a message the model refused partway, and stops when another model goes on", async () => {
+		const execute = vi.fn(said("ran", true));
+		const refused = await session({
+			tools: [tool("report_work", execute)],
+			script: async (claude) => {
+				await claude.init();
+				claude.stopReason = "refusal";
+				await claude.answer("", [{ id: "toolu_1", name: "report_work" }]);
+				claude.result();
+			},
+		});
+		expect(refused.error).toBeUndefined();
+		expect(refused.claude.results).toMatchObject([{ id: "toolu_1", isError: true }]);
+		const moved = await session({
+			tools: [tool("report_work", execute)],
+			script: async (claude) => {
+				await claude.init();
+				claude.model = "claude-opus-4-8";
+				await claude.answer("", [{ id: "toolu_1", name: "report_work" }]);
+			},
+		});
+		expect(nativeRuntimeFailureMetadata(moved.error)).toMatchObject({
+			stage: "claude-engine",
+			category: "invalid_response",
+		});
+		expect(execute).not.toHaveBeenCalled();
 	});
 
 	it("takes a full plan that extra usage still answers for as no limit", async () => {

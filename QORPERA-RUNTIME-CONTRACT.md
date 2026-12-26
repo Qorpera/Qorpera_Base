@@ -2588,12 +2588,14 @@ Migration `20260930989000`. Off until a release declares `claudeEngine`.
    name. The copy and the box's folder go when the turn ends.
 2. **Only Qorpera's tools.** Claude Code must report exactly the run's tools,
    the picked model, the one tool server and a plan sign-in. Anything else ends
-   the run before a tool runs. It may not read a file for a message, and a
-   message is never run as one of its commands.
+   the run before a tool runs, and so does another model later in the turn. It
+   may not read a file for a message, and a message is never run as one of its
+   commands. Instructions an organisation keeps for its Claude accounts do not
+   reach the agent.
 3. **The same boundary.** Every call goes through the run's tool boundary: its
    arguments, authority, safety review, approval cards, receipts and work log.
    No call runs before the model's whole message is in, so a message that was
-   cut off does nothing. Claude is told so.
+   cut off, or that the model refused partway, does nothing. Claude is told so.
 4. **A record per result.** Each tool result is fenced and its context view is
    recorded before Claude Code gets it; without the record it never gets it.
    Each message Qorpera sends is recorded so too. This stands in for the record

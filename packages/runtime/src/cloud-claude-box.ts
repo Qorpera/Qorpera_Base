@@ -268,7 +268,7 @@ export function claudeBoxEnvironment(options: {
 	extraCa?: boolean;
 	mcp?: boolean;
 	tmpDir?: string;
-	attachments?: false;
+	ownContextOnly?: true;
 	maxRetries?: number;
 }): Record<string, string> {
 	if (options.tmpDir !== undefined) assertClaudeTmpDir(options.tmpDir);
@@ -292,7 +292,14 @@ export function claudeBoxEnvironment(options: {
 		...(options.mcp ? { ENABLE_TOOL_SEARCH: "false" } : {}),
 		...(options.tmpDir ? { CLAUDE_CODE_TMPDIR: options.tmpDir } : {}),
 		// WHY: Claude Code reads any file a message names after an @ into the model's context, even with no tools.
-		...(options.attachments === false ? { CLAUDE_CODE_DISABLE_ATTACHMENTS: "1" } : {}),
+		// It also adds an organisation's instructions and memory, which it fetches for the account.
+		...(options.ownContextOnly
+			? {
+					CLAUDE_CODE_DISABLE_ATTACHMENTS: "1",
+					CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1",
+					CLAUDE_CODE_DISABLE_ORG_MEMORY: "1",
+				}
+			: {}),
 		...(options.maxRetries !== undefined ? { CLAUDE_CODE_MAX_RETRIES: String(options.maxRetries) } : {}),
 		...(options.login === "token" ? { CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR: "3" } : {}),
 		...(options.extraCa ? { NODE_EXTRA_CA_CERTS: CLAUDE_BOX_PATHS.extraCa } : {}),
@@ -750,7 +757,7 @@ function reviewerInvocationArgs(
 		claudeBoxEnvironment({
 			login,
 			extraCa: Boolean(options.extraCa),
-			attachments: false,
+			ownContextOnly: true,
 			...(options.maxRetries !== undefined ? { maxRetries: options.maxRetries } : {}),
 		}),
 	))
