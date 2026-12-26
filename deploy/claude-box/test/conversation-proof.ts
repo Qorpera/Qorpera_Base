@@ -190,6 +190,7 @@ async function standIn(script: (seen: Seen) => Reply) {
 interface Scenario {
 	prompt?: string;
 	plan?: string;
+	stopAfterMs?: number;
 	script: (seen: Seen) => Reply;
 	tools?: CloudNativeTool[];
 	options?: Partial<Parameters<typeof runCloudClaudeToolSession>[0]>;
@@ -393,8 +394,8 @@ const SCENARIOS: Record<string, Scenario> = {
 	stop: {
 		tools: [tool("read_file", () => new Promise(() => undefined)), ...standard().slice(1)],
 		script: () => ({ content: [use("toolu_1", "read_file")] }),
-		options: { signal: AbortSignal.timeout(20_000) },
-		check: ({ seen }) => ({ requests: seen.length }),
+		stopAfterMs: 2_500,
+		check: ({ seen, ran }) => ({ requests: seen.length, ran }),
 	},
 	full: {
 		script: (seen) => {
@@ -516,7 +517,7 @@ async function run(name: string): Promise<void> {
 		recordContextView: async (frame) => {
 			views.push({ at: performance.now(), calls: frame.outputs.map((output) => output.callId) });
 		},
-		signal: AbortSignal.timeout(480_000),
+		signal: AbortSignal.timeout(scenario.stopAfterMs ?? 480_000),
 		...scenario.options,
 	}).then(
 		(result) => ({ ok: true, toolCalls: result.toolCalls, session: result.providerSessionId, ttftMs: result.ttftMs }),
