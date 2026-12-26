@@ -2593,7 +2593,7 @@ Migration `20260930989000`. Off until a release declares `claudeEngine`.
 3. **The same boundary.** Every call goes through the run's tool boundary: its
    arguments, authority, safety review, approval cards, receipts and work log.
    No call runs before the model's whole message is in, so a message that was
-   cut off does nothing.
+   cut off does nothing. Claude is told so.
 4. **A record per result.** Each tool result is fenced and its context view is
    recorded before Claude Code gets it; without the record it never gets it.
    Each message Qorpera sends is recorded so too. This stands in for the record
@@ -2607,7 +2607,8 @@ Migration `20260930989000`. Off until a release declares `claudeEngine`.
 7. **The safety review is Claude's too.** The same login pays for it. A busy
    provider makes the review wait and ask again; it is not a refusal.
 8. **Limits.** A used-up plan is the login's usage limit, with the reset Claude
-   names, and the run pauses until then. A refused sign-in, a rate limit and an
+   names, and the run pauses until then. A full plan that the account's
+   extra usage still answers for is not a limit. A refused sign-in, a rate limit and an
    outage are recorded as on any login. The plan's meter follows the run.
 9. **What it does not run.** Coding sessions, light asks and Interface sessions
    are refused (`NATIVE_CLAUDE_ENGINE`). A Claude turn has no pictures, voice,

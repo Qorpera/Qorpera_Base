@@ -75,8 +75,11 @@ function responseToMcpContent(response: CloudDynamicToolResponse): McpContentBlo
 }
 
 export interface CloudClaudeMcpTurn {
-	readonly ready: (callId: string, name: string) => Promise<void>;
-	readonly release: (callId: string, response: CloudDynamicToolResponse) => Promise<boolean>;
+	readonly run: (
+		callId: string,
+		name: string,
+		invoke: () => Promise<CloudDynamicToolResponse>,
+	) => Promise<CloudDynamicToolResponse | undefined>;
 	readonly failed: (error: unknown) => void;
 }
 
@@ -324,11 +327,10 @@ export class CloudClaudeMcpBridge {
 			if (typeof named !== "string" || !TOOL_USE_ID.test(named) || this.#turnCalls.has(named))
 				throw new Error("Claude Code named no call of its own");
 			this.#turnCalls.add(named);
-			await turn.ready(named, name);
-			if (this.#signal.aborted) return;
-			const response = await this.#boundary.invoke(named, CLOUD_CLAUDE_MCP_SERVER_NAME, name, args);
-			if (this.#signal.aborted) return;
-			if (!(await turn.release(named, response)) || this.#signal.aborted) return;
+			const response = await turn.run(named, name, () =>
+				this.#boundary.invoke(named, CLOUD_CLAUDE_MCP_SERVER_NAME, name, args),
+			);
+			if (!response || this.#signal.aborted) return;
 			send({
 				jsonrpc: "2.0",
 				id,

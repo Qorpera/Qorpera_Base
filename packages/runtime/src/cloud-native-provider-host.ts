@@ -586,7 +586,7 @@ const LOST_ANSWER_CODES = new Set([
 	"UND_ERR_BODY_TIMEOUT",
 ]);
 
-function credentialDownloadLost(error: unknown): boolean {
+export function credentialDownloadLost(error: unknown): boolean {
 	let current = error;
 	for (let depth = 0; depth < 4 && current instanceof Error; depth++) {
 		if (

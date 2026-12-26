@@ -11,7 +11,11 @@ import {
 	type LaunchClaudeConversationBox,
 	launchClaudeConversationBox,
 } from "./cloud-claude-conversation-box.ts";
-import { type ClaudeLoginUsage, claudeUsageFromRateLimitInfo } from "./cloud-claude-login-usage.ts";
+import {
+	type ClaudeLoginUsage,
+	claudePlanLimitReached,
+	claudeUsageFromRateLimitInfo,
+} from "./cloud-claude-login-usage.ts";
 import {
 	CLOUD_CLAUDE_MCP_SERVER_NAME,
 	CloudClaudeMcpBridge,
@@ -36,6 +40,7 @@ import type {
 import { createGeminiCompositionTracker } from "./cloud-gemini-tool-session.ts";
 import { CLOUD_NATIVE_CONTEXT_COMPOSITION_SCHEMA } from "./cloud-native-context-composition.ts";
 import { type NativeRuntimeUsageSignal, tagNativeRuntimeFailure } from "./cloud-native-failure.ts";
+import { credentialDownloadLost } from "./cloud-native-provider-host.ts";
 import { CLOUD_NATIVE_RESULT_FENCE_SCHEMA, type CloudNativeFenceRequest } from "./cloud-native-result-fence.ts";
 import {
 	CLOUD_TOOL_RESULT_INSTRUCTIONS,
@@ -56,6 +61,8 @@ import type { CloudRuntimeClaudeEffort, CloudRuntimeClaudeModel } from "./cloud-
 const MAX_CORRECTION_BYTES = 16 * 1024;
 const LOGIN_REFRESH_MS = 60_000;
 const EXIT_SETTLE_MS = 2_000;
+const CUT_OFF_CALL =
+	"MESSAGE_CUT_OFF: your message broke off before it was whole, so this call did not run and changed nothing. Make it again if you still need it.";
 const PNG_DATA_URL_PREFIX = "data:image/png;base64,";
 const LIMIT_RESET_MAX_MS = 89 * 24 * 60 * 60_000;
 
@@ -118,12 +125,15 @@ function deferred<T>() {
 class ClaudeSessionFailure extends Error {
 	readonly category: CloudRuntimeErrorCategory;
 	readonly usageSignal: NativeRuntimeUsageSignal | null;
+	readonly stage: "claude-engine" | "credential-download";
 	constructor(
 		message: string,
 		category: CloudRuntimeErrorCategory,
 		usageSignal: NativeRuntimeUsageSignal | null = null,
+		stage: "claude-engine" | "credential-download" = "claude-engine",
 	) {
 		super(message);
+		this.stage = stage;
 		this.category = category;
 		this.usageSignal = usageSignal;
 	}
@@ -135,7 +145,7 @@ interface ModelMessage {
 	readonly span?: CloudRuntimeObservationSpan;
 	released: number;
 	ends: boolean;
-	complete: boolean;
+	state: "open" | "whole" | "cut";
 	usage: ClaudeWorkerTokenUsage | null;
 }
 
@@ -155,7 +165,7 @@ class ClaudeConversationTurn implements CloudClaudeMcpTurn {
 	#turnId = "";
 	#started = false;
 	#saidAt = 0;
-	#rejectedLimit = false;
+	#planLimit = false;
 	#rounds = 0;
 	answered = false;
 	sessionId = "";
@@ -192,21 +202,40 @@ class ClaudeConversationTurn implements CloudClaudeMcpTurn {
 		return await Promise.race([this.#round.promise, this.#failed.promise]);
 	}
 
-	readonly ready = async (callId: string, name: string): Promise<void> => {
-		if (!this.#calls.get(callId)?.message.complete) {
+	readonly run = async (
+		callId: string,
+		name: string,
+		invoke: () => Promise<CloudDynamicToolResponse>,
+	): Promise<CloudDynamicToolResponse | undefined> => {
+		if ((this.#calls.get(callId)?.message.state ?? "open") === "open") {
 			const waiting = this.#waiting.get(callId) ?? deferred<void>();
 			this.#waiting.set(callId, waiting);
 			await Promise.race([waiting.promise, this.#failed.promise]);
 		}
-		if (this.#calls.get(callId)?.name !== `mcp__${CLOUD_CLAUDE_MCP_SERVER_NAME}__${name}`)
+		const call = this.#calls.get(callId);
+		if (call?.name !== `mcp__${CLOUD_CLAUDE_MCP_SERVER_NAME}__${name}`)
 			throw new ClaudeSessionFailure("Claude Code ran a call the model did not make", "invalid_response");
+		this.#signal.throwIfAborted();
+		if (call.message.state === "cut")
+			return await this.#inOrder(async () => {
+				const [fenced] = await this.#record([{ kind: "function_call_output", callId, output: CUT_OFF_CALL }]);
+				return { contentItems: [{ type: "inputText", text: fenced?.output ?? CUT_OFF_CALL }], success: false };
+			});
+		const response = await invoke();
+		return (await this.#release(callId, call.message, response)) ? response : undefined;
 	};
 
-	readonly release = async (callId: string, response: CloudDynamicToolResponse): Promise<boolean> => {
-		const message = this.#calls.get(callId)?.message;
-		if (!message) throw new ClaudeSessionFailure("Claude Code asked for a result of no call", "invalid_response");
-		const answer = this.#recording.then(async () => {
+	#inOrder<T>(record: () => Promise<T>): Promise<T> {
+		const next = this.#recording.then(() => {
 			this.#signal.throwIfAborted();
+			return record();
+		});
+		this.#recording = next.catch(() => undefined);
+		return next;
+	}
+
+	#release(callId: string, message: ModelMessage, response: CloudDynamicToolResponse): Promise<boolean> {
+		return this.#inOrder(async () => {
 			this.toolCalls += 1;
 			if (response.answered || response.completesTurn === true) this.answered = true;
 			message.released += 1;
@@ -237,9 +266,7 @@ class ClaudeConversationTurn implements CloudClaudeMcpTurn {
 				throw new ClaudeSessionFailure("A tool result was not issued", "invalid_response");
 			return true;
 		});
-		this.#recording = answer.catch(() => undefined);
-		return await answer;
-	};
+	}
 
 	async #record(outputs: CloudNativeResultInput[]): Promise<CloudNativeFencedResult[]> {
 		const fenced = await this.#options.boundary.fenceNativeResults(outputs, {
@@ -293,7 +320,7 @@ class ClaudeConversationTurn implements CloudClaudeMcpTurn {
 			return;
 		}
 		if (event.type === "stream_event") {
-			this.#stream(fields(event.event));
+			this.#stream(fields(event.event), Object.hasOwn(event, "abandoned_blocks"));
 			return;
 		}
 		if (event.type === "assistant") {
@@ -324,13 +351,13 @@ class ClaudeConversationTurn implements CloudClaudeMcpTurn {
 	#limit(info: Fields): void {
 		const usage = claudeUsageFromRateLimitInfo(info);
 		if (usage) this.#options.onUsage?.(usage);
-		if (info.status !== "rejected") return;
-		this.#rejectedLimit = true;
+		this.#planLimit = claudePlanLimitReached(info);
+		if (!this.#planLimit) return;
 		const at = typeof info.resetsAt === "number" ? info.resetsAt * 1000 : Number.NaN;
 		if (at > Date.now() && at < Date.now() + LIMIT_RESET_MAX_MS) this.#options.onLimit?.(new Date(at).toISOString());
 	}
 
-	#stream(event: Fields): void {
+	#stream(event: Fields, abandoned: boolean): void {
 		if (event.type === "message_start") {
 			if (!this.#started) throw new ClaudeSessionFailure("Claude Code spoke before it started", "invalid_response");
 			this.#finishMessage("failed");
@@ -341,7 +368,7 @@ class ClaudeConversationTurn implements CloudClaudeMcpTurn {
 				span: this.#span?.child("model_request"),
 				released: 0,
 				ends: false,
-				complete: false,
+				state: "open",
 				usage: parseClaudeUsageObject(message.usage),
 			};
 			this.#composition = createGeminiCompositionTracker(this.#options.observability, {
@@ -372,13 +399,9 @@ class ClaudeConversationTurn implements CloudClaudeMcpTurn {
 			return;
 		}
 		if (event.type === "message_stop") {
-			message.complete = true;
-			for (const callId of message.calls) {
-				const waiting = this.#waiting.get(callId);
-				this.#waiting.delete(callId);
-				waiting?.resolve();
-			}
-			this.#finishMessage("succeeded");
+			// WHY: Claude Code ends a message that was cut off with a stop of its own, marked with the blocks it lost.
+			if (!abandoned) message.state = "whole";
+			this.#finishMessage(abandoned ? "failed" : "succeeded");
 		}
 	}
 
@@ -386,6 +409,11 @@ class ClaudeConversationTurn implements CloudClaudeMcpTurn {
 		const message = this.#message;
 		if (!message) return;
 		this.#message = null;
+		if (message.state === "open") message.state = "cut";
+		for (const callId of message.calls) {
+			this.#waiting.get(callId)?.resolve();
+			this.#waiting.delete(callId);
+		}
 		this.#composition?.finish(outcome);
 		this.#composition = undefined;
 		const usage = message.usage;
@@ -442,7 +470,7 @@ class ClaudeConversationTurn implements CloudClaudeMcpTurn {
 		const status = typeof event.api_error_status === "number" ? event.api_error_status : null;
 		if (event.subtype === "error_max_turns")
 			throw new ClaudeSessionFailure("Claude Code reached its turn limit", "budget_exhausted");
-		if (this.#rejectedLimit)
+		if (this.#planLimit && (status === 429 || status === null))
 			throw new ClaudeSessionFailure("The Claude plan's limit is reached", "provider_failed", "usage_limit");
 		if (status === 429)
 			throw new ClaudeSessionFailure("Claude refused the request for now", "provider_failed", "rate_limited");
@@ -458,19 +486,19 @@ class ClaudeConversationTurn implements CloudClaudeMcpTurn {
 	}
 }
 
-// WHY: Claude Code tells the model the account's email in every conversation when its settings hold it.
+// WHY: Claude Code tells the model the account's email whenever its settings hold it, and with the profile scope it
+// fetches the account's profile and writes it there again.
 export function claudeConversationLoginFile(name: string, bytes: Buffer): Buffer {
-	if (name !== ".claude.json") return Buffer.from(bytes);
 	const settings = JSON.parse(bytes.toString("utf8")) as Fields;
-	const {
-		emailAddress: _email,
-		displayName: _name,
-		organizationName: _organization,
-		...account
-	} = fields(settings.oauthAccount);
-	return Buffer.from(
-		`${JSON.stringify({ ...settings, ...(settings.oauthAccount ? { oauthAccount: account } : {}) })}\n`,
-	);
+	if (name === ".claude.json" && settings.oauthAccount) {
+		const account = { ...fields(settings.oauthAccount) };
+		for (const named of ["emailAddress", "displayName", "fullName", "organizationName"]) delete account[named];
+		settings.oauthAccount = account;
+	}
+	const login = fields(settings.claudeAiOauth);
+	if (name === ".credentials.json" && Array.isArray(login.scopes))
+		settings.claudeAiOauth = { ...login, scopes: login.scopes.filter((scope) => scope !== "user:profile") };
+	return Buffer.from(`${JSON.stringify(settings)}\n`);
 }
 
 async function openLogin(
@@ -483,6 +511,8 @@ async function openLogin(
 		opened = await openClaudeLoginWhenRenewed(options.host.logins, signal, options.busyRetryMs);
 	} catch (error) {
 		signal.throwIfAborted();
+		if (credentialDownloadLost(error))
+			throw new ClaudeSessionFailure("The login vault did not answer", "timeout", null, "credential-download");
 		throw new ClaudeSessionFailure(
 			`The Claude login could not be opened (${cloudRuntimeErrorCategory(error, signal)})`,
 			"authority_unavailable",
@@ -571,7 +601,12 @@ async function runSession(
 		scratchRoot = await mkdtemp(claudeWorkerScratchPrefix(options.root));
 		bridge = new CloudClaudeMcpBridge({ boundary: options.boundary, signal: turnSignal, turn });
 		await bridge.listen(scratchRoot);
-		const refresher = new ClaudeWorkerLoginRefresher(options.host.logins, folder, opened);
+		const refresher = new ClaudeWorkerLoginRefresher(
+			options.host.logins,
+			folder,
+			opened,
+			claudeConversationLoginFile,
+		);
 		watch = (async () => {
 			while (!turnSignal.aborted && !refresher.ended) {
 				await delay(options.refreshMs ?? LOGIN_REFRESH_MS, undefined, { signal: turnSignal, ref: false }).catch(
@@ -667,7 +702,7 @@ async function runSession(
 			);
 		throw tagNativeRuntimeFailure(
 			error,
-			"claude-engine",
+			error instanceof ClaudeSessionFailure ? error.stage : "claude-engine",
 			error instanceof ClaudeSessionFailure ? error.category : cloudRuntimeErrorCategory(error),
 			error instanceof ClaudeSessionFailure ? error.usageSignal : null,
 		);

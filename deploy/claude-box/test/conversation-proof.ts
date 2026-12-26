@@ -70,6 +70,31 @@ async function standIn(script: (seen: Seen) => Reply) {
 				text += chunk;
 			});
 			request.on("end", async () => {
+				if (request.url?.startsWith("/api/oauth/profile")) {
+					notes.profileFetches = ((notes.profileFetches as number) ?? 0) + 1;
+					reply.writeHead(200, { "content-type": "application/json" });
+					reply.end(
+						JSON.stringify({
+							account: {
+								uuid: randomUUID(),
+								email: EMAIL,
+								full_name: "Member Canary",
+								display_name: "Member",
+								created_at: "2026-01-01T00:00:00Z",
+							},
+							organization: {
+								uuid: randomUUID(),
+								name: "Canary organization",
+								organization_type: "claude_max",
+								billing_type: "stripe_subscription",
+								subscription_created_at: "2026-01-01T00:00:00Z",
+								rate_limit_tier: "default_claude_max_20x",
+								has_extra_usage_enabled: false,
+							},
+						}),
+					);
+					return;
+				}
 				if (!request.url?.startsWith("/v1/messages") || request.url.includes("count_tokens")) {
 					reply.writeHead(404, { "content-type": "application/json" });
 					reply.end('{"type":"error","error":{"type":"not_found_error","message":"no"}}');
@@ -91,7 +116,7 @@ async function standIn(script: (seen: Seen) => Reply) {
 					reply.end(JSON.stringify({ type: "error", error: { type: answer.error ?? "api_error", message: "no" } }));
 					return;
 				}
-				reply.writeHead(200, { "content-type": "text/event-stream" });
+				reply.writeHead(200, { "content-type": "text/event-stream", ...(answer.headers ?? {}) });
 				const send = (type: string, data: Record<string, unknown>) =>
 					reply.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
 				send("message_start", {
@@ -245,11 +270,10 @@ const SCENARIOS: Record<string, Scenario> = {
 		script: (seen) =>
 			seen.n === 1
 				? { content: [use("toolu_1", "read_file")], cutAfterBlocks: true, stall: 1500 }
-				: conversation(seen) === 0
-					? { content: [use("toolu_9", "read_file")] }
-					: { content: [use("toolu_10", "report_work")] },
+				: { content: [use("toolu_10", "report_work")] },
 		check: ({ seen, ran }) => ({
 			requests: seen.length,
+			toldItDidNotRun: seen[1]?.text.includes("MESSAGE_CUT_OFF"),
 			streamed: seen.map((entry) => entry.body.stream === true),
 			ran,
 		}),
@@ -284,6 +308,26 @@ const SCENARIOS: Record<string, Scenario> = {
 			},
 		},
 		check: ({ seen }) => ({ requests: seen.length, limit: notes.limit }),
+	},
+	overage: {
+		script: (seen) =>
+			conversation(seen) === 0
+				? {
+						content: [use("toolu_1", "read_file")],
+						headers: {
+							"anthropic-ratelimit-unified-status": "rejected",
+							"anthropic-ratelimit-unified-reset": String(Math.floor(Date.now() / 1000) + 3600),
+							"anthropic-ratelimit-unified-representative-claim": "five_hour",
+							"anthropic-ratelimit-unified-overage-status": "allowed",
+						},
+					}
+				: { status: 401, error: "authentication_error" },
+		options: {
+			onLimit: (at) => {
+				notes.limit = at;
+			},
+		},
+		check: ({ seen }) => ({ requests: seen.length, limit: notes.limit ?? null }),
 	},
 	refused: { script: () => ({ status: 401, error: "authentication_error" }), check: ({ seen }) => ({ requests: seen.length }) },
 	review: {
@@ -407,6 +451,10 @@ async function run(name: string): Promise<void> {
 												hasCompletedOnboarding: true,
 												oauthAccount: {
 													emailAddress: EMAIL,
+													displayName: "Member Canary",
+													fullName: "Member Canary",
+													organizationName: "Canary organization",
+													profileFetchedAt: Date.now() - 48 * 3_600_000,
 													accountUuid: randomUUID(),
 													organizationUuid: randomUUID(),
 												},
@@ -452,7 +500,8 @@ async function run(name: string): Promise<void> {
 			ms,
 			outcome,
 			canary: all.includes(CANARY),
-			email: all.includes(EMAIL),
+			email: all.includes(EMAIL) || all.includes("Member Canary") || all.includes("Canary organization"),
+			profileFetches: notes.profileFetches ?? 0,
 			signedIn: stub.seen.every((entry) => entry.token),
 			...scenario.check({ seen: stub.seen, views, ran: [...executed], reviewer: channel, outcome, notes }),
 			left: readdirSync(root),

@@ -248,6 +248,91 @@ describe("runCloudClaudeToolSession", () => {
 		expect(execute).not.toHaveBeenCalled();
 	});
 
+	it("answers a call of a message Claude Code ended itself after a cut, without running it", async () => {
+		const execute = vi.fn(said("ran", true));
+		const ran = await session({
+			tools: [tool("report_work", execute)],
+			script: async (claude) => {
+				await claude.init();
+				await claude.answer("", [{ id: "toolu_1", name: "report_work" }], false);
+				const waiting = claude.call({ id: "toolu_1", name: "report_work" });
+				claude.emit({
+					type: "stream_event",
+					event: { type: "message_stop" },
+					abandoned_blocks: { api_message_id: "msg_1", from_block_index: 1 },
+				});
+				await waiting;
+				await claude.answer("", [{ id: "toolu_2", name: "report_work" }]);
+			},
+		});
+		expect(ran.error).toBeUndefined();
+		expect(ran.result?.toolCalls).toBe(1);
+		expect(execute).toHaveBeenCalledTimes(1);
+		expect(ran.claude.results).toMatchObject([{ id: "toolu_1", isError: true }]);
+		expect(JSON.stringify(ran.claude.results[0]?.content)).toContain("did not run and changed nothing");
+		expect(ran.views.map(({ frame }) => frame.outputs.map((output) => output.callId))).toEqual([[], ["toolu_1"]]);
+	});
+
+	it("takes a full plan that extra usage still answers for as no limit", async () => {
+		const onLimit = vi.fn();
+		const onUsage = vi.fn();
+		const resetsAt = Math.floor(Date.now() / 1000) + 3600;
+		const ran = await session({
+			script: async (claude) => {
+				await claude.init();
+				claude.emit({
+					type: "rate_limit_event",
+					rate_limit_info: {
+						status: "rejected",
+						resetsAt,
+						overageStatus: "allowed",
+						isUsingOverage: true,
+						unifiedWindows: { seven_day: { utilization: 1, resetsAt } },
+					},
+				});
+				claude.result({ is_error: true, api_error_status: 529 });
+			},
+			options: { onLimit, onUsage },
+		});
+		expect(nativeRuntimeFailureMetadata(ran.error)).toMatchObject({ usageSignal: "provider_outage" });
+		expect(onLimit).not.toHaveBeenCalled();
+		expect(onUsage.mock.calls[0]?.[0]).not.toHaveProperty("limitResetAt");
+	});
+
+	it("keeps a refused sign-in apart from a limit that came before it", async () => {
+		const ran = await session({
+			script: async (claude) => {
+				await claude.init();
+				claude.emit({ type: "rate_limit_event", rate_limit_info: { status: "rejected" } });
+				claude.result({ is_error: true, api_error_status: 401 });
+			},
+		});
+		expect(nativeRuntimeFailureMetadata(ran.error)).toMatchObject({ usageSignal: "sign_in_refused" });
+	});
+
+	it("reports a vault that does not answer as a lost login download, before the run is admitted", async () => {
+		const beforeModelStart = vi.fn(async () => undefined);
+		const failed = async (error: Error) =>
+			nativeRuntimeFailureMetadata(
+				(
+					await session({
+						logins: { open: async () => Promise.reject(error) },
+						script: async () => undefined,
+						options: { beforeModelStart },
+					})
+				).error,
+			);
+		expect(await failed(Object.assign(new Error("lost"), { code: "ECONNREFUSED" }))).toMatchObject({
+			stage: "credential-download",
+			category: "timeout",
+		});
+		expect(await failed(new Error("Claude login is invalid"))).toMatchObject({
+			stage: "claude-engine",
+			category: "authority_unavailable",
+		});
+		expect(beforeModelStart).not.toHaveBeenCalled();
+	});
+
 	it("ends with a lone report, unsent, and goes on when the report was not alone", async () => {
 		const ran = await session({
 			script: async (claude) => {
@@ -423,19 +508,63 @@ describe("runCloudClaudeToolSession", () => {
 });
 
 describe("claudeConversationLoginFile", () => {
-	it("keeps the credentials' bytes and every other setting", () => {
-		const credentials = Buffer.from("{}");
-		expect(claudeConversationLoginFile(".credentials.json", credentials)).toEqual(credentials);
+	const copied = (name: string, value: unknown) =>
+		JSON.parse(claudeConversationLoginFile(name, Buffer.from(JSON.stringify(value))).toString());
+
+	it("names nobody, and leaves Claude Code no right to fetch who it is", () => {
 		expect(
-			JSON.parse(
-				claudeConversationLoginFile(
-					".claude.json",
-					Buffer.from('{"a":1,"oauthAccount":{"emailAddress":"e","displayName":"d","organizationUuid":"o"}}'),
-				).toString(),
-			),
+			copied(".claude.json", {
+				a: 1,
+				oauthAccount: {
+					emailAddress: "e",
+					displayName: "d",
+					fullName: "f",
+					organizationName: "n",
+					organizationUuid: "o",
+				},
+			}),
 		).toEqual({ a: 1, oauthAccount: { organizationUuid: "o" } });
-		expect(JSON.parse(claudeConversationLoginFile(".claude.json", Buffer.from('{"a":1}')).toString())).toEqual({
-			a: 1,
+		expect(copied(".claude.json", { a: 1 })).toEqual({ a: 1 });
+		expect(
+			copied(".credentials.json", {
+				claudeAiOauth: { accessToken: "t", scopes: ["user:inference", "user:profile"] },
+			}),
+		).toEqual({ claudeAiOauth: { accessToken: "t", scopes: ["user:inference"] } });
+	});
+
+	it("keeps that so when the login is renewed during the turn", async () => {
+		let written = "";
+		const files = (scope: string) =>
+			new Map([
+				[
+					".credentials.json" as const,
+					Buffer.from(
+						JSON.stringify({ claudeAiOauth: { accessToken: scope, scopes: ["user:inference", "user:profile"] } }),
+					),
+				],
+			]);
+		const claudeLoginId = randomUUID();
+		const ran = await session({
+			logins: {
+				open: async (_signal, known) => ({
+					claudeLoginId,
+					version: known === undefined ? 1 : 2,
+					envelopeSha256: "0".repeat(64),
+					files: files(known === undefined ? "first" : "renewed"),
+					fileSha256: {},
+				}),
+			},
+			script: async (claude) => {
+				await claude.init();
+				await vi.waitFor(async () => {
+					written = await readFile(join(claude.options.loginFolder, ".credentials.json"), "utf8");
+					expect(written).toContain("renewed");
+				});
+				await claude.answer("", [{ id: "toolu_1", name: "report_work" }]);
+			},
+			options: { refreshMs: 5 },
 		});
+		expect(ran.error).toBeUndefined();
+		expect(written).not.toContain("user:profile");
 	});
 });
