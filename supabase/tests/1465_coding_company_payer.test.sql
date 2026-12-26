@@ -41,6 +41,28 @@ returns public.qorpera_execution_sponsor_versions language sql stable as $$
 	where worker.id = (p_enqueued ->> 'workerId')::uuid
 $$;
 
+create function pg_temp.cpay_hold_client_id(p_user uuid, p_company uuid, p_connection uuid, p_version bigint)
+returns uuid language plpgsql as $$
+declare
+	v_hex text := encode(extensions.digest(convert_to(
+		'qorpera-surface-coding-company:' || p_connection::text || ':' || p_version::text, 'utf8'), 'sha256'), 'hex');
+	v_login uuid;
+	v_held jsonb;
+begin
+	select id into strict v_login from public.qorpera_provider_connections
+	where profile_id = p_company and owner_user_id = p_user and status = 'active';
+	perform pg_temp.as_user(p_user);
+	set local role authenticated;
+	v_held := public.qorpera_create_member_execution_sponsor(
+		p_company,
+		(left(v_hex, 8) || '-' || substr(v_hex, 9, 4) || '-4' || substr(v_hex, 14, 3)
+			|| '-8' || substr(v_hex, 18, 3) || '-' || substr(v_hex, 21, 12))::uuid,
+		v_login, 1, false
+	);
+	reset role;
+	return (v_held ->> 'binding_id')::uuid;
+end $$;
+
 do $$
 declare
 	v_owner constant uuid := '85600000-0000-4000-8000-000000000001';
@@ -54,6 +76,8 @@ declare
 	v_surface uuid;
 	v_api uuid;
 	v_api_admin uuid;
+	v_held uuid;
+	v_held_next uuid;
 	v_identity uuid;
 	v_login jsonb;
 	v_plan uuid;
@@ -121,16 +145,42 @@ begin
 
 	perform pg_temp.as_user(v_owner);
 	set local role authenticated;
+	perform public.qorpera_set_provider_connection_status(v_company, v_api, 'disabled');
 	v_api_admin := (public.qorpera_register_provider_connection(
 		v_company, '14650000-0000-4000-8000-0000000000a2', null, 'openai', 'api_key', 'codex-cli',
 		'vault://company/openai-2', 'org-1465-2', 'company-api-billing', 'qorpera-provider-consent/v1', null,
 		'{"monthly_microusd":1000000000,"reservation_microusd":1000,"max_calls_per_run":32,"max_input_tokens_per_run":2000000,"max_output_tokens_per_run":500000,"max_concurrent_runs":32}',
 		true
 	) ->> 'connection_id')::uuid;
-	v_admin := public.qorpera_create_execution_sponsor_binding(
-		v_company, '14650000-0000-4000-8000-0000000000b2', 'company_service_account', v_api_admin, 1, true
+	reset role;
+	v_held := pg_temp.cpay_hold_client_id(v_owner, v_company, v_api_admin, 1);
+	perform pg_temp.cpay_assert(
+		public.qorpera_surface_resolve_coding_provider_binding(v_company, v_member, true, 'codex') is null,
+		'a member login held under the payer''s client id never pays for another member'
 	);
-	perform public.qorpera_set_provider_connection_status(v_company, v_api, 'disabled');
+	perform pg_temp.as_user(v_owner);
+	set local role authenticated;
+	perform public.qorpera_register_provider_connection(
+		v_company, '14650000-0000-4000-8000-0000000000a2', null, 'openai', 'api_key', 'codex-cli',
+		'vault://company/openai-2', 'org-1465-2', 'company-api-billing', 'qorpera-provider-consent/v1', null,
+		'{"monthly_microusd":1000000000,"reservation_microusd":1000,"max_calls_per_run":32,"max_input_tokens_per_run":2000000,"max_output_tokens_per_run":500000,"max_concurrent_runs":32}',
+		true
+	);
+	reset role;
+	v_held_next := pg_temp.cpay_hold_client_id(v_owner, v_company, v_api_admin, 2);
+	perform pg_temp.cpay_assert(
+		public.qorpera_surface_resolve_coding_provider_binding(v_company, v_member, true, 'codex') is null
+		and v_held <> v_held_next
+		and (select count(*) = 2 and bool_and(sponsor_kind = 'member_connection')
+			from public.qorpera_execution_sponsor_versions where binding_id in (v_held, v_held_next)),
+		'a member''s binding never becomes a company payer'
+	);
+
+	perform pg_temp.as_user(v_owner);
+	set local role authenticated;
+	v_admin := public.qorpera_create_execution_sponsor_binding(
+		v_company, '14650000-0000-4000-8000-0000000000b2', 'company_service_account', v_api_admin, 2, true
+	);
 	reset role;
 	v_resolved := public.qorpera_surface_resolve_coding_provider_binding(v_company, v_member, true, 'codex');
 	perform pg_temp.cpay_assert(

@@ -30,6 +30,17 @@ $new$	select c.id, v.version, coalesce(v.allow_autonomous, false),
 	into v_conn_id, v_conn_ver, v_allow_auto, v_company_kind$new$,
 $old$		and sponsor.sponsor_kind = 'company_connection'$old$,
 $new$		and sponsor.sponsor_kind <> 'member_connection'$new$,
+$old$		elsif v_binding.status <> 'active' then$old$,
+$new$		elsif v_binding.status <> 'active' or exists (
+			-- WHY: The client id is predictable, so a member can hold it first with their own login.
+			select 1 from public.qorpera_execution_sponsor_versions latest
+			where latest.binding_id = v_binding.id
+				and latest.version = (
+					select max(later.version) from public.qorpera_execution_sponsor_versions later
+					where later.binding_id = v_binding.id
+				)
+				and (latest.sponsor_kind = 'member_connection' or latest.provider_connection_id <> v_conn_id)
+		) then$new$,
 $old$coalesce(v_sponsor.version, 0) + 1, 'company_connection', v_conn_id,$old$,
 $new$coalesce(v_sponsor.version, 0) + 1, v_company_kind, v_conn_id,$new$
 	]
