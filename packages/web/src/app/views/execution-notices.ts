@@ -30,6 +30,7 @@ const waitsForPlan = (routine: WebRoutine, memberId: string) =>
 	routine.status === "paused" &&
 	routine.pauseReason === "needs_model_account" &&
 	routine.runsForUserId === memberId &&
+	!routine.claude &&
 	!routine.triggers.some((trigger) => trigger.kind === "listener");
 type Waiting = MemberNotification & {
 	subject: { schema: "routine-needs-model-account"; routineId: string; title: string };
@@ -63,6 +64,20 @@ function sentence(
 ): string | undefined {
 	const subject = item.subject;
 	switch (subject.schema) {
+		case "claude-routine-waits": {
+			const { title } = subject;
+			if (subject.claude === "sign_in") return t("{title} waits for you to sign in to Claude again.", { title });
+			if (subject.claude === "off") return t("{title} is paused. Claude can't run work here right now.", { title });
+			return subject.automation
+				? t(
+						"{title} is paused because your Claude login is signed out. It goes on by itself once you are signed in to Claude.",
+						{ title },
+					)
+				: t(
+						"{title} is paused because your Claude login is signed out. Once you are signed in to Claude, turn it on again.",
+						{ title },
+					);
+		}
 		case "qorpera.member-notification.routine-payer-changed/v1": {
 			const agent = agentName?.(subject.staffAgentId) ?? t("An agent");
 			const member = (subject.changedByUserId && memberName?.(subject.changedByUserId)) || t("A member");
@@ -155,6 +170,7 @@ export class ExecutionNotices {
 	readonly #agentName: ((staffAgentId: string) => string | undefined) | undefined;
 	readonly #memberName: ((userId: string) => string | undefined) | undefined;
 	readonly #onCountChange: ((count: number) => void) | undefined;
+	readonly #openSubscriptions: (() => void) | undefined;
 	#lastCount = 0;
 	#items: readonly MemberNotification[] = [];
 	#offer: Offer | undefined;
@@ -179,6 +195,7 @@ export class ExecutionNotices {
 		agentName?: (staffAgentId: string) => string | undefined,
 		memberName?: (userId: string) => string | undefined,
 		onCountChange?: (count: number) => void,
+		openSubscriptions?: () => void,
 	) {
 		this.#client = client;
 		this.#restoreFocus = restoreFocus;
@@ -186,6 +203,7 @@ export class ExecutionNotices {
 		this.#agentName = agentName;
 		this.#memberName = memberName;
 		this.#onCountChange = onCountChange;
+		this.#openSubscriptions = openSubscriptions;
 		if (signal.aborted) {
 			this.dispose();
 			return;
@@ -424,6 +442,11 @@ export class ExecutionNotices {
 			});
 			dismiss.dataset.action = "dismiss-notification";
 			if (this.#acking) dismiss.setAttribute("aria-disabled", "true");
+			const signIn =
+				this.#openSubscriptions && item?.subject.schema === "claude-routine-waits" && item.subject.claude !== "off"
+					? button(t("Settings"), () => this.#openSubscriptions?.(), { small: true })
+					: null;
+			if (signIn) signIn.dataset.action = "open-subscriptions";
 			this.el.replaceChildren(
 				h(
 					"div",
@@ -451,6 +474,7 @@ export class ExecutionNotices {
 								t("Open the invoice"),
 							)
 						: null,
+					signIn,
 					dismiss,
 				),
 			);

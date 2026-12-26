@@ -593,7 +593,7 @@ export class DefaultModelsView {
 							null,
 							convModels.some((id) => modelProvider(id) === "anthropic")
 								? t(
-										"Default for background workers, coding sessions, Studio, and Ops. With a Claude model, the Interface sessions you start run on your Claude login. Routines keep using your ChatGPT login.",
+										"Default for background workers, coding sessions, Studio, and Ops. With a Claude model, the Interface sessions you start run on your Claude login. Each routine shows the login it runs on.",
 									)
 								: t(
 										"Default for background workers, coding sessions, Studio, and Ops. Routines keep using your ChatGPT login.",

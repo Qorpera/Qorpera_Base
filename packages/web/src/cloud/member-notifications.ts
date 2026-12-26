@@ -3,7 +3,15 @@ import { isRecord, POSTGRES_UUID_ANY_CASE_PATTERN } from "@qorpera/contracts";
 import { type Cloud, CloudRpcError } from "./client.ts";
 import { parseScopedCloudOrigin, postScopedCloudRpc } from "./scoped-rpc.ts";
 
+const CLAUDE_STOPS = ["sign_in", "ended", "off"] as const;
+
 export type MemberNotificationSubject =
+	| {
+			schema: "claude-routine-waits";
+			claude: (typeof CLAUDE_STOPS)[number];
+			title: string;
+			automation: boolean;
+	  }
 	| {
 			schema: "qorpera.member-notification.provider-usage-limit/v1";
 			provider: string;
@@ -99,6 +107,8 @@ const RETIRED = new Map([
 const UNSHOWN = new Set(["routine_suspended"]);
 
 const invalid = () => new Error("Company notices returned an invalid response.");
+class UnknownNoticeError extends Error {}
+const unknown = () => new UnknownNoticeError("Company notices returned an invalid response.");
 const invalidFlag = (): never => {
 	throw invalid();
 };
@@ -169,7 +179,17 @@ function notification(value: unknown, profileId: string): MemberNotification {
 	if (v.schema !== "qorpera.member-notification/v1" || v.profile_id !== profileId) throw invalid();
 	let subject: MemberNotificationSubject;
 	const kind = v.kind;
-	if (kind === "provider_usage_limit" && s.schema === "qorpera.member-notification.provider-usage-limit/v1") {
+	if (kind === "routine_needs_model_account" && s.schema === undefined && (s.claude ?? null) !== null) {
+		const claude = CLAUDE_STOPS.find((item) => item === s.claude);
+		if (!claude) throw unknown();
+		if (typeof s.title !== "string" || s.title.length > 200) throw invalid();
+		subject = {
+			schema: "claude-routine-waits",
+			claude,
+			title: s.title,
+			automation: typeof s.automationId === "string",
+		};
+	} else if (kind === "provider_usage_limit" && s.schema === "qorpera.member-notification.provider-usage-limit/v1") {
 		if (typeof s.provider !== "string" || !/^[a-z][a-z0-9_-]{0,63}$/.test(s.provider)) throw invalid();
 		subject = {
 			schema: s.schema,
@@ -266,15 +286,24 @@ function notification(value: unknown, profileId: string): MemberNotification {
 			runId: noticeUuid(s.runId),
 			sessionId: s.sessionId === null ? null : noticeUuid(s.sessionId),
 		};
-	} else throw invalid();
+	} else throw unknown();
 	return {
 		notificationId: noticeUuid(v.notification_id),
 		profileId,
-		kind,
+		kind: kind as MemberNotification["kind"],
 		subject,
 		createdAt: date(v.created_at),
 		acknowledgedAt: v.acknowledged_at === null ? null : date(v.acknowledged_at),
 	};
+}
+
+function knownNotification(value: unknown, profileId: string): MemberNotification[] {
+	try {
+		return [notification(value, profileId)];
+	} catch (error) {
+		if (error instanceof UnknownNoticeError) return [];
+		throw error;
+	}
 }
 
 export function createWebMemberNotifications(
@@ -331,7 +360,7 @@ export function createWebMemberNotifications(
 			if (!Array.isArray(value) || value.length > 50) throw invalid();
 			const notifications = value
 				.filter((v: unknown) => !retired(v, profileId))
-				.map((v: unknown) => notification(v, profileId));
+				.flatMap((v: unknown) => knownNotification(v, profileId));
 			const ids = new Set(notifications.map((v) => v.notificationId));
 			if (ids.size !== notifications.length) throw invalid();
 			confirm(notifications, signal);

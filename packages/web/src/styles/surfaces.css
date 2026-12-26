@@ -2571,6 +2571,7 @@ button.studio-svg-stage:focus-visible { outline: 2px solid var(--accent); outlin
 }
 .surface-schedule-pill:hover { background: var(--rail-hover); color: var(--text); }
 .surface-schedule-select { width: 100%; height: 38px; padding: 0 10px; }
+.surface-schedule-login p { margin: 0; color: var(--text-muted); font-size: 12.5px; }
 
 /* Multiplayer surface presence in the header pill and teammate attribution in session chat. */
 .surface-pill-presence {
