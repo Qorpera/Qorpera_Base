@@ -3967,6 +3967,27 @@ describe("Gemini 4 Neon conversation runs", () => {
 		await expect(readFile(without.evidence, "utf8")).rejects.toThrow();
 	});
 
+	const CLAUDE_TURN_CLOSED =
+		"This session runs on a Claude login, and Qorpera cannot run it on Claude here right now. Nothing was changed. Reply here to try again later.";
+	const olderInterfaceWake = (wake: object, companyId: string, sessionId: string, leaseToken: string) => ({
+		...wake,
+		source: {
+			kind: "surface-session",
+			id: sessionId,
+			occurrenceKey: `surface-session:${sessionId}:${leaseToken}`,
+		},
+		payload: {
+			schema: "qorpera.surface-session-wake/v1",
+			surfaceSessionId: sessionId,
+			surfaceId: randomUUID(),
+			profileId: companyId,
+			surfaceSlug: "identity",
+			sourceKind: "folder",
+			originKind: "member",
+			memberInitiated: true,
+			leaseToken,
+		},
+	});
 	const codingWake = (wake: { payload: Record<string, unknown> }, harness: string) => ({
 		...wake,
 		payload: {
@@ -4114,33 +4135,13 @@ describe("Gemini 4 Neon conversation runs", () => {
 		["an Interface session", "compact"],
 	])("refuses %s on a Claude login, also where Claude Code runs", async (kind, mode) => {
 		const f = await claudeFixture(async () => undefined, true, {}, mode);
-		const sessionId = randomUUID();
 		const original = f.pathCall.getMockImplementation()!;
 		f.pathCall.mockImplementation(async (method, args, signal) => {
 			const answer = await original(method, args, signal);
 			if (method !== "qorpera_read_native_wake" || kind === "a light ask") return answer;
 			const wake = answer as { source: Record<string, unknown>; payload: Record<string, unknown> };
 			if (kind.endsWith("coding session")) return codingWake(wake, kind.includes("Codex") ? "codex" : "gemini");
-			const leaseToken = randomUUID();
-			return {
-				...wake,
-				source: {
-					kind: "surface-session",
-					id: sessionId,
-					occurrenceKey: `surface-session:${sessionId}:${leaseToken}`,
-				},
-				payload: {
-					schema: "qorpera.surface-session-wake/v1",
-					surfaceSessionId: sessionId,
-					surfaceId: randomUUID(),
-					profileId: f.context.identity.companyId,
-					surfaceSlug: "identity",
-					sourceKind: "folder",
-					originKind: "member",
-					memberInitiated: true,
-					leaseToken,
-				},
-			};
+			return olderInterfaceWake(wake, f.context.identity.companyId, randomUUID(), randomUUID());
 		});
 		const refused = await f.runtime
 			.execute(f.request, f.identityRoot, new AbortController().signal)
@@ -4151,18 +4152,71 @@ describe("Gemini 4 Neon conversation runs", () => {
 		});
 		expect(f.boxes).toHaveLength(0);
 		await expect(readFile(f.evidence, "utf8")).rejects.toThrow();
-		expect(rpcCalls(f, "qorpera_native_surface_complete_turn").map(([, args]) => args)).toEqual(
-			kind === "an Interface session"
-				? [
-						expect.objectContaining({
-							p_session_id: sessionId,
-							p_state: "failed",
-							p_reply_text: expect.stringContaining("Reply here to try again later"),
-							p_lease_token: expect.any(String),
-						}),
-					]
-				: [],
-		);
+		expect(rpcCalls(f, "qorpera_native_surface_complete_turn")).toHaveLength(kind === "an Interface session" ? 1 : 0);
+	});
+
+	async function olderInterfaceTurn(complete: () => Promise<unknown>) {
+		const f = await claudeFixture(async () => undefined, true, {}, "compact");
+		const sessionId = randomUUID();
+		const leaseToken = randomUUID();
+		const original = f.pathCall.getMockImplementation()!;
+		f.pathCall.mockImplementation(async (method, args, signal) => {
+			if (method === "qorpera_native_surface_complete_turn") return await complete();
+			const answer = await original(method, args, signal);
+			return method === "qorpera_read_native_wake"
+				? olderInterfaceWake(answer as object, f.context.identity.companyId, sessionId, leaseToken)
+				: answer;
+		});
+		const error = await f.runtime
+			.execute(f.request, f.identityRoot, new AbortController().signal)
+			.catch((caught: unknown) => caught);
+		expect(nativeProviderFailureCode(error)).toBe("NATIVE_CLAUDE_ENGINE:AUTHORITY_UNAVAILABLE");
+		expect(f.boxes).toHaveLength(0);
+		await expect(readFile(f.evidence, "utf8")).rejects.toThrow();
+		expect(rpcCalls(f, "qorpera_native_surface_complete_turn").map(([, args]) => args)).toEqual([
+			{
+				p_profile_id: f.context.identity.companyId,
+				p_session_id: sessionId,
+				p_state: "failed",
+				p_reply_text: CLAUDE_TURN_CLOSED,
+				p_question: null,
+				p_note_paths: null,
+				p_branch_head_sha: null,
+				p_lease_token: leaseToken,
+			},
+		]);
+	}
+
+	it("tells an Interface session once that its older kind of turn cannot run on Claude, then refuses the run", async () => {
+		const logged = vi.spyOn(console, "error").mockImplementation(() => undefined);
+		await olderInterfaceTurn(async () => ({ state: "failed" }));
+		expect(logged.mock.calls.flat().join("\n")).not.toContain("The session was not told");
+	});
+
+	it("refuses that run the same way when the session cannot be told", async () => {
+		const logged = vi.spyOn(console, "error").mockImplementation(() => undefined);
+		await olderInterfaceTurn(async () => {
+			throw new Error("PRIVATE_CONTROL_PLANE_TEXT");
+		});
+		expect(logged.mock.calls).toContainEqual(["The session was not told it cannot run on Claude (unknown)"]);
+	});
+
+	it("never tells a session ChatGPT pays for that it runs on Claude", async () => {
+		const { f } = await runNarrationCase({
+			vaultAnswer: {
+				schema: "qorpera.gemini-key-for-run/v1",
+				state: "refused",
+				reason: "CAP_REACHED",
+				spendMonth: "2026-11",
+				monthSpendMicrodollars: 1_000_000,
+				monthlyCapCents: 100,
+			},
+			ttsFetch: vi.fn<typeof fetch>(),
+		});
+		const completed = rpcCalls(f, "qorpera_native_surface_complete_turn").map(([, args]) => args);
+		expect(completed).toHaveLength(1);
+		expect(completed[0]?.p_state).toBe("ready");
+		expect(completed[0]?.p_reply_text).not.toContain("Claude");
 	});
 
 	const INTERFACES = {
