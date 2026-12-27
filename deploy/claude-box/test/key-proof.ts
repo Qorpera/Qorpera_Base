@@ -1536,6 +1536,7 @@ export const KEY_SCENARIOS: Record<string, (standIn: StandIn) => Promise<void>> 
 				git: [...new Set(ran.commands.filter((command) => command.startsWith("exec git ")))],
 				commands: ran.commands.filter((command) => !command.startsWith("exec git ")).map((command) => command.slice(0, 120)),
 				reviewed: ran.reviewed,
+				snapshotMissed: ran.commands.some((command) => command.startsWith("SNAPSHOT_FILE=")),
 				result: ran.events.find((event) => event.type === "result")?.result,
 				stderr: ran.stderr.slice(-300),
 			});

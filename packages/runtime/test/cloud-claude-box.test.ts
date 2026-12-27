@@ -35,6 +35,7 @@ import {
 	claudeReviewerInvocation,
 	claudeWarmReviewerArguments,
 	claudeWarmReviewerInvocation,
+	rememberedOnceItWorks,
 	startClaudeCodeBox,
 	WarmClaudeReviewer,
 	WarmClaudeReviewerPool,
@@ -1048,6 +1049,37 @@ it("finds the programs that lie among the libraries, and no library", async () =
 		]);
 	} finally {
 		await rm(folder, { recursive: true, force: true });
+	}
+});
+
+it("takes a folder that is not there as empty, and never one it cannot read", async () => {
+	const folder = await mkdtemp(join(tmpdir(), "qorpera-libraries-"));
+	try {
+		expect(await claudeBoxLibraryPrograms([join(folder, "none")])).toEqual([]);
+		await writeFile(join(folder, "file"), "");
+		await expect(claudeBoxLibraryPrograms([folder, join(folder, "file")])).rejects.toMatchObject({ code: "ENOTDIR" });
+	} finally {
+		await rm(folder, { recursive: true, force: true });
+	}
+});
+
+it("remembers a scan that worked, asks again after one that failed, and leaves no rejection unheard", async () => {
+	const unheard = vi.fn();
+	process.on("unhandledRejection", unheard);
+	try {
+		const find = vi
+			.fn<() => Promise<string[]>>()
+			.mockRejectedValueOnce(new Error("unreadable"))
+			.mockResolvedValue(["/usr/lib/x"]);
+		const programs = rememberedOnceItWorks(find);
+		void programs();
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		expect(unheard).not.toHaveBeenCalled();
+		expect(await programs()).toEqual(["/usr/lib/x"]);
+		expect(await programs()).toEqual(["/usr/lib/x"]);
+		expect(find).toHaveBeenCalledTimes(2);
+	} finally {
+		process.off("unhandledRejection", unheard);
 	}
 });
 
