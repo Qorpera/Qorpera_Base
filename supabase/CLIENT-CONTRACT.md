@@ -1255,7 +1255,8 @@ Off until a release declares `claudeKeys` beside `claudeEngine`. A key is a Clau
   owner put away does not come back for the same trouble. `refused` is left out while a routine or an automation says it.
   A `routine_needs_model_account` notice about work on a key carries `kind: 'api_key'`.
 - A run that ended so that its work could wait for the key has no failure of its own: the worker or coding session stays
-  active and starts again when the key can work (coding shows the step "Waiting for the Claude API key").
+  active and starts again when the key can work (coding shows the step "Waiting for the Claude API key"). An Interface
+  session waits the same way and does not time out meanwhile.
 
 ### The company folder for members (20260928469250_folder_core_member_reads)
 

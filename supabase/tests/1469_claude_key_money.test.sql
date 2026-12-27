@@ -609,4 +609,183 @@ begin
 		'14: a fault in a key''s notice does not stop the pass');
 end $$;
 rollback to savepoint kmo_dead;
+create function pg_temp.kmo_held(p_run jsonb, p_login uuid, p_cents bigint) returns void language plpgsql as $$
+declare v jsonb;
+begin
+	perform pg_temp.key_spent(p_login, p_cents * 10000);
+	v := pg_temp.kmo_report(p_run - array['worker', 'surfaceLease'], p_login, extensions.gen_random_uuid(), '[]', '{"part":"work"}');
+	perform pg_temp.base_assert(v ->> 'reason' = 'cap', 'the key is held: ' || v::text);
+end $$;
+create function pg_temp.kmo_later(p_hours integer) returns void language plpgsql as $$
+declare v_at timestamptz := clock_timestamp();
+begin
+	perform pg_temp.base_claims('service_role');
+	while v_at < clock_timestamp() + make_interval(hours => p_hours) loop
+		v_at := v_at + interval '25 minutes';
+		perform public.qorpera_surface_expire_coding_sessions(v_at, 16);
+		perform public.qorpera_surface_expire_coding_sessions(v_at, 16);
+	end loop;
+end $$;
+create function pg_temp.kmo_requeue(p_run jsonb) returns text language sql as $$
+	select pg_temp.cis_service(format('select public.qorpera_requeue_claude_key_work(%L)', p_run - array['worker', 'surfaceLease'])) ->> 'state'
+$$;
+create function pg_temp.kmo_claims() returns uuid language plpgsql as $$
+begin
+	perform pg_temp.base_claims('service_role');
+	return (public.qorpera_claim_coding_session('exec-1461', 60) ->> 'workerId')::uuid;
+end $$;
+select pg_temp.cwf_end(pg_temp.cis('one')::jsonb) \g /dev/null
+select pg_temp.cis_default(pg_temp.clp_owner(), 'gpt-6.2-sol', 'claude-opus-5-5', 'high') \g /dev/null
+select pg_temp.cis_keep('okey', pg_temp.key_save(pg_temp.clp_owner(), 1000, true)::text) \g /dev/null
+select pg_temp.cis_keep('gpt', pg_temp.cis_post(pg_temp.clp_owner(), pg_temp.cwf_alice(), 'Build it')::text) \g /dev/null
+savepoint kmo_beside;
+
+do $$
+declare v_owner uuid := pg_temp.clp_owner(); v_key uuid := pg_temp.cis('okey')::uuid; v_gpt jsonb := pg_temp.cis('gpt')::jsonb; v jsonb; v_turn jsonb;
+	v_worker uuid; v_session uuid; v_way text; v_text text; v_ss public.qorpera_surface_sessions;
+begin
+	foreach v_way in array array['held during the turn', 'held before it'] loop
+		begin
+			if v_way = 'held before it' then perform pg_temp.key_spent(v_key, 10000000); end if;
+			v := pg_temp.key_agent_session(v_gpt, 'Cart');
+			v_worker := (v ->> 'worker')::uuid; v_session := (v ->> 'session')::uuid;
+			perform pg_temp.base_assert(v ->> 'login' = v_key::text and pg_temp.cis_binding(v_session) is null and (pg_temp.c4_worker(v_worker)).todo_id is null,
+				'16: Interface work ChatGPT pays for, on the key: ' || v::text);
+			if v_way = 'held during the turn' then
+				v_turn := pg_temp.cwf_coding_turn(v_worker);
+				perform pg_temp.base_assert(v_turn ->> 'provider' = 'openai' and pg_temp.kmo_open(v_turn) ->> 'claudeLoginId' = v_key::text, '16: at work');
+				perform pg_temp.kmo_held(v_turn, v_key, 1000);
+				v_text := pg_temp.kmo_requeue(v_turn);
+				perform pg_temp.base_assert(v_text = 'waits', '16: back in its queue: ' || v_text);
+				perform pg_temp.c4_end_job((v_turn ->> 'runId')::uuid, 'completed');
+			end if;
+			perform pg_temp.base_assert(pg_temp.kmo_claims() is null, '16: where it waits');
+			perform pg_temp.kmo_later(3);
+			v_ss := pg_temp.cis_session(v_session);
+			perform pg_temp.base_assert(v_ss.state = 'running' and v_ss.retry_count = 0 and v_ss.worker_id = v_worker and (pg_temp.c4_worker(v_worker)).state = 'active'
+				and not exists (select 1 from public.qorpera_surface_session_messages where session_id = v_session and body like '%lease expired%'),
+				'16: for hours, ' || v_way || ': ' || to_jsonb(v_ss)::text);
+			perform pg_temp.kmo_cap(v_owner, v_key, 5000);
+			v_turn := pg_temp.cwf_coding_turn(v_worker);
+			perform pg_temp.base_assert(pg_temp.kmo_open(v_turn) ->> 'claudeLoginId' = v_key::text and (pg_temp.cis_session(v_session)).wake_id
+				= (pg_temp.cwf_run(v_turn)).source_id, '16: let go, it works on');
+			perform pg_temp.cis_done(v_turn || jsonb_build_object('worker', v_worker), 'a');
+			perform pg_temp.base_assert((pg_temp.c4_worker(v_worker)).state = 'succeeded' and (pg_temp.cis_session(v_session)).state not in ('failed', 'running'),
+				'16: and finishes, ' || v_way || ': ' || (pg_temp.cis_session(v_session)).state);
+			raise exception 'kmo-undo';
+		exception when raise_exception then if sqlerrm <> 'kmo-undo' then raise; end if;
+		end;
+	end loop;
+	v := pg_temp.key_agent_session(v_gpt, 'Cart');
+	perform pg_temp.kmo_later(3);
+	perform pg_temp.base_assert((pg_temp.cis_session((v ->> 'session')::uuid)).retry_count > 0, '16: one no key holds still times out, as before');
+end $$;
+rollback to savepoint kmo_beside;
+
+do $$
+declare v_owner uuid := pg_temp.clp_owner(); v_key uuid := pg_temp.cis('okey')::uuid; v_gpt jsonb := pg_temp.cis('gpt')::jsonb; v_new uuid; v_turn jsonb;
+	v_coding uuid; v_home uuid; v_text text; v_kind text; v_worker uuid; v_run uuid; v_way text;
+begin
+	v_coding := (pg_temp.key_helper(v_gpt, 'coding-on-key', 'coding', 'claude-code') ->> 'id')::uuid;
+	v_home := (pg_temp.key_helper(v_gpt, 'helper-on-key', 'in-house', 'claude-code') ->> 'id')::uuid;
+	v_turn := pg_temp.cwf_coding_turn(v_coding);
+	perform pg_temp.kmo_open(v_turn);
+	perform pg_temp.cis_keep('turn', v_turn::text);
+	begin
+		perform pg_temp.kmo_held(v_turn, v_key, 1000);
+		perform pg_temp.cis_member(v_owner, format('select public.qorpera_sign_out_claude_login(%L, p_none => true)', v_key));
+		perform pg_temp.base_assert(pg_temp.kmo_report(v_turn, v_key, extensions.gen_random_uuid()) ->> 'reason' = 'removed', '17: a key removed while held');
+		v_text := pg_temp.kmo_requeue(v_turn);
+		perform pg_temp.base_assert(v_text = 'kept', '17: its box waits for nothing: ' || v_text);
+		raise exception 'kmo-undo';
+	exception when raise_exception then if sqlerrm <> 'kmo-undo' then raise; end if;
+	end;
+	begin
+		perform pg_temp.kmo_held(v_turn, v_key, 1000);
+		perform pg_temp.kmo_requeue(v_turn);
+		perform pg_temp.c4_end_job((v_turn ->> 'runId')::uuid, 'completed');
+		perform pg_temp.kmo_later(3);
+		perform pg_temp.base_assert(pg_temp.kmo_claims() is null and pg_temp.kmo_drain() = 0 and (pg_temp.c4_worker(v_coding)).state = 'active'
+			and (pg_temp.c4_worker(v_home)).state = 'active', '17: a coding turn and a helper wait too');
+		perform pg_temp.cis_member(v_owner, format('select public.qorpera_sign_out_claude_login(%L, p_none => true)', v_key));
+		v_worker := pg_temp.kmo_claims();
+		perform pg_temp.base_assert(v_worker = v_coding, '17: until the key is removed, not until its limit ends');
+		perform pg_temp.base_assert(pg_temp.kmo_drain() = 1 and pg_temp.kmo_open(pg_temp.cwf_go(pg_temp.cwf_worker_wake(v_home))) ->> 'reason' = 'SIGNED_OUT',
+			'17: and they hear that it is signed out');
+		raise exception 'kmo-undo';
+	exception when raise_exception then if sqlerrm <> 'kmo-undo' then raise; end if;
+	end;
+
+	foreach v_kind in array array['refused', 'credit'] loop
+		foreach v_way in array array['coding', 'in-house'] loop
+			begin
+				v_worker := case v_way when 'coding' then v_coding else v_home end;
+				if v_way = 'in-house' then
+					perform pg_temp.kmo_drain();
+					v_turn := pg_temp.cwf_go(pg_temp.cwf_worker_wake(v_home));
+					perform pg_temp.kmo_open(v_turn);
+				end if;
+				v_new := pg_temp.key_save(v_owner, 1000, true, true);
+				perform pg_temp.kmo_trouble(v_turn, v_key, v_kind);
+				begin
+					perform pg_temp.kmo_open(v_turn);
+					v_text := pg_temp.kmo_requeue(v_turn);
+					perform pg_temp.base_assert(v_text = 'kept', '18: one that has opened the new key stays on it: ' || v_text);
+					raise exception 'kmo-again';
+				exception when raise_exception then if sqlerrm <> 'kmo-again' then raise; end if;
+				end;
+				v_text := pg_temp.kmo_requeue(v_turn);
+				perform pg_temp.base_assert(v_text = 'waits', '18: work on a replaced key goes back: ' || v_way || ' ' || v_kind || ' ' || v_text);
+				perform pg_temp.c4_end_job((v_turn ->> 'runId')::uuid, 'completed');
+				if v_way = 'coding' then v_turn := pg_temp.cwf_coding_turn(v_coding);
+				else
+					perform pg_temp.base_assert(pg_temp.kmo_drain() = 1, '18: and starts at once');
+					v_turn := pg_temp.cwf_go(pg_temp.cwf_worker_wake(v_home));
+				end if;
+				perform pg_temp.base_assert(pg_temp.kmo_open(v_turn) ->> 'claudeLoginId' = v_new::text, '18: on the new key');
+				v_text := pg_temp.kmo_requeue(v_turn);
+				perform pg_temp.base_assert(v_text = 'kept', '18: where it stays: ' || v_text);
+				raise exception 'kmo-undo';
+			exception when raise_exception then if sqlerrm <> 'kmo-undo' then raise; end if;
+			end;
+			v_turn := pg_temp.cis('turn')::jsonb;
+		end loop;
+	end loop;
+end $$;
+rollback to savepoint kmo_beside;
+
+do $$
+declare v_owner uuid := pg_temp.clp_owner(); v_key uuid := pg_temp.cis('okey')::uuid; v_worker uuid; v_turn jsonb; v_run uuid; v_step text; v_env constant uuid := pg_temp.cwf_environment();
+begin
+	v_worker := (pg_temp.key_helper(pg_temp.cis('gpt')::jsonb, 'coding-on-key', 'coding', 'claude-code') ->> 'id')::uuid;
+	v_turn := pg_temp.cwf_coding_turn(v_worker);
+	v_run := (v_turn ->> 'runId')::uuid;
+	perform pg_temp.kmo_open(v_turn);
+	perform pg_temp.kmo_held(v_turn, v_key, 1000);
+	perform pg_temp.kmo_requeue(v_turn);
+	perform pg_temp.c4_end_job(v_run, 'completed');
+	foreach v_step in array array['waiting', 'cancelled'] loop
+		if v_step = 'cancelled' then
+			perform pg_temp.base_claims('service_role');
+			perform public.qorpera_cancel_worker(pg_temp.c4_worker(v_worker), null, 'todo_cancelled');
+			set local session_replication_role = replica;
+			update public.qorpera_coding_session_turns set settled_at = settled_at - interval '61 minutes' where worker_id = v_worker;
+			update public.qorpera_coding_sessions set attached_machine_id = '14690000-0000-4000-8000-0000000000d1', attachment_token = extensions.gen_random_uuid(),
+				attachment_until = clock_timestamp() + interval '10 minutes', attachment_turn = 1, attached_at = clock_timestamp(),
+				observed_at = clock_timestamp(), busy_at = clock_timestamp() - interval '10 seconds' where worker_id = v_worker;
+			set local session_replication_role = origin;
+			perform pg_temp.base_assert(public.qorpera_ask_busy_coding_sessions(v_env, 8) = 1, '19: the company''s check-in still asks');
+		end if;
+		perform pg_temp.base_assert(not public.qorpera_coding_session_narrow(v_worker) and not public.qorpera_memory_run_machine_narrow(v_env, v_run)
+			and (select count(*) from public.qorpera_coding_turn_runs(v_worker, clock_timestamp())) = 1, '19: the folder''s privacy is read once, ' || v_step);
+	end loop;
+end $$;
+rollback to savepoint kmo_beside;
+
+do $$
+declare v_text text := pg_get_functiondef('public.qorpera_report_claude_key_use(jsonb,jsonb)'::regprocedure);
+begin
+	perform pg_temp.base_assert(position('where id = v_opened for key share' in v_text) between 1 and position('from public.qorpera_claude_keys where login_id = v_login for update' in v_text),
+		'20: a report takes the login before the key, as saving and checking a key do');
+end $$;
 rollback;
