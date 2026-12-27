@@ -1,0 +1,669 @@
+import { createHash, randomUUID } from "node:crypto";
+import { chmod, mkdtemp, realpath, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { TimerOptions } from "node:timers";
+import type * as TimersPromises from "node:timers/promises";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { type LxdCompanyMachineBinding, lxdCompanyMachineName, lxdCompanyMachinePlan } from "../src/company-machine.ts";
+import {
+	type CompanyMachineEntry,
+	type CompanyMachineHostOptions,
+	LxdCompanyMachineHost,
+} from "../src/company-machine-host.ts";
+import {
+	COMPANY_MACHINE_BEFORE_PAUSE,
+	COMPANY_MACHINE_WOKEN,
+	GUEST_CLOCK_SET,
+	GUEST_CLOCK_TOLERANCE_MS,
+	HOST_MEMORY_SPARE_BYTES,
+	PausedMachineMemory,
+	setGuestClock,
+} from "../src/company-machine-pause.ts";
+import type { FolderControl, FolderReads } from "../src/folder-control.ts";
+import type { LxdInstanceRecord, LxdTrackedInstanceAction } from "../src/lxd-client.ts";
+import { testAgentPlug } from "./helpers/coding-machine.ts";
+
+const nas = vi.hoisted(() => ({ controlPath: "" }));
+vi.mock("../src/coding-storage.ts", () => ({
+	createCodingNasStorage: () => ({
+		get controlPath() {
+			return nas.controlPath;
+		},
+		assertControl: async () => {},
+		prepareControl: async () => nas.controlPath,
+		prepare: async () => {},
+		assert: async () => {},
+	}),
+}));
+vi.mock("node:timers/promises", async (importOriginal) => {
+	const timers = await importOriginal<typeof TimersPromises>();
+	return {
+		...timers,
+		setTimeout: (delay?: number, value?: unknown, options?: TimerOptions) =>
+			timers.setTimeout(delay === 500 ? 5 : delay, value, options),
+	};
+});
+
+const roots: string[] = [];
+afterEach(async () => {
+	await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
+});
+
+const GIB = 1024 ** 3;
+const HOUR = 3_600_000;
+const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+const helper = Buffer.from("machine helper bytes");
+const policy = {
+	providerId: "machine-node",
+	providerPolicySha256: "a".repeat(64),
+	project: "machines",
+	imageFingerprint: "b".repeat(64),
+	bootstrapSha256: "c".repeat(64),
+	storagePool: "machines",
+	network: "qagent0",
+};
+
+function machine(n: number, memoryBytes = 8 * GIB): CompanyMachineEntry & { schema: string } {
+	const binding: LxdCompanyMachineBinding = {
+		schema: "qorpera.lxd-company-machine/v2",
+		machineId: id(n),
+		placementId: id(n + 1),
+		companyId: id(3),
+		environmentId: id(4),
+		...policy,
+		cpus: 2,
+		memoryBytes,
+		rootDiskBytes: 40 * GIB,
+	};
+	const plan = lxdCompanyMachinePlan(binding);
+	return {
+		schema: "qorpera.company-machine-state/v2",
+		machineId: binding.machineId,
+		placementId: binding.placementId,
+		retired: false,
+		binding,
+		bindingText: plan.text,
+		instanceSha256: plan.instanceSha256,
+		desiredState: "running",
+		lifetime: "task",
+		reserved: true,
+		asleepSince: null,
+		removing: false,
+		released: false,
+		runningAt: null,
+		bootId: null,
+		commands: [],
+		sleepDue: false,
+		stopDue: false,
+		removeDue: false,
+		mayPause: true,
+	};
+}
+
+interface Guest {
+	boot: string;
+	behindMs: number;
+}
+
+async function world(
+	machines: (CompanyMachineEntry & { schema: string })[],
+	options: Partial<CompanyMachineHostOptions> & { folder?: FolderControl } = {},
+) {
+	nas.controlPath = await realpath(await mkdtemp(join(tmpdir(), "company-machine-pause-")));
+	await chmod(nas.controlPath, 0o700);
+	roots.push(nas.controlPath);
+	const order: string[] = [];
+	const marks: { placementId: string; boot: string; clockBehindMs: number }[] = [];
+	const instances = new Map<string, LxdInstanceRecord>();
+	const guests = new Map<string, Guest>();
+	const operations = new Map<string, LxdTrackedInstanceAction>();
+	const replies = new Map<string, unknown>();
+	const faults = { unfreeze: false, clock: false, beforePause: false, freeze: false };
+	const slept = { ms: 0 };
+	const label = (name: string) => machines.findIndex((m) => lxdCompanyMachineName(m.placementId) === name);
+	const power = (name: string, status: "Running" | "Stopped" | "Frozen") => {
+		const vm = instances.get(name);
+		if (!vm) throw new Error("no such machine");
+		vm.status = status;
+		vm.statusCode = { Running: 103, Stopped: 102, Frozen: 110 }[status];
+	};
+	const control = {
+		call: vi.fn(async (method: string, args: Record<string, unknown>) => {
+			if (method === "qorpera_list_executor_machines") return structuredClone(machines);
+			const e = machines.find((m) => m.placementId === args.p_placement_id);
+			const said = method.replace(/^qorpera_/, "");
+			if (e && !["authorize_executor_machine", "record_company_machine_error"].includes(said))
+				order.push(`sql:${said}:${machines.indexOf(e)}`);
+			if (method === "qorpera_authorize_executor_machine" && e) {
+				if (args.p_intent === "run" && e.desiredState !== "running")
+					return { state: "refused", reason: "MACHINE_NOT_WANTED_RUNNING" };
+				if (args.p_intent === "stop" && e.desiredState === "running") e.desiredState = "stopped";
+				return {
+					schema: "qorpera.coding-machine-admission/v1",
+					machineId: e.placementId,
+					workerId: null,
+					instanceSha256: e.instanceSha256,
+					intent: args.p_intent,
+					guestUid: null,
+					validForMs: 5000,
+					nodeId: id(5),
+					nodeVersion: 1,
+				};
+			}
+			if (method === "qorpera_mark_company_machine_running" && e) {
+				const boot = args.p_boot_id as string;
+				marks.push({
+					placementId: e.placementId,
+					boot,
+					clockBehindMs: guests.get(lxdCompanyMachineName(e.placementId))?.behindMs ?? Number.NaN,
+				});
+				Object.assign(e, { runningAt: new Date().toISOString(), bootId: boot });
+				return { state: "running" };
+			}
+			if (method === "qorpera_suspend_company_machine" && e) {
+				Object.assign(e, {
+					desiredState: "stopped",
+					reserved: false,
+					runningAt: null,
+					bootId: null,
+					sleepDue: false,
+					stopDue: false,
+					asleepSince: new Date(Date.now() + order.length).toISOString(),
+				});
+				return { state: "suspended" };
+			}
+			if (method === "qorpera_machine_desktop_picture_check")
+				return { schema: "qorpera.machine-desktop-picture/v1", state: "ok" };
+			if (method === "qorpera_release_company_machine" && e) {
+				machines.splice(machines.indexOf(e), 1);
+				return { state: "released" };
+			}
+			return null;
+		}),
+	};
+	const client = {
+		listInstances: vi.fn(async () => [...instances.values()]),
+		getInstance: vi.fn(async (_project: string, name: string) => instances.get(name)),
+		submitInstanceOperation: vi.fn(async (project: string, action: LxdTrackedInstanceAction) => {
+			const name = action.action === "create" ? action.request.name : action.name;
+			order.push(`lxd:${action.action}:${label(name)}`);
+			const operationId = randomUUID();
+			operations.set(operationId, action);
+			return { project, instanceName: name, operationId };
+		}),
+		inspectInstanceOperation: vi.fn(async (at: { instanceName: string; operationId: string }) => {
+			const action = operations.get(at.operationId);
+			operations.delete(at.operationId);
+			const name = at.instanceName;
+			if (action?.action === "create") {
+				const config = { ...action.request.config, "volatile.base_image": policy.imageFingerprint };
+				instances.set(name, {
+					name,
+					type: "virtual-machine",
+					status: "Stopped",
+					statusCode: 102,
+					profiles: [],
+					devices: structuredClone(action.request.devices),
+					expandedDevices: structuredClone(action.request.devices),
+					config,
+					expandedConfig: config,
+				});
+			} else if (action?.action === "start") {
+				power(name, "Running");
+				guests.set(name, { boot: randomUUID(), behindMs: 0 });
+			} else if (action?.action === "stop") {
+				power(name, "Stopped");
+				guests.delete(name);
+			} else if (action?.action === "delete") instances.delete(name);
+			return "succeeded" as const;
+		}),
+		setInstancePower: vi.fn(async (_project: string, name: string, action: string) => {
+			order.push(`power:${action}:${label(name)}`);
+			if (action === "freeze") {
+				if (faults.freeze) throw new Error("LXD_OPERATION_FAILED");
+				power(name, "Frozen");
+			} else if (action === "unfreeze") {
+				if (faults.unfreeze) throw new Error("LXD_OPERATION_FAILED");
+				power(name, "Running");
+				const guest = guests.get(name);
+				if (guest) guest.behindMs += slept.ms;
+			} else {
+				power(name, "Stopped");
+				guests.delete(name);
+			}
+		}),
+		execInstance: vi.fn(async (_project: string, name: string, command: readonly string[]) => {
+			if (command.some((part) => !part || /[\0\r\n]/.test(part) || Buffer.byteLength(part) > 4096))
+				throw new Error("LXD instance command is invalid");
+			const guest = guests.get(name);
+			if (!guest || instances.get(name)?.status !== "Running") throw new Error("LXD instance command failed");
+			if (command[2] === COMPANY_MACHINE_BEFORE_PAUSE) {
+				order.push(`guest:before-pause:${label(name)}`);
+				if (faults.beforePause) throw new Error("LXD instance command failed");
+				return;
+			}
+			if (command[2] === GUEST_CLOCK_SET || command[2] === COMPANY_MACHINE_WOKEN) {
+				order.push(`guest:clock:${label(name)}`);
+				if (faults.clock) throw new Error("LXD instance command failed");
+				guest.behindMs = Date.now() - Number(command[5]);
+				return;
+			}
+			if (command[0] !== "/usr/bin/node") return;
+			const [nonce, action, ...args] = command.slice(2);
+			const machineId = machines[label(name)]?.machineId;
+			const bootId = guest.boot;
+			if (action === "stop-commands") order.push(`guest:stop-commands:${label(name)}`);
+			replies.set(
+				nonce as string,
+				action === "prepare"
+					? { schema: "qorpera.machine-guest/v1", machineId: args[0], bootId, generation: Number(args[1]) }
+					: action === "refresh-lease"
+						? { schema: "qorpera.machine-guest-lease-receipt/v1", machineId, bootId, validForMs: Number(args[0]) }
+						: action === "stop-commands"
+							? {
+									schema: "qorpera.machine-commands-stopped/v1",
+									machineId,
+									bootId,
+									commands: [],
+									containers: false,
+								}
+							: {
+									schema: "qorpera.machine-observation/v2",
+									machineId,
+									bootId,
+									at: 0,
+									cpuUsec: 0,
+									ioBytes: 0,
+									ended: [],
+								},
+			);
+		}),
+		execInstancePipe: vi.fn(async () => ({ exitCode: 0, stdout: Buffer.alloc(0), stderrTail: Buffer.alloc(0) })),
+		execInstanceStream: vi.fn(async () => ({ exitCode: 0, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) })),
+		readInstanceFile: vi.fn(async (_project: string, _name: string, path: string) => {
+			if (path === "/opt/qorpera-machine/cloud-machine-guest.mjs")
+				return { content: helper, uid: 0, gid: 0, mode: 0o444 };
+			const nonce = /\/replies\/([0-9a-f-]{36})\.json$/.exec(path)?.[1];
+			if (!nonce || !replies.has(nonce)) throw new Error("LXD instance file unavailable");
+			return { content: Buffer.from(JSON.stringify(replies.get(nonce))), uid: 0, gid: 0, mode: 0o600 };
+		}),
+		pushInstanceFile: vi.fn(async () => {}),
+	};
+	const make = (more: Partial<CompanyMachineHostOptions> = {}) =>
+		new LxdCompanyMachineHost({
+			passHoldMs: Number.POSITIVE_INFINITY,
+			control,
+			owner: "mx-a",
+			machineIdSha256: "d".repeat(64),
+			policy,
+			client,
+			journalRoot: nas.controlPath,
+			storagePolicy: {
+				schema: "qorpera.coding-nas-policy/v1",
+				mountPoint: "/nas",
+				rootPath: "/nas/coding",
+				source: "10.0.0.2:/coding",
+				serverAddress: "10.0.0.2",
+			},
+			helperSha256: createHash("sha256").update(helper).digest("hex"),
+			agentPlug: testAgentPlug,
+			...options,
+			...more,
+		} as CompanyMachineHostOptions);
+	let host = make();
+	const signal = new AbortController().signal;
+	const status = (n: number) =>
+		instances.get(lxdCompanyMachineName((machines[n] as CompanyMachineEntry).placementId))?.status;
+	const pass = async () => {
+		order.length = 0;
+		return host.pass(signal);
+	};
+	return {
+		machines,
+		order,
+		marks,
+		instances,
+		faults,
+		slept,
+		client,
+		signal,
+		pass,
+		status,
+		get host() {
+			return host;
+		},
+		restart: (more: Partial<CompanyMachineHostOptions> = {}) => {
+			host = make(more);
+		},
+		up: async () => {
+			const outcomes = await host.pass(signal);
+			expect(outcomes.map((outcome) => `${outcome.step}:${outcome.state}`)).toEqual(
+				machines.map(() => "start:done"),
+			);
+		},
+		sleep: async (n: number, asleepForMs = 3 * HOUR) => {
+			slept.ms = asleepForMs;
+			(machines[n] as CompanyMachineEntry).sleepDue = true;
+			return pass();
+		},
+		wake: async (n: number) => {
+			Object.assign(machines[n] as CompanyMachineEntry, {
+				desiredState: "running",
+				reserved: true,
+				asleepSince: null,
+			});
+			return pass();
+		},
+		only: (n: number, ...prefixes: string[]) =>
+			order.filter((step) => step.endsWith(`:${n}`) && prefixes.some((prefix) => step.startsWith(prefix))),
+	};
+}
+
+describe("a sleeping company machine stays paused in memory", () => {
+	it("pauses an idle machine after all a sleep does, and wakes it in the boot it had with the right time", async () => {
+		const w = await world([machine(10)], { pausedMemoryBytes: 16 * GIB });
+		await w.up();
+		const boot = w.marks[0]?.boot;
+		expect(await w.sleep(0)).toEqual([{ placementId: id(11), step: "stop", state: "done" }]);
+		expect(w.order).toEqual([
+			"guest:stop-commands:0",
+			"sql:record_company_machine_stop:0",
+			"guest:before-pause:0",
+			"power:freeze:0",
+			"sql:suspend_company_machine:0",
+		]);
+		expect(w.status(0)).toBe("Frozen");
+		expect(await w.pass()).toEqual([{ placementId: id(11), step: "wait", state: "not-now" }]);
+		expect(w.order).toEqual([]);
+
+		expect(await w.wake(0)).toEqual([{ placementId: id(11), step: "start", state: "done" }]);
+		expect(w.order).toEqual(["power:unfreeze:0", "guest:clock:0", "sql:mark_company_machine_running:0"]);
+		expect(w.marks[1]?.boot).toBe(boot);
+		expect(w.marks[1]?.clockBehindMs).toBeLessThanOrEqual(GUEST_CLOCK_TOLERANCE_MS);
+
+		await w.sleep(0);
+		await w.wake(0);
+		expect(w.marks.map((mark) => mark.boot)).toEqual([boot, boot, boot]);
+		expect(w.client.submitInstanceOperation.mock.calls.map((call) => call[1].action)).toEqual(["create", "start"]);
+	});
+
+	it.each([undefined, 0])("powers off as before with a limit of %s, and asks LXD for no pause", async (limit) => {
+		const w = await world([machine(10)], limit === undefined ? {} : { pausedMemoryBytes: limit });
+		await w.up();
+		await w.sleep(0);
+		expect(w.order).toEqual([
+			"guest:stop-commands:0",
+			"sql:record_company_machine_stop:0",
+			"lxd:stop:0",
+			"sql:suspend_company_machine:0",
+		]);
+		await w.wake(0);
+		expect(w.only(0, "lxd:")).toEqual(["lxd:start:0"]);
+		expect(w.client.setInstancePower).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		["a stop someone asked for", { sleepDue: false, stopDue: true, desiredState: "stopped" }],
+		["a machine SQL does not let pause", { sleepDue: true, mayPause: false }],
+		["a list that does not say so", { sleepDue: true, mayPause: undefined }],
+		[
+			"a retired placement",
+			{ sleepDue: false, stopDue: true, retired: true, desiredState: "deleted", mayPause: false },
+		],
+	])("powers off %s", async (_what, state) => {
+		const w = await world([machine(10)], { pausedMemoryBytes: 16 * GIB });
+		await w.up();
+		Object.assign(w.machines[0] as CompanyMachineEntry, state);
+		await w.pass();
+		expect(w.status(0)).toBe("Stopped");
+		expect(w.client.setInstancePower).not.toHaveBeenCalled();
+	});
+
+	it.each(["beforePause", "freeze"] as const)("powers off when the pause fails (%s)", async (fault) => {
+		const w = await world([machine(10)], { pausedMemoryBytes: 16 * GIB });
+		await w.up();
+		w.faults[fault] = true;
+		expect(await w.sleep(0)).toEqual([{ placementId: id(11), step: "stop", state: "done" }]);
+		expect(w.status(0)).toBe("Stopped");
+		expect(w.order.slice(-2)).toEqual(["lxd:stop:0", "sql:suspend_company_machine:0"]);
+	});
+
+	it.each([
+		["unfreeze", ["power:unfreeze:0", "power:stop:0"]],
+		["clock", ["power:unfreeze:0", "guest:clock:0", "guest:clock:0", "guest:clock:0", "power:stop:0"]],
+	] as const)("stops it hard and boots it when it cannot be un-paused (%s)", async (fault, steps) => {
+		const w = await world([machine(10)], { pausedMemoryBytes: 16 * GIB });
+		await w.up();
+		await w.sleep(0);
+		w.faults[fault] = true;
+		const outcomes = await w.wake(0);
+		expect(outcomes).toContainEqual({ placementId: id(11), step: "start", state: "done" });
+		expect(outcomes.some((outcome) => outcome.code?.startsWith("COMPANY_MACHINE_NOT_UNPAUSED:"))).toBe(true);
+		expect(w.order).toEqual([...steps, "lxd:start:0", "sql:mark_company_machine_running:0"]);
+		expect(w.marks[1]?.boot).not.toBe(w.marks[0]?.boot);
+		expect(w.marks[1]?.clockBehindMs).toBe(0);
+	});
+
+	it("keeps to the limit: the longest asleep is powered off first", async () => {
+		const w = await world([machine(10), machine(20), machine(30)], { pausedMemoryBytes: 16 * GIB });
+		await w.up();
+		await w.sleep(1);
+		await w.sleep(0);
+		expect([0, 1, 2].map(w.status)).toEqual(["Frozen", "Frozen", "Running"]);
+		await w.sleep(2);
+		expect([0, 1, 2].map(w.status)).toEqual(["Frozen", "Stopped", "Frozen"]);
+		expect(w.order.indexOf("lxd:stop:1")).toBeLessThan(w.order.indexOf("power:freeze:2"));
+		await w.wake(1);
+		expect(w.only(1, "lxd:", "power:")).toEqual(["lxd:start:1"]);
+	});
+
+	it("powers off a machine larger than the whole limit, and leaves the paused ones", async () => {
+		const w = await world([machine(10), machine(20, 32 * GIB)], { pausedMemoryBytes: 16 * GIB });
+		await w.up();
+		await w.sleep(0);
+		await w.sleep(1);
+		expect([0, 1].map(w.status)).toEqual(["Frozen", "Stopped"]);
+	});
+
+	it("powers off a paused machine that SQL no longer lets pause, and one that is deleted", async () => {
+		const w = await world([machine(10), machine(20)], { pausedMemoryBytes: 16 * GIB });
+		await w.up();
+		await w.sleep(0);
+		await w.sleep(1);
+		(w.machines[0] as CompanyMachineEntry).mayPause = false;
+		await w.pass();
+		expect([0, 1].map(w.status)).toEqual(["Stopped", "Frozen"]);
+		Object.assign(w.machines[1] as CompanyMachineEntry, {
+			desiredState: "deleted",
+			retired: true,
+			removeDue: true,
+			mayPause: false,
+		});
+		await w.pass();
+		expect(w.only(1, "lxd:", "power:", "sql:")).toEqual([
+			"lxd:stop:1",
+			"lxd:delete:1",
+			"sql:release_company_machine:1",
+		]);
+		expect(w.instances.size).toBe(1);
+	});
+
+	it("finds the paused machines again after the executor restarts, and holds them to the limit it has now", async () => {
+		const w = await world([machine(10), machine(20)], { pausedMemoryBytes: 16 * GIB });
+		await w.up();
+		await w.sleep(1);
+		await w.sleep(0);
+		w.restart();
+		await w.pass();
+		expect([0, 1].map(w.status)).toEqual(["Frozen", "Frozen"]);
+		w.restart({ pausedMemoryBytes: 8 * GIB });
+		await w.pass();
+		expect([0, 1].map(w.status)).toEqual(["Frozen", "Stopped"]);
+		w.restart({ pausedMemoryBytes: 8 * GIB });
+		await w.wake(0);
+		expect(w.only(0, "power:", "guest:", "lxd:")).toEqual(["power:unfreeze:0", "guest:clock:0"]);
+		await w.sleep(0);
+		w.restart({ pausedMemoryBytes: 0 });
+		await w.pass();
+		expect([0, 1].map(w.status)).toEqual(["Stopped", "Stopped"]);
+	});
+
+	it("sets the time of a machine the last executor un-paused and never saw ready", async () => {
+		const w = await world([machine(10)], { pausedMemoryBytes: 16 * GIB });
+		await w.up();
+		await w.sleep(0);
+		await w.client.setInstancePower(policy.project, lxdCompanyMachineName(id(11)), "unfreeze");
+		w.restart();
+		await w.wake(0);
+		expect(w.order).toEqual(["guest:clock:0", "sql:mark_company_machine_running:0"]);
+		expect(w.marks[1]?.clockBehindMs).toBeLessThanOrEqual(GUEST_CLOCK_TOLERANCE_MS);
+	});
+
+	it("powers off a machine that was paused when the executor died before SQL knew", async () => {
+		const w = await world([machine(10)], { pausedMemoryBytes: 16 * GIB });
+		await w.up();
+		await w.client.setInstancePower(policy.project, lxdCompanyMachineName(id(11)), "freeze");
+		Object.assign(w.machines[0] as CompanyMachineEntry, { desiredState: "stopped", stopDue: true });
+		w.restart();
+		expect(await w.pass()).toEqual([{ placementId: id(11), step: "stop", state: "done" }]);
+		expect(w.status(0)).toBe("Stopped");
+	});
+
+	it("boots a paused machine that a node reboot left stopped", async () => {
+		const w = await world([machine(10)], { pausedMemoryBytes: 16 * GIB });
+		await w.up();
+		await w.sleep(0);
+		await w.client.setInstancePower(policy.project, lxdCompanyMachineName(id(11)), "stop");
+		w.restart();
+		await w.wake(0);
+		expect(w.only(0, "power:", "lxd:")).toEqual(["lxd:start:0"]);
+		expect(w.status(0)).toBe("Running");
+	});
+
+	it("gives a paused machine's memory back when the host has too little for a start", async () => {
+		let available = 64 * GIB;
+		const w = await world([machine(10), machine(20)], {
+			pausedMemoryBytes: 32 * GIB,
+			hostMemoryAvailable: async () => available,
+		});
+		await w.up();
+		await w.sleep(0);
+		await w.sleep(1);
+		w.machines.push(machine(30, 8 * GIB));
+		available = HOST_MEMORY_SPARE_BYTES + 8 * GIB - 1;
+		await w.pass();
+		expect([0, 1, 2].map(w.status)).toEqual(["Stopped", "Frozen", "Running"]);
+	});
+
+	it.each([
+		["too little", async () => HOST_MEMORY_SPARE_BYTES - 1],
+		["an unknown amount of", async () => Promise.reject(new Error("MEMORY_SAMPLE_UNAVAILABLE"))],
+	])("pauses nothing while the host has %s free memory", async (_what, hostMemoryAvailable) => {
+		const w = await world([machine(10)], { pausedMemoryBytes: 16 * GIB, hostMemoryAvailable });
+		await w.up();
+		await w.sleep(0);
+		expect(w.status(0)).toBe("Stopped");
+	});
+
+	it.each([
+		["released", "Frozen"],
+		["unproven", "Stopped"],
+		["unanswered", "Stopped"],
+	] as const)("pauses only when the machine's reads of the company folder are %s", async (reads, expected) => {
+		const asked: string[] = [];
+		const answer = { reads: "released" as FolderReads };
+		const folder: FolderControl = {
+			boundary: async (name, final) => {
+				asked.push(`boundary:${final.length}`);
+				return { machine: name, reads: answer.reads, views: [] };
+			},
+			restarted: async () => void asked.push("restarted"),
+			openWindow: async () => {},
+			closeWindow: async (name) => ({ machine: name, reads: answer.reads, views: [] }),
+		};
+		const w = await world([machine(10)], { pausedMemoryBytes: 16 * GIB, folder });
+		await w.up();
+		answer.reads = reads;
+		asked.length = 0;
+		await w.sleep(0);
+		expect(w.status(0)).toBe(expected);
+		expect(asked.at(-1)).toBe("restarted");
+	});
+
+	it("refuses a screen call named for the boot while the machine is paused", async () => {
+		const w = await world([machine(10)], { pausedMemoryBytes: 16 * GIB });
+		await w.up();
+		const boot = w.marks[0]?.boot as string;
+		await w.sleep(0);
+		w.client.execInstancePipe.mockClear();
+		expect(
+			await w.host.clearClipboard({ placementId: id(11), bootId: boot, desktopGeneration: 0 }, w.signal),
+		).toEqual({ refused: "MACHINE_BOOT_CHANGED" });
+		expect(w.client.execInstancePipe).not.toHaveBeenCalled();
+	});
+
+	it("needs a client that can list machines to pause any", async () => {
+		await expect(
+			world([machine(10)], {
+				pausedMemoryBytes: 1,
+				client: { listInstances: undefined } as unknown as CompanyMachineHostOptions["client"],
+			}),
+		).rejects.toThrow("COMPANY_MACHINE_HOST_CONFIGURATION_INVALID");
+	});
+});
+
+describe("the clock of a machine that was paused", () => {
+	const lxd = (execInstance: (command: readonly string[]) => Promise<void>) => ({
+		execInstance: vi.fn(async (_project: string, _name: string, command: readonly string[]) => execInstance(command)),
+	});
+	const signal = new AbortController().signal;
+
+	it("hands the guest the host's time and has it read back", async () => {
+		const client = lxd(async () => {});
+		await setGuestClock(client, "machines", "m", signal, { now: () => 1798371601304 });
+		expect(client.execInstance.mock.calls[0]?.slice(0, 3)).toEqual([
+			"machines",
+			"m",
+			["/bin/sh", "-c", GUEST_CLOCK_SET, "clock", "1798371601.304", "1798371601304"],
+		]);
+	});
+
+	it("counts a set that took longer than the tolerance as failed, and tries again", async () => {
+		const times = [0, GUEST_CLOCK_TOLERANCE_MS + 1, 10_000, 10_001];
+		const client = lxd(async () => {});
+		await setGuestClock(client, "machines", "m", signal, { now: () => times.shift() as number });
+		expect(client.execInstance).toHaveBeenCalledTimes(2);
+	});
+
+	it("gives up after three tries", async () => {
+		const client = lxd(async () => {
+			throw new Error("LXD instance command failed");
+		});
+		await expect(setGuestClock(client, "machines", "m", signal)).rejects.toThrow("MACHINE_CLOCK_UNCONFIRMED");
+		expect(client.execInstance).toHaveBeenCalledTimes(3);
+	});
+});
+
+describe("the memory of paused machines", () => {
+	it("takes a whole number of bytes for its limit", () => {
+		expect(new PausedMachineMemory().limitBytes).toBe(0);
+		for (const limit of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY])
+			expect(() => new PausedMachineMemory(limit)).toThrow("COMPANY_MACHINE_PAUSED_MEMORY_INVALID");
+	});
+
+	it("chooses only as many as needed, the longest asleep first, among those it may", () => {
+		const paused = new PausedMachineMemory(20);
+		paused.add({ placementId: "b", memoryBytes: 8, asleepSince: 2 });
+		paused.add({ placementId: "a", memoryBytes: 8, asleepSince: 1 });
+		const all = new Map([
+			["a", 1],
+			["b", 1],
+		]);
+		expect(paused.longestAsleep({ among: all })).toEqual([]);
+		expect(paused.longestAsleep({ forBytes: 8, among: all })).toEqual(["a"]);
+		expect(paused.longestAsleep({ forBytes: 13, among: all })).toEqual(["a", "b"]);
+		expect(paused.longestAsleep({ shortBytes: 1, among: all })).toEqual(["a"]);
+		expect(paused.longestAsleep({ forBytes: 8, among: new Map([["b", 1]]) })).toEqual(["b"]);
+	});
+});

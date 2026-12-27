@@ -2,6 +2,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { CODING_MACHINE_BASE_CONFIG, type CodingMachineStandbyClaim } from "./coding-machine.ts";
 import { COMPANY_MACHINE_QEMU_CONF, lxdCompanyMachineName } from "./company-machine.ts";
+import { setGuestClock } from "./company-machine-pause.ts";
 import type { LxdClient, LxdCreateInstanceRequest, LxdImageClient, LxdStandbyClient } from "./lxd-client.ts";
 import { MACHINE_STANDBY_SCHEMA, MACHINE_WARM_STANDBY_VM_NAME } from "./runtime-node-inventory.ts";
 
@@ -20,9 +21,8 @@ const WARM_IPV4_CHECK = ["/bin/sh", "-c", "ip -4 -o addr show scope global | gre
 
 export type CompanyMachineStandbyLxdClient = Pick<
 	LxdClient,
-	"getInstance" | "createInstance" | "setInstancePower" | "deleteInstance"
+	"getInstance" | "createInstance" | "setInstancePower" | "deleteInstance" | "execInstance"
 > &
-	Partial<Pick<LxdClient, "execInstance">> &
 	LxdStandbyClient &
 	Partial<LxdImageClient>;
 
@@ -216,6 +216,7 @@ export class CompanyMachineStandbyPool {
 			try {
 				if (live.statusCode === 110) {
 					await this.#lxd.setInstancePower(this.#policy.project, entry.name, "unfreeze", signal);
+					await setGuestClock(this.#lxd, this.#policy.project, entry.name, signal);
 					await this.#lxd.updateInstanceConfig(
 						this.#policy.project,
 						entry.name,
@@ -457,7 +458,6 @@ export class CompanyMachineStandbyPool {
 	}
 
 	async #waitForWarmBoot(name: string, signal: AbortSignal): Promise<void> {
-		if (!this.#lxd.execInstance) return;
 		const deadline = Date.now() + this.#warmBootTimeoutMs;
 		while (Date.now() < deadline) {
 			signal.throwIfAborted();
@@ -473,7 +473,6 @@ export class CompanyMachineStandbyPool {
 	}
 
 	async #waitForIpv4(name: string, signal: AbortSignal): Promise<void> {
-		if (!this.#lxd.execInstance) return;
 		const deadline = Date.now() + this.#warmIpv4TimeoutMs;
 		while (Date.now() < deadline) {
 			signal.throwIfAborted();

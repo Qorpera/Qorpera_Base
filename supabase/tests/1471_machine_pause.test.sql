@@ -1,0 +1,193 @@
+-- @fixture 1276_home_session_keeps_member_machine_awake.test.sql until "select set_config('qorpera_test.k6_first'"
+create function pg_temp.mp_machine() returns public.qorpera_company_machines language sql as $$
+	select * from pg_temp.k6_machine('carol-desktop')
+$$;
+create function pg_temp.mp_placement() returns public.qorpera_company_machine_placements language sql as $$
+	select * from pg_temp.k6_placement('carol-desktop')
+$$;
+create function pg_temp.mp_custody(p_function text, p_more text default '') returns jsonb language plpgsql as $$
+declare v jsonb; p public.qorpera_company_machine_placements := pg_temp.mp_placement();
+begin
+	execute format('select public.%I(%L, %L, %L, %L%s)', p_function, p.id, p.owner,
+		public.qorpera_company_machine_binding_text(p.binding), p.machine_id_sha256, p_more) into v;
+	return v;
+end $$;
+create function pg_temp.mp_listed() returns jsonb language sql as $$
+	select entry from jsonb_array_elements(public.qorpera_list_executor_machines('mx-1276', repeat('6', 64))) entry
+	where entry ->> 'placementId' = (pg_temp.mp_placement()).id::text
+$$;
+create function pg_temp.mp_told(p_containers boolean) returns jsonb language sql as $$
+	select pg_temp.mp_custody('qorpera_record_company_machine_stop',
+		format(', %L, %L, %L', (pg_temp.mp_placement()).boot_id, '[]', p_containers))
+$$;
+create function pg_temp.mp_sleep(p_containers boolean) returns void language plpgsql as $$
+declare v jsonb;
+begin
+	perform pg_temp.k6_quiet('carol-desktop');
+	perform set_config('session_replication_role', 'replica', true);
+	update public.qorpera_company_machines set last_used_at = clock_timestamp() - interval '2 hours' where id = (pg_temp.mp_machine()).id;
+	perform set_config('session_replication_role', 'origin', true);
+	perform pg_temp.base_assert(pg_temp.mp_listed() -> 'sleepDue' = 'true' and pg_temp.mp_listed() -> 'mayPause' = 'true'
+		and pg_temp.mp_listed() -> 'stopDue' = 'false', 'it is due to sleep, and may pause: ' || pg_temp.mp_listed()::text);
+	v := pg_temp.mp_custody('qorpera_authorize_executor_machine', ', ''stop''');
+	perform pg_temp.base_assert(v ->> 'intent' = 'stop', 'the executor may stop it: ' || v::text);
+	v := pg_temp.mp_told(p_containers);
+	perform pg_temp.base_assert(v ->> 'state' = 'recorded', 'what its stop ended is kept: ' || v::text);
+	v := pg_temp.mp_custody('qorpera_suspend_company_machine');
+	perform pg_temp.base_assert(v ->> 'state' = 'suspended', 'it gave its room back: ' || v::text);
+	perform pg_temp.base_assert(pg_temp.mp_listed() -> 'mayPause' = 'true' and pg_temp.mp_listed() -> 'reserved' = 'false'
+		and pg_temp.mp_listed() ->> 'asleepSince' is not null, 'asleep it may stay paused: ' || pg_temp.mp_listed()::text);
+end $$;
+create function pg_temp.mp_wake() returns void language plpgsql as $$
+declare v jsonb;
+begin
+	update public.qorpera_company_machines set desired_state = 'running', desired_by = 'member', wanted_at = clock_timestamp(),
+		last_used_at = clock_timestamp(), updated_at = clock_timestamp() where id = (pg_temp.mp_machine()).id;
+	update public.qorpera_company_machine_placements set stop_authorized_at = null where id = (pg_temp.mp_placement()).id;
+	perform pg_temp.k6_observe();
+	v := pg_temp.mp_custody('qorpera_authorize_executor_machine', ', ''run''');
+	perform pg_temp.base_assert(v ->> 'intent' = 'run', 'the executor gets its room back: ' || v::text);
+	v := pg_temp.k6_running('carol-desktop', '12760000-0000-4000-8000-0000000000b1');
+	perform pg_temp.base_assert(v ->> 'state' = 'running'
+		and (pg_temp.mp_placement()).boot_id = '12760000-0000-4000-8000-0000000000b1' and (pg_temp.mp_placement()).running_at is not null,
+		'it runs again in the boot it had: ' || v::text);
+end $$;
+create function pg_temp.mp_view() returns uuid language sql as $$
+	select (public.qorpera_folder_view_open((pg_temp.mp_machine()).environment_id, '{"kind":"platform"}', 'test_machine',
+		jsonb_build_object('companyMachineId', (pg_temp.mp_machine()).id, 'placementId', (pg_temp.mp_placement()).id,
+			'bootId', (pg_temp.mp_placement()).boot_id)) ->> 'viewId')::uuid
+$$;
+create function pg_temp.mp_valid(p_view uuid) returns boolean language sql as $$
+	select public.qorpera_folder_view_valid(view) from public.qorpera_folder_views view where view.id = p_view
+$$;
+create function pg_temp.mp_boots() returns jsonb language sql as $$
+	select coalesce(jsonb_agg(jsonb_build_object('boot', right(boot.boot_id::text, 2), 'unpaused', boot.unpaused,
+		'restarted', boot.restarted, 'by', boot.asked_by) order by boot.ready_at), '[]')
+	from public.qorpera_company_machine_boots boot where boot.placement_id = (pg_temp.mp_placement()).id
+$$;
+create function pg_temp.mp_containers() returns public.qorpera_company_machine_container_stops language sql as $$
+	select * from public.qorpera_company_machine_container_stops where machine_id = (pg_temp.mp_machine()).id
+$$;
+
+do $$
+begin
+	perform pg_temp.base_assert(pg_temp.mp_listed() -> 'mayPause' = 'true', '1: a task machine may pause');
+	begin
+		update public.qorpera_company_machines set lifetime = 'always-on' where id = (pg_temp.mp_machine()).id;
+		raise exception using errcode = 'P1471', message = (pg_temp.mp_listed() -> 'mayPause')::text;
+	exception when sqlstate 'P1471' then
+		perform pg_temp.base_assert(sqlerrm = 'false', '1: an always-on machine never does');
+	end;
+	begin
+		update public.qorpera_company_machines set desired_state = 'stopped', desired_by = 'member' where id = (pg_temp.mp_machine()).id;
+		raise exception using errcode = 'P1471', message = (pg_temp.mp_listed() -> 'mayPause')::text;
+	exception when sqlstate 'P1471' then
+		perform pg_temp.base_assert(sqlerrm = 'false', '1: one that a member stopped is powered off');
+	end;
+	begin
+		update public.qorpera_company_machines set desired_state = 'stopped', desired_by = 'agent' where id = (pg_temp.mp_machine()).id;
+		raise exception using errcode = 'P1471', message = (pg_temp.mp_listed() -> 'mayPause')::text;
+	exception when sqlstate 'P1471' then
+		perform pg_temp.base_assert(sqlerrm = 'false', '1: one that its agent stopped is powered off');
+	end;
+	begin
+		update public.qorpera_machine_executors set enabled = false where owner = 'mx-1276';
+		raise exception using errcode = 'P1471', message = (pg_temp.mp_listed() -> 'mayPause')::text;
+	exception when sqlstate 'P1471' then
+		perform pg_temp.base_assert(sqlerrm = 'false', '1: nor one on an executor that is switched off');
+	end;
+	begin
+		update public.qorpera_machine_executors set policy = policy || '{"network":"qagent1"}' where owner = 'mx-1276';
+		raise exception using errcode = 'P1471', message = (pg_temp.mp_listed() -> 'mayPause')::text;
+	exception when sqlstate 'P1471' then
+		perform pg_temp.base_assert(sqlerrm = 'false', '1: nor one in a place its executor no longer makes machines');
+	end;
+	begin
+		set local session_replication_role = replica;
+		insert into public.qorpera_company_execution_pauses(profile_id, paused_by_user_id)
+		values ((pg_temp.mp_machine()).profile_id, '92400000-0000-4000-8000-000000000001');
+		raise exception using errcode = 'P1471', message = (pg_temp.mp_listed() -> 'mayPause')::text;
+	exception when sqlstate 'P1471' then
+		perform pg_temp.base_assert(sqlerrm = 'false', '1: nor one of a paused company');
+	end;
+	begin
+		update public.qorpera_company_machine_placements set retired_at = clock_timestamp() where id = (pg_temp.mp_placement()).id;
+		perform pg_temp.base_assert((select not bool_or((entry -> 'mayPause')::boolean)
+			from jsonb_array_elements(public.qorpera_list_executor_machines('mx-1276', repeat('6', 64))) entry),
+			'1: nor a retired placement');
+		raise exception using errcode = 'P1471', message = 'undo';
+	exception when sqlstate 'P1471' then null;
+	end;
+end $$;
+
+do $$
+declare v jsonb; v_view uuid; v_later uuid; v_session uuid := extensions.gen_random_uuid(); v_first uuid; v_ended timestamptz;
+	v_run uuid := (pg_temp.k6_binding() ->> 'runId')::uuid;
+begin
+	set local session_replication_role = replica;
+	update public.qorpera_company_machines set started_conversation_run_id = v_run where id = (pg_temp.mp_machine()).id;
+	set local session_replication_role = origin;
+	v := pg_temp.k6_open('carol-desktop', v_session);
+	perform pg_temp.base_assert(v ->> 'state' = 'authorized', '2: a run has its home open there: ' || v::text);
+	v_view := pg_temp.mp_view();
+	perform pg_temp.base_assert(pg_temp.mp_valid(v_view), '2: and the machine has its company folder');
+	perform pg_temp.base_assert(pg_temp.mp_boots() = '[{"boot":"b1","unpaused":false,"restarted":false,"by":"member"}]',
+		'2: it booted once: ' || pg_temp.mp_boots()::text);
+
+	perform pg_temp.mp_sleep(true);
+	v_first := (pg_temp.mp_containers()).id;
+	v_ended := (pg_temp.mp_containers()).ended_at;
+	perform pg_temp.base_assert(v_first is not null, '2: the containers its sleep stopped are kept to be told');
+	update public.qorpera_company_machine_container_stops set told_run_id = v_run, told_at = clock_timestamp() where id = v_first;
+	perform pg_temp.base_assert(pg_temp.mp_valid(v_view) is false, '2: its folder view ended with the sleep');
+	perform pg_temp.base_assert(exists (select 1 from public.qorpera_company_home_sessions where id = v_session
+		and closed_at is not null and close_reason = 'boot_ended'), '2: and so did the home session');
+
+	perform pg_temp.mp_wake();
+	perform pg_temp.base_assert(pg_temp.mp_boots() = '[{"boot":"b1","unpaused":false,"restarted":false,"by":"member"},
+		{"boot":"b1","unpaused":true,"restarted":false,"by":"member"}]', '3: the wake in the same boot is recorded: ' || pg_temp.mp_boots()::text);
+	perform pg_temp.base_assert((select boot.asked_at = (pg_temp.mp_machine()).wanted_at and boot.ready_at = (pg_temp.mp_placement()).running_at
+		from public.qorpera_company_machine_boots boot where boot.unpaused), '3: with its own ask and its own time');
+	perform pg_temp.k6_running('carol-desktop', '12760000-0000-4000-8000-0000000000b1');
+	perform pg_temp.base_assert(jsonb_array_length(pg_temp.mp_boots()) = 2, '3: marked again while it runs it adds nothing');
+	perform pg_temp.base_assert((select state = 'open' and boot_id = (pg_temp.mp_placement()).boot_id and lease_until > clock_timestamp()
+		from public.qorpera_folder_views where id = v_view) and pg_temp.mp_valid(v_view) is false,
+		'3: a folder view from before the sleep, never closed, does not come back with its boot');
+	v := pg_temp.k6_open('carol-desktop', v_session);
+	perform pg_temp.base_assert(v ->> 'state' = 'refused' and v ->> 'reason' = 'HOME_SESSION_ENDED',
+		'3: nor does a home session: ' || v::text);
+	v := public.qorpera_folder_home_session_window(v_session);
+	perform pg_temp.base_assert(v ->> 'state' = 'refused', '3: whose window the executor is refused: ' || v::text);
+	v_later := pg_temp.mp_view();
+	perform pg_temp.base_assert(v_later <> v_view and pg_temp.mp_valid(v_later)
+		and (select state = 'closed' from public.qorpera_folder_views where id = v_view), '3: the folder starts anew, and the old view is closed');
+	v := pg_temp.k6_open('carol-desktop', extensions.gen_random_uuid());
+	perform pg_temp.base_assert(v ->> 'state' = 'authorized', '3: the run opens a new session: ' || v::text);
+
+	v_ended := v_ended - interval '2 hours';
+	update public.qorpera_company_machine_container_stops set ended_at = v_ended where id = v_first;
+	perform pg_temp.mp_sleep(true);
+	perform pg_temp.base_assert((pg_temp.mp_containers()).id = v_first and (pg_temp.mp_containers()).ended_at > v_ended + interval '1 hour'
+		and (pg_temp.mp_containers()).told_run_id is null, '4: what a second sleep of the boot stopped is told as well');
+	perform pg_temp.mp_wake();
+	update public.qorpera_company_machine_container_stops set told_run_id = v_run, told_at = clock_timestamp() where id = v_first;
+	perform pg_temp.mp_told(true);
+	perform pg_temp.base_assert((pg_temp.mp_containers()).told_run_id is null, '4: a third time');
+	update public.qorpera_company_machine_container_stops set told_run_id = v_run, told_at = clock_timestamp() where id = v_first;
+	perform pg_temp.mp_told(true);
+	perform pg_temp.base_assert((pg_temp.mp_containers()).told_run_id = v_run, '4: a stop that comes twice is told once');
+end $$;
+
+do $$
+declare v_role text;
+begin
+	foreach v_role in array array['anon', 'authenticated', 'service_role', 'qorpera_secret_broker'] loop
+		perform pg_temp.base_assert(not has_function_privilege(v_role, 'public.qorpera_company_machine_may_pause('
+			'public.qorpera_company_machines,public.qorpera_company_machine_placements,public.qorpera_machine_executors)', 'execute')
+			and not has_table_privilege(v_role, 'public.qorpera_company_machine_boots', 'select'), '5: ' || v_role || ' reaches none of it');
+	end loop;
+	perform pg_temp.base_assert(has_function_privilege('service_role', 'public.qorpera_suspend_company_machine(uuid,text,text,text)', 'execute')
+		and has_function_privilege('service_role', 'public.qorpera_list_executor_machines(text,text)', 'execute'),
+		'5: the executor keeps its calls');
+end $$;
+rollback;

@@ -304,6 +304,27 @@ describe("complete host inventory reconciliation", () => {
 			expect(result.entries[0].state).not.toBe("running");
 		},
 	);
+	it("keeps the node ready with a company machine paused in memory, as with one that is powered off", () => {
+		const f = fixture(),
+			i = f.inventory.instances[3],
+			a = f.context.allocations[3];
+		a.providerKind = "machine";
+		a.providerId = "machine-node";
+		for (const config of [i.config, i.expandedConfig]) {
+			config["user.qorpera.schema"] = "qorpera.lxd-company-machine/v2";
+			config["user.qorpera.provider_id"] = "machine-node";
+		}
+		const seen = [
+			["Stopped", 102],
+			["Frozen", 110],
+		].map(([status, statusCode]) => {
+			Object.assign(i, { status, statusCode });
+			return reconcileRuntimeNodeInventory(f.inventory, f.context);
+		});
+		expect(seen[1]).toEqual(seen[0]);
+		expect(seen[1].state).toBe("ready");
+		expect(seen[1].entries[3]).toMatchObject({ category: "managed", state: "suspended", reason: null });
+	});
 	it("does not release reservations when an allocated VM is absent", () => {
 		const f = fixture();
 		f.inventory.instances = [];

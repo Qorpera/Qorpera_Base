@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import { CODING_MACHINE_BASE_CONFIG } from "../src/coding-machine.ts";
+import { GUEST_CLOCK_SET } from "../src/company-machine-pause.ts";
 import { CompanyMachineStandbyPool } from "../src/company-machine-standby-pool.ts";
 import { MACHINE_STANDBY_SCHEMA } from "../src/runtime-node-inventory.ts";
 
@@ -384,5 +385,98 @@ describe("CompanyMachineStandbyPool", () => {
 
 		await pool.close();
 		expect(synced.at(-1)).toEqual([]);
+	});
+
+	const warmWorld = async (clock: { behindMs: number; refuses: boolean }) => {
+		const live = new Map<string, Record<string, unknown> & { status: string; statusCode: number; config: object }>();
+		const steps: string[] = [];
+		const lxd = {
+			hasImage: vi.fn(async () => true),
+			createInstance: vi.fn(async (_project: string, request: { name: string; config: object; devices: object }) => {
+				live.set(request.name, {
+					...structuredClone(request),
+					type: "virtual-machine",
+					expandedConfig: request.config,
+					expandedDevices: request.devices,
+					profiles: [],
+					status: "Stopped",
+					statusCode: 102,
+				});
+			}),
+			getInstance: vi.fn(async (_project: string, name: string) => live.get(name) as never),
+			setInstancePower: vi.fn(async (_project: string, name: string, action: string) => {
+				const [status, statusCode] =
+					action === "freeze" ? ["Frozen", 110] : action === "stop" ? ["Stopped", 102] : ["Running", 103];
+				Object.assign(live.get(name) ?? {}, { status, statusCode });
+				if (action === "unfreeze") {
+					steps.push("unfreeze");
+					clock.behindMs = 5 * 3_600_000;
+				}
+			}),
+			execInstance: vi.fn(async (_project: string, _name: string, command: readonly string[]) => {
+				if (command.some((part) => /[\0\r\n]/.test(part))) throw new Error("LXD instance command is invalid");
+				if (command[2] !== GUEST_CLOCK_SET) return;
+				steps.push("clock");
+				if (clock.refuses) throw new Error("LXD instance command failed");
+				clock.behindMs = Date.now() - Number(command[5]);
+			}),
+			deleteInstance: vi.fn(async (_project: string, name: string) => {
+				live.delete(name);
+			}),
+			updateInstanceConfig: vi.fn(async () => {
+				steps.push("handed over");
+			}),
+			renameInstance: vi.fn(async () => undefined),
+			listInstances: vi.fn(async () => [...live.values()] as never),
+		};
+		const registered: string[] = [];
+		const pool = new CompanyMachineStandbyPool({
+			lxd: lxd as never,
+			policy: {
+				project: "machines",
+				imageFingerprint: HEX_A,
+				storagePool: "qorpera-vm",
+				cpus: 2,
+				memoryBytes: 4 * GIB,
+				rootDiskBytes: 40 * GIB,
+			},
+			standbyPoolSize: 1,
+			warm: true,
+			warmBootPollMs: 10,
+			registerStandby: async (record) => void registered.push(record.placementId),
+		});
+		pool.start();
+		await pool.waitIdle();
+		const name = `qorpera-machine-${(registered[0] as string).replaceAll("-", "")}`;
+		const claim = await pool.claimStandby(
+			"machines",
+			{
+				name,
+				type: "virtual-machine",
+				profiles: [],
+				source: { type: "image", fingerprint: HEX_A },
+				config: { ...CODING_MACHINE_BASE_CONFIG, "limits.cpu": "2", "limits.memory": String(4 * GIB) },
+				devices: { root: { type: "disk", path: "/", pool: "qorpera-vm", size: String(40 * GIB) } },
+			},
+			new AbortController().signal,
+		);
+		return { claim, live, name, pool, steps };
+	};
+
+	it("sets the clock of a warm standby that was paused for hours before it hands it out", async () => {
+		const clock = { behindMs: 0, refuses: false };
+		const w = await warmWorld(clock);
+		expect(w.claim?.started).toBe(true);
+		expect(w.steps).toEqual(["unfreeze", "clock", "handed over"]);
+		expect(clock.behindMs).toBeLessThan(2000);
+		await w.pool.close();
+	});
+
+	it("throws a warm standby away when its clock cannot be set", async () => {
+		const w = await warmWorld({ behindMs: 0, refuses: true });
+		expect(w.claim).toBeNull();
+		expect(w.steps).toEqual(["unfreeze", "clock", "clock", "clock"]);
+		expect(w.live.has(w.name)).toBe(false);
+		await w.pool.close();
 	});
 });

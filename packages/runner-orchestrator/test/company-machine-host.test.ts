@@ -477,6 +477,9 @@ async function fixture(
 		pushInstanceFile: vi.fn(async () => {
 			order.push("push");
 		}),
+		setInstancePower: vi.fn(async (_project: string, _name: string, action: string) => {
+			order.push(`power:${action}`);
+		}),
 	};
 	const ask = (request: Record<string, unknown>) => {
 		service.requests.push(request);
@@ -9313,6 +9316,7 @@ describe("company machine host abort scoping, stream teardown, and pass pacing",
 					if (claimed?.name === name) claimed = undefined;
 				}),
 				setInstancePower: vi.fn(async () => undefined),
+				execInstance: vi.fn(async () => undefined),
 			},
 			policy: {
 				project: policy.project,

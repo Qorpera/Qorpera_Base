@@ -233,7 +233,7 @@ select pg_temp.base_assert(pg_temp.tz_entry('m-1233-a') #>> '{starter,staffAgent
 	'5: each entry still names its starter (20260930737000)');
 select pg_temp.base_assert((select array_agg(key order by key) from jsonb_object_keys(pg_temp.tz_entry('m-1233-a')) key)
 	= array['asleepSince','binding','bindingText','bootId','commands','createdAt','desiredState','instanceSha256','lastError','lastUsedAt',
-		'lifetime','machineId','placementId','released','removeDue','removing','reserved','retired','runningAt','schema','sleepDue','starter',
+		'lifetime','machineId','mayPause','placementId','released','removeDue','removing','reserved','retired','runningAt','schema','sleepDue','starter',
 		'stopDue','timeZone'],
 	'5: the entry has the keys the executor reads, the starter and the zone: '
 	|| (select string_agg(key, ',' order by key) from jsonb_object_keys(pg_temp.tz_entry('m-1233-a')) key));

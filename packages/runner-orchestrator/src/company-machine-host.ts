@@ -26,7 +26,12 @@ import {
 import { withAbortScope, withTimeoutScope } from "./abort-scope.ts";
 import type { AgentPlug } from "./agent-plug.ts";
 import { CodingControlBusy, CodingControlRefused } from "./coding-executor.ts";
-import { type CodingMachineIntent, reconcileCodingMachine, waitPendingLxdOperation } from "./coding-machine.ts";
+import {
+	type CodingMachineIntent,
+	isPausedInstance,
+	reconcileCodingMachine,
+	waitPendingLxdOperation,
+} from "./coding-machine.ts";
 import { type CodingNasStorage, createCodingNasStorage } from "./coding-storage.ts";
 import {
 	type CompanyMachinePolicy,
@@ -51,6 +56,13 @@ import {
 import { type CompanyMachineDiskPlacement, CompanyMachineDiskReader } from "./company-machine-disk.ts";
 import { COMPANY_MACHINE_DESKTOP_FIGURE, companyMachineDesktopFigure } from "./company-machine-figure.ts";
 import {
+	COMPANY_MACHINE_BEFORE_PAUSE,
+	COMPANY_MACHINE_WOKEN,
+	HOST_MEMORY_SPARE_BYTES,
+	PausedMachineMemory,
+	setGuestClock,
+} from "./company-machine-pause.ts";
+import {
 	type BootFolder,
 	PlacementRuntimeRegistry,
 	type PointerFence,
@@ -71,6 +83,7 @@ import type { FolderCommandWindow, FolderControl, MachineBoundary } from "./fold
 import type {
 	LxdInstanceExecPipeClient,
 	LxdInstanceExecStreamClient,
+	LxdStandbyClient,
 	LxdStoragePoolUseClient,
 	LxdTrackedClient,
 } from "./lxd-client.ts";
@@ -610,6 +623,9 @@ const PASS_FLOOR_MS = 200;
 export const COMPANY_MACHINE_PASS_EVERY_MS = 2000;
 export const COMPANY_MACHINE_DISK_REPORT_EVERY_MS = 30000;
 const DISK_REPORT_MS = 20000;
+const PAUSE_MS = 60000;
+const UNPAUSE_MS = 15000;
+const PAUSED_LOOK_EVERY_MS = 60000;
 const PASS_HOLD_MS = 500;
 
 const FOLDER_ENDED: Readonly<Record<string, string>> = Object.freeze({
@@ -686,7 +702,9 @@ export interface CompanyMachineHostOptions {
 		| "readInstanceFile"
 		| "pushInstanceFile"
 		| "execInstance"
+		| "setInstancePower"
 	> &
+		Partial<Pick<LxdStandbyClient, "listInstances">> &
 		Partial<LxdInstanceExecStreamClient> &
 		Partial<LxdInstanceExecPipeClient> &
 		Partial<LxdStoragePoolUseClient>;
@@ -715,6 +733,8 @@ export interface CompanyMachineHostOptions {
 	streamReleaseCacheMs?: number;
 	now?: () => number;
 	standbyPool?: CompanyMachineStandbyPool;
+	pausedMemoryBytes?: number;
+	hostMemoryAvailable?: () => Promise<number>;
 }
 
 export interface CompanyMachineEntry {
@@ -736,6 +756,7 @@ export interface CompanyMachineEntry {
 	sleepDue: boolean;
 	stopDue: boolean;
 	removeDue: boolean;
+	mayPause?: boolean;
 	starter?: unknown;
 	timeZone?: unknown;
 }
@@ -866,6 +887,12 @@ export type CompanyMachineMemberStartOutcome =
 	| { readonly outcome: "started" | "running" | "opened" }
 	| { readonly refused: string };
 type FolderRelease = Pick<CompanyMachineCommandAuthority, "placementId" | "bootId" | "runId">;
+type ExecPipe = NonNullable<LxdInstanceExecPipeClient["execInstancePipe"]>;
+interface MachinePipe extends ExecPipe {
+	readonly slept: () => boolean;
+}
+const BOOT_CHANGED = 97;
+const bootChanged = () => ({ exitCode: BOOT_CHANGED, stdout: Buffer.alloc(0), stderrTail: Buffer.alloc(0) });
 
 export interface CompanyMachineAccountFill {
 	placementId: string;
@@ -1072,6 +1099,7 @@ function entry(value: unknown): CompanyMachineEntry {
 			(flag) => typeof flag === "boolean",
 		) ||
 		(e.bootId !== null && (typeof e.bootId !== "string" || !UUID_PATTERN.test(e.bootId))) ||
+		(e.mayPause !== undefined && typeof e.mayPause !== "boolean") ||
 		!Array.isArray(e.commands) ||
 		e.commands.length > 64 ||
 		e.commands.some((id) => typeof id !== "string" || !UUID_PATTERN.test(id))
@@ -1106,6 +1134,11 @@ export class LxdCompanyMachineHost {
 	readonly #daemon: MachineGuestDaemonPool;
 	readonly #screenDaemon: MachineGuestDaemonPool;
 	readonly #generation = Math.floor(Date.now() / 1000);
+	readonly #paused: PausedMachineMemory;
+	readonly #sleeps = new Map<string, number>();
+	#pausing: Promise<unknown> = Promise.resolve();
+	#pausedLookAt = Number.NEGATIVE_INFINITY;
+	#powerOffDue: ReadonlySet<string> = new Set();
 	readonly #appSupervisor: CompanyMachineAppSupervisor;
 	constructor(options: CompanyMachineHostOptions) {
 		if (
@@ -1120,6 +1153,9 @@ export class LxdCompanyMachineHost {
 		)
 			throw new Error("COMPANY_MACHINE_HOST_CONFIGURATION_INVALID");
 		this.#policy = parseCompanyMachinePolicy(options.policy);
+		this.#paused = new PausedMachineMemory(options.pausedMemoryBytes);
+		if (this.#paused.limitBytes > 0 && !options.client.listInstances)
+			throw new Error("COMPANY_MACHINE_HOST_CONFIGURATION_INVALID");
 		this.#storage = createCodingNasStorage(parseCloudCodingNasPolicy(options.storagePolicy));
 		const client = options.client;
 		if (typeof client.readStorageVolumeUse === "function" && typeof client.readStoragePoolSpace === "function")
@@ -1268,6 +1304,7 @@ export class LxdCompanyMachineHost {
 		signal: AbortSignal,
 	): Promise<"running" | "stopped" | "absent" | "deleted" | "not-now"> {
 		const plan = this.#plan(e);
+		const placement = this.#placements.ensure(e.placementId);
 		let refused = false;
 		const authorize = async (intent: CodingMachineIntent, checked: AbortSignal): Promise<unknown> => {
 			try {
@@ -1293,16 +1330,29 @@ export class LxdCompanyMachineHost {
 						plug: this.#options.agentPlug,
 						...(desiredState === "running" && this.#options.standbyPool
 							? {
-									claimStandby: (project, request, claimSignal) =>
-										this.#options.standbyPool!.claimStandby(project, request, claimSignal),
+									claimStandby: async (project, request, claimSignal) => {
+										const claim = await this.#options.standbyPool!.claimStandby(
+											project,
+											request,
+											claimSignal,
+										);
+										if (claim?.started) placement.clockSet = true;
+										return claim;
+									},
 								}
 							: {}),
 					});
+					if (result.state === "paused") {
+						await authorize("run", checked);
+						await this.#unpause(e, plan, checked);
+						continue;
+					}
 				} catch (error) {
 					if (refused) return "not-now";
 					throw error;
 				}
 				if (result.state === "pending") {
+					if (desiredState === "running") placement.clockSet = true;
 					if (
 						!(await waitPendingLxdOperation(
 							this.#options.client,
@@ -1329,9 +1379,141 @@ export class LxdCompanyMachineHost {
 					throw new Error("COMPANY_MACHINE_RECOVERY_REQUIRED");
 				if (desiredState === "deleted" && result.state !== "deleted" && result.state !== "absent")
 					throw new Error("COMPANY_MACHINE_RECOVERY_REQUIRED");
+				this.#paused.delete(e.placementId);
 				return result.state;
 			}
 		});
+	}
+
+	async #unpause(
+		e: CompanyMachineEntry,
+		plan: { readonly project: string; readonly name: string },
+		signal: AbortSignal,
+	): Promise<void> {
+		const { client } = this.#options;
+		try {
+			await withTimeoutScope(signal, UNPAUSE_MS, async (checked) => {
+				await client.setInstancePower(plan.project, plan.name, "unfreeze", checked);
+				await setGuestClock(client, plan.project, plan.name, checked, { script: COMPANY_MACHINE_WOKEN });
+			});
+			this.#placements.ensure(e.placementId).clockSet = true;
+		} catch (error) {
+			signal.throwIfAborted();
+			this.#late.push({
+				placementId: e.placementId,
+				step: "start",
+				state: "pending",
+				code: `COMPANY_MACHINE_NOT_UNPAUSED:${errorCode(error).slice(0, 60)}`,
+			});
+			await client.setInstancePower(plan.project, plan.name, "stop", signal);
+		}
+	}
+
+	#pause(e: CompanyMachineEntry, signal: AbortSignal): Promise<boolean> {
+		const turn = this.#pausing.then(() => this.#pauseNow(e, signal));
+		this.#pausing = turn.catch(() => undefined);
+		return turn;
+	}
+	async #pauseNow(e: CompanyMachineEntry, signal: AbortSignal): Promise<boolean> {
+		const memoryBytes = e.binding.memoryBytes;
+		if (memoryBytes > this.#paused.limitBytes || ((await this.#hostShortBytes(this.#listed)) ?? 1) > 0) return false;
+		const asleep = new Map(
+			this.#listed
+				.filter((listed) => listed.desiredState !== "running" && !this.#work.has(listed.placementId))
+				.map((listed) => [listed.placementId, listed]),
+		);
+		for (const placementId of this.#paused.longestAsleep({ forBytes: memoryBytes, among: asleep })) {
+			const longer = asleep.get(placementId) as CompanyMachineEntry;
+			await this.#exclusive(placementId, async () => {
+				if (this.#paused.has(placementId)) await this.#physical(longer, "stopped", signal);
+			}).catch(() => signal.throwIfAborted());
+		}
+		if (this.#paused.bytes + memoryBytes > this.#paused.limitBytes) return false;
+		const { project, name } = this.#plan(e);
+		const { client } = this.#options;
+		this.#sleeps.set(e.placementId, (this.#sleeps.get(e.placementId) ?? 0) + 1);
+		this.#paused.add({ placementId: e.placementId, memoryBytes, asleepSince: Date.now() });
+		this.#daemon.reset(project, name);
+		this.#screenDaemon.reset(project, name);
+		try {
+			await withTimeoutScope(signal, PAUSE_MS, async (checked) => {
+				await client.execInstance(
+					project,
+					name,
+					["/bin/sh", "-c", COMPANY_MACHINE_BEFORE_PAUSE],
+					checked,
+					PAUSE_MS / 1000,
+				);
+				await client.setInstancePower(project, name, "freeze", checked);
+			});
+			return true;
+		} catch {
+			signal.throwIfAborted();
+			this.#paused.delete(e.placementId);
+			return false;
+		}
+	}
+	async #hostShortBytes(entries: readonly CompanyMachineEntry[]): Promise<number | undefined> {
+		if (!this.#options.hostMemoryAvailable) return 0;
+		const available = await this.#options.hostMemoryAvailable().catch(() => undefined);
+		if (available === undefined) return undefined;
+		const starting = entries.filter(
+			(e) => e.desiredState === "running" && e.reserved && e.runningAt === null && !this.#paused.has(e.placementId),
+		);
+		return (
+			starting.reduce((bytes, e) => bytes + e.binding.memoryBytes, HOST_MEMORY_SPARE_BYTES) - Math.max(0, available)
+		);
+	}
+	async #lookAtPaused(entries: readonly CompanyMachineEntry[], signal: AbortSignal): Promise<ReadonlySet<string>> {
+		const { client } = this.#options;
+		const now = (this.#options.now ?? Date.now)();
+		const asleep = entries.filter((e) => e.asleepSince !== null && !e.released && !this.#stepping.has(e.placementId));
+		const known = this.#pausedLookAt !== Number.NEGATIVE_INFINITY;
+		const pauses = this.#paused.limitBytes > 0 || this.#paused.size > 0;
+		if (
+			client.listInstances &&
+			(known ? pauses && now - this.#pausedLookAt >= PAUSED_LOOK_EVERY_MS : asleep.length)
+		) {
+			const looked = this.#stepEnds;
+			const frozen = new Set(
+				(await client.listInstances(this.#policy.project, signal))
+					.filter((instance) => isPausedInstance(instance))
+					.map((instance) => instance.name),
+			);
+			this.#pausedLookAt = now;
+			for (const e of asleep) {
+				if (this.#stepping.has(e.placementId) || (this.#placements.getEndedAt(e.placementId) ?? -1) >= looked)
+					continue;
+				if (!frozen.has(lxdCompanyMachineName(e.placementId))) this.#paused.delete(e.placementId);
+				else if (!this.#paused.has(e.placementId))
+					this.#paused.add({
+						placementId: e.placementId,
+						memoryBytes: e.binding.memoryBytes,
+						asleepSince: Date.parse(e.asleepSince as string),
+					});
+			}
+		}
+		if (this.#paused.size === 0) return new Set();
+		const among = new Map(asleep.filter((e) => e.desiredState !== "running").map((e) => [e.placementId, e]));
+		return new Set([
+			...asleep.filter((e) => e.mayPause !== true && this.#paused.has(e.placementId)).map((e) => e.placementId),
+			...this.#paused.longestAsleep({ shortBytes: await this.#hostShortBytes(entries), among }),
+		]);
+	}
+	async #powerOff(e: CompanyMachineEntry, signal: AbortSignal): Promise<CompanyMachineOutcome> {
+		const state = await this.#physical(e, "stopped", signal);
+		return { placementId: e.placementId, step: "stop", state: state === "not-now" ? "not-now" : "done" };
+	}
+	#machinePipe(placementId: string): MachinePipe | undefined {
+		const pipe = this.#options.client.execInstancePipe?.bind(this.#options.client);
+		if (!pipe) return undefined;
+		const sleeps = this.#sleeps.get(placementId);
+		const slept = () => this.#paused.has(placementId) || this.#sleeps.get(placementId) !== sleeps;
+		return Object.assign(
+			(...call: Parameters<ExecPipe>): ReturnType<ExecPipe> =>
+				slept() ? Promise.resolve(bootChanged()) : pipe(...call),
+			{ slept },
+		);
 	}
 
 	async #helper(
@@ -1526,6 +1708,14 @@ export class LxdCompanyMachineHost {
 					answered,
 				};
 				return { placementId: e.placementId, step: "guest", state: "pending" };
+			}
+		}
+		if (e.bootId !== bootId && !placement.clockSet) {
+			try {
+				await setGuestClock(this.#options.client, plan.project, plan.name, signal);
+				placement.clockSet = true;
+			} catch (error) {
+				return this.#unready(e, error);
 			}
 		}
 		placement.starting = undefined;
@@ -1994,18 +2184,30 @@ export class LxdCompanyMachineHost {
 			() => undefined,
 		);
 	}
-	async #endFolder(e: CompanyMachineEntry, bootId: string, signal: AbortSignal, restarted: boolean): Promise<void> {
+	async #endFolder(
+		e: CompanyMachineEntry,
+		bootId: string,
+		signal: AbortSignal,
+		restarted: boolean,
+	): Promise<"released" | "unreleased"> {
 		const folder = this.#options.folder as FolderControl;
 		const placement = this.#placements.get(e.placementId);
 		const kept = placement?.folder;
 		const f = kept?.bootId === bootId ? kept : undefined;
+		let reads: MachineBoundary["reads"] | undefined = f?.state === "none" ? "released" : undefined;
 		if (f?.state !== "none") {
 			await withTimeoutScope(signal, FINAL_BOUNDARY_MS, async (checked) => {
 				try {
 					const views = new Set([...(f?.views ?? []), ...(f?.view ? [f.view.viewId] : [])]);
-					if (!f?.known)
-						for (const view of (await folder.boundary(e.placementId, [], checked)).views) views.add(view.viewId);
-					if (views.size) await folder.boundary(e.placementId, [...views].slice(0, 256), checked);
+					if (!f?.known || (!views.size && this.#paused.limitBytes > 0)) {
+						const held = await folder.boundary(e.placementId, [], checked);
+						for (const view of held.views) views.add(view.viewId);
+						reads = held.reads;
+					}
+					if (views.size) {
+						reads = undefined;
+						reads = (await folder.boundary(e.placementId, [...views].slice(0, 256), checked)).reads;
+					}
 				} catch {}
 			});
 			if (f?.view) await this.#closeView(f.view, signal);
@@ -2016,6 +2218,7 @@ export class LxdCompanyMachineHost {
 			);
 		}
 		if (placement) placement.folder = undefined;
+		return reads === "released" ? "released" : "unreleased";
 	}
 	async #ends(
 		e: CompanyMachineEntry,
@@ -2123,6 +2326,7 @@ export class LxdCompanyMachineHost {
 				return { placementId: e.placementId, step: "stop", state: "not-now" };
 			throw error;
 		}
+		let rests = false;
 		if (e.runningAt !== null) {
 			const stopped = await withTimeoutScope(signal, 30000, async (stopping) => {
 				const answer = await this.#helper(e, ["stop-commands"], stopping).catch(() => undefined);
@@ -2138,7 +2342,8 @@ export class LxdCompanyMachineHost {
 				return answer;
 			});
 			const silent = ended();
-			if (this.#options.folder && e.bootId !== null) await this.#endFolder(e, e.bootId, signal, false);
+			const reads =
+				this.#options.folder && e.bootId !== null ? await this.#endFolder(e, e.bootId, signal, false) : "released";
 			if (
 				stopped &&
 				stopped.schema === "qorpera.machine-commands-stopped/v1" &&
@@ -2147,17 +2352,20 @@ export class LxdCompanyMachineHost {
 				stopped.commands.length <= 32 &&
 				stopped.commands.every((id) => typeof id === "string" && UUID_PATTERN.test(id)) &&
 				typeof stopped.containers === "boolean"
-			)
+			) {
 				await this.#custody(e, "qorpera_record_company_machine_stop", signal, {
 					p_boot_id: e.bootId,
 					p_commands: silent ? [] : stopped.commands,
 					p_containers: stopped.containers,
 				});
+				rests = e.sleepDue && !e.stopDue && e.mayPause === true && reads === "released" && !silent;
+			}
 			const current = this.#placements.get(e.placementId);
 			if (current) current.guest = undefined;
 		}
-		const state = await this.#physical(e, "stopped", signal);
-		if (state === "not-now") return { placementId: e.placementId, step: "stop", state: "not-now" };
+		const paused = rests && (await this.#pause(e, signal));
+		if (!paused && (await this.#physical(e, "stopped", signal)) === "not-now")
+			return { placementId: e.placementId, step: "stop", state: "not-now" };
 		this.#placements.cleanup(e.placementId);
 		if (this.#options.folder && e.bootId !== null) {
 			await withTimeoutScope(signal, BOUNDARY_MS, (checked) =>
@@ -2174,6 +2382,8 @@ export class LxdCompanyMachineHost {
 		if (!e.released) {
 			if (this.#options.folder && e.runningAt !== null && e.bootId !== null)
 				await this.#endFolder(e, e.bootId, signal, false);
+			if (this.#paused.has(e.placementId) && (await this.#physical(e, "stopped", signal)) === "not-now")
+				return { placementId: e.placementId, step: "delete", state: "not-now" };
 			const state = await this.#physical(e, "deleted", signal);
 			if (state === "not-now") return { placementId: e.placementId, step: "delete", state: "not-now" };
 		}
@@ -2202,6 +2412,7 @@ export class LxdCompanyMachineHost {
 				return { placementId: e.placementId, step: "start", state: "not-now" };
 			return this.#guest(e, signal);
 		}
+		if (!e.reserved && this.#powerOffDue.has(e.placementId)) return this.#powerOff(e, signal);
 		return { placementId: e.placementId, step: "wait", state: "not-now" };
 	}
 	async #recordError(
@@ -2288,6 +2499,10 @@ export class LxdCompanyMachineHost {
 		if (!Array.isArray(listed)) throw new Error("COMPANY_MACHINE_LIST_INVALID");
 		const entries = listed.map(entry);
 		this.#listed = entries;
+		this.#powerOffDue = await this.#lookAtPaused(entries, signal).catch(() => {
+			signal.throwIfAborted();
+			return new Set<string>();
+		});
 		const outcomes: (CompanyMachineOutcome | undefined)[] = [];
 		let over = false;
 		const steps = Promise.all(
@@ -2325,6 +2540,9 @@ export class LxdCompanyMachineHost {
 			if (slash > 0) activeIds.add(key.slice(0, slash));
 		}
 		this.#placements.pruneDisappeared(listedIds, activeIds);
+		const present = new Set([...listedIds, ...activeIds]);
+		this.#paused.keep(present);
+		for (const placementId of this.#sleeps.keys()) if (!present.has(placementId)) this.#sleeps.delete(placementId);
 		return [
 			...this.#late.splice(0),
 			...admission,
@@ -2496,7 +2714,7 @@ export class LxdCompanyMachineHost {
 		this.#screenDaemon.closeAll();
 	}
 	async codingValue(run: CompanyMachineCodingValue, signal: AbortSignal): Promise<CompanyMachineCodingValueOutcome> {
-		const pipe = this.#options.client.execInstancePipe?.bind(this.#options.client);
+		const pipe = this.#machinePipe(run.placementId);
 		if (!pipe) throw new Error("COMPANY_MACHINE_CODING_VALUE_UNAVAILABLE");
 		if (
 			![run.placementId, run.bootId, run.receiptId].every((id) => UUID_PATTERN.test(id)) ||
@@ -2637,7 +2855,7 @@ export class LxdCompanyMachineHost {
 		run: CompanyMachineClipboardClear,
 		signal: AbortSignal,
 	): Promise<CompanyMachineClipboardCleared> {
-		const pipe = this.#options.client.execInstancePipe?.bind(this.#options.client);
+		const pipe = this.#machinePipe(run.placementId);
 		if (!pipe) throw new Error("COMPANY_MACHINE_CODING_VALUE_UNAVAILABLE");
 		if (
 			![run.placementId, run.bootId].every((id) => UUID_PATTERN.test(id)) ||
@@ -2745,7 +2963,7 @@ export class LxdCompanyMachineHost {
 	}
 
 	async screen(run: CompanyMachineScreen, signal: AbortSignal): Promise<CompanyMachineScreenOutcome> {
-		const pipe = this.#options.client.execInstancePipe?.bind(this.#options.client);
+		const pipe = this.#machinePipe(run.placementId);
 		if (!pipe) throw new Error("COMPANY_MACHINE_SCREEN_UNAVAILABLE");
 		if (
 			![run.placementId, run.bootId, run.runId].every((id) => UUID_PATTERN.test(id)) ||
@@ -2805,12 +3023,13 @@ export class LxdCompanyMachineHost {
 		});
 	}
 	async #screenHelper(
-		pipe: NonNullable<LxdInstanceExecPipeClient["execInstancePipe"]>,
+		pipe: MachinePipe,
 		placementId: string,
 		bootId: string,
 		request: Record<string, unknown>,
 		signal: AbortSignal,
 	): ReturnType<NonNullable<LxdInstanceExecPipeClient["execInstancePipe"]>> {
+		if (pipe.slept()) return bootChanged();
 		const timeoutMs = this.#options.screenTimeoutMs ?? SCREEN_MS;
 		const instanceName = lxdCompanyMachineName(placementId);
 		if (this.#screenDaemon.supported && this.#daemon.hasScreenDaemon(this.#policy.project, instanceName)) {
@@ -2929,7 +3148,7 @@ export class LxdCompanyMachineHost {
 	}
 
 	async memberStart(start: CompanyMachineMemberStart, signal: AbortSignal): Promise<CompanyMachineMemberStartOutcome> {
-		const pipe = this.#options.client.execInstancePipe?.bind(this.#options.client);
+		const pipe = this.#machinePipe(start.placementId);
 		if (!pipe) throw new Error("COMPANY_MACHINE_MEMBER_START_UNAVAILABLE");
 		if (
 			![start.placementId, start.bootId, start.startId].every((id) => UUID_PATTERN.test(id)) ||
@@ -3034,7 +3253,7 @@ export class LxdCompanyMachineHost {
 	}
 
 	async memberAct(act: CompanyMachineMemberAct, signal: AbortSignal): Promise<CompanyMachineMemberActOutcome> {
-		const pipe = this.#options.client.execInstancePipe?.bind(this.#options.client);
+		const pipe = this.#machinePipe(act.placementId);
 		if (!pipe) throw new Error("COMPANY_MACHINE_MEMBER_ACT_UNAVAILABLE");
 		const verb = act.action?.type;
 		const text = act.action?.text;
@@ -3137,7 +3356,7 @@ export class LxdCompanyMachineHost {
 		sink: DesktopStreamSink,
 		signal: AbortSignal,
 	): Promise<string> {
-		const pipe = this.#options.client.execInstancePipe?.bind(this.#options.client);
+		const pipe = this.#machinePipe(stream.placementId);
 		if (!pipe) throw new Error("COMPANY_MACHINE_MEMBER_STREAM_UNAVAILABLE");
 		if (
 			![stream.placementId, stream.bootId, stream.userId].every((id) => UUID_PATTERN.test(id)) ||
@@ -3313,7 +3532,7 @@ export class LxdCompanyMachineHost {
 	}
 
 	memberPointer(move: CompanyMachineMemberPointer): CompanyMachineMemberPointerOutcome {
-		const pipe = this.#options.client.execInstancePipe?.bind(this.#options.client);
+		const pipe = this.#machinePipe(move.placementId);
 		if (!pipe) throw new Error("COMPANY_MACHINE_MEMBER_POINTER_UNAVAILABLE");
 		if (
 			![move.placementId, move.bootId, move.userId].every((id) => UUID_PATTERN.test(id)) ||
@@ -3542,7 +3761,7 @@ export class LxdCompanyMachineHost {
 	}
 
 	async memberLook(look: CompanyMachineMemberLook, signal: AbortSignal): Promise<CompanyMachineMemberLookOutcome> {
-		const pipe = this.#options.client.execInstancePipe?.bind(this.#options.client);
+		const pipe = this.#machinePipe(look.placementId);
 		if (!pipe) throw new Error("COMPANY_MACHINE_MEMBER_LOOK_UNAVAILABLE");
 		if (
 			![look.placementId, look.bootId, look.userId].every((id) => UUID_PATTERN.test(id)) ||
@@ -3608,7 +3827,7 @@ export class LxdCompanyMachineHost {
 		seal: CompanyMachineAccountFillSeal,
 		signal: AbortSignal,
 	): Promise<CompanyMachineAccountFillOutcome> {
-		const pipe = this.#options.client.execInstancePipe?.bind(this.#options.client);
+		const pipe = this.#machinePipe(run.placementId);
 		if (!pipe) throw new Error("COMPANY_MACHINE_ACCOUNT_FILL_UNAVAILABLE");
 		if (
 			![run.placementId, run.bootId, run.receiptId].every((id) => UUID_PATTERN.test(id)) ||
@@ -3795,7 +4014,7 @@ export class LxdCompanyMachineHost {
 			(kind !== "exec" && kind !== "sftp")
 		)
 			throw new Error("COMPANY_MACHINE_COMMAND_INVALID");
-		const exec = this.#options.client.execInstancePipe?.bind(this.#options.client);
+		const exec = this.#machinePipe(input.placementId);
 		if (!exec) throw new Error("COMPANY_MACHINE_COMMAND_INVALID");
 		const answer = parseHomeFolderAnswer(
 			await this.#call("qorpera_folder_home_session_window", { p_session_id: input.sessionId }, signal),
@@ -4114,11 +4333,13 @@ export class LxdCompanyMachineHost {
 		if (commandId !== authority.commandId) throw new Error("COMPANY_MACHINE_COMMAND_INVALID");
 		const nonce = randomUUID();
 		const folder = this.#options.folder;
+		const sleeps = this.#sleeps.get(authority.placementId);
 		let args: string[];
 		if (request.action === "start") {
 			if (request.inputSha256 !== authority.inputSha256) throw new Error("COMPANY_MACHINE_COMMAND_INVALID");
 			const boot = folder ? await this.#settled(authority, signal) : undefined;
 			const fenced = () => {
+				if (this.#sleeps.get(authority.placementId) !== sleeps) throw new Error("MACHINE_GUEST_BOOT_CHANGED");
 				if (
 					boot &&
 					(this.#placements.get(authority.placementId)?.folder !== boot ||

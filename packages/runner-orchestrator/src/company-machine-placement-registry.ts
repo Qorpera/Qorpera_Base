@@ -114,6 +114,7 @@ export interface PlacementRuntimeState<TEntry> {
 	homeCodex?: HomeCodexState;
 	homeSftp?: string;
 	verifiedHelper?: VerifiedHelperState;
+	clockSet?: boolean;
 }
 
 export class PlacementRuntimeRegistry<TEntry> {

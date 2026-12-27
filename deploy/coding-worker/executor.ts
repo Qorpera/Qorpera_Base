@@ -57,6 +57,7 @@ import type { MachineScreenAction } from "../../packages/runtime/src/cloud-machi
 import { codingErrorCode } from "../../packages/runtime/src/cloud-coding-error-code.ts";
 import { parseCodingGuestConfiguration } from "../../packages/runtime/src/cloud-coding-guest-configuration.ts";
 import { withAbortScope } from "../../packages/runner-orchestrator/src/abort-scope.ts";
+import { runtimeNodeMemory } from "../../packages/runner-orchestrator/src/runtime-node-health.ts";
 import { desktopRelay, LxdCompanyMachineHost } from "../../packages/runner-orchestrator/src/company-machine-host.ts";
 import {
 	CompanyMachineStandbyPool,
@@ -111,6 +112,7 @@ interface Config {
 		previousHelperSha256s: string[];
 		folderHelperSha256s?: string[];
 		folder: boolean;
+		pausedMemoryBytes?: number;
 	} | null;
 	codeHost: Readonly<CodeHostPolicy> | null;
 	folder: { agent: PinnedFile; program: PinnedFile; controlSocket: string | null } | null;
@@ -356,13 +358,15 @@ export function parseCodingExecutorConfiguration(value: unknown): Config {
 	let machines: Config["machines"] = null;
 	if (config.machines !== undefined) {
 		const entry = object(config.machines);
-		const keys = Object.keys(entry).filter((key) => key !== "folder").sort().join();
+		const keys = Object.keys(entry).filter((key) => key !== "folder" && key !== "pausedMemoryBytes").sort().join();
+		const pausedMemoryBytes = entry.pausedMemoryBytes === undefined ? 0 : entry.pausedMemoryBytes;
 		const previous = entry.previousHelperSha256s ?? [];
 		const folderHelpers = entry.folderHelperSha256s;
 		if (![["helperSha256", "policy"], ["helperSha256", "policy", "previousHelperSha256s"],
 			["folderHelperSha256s", "helperSha256", "policy"], ["folderHelperSha256s", "helperSha256", "policy", "previousHelperSha256s"]]
 			.some((allowed) => allowed.join() === keys) ||
 			(entry.folder !== undefined && entry.folder !== true) ||
+			!Number.isSafeInteger(pausedMemoryBytes) || Number(pausedMemoryBytes) < 0 || Number(pausedMemoryBytes) > 1099511627776 ||
 			typeof entry.helperSha256 !== "string" || !/^[0-9a-f]{64}$/.test(entry.helperSha256) || !Array.isArray(previous) ||
 			previous.length > 16 || previous.some((sha) => typeof sha !== "string" || !/^[0-9a-f]{64}$/.test(sha)) ||
 			new Set([entry.helperSha256, ...previous]).size !== previous.length + 1 || (folderHelpers !== undefined &&
@@ -372,7 +376,8 @@ export function parseCodingExecutorConfiguration(value: unknown): Config {
 		const policy = parseCompanyMachinePolicy(entry.policy);
 		if (policy.providerId !== vmPolicy.providerId) throw new Error("CODING_EXECUTOR_CONFIG_INVALID");
 		machines = { policy, helperSha256: entry.helperSha256, previousHelperSha256s: previous as string[],
-			...(folderHelpers === undefined ? {} : { folderHelperSha256s: folderHelpers as string[] }), folder: entry.folder === true };
+			...(folderHelpers === undefined ? {} : { folderHelperSha256s: folderHelpers as string[] }), folder: entry.folder === true,
+			...(entry.pausedMemoryBytes === undefined ? {} : { pausedMemoryBytes: Number(pausedMemoryBytes) }) };
 	}
 	let codeHost: Config["codeHost"] = null;
 	if (config.codeHost !== undefined) {
@@ -843,6 +848,8 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 		...(config.machines.folderHelperSha256s ? { folderHelperSha256s: config.machines.folderHelperSha256s } : {}),
 		...(config.machines.folder ? { folder: new UnixFolderControl() } : {}),
 		...(machineStandbyPool ? { standbyPool: machineStandbyPool } : {}),
+		...(config.machines.pausedMemoryBytes === undefined ? {} : { pausedMemoryBytes: config.machines.pausedMemoryBytes }),
+		hostMemoryAvailable: async () => runtimeNodeMemory(await readFile("/proc/meminfo", "utf8")).availableBytes,
 		...(config.desktopStreams ? {
 			desktopStreams: (spec: DesktopRelaySpec, ended: () => void) => new InstanceDesktop(
 				(config.desktopStreams as { socket: string }).socket, spec, ended,

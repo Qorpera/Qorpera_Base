@@ -7,8 +7,6 @@
 -- 2. The same boot marked again: no row.
 -- 3. A new boot while the last is still marked running (the guest restarted): a row marked restarted, with the old ask.
 -- 4. A stop, and a member's wake on the disk it kept: the stop clears running_at as before, and the wake's boot gets a row
---    with the new ask, by the member, placed before the ask. The earlier rows stay. After another stop and wake, the
---    guest reporting the same boot id again marks the machine running as before and adds no row.
 -- 5. A boot kept out (no boot id): no row.
 -- 6. At any machine's boot, rows over 30 days old go, of any machine, the oldest first and at most 50 a time.
 -- 7. A move to a new disk with no new start (a folder retirement): its boot answered no ask, so it is marked restarted,
@@ -154,16 +152,17 @@ select pg_temp.check(pg_temp.boots() = 3 and (select b.asked_at = m.wanted_at an
 		and b.placed_at < b.asked_at and b.ready_at = p.running_at and b.asked_by = 'member' and not b.restarted
 	from pg_temp.boot('11590000-0000-4000-8000-0000000000b3') b, pg_temp.machine() m, pg_temp.placement() p),
 	'b3 answered the member''s wake, on the disk it kept: ' || pg_temp.rows());
--- Stopped and woken again, the guest reports b3 once more: it runs, as before this migration, and b3 keeps its one row.
 select pg_temp.stop_and_wake();
 select pg_temp.check(pg_temp.running('11590000-0000-4000-8000-0000000000b3') ->> 'state' = 'running'
 		and (pg_temp.placement()).boot_id = '11590000-0000-4000-8000-0000000000b3' and (pg_temp.placement()).running_at is not null,
 	'a boot id the placement had before marks the machine running');
-select pg_temp.check(pg_temp.boots() = 3 and (pg_temp.boot('11590000-0000-4000-8000-0000000000b3')).asked_at
-		< (pg_temp.machine()).wanted_at, 'and adds no row: ' || pg_temp.rows());
+select pg_temp.check(pg_temp.boots() = 4 and (select count(*) = 2 and count(*) filter (where b.unpaused) = 1
+		and bool_and(b.unpaused = (b.asked_at = (pg_temp.machine()).wanted_at)) and not bool_or(b.restarted)
+	from public.qorpera_company_machine_boots b where b.boot_id = '11590000-0000-4000-8000-0000000000b3'),
+	'and has a row of its own, with the new ask, as a wake from a pause: ' || pg_temp.rows());
 
 -- 5. A boot kept out writes nothing.
-select pg_temp.check(pg_temp.running(null) ->> 'state' = 'kept' and pg_temp.boots() = 3, 'no boot id: kept, and no row');
+select pg_temp.check(pg_temp.running(null) ->> 'state' = 'kept' and pg_temp.boots() = 4, 'no boot id: kept, and no row');
 
 -- 6. Rows over 30 days old go at any machine's boot, whichever machine they are of (a removed one never boots again),
 --    the oldest first, at most 50 a boot.
@@ -187,7 +186,7 @@ select pg_temp.check(pg_temp.expired() = 12 and (pg_temp.boot('11590000-0000-400
 		and (select count(*) from public.qorpera_company_machine_boots where machine_id = '11590000-0000-4000-8000-0000000000a2') = 10,
 	'one boot removes 50 expired rows, the oldest first (the removed machine''s): ' || pg_temp.expired());
 select pg_temp.check(pg_temp.running('11590000-0000-4000-8000-0000000000b5') ->> 'state' = 'running', 'the machine runs in boot b5');
-select pg_temp.check(pg_temp.expired() = 0 and pg_temp.boots() = 3 and (pg_temp.boot('11590000-0000-4000-8000-0000000000b3')).id is not null
+select pg_temp.check(pg_temp.expired() = 0 and pg_temp.boots() = 4 and (pg_temp.boot('11590000-0000-4000-8000-0000000000b3')).id is not null
 		and (pg_temp.boot('11590000-0000-4000-8000-0000000000b4')).restarted and (pg_temp.boot('11590000-0000-4000-8000-0000000000b5')).restarted,
 	'the next boot removes the rest; b3, b4 and b5 stay: ' || pg_temp.rows());
 
