@@ -533,7 +533,8 @@ $$;
 create function pg_temp.cis_resets() returns void language plpgsql as $$
 begin
 	set local session_replication_role = replica;
-	update public.qorpera_provider_connection_usage_signals set resets_at = clock_timestamp() - interval '1 second'
+	-- WHY: a limit holds while its reset is after statement_timestamp(), which stands still in a do block; the clock runs on.
+	update public.qorpera_provider_connection_usage_signals set resets_at = statement_timestamp() - interval '1 second'
 	where signal_kind = 'usage_limit';
 	set local session_replication_role = origin;
 end $$;

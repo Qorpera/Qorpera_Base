@@ -42,6 +42,16 @@ begin
 	end if;
 end $$;
 
+do $$
+begin
+	-- WHY: production's 20260930873000 holds a turn whose login is at its limit; one on a Claude login waits as a coding turn.
+	if to_regprocedure('public.qorpera_surface_usage_wait(uuid,bigint)') is not null then
+		perform pg_temp.cis_replace('public.qorpera_surface_usage_wait(uuid,bigint)'::regprocedure,
+			'		and public.qorpera_native_account_remaining(', '		and public.qorpera_binding_claude_login(p_binding_id) is null
+		and public.qorpera_native_account_remaining(');
+	end if;
+end $$;
+
 create function public.qorpera_claude_binding_owner(p_binding_id uuid)
 returns uuid language sql stable security definer set search_path = '' as $$
 	select link.owner_user_id from public.qorpera_claude_login_links as link
@@ -305,9 +315,9 @@ end $$;
 
 select pg_temp.cis_replace('public.qorpera_surface_enqueue_session_run(uuid,uuid)'::regprocedure, sides.old, sides.new)
 from (values ($old$	v_conflict_paths text[];
-begin$old$, $new$	v_conflict_paths text[];
+$old$, $new$	v_conflict_paths text[];
 	v_claude jsonb;
-begin$new$),
+$new$),
 	($old$	v_member_initiated := public.qorpera_surface_turn_member_initiated(v_peek);
 	if v_member_initiated then$old$,
 	$new$	v_member_initiated := public.qorpera_surface_turn_member_initiated(v_peek);
@@ -415,13 +425,13 @@ select pg_temp.cis_replace('public.qorpera_surface_expire_coding_sessions(timest
 select pg_temp.cis_replace('public.qorpera_surface_expire_coding_sessions(timestamptz,integer)'::regprocedure,
 	'coalesce(v_cs.updated_at, v_cs.created_at)', 'greatest(v_cs.updated_at, v_cs.created_at, v_cs.waits_checked_at)');
 select pg_temp.cis_replace('public.qorpera_surface_expire_coding_sessions(timestamptz,integer)'::regprocedure,
-	$old$	v_expired boolean;
-begin
-$old$, $new$	v_expired boolean;
-begin
+	$old$begin
+	select s.profile_id into v_dead_profile_id
+$old$, $new$begin
 	-- WHY: it holds coding-session and repair rows, and the rest of this pass waits for workers, which every other path
 	-- locks before those. So the pass ends here; the next one, seconds later, does the rest.
 	if public.qorpera_surface_claude_turns_wait(p_now, p_cap) then return; end if;
+	select s.profile_id into v_dead_profile_id
 $new$);
 
 select pg_temp.cis_replace('public.qorpera_surface_complete_session_turn(uuid,text,text,jsonb,text[],text,uuid)'::regprocedure,
