@@ -11,8 +11,8 @@ export interface RpcCatalogEntry {
 export const RPC_CATALOG_META = {
 	migrationCount: 1014,
 	lastMigration: "20260930997000_claude_key_money.sql",
-	migrationsSha256: "814314d7b63b9e3435efea139d4516375b9a7cc37135a89c5551320d012b43bb",
-	rpcCount: 3323,
+	migrationsSha256: "1ac5c5377298d4bc518831e7d2a8d32d084d035090a5387649b516b9b4b7bd4a",
+	rpcCount: 3326,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -364,7 +364,7 @@ export const RPC_CATALOG = {
 	qorpera_claude_key_mark: { overloads: [{ r: ["p_binding_id"], o: [] }], roles: [] },
 	qorpera_claude_key_month_end: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_claude_key_month_spend: { overloads: [{ r: ["p_key"], o: [] }], roles: [] },
-	qorpera_claude_key_pass: { overloads: [{ r: [], o: [] }], roles: [] },
+	qorpera_claude_key_pass: { overloads: [{ r: [], o: ["p_limit"] }], roles: [] },
 	qorpera_claude_key_pause_until: { overloads: [{ r: ["p_run_id","p_login_id","p_replaced","p_timed"], o: [] }], roles: [] },
 	qorpera_claude_key_prices: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_claude_key_remaining: { overloads: [{ r: ["p_login_id"], o: [] }], roles: [] },
@@ -373,10 +373,13 @@ export const RPC_CATALOG = {
 	qorpera_claude_key_ticket: { overloads: [{ r: ["p_broker_authority_id","p_broker_capability_sha256","p_ticket_id","p_capability_sha256"], o: [] }], roles: [] },
 	qorpera_claude_key_ticket_stands: { overloads: [{ r: ["p_ticket"], o: [] }], roles: [] },
 	qorpera_claude_key_told: { overloads: [{ r: ["p_login_id"], o: [] }], roles: [] },
+	qorpera_claude_key_told_by_work: { overloads: [{ r: ["p_login_id","p_user_id"], o: [] }], roles: [] },
 	qorpera_claude_key_totals: { overloads: [{ r: ["p_before","p_models"], o: [] }], roles: [] },
 	qorpera_claude_key_trouble: { overloads: [{ r: ["p_login_id"], o: [] }], roles: [] },
+	qorpera_claude_key_untold: { overloads: [{ r: ["p_key"], o: [] }], roles: [] },
 	qorpera_claude_key_waits: { overloads: [{ r: ["p_login_id"], o: [] }], roles: [] },
 	qorpera_claude_keys_open: { overloads: [{ r: ["p_profile_id","p_user_id"], o: [] }], roles: [] },
+	qorpera_claude_kinds_differ: { overloads: [{ r: ["p_login_id","p_other_login_id"], o: [] }], roles: [] },
 	qorpera_claude_login_ended: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_claude_login_in_use_default: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_claude_login_in_use_held: { overloads: [{ r: [], o: [] }], roles: [] },
