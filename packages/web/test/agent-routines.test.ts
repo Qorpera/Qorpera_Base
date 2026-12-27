@@ -3072,6 +3072,147 @@ describe("who pays for a routine (20260930095000)", () => {
 		}
 	});
 
+	describe("a routine whose runs ChatGPT refused", () => {
+		const refusal = { status: "paused", pauseReason: "provider_refused" };
+		const stopped = (update: Partial<CloudRoutine> = {}): WebRoutine => ({
+			...routine({ ...update, status: "paused" }),
+			pauseReason: "provider_refused",
+		});
+		const second = {
+			...account,
+			connectionId: "10000000-0000-4000-8000-0000000000d2",
+			providerAccountReference: "second@example.invalid",
+		} as unknown as NativeMemberConnection;
+		const own = (available: boolean): MemberRoutineClaude => ({
+			available,
+			first: false,
+			state: available ? "ok" : "ended",
+			email: "me@example.test",
+			resetsAt: null,
+		});
+		const hook = {
+			id: "h",
+			kind: "listener",
+			source: "event",
+			hookId: OTHER_FILE,
+			timeZone: "Europe/Copenhagen",
+		} as unknown as CloudRoutineTrigger;
+		type Options = {
+			item?: WebRoutine;
+			connections?: NativeMemberConnection[];
+			claude?: MemberRoutineClaude | null;
+			manage?: boolean;
+			write?: boolean;
+			payer?: Record<string, unknown>;
+		};
+		async function page(options: Options = {}) {
+			const items = [options.item ?? stopped()];
+			const f = mount(items, options.manage, options.connections, options.write);
+			f.routines.payer.mockResolvedValue(paid({ ...refusal, ...options.payer }));
+			f.routines.claude.mockResolvedValue(options.claude ?? null);
+			await vi.waitFor(() => expect(f.routines.payer).toHaveBeenCalled());
+			await settle();
+			return { ...f, items };
+		}
+		const row = (view: AgentRoutines) => rowsOf(view.el)[0]!;
+		const press = (view: AgentRoutines) => row(view).querySelector<HTMLButtonElement>('[role="switch"]')!.click();
+		const offered = (view: AgentRoutines) =>
+			[...view.el.querySelectorAll<HTMLOptionElement>(".routine-login select option")].map((item) => item.value);
+
+		it("offers Choose a login on the row, also when its login reads as able to pay, until it runs again", async () => {
+			const f = await page({ manage: false, write: true });
+			expect(line(row(f.view))).toContain("Paused: ChatGPT refused its last runs");
+			expect(controls(row(f.view))).toEqual(["Open", "Choose a login", "switch:false"]);
+			await choose(f.view);
+			expect(offered(f.view)).toEqual([account.connectionId]);
+			f.view.refresh();
+			await settle();
+			expect(offered(f.view)).toEqual([account.connectionId]);
+			f.items[0] = routine();
+			f.routines.payer.mockResolvedValue(paid());
+			f.view.refresh();
+			await vi.waitFor(() => expect(f.view.el.querySelector(".routine-login")).toBeNull());
+			expect(controls(row(f.view))).toEqual(["Open", "switch:true"]);
+			f.stop.abort();
+		});
+
+		it("offers no choice to a viewer, for another pause or once the routine has ended", async () => {
+			for (const options of [
+				{ manage: false, write: false },
+				{ item: { ...stopped(), pauseReason: "member" } },
+				{ item: { ...stopped(), status: "expired" } as WebRoutine },
+			]) {
+				const f = await page(options);
+				expect(controls(row(f.view))).not.toContain("Choose a login");
+				f.stop.abort();
+				document.body.replaceChildren();
+			}
+		});
+
+		it("opens the choice from the switch when another login can pay, the refused one last", async () => {
+			const cases: readonly (readonly [Options, string[]])[] = [
+				[{ connections: [account, second] }, [second.connectionId, account.connectionId]],
+				[{ claude: own(true) }, ["claude", account.connectionId]],
+				[{ connections: [], claude: own(true) }, ["claude"]],
+				[
+					{ connections: [account, second], claude: own(true), payer: { canPay: false, waitsFor: "sign_in" } },
+					[second.connectionId, "claude", account.connectionId],
+				],
+			];
+			for (const [options, logins] of cases) {
+				const f = await page(options);
+				press(f.view);
+				await vi.waitFor(() => expect(offered(f.view)).toEqual(logins));
+				expect(field(f.view.el, "Login").value).toBe(logins[0]);
+				expect(document.activeElement).toBe(field(f.view.el, "Login"));
+				expect(controls(row(f.view))).toContain("switch:false");
+				const reads = f.routines.claude.mock.calls.length;
+				press(f.view);
+				await settle();
+				expect(offered(f.view)).toEqual(logins);
+				expect(f.routines.claude).toHaveBeenCalledTimes(reads);
+				expect(f.routines.setEnabled).not.toHaveBeenCalled();
+				click(f.view.el, "Use this login");
+				await vi.waitFor(() =>
+					expect(f.routines.setLogin).toHaveBeenCalledWith(ROUTINE_ID, logins[0] === "claude" ? "claude" : second),
+				);
+				f.stop.abort();
+				document.body.replaceChildren();
+			}
+		});
+
+		it("resumes on the same login when no other can pay, also with the choice open", async () => {
+			const cases: readonly Options[] = [
+				{},
+				{ claude: own(false) },
+				{ connections: [account, plan(false) as unknown as NativeMemberConnection] },
+				{ item: stopped({ triggers: [hook] }), claude: own(true) },
+			];
+			for (const options of cases)
+				for (const open of [false, true]) {
+					const f = await page(options);
+					if (open) await choose(f.view);
+					f.routines.setEnabled.mockImplementation(async () => {
+						f.items[0] = routine();
+						f.routines.payer.mockResolvedValue(paid());
+					});
+					press(f.view);
+					await vi.waitFor(() =>
+						expect(f.routines.setEnabled).toHaveBeenCalledWith(
+							expect.anything(),
+							account,
+							true,
+							expect.any(String),
+						),
+					);
+					await vi.waitFor(() => expect(controls(row(f.view))).toEqual(["Open", "switch:true"]));
+					expect(f.view.el.querySelector(".routine-login")).toBeNull();
+					f.stop.abort();
+					document.body.replaceChildren();
+				}
+		});
+	});
+
 	it("says what to do when no login can pay, and offers the choice only to an owner or admin while it waits", async () => {
 		const claude = {
 			...account,
