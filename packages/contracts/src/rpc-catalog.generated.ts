@@ -9,10 +9,10 @@ export interface RpcCatalogEntry {
 }
 
 export const RPC_CATALOG_META = {
-	migrationCount: 1016,
-	lastMigration: "20260930997000_claude_key_money.sql",
-	migrationsSha256: "4e344cf25ad7c2ab0c532c531c8210044386aefa3c2b08cd9ec2ad8d89dd5863",
-	rpcCount: 3329,
+	migrationCount: 1017,
+	lastMigration: "20260930999000_machine_pause.sql",
+	migrationsSha256: "4cdaa0810b477940f78c109b9d9587e4fa4ce8aefb727e4fcc038b43493dbac4",
+	rpcCount: 3330,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -682,6 +682,7 @@ export const RPC_CATALOG = {
 	qorpera_company_machine_folder_lost_text: { overloads: [{ r: ["p_reason"], o: [] }], roles: [] },
 	qorpera_company_machine_helper_refused: { overloads: [{ r: ["p_placement_id","p_owner","p_machine_id_sha256"], o: [] }], roles: [] },
 	qorpera_company_machine_home_outdated: { overloads: [{ r: ["p_machine"], o: [] }], roles: [] },
+	qorpera_company_machine_may_pause: { overloads: [{ r: ["p_machine","p_placement","p_executor"], o: [] }], roles: [] },
 	qorpera_company_machine_member_only: { overloads: [{ r: ["p_machine"], o: [] }], roles: [] },
 	qorpera_company_machine_member_seen_at: { overloads: [{ r: ["p_machine","p_window"], o: [] }], roles: [] },
 	qorpera_company_machine_member_sleep_due: { overloads: [{ r: ["p_machine","p_running_at","p_seconds"], o: [] }], roles: [] },

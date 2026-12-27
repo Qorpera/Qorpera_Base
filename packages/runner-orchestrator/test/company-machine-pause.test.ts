@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { chmod, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -642,6 +643,25 @@ describe("the clock of a machine that was paused", () => {
 		});
 		await expect(setGuestClock(client, "machines", "m", signal)).rejects.toThrow("MACHINE_CLOCK_UNCONFIRMED");
 		expect(client.execInstance).toHaveBeenCalledTimes(3);
+	});
+});
+
+describe("what the executor runs in a machine around a pause", () => {
+	it.each([
+		["the clock", GUEST_CLOCK_SET],
+		["the wake", COMPANY_MACHINE_WOKEN],
+		["the pause", COMPANY_MACHINE_BEFORE_PAUSE],
+	])("is one line that LXD's client takes and a shell reads: %s", (_what, script) => {
+		expect(script).not.toMatch(/[\0\r\n]/);
+		expect(Buffer.byteLength(script)).toBeLessThanOrEqual(4096);
+		execFileSync("/bin/sh", ["-n", "-c", script]);
+	});
+
+	it("takes away what a sleep takes away today", () => {
+		for (const gone of ["view.json", "lease.json", "replies", "/run/qorpera-view", "/run/qorpera-screen/shots"])
+			expect(COMPANY_MACHINE_BEFORE_PAUSE).toContain(gone);
+		expect(COMPANY_MACHINE_BEFORE_PAUSE).not.toContain("/run/qorpera-screen/acted");
+		expect(COMPANY_MACHINE_BEFORE_PAUSE).toContain("systemctl stop qorpera-machine.slice docker.service");
 	});
 });
 
