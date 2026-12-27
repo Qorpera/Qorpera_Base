@@ -147,9 +147,9 @@ $$;
 create function public.qorpera_claude_key_waits(p_login_id uuid)
 returns boolean language sql stable security definer set search_path = '' as $$
 	select exists (select 1 from public.qorpera_claude_keys as key join public.qorpera_claude_logins as login on login.id = key.login_id
-		where key.login_id = p_login_id and (public.qorpera_claude_key_held_until(key.login_id) is not null
-			or login.status = 'needs_sign_in' or (login.status = 'active' and login.refused_version = login.version
-				and login.refused_at > clock_timestamp() - interval '30 minutes')))
+		where key.login_id = p_login_id and (login.status = 'needs_sign_in' or (login.status = 'active'
+			and (public.qorpera_claude_key_held_until(key.login_id) is not null or (login.refused_version = login.version
+				and login.refused_at > clock_timestamp() - interval '30 minutes')))))
 $$;
 create or replace function public.qorpera_claude_key_hold(p_login_id uuid)
 returns jsonb language sql stable security definer set search_path = '' as $$
@@ -294,15 +294,20 @@ begin
 		raise exception 'This run did not open that Claude key' using errcode = '42501'; end if;
 	v_kind := p_report #>> '{problem,kind}';
 	if v_kind = 'refused' then
-		perform 1 from public.qorpera_claude_logins where id = v_opened for update; end if;
+		perform 1 from public.qorpera_claude_logins where id = v_opened for update;
+	else
+		perform 1 from public.qorpera_claude_logins where id = v_opened for key share;
+	end if;
 
 	v_login := v_opened;
-	loop
+	for v_step in 1..32 loop
 		v_login := public.qorpera_claude_login_now(v_login);
 		select * into v_key from public.qorpera_claude_keys where login_id = v_login for update;
 		if not found then raise exception 'This Claude key is gone' using errcode = '42501'; end if;
 		exit when public.qorpera_claude_login_now(v_login) = v_login;
 	end loop;
+	if public.qorpera_claude_login_now(v_login) is distinct from v_login then
+		raise exception 'This Claude key is being replaced' using errcode = '55P03'; end if;
 	v_now := clock_timestamp();
 	v_month := to_char(timezone('UTC', v_now), 'YYYY-MM');
 
@@ -382,6 +387,22 @@ select pg_temp.ckm_replace('public.qorpera_claude_worker_waits(public.qorpera_ru
 			p_worker.id)
 			>= public.qorpera_claude_background_cap(coalesce(p_worker.requested_by_user_id, p_worker.owner_user_id))
 			or public.qorpera_claude_key_waits(public.qorpera_claude_worker_login_now(p_worker)))$new$);
+select pg_temp.ckm_replace('public.qorpera_surface_claude_turns_wait(timestamptz,integer)'::regprocedure,
+	$old$			and worker.owner_sponsor_binding_id = session.claude_binding_id
+		where session.claude_binding_id is not null and session.state in ('running', 'reconciling_running')
+			and case public.qorpera_claude_binding_state(session.profile_id, session.claude_binding_id) ->> 'state'
+				when 'ok' then public.qorpera_claude_worker_waits(worker)
+				else public.qorpera_claude_binding_state(session.profile_id, session.claude_binding_id) ->> 'state'
+					in ('used_up', 'sign_in') end
+$old$, $new$			and (session.claude_binding_id is null or worker.owner_sponsor_binding_id = session.claude_binding_id)
+		where session.state in ('running', 'reconciling_running')
+			and case when session.claude_binding_id is null then worker.harness = 'claude-code' and worker.claude_login_id is not null
+				and public.qorpera_claude_key_waits(public.qorpera_claude_worker_login_now(worker))
+			else case public.qorpera_claude_binding_state(session.profile_id, session.claude_binding_id) ->> 'state'
+				when 'ok' then public.qorpera_claude_worker_waits(worker)
+				else public.qorpera_claude_binding_state(session.profile_id, session.claude_binding_id) ->> 'state'
+					in ('used_up', 'sign_in') end end
+$new$);
 select pg_temp.ckm_replace('public.qorpera_claude_worker_lease_take(public.qorpera_runtime_workers,uuid)'::regprocedure,
 	$old$	if public.qorpera_claude_worker_active_count(v_owner, p_worker.id)
 $old$, $new$	if public.qorpera_claude_key_waits(public.qorpera_claude_worker_login_now(p_worker)) then return false; end if;
@@ -418,7 +439,7 @@ revoke all on public.qorpera_coding_turn_held_occurrences from public, anon, aut
 create view public.qorpera_coding_turn_occurrences with (security_invoker = true) as
 	select turn.worker_id, turn.sequence, turn.occurrence_id from public.qorpera_coding_session_turns as turn
 	where turn.occurrence_id is not null
-	union all
+	union
 	select held.worker_id, held.sequence, held.occurrence_id from public.qorpera_coding_turn_held_occurrences as held;
 revoke all on public.qorpera_coding_turn_occurrences from public, anon, authenticated, service_role, qorpera_secret_broker;
 select pg_temp.ckm_replace(target.fn, target.old, target.new)
@@ -440,6 +461,16 @@ from (values
 	('public.qorpera_folder_erasure_step(integer,integer,integer)'::regprocedure,
 		$old$join public.qorpera_coding_session_turns turn on turn.occurrence_id = o.id$old$,
 		$new$join public.qorpera_coding_turn_occurrences turn on turn.occurrence_id = o.id$new$)) as target(fn, old, new);
+create function public.qorpera_claude_key_replaced_in(p_run_id uuid, p_lease_id uuid, p_login_id uuid)
+returns boolean language sql stable security definer set search_path = '' as $$
+	select exists (select 1 from public.qorpera_claude_logins as login where login.id = p_login_id and login.kind = 'api_key'
+			and login.status = 'active')
+		and exists (select 1 from public.qorpera_claude_key_opens as opened where opened.run_id = p_run_id
+			and opened.lease_id = p_lease_id
+			and public.qorpera_claude_login_now(opened.login_id) = p_login_id)
+		and not exists (select 1 from public.qorpera_claude_key_opens as opened where opened.run_id = p_run_id
+			and opened.lease_id = p_lease_id and opened.login_id = p_login_id)
+$$;
 create function public.qorpera_requeue_claude_key_work(p_binding jsonb)
 returns jsonb language plpgsql security definer set search_path = '' set lock_timeout = '5s' as $$
 declare v_worker public.qorpera_runtime_workers%rowtype; v_targets jsonb := '[]'::jsonb; v_run public.qorpera_execution_runs%rowtype;
@@ -451,15 +482,18 @@ begin
 	v_worker := public.qorpera_run_worker(public.qorpera_run_binding_id(p_binding, 'runId'));
 	if v_worker.id is not null then
 		v_targets := jsonb_build_array(
-			jsonb_build_object('rank', 5, 'tbl', 'qorpera_runtime_agent_todos', 'key', v_worker.todo_id::text, 'mode', 'share', 'required', false),
-			jsonb_build_object('rank', 5, 'tbl', 'qorpera_runtime_workers', 'key', v_worker.id::text, 'mode', 'nokeyupdate', 'required', false));
+			jsonb_build_object('rank', 5, 'tbl', 'qorpera_runtime_workers', 'key', v_worker.id::text, 'mode', 'nokeyupdate', 'required', false))
+			|| case when v_worker.todo_id is null then '[]'::jsonb else jsonb_build_array(jsonb_build_object('rank', 5,
+				'tbl', 'qorpera_runtime_agent_todos', 'key', v_worker.todo_id::text, 'mode', 'share', 'required', false)) end;
 	end if;
 	v_run := jsonb_populate_record(null::public.qorpera_execution_runs, public.qorpera_folder_tool_run(p_binding, v_targets) -> 'run');
 	select * into v_worker from public.qorpera_runtime_workers where id = v_worker.id;
 	if v_worker.id is null or v_worker.harness is distinct from 'claude-code' or v_worker.state <> 'active'
 		or v_worker.folder_retired_at is not null
 		or public.qorpera_binding_claude_login(v_run.sponsor_binding_id) is not null
-		or not public.qorpera_claude_key_waits(public.qorpera_claude_worker_login_now(v_worker))
+		or not (public.qorpera_claude_key_waits(public.qorpera_claude_worker_login_now(v_worker))
+			or public.qorpera_claude_key_replaced_in(v_run.id, public.qorpera_run_binding_id(p_binding, 'leaseId'),
+				public.qorpera_claude_worker_login_now(v_worker)))
 		or not exists (select 1 from public.qorpera_wake_occurrences as wake where wake.id = v_worker.occurrence_id and wake.run_id = v_run.id) then
 		return c_kept; end if;
 	if v_worker.species = 'coding' then
@@ -624,7 +658,7 @@ begin
 			'qorpera_claude_key_report_valid', 'qorpera_claude_key_month_end', 'qorpera_claude_key_capped',
 			'qorpera_claude_key_held_until', 'qorpera_claude_key_waits', 'qorpera_tell_claude_key_owner', 'qorpera_claude_key_pass',
 			'qorpera_note_claude_key_opened', 'qorpera_report_claude_key_use', 'qorpera_claude_key_held_suffix',
-			'qorpera_requeue_claude_key_work', 'qorpera_owned_claude_key', 'qorpera_set_claude_key_cap', 'qorpera_retry_claude_key',
+			'qorpera_requeue_claude_key_work', 'qorpera_claude_key_replaced_in', 'qorpera_owned_claude_key', 'qorpera_set_claude_key_cap', 'qorpera_retry_claude_key',
 			'qorpera_take_claude_key_check', 'qorpera_finish_claude_key_check', 'qorpera_claude_key_mark') loop
 		execute format('revoke all on function %s from public, anon, authenticated, service_role, qorpera_secret_broker', v_function);
 	end loop;

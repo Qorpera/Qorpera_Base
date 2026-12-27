@@ -2796,12 +2796,23 @@ work on a key stops as it does when Claude is switched off.
    code, an app or data uses a key, however many steps later.
 5. **It stays on Claude.** A helper on a key that has started never falls back to
    ChatGPT; it waits.
+<<<<<<< HEAD
 6. **Replacing** makes a new row. Work, In use, the monthly limit and the month's
    spend move to it as they stand at that moment, whatever the page that asked
    still shows; holds do not, and work that waited is released. A running box keeps the old
    key: what it still spends counts on the new one, and a limit, missing credit
    or refusal it meets never touches the new one. A key added after another was
    removed goes on with that one's month. A removed key stops its boxes.
+=======
+6. **Replacing** makes a new row. Work, In use and the month's spend move to
+   it, holds do not, and work that waited is released. A running box keeps the
+   old key: what it still spends counts on the new one, and a limit, missing
+   credit or refusal it meets never touches the new one. Work it did inside
+   another login's run then goes back to its queue and starts on the new key. A
+   key added after another was removed goes on with that one's month. A removed
+   key stops its boxes, and work that waited for it waits no longer: it ends
+   and says that the key is signed out.
+>>>>>>> feat/claude-own-key-b
 7. **Monthly limit.** The owner says an amount or "no limit" when saving and may
    change it at any time. It is Qorpera's estimate and a soft stop; the firm limit
    is the one they set at Anthropic. Every lane reports what each Claude Code
