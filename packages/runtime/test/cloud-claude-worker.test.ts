@@ -1172,6 +1172,7 @@ describe("the report's file list", () => {
 
 describe("the box's scratch root on a run host", () => {
 	const hosts = [
+		"/var/lib/qorpera-shared-execution/slots/127/host",
 		...Array.from({ length: 12 }, (_, slot) => `/var/lib/qorpera-shared-execution/slots/${slot}/host`),
 		"/var/lib/qorpera-native-provider/tmp",
 	];
@@ -1183,12 +1184,12 @@ describe("the box's scratch root on a run host", () => {
 			const scratch = `${claudeWorkerScratchPrefix(runRoot)}XXXXXX`;
 			expect(dirname(scratch)).toBe(temporaryRoot);
 			expect(scratch.split("/").length).toBeGreaterThanOrEqual(4);
-			for (const path of claudeBoxSocketPaths(scratch))
+			for (const path of [scratch, join(scratch, "a2")].flatMap(claudeBoxSocketPaths))
 				expect(() => assertNativeSocketPath(path, "A")).not.toThrow();
 			for (const path of claudeBoxSocketPaths(join(runRoot, "claude-box")))
 				expect(() => assertNativeSocketPath(path, "A")).toThrow("A socket path too long");
 		}
-		const slot11 = `${nativeRunRootPrefix(hosts[11], randomUUID())}XXXXXX`;
+		const slot11 = `${nativeRunRootPrefix(hosts[12], randomUUID())}XXXXXX`;
 		expect(slot11).toMatch(
 			/^\/var\/lib\/qorpera-shared-execution\/slots\/11\/host\/qorpera-native-run-[0-9a-f-]{36}-XXXXXX$/,
 		);

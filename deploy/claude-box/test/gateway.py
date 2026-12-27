@@ -62,6 +62,14 @@ async def channel(reader, writer):
     try:
         first = json.loads(await asyncio.wait_for(reader.readline(), 10))
         kind, session = first.get("kind"), first.get("sessionId", "")
+        if kind == "run" and UUID.match(session):
+            ran = await asyncio.create_subprocess_exec(
+                *home_cmd(f"qorpera-proof-run-{secrets.token_hex(8)}", ["/bin/bash", "-c", first["script"]], "/company"),
+                stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+            said, _ = await ran.communicate()
+            writer.write(b'{"ok":true}\n' + said)
+            await writer.drain()
+            return
         if kind not in ("exec", "sftp") or not UUID.match(session) or set(first) != {"kind", "sessionId"}:
             stats["refused"] += 1
             writer.write(b'{"ok":false,"reason":"unavailable"}\n')

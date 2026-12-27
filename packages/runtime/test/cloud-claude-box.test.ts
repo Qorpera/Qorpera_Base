@@ -41,6 +41,7 @@ import {
 	WarmClaudeReviewerPool,
 } from "@qorpera/runtime/cloud-claude-box";
 
+import { claudeConversationInvocation } from "@qorpera/runtime/cloud-claude-conversation-box";
 import {
 	CLAUDE_SUBAGENT_GUARD_HOOK_SECONDS,
 	CLAUDE_SUBAGENT_TERMINAL_TOOL_BLOCKED,
@@ -313,6 +314,44 @@ it("makes the mount in the run's own namespace and starts the box without a capa
 		...claudeBoxEnvironment({ login: "token" }),
 		QORPERA_SEALED_PROGRAM: CLAUDE_BOX_PATHS.binary,
 	});
+});
+
+function hiddenBehindALaterMount(args: readonly string[], path: string): string[] {
+	const places = args.flatMap((word, index) => {
+		if (["--bind", "--ro-bind", "--ro-bind-try"].includes(word)) return [args[index + 2] as string];
+		return ["--tmpfs", "--dev", "--proc"].includes(word) ? [args[index + 1] as string] : [];
+	});
+	return places.slice(places.lastIndexOf(path) + 1).filter((place) => path.startsWith(`${place}/`));
+}
+
+it("reaches the sockets of a run in a slot's own folder: no later mount of a box covers them", () => {
+	const boxes = (root: string) => {
+		const relayPath = `${root}/egress.sock`;
+		const worker = { ...base, scratchRoot: root, relayPath, login: "key" as const };
+		return [
+			claudeBoxInvocation(worker).args,
+			claudeBoxInvocation({ ...worker, homeFolders: CLAUDE_BOX_CODING_FOLDERS, tmpDir: "/tmp/qc-1" }).args,
+			claudeConversationInvocation({
+				configuration: CLAUDE_BOX_CONFIGURATION,
+				scratchRoot: root,
+				relayPath,
+				mcpSocketPath: `${root}/mcp.sock`,
+				loginFolder: `${root}/../run/claude-login`,
+				model: "claude-opus-5-5",
+				effort: "high",
+			}),
+			claudeReviewerInvocation({
+				configuration: CLAUDE_BOX_CONFIGURATION,
+				root,
+				relayPath,
+				login: "key",
+				model: "haiku",
+			}),
+		].map((args) => hiddenBehindALaterMount(args, relayPath));
+	};
+	const slot = "/var/lib/qorpera-shared-execution/slots/127/host/qorpera-claude-box-XXXXXX";
+	expect(boxes(slot)).toEqual([[], [], [], []]);
+	expect(boxes("/tmp/qorpera-claude-box-XXXXXX").slice(0, 3)).toEqual([["/tmp"], ["/tmp"], ["/tmp"]]);
 });
 
 it("mounts a login folder as Claude Code's config folder and never a token's variable with it", () => {

@@ -17,22 +17,11 @@ import { nativeRuntimeFailureMetadata } from "../../../packages/runtime/src/clou
 import { type CloudNativeTool, CloudNativeToolBoundary } from "../../../packages/runtime/src/cloud-native-tool-boundary.ts";
 import { CLOUD_RUNTIME_NATIVE_BINARY_SHA256 } from "../../../packages/runtime/src/cloud-runtime-bundle.generated.ts";
 import { nativeToolAuthorityFixture } from "../../../packages/runtime/test/fixtures/native-tool-authority-fixture.ts";
+import { B, configuration, EMPTY_HOME, ENTRY, IMAGE, imageHome, onImageHome, P, boxScratch, runPlace } from "./proof-place.ts";
 
-const P = "/opt/qorpera-conv-proof";
-const B = "/var/lib/conv-proof";
 const MARK = ["KEYCANARY", "0123456789"].join("-");
 const KEY = ["sk-ant", "api03", `test${MARK}`].join("-");
 const LOGIN_MARK = "LOGINCANARY-0123456789";
-const configuration = {
-	binary: `${P}/claude`,
-	entryPoint: `${P}/src/cloud-native-isolation-child.ts`,
-	shellClient: `${P}/src/client.mjs`,
-	stage: `${P}/stage.sh`,
-	namespaceHelper: "/usr/bin/unshare",
-	sshfs: `${P}/sshfs`,
-	bwrap: "/usr/bin/bwrap",
-	node: process.execPath,
-};
 const PROBED = { shellClient: `${P}/src/client-probe.mjs` };
 
 type Fields = Record<string, unknown>;
@@ -336,8 +325,7 @@ async function conversation(
 	correction?: string,
 ) {
 	const stub = await standIn(script, given.answers);
-	const root = join(mkdtempSync(join(B, "k-")), "run");
-	mkdirSync(root, { mode: 0o700 });
+	const { root } = runPlace("k-");
 	const tapped: Tapped[] = [];
 	const reviewer = new CloudActionReviewChannel();
 	let seenInside: unknown;
@@ -417,7 +405,47 @@ async function conversation(
 	};
 }
 
+function noteCommand(kind: string | undefined, line: string, commands: string[]): void {
+	if (kind !== "sftp" && line.includes('"process/start"'))
+		commands.push(String((JSON.parse(line) as { params: { argv: string[] } }).params.argv.at(-1)));
+}
+
+async function makeHome(base: string): Promise<string> {
+	const home = join(base, "home");
+	if (IMAGE) {
+		const left = await onImageHome(EMPTY_HOME);
+		if (left !== "0") throw new Error(`The home was not emptied: ${left}`);
+		return home;
+	}
+	for (const path of [home, `${home}/company`, `${home}/tmp`, `${home}/agent`, `${home}/agent/.codex`])
+		mkdirSync(path, { mode: 0o700 });
+	return home;
+}
+
+const namesOnHome = async (home: string): Promise<string[]> =>
+	IMAGE ? (await onImageHome("ls -A /company")).split("\n").filter(Boolean) : readdirSync(join(home, "company"));
+
+async function gitOnHome(home: string, folder: string, ...args: string[]): Promise<string> {
+	const command = ["-C", folder, "-c", "user.name=a", "-c", "user.email=a@b", ...args];
+	if (IMAGE) return onImageHome(`git ${command.map((word) => `'${word}'`).join(" ")}`);
+	command[1] = `${home}${folder}`;
+	return spawnSync("/usr/bin/git", command, { encoding: "utf8" }).stdout.trim();
+}
+
 function homeChannel(home: string, commands: string[] = []): CloudClaudeHomeChannel {
+	if (IMAGE)
+		return {
+			open: async (request, signal) => {
+				const stream = await imageHome.open(request, signal);
+				return {
+					...stream,
+					write: (line) => {
+						noteCommand(request.kind, line, commands);
+						stream.write(line);
+					},
+				};
+			},
+		};
 	const program = (kind: string) =>
 		kind === "sftp"
 			? ["/usr/lib/openssh/sftp-server"]
@@ -443,8 +471,7 @@ function homeChannel(home: string, commands: string[] = []): CloudClaudeHomeChan
 			child.stdin.on("error", () => undefined);
 			return {
 				write: (line) => {
-					if (kind === "exec" && line.includes('"process/start"'))
-						commands.push(String((JSON.parse(line) as { params: { argv: string[] } }).params.argv.at(-1)));
+					noteCommand(kind, line, commands);
 					child.stdin.write(kind === "sftp" ? Buffer.from(line, "base64") : `${line}\n`);
 				},
 				lines: (async function* () {
@@ -468,23 +495,21 @@ function homeChannel(home: string, commands: string[] = []): CloudClaudeHomeChan
 
 async function worker(standIn: StandIn, given: Given, script: Script) {
 	const stub = await standIn(script, given.answers);
-	const base = mkdtempSync(join(B, "w-"));
-	const root = join(base, "run");
+	const { base, root } = runPlace("w-");
+	const scratch = boxScratch(root);
 	const folder = given.keepFolder ?? join(base, "login");
-	const home = join(base, "home");
 	if (!given.keepFolder) mkdirSync(folder, { mode: 0o700 });
-	for (const path of [root, home, `${home}/company`, `${home}/tmp`, `${home}/agent`, `${home}/agent/.codex`])
-		mkdirSync(path, { mode: 0o700 });
+	const home = await makeHome(base);
 	if (given.login) for (const [name, bytes] of loginFiles(given.login)) writeFileSync(join(folder, name), bytes, { mode: 0o600 });
 	const tapped: Tapped[] = [];
 	const commands: string[] = [];
 	const reviewed: string[] = [];
-	if (given.repository) spawnSync("/usr/bin/git", ["init", "-q", `${home}/company`]);
+	if (given.repository) await gitOnHome(home, "/company", "init", "-q");
 	const started = performance.now();
 	const box = await startClaudeCodeBox(
 		{
 			configuration: { ...configuration, ...given.parts },
-			scratchRoot: root,
+			scratchRoot: scratch,
 			login: given.key ? { apiKey: KEY, folder } : { folder },
 			...(given.key
 				? {
@@ -525,7 +550,7 @@ async function worker(standIn: StandIn, given: Given, script: Script) {
 	let inside: unknown;
 	for await (const line of box.lines)
 		if (line.includes('"type":"result"'))
-			inside = { home: readdirSync(join(home, "company")), disk: filesWith(base, [MARK]), host: hostProcessesWith(MARK), probes: probes(root) };
+			inside = { home: await namesOnHome(home), disk: filesWith(base, [MARK]), host: hostProcessesWith(MARK), probes: probes(scratch) };
 	const code = await Promise.race([box.exited, delay(5_000, "still running")]);
 	await box.close();
 	stub.close();
@@ -545,11 +570,8 @@ async function worker(standIn: StandIn, given: Given, script: Script) {
 
 async function workerRun(standIn: StandIn, given: Given & { keyPaysRun?: boolean }, script: Script) {
 	const stub = await standIn(script, given.answers);
-	const base = mkdtempSync(join(B, "r-"));
-	const root = join(base, "run");
-	const home = join(base, "home");
-	for (const path of [root, home, `${home}/company`, `${home}/tmp`, `${home}/agent`, `${home}/agent/.codex`])
-		mkdirSync(path, { mode: 0o700 });
+	const { base, root } = runPlace("r-");
+	const home = await makeHome(base);
 	const tapped: Tapped[] = [];
 	const bill = biller(given);
 	const started = performance.now();
@@ -589,9 +611,7 @@ async function workerRun(standIn: StandIn, given: Given & { keyPaysRun?: boolean
 }
 
 async function coding(standIn: StandIn, given: Given & { paid: boolean; interface?: boolean }, script: (worktree: string) => Script) {
-	const base = mkdtempSync(join(B, "c-"));
-	const root = join(base, "run");
-	const home = join(base, "home");
+	const { base, root } = runPlace("c-");
 	const { binding, authority } = nativeToolAuthorityFixture();
 	if (given.paid) {
 		const payer = { provider: "anthropic", nativeHarness: "claude-code", model: "claude-opus-5-5" };
@@ -601,12 +621,12 @@ async function coding(standIn: StandIn, given: Given & { paid: boolean; interfac
 	Object.assign(authority.identity, { sessionId: null });
 	const workerId = randomUUID();
 	const worktree = `/company/code/qorpera/test/worktrees/${workerId}`;
-	for (const path of [root, home, `${home}/tmp`, `${home}/agent`, `${home}/agent/.codex`]) mkdirSync(path, { mode: 0o700 });
-	mkdirSync(`${home}${worktree}`, { recursive: true, mode: 0o700 });
-	const git = (...args: string[]) =>
-		spawnSync("/usr/bin/git", ["-C", `${home}${worktree}`, "-c", "user.name=a", "-c", "user.email=a@b", ...args], { encoding: "utf8" }).stdout.trim();
-	git("init", "-q");
-	git("commit", "-q", "--allow-empty", "-m", "base");
+	const home = await makeHome(base);
+	if (IMAGE) await onImageHome(`mkdir -p ${worktree}`);
+	else mkdirSync(`${home}${worktree}`, { recursive: true, mode: 0o700 });
+	const git = (...args: string[]) => gitOnHome(home, worktree, ...args);
+	await git("init", "-q");
+	await git("commit", "-q", "--allow-empty", "-m", "base");
 	const answer = script(worktree);
 	let disk = filesWith(base, [MARK]);
 	const stub = await standIn((seen) => {
@@ -623,7 +643,7 @@ async function coding(standIn: StandIn, given: Given & { paid: boolean; interfac
 		claude: { model: "claude-opus-5-5", effort: "high" },
 		repository: { host: "github.com", owner: "Qorpera", name: "test", baseBranch: "main" },
 		branch: `qorpera/coding/${workerId}`,
-		baseSha: git("rev-parse", "HEAD"),
+		baseSha: await git("rev-parse", "HEAD"),
 		harnessSessionRef: null,
 		title: "Fix it",
 		goal: "Build it",
@@ -741,7 +761,8 @@ async function coding(standIn: StandIn, given: Given & { paid: boolean; interfac
 		outcome,
 		submission: work.submission,
 		staged,
-		log: git("log", "--format=%s"),
+		log: await git("log", "--format=%s"),
+		home: await namesOnHome(home),
 		seen: stub.seen,
 		boxes: boxes.map((entry) => events(entry)),
 		disk,
@@ -1043,10 +1064,10 @@ export const KEY_SCENARIOS: Record<string, (standIn: StandIn) => Promise<void>> 
 	},
 	"key-descriptor": async (standIn) => {
 		const cases: [string, Given][] = [
-			["entry does not forward", { key: true, parts: { entryPoint: `${P}/src/entry-without-key.ts` } }],
+			["entry does not forward", { key: true, parts: { entryPoint: ENTRY("without-key") } }],
 			["descriptor empty", { key: true, empty: true }],
 			["descriptor empty, a login in the folder", { key: true, empty: true, loginBeside: true }],
-			["not forwarded, a login in the folder", { key: true, loginBeside: true, parts: { entryPoint: `${P}/src/entry-without-key.ts` } }],
+			["not forwarded, a login in the folder", { key: true, loginBeside: true, parts: { entryPoint: ENTRY("without-key") } }],
 			["a key and a login in the folder", { key: true, loginBeside: true }],
 			["a login alone", { login: "max" }],
 			["descriptor empty, a login in the folder, start check passed", { login: "max", untoldKey: true, empty: true }],
@@ -1213,7 +1234,7 @@ export const KEY_SCENARIOS: Record<string, (standIn: StandIn) => Promise<void>> 
 		}
 	},
 	"key-organisation": async (standIn) => {
-		const parts = { entryPoint: `${P}/src/entry-asked.ts` };
+		const parts = { entryPoint: ENTRY("asked") };
 		for (const [name, given] of [
 			["key", { key: true }],
 			["team login", { login: "team" }],
@@ -1290,7 +1311,7 @@ export const KEY_SCENARIOS: Record<string, (standIn: StandIn) => Promise<void>> 
 		] as [string, Given][]) {
 			const ran = await conversation(
 				standIn,
-				{ ...given, parts: { entryPoint: `${P}/src/entry-asked.ts` } },
+				{ ...given, parts: { entryPoint: ENTRY("asked") } },
 				(seen) => {
 					if (seen.model.includes("haiku")) return VERDICT;
 					if (turnOf(seen) === 0) return { content: [ours("toolu_1", "read_file")] };
@@ -1406,6 +1427,7 @@ export const KEY_SCENARIOS: Record<string, (standIn: StandIn) => Promise<void>> 
 		for (const [name, given] of [
 			["key", { key: true, paid: true }],
 			["login", { login: "max", paid: true }],
+			["team login", { login: "team", paid: true }],
 			["key, an organisation's programs", { key: true, paid: true, answers: organisationPrograms(false) }],
 			["key, an organisation's own shell prefix", { key: true, paid: true, answers: organisationPrograms() }],
 			["key, for a ChatGPT run, limit raised midway", { key: true, paid: false, remainingMicrousd: 1_500_000, bill: () => RAISED }],
@@ -1436,7 +1458,7 @@ export const KEY_SCENARIOS: Record<string, (standIn: StandIn) => Promise<void>> 
 				keyOnDisk: ran.disk.hits,
 				filesLooked: ran.disk.files.length,
 				onTheRunHost: ran.disk.files.filter((file) => file.includes("organisation-") && !file.includes("/home/company/")),
-				onTheAgentsMachine: ran.disk.files.filter((file) => file.includes("/home/company/") && file.includes("organisation-")).map((file) => file.split("/").at(-1)),
+				onTheAgentsMachine: ran.home.filter((file) => file.startsWith("organisation-")),
 				reports: ran.reports,
 				stderr: ran.stderr.slice(-300),
 			});
@@ -1446,6 +1468,7 @@ export const KEY_SCENARIOS: Record<string, (standIn: StandIn) => Promise<void>> 
 		for (const [name, given] of [
 			["key", { key: true, paid: true, interface: true }],
 			["login", { login: "max", paid: true, interface: true }],
+			["team login", { login: "team", paid: true, interface: true }],
 			["key, an organisation's programs", { key: true, paid: true, interface: true, answers: organisationPrograms(false) }],
 		] as [string, Given & { paid: boolean }][]) {
 			const steps = [
@@ -1501,6 +1524,7 @@ export const KEY_SCENARIOS: Record<string, (standIn: StandIn) => Promise<void>> 
 		for (const [name, given] of [
 			["key", { key: true, reviewed: true, repository: true }],
 			["login", { login: "max", reviewed: true, repository: true }],
+			["team login", { login: "team", reviewed: true, repository: true }],
 		] as [string, Given][]) {
 			const steps: [string, unknown][] = [
 				["Bash", { command: "echo one > /company/a.txt; cat /company/a.txt; pwd" }],

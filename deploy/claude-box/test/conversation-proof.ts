@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { createServer } from "node:https";
 import { type AddressInfo, createConnection } from "node:net";
 import { join } from "node:path";
 import { CloudActionReviewChannel } from "../../../packages/runtime/src/cloud-action-review.ts";
+import { claudeBoxProblemHere } from "../../../packages/runtime/src/cloud-claude-box.ts";
 import { claudeRunInstructions, claudeRunTools } from "../../../packages/runtime/src/cloud-claude-run-offer.ts";
 import { runCloudClaudeToolSession } from "../../../packages/runtime/src/cloud-claude-tool-session.ts";
 import { nativeRuntimeFailureMetadata } from "../../../packages/runtime/src/cloud-native-failure.ts";
@@ -16,19 +17,8 @@ import type { CloudNativeToolBinding, CloudNativeToolIdentity } from "../../../p
 import { cloudRoutineDecisionTool, cloudRoutineTools } from "../../../packages/runtime/src/cloud-routine-tools.ts";
 import { cloudRunResumeComposer } from "../../../packages/runtime/src/memory-tree/run-work.ts";
 import { type KeyProofReply, KEY_SCENARIOS, runKeyScenario } from "./key-proof.ts";
+import { configuration, P, runPlace } from "./proof-place.ts";
 
-const P = "/opt/qorpera-conv-proof";
-const B = "/var/lib/conv-proof";
-const configuration = {
-	binary: `${P}/claude`,
-	entryPoint: `${P}/src/cloud-native-isolation-child.ts`,
-	shellClient: `${P}/src/client.mjs`,
-	stage: "/nonexistent",
-	namespaceHelper: "/nonexistent",
-	sshfs: "/nonexistent",
-	bwrap: "/usr/bin/bwrap",
-	node: process.execPath,
-};
 const CANARY = "CANARY-CREDENTIAL-0123456789";
 const EMAIL = "member-canary@example.test";
 
@@ -551,8 +541,7 @@ async function run(name: string): Promise<void> {
 	for (const key of Object.keys(notes)) delete notes[key];
 	executed.length = 0;
 	const stub = await standIn(scenario.script);
-	const root = join(mkdtempSync(join(B, "r-")), "run");
-	mkdirSync(root, { mode: 0o700 });
+	const { root } = runPlace("r-");
 	const views: Ran["views"] = [];
 	const companyId = scenario.identity?.companyId ?? randomUUID();
 	const runId = scenario.identity?.runId ?? randomUUID();
@@ -661,6 +650,10 @@ async function run(name: string): Promise<void> {
 }
 
 const wanted = process.argv.slice(3);
+if (wanted.includes("host")) {
+	console.log(`HOST ${JSON.stringify({ uid: process.getuid?.(), problem: await claudeBoxProblemHere() })}`);
+	process.exit(0);
+}
 for (const name of wanted.filter((entry) => entry in KEY_SCENARIOS)) await runKeyScenario(name, standIn);
 const plain = wanted.filter((entry) => !(entry in KEY_SCENARIOS));
 for (const name of wanted.length ? plain : Object.keys(SCENARIOS).filter((entry) => entry !== "long")) await run(name);
