@@ -5,9 +5,6 @@
 # (qorpera-claude-box-ns, a root-owned util-linux `unshare` that its AppArmor profile lets make a user namespace with
 # its capabilities; Ubuntu's own profile denies every capability to anything bwrap starts, and to `unshare`):
 #
-#   qorpera-claude-box-ns --user --map-current-user --keep-caps --mount --pid --fork --kill-child --mount-proc -- \
-#     /bin/bash <this file> <mount point> <sshfs> <sshfs options> -- /usr/bin/bwrap <the box's arguments>
-#
 # Descriptors: 4 is the home's SFTP stream towards sshfs, 5 is sshfs's towards the home (the run's host carries both
 # over the home's file channel), 3 is the made-up or real sign-in for Claude Code when the run has a token (absent
 # otherwise). This stage never reads 3; sshfs never gets it.
@@ -18,11 +15,11 @@
 # the same paths. When the box ends, the mount and sshfs end; when the run's host kills this namespace, everything in
 # it ends with its first process, and the mount with the namespace.
 set -uo pipefail
-mnt=${1:?} sshfs=${2:?} options=${3:?}
-shift 3
+mnt=${1:?} sshfs=${2:?} options=${3:?} program=${4:?}
+shift 4
 [[ ${1:-} == -- ]] || exit 64
 shift
-[[ -d $mnt && -x $sshfs && $options =~ ^[a-z_,=0-9]+$ ]] || exit 64
+[[ -d $mnt && -x $sshfs && -x $program && $options =~ ^[a-z_,=0-9]+$ ]] || exit 64
 "$sshfs" -f -o "$options" x:/ "$mnt" <&4 >&5 3<&- &
 fs=$!
 exec 4<&- 5>&-
@@ -44,6 +41,26 @@ exec 6<&0
 setpriv --inh-caps=-all --ambient-caps=-all --bounding-set=-all -- "$@" <&6 6<&- &
 box=$!
 exec 3<&- 6<&- 0</dev/null
+# WHY: an organisation's settings may name any program by its path; Claude Code stays stopped until its own file and the
+# folders it may write can start nothing on this host.
+seal() {
+	local exe pid
+	for _ in $(seq 1 1000); do
+		for exe in /proc/[0-9]*/exe; do
+			[[ $exe -ef $program ]] || continue
+			pid=${exe#/proc/}
+			pid=${pid%/exe}
+			mount -N "$pid" -o remount,bind,noexec,nosuid,nodev /slot/config &&
+				mount -N "$pid" -o remount,bind,noexec,nosuid,nodev /slot/home &&
+				mount -N "$pid" -o remount,bind,ro,noexec,nosuid,nodev /opt/claude/claude
+			return
+		done
+		kill -0 "$box" 2>/dev/null || return 1
+		sleep 0.01
+	done
+	return 1
+}
+seal || kill "$box" 2>/dev/null
 wait "$box"
 rc=$?
 umount -l "$mnt" 2>/dev/null

@@ -11,6 +11,9 @@ const REPORT_MS = 10_000;
 const UNANSWERED_STOPS = 2;
 const LONG_PROMPT_TOKENS = 100_000;
 const CHARS_PER_TOKEN = 3;
+const MODEL_NAME = /^[A-Za-z0-9._:@/[\]-]{1,120}$/;
+export const CLAUDE_KEY_GO_ON =
+	"Your work was cut off for a moment and goes on now, from where you stopped. A tool call without a result may have run: look before you make it again.";
 const HOLD_REASONS = ["cap", "credit", "own_limit", "anthropic_cap", "busy", "refused", "removed"] as const;
 const HOLDS: readonly string[] = ["cap", "credit", "own_limit", "anthropic_cap", "busy"];
 const OWN_LIMIT = /you have reached your specified [a-z ]{0,40}usage limits/i;
@@ -34,7 +37,8 @@ export interface ClaudeKeyProblem {
 }
 
 export type ClaudeKeyFailure =
-	| { readonly kind: "refused" | "credit" | "anthropic_cap" | "brief" | "no_access" | "outage" | "budget" }
+	| { readonly kind: "refused" | "credit" | "anthropic_cap" | "brief" | "no_access" | "outage" }
+	| { readonly kind: "budget" }
 	| { readonly kind: "own_limit"; readonly until: string | null };
 
 export function claudeKeyFailure(event: Record<string, unknown>, words = ""): ClaudeKeyFailure | null {
@@ -66,7 +70,7 @@ export function claudeKeyProblem(failure: ClaudeKeyFailure | null): ClaudeKeyPro
 }
 
 export interface ClaudeKeyEnd {
-	readonly reason: ClaudeKeyStop["reason"] | ClaudeKeyFailure["kind"];
+	readonly reason: ClaudeKeyStop["reason"] | Exclude<ClaudeKeyFailure["kind"], "budget">;
 	readonly words: string;
 	readonly signal: NativeRuntimeUsageSignal | null;
 	readonly holdUntil: string | null;
@@ -75,13 +79,12 @@ export interface ClaudeKeyEnd {
 
 export function claudeKeyEnd(meter: ClaudeKeyMeter, failure: ClaudeKeyFailure | null): ClaudeKeyEnd | null {
 	const stop = meter.stop;
-	if (failure) {
-		const signals: Record<ClaudeKeyFailure["kind"], NativeRuntimeUsageSignal | null> = {
+	if (failure && failure.kind !== "budget") {
+		const signals: Record<Exclude<ClaudeKeyFailure["kind"], "budget">, NativeRuntimeUsageSignal | null> = {
 			refused: "sign_in_refused",
 			credit: "usage_limit",
 			own_limit: "usage_limit",
 			anthropic_cap: "usage_limit",
-			budget: "usage_limit",
 			brief: "rate_limited",
 			outage: "provider_outage",
 			no_access: null,
@@ -100,18 +103,18 @@ export function claudeKeyEnd(meter: ClaudeKeyMeter, failure: ClaudeKeyFailure | 
 		words: claudeKeyStopWords(stop.reason),
 		signal: claudeKeyStopSignal(stop),
 		holdUntil: stop.holdUntil,
-		held: stop.reason !== "unanswered",
+		held: stop.reason !== "unanswered" && stop.reason !== "not_open",
 	};
 }
 
 export interface ClaudeKeyStop {
-	readonly reason: (typeof HOLD_REASONS)[number] | "unanswered";
+	readonly reason: (typeof HOLD_REASONS)[number] | "unanswered" | "not_open";
 	readonly holdUntil: string | null;
 }
 
 export function claudeKeyStopSignal(stop: ClaudeKeyStop): NativeRuntimeUsageSignal | null {
 	if (HOLDS.includes(stop.reason)) return "usage_limit";
-	return stop.reason === "unanswered" ? null : "sign_in_refused";
+	return stop.reason === "unanswered" || stop.reason === "not_open" ? null : "sign_in_refused";
 }
 
 export function claudeKeyStopWords(reason: ClaudeKeyStop["reason"] | "no_access" | "outage"): string {
@@ -129,6 +132,8 @@ export function claudeKeyStopWords(reason: ClaudeKeyStop["reason"] | "no_access"
 			return "Anthropic no longer accepts the member's Claude API key";
 		case "removed":
 			return "The member removed their Claude API key";
+		case "not_open":
+			return "Claude API keys cannot be used here right now";
 		case "unanswered":
 			return "What this work costs could not be recorded, so it was stopped";
 		case "no_access":
@@ -138,8 +143,7 @@ export function claudeKeyStopWords(reason: ClaudeKeyStop["reason"] | "no_access"
 	}
 }
 
-export function claudeKeyFailureWords(failure: ClaudeKeyFailure): string {
-	if (failure.kind === "budget") return claudeKeyStopWords("cap");
+export function claudeKeyFailureWords(failure: Exclude<ClaudeKeyFailure, { kind: "budget" }>): string {
 	return claudeKeyStopWords(failure.kind === "brief" ? "busy" : failure.kind);
 }
 
@@ -212,12 +216,35 @@ function emptyUse(): ModelUse {
 	};
 }
 
+function usedSince(all: unknown, before: Fields | undefined): Fields {
+	const used = Object.entries(fields(all)).filter(([model]) => MODEL_NAME.test(model));
+	if (!before) return Object.fromEntries(used);
+	return Object.fromEntries(
+		used.map(([model, value]) => {
+			const known = fields(before[model]);
+			const since = Object.entries(fields(value)).map(([name, amount]) => [
+				name,
+				typeof amount === "number" ? amount - count(known[name]) : amount,
+			]);
+			return [model, Object.fromEntries(since)];
+		}),
+	);
+}
+
+// WHY: a resumed session's totals hold what its earlier processes spent, and those were booked by their own reports.
+function spentBefore(result: Record<string, unknown>): { dollars: number; models: Fields } {
+	const since = fields(result.model_usage_since_last_result);
+	const dollars = Object.values(since).reduce<number>((sum, value) => sum + Number(fields(value).costUSD ?? 0), 0);
+	return { dollars: Number(result.total_cost_usd ?? 0) - dollars, models: usedSince(result.modelUsage, since) };
+}
+
 export class ClaudeKeyProcess {
 	readonly #meter: ClaudeKeyMeter;
 	readonly #processId = randomUUID();
 	readonly #part: ClaudeKeyPart;
 	readonly #responses = new Map<string, Response>();
 	readonly #settled = new Map<string, Counts & { searches: number }>();
+	#before: { readonly dollars: number; readonly models: Fields } | null = null;
 	#cost: number | null = null;
 	#worked = false;
 	#problem: ClaudeKeyProblem | null = null;
@@ -231,6 +258,7 @@ export class ClaudeKeyProcess {
 	}
 
 	began(id: string, model: string, usage: unknown): void {
+		if (!MODEL_NAME.test(model)) return;
 		const known = this.#responses.get(id);
 		const counts = claudeKeyCounts(usage);
 		if (!known) {
@@ -267,12 +295,13 @@ export class ClaudeKeyProcess {
 	}
 
 	settle(result: Record<string, unknown>, resumed = false): void {
-		const models = fields(resumed ? result.model_usage_since_last_result : result.modelUsage);
-		const dollars = resumed
-			? Object.values(models).reduce<number>((sum, value) => sum + Number(fields(value).costUSD ?? 0), 0)
-			: result.total_cost_usd;
-		if (typeof dollars === "number" && Number.isFinite(dollars))
-			this.#cost = Math.max(this.#cost ?? 0, Math.ceil(Math.max(0, dollars) * 1_000_000));
+		const total = result.total_cost_usd;
+		if (resumed) this.#before ??= spentBefore(result);
+		const models = usedSince(result.modelUsage, this.#before?.models);
+		if (typeof total === "number" && Number.isFinite(total)) {
+			const microdollars = Math.max(0, total - (this.#before?.dollars ?? 0)) * 1_000_000;
+			this.#cost = Math.max(this.#cost ?? 0, Math.ceil(Number(microdollars.toFixed(3))));
+		}
 		for (const response of this.#responses.values()) if (Object.hasOwn(models, response.model)) response.exact = true;
 		for (const [model, value] of Object.entries(models)) {
 			const usage = fields(value);
@@ -298,6 +327,11 @@ export class ClaudeKeyProcess {
 				searches: Math.max(settled.searches, known?.searches ?? 0),
 			});
 		}
+	}
+
+	async goesOnAfterBudget(): Promise<boolean> {
+		if (await this.#meter.hasRoom(this)) return this.#responses.size > 0;
+		return false;
 	}
 
 	#models(): ({ readonly model: string } & ModelUse)[] {
@@ -452,6 +486,15 @@ export class ClaudeKeyMeter {
 		await this.process(part).report(true);
 		if (this.#remaining === 0) this.end({ reason: "cap", holdUntil: null });
 		return this.#stop;
+	}
+
+	async hasRoom(use: ClaudeKeyProcess): Promise<boolean> {
+		for (let asked = 0; asked < UNANSWERED_STOPS && !this.#stop; asked += 1) {
+			await use.report(true);
+			if (this.#unanswered === 0) break;
+		}
+		if (this.#remaining === 0) this.end({ reason: "cap", holdUntil: null });
+		return this.#stop === null;
 	}
 
 	async tell(report: ClaudeKeyReport): Promise<boolean> {

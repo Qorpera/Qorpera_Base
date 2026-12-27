@@ -129,6 +129,26 @@ export function tagNativeRuntimeFailure(
 	return failure;
 }
 
+export const CLAUDE_ORGANISATION_SETTINGS_CODE = "CLAUDE_ORGANISATION_SETTINGS";
+export const CLAUDE_KEY_NO_ACCESS_CODE = "CLAUDE_KEY_NO_ACCESS";
+export type NativeRuntimeFailureCode = typeof CLAUDE_ORGANISATION_SETTINGS_CODE | typeof CLAUDE_KEY_NO_ACCESS_CODE;
+
+const named = new WeakMap<Error, NativeRuntimeFailureCode>();
+export function nameNativeRuntimeFailure<T extends Error>(error: T, code: NativeRuntimeFailureCode): T {
+	named.set(error, code);
+	return error;
+}
+
+export function nativeRuntimeFailureCode(error: unknown): NativeRuntimeFailureCode | undefined {
+	let current = error;
+	for (let depth = 0; depth < 8 && current instanceof Error; depth++) {
+		const code = named.get(current);
+		if (code) return code;
+		current = current.cause;
+	}
+	return undefined;
+}
+
 export function assertNativeEngine(nativeHarness: string): void {
 	if (nativeHarness !== "codex-cli")
 		throw tagNativeRuntimeFailure(

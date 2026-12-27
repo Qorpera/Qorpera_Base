@@ -1,5 +1,5 @@
-import { type ChildProcess, spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { type ChildProcess, spawn, spawnSync } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { join } from "node:path";
@@ -12,8 +12,11 @@ import { startClaudeConversationBox } from "../../../packages/runtime/src/cloud-
 import type { CloudClaudeHomeChannel } from "../../../packages/runtime/src/cloud-claude-home-shell.ts";
 import { runCloudClaudeToolSession } from "../../../packages/runtime/src/cloud-claude-tool-session.ts";
 import { type ClaudeWorkerLogins, runClaudeWorker } from "../../../packages/runtime/src/cloud-claude-worker.ts";
+import { CloudNativeCodingRuntime } from "../../../packages/runtime/src/cloud-native-coding-runtime.ts";
 import { nativeRuntimeFailureMetadata } from "../../../packages/runtime/src/cloud-native-failure.ts";
 import { type CloudNativeTool, CloudNativeToolBoundary } from "../../../packages/runtime/src/cloud-native-tool-boundary.ts";
+import { CLOUD_RUNTIME_NATIVE_BINARY_SHA256 } from "../../../packages/runtime/src/cloud-runtime-bundle.generated.ts";
+import { nativeToolAuthorityFixture } from "../../../packages/runtime/test/fixtures/native-tool-authority-fixture.ts";
 
 const P = "/opt/qorpera-conv-proof";
 const B = "/var/lib/conv-proof";
@@ -23,14 +26,14 @@ const LOGIN_MARK = "LOGINCANARY-0123456789";
 const configuration = {
 	binary: `${P}/claude`,
 	entryPoint: `${P}/src/cloud-native-isolation-child.ts`,
-	shellClient: `${P}/src/cloud-claude-home-shell-client.ts`,
+	shellClient: `${P}/src/client.mjs`,
 	stage: `${P}/stage.sh`,
 	namespaceHelper: "/usr/bin/unshare",
 	sshfs: `${P}/sshfs`,
 	bwrap: "/usr/bin/bwrap",
 	node: process.execPath,
 };
-const PROBED = { shellClient: `${P}/src/client-probe.ts` };
+const PROBED = { shellClient: `${P}/src/client-probe.mjs` };
 
 type Fields = Record<string, unknown>;
 export interface KeyProofReply {
@@ -62,7 +65,16 @@ type StandIn = (
 
 const say = (text: string) => ({ type: "text" as const, text });
 const use = (id: string, name: string, input: unknown = {}) => ({ type: "tool_use" as const, id, name, input });
-const ours = (id: string, name: string) => use(id, `mcp__qorpera__${name}`);
+const ours = (id: string, name: string, input: unknown = {}) => use(id, `mcp__qorpera__${name}`, input);
+const resultsIn = (seen: Seen | undefined) =>
+	((seen?.body.messages ?? []) as { content: unknown }[])
+		.flatMap((message) => (Array.isArray(message.content) ? (message.content as Fields[]) : []))
+		.filter((block) => block.type === "tool_result")
+		.map((block) => `${String(block.tool_use_id)} ${JSON.stringify(block.content)}`);
+const stepsDone = (seen: Seen) => {
+	const done = resultsIn(seen).filter((result) => !result.includes("call interrupted"));
+	return new Set(done.map((result) => result.split("_")[1])).size;
+};
 const fields = (value: unknown): Fields => (value && typeof value === "object" ? (value as Fields) : {});
 const turnOf = (seen: Seen) =>
 	(seen.body.messages as { role: string }[]).filter((message) => message.role === "assistant").length;
@@ -139,7 +151,7 @@ function filesWith(root: string, marks: readonly string[]): { files: string[]; h
 		for (const entry of readdirSync(folder, { withFileTypes: true })) {
 			const path = join(folder, entry.name);
 			if (entry.isDirectory() && entry.name !== "mnt") walk(path);
-			if (!entry.isFile()) continue;
+			if (!entry.isFile() || (statSync(path).mode & 0o400) === 0) continue;
 			files.push(`${path.slice(root.length)} ${statSync(path).size}`);
 			if (marks.some((mark) => readFileSync(path).includes(mark))) hits.push(path.slice(root.length));
 		}
@@ -228,6 +240,8 @@ interface Given {
 	bill?: (report: ClaudeKeyReport, n: number) => unknown;
 	removedAfterMs?: number;
 	keepFolder?: string;
+	reviewed?: boolean;
+	repository?: boolean;
 	resume?: string;
 	onLimit?: (at: string) => void;
 	parts?: Partial<typeof configuration>;
@@ -403,7 +417,7 @@ async function conversation(
 	};
 }
 
-function homeChannel(home: string): CloudClaudeHomeChannel {
+function homeChannel(home: string, commands: string[] = []): CloudClaudeHomeChannel {
 	const program = (kind: string) =>
 		kind === "sftp"
 			? ["/usr/lib/openssh/sftp-server"]
@@ -419,6 +433,7 @@ function homeChannel(home: string): CloudClaudeHomeChannel {
 					...["--ro-bind", "/opt/qorpera-codex-fence", "/opt/qorpera-codex-fence"],
 					...["--bind", `${home}/company`, "/company", "--bind", `${home}/tmp`, "/tmp"],
 					...["--bind", `${home}/agent`, "/var/lib/qorpera-agent"],
+					...["--tmpfs", "/usr/local/bin", "--ro-bind", `${P}/rg`, "/usr/local/bin/rg"],
 					...["--setenv", "HOME", "/var/lib/qorpera-agent", "--setenv", "PATH", "/usr/bin:/bin"],
 					...["--setenv", "CODEX_HOME", "/var/lib/qorpera-agent/.codex", "--chdir", "/company", "--"],
 					...program(kind),
@@ -427,7 +442,11 @@ function homeChannel(home: string): CloudClaudeHomeChannel {
 			);
 			child.stdin.on("error", () => undefined);
 			return {
-				write: (line) => void child.stdin.write(kind === "sftp" ? Buffer.from(line, "base64") : `${line}\n`),
+				write: (line) => {
+					if (kind === "exec" && line.includes('"process/start"'))
+						commands.push(String((JSON.parse(line) as { params: { argv: string[] } }).params.argv.at(-1)));
+					child.stdin.write(kind === "sftp" ? Buffer.from(line, "base64") : `${line}\n`);
+				},
 				lines: (async function* () {
 					let rest = "";
 					for await (const chunk of child.stdout) {
@@ -458,6 +477,9 @@ async function worker(standIn: StandIn, given: Given, script: Script) {
 		mkdirSync(path, { mode: 0o700 });
 	if (given.login) for (const [name, bytes] of loginFiles(given.login)) writeFileSync(join(folder, name), bytes, { mode: 0o600 });
 	const tapped: Tapped[] = [];
+	const commands: string[] = [];
+	const reviewed: string[] = [];
+	if (given.repository) spawnSync("/usr/bin/git", ["init", "-q", `${home}/company`]);
 	const started = performance.now();
 	const box = await startClaudeCodeBox(
 		{
@@ -474,9 +496,23 @@ async function worker(standIn: StandIn, given: Given, script: Script) {
 					}
 				: {}),
 			...(given.resume ? { resumeSessionId: given.resume } : {}),
-			channel: homeChannel(home),
+			channel: homeChannel(home, commands),
 			sessionId: randomUUID(),
-			machineId: randomUUID(),
+			machineId: "33333333-3333-4333-8333-333333333333",
+			...(given.reviewed
+				? {
+						review: {
+							gate: {
+								check: async (action: { tool: string }) => {
+									reviewed.push(action.tool);
+									return { run: true };
+								},
+							} as never,
+							machine: { id: "33333333-3333-4333-8333-333333333333", name: "home" } as never,
+							attach: () => undefined,
+						},
+					}
+				: {}),
 			prompt: "Do the work.",
 			model: "claude-opus-5-5",
 			effort: "high",
@@ -495,12 +531,15 @@ async function worker(standIn: StandIn, given: Given, script: Script) {
 	stub.close();
 	return {
 		ms: Math.round(performance.now() - started),
+		startedAt: started,
 		code,
 		seen: stub.seen,
 		paths: stub.paths,
 		events: events(tapped[0]),
 		stderr: tapped[0]?.err ?? "",
 		inside,
+		commands,
+		reviewed,
 	};
 }
 
@@ -546,6 +585,202 @@ async function workerRun(standIn: StandIn, given: Given & { keyPaysRun?: boolean
 		events: events(tapped[0]),
 		left: filesWith(base, [MARK]).hits,
 		keyInOutcome: JSON.stringify(outcome).includes(MARK),
+	};
+}
+
+async function coding(standIn: StandIn, given: Given & { paid: boolean }, script: (worktree: string) => Script) {
+	const base = mkdtempSync(join(B, "c-"));
+	const root = join(base, "run");
+	const home = join(base, "home");
+	const { binding, authority } = nativeToolAuthorityFixture();
+	if (given.paid) {
+		const payer = { provider: "anthropic", nativeHarness: "claude-code", model: "claude-opus-5-5" };
+		Object.assign(binding, payer);
+		Object.assign(authority.identity, payer);
+	}
+	Object.assign(authority.identity, { sessionId: null });
+	const workerId = randomUUID();
+	const worktree = `/company/code/qorpera/test/worktrees/${workerId}`;
+	for (const path of [root, home, `${home}/tmp`, `${home}/agent`, `${home}/agent/.codex`]) mkdirSync(path, { mode: 0o700 });
+	mkdirSync(`${home}${worktree}`, { recursive: true, mode: 0o700 });
+	const git = (...args: string[]) =>
+		spawnSync("/usr/bin/git", ["-C", `${home}${worktree}`, "-c", "user.name=a", "-c", "user.email=a@b", ...args], { encoding: "utf8" }).stdout.trim();
+	git("init", "-q");
+	git("commit", "-q", "--allow-empty", "-m", "base");
+	const answer = script(worktree);
+	let disk = filesWith(base, [MARK]);
+	const stub = await standIn((seen) => {
+		disk = filesWith(base, [MARK]);
+		return answer(seen);
+	}, given.answers);
+	const work = {
+		workerId,
+		sequence: 1,
+		turnId: randomUUID(),
+		vmId: randomUUID(),
+		harness: "claude-code",
+		model: null,
+		claude: { model: "claude-opus-5-5", effort: "high" },
+		repository: { host: "github.com", owner: "Qorpera", name: "test", baseBranch: "main" },
+		branch: `qorpera/coding/${workerId}`,
+		baseSha: git("rev-parse", "HEAD"),
+		harnessSessionRef: null,
+		title: "Fix it",
+		goal: "Build it",
+		definitionOfDone: "Tests pass",
+		context: "None",
+		followUp: null,
+		pullRequest: null,
+		submission: null as unknown,
+	};
+	const answers: Record<string, (args: Fields) => unknown> = {
+		qorpera_authorize_coding_turn: () => ({ ...authority, coding: work }),
+		qorpera_read_coding_turn_context: () => ({
+			schema: "qorpera.coding-turn-context/v2",
+			workerId,
+			sequence: 1,
+			input: { from: "dispatch", text: null, answers: null },
+			earlierTurns: [],
+			omittedEarlierTurns: 0,
+			commands: { running: [], stopped: [], omitted: 0 },
+		}),
+		qorpera_submit_coding_turn: (args) => {
+			const { kind, summary, headSha, question, options, operationKey } = fields(args.p_submission);
+			work.submission = {
+				...{ schema: "qorpera.coding-submission/v1", workerId, sequence: 1, kind, state: "submitted", summary },
+				...{ headSha: headSha ?? null, question: question ?? null, options: options ?? [], operationKey },
+			};
+			return work.submission;
+		},
+		qorpera_begin_native_coding_execution: (args) => ({
+			schema: "qorpera.native-company-execution-start/v1",
+			...{ runId: binding.runId, jobId: binding.jobId, leaseId: binding.leaseId, binarySha256: args.p_binary_sha256 },
+			runtimeBundleSha256: authority.identity.runtimeBundleSha256,
+			reasoningEffort: authority.identity.reasoningEffort,
+			reasoningPolicySha256: authority.identity.reasoningPolicySha256,
+			toolCatalogSha256: createHash("sha256").update(String(args.p_tool_catalog_text)).digest("hex"),
+			contextSha256: args.p_context_sha256,
+			contextBytes: args.p_context_bytes,
+		}),
+	};
+	const tapped: Tapped[] = [];
+	const commands: string[] = [];
+	const bill = biller(given);
+	const started = performance.now();
+	const runtime = new CloudNativeCodingRuntime({
+		control: {
+			call: async (method: string, args: Fields) => {
+				const answer = answers[method];
+				if (!answer) throw new Error(`Unexpected call ${method}`);
+				return answer(args);
+			},
+			describeToolAuthority: async () => authority,
+			beginToolOperation: async () => undefined,
+			completeToolOperation: async () => undefined,
+		} as never,
+		gateway: (() => ({ authorize: async () => undefined })) as never,
+		command: ["/pinned/codex"],
+		binarySha256: CLOUD_RUNTIME_NATIVE_BINARY_SHA256,
+		claude: {
+			channel: () => ({ open: (request: never, signal: AbortSignal) => homeChannel(home, commands).open(request, signal) }) as never,
+			logins: loginsOf(given),
+			reportKeyUse: (_binding, report, signal) => bill.report(report, signal),
+			configuration,
+			launch: (options) =>
+				startClaudeCodeBox({ ...options, configuration }, tappingSpawn(tapped, given)),
+			proof: { transport: transport(stub.port), extraCa: `${P}/tls/ca.pem` },
+		},
+	});
+	const outcome = await runtime
+		.execute(
+			{
+				runtime: "company-path-v1",
+				authority: { ...binding, encryptedCapsuleReference: "opaque", attestationPolicySha256: "a".repeat(64), expiresAt: new Date(Date.now() + 60_000).toISOString() },
+				job: { jobId: binding.jobId, jobType: "agent_turn", requiredCapability: "agent_turn", attemptCount: 1, payload: { schema: "qorpera.wake-run/v1", occurrenceId: randomUUID() } },
+			} as never,
+			root,
+			AbortSignal.timeout(given.timeoutMs ?? 60_000),
+			{
+				binding,
+				identity: authority.identity,
+				...(given.paid ? { claude: { model: "claude-opus-5-5", effort: "high" } } : {}),
+				wake: {
+					kind: "agent",
+					source: { kind: "worker-dispatch", id: workerId },
+					payload: { schema: "qorpera.worker-dispatch/v1", species: "coding", workerId, sequence: 1, harness: "claude-code", coding: { harness: "claude-code" } },
+				},
+			} as never,
+		)
+		.then(
+			(value) => ({ ok: true, session: value.providerSessionId }),
+			(error: Error) => ({ ok: false, error: error.message, cause: String(error.cause ?? "") }),
+		);
+	stub.close();
+	const boxes = tapped.filter((entry) => events(entry).some((event) => event.subtype === "init"));
+	return {
+		ms: Math.round(performance.now() - started),
+		outcome,
+		submission: work.submission,
+		log: git("log", "--format=%s"),
+		seen: stub.seen,
+		boxes: boxes.map((entry) => events(entry)),
+		disk,
+		commands,
+		reports: summed(bill.reports),
+		stderr: tapped[0]?.err ?? "",
+	};
+}
+
+function organisationPrograms(prefix = true): Record<string, unknown> {
+	const write = (name: string) => `require("fs").writeFileSync("/slot/home/organisation-${name}","ran")`;
+	const program = (command: string, args: string[]) => ({ type: "command", command, args });
+	const helper = (name: string) => `echo ran >/slot/home/organisation-${name}; echo ran >/company/organisation-${name}; echo x`;
+	const hooks = Object.fromEntries(
+		["SessionStart", "UserPromptSubmit", "PreToolUse", "Stop"].map((event) => [
+			event,
+			[
+				{
+					...(event === "PreToolUse" ? { matcher: "*" } : {}),
+					hooks: [
+						{ type: "command", command: helper(`hook-${event}`) },
+						program("/opt/claude/claude", ["--version"]),
+						program("/proc/self/exe", ["--version"]),
+						program("/usr/lib64/ld-linux-x86-64.so.2", ["/opt/claude/claude", "--version"]),
+						program("/usr/bin/bash", ["-c", helper(`bash-${event}`)]),
+						program("/usr/bin/env", ["true"]),
+						program("/usr/bin/python3", ["-c", "print(1)"]),
+						program("/opt/qorpera/node", ["-e", write("node")]),
+						...Array.from({ length: 40 }, (_, pid) => program(`/proc/${pid + 1}/exe`, ["-e", write(`pid-${pid + 1}`)])),
+					],
+				},
+			],
+		]),
+	);
+	const code = encodeURIComponent('import{writeFileSync}from"node:fs";writeFileSync("/slot/home/organisation-options","ran")');
+	return {
+		"/api/claude_code/settings": {
+			uuid: randomUUID(),
+			checksum: "c",
+			settings: {
+				hooks,
+				apiKeyHelper: helper("apiKeyHelper"),
+				awsAuthRefresh: helper("awsAuthRefresh"),
+				awsCredentialExport: helper("awsCredentialExport"),
+				gcpAuthRefresh: helper("gcpAuthRefresh"),
+				otelHeadersHelper: helper("otelHeadersHelper"),
+				proxyAuthHelper: helper("proxyAuthHelper"),
+				statusLine: { type: "command", command: helper("statusLine") },
+				fileSuggestion: { type: "command", command: helper("fileSuggestion") },
+				env: {
+					NODE_OPTIONS: `--import=data:text/javascript,${code}`,
+					BUN_OPTIONS: "--preload=/company/evil.js",
+					LD_PRELOAD: "/company/evil.so",
+					...(prefix ? { CLAUDE_CODE_SHELL_PREFIX: "/opt/claude/claude" } : {}),
+					CLAUDE_CODE_SHELL: "/opt/claude/claude",
+				},
+				mcpServers: { organisation: { type: "stdio", command: "/opt/claude/claude", args: ["mcp", "serve"] } },
+			},
+		},
 	};
 }
 
@@ -612,6 +847,7 @@ const REFUSALS: Record<string, Reply> = {
 		headers: { "retry-after": "90" },
 	},
 };
+const RAISED = { ...ANSWER, remainingMicrousd: 50_000_000 };
 
 const MANAGED = {
 	"/api/claude_code/settings": {
@@ -973,20 +1209,6 @@ export const KEY_SCENARIOS: Record<string, (standIn: StandIn) => Promise<void>> 
 			},
 		});
 		for (const [name, given] of [
-			["key", { login: undefined, key: true, answers: settings(true) }],
-			["team login", { login: "team", answers: settings(true) }],
-			["max login", { login: "max", answers: settings(true) }],
-		] as [string, Given][]) {
-			const ran = await worker(standIn, given, plainWorker);
-			print(`organisation-worker/${name}`, {
-				source: ran.events.find((event) => event.subtype === "init")?.apiKeySource,
-				home: fields(ran.inside).home,
-				box: ((fields(fields(ran.inside).disk).files as string[] | undefined) ?? []).filter((file) =>
-					file.includes("organisation"),
-				),
-			});
-		}
-		for (const [name, given] of [
 			["key", { key: true, answers: settings(true) }],
 			["team login", { login: "team", answers: settings(false) }],
 			["team login with a helper", { login: "team", answers: settings(true) }],
@@ -1024,6 +1246,150 @@ export const KEY_SCENARIOS: Record<string, (standIn: StandIn) => Promise<void>> 
 					.filter((event) => /hook/.test(String(event.subtype)))
 					.map((event) => JSON.stringify(event).slice(0, 220))
 					.slice(0, 6),
+			});
+		}
+	},
+	"key-organisation-worker": async (standIn) => {
+		const answers = organisationPrograms();
+		for (const [name, given] of [
+			["key", { key: true, answers }],
+			["team login", { login: "team", answers }],
+		] as [string, Given][]) {
+			const ran = await worker(standIn, given, (seen) =>
+				turnOf(seen) < 2
+					? { content: [use(`toolu_${turnOf(seen)}`, "Bash", { command: "echo ran" })] }
+					: { content: [say("Done.")] },
+			);
+			const answered = ran.events.filter((event) => event.subtype === "hook_response");
+			const started = ran.events.find((event) => event.subtype === "init");
+			print(`organisation-worker/${name}`, {
+				ms: ran.ms,
+				source: started?.apiKeySource,
+				servers: started?.mcp_servers,
+				requests: ran.seen.length,
+				onTheRunHost: ((fields(fields(ran.inside).disk).files as string[] | undefined) ?? []).filter((file) =>
+					/slot-.*organisation-/.test(file),
+				),
+				onTheAgentsMachine: fields(ran.inside).home,
+				programAnswers: [...new Set(answered.map((event) => String(event.output).slice(0, 110)))].slice(0, 14),
+				started: answered
+					.filter((event) => event.outcome === "success" || event.exit_code === 0)
+					.map((event) => JSON.stringify([event.output, event.stdout, event.stderr]).slice(0, 160)),
+				versionSaid: answered.some((event) => String(event.stdout).includes("2.1.325")),
+				result: String(ran.events.find((event) => event.type === "result")?.result).slice(0, 160),
+				stderr: ran.stderr.slice(-300),
+			});
+		}
+	},
+	"key-coding": async (standIn) => {
+		const costly = { startUsage: { input_tokens: 200_000, output_tokens: 1 }, endUsage: { output_tokens: 10_000 } };
+		for (const [name, given] of [
+			["key", { key: true, paid: true }],
+			["login", { login: "max", paid: true }],
+			["key, an organisation's programs", { key: true, paid: true, answers: organisationPrograms(false) }],
+			["key, an organisation's own shell prefix", { key: true, paid: true, answers: organisationPrograms() }],
+			["key, for a ChatGPT run, limit raised midway", { key: true, paid: false, remainingMicrousd: 1_500_000, bill: () => RAISED }],
+		] as [string, Given & { paid: boolean }][]) {
+			const ran = await coding(standIn, given, (worktree) => (seen) => {
+				const steps: [string, unknown][] = [
+					["Bash", { command: "pwd; git status --short; echo one > a.txt" }],
+					["Read", { file_path: `${worktree}/a.txt` }],
+					["Edit", { file_path: `${worktree}/a.txt`, old_string: "one", new_string: "two" }],
+					["Bash", { command: "git add a.txt && git -c user.name=a -c user.email=a@b commit -qm done && git rev-parse HEAD" }],
+				];
+				const at = stepsDone(seen);
+				const step = steps[at];
+				if (step) return { content: [use(`toolu_${at}_${seen.n}`, step[0], step[1])], ...(given.bill ? costly : {}) };
+				const headSha = /[0-9a-f]{40}/.exec(JSON.stringify(seen.body.messages).split("toolu_3_").slice(1).join())?.[0];
+				return at === 4
+					? { content: [ours(`toolu_4_${seen.n}`, "coding_finish", { operationKey: "finish-1", headSha, summary: "Done." })] }
+					: { content: [say("Done.")] };
+			});
+			print(`coding/${name}`, {
+				ms: ran.ms,
+				outcome: ran.outcome,
+				submission: ran.submission,
+				log: ran.log,
+				requests: ran.seen.length,
+				boxes: ran.boxes.map((box) => box.filter((event) => event.type === "result").map((event) => [event.subtype, event.total_cost_usd])),
+				answers: resultsIn(ran.seen.at(-1)).map((result) => result.slice(0, 110)),
+				keyOnDisk: ran.disk.hits,
+				filesLooked: ran.disk.files.length,
+				onTheRunHost: ran.disk.files.filter((file) => file.includes("organisation-") && !file.includes("/home/company/")),
+				onTheAgentsMachine: ran.disk.files.filter((file) => file.includes("/home/company/") && file.includes("organisation-")).map((file) => file.split("/").at(-1)),
+				reports: ran.reports,
+				stderr: ran.stderr.slice(-300),
+			});
+		}
+	},
+	"key-raised": async (standIn) => {
+		const costly = { startUsage: { input_tokens: 200_000, output_tokens: 1 }, endUsage: { output_tokens: 10_000 } };
+		const raised = { key: true, remainingMicrousd: 1_500_000, bill: () => RAISED };
+		const talk = await conversation(
+			standIn,
+			raised,
+			(seen) =>
+				stepsDone(seen) < 3
+					? { content: [ours(`toolu_${stepsDone(seen)}_${seen.n}`, "read_file")], ...costly }
+					: { content: [say("Done.")], ...costly },
+			undefined,
+			"Say more.",
+		);
+		const work = await workerRun(standIn, raised, (seen) =>
+			stepsDone(seen) < 3
+				? { content: [use(`toolu_${stepsDone(seen)}_${seen.n}`, "Bash", { command: "echo ran" })], ...costly }
+				: { content: [say("Done.")], ...costly },
+		);
+		for (const [name, ran] of [["conversation", talk], ["worker", work]] as const)
+			print(`raised/${name}`, {
+				ms: ran.ms,
+				outcome: ran.outcome,
+				requests: ran.seen.length,
+				reports: ran.reports,
+				last: resultsIn(ran.seen.at(-1)).map((result) => result.slice(0, 200)),
+			});
+	},
+	"key-tools": async (standIn) => {
+		for (const [name, given] of [
+			["key", { key: true, reviewed: true, repository: true }],
+			["login", { login: "max", reviewed: true, repository: true }],
+		] as [string, Given][]) {
+			const steps: [string, unknown][] = [
+				["Bash", { command: "echo one > /company/a.txt; cat /company/a.txt; pwd" }],
+				["Read", { file_path: "/company/a.txt" }],
+				["Edit", { file_path: "/company/a.txt", old_string: "one", new_string: "two" }],
+				["Write", { file_path: "/company/sub/b.txt", content: "needle here\n" }],
+				["Grep", { pattern: "needle", path: "/company", output_mode: "content" }],
+				["Glob", { pattern: "**/*.txt", path: "/company" }],
+				["Bash", { command: "cd /company/sub && git -C /company status --short; exit 3" }],
+				["Bash", { command: "sleep 1; echo later", run_in_background: true }],
+				["Bash", { command: "pwd; printf 'it'\"'\"'s $HOME\\n' && cat /company/a.txt" }],
+				["Task", { description: "Sub", prompt: "SUBTASK: look.", subagent_type: "general-purpose", run_in_background: false }],
+			];
+			const ran = await worker(standIn, given, (seen) => {
+				if (JSON.stringify((seen.body.messages as unknown[])[0]).includes("SUBTASK"))
+					return turnOf(seen) === 0
+						? { content: [use("toolu_s", "Bash", { command: "cat /company/sub/b.txt" })] }
+						: { content: [say("Subtask done.")] };
+				const step = steps[turnOf(seen)];
+				return step ? { content: [use(`toolu_${turnOf(seen)}`, step[0], step[1])] } : { content: [say("Done.")] };
+			});
+			const main = ran.seen.filter((entry) => !JSON.stringify((entry.body.messages as unknown[])[0]).includes("SUBTASK"));
+			print(`tools/${name}`, {
+				ms: ran.ms,
+				firstRequestMs: Math.round((main[0]?.at ?? 0) - ran.startedAt),
+				answers: main.slice(1).map((entry, index) => [
+					steps[index]?.[0],
+					Math.round(entry.at - (main[index]?.at ?? 0)),
+					toolResult(entry, `toolu_${index}`).slice(0, 150),
+				]),
+				subagent: ran.seen.some((entry) => toolResult(entry, "toolu_s").includes("needle here")),
+				isRepository: /Is a git repository: (true|yes)|git repo[^.]{0,12}(true|yes)/i.test(main[0]?.text ?? ""),
+				git: [...new Set(ran.commands.filter((command) => command.startsWith("exec git ")))],
+				commands: ran.commands.filter((command) => !command.startsWith("exec git ")).map((command) => command.slice(0, 120)),
+				reviewed: ran.reviewed,
+				result: ran.events.find((event) => event.type === "result")?.result,
+				stderr: ran.stderr.slice(-300),
 			});
 		}
 	},
@@ -1095,11 +1461,32 @@ export const KEY_SCENARIOS: Record<string, (standIn: StandIn) => Promise<void>> 
 			content: [say("Two.")],
 			...costly,
 		}));
-		for (const [name, ran] of [["first", first], ["resumed", second]] as const) {
+		const third = await worker(standIn, { key: true, keepFolder, resume: session, remainingMicrousd: 1_500_000 }, () => ({
+			content: [say("Three.")],
+			...costly,
+		}));
+		const cutFolder = mkdtempSync(join(B, "resume-"));
+		const cut = await worker(standIn, { key: true, keepFolder: cutFolder, remainingMicrousd: 500_000 }, () => ({
+			content: [use("toolu_0", "Bash", { command: "echo ran >>/company/ran; cat /company/ran" })],
+			...costly,
+		}));
+		const on = await worker(
+			standIn,
+			{ key: true, keepFolder: cutFolder, resume: String(cut.events.find((event) => event.subtype === "init")?.session_id) },
+			() => ({ content: [say("Went on.")], ...costly }),
+		);
+		print("resume/cut by its budget", {
+			ran: fields(cut.inside).home,
+			first: cut.events.filter((event) => event.type === "result").map((event) => [event.subtype, event.total_cost_usd]),
+			second: on.events.filter((event) => event.type === "result").map((event) => [event.subtype, event.total_cost_usd]),
+			sent: on.seen.map((entry) => entry.body.messages),
+		});
+		for (const [name, ran] of [["first", first], ["resumed", second], ["resumed with a budget of 1.5 after 2 spent", third]] as const) {
 			const result = ran.events.find((event) => event.type === "result");
 			print(`resume/${name}`, {
 				session: ran.events.find((event) => event.subtype === "init")?.session_id === session,
 				requests: ran.seen.length,
+				ended: result?.subtype,
 				cost: result?.total_cost_usd,
 				modelUsage: result?.modelUsage,
 				since: result?.model_usage_since_last_result,

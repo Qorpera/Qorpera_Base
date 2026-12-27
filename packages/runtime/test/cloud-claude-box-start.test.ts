@@ -57,7 +57,7 @@ describe.skipIf(process.platform !== "linux")("the box's start", () => {
 		const ended: string[] = [];
 		const box = await startClaudeCodeBox(
 			{
-				configuration: CLAUDE_BOX_CONFIGURATION,
+				configuration: { ...CLAUDE_BOX_CONFIGURATION, node: process.execPath },
 				scratchRoot: await scratch(),
 				login: { token: "sk-ant-oat01-test" },
 				channel,
@@ -89,7 +89,7 @@ describe.skipIf(process.platform !== "linux")("the box's start", () => {
 		await expect(
 			startClaudeCodeBox(
 				{
-					configuration: CLAUDE_BOX_CONFIGURATION,
+					configuration: { ...CLAUDE_BOX_CONFIGURATION, node: process.execPath },
 					scratchRoot: await scratch(),
 					login: { token: "sk-ant-oat01-test" },
 					channel,
@@ -115,7 +115,7 @@ describe.skipIf(process.platform !== "linux")("the box's start", () => {
 		const { channel, opened } = home();
 		const failure = await startClaudeCodeBox(
 			{
-				configuration: CLAUDE_BOX_CONFIGURATION,
+				configuration: { ...CLAUDE_BOX_CONFIGURATION, node: process.execPath },
 				scratchRoot: root,
 				login: { token: "sk-ant-oat01-test" },
 				channel,
@@ -137,7 +137,7 @@ describe.skipIf(process.platform !== "linux")("the box's start", () => {
 		const refused = home(true);
 		const closedChannel = await startClaudeCodeBox(
 			{
-				configuration: CLAUDE_BOX_CONFIGURATION,
+				configuration: { ...CLAUDE_BOX_CONFIGURATION, node: process.execPath },
 				scratchRoot: await scratch(),
 				login: { token: "sk-ant-oat01-test" },
 				channel: refused.channel,
@@ -168,7 +168,7 @@ describe.skipIf(process.platform !== "linux")("the box's start", () => {
 			await expect(
 				startClaudeCodeBox(
 					{
-						configuration: CLAUDE_BOX_CONFIGURATION,
+						configuration: { ...CLAUDE_BOX_CONFIGURATION, node: process.execPath },
 						scratchRoot: root,
 						login: { token: "sk-ant-oat01-test" },
 						channel,
@@ -198,7 +198,7 @@ describe.skipIf(process.platform !== "linux")("the box's start", () => {
 			await expect(
 				startClaudeCodeBox(
 					{
-						configuration: CLAUDE_BOX_CONFIGURATION,
+						configuration: { ...CLAUDE_BOX_CONFIGURATION, node: process.execPath },
 						scratchRoot: await scratch(),
 						login: { token: "sk-ant-oat01-test" },
 						channel,
@@ -282,7 +282,7 @@ describe.skipIf(process.platform !== "linux")("the box's start", () => {
 			};
 			const box = await startClaudeCodeBox(
 				{
-					configuration: CLAUDE_BOX_CONFIGURATION,
+					configuration: { ...CLAUDE_BOX_CONFIGURATION, node: process.execPath },
 					scratchRoot: await scratch(),
 					login: { token: "sk-ant-oat01-test" },
 					channel,
@@ -329,7 +329,7 @@ describe.skipIf(process.platform !== "linux")("the box's start", () => {
 
 		const first = await startClaudeCodeBox(
 			{
-				configuration: CLAUDE_BOX_CONFIGURATION,
+				configuration: { ...CLAUDE_BOX_CONFIGURATION, node: process.execPath },
 				scratchRoot: root,
 				login: { folder: loginFolder },
 				channel,
@@ -344,7 +344,7 @@ describe.skipIf(process.platform !== "linux")("the box's start", () => {
 
 		const second = await startClaudeCodeBox(
 			{
-				configuration: CLAUDE_BOX_CONFIGURATION,
+				configuration: { ...CLAUDE_BOX_CONFIGURATION, node: process.execPath },
 				scratchRoot: root,
 				login: { folder: loginFolder },
 				channel,

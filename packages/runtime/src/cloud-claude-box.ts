@@ -1,10 +1,12 @@
-import { type ChildProcess, spawn } from "node:child_process";
-import { createHash } from "node:crypto";
-import { createReadStream } from "node:fs";
-import { lstat, mkdir, mkdtemp, rm, rmdir, writeFile } from "node:fs/promises";
+import { type ChildProcess, execFile, spawn } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import { constants, createReadStream } from "node:fs";
+import { chmod, copyFile, lstat, mkdir, mkdtemp, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import { extname, isAbsolute, join } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
+import { promisify } from "node:util";
+import { CLAUDE_BOX_LIBRARIES, CLAUDE_BOX_SETPRIV, claudeBoxHostProblem } from "@qorpera/contracts";
 import { withAbortScopes } from "./abort-scope.ts";
 import {
 	CLOUD_ACTION_REVIEW_SPECIFICATION,
@@ -12,6 +14,7 @@ import {
 	type CloudActionReviewer,
 	CloudActionReviewHeld,
 } from "./cloud-action-review.ts";
+import { CLAUDE_HOME_ENVIRONMENT_MARK } from "./cloud-claude-home-command.ts";
 import {
 	CLAUDE_FILE_UNACCOUNTED,
 	CLAUDE_FILE_UNREADABLE,
@@ -77,7 +80,7 @@ export type ClaudeBoxConfiguration = { readonly [K in keyof typeof CLAUDE_BOX_CO
 export const CLAUDE_BOX_PATHS = Object.freeze({
 	binary: "/opt/claude/claude",
 	entryPoint: "/opt/qorpera/native-entry",
-	shellPrefix: "/opt/qorpera/home-shell",
+	homeClient: "/opt/qorpera/home-client",
 	reviewHook: CLAUDE_REVIEW_HOOK_PATH,
 	searchBin: "/opt/qorpera/bin",
 	settings: "/opt/qorpera/settings.json",
@@ -86,6 +89,7 @@ export const CLAUDE_BOX_PATHS = Object.freeze({
 	mcpSocket: "/run/qorpera-home/mcp.sock",
 	mcpClient: "/opt/qorpera/mcp-client",
 	mcpConfig: "/opt/qorpera/mcp-config.json",
+	bin: "/usr/bin",
 	node: "/opt/qorpera/node",
 	setpriv: "/opt/qorpera/setpriv",
 	noChildren: "/opt/qorpera/no-children.bpf",
@@ -101,6 +105,7 @@ export const CLAUDE_BOX_DENY = Object.freeze([
 	"Edit(//slot/**)",
 	"Write(//slot/**)",
 	"Read(//opt/claude/**)",
+	"Read(//opt/qorpera/**)",
 ]);
 
 export interface ClaudeBoxProofWeakening {
@@ -356,7 +361,6 @@ export function claudeBoxEnvironment(options: {
 		TERM: "dumb",
 		NO_COLOR: "1",
 		CLAUDE_CONFIG_DIR: CLAUDE_BOX_PATHS.config,
-		CLAUDE_CODE_SHELL_PREFIX: CLAUDE_BOX_PATHS.shellPrefix,
 		USE_BUILTIN_RIPGREP: "0",
 		DISABLE_AUTOUPDATER: "1",
 		CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
@@ -417,10 +421,8 @@ function scratchPaths(root: string) {
 		mount: join(root, "mnt"),
 		settings: join(root, "settings.json"),
 		systemNote: join(root, "system-note.md"),
-		prefix: join(root, "home-shell"),
-		rg: join(root, "rg"),
-		reviewHook: join(root, "review-hook"),
-		mcpClient: join(root, "mcp-client"),
+		node: join(root, "node"),
+		homeProgram: join(root, "home-program"),
 		mcpConfig: join(root, "mcp-config.json"),
 		passwd: join(root, "passwd"),
 		group: join(root, "group"),
@@ -454,9 +456,6 @@ function resolveBoxFoldersAndCwd(
 		throw new Error("Invalid Claude box working directory");
 	return { folders, cwd: targetCwd };
 }
-
-const LIBRARIES = "/usr/lib/x86_64-linux-gnu";
-export const CLAUDE_BOX_SETPRIV = "/usr/bin/setpriv";
 
 export function claudeBoxNoChildrenFilter(): Buffer {
 	const load = 0x20;
@@ -492,25 +491,100 @@ export function claudeBoxNoChildrenFilter(): Buffer {
 	return filter;
 }
 
+export const CLAUDE_BOX_HOME_PROGRAMS = Object.freeze(["bash", "sh", "git"]);
+
+// WHY: a script's interpreter would take NODE_OPTIONS or LD_PRELOAD from an organisation's settings, and run what they
+// name on this host. This one program starts Node with no environment and hands it the variables as plain arguments.
+export function claudeBoxHomeProgram(node: string, client: string): Buffer {
+	const origin = 0x40_0000;
+	const start = 120;
+	const leaRdx = [0x48, 0x8d, 0x15];
+	const steps: readonly (
+		| readonly number[]
+		| readonly [readonly number[], "marker" | "client" | "node" | "nothing"]
+	)[] = [
+		[0x48, 0x8b, 0x04, 0x24],
+		[0x48, 0x8d, 0x4c, 0xc4, 0x08],
+		[leaRdx, "marker"],
+		[0x48, 0x89, 0x11],
+		[leaRdx, "client"],
+		[0x48, 0x89, 0x14, 0x24],
+		[[0x48, 0x8d, 0x3d], "node"],
+		[0x57],
+		[0x48, 0x89, 0xe6],
+		[leaRdx, "nothing"],
+		[0xb8, 59, 0, 0, 0],
+		[0x0f, 0x05],
+		[0xbf, 127, 0, 0, 0],
+		[0xb8, 60, 0, 0, 0],
+		[0x0f, 0x05],
+	];
+	const sized = steps.map((step) => (Array.isArray(step[0]) ? step[0].length + 4 : step.length));
+	const data = { nothing: Buffer.alloc(8), node, client, marker: CLAUDE_HOME_ENVIRONMENT_MARK };
+	const places = new Map<string, number>();
+	const chunks: Buffer[] = [];
+	let at = start + sized.reduce((sum, size) => sum + size, 0);
+	for (const [name, value] of Object.entries(data)) {
+		const bytes = typeof value === "string" ? Buffer.from(`${value}\0`) : value;
+		places.set(name, at);
+		chunks.push(bytes);
+		at += bytes.length;
+	}
+	const header = Buffer.alloc(start);
+	header.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1], 0);
+	header.writeUInt16LE(2, 16);
+	header.writeUInt16LE(62, 18);
+	header.writeUInt32LE(1, 20);
+	header.writeBigUInt64LE(BigInt(origin + start), 24);
+	header.writeBigUInt64LE(64n, 32);
+	header.writeUInt16LE(64, 52);
+	header.writeUInt16LE(56, 54);
+	header.writeUInt16LE(1, 56);
+	header.writeUInt32LE(1, 64);
+	header.writeUInt32LE(5, 68);
+	header.writeBigUInt64LE(BigInt(origin), 80);
+	header.writeBigUInt64LE(BigInt(origin), 88);
+	header.writeBigUInt64LE(BigInt(at), 96);
+	header.writeBigUInt64LE(BigInt(at), 104);
+	header.writeBigUInt64LE(0x1000n, 112);
+	let here = start;
+	const code = steps.map((step, index) => {
+		here += sized[index] as number;
+		const [opcode, name] = step as readonly [readonly number[], string];
+		if (!Array.isArray(opcode)) return Buffer.from(step as readonly number[]);
+		const bytes = Buffer.alloc(opcode.length + 4);
+		bytes.set(opcode);
+		bytes.writeInt32LE((places.get(name) as number) - here, opcode.length);
+		return bytes;
+	});
+	return Buffer.concat([header, ...code, ...chunks]);
+}
+
+function claudeBoxLibraries(): string[] {
+	return [
+		...["--ro-bind", CLAUDE_BOX_LIBRARIES, CLAUDE_BOX_LIBRARIES],
+		...["--ro-bind", "/usr/lib64", "/usr/lib64"],
+		...["--ro-bind-try", "/usr/share/nodejs", "/usr/share/nodejs"],
+	];
+}
+
+function claudeBoxOwnFiles(passwd: string, group: string, given: readonly string[]): string[] {
+	const system = claudeBoxSystem(passwd, group);
+	system.splice(system.indexOf("/usr") - 1, 3, ...claudeBoxLibraries(), ...given);
+	return system;
+}
+
 export function claudeBoxAlone(options: {
 	readonly passwd: string;
 	readonly group: string;
 	readonly node: string;
 	readonly noChildren: string;
 }): string[] {
-	const system = claudeBoxSystem(options.passwd, options.group);
-	const whole = system.indexOf("/usr");
-	system.splice(
-		whole - 1,
-		3,
-		...["--ro-bind", LIBRARIES, LIBRARIES],
-		...["--ro-bind", "/usr/lib64", "/usr/lib64"],
-		...["--ro-bind-try", "/usr/share/nodejs", "/usr/share/nodejs"],
+	return claudeBoxOwnFiles(options.passwd, options.group, [
 		...["--ro-bind", options.node, CLAUDE_BOX_PATHS.node],
 		...["--ro-bind", CLAUDE_BOX_SETPRIV, CLAUDE_BOX_PATHS.setpriv],
 		...["--ro-bind", options.noChildren, CLAUDE_BOX_PATHS.noChildren],
-	);
-	return system;
+	]);
 }
 
 export function claudeBoxAloneCommand(entryPoint: string, relayPath: string): string[] {
@@ -599,6 +673,7 @@ export function claudeBoxInvocation(options: {
 	noAccountMemory?: true;
 	resumeSessionId?: string;
 	spending?: ClaudeBoxSpending;
+	nodeFolder: string;
 }): { command: string; args: string[] } {
 	const c = options.configuration;
 	const s = scratchPaths(options.scratchRoot);
@@ -618,7 +693,10 @@ export function claudeBoxInvocation(options: {
 			throw new Error("Invalid Claude MCP server name");
 	}
 	const box = [
-		...claudeBoxSystem(s.passwd, s.group),
+		...claudeBoxOwnFiles(s.passwd, s.group, [
+			...["--ro-bind", s.node, `${options.nodeFolder}/node`],
+			...CLAUDE_BOX_HOME_PROGRAMS.flatMap((name) => ["--ro-bind", s.homeProgram, `${CLAUDE_BOX_PATHS.bin}/${name}`]),
+		]),
 		"--ro-bind",
 		options.shellSocket,
 		CLAUDE_BOX_PATHS.shellSocket,
@@ -628,7 +706,7 @@ export function claudeBoxInvocation(options: {
 					options.mcp.socketPath,
 					CLAUDE_BOX_PATHS.mcpSocket,
 					"--ro-bind",
-					s.mcpClient,
+					s.homeProgram,
 					CLAUDE_BOX_PATHS.mcpClient,
 					"--ro-bind",
 					s.mcpConfig,
@@ -646,14 +724,11 @@ export function claudeBoxInvocation(options: {
 		`${CLAUDE_BOX_PATHS.entryPoint}${extname(c.entryPoint)}`,
 		"--ro-bind",
 		c.shellClient,
-		`${CLAUDE_BOX_PATHS.shellPrefix}${extname(c.shellClient)}`,
+		`${CLAUDE_BOX_PATHS.homeClient}${extname(c.shellClient)}`,
 		"--ro-bind",
-		s.prefix,
-		CLAUDE_BOX_PATHS.shellPrefix,
-		"--ro-bind",
-		s.rg,
+		s.homeProgram,
 		`${CLAUDE_BOX_PATHS.searchBin}/rg`,
-		...(hasHookBinary ? ["--ro-bind", s.reviewHook, CLAUDE_BOX_PATHS.reviewHook] : []),
+		...(hasHookBinary ? ["--ro-bind", s.homeProgram, CLAUDE_BOX_PATHS.reviewHook] : []),
 		"--ro-bind",
 		s.settings,
 		CLAUDE_BOX_PATHS.settings,
@@ -679,12 +754,15 @@ export function claudeBoxInvocation(options: {
 	))
 		box.push("--setenv", name, value);
 	box.push(
+		"--setenv",
+		"QORPERA_SEALED_PROGRAM",
+		CLAUDE_BOX_PATHS.binary,
 		"--chdir",
 		cwd,
 		"--remount-ro",
 		"/",
 		"--",
-		c.node,
+		`${options.nodeFolder}/node`,
 		`${CLAUDE_BOX_PATHS.entryPoint}${extname(c.entryPoint)}`,
 		options.relayPath,
 		CLAUDE_BOX_PATHS.binary,
@@ -716,11 +794,25 @@ export function claudeBoxInvocation(options: {
 			s.mount,
 			c.sshfs,
 			claudeBoxMountOptions(options.owner, options.weakening),
+			c.binary,
 			"--",
 			c.bwrap,
 			...box,
 		],
 	};
+}
+
+export function claudeBoxProblemHere(): Promise<string | null> {
+	return claudeBoxHostProblem({
+		platform: process.platform,
+		architecture: process.arch,
+		isFile: (path) =>
+			stat(path).then(
+				(found) => found.isFile(),
+				() => false,
+			),
+		help: async (program) => (await promisify(execFile)(program, ["--help"], { timeout: 10_000 })).stdout,
+	});
 }
 
 const MAX_PIN_CHECKED = 32;
@@ -1053,6 +1145,12 @@ class ClaudeReviewerCredentialError extends Error {
 	}
 }
 
+class ClaudeReviewerBudgetError extends Error {
+	constructor() {
+		super("The reviewer's budget was older than the key's");
+	}
+}
+
 class ClaudeReviewerReading {
 	readonly #options: ReviewerRunnerOptions;
 	readonly #use: ClaudeKeyProcess | undefined;
@@ -1097,6 +1195,13 @@ class ClaudeReviewerReading {
 		if (result.is_error === false) this.#use.succeeded();
 		await this.#use.report();
 		if (!failure) return parseClaudeVerdictResult(result);
+		if (failure.kind === "budget") {
+			if (await this.#use.goesOnAfterBudget()) throw new ClaudeReviewerBudgetError();
+			const stop = this.#options.keyMeter?.stop;
+			throw stop
+				? new CloudActionReviewHeld(claudeKeyStopWords(stop.reason))
+				: new Error("The reviewer gave no verdict");
+		}
 		if (failure.kind === "brief" || failure.kind === "outage") throw new CloudActionReviewBusy();
 		throw new CloudActionReviewHeld(claudeKeyFailureWords(failure));
 	}
@@ -1378,6 +1483,8 @@ export class WarmClaudeReviewer {
 			throw new Error("The reviewer gave no verdict");
 		} catch (error) {
 			await this.#closeSession();
+			if (error instanceof ClaudeReviewerBudgetError && !signal.aborted && !this.#closed)
+				return await this.review(input, signal);
 			if (
 				signal.aborted ||
 				this.#closed ||
@@ -1443,6 +1550,21 @@ export class WarmClaudeReviewerPool {
 }
 
 async function runClaudeReviewer(
+	options: ReviewerRunnerOptions,
+	input: ReviewInput,
+	signal: AbortSignal,
+): Promise<unknown> {
+	for (;;) {
+		try {
+			return await runClaudeReviewerOnce(options, input, signal);
+		} catch (error) {
+			if (!(error instanceof ClaudeReviewerBudgetError)) throw error;
+			signal.throwIfAborted();
+		}
+	}
+}
+
+async function runClaudeReviewerOnce(
 	options: ReviewerRunnerOptions,
 	input: ReviewInput,
 	signal: AbortSignal,
@@ -1517,7 +1639,12 @@ async function runClaudeReviewer(
 			if (!result) throw new Error("The reviewer gave no verdict");
 			return await reading.verdict(result);
 		} catch (error) {
-			if (error instanceof CloudActionReviewBusy || error instanceof CloudActionReviewHeld) throw error;
+			if (
+				error instanceof CloudActionReviewBusy ||
+				error instanceof CloudActionReviewHeld ||
+				error instanceof ClaudeReviewerBudgetError
+			)
+				throw error;
 			console.error(`The Claude Code reviewer gave no verdict (exit ${launched.exitCode ?? launched.signalCode})`);
 			options.proof?.onReviewerFailure?.(withoutClaudeKeys(`${err}\n${out.slice(-2000)}`));
 			throw error;
@@ -1652,7 +1779,7 @@ export async function launchClaudeCodeBox(options: ClaudeCodeBoxOptions): Promis
 			configuration.sshfs,
 			configuration.bwrap,
 			configuration.node,
-			...(options.review ? [CLAUDE_BOX_SETPRIV] : []),
+			CLAUDE_BOX_SETPRIV,
 			...(options.proof?.extraCa ? [options.proof.extraCa] : []),
 		])
 			await rootOwnedFile(file);
@@ -1780,10 +1907,8 @@ async function startBox(
 				s.systemNote,
 				s.passwd,
 				s.group,
-				s.prefix,
-				s.rg,
-				s.reviewHook,
-				s.mcpClient,
+				s.node,
+				s.homeProgram,
 				s.mcpConfig,
 			])
 				await rm(path, { recursive: true, force: true }).catch(() => undefined);
@@ -1812,29 +1937,20 @@ async function startBox(
 			flag: "wx",
 		});
 		await writeFile(s.group, `claude:x:${gid}:\n`, { mode: 0o400, flag: "wx" });
+		// WHY: a program its own account cannot read is closed to its children: they cannot start it through /proc.
+		await copyFile(configuration.node, s.node, constants.COPYFILE_FICLONE | constants.COPYFILE_EXCL);
+		await chmod(s.node, 0o111);
+		const nodeFolder = `/opt/qorpera/${randomBytes(16).toString("hex")}`;
 		await writeFile(
-			s.prefix,
-			`#!/bin/sh\nexec ${configuration.node} ${CLAUDE_BOX_PATHS.shellPrefix}${extname(configuration.shellClient)} "$@"\n`,
-			{ mode: 0o500, flag: "wx" },
+			s.homeProgram,
+			claudeBoxHomeProgram(
+				`${nodeFolder}/node`,
+				`${CLAUDE_BOX_PATHS.homeClient}${extname(configuration.shellClient)}`,
+			),
+			{ mode: 0o555, flag: "wx" },
 		);
-		await writeFile(
-			s.rg,
-			`#!/bin/sh\nexec ${configuration.node} ${CLAUDE_BOX_PATHS.shellPrefix}${extname(configuration.shellClient)} --rg "$@"\n`,
-			{ mode: 0o500, flag: "wx" },
-		);
-		if (review || guardTools.length > 0)
-			await writeFile(
-				s.reviewHook,
-				`#!/bin/sh\nexec ${configuration.node} ${CLAUDE_BOX_PATHS.shellPrefix}${extname(configuration.shellClient)} --hook\n`,
-				{ mode: 0o500, flag: "wx" },
-			);
 		if (options.mcp) {
 			const serverName = options.mcp.serverName ?? "qorpera";
-			await writeFile(
-				s.mcpClient,
-				`#!/bin/sh\nexec ${configuration.node} ${CLAUDE_BOX_PATHS.shellPrefix}${extname(configuration.shellClient)} --mcp\n`,
-				{ mode: 0o500, flag: "wx" },
-			);
 			await writeFile(
 				s.mcpConfig,
 				`${JSON.stringify({
@@ -1932,6 +2048,7 @@ async function startBox(
 			tools: options.tools,
 			systemNote: options.systemNote !== undefined,
 			reviewHook: review !== undefined,
+			nodeFolder,
 			...(guardTools.length > 0 ? { subagentGuardTools: guardTools } : {}),
 			...(options.homeFolders ? { homeFolders: options.homeFolders } : {}),
 			...(options.cwd ? { cwd: options.cwd } : {}),

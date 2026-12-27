@@ -36,11 +36,13 @@ fi
 install -d -m 0755 $P $P/src $P/test $P/scen $P/tls
 [[ $(sha256sum $P/claude 2>/dev/null | cut -c1-16) == 0dc4f4a9a165fc60 ]] || install -m 0555 $L/cc/2.1.325/claude $P/claude
 install -m 0555 $L/sshfs/usr/bin/sshfs $P/sshfs
-for f in cloud-claude-box cloud-claude-home-shell cloud-claude-home-shell-client cloud-native-egress cloud-native-isolation cloud-native-isolation-child; do
+for f in cloud-claude-box cloud-claude-home-shell cloud-native-egress cloud-native-isolation cloud-native-isolation-child; do
 	install -m 0444 "$REPO/packages/runtime/src/$f.ts" "$P/src/$f.ts"
 done
 install -m 0555 "$REPO/deploy/claude-box/qorpera-claude-box-stage.sh" $P/qorpera-claude-box-stage.sh
 for f in stub.py scen.py gateway.py hunt.py debug-entry.mjs; do install -m 0444 "$HERE/$f" "$P/test/$f"; done
+npx esbuild "$REPO/packages/runtime/src/cloud-claude-home-shell-client.ts" --bundle --platform=node --format=esm --target=node22 \
+	--log-level=warning --outfile=$P/src/cloud-claude-home-shell-client.ts
 npx esbuild "$HERE/prove.ts" --bundle --platform=node --format=esm --target=node22 --log-level=warning \
 	--alias:@qorpera/contracts=./packages/contracts/src/index.ts \
 	"--banner:js=import { createRequire as __c2_require } from \"node:module\"; const require = __c2_require(import.meta.url);" \

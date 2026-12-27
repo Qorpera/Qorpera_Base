@@ -64,6 +64,7 @@ export type SharedExecutionPhysicalState =
 	| "lost";
 
 export interface SharedExecutionProviderConfig {
+	claudeRuns?: boolean;
 	adapterId: string;
 	hostId: string;
 	supabaseUrl: string;
@@ -362,7 +363,10 @@ function validateConfig(config: SharedExecutionProviderConfig): void {
 		throw new Error("Warm window is outside the supported range");
 }
 
-function assertGovernedWork(work: CloudRunnerWork): asserts work is CloudRunnerWork & {
+function assertGovernedWork(
+	work: CloudRunnerWork,
+	claudeRuns: boolean,
+): asserts work is CloudRunnerWork & {
 	computeIdentityId: string;
 	computeTemplateKey: string;
 	computeTemplateVersion: string;
@@ -373,7 +377,8 @@ function assertGovernedWork(work: CloudRunnerWork): asserts work is CloudRunnerW
 		throw new Error("Shared execution requires immutable Compute Identity authority");
 	if (
 		work.sponsor.authenticationMode !== "native_subscription" ||
-		!SHARED_EXECUTION_PAYERS.has(`${work.sponsor.provider}/${work.sponsor.nativeHarness}`)
+		!SHARED_EXECUTION_PAYERS.has(`${work.sponsor.provider}/${work.sponsor.nativeHarness}`) ||
+		(work.sponsor.nativeHarness === "claude-code" && !claudeRuns)
 	)
 		throw new ProviderAdmissionRefused(
 			"deferred",
@@ -563,7 +568,7 @@ export class SharedExecutionProviderBackend implements CloudRunnerProviderServic
 	async close(): Promise<void> {}
 
 	async acquire(acquisitionKey: string, work: CloudRunnerWork, signal: AbortSignal): Promise<CloudRunnerInstance> {
-		assertGovernedWork(work);
+		assertGovernedWork(work, this.#config.claudeRuns !== false);
 		if (acquisitionKey !== work.runId) throw new Error("Provider acquisition must use the immutable run id");
 		const acquisitionId = runAttemptAcquisitionId(work.runId, work.attempt);
 		const digest = workSha256(work);

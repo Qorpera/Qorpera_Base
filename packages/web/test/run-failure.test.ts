@@ -879,6 +879,36 @@ describe("Gemini API run failures", () => {
 	});
 });
 
+describe("a Claude run an organisation's settings or a key's reach stopped", () => {
+	const own = { own: true, provider: "anthropic" } as const;
+	const others = { own: false, provider: "anthropic" } as const;
+	it.each([
+		[
+			"CLAUDE_ORGANISATION_SETTINGS",
+			"Your Anthropic organisation's settings do not allow Claude to work here. Ask its administrator, or use another key.",
+			"The Anthropic organisation behind the account that pays does not allow Claude to work here. The member whose account it is can ask its administrator, or use another key.",
+		],
+		[
+			"CLAUDE_KEY_NO_ACCESS",
+			"This key can't use this model. Choose another model, or a key that can.",
+			"The key that pays can't use this model. The member whose key it is can choose another model, or a key that can.",
+		],
+	])("says %s in a conversation and in a coding session", (code, mine, theirs) => {
+		const error = BRIDGE(code);
+		expect(runFailureReason(error, "failed", false, own)).toBe(mine);
+		expect(runFailureReason(error, "failed", false, { ...own, claudeKey: { holdReason: null } as never })).toBe(mine);
+		expect(runFailureReason(error, "failed", false, others)).toBe(theirs);
+		expect(runFailureInterrupted(error, "failed")).toBe(false);
+		for (const [words, given] of [
+			["Stopped.", `CODING_${code}`],
+			[`Stopped. [code=CODING_${code}]`, undefined],
+		] as const) {
+			expect(codingFailureReason(words, { mine: true }, given)).toBe(mine);
+			expect(codingFailureReason(words, { mine: false }, given)).toBe(theirs);
+		}
+	});
+});
+
 describe("Claude Code coding session failures", () => {
 	const WORDS = "The coding turn stopped. The files the turn wrote stay in the session's workspace as it left them.";
 

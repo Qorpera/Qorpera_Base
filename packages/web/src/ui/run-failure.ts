@@ -20,6 +20,8 @@ export type RunFailureKind =
 	| "gemini_key"
 	| "gemini_outage"
 	| "gemini_rejected"
+	| "claude_organisation"
+	| "claude_key_model"
 	| "connection"
 	| "login_unavailable"
 	| "credential"
@@ -64,6 +66,8 @@ export function classifyRunFailure(
 		(lastError ?? "").includes("[code=GEMINI_API:REQUEST_REJECTED]")
 	)
 		return "gemini_rejected";
+	if (/\[code=(?:CODING_)?CLAUDE_ORGANISATION_SETTINGS\]/.test(lastError ?? "")) return "claude_organisation";
+	if (/\[code=(?:CODING_)?CLAUDE_KEY_NO_ACCESS\]/.test(lastError ?? "")) return "claude_key_model";
 	// The agent's turn ended without its final send_message, so the member got no reply (10 November 2026). Nothing was
 	// refused: the runtime's own code says so, and older runs carry the stage's code with the category "unknown", which
 	// only that ending produces. A member's stop stays a stop; any other category at that stage reads as below.
@@ -125,7 +129,20 @@ export function classifyRunFailure(
 	return "other";
 }
 
+const CLAUDE_ORGANISATION = phrase(
+	"Your Anthropic organisation's settings do not allow Claude to work here. Ask its administrator, or use another key.",
+);
+const CLAUDE_ORGANISATION_FOR_OTHERS = phrase(
+	"The Anthropic organisation behind the account that pays does not allow Claude to work here. The member whose account it is can ask its administrator, or use another key.",
+);
+const CLAUDE_KEY_MODEL = phrase("This key can't use this model. Choose another model, or a key that can.");
+const CLAUDE_KEY_MODEL_FOR_OTHERS = phrase(
+	"The key that pays can't use this model. The member whose key it is can choose another model, or a key that can.",
+);
+
 const REASONS: Record<RunFailureKind, string> = {
+	claude_organisation: CLAUDE_ORGANISATION,
+	claude_key_model: CLAUDE_KEY_MODEL,
 	computer_hours: phrase("The company is out of computer hours. New work starts again once hours are added."),
 	// A usage limit stops the work: it never moves to another account (founder decision 2026-10-01).
 	usage_limit: phrase(
@@ -182,6 +199,8 @@ const REASONS: Record<RunFailureKind, string> = {
 /** The same, for a member whose own login did not pay for the run, or when the web cannot tell: the card is the agent's,
  * so every member reads it, and only the member whose login it is can check it. */
 const REASONS_FOR_OTHERS: Partial<Record<RunFailureKind, string>> = {
+	claude_organisation: CLAUDE_ORGANISATION_FOR_OTHERS,
+	claude_key_model: CLAUDE_KEY_MODEL_FOR_OTHERS,
 	sign_in_refused: phrase(
 		"ChatGPT no longer accepts the sign-in of the login that pays for this run, so the work stopped. The member whose login it is can sign in again in Settings → AI subscriptions.",
 	),
@@ -443,6 +462,8 @@ const CODING_TURN_ENDED = "The coding turn ended without a submission.";
 const CODING_TURN_STOPPED = "The coding turn was stopped before it finished.";
 
 const CODING_REASONS: Record<RunFailureKind, string> = {
+	claude_organisation: CLAUDE_ORGANISATION,
+	claude_key_model: CLAUDE_KEY_MODEL,
 	no_submission: phrase(
 		"The session's last turn ended without saving its work or asking a question. The workspace is kept; a follow-up continues it.",
 	),
@@ -597,6 +618,10 @@ function codingClaudeReason(code: string | undefined, mine: boolean): string | u
 			return (mine ? undefined : CODING_REASONS_FOR_OTHERS.login_unavailable) ?? CODING_REASONS.login_unavailable;
 		case "CODING_CLAUDE_NOT_OPEN":
 			return mine ? CLAUDE_CODING_NOT_OPEN : CLAUDE_CODING_NOT_OPEN_FOR_OTHERS;
+		case "CODING_CLAUDE_ORGANISATION_SETTINGS":
+			return mine ? CLAUDE_ORGANISATION : CLAUDE_ORGANISATION_FOR_OTHERS;
+		case "CODING_CLAUDE_KEY_NO_ACCESS":
+			return mine ? CLAUDE_KEY_MODEL : CLAUDE_KEY_MODEL_FOR_OTHERS;
 		case "CODING_CLAUDE_OUTPUT_LIMIT":
 			return CLAUDE_CODING_OUTPUT_LIMIT;
 	}

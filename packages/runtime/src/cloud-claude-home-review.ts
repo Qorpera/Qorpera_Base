@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { posix } from "node:path";
 import type { JsonValue } from "@qorpera/contracts";
 import { withAbortScopes } from "./abort-scope.ts";
+import { cloudClaudeGitReading } from "./cloud-claude-home-command.ts";
 import {
 	bounded,
 	type CloudCodexHomeAction,
@@ -111,7 +112,7 @@ export function cloudClaudeShellAction(
 	request: { readonly cmd: string; readonly cwd: string },
 	callId: string,
 ): CloudCodexHomeAction | undefined {
-	if (cloudClaudeSearchArguments(request.cmd)) return undefined;
+	if (cloudClaudeSearchArguments(request.cmd) || cloudClaudeGitReading(request.cmd)) return undefined;
 	const { command, shape } = cloudClaudeInvocationCommand(request.cmd);
 	const action = finishAction({
 		tool: "home_command",

@@ -194,3 +194,28 @@ describe("Claude Code coding session failures, in Danish", () => {
 		expect(untranslated()).toEqual([]);
 	});
 });
+
+describe("a Claude run an organisation's settings or a key's reach stopped, in Danish", () => {
+	it("translates both sentences, for the one who pays and for others", () => {
+		expect(setLanguagePreference("da")).toBe(true);
+		const said = ["CLAUDE_ORGANISATION_SETTINGS", "CLAUDE_KEY_NO_ACCESS"].flatMap((code) =>
+			[true, false].map((mine) => {
+				const run = runFailureReason(
+					`Native provider bridge request failed (422) [code=${code}]`,
+					"failed",
+					false,
+					{
+						own: mine,
+						provider: "anthropic",
+					},
+				);
+				expect(codingFailureReason("Stopped", { mine }, `CODING_${code}`)).toBe(run);
+				return run;
+			}),
+		);
+		expect(said[0]).toContain("Anthropic-organisation tillader ikke, at Claude arbejder her");
+		expect(said[2]).toBe("Nøglen kan ikke bruge denne model. Vælg en anden model eller en nøgle, der kan.");
+		expect(new Set(said).size).toBe(4);
+		expect(untranslated()).toEqual([]);
+	});
+});

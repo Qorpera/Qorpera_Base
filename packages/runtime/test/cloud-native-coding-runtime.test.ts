@@ -12,7 +12,7 @@ import {
 	type ClaudeCodeBox,
 	type ClaudeCodeBoxOptions,
 } from "../src/cloud-claude-box.ts";
-import type { ClaudeKeyReport } from "../src/cloud-claude-key-use.ts";
+import { CLAUDE_KEY_GO_ON, type ClaudeKeyReport } from "../src/cloud-claude-key-use.ts";
 import type { ClaudeWorkerLogins } from "../src/cloud-claude-worker.ts";
 import type { CloudCodingCommandGateway } from "../src/cloud-coding-command-tools.ts";
 import { HttpCloudCodingControl } from "../src/cloud-coding-control.ts";
@@ -3484,7 +3484,7 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 	const keyed =
 		(
 			remainingMicrousd: number | null = null,
-			poll: "current" | "SIGNED_OUT" = "current",
+			poll: "current" | "SIGNED_OUT" | "NOT_OPEN" = "current",
 		): ClaudeWorkerLogins["open"] =>
 		async (_signal, known) => {
 			if (known !== undefined) return poll === "current" ? { current: true, version: 1 } : { refused: poll };
@@ -3550,6 +3550,50 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 				requeue: async () => false,
 			});
 			expect((removed.error as Error).message).toBe("CODING_CLAUDE_SIGNED_OUT");
+		}
+	});
+
+	it("goes on in the same session when only the start budget is spent, without using up a second try", async () => {
+		const overBudget = [KEY_INIT, ...answered("a"), { ...refusedWith(0), subtype: "error_max_budget_usd" }];
+		const forgot = [KEY_INIT, { type: "result", subtype: "success", is_error: false, result: "" }];
+		const raised = await claudeTurn({
+			paid: false,
+			open: keyed(2_000_000),
+			report: () => ({ ...KEY_GOES_ON, remainingMicrousd: 50_000_000 }),
+			attempts: [overBudget, overBudget, forgot, forgot, forgot],
+		});
+		expect((raised.error as Error).message).toBe("CODING_TURN_ENDED_WITHOUT_SUBMISSION");
+		expect(raised.launch.mock.calls.map(([options]) => options.prompt === CLAUDE_KEY_GO_ON)).toEqual([
+			false,
+			true,
+			true,
+			false,
+			false,
+		]);
+		expect(raised.launch.mock.calls[1]?.[0].resumeSessionId).toBe("s-paid");
+
+		const requeue = vi.fn(async () => true);
+		const capped = await claudeTurn({
+			paid: false,
+			open: keyed(2_000_000),
+			report: () => KEY_HELD,
+			events: overBudget,
+			requeue,
+		});
+		expect(capped.launch).toHaveBeenCalledTimes(1);
+		expect(requeue).toHaveBeenCalledTimes(1);
+	});
+
+	it("names a closed door as closed and a tool bridge that failed as Qorpera's own fault", async () => {
+		const closed = await claudeTurn({ paid: true, open: keyed(null, "NOT_OPEN"), events: [KEY_INIT], wait: true });
+		expect(nativeProviderFailureCode(closed.error)).toBe("CODING_CLAUDE_NOT_OPEN");
+		expect(nativeRuntimeFailureMetadata(closed.error)?.usageSignal).toBeNull();
+		for (const [status, code] of [
+			["failed", "CODING_CLAUDE_TOOLS_WRONG"],
+			["connected", "CODING_CLAUDE_ORGANISATION_SETTINGS"],
+		] as const) {
+			const init = { ...CLAUDE_INIT, tools: CLAUDE_BOX_TOOLS, mcp_servers: [{ name: "qorpera", status }] };
+			expect((await claudeTurn({ paid: true, events: [init] })).error).toMatchObject({ message: code });
 		}
 	});
 

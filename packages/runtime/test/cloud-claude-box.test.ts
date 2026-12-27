@@ -54,6 +54,7 @@ const base = {
 	relayPath: `${scratch}/egress.sock`,
 	shellSocket: `${scratch}/shell.sock`,
 	owner: { uid: 997, gid: 996 },
+	nodeFolder: "/opt/qorpera/f00d",
 };
 
 /** The pairs of `--flag a b` in the box's part of the command. */
@@ -98,14 +99,21 @@ it("writes A5's settings: bypass, no sandbox, deny rules on the box's own folder
 	expect(JSON.parse(claudeBoxSettings())).toEqual({
 		permissions: {
 			defaultMode: "bypassPermissions",
-			deny: ["Read(//slot/**)", "Edit(//slot/**)", "Write(//slot/**)", "Read(//opt/claude/**)"],
+			deny: [
+				"Read(//slot/**)",
+				"Edit(//slot/**)",
+				"Write(//slot/**)",
+				"Read(//opt/claude/**)",
+				"Read(//opt/qorpera/**)",
+			],
 		},
 		sandbox: { enabled: false },
 		attribution: { commit: "", pr: "" },
 	});
 	// Claude Code applies Read rules to the paths a Bash command names: a rule on a path the home also has would
 	// refuse the agent's own commands there (P4 3.6).
-	for (const rule of CLAUDE_BOX_DENY) expect(rule).toMatch(/^(Read|Edit|Write)\(\/\/(slot|opt\/claude)\/\*\*\)$/);
+	for (const rule of CLAUDE_BOX_DENY)
+		expect(rule).toMatch(/^(Read|Edit|Write)\(\/\/(slot|opt\/claude|opt\/qorpera)\/\*\*\)$/);
 	expect(JSON.parse(claudeBoxSettings({ noDenyRules: true })).permissions.deny).toBeUndefined();
 });
 
@@ -199,7 +207,7 @@ it("hands a token in on descriptor 3 only, and keeps HOME and the config folder 
 	expect(token.CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined();
 	expect(token.HOME).toBe("/slot/home");
 	expect(token.CLAUDE_CONFIG_DIR).toBe("/slot/config");
-	expect(token.CLAUDE_CODE_SHELL_PREFIX).toBe("/opt/qorpera/home-shell");
+	expect(token).not.toHaveProperty("CLAUDE_CODE_SHELL_PREFIX");
 	// Grep and Glob run the home's ripgrep through the bridge first on PATH.
 	expect(token.USE_BUILTIN_RIPGREP).toBe("0");
 	expect(token.PATH).toBe("/opt/qorpera/bin:/usr/bin:/bin");
@@ -249,6 +257,7 @@ it("makes the mount in the run's own namespace and starts the box without a capa
 		`${scratch}/mnt`,
 		"/usr/bin/sshfs",
 		"passive,nosuid,nodev,noexec,follow_symlinks,uid=997,gid=996",
+		"/opt/qorpera-harnesses/native-claude/claude",
 		"--",
 	]);
 	const box = args.slice(split + 1);
@@ -267,7 +276,7 @@ it("makes the mount in the run's own namespace and starts the box without a capa
 	expect(readOnly).toContainEqual(["/opt/qorpera-harnesses/native-claude/claude", CLAUDE_BOX_PATHS.binary]);
 	expect(readOnly).toContainEqual([`${scratch}/settings.json`, CLAUDE_BOX_PATHS.settings]);
 	expect(readOnly).toContainEqual([`${scratch}/shell.sock`, CLAUDE_BOX_PATHS.shellSocket]);
-	expect(readOnly).toContainEqual([`${scratch}/rg`, "/opt/qorpera/bin/rg"]);
+	expect(readOnly).toContainEqual([`${scratch}/home-program`, "/opt/qorpera/bin/rg"]);
 	// The run host's own /etc never enters the box whole.
 	expect(readOnly.filter(([, inside]) => inside.startsWith("/etc")).map(([, inside]) => inside)).toEqual([
 		"/etc/ssl/certs",
@@ -275,15 +284,23 @@ it("makes the mount in the run's own namespace and starts the box without a capa
 		"/etc/passwd",
 		"/etc/group",
 	]);
+	expect(readOnly.filter(([, inside]) => inside.startsWith("/usr"))).toEqual([
+		["/usr/lib/x86_64-linux-gnu", "/usr/lib/x86_64-linux-gnu"],
+		["/usr/lib64", "/usr/lib64"],
+		...["bash", "sh", "git"].map((name) => [`${scratch}/home-program`, `/usr/bin/${name}`]),
+	]);
 	expect(box.slice(-17)).toEqual([
-		"/usr/bin/node",
+		"/opt/qorpera/f00d/node",
 		"/opt/qorpera/native-entry.mjs",
 		`${scratch}/egress.sock`,
 		"/opt/claude/claude",
 		...claudeBoxArguments(),
 	]);
 	const environment = pairs(box, "--setenv");
-	expect(Object.fromEntries(environment)).toEqual(claudeBoxEnvironment({ login: "token" }));
+	expect(Object.fromEntries(environment)).toEqual({
+		...claudeBoxEnvironment({ login: "token" }),
+		QORPERA_SEALED_PROGRAM: CLAUDE_BOX_PATHS.binary,
+	});
 });
 
 it("mounts a login folder as Claude Code's config folder and never a token's variable with it", () => {
@@ -305,8 +322,8 @@ it("asks the file tools' hook of the host before each change, only in a box whos
 	});
 	const plain = pairs(claudeBoxInvocation({ ...base, login: "token" }).args, "--ro-bind");
 	const reviewed = pairs(claudeBoxInvocation({ ...base, login: "token", reviewHook: true }).args, "--ro-bind");
-	expect(plain).not.toContainEqual([`${scratch}/review-hook`, CLAUDE_BOX_PATHS.reviewHook]);
-	expect(reviewed).toContainEqual([`${scratch}/review-hook`, CLAUDE_BOX_PATHS.reviewHook]);
+	expect(plain).not.toContainEqual([`${scratch}/home-program`, CLAUDE_BOX_PATHS.reviewHook]);
+	expect(reviewed).toContainEqual([`${scratch}/home-program`, CLAUDE_BOX_PATHS.reviewHook]);
 });
 
 it("reviews in a box of its own: no tools, no home, no shell, the run's own sign-in and model", () => {
@@ -325,7 +342,7 @@ it("reviews in a box of its own: no tools, no home, no shell, the run's own sign
 	const readOnly = pairs(args, "--ro-bind").map(([, inside]) => inside);
 	for (const inside of [
 		CLAUDE_BOX_PATHS.shellSocket,
-		CLAUDE_BOX_PATHS.shellPrefix,
+		CLAUDE_BOX_PATHS.homeClient,
 		"/opt/qorpera/bin/rg",
 		...CLAUDE_BOX_HOME_FOLDERS,
 	])
@@ -597,7 +614,7 @@ it("keeps a warm stream-json reviewer alive across allow verdicts, recycles on d
 		});
 
 		const warm = new WarmClaudeReviewer({
-			configuration: CLAUDE_BOX_CONFIGURATION,
+			configuration: { ...CLAUDE_BOX_CONFIGURATION, node: process.execPath },
 			scratchRoot: temp,
 			relayPath: join(temp, "egress.sock"),
 			login: { folder: temp },
@@ -622,7 +639,7 @@ it("keeps a warm stream-json reviewer alive across allow verdicts, recycles on d
 		// WHY: If a warm process exits before emitting a result, it falls back once to single-shot cold review.
 		await warm.close();
 		const warmFallback = new WarmClaudeReviewer({
-			configuration: CLAUDE_BOX_CONFIGURATION,
+			configuration: { ...CLAUDE_BOX_CONFIGURATION, node: process.execPath },
 			scratchRoot: temp,
 			relayPath: join(temp, "egress.sock"),
 			login: { folder: temp },
@@ -672,7 +689,7 @@ it("supports custom homeFolders, cwd, and local MCP bridge config for coding ses
 	]);
 	const roBinds = pairs(box, "--ro-bind");
 	expect(roBinds).toContainEqual([`${scratch}/mcp.sock`, CLAUDE_BOX_PATHS.mcpSocket]);
-	expect(roBinds).toContainEqual([`${scratch}/mcp-client`, CLAUDE_BOX_PATHS.mcpClient]);
+	expect(roBinds).toContainEqual([`${scratch}/home-program`, CLAUDE_BOX_PATHS.mcpClient]);
 	expect(roBinds).toContainEqual([`${scratch}/mcp-config.json`, CLAUDE_BOX_PATHS.mcpConfig]);
 	expect(box.slice(box.indexOf("--chdir"), box.indexOf("--chdir") + 2)).toEqual([
 		"--chdir",
@@ -887,7 +904,7 @@ it("installs a PreToolUse subagent terminal-tool guard compatible with tmpDir an
 		tmpDir: "/tmp/qc-0123456789ab",
 		subagentGuardTools: guardTools,
 	});
-	expect(pairs(inv.args, "--ro-bind")).toContainEqual([`${scratch}/review-hook`, CLAUDE_BOX_PATHS.reviewHook]);
+	expect(pairs(inv.args, "--ro-bind")).toContainEqual([`${scratch}/home-program`, CLAUDE_BOX_PATHS.reviewHook]);
 	for (const bad of [["bad tool"], ["mcp__a", "mcp__a"], ["a|b"]]) {
 		expect(() => claudeBoxSettings(undefined, { subagentGuardTools: bad })).toThrow(
 			"Invalid Claude subagent guard tools",
@@ -1012,7 +1029,7 @@ it("stops a reviewer that started on another credential, and holds one whose pay
 	const reports: ClaudeKeyReport[] = [];
 	const given: string[] = [];
 	const reviewerOn = (login: ClaudeBoxLogin, apiKeySource: string, result: object, keyMeter?: ClaudeKeyMeter) => {
-		const spawnBox = vi.fn(() => {
+		const spawnBox = vi.fn((_command: string, _args: readonly string[]) => {
 			const child = new EventEmitter() as EventEmitter & Record<string, unknown>;
 			const [stdin, stdout, stderr, third] = [1, 2, 3, 4].map(() => new PassThrough()) as [
 				PassThrough,
@@ -1036,12 +1053,16 @@ it("stops a reviewer that started on another credential, and holds one whose pay
 			child.kill = end;
 			stdin.once("data", () => {
 				stdout.write(`${JSON.stringify({ type: "system", subtype: "init", apiKeySource })}\n`);
-				stdout.write(`${JSON.stringify({ type: "result", ...result })}\n`);
+				stdout.write(
+					`${JSON.stringify({ type: "assistant", message: { id: "a", model: "claude-haiku-5-5", usage: { input_tokens: 5 } } })}\n`,
+				);
+				const now = Array.isArray(result) ? result[spawnBox.mock.calls.length - 1] : result;
+				stdout.write(`${JSON.stringify({ type: "result", ...now })}\n`);
 			});
 			return child as never;
 		});
 		const pool = new WarmClaudeReviewerPool({
-			configuration: CLAUDE_BOX_CONFIGURATION,
+			configuration: { ...CLAUDE_BOX_CONFIGURATION, node: process.execPath },
 			scratchRoot: temp,
 			relayPath: join(temp, "egress.sock"),
 			login,
@@ -1085,6 +1106,18 @@ it("stops a reviewer that started on another credential, and holds one whose pay
 		expect(JSON.stringify(good.spawnBox.mock.calls)).not.toContain(key);
 		expect(reports.at(-1)).toMatchObject({ part: "review", costMicrousd: 1_000 });
 		await good.pool.close();
+		const overBudget = { is_error: true, subtype: "error_max_budget_usd" };
+		const late = reviewerOn({ apiKey: key }, "ANTHROPIC_API_KEY", [overBudget, allow], meter(false));
+		expect(await late.pool.review(input, signal)).toEqual({ decision: "allow" });
+		const budgets = late.spawnBox.mock.calls.map(([, args]) => args[args.indexOf("--max-budget-usd") + 1]);
+		expect(budgets).toEqual(["1.000000", "0.000005"]);
+		await late.pool.close();
+		const capped = reviewerOn({ apiKey: key }, "ANTHROPIC_API_KEY", overBudget, meter(true));
+		await expect(capped.pool.review(input, signal)).rejects.toMatchObject({
+			words: "The member's Anthropic account is out of credit",
+		});
+		expect(capped.spawnBox).toHaveBeenCalledTimes(1);
+		await capped.pool.close();
 		const broke = reviewerOn(
 			{ apiKey: key },
 			"ANTHROPIC_API_KEY",

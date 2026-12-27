@@ -26,7 +26,7 @@ import {
 	launchClaudeCodeBox,
 } from "./cloud-claude-box.ts";
 import type { CloudClaudeHomeChannel, CloudClaudeHomeStream } from "./cloud-claude-home-shell.ts";
-import { type ClaudeKeyEnd, type ClaudeKeyReport, claudeKeyEnd } from "./cloud-claude-key-use.ts";
+import { CLAUDE_KEY_GO_ON, type ClaudeKeyEnd, type ClaudeKeyReport, claudeKeyEnd } from "./cloud-claude-key-use.ts";
 import type { ClaudeLoginUsage } from "./cloud-claude-login-usage.ts";
 import { CLOUD_CLAUDE_MCP_SERVER_NAME, CloudClaudeMcpBridge } from "./cloud-claude-mcp-bridge.ts";
 import { claudeConversationLoginFile } from "./cloud-claude-tool-session.ts";
@@ -358,7 +358,6 @@ const SUBMITTED_RESULT_MS = 5_000;
 
 const CODING_KEY_CODES: Record<ClaudeKeyEnd["reason"], string> = {
 	cap: "CODING_CLAUDE_RATE_LIMITED",
-	budget: "CODING_CLAUDE_RATE_LIMITED",
 	credit: "CODING_CLAUDE_RATE_LIMITED",
 	own_limit: "CODING_CLAUDE_RATE_LIMITED",
 	anthropic_cap: "CODING_CLAUDE_RATE_LIMITED",
@@ -366,6 +365,7 @@ const CODING_KEY_CODES: Record<ClaudeKeyEnd["reason"], string> = {
 	brief: "CODING_CLAUDE_BUSY",
 	refused: "CODING_CLAUDE_SIGNED_OUT",
 	removed: "CODING_CLAUDE_SIGNED_OUT",
+	not_open: "CODING_CLAUDE_NOT_OPEN",
 	no_access: "CODING_CLAUDE_KEY_NO_ACCESS",
 	outage: "CODING_CLAUDE_UNAVAILABLE",
 	unanswered: "CODING_CLAUDE_UNAVAILABLE",
@@ -2101,11 +2101,15 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 							let latestInit: ClaudeWorkerStream["init"] = null;
 							let lastRecoveryError: Error | undefined;
 							let outage = false;
+							let goesOn = false;
 							for (let attempt = 0; attempt <= maxRecoveryAttempts; attempt += 1) {
-								const isRecoveryAttempt = attempt > 0;
-								const attemptPrompt = isRecoveryAttempt
-									? buildTurnCorrection(attempt === maxRecoveryAttempts)
-									: effectivePrompt;
+								const isRecoveryAttempt = attempt > 0 && !goesOn;
+								const attemptPrompt = goesOn
+									? CLAUDE_KEY_GO_ON
+									: isRecoveryAttempt
+										? buildTurnCorrection(attempt === maxRecoveryAttempts)
+										: effectivePrompt;
+								goesOn = false;
 								submittedClosed = false;
 								const attemptScratchRoot = join(scratchRoot, `a${attempt}`);
 								await mkdir(attemptScratchRoot, { mode: 0o700 });
@@ -2296,6 +2300,16 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 									throw new Error("CODING_TURN_TIMED_OUT");
 								turnSignal.throwIfAborted();
 								if (overflowed) throw new Error("CODING_CLAUDE_OUTPUT_LIMIT");
+								if (
+									stream.keyFailure?.kind === "budget" &&
+									CLAUDE_BOX_RESUME_SESSION_ID.test(stream.init?.sessionId ?? "") &&
+									(await use?.goesOnAfterBudget())
+								) {
+									resumeSessionId = stream.init?.sessionId;
+									goesOn = true;
+									attempt -= 1;
+									continue;
+								}
 								const ended = meter && claudeKeyEnd(meter, stream.keyFailure);
 								if (ended && ended.reason !== "outage")
 									return await keyEnded(ended, {
