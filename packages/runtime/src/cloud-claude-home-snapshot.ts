@@ -1,5 +1,6 @@
 const STARTED = "--- claude-code-snapshot-started ---";
 const LIBRARY_PATH_GUARD =
+	// biome-ignore lint/suspicious/noTemplateCurlyInString: bash text
 	'{ \'eval\' \'case ":${LD_LIBRARY_PATH:-/}:" in *[:\\;[:cntrl:]][!/]*) __cc_lib_rest="${LD_LIBRARY_PATH}:"; __cc_lib_kept=; __cc_lib_drop=; while :; do case "$__cc_lib_rest" in \'"\'"\'\'"\'"\') break;; esac; __cc_lib_size=${#__cc_lib_rest}; __cc_lib_entry="${__cc_lib_rest%%[:;[:cntrl:]]*}"; __cc_lib_rest="${__cc_lib_rest#"$__cc_lib_entry"?}"; case $((${#__cc_lib_rest} < __cc_lib_size)) in 0*) __cc_lib_drop=1; break;; esac; case "$__cc_lib_entry" in /*|\'"\'"\'$ORIGIN\'"\'"\'|\'"\'"\'$ORIGIN/\'"\'"\'*|\'"\'"\'${ORIGIN}\'"\'"\'|\'"\'"\'${ORIGIN}/\'"\'"\'*) __cc_lib_kept="${__cc_lib_kept:+${__cc_lib_kept}:}$__cc_lib_entry";; *) __cc_lib_drop=1;; esac; done; case "$__cc_lib_drop" in \'"\'"\'\'"\'"\') ;; *) ( LD_LIBRARY_PATH= ) 2>/dev/null && LD_LIBRARY_PATH="${__cc_lib_kept:-/dev/null/none}";; esac; unset -v __cc_lib_rest __cc_lib_kept __cc_lib_entry __cc_lib_size __cc_lib_drop;; esac\' 2>/dev/null || :; }';
 const START = `\n      \\builtin echo '${STARTED}'\n      SNAPSHOT_FILE=`;
 const FILE = /^\/slot\/config\/shell-snapshots\/snapshot-bash-[a-z0-9]{1,64}\.sh(?=\n)/;
