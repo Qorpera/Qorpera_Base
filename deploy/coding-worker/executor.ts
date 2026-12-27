@@ -1252,7 +1252,7 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 		await closeStep("code-requests", () => codeRequests?.settled());
 		await closeStep("machine-host", async () => {
 			await machineHost?.settled();
-			machineHost?.close();
+			await machineHost?.close();
 		});
 		await closeStep("host-settled", async () => {
 			for (const outcome of await host.settled())

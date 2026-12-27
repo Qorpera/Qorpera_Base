@@ -26,7 +26,7 @@ const INVALID = "CODING_GUEST_ANSWER_INVALID";
 const LINE_BYTES = 131072;
 const STATUS_ALL_LINE_BYTES = 524288;
 const STDERR_BYTES = 16384;
-const DAEMON_CONNECT_TIMEOUT_MS = 5000;
+const DAEMON_CONNECT_TIMEOUT_MS = 30000;
 const CALL_MS: Readonly<Record<CodingGuestVerb, number>> = Object.freeze({
 	mount: 120000,
 	run: 120000,
@@ -76,29 +76,30 @@ class CodingGuestDaemonSession {
 			this.#resolveReady = resolve;
 			this.#rejectReady = reject;
 		});
+		this.#ready.catch(() => undefined);
 		const readyTimer = setTimeout(() => {
 			this.close(new Error("CODING_GUEST_DAEMON_TIMEOUT"));
 		}, DAEMON_CONNECT_TIMEOUT_MS);
-		const execPipe = client.execInstancePipe;
-		if (!execPipe) {
+		if (!client.execInstancePipe) {
 			clearTimeout(readyTimer);
 			this.close(new Error("CODING_GUEST_DAEMON_UNSUPPORTED"));
 			return;
 		}
-		execPipe(
-			project,
-			name,
-			{
-				command: [CODING_GUEST.node, CODING_GUEST.agent, "daemon"],
-				environment: { PATH: "/usr/sbin:/usr/bin:/sbin:/bin", LANG: "C.UTF-8" },
-				cwd: "/",
-				stdin: this.#toGuest.read(),
-				stdout: (chunk) => this.#onChunk(chunk, readyTimer),
-				maxStdoutBytes: LINE_PIPE_BYTES,
-				stderrTailBytes: 4096,
-			},
-			this.#controller.signal,
-		)
+		client
+			.execInstancePipe(
+				project,
+				name,
+				{
+					command: [CODING_GUEST.node, CODING_GUEST.agent, "daemon"],
+					environment: { PATH: "/usr/sbin:/usr/bin:/sbin:/bin", LANG: "C.UTF-8" },
+					cwd: "/",
+					stdin: this.#toGuest.read(),
+					stdout: (chunk) => this.#onChunk(chunk, readyTimer),
+					maxStdoutBytes: LINE_PIPE_BYTES,
+					stderrTailBytes: 4096,
+				},
+				this.#controller.signal,
+			)
 			.then(
 				() => {
 					clearTimeout(readyTimer);

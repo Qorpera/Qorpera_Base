@@ -5,6 +5,7 @@ import { CODING_GUEST_DAEMON_SCHEMA, CodingGuestRefused, LxdCodingGuestClient } 
 import { lxdCodingMachineName } from "../src/coding-machine.ts";
 import type { LxdInstanceExecPipeClient, LxdInstanceExecStreamClient } from "../src/lxd-client.ts";
 import { codingMachineFixture } from "./helpers/coding-machine.ts";
+import { GuestDaemonClient } from "./helpers/guest-daemon-client.ts";
 
 const PASS = "pass-that-must-never-be-quoted";
 const SECRET = "secret-that-must-never-be-quoted";
@@ -581,5 +582,29 @@ describe("LxdCodingGuestClient", () => {
 		expect(pipeStarts).toBe(2);
 		expect(execInstanceStream).toHaveBeenCalledTimes(2);
 		guest.close();
+	});
+
+	it("calls the client as its own method, which a client with private members needs", async () => {
+		const workerId = randomUUID();
+		const answer = {
+			schema: "qorpera.coding-guest-status/v2",
+			workerId,
+			commands: [],
+			usage: { bootId: randomUUID(), uptimeMs: 1000, cpuUsageUsec: 500, ioBytes: 0, ioComplete: true },
+		};
+		const execInstanceStream = vi.fn<LxdInstanceExecStreamClient["execInstanceStream"]>();
+		class Client extends GuestDaemonClient implements LxdInstanceExecStreamClient {
+			execInstanceStream = execInstanceStream;
+		}
+		const client = new Client({ schema: CODING_GUEST_DAEMON_SCHEMA, reply: () => ({ line: answer }) });
+		const guest = new LxdCodingGuestClient({ machine: codingMachineFixture(), client });
+		const signal = new AbortController().signal;
+		await expect(guest.status({ schema: "qorpera.coding-guest-session/v1", workerId }, signal)).resolves.toEqual(
+			answer,
+		);
+		expect(client.sessions).toBe(1);
+		expect(execInstanceStream).not.toHaveBeenCalled();
+		guest.close();
+		await expect.poll(() => client.open).toEqual([]);
 	});
 });

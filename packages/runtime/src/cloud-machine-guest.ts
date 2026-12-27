@@ -73,6 +73,7 @@ const COMMAND_ENV = Object.freeze({
 });
 const TERMINAL = new Set(["succeeded", "failed", "cancelled", "lost"]);
 const PROC_CONCURRENCY = 24;
+const LAUNCH_GRACE_MS = 60_000;
 const REPLY_PRUNE_INTERVAL_MS = 60_000;
 const REPLY_MAX_AGE_MS = 300_000;
 
@@ -443,6 +444,12 @@ async function observe(
 				}
 			} else if (fields.LoadState === "not-found" && cancelled && launched) {
 				state = "cancelled";
+			} else if (
+				fields.LoadState === "not-found" &&
+				!launched &&
+				Date.now() - (await lstat(paths.intent)).mtimeMs > LAUNCH_GRACE_MS
+			) {
+				state = "lost";
 			}
 		} catch {
 			state = "unconfirmed";
@@ -2201,7 +2208,10 @@ export async function runMachineGuestDaemon(
 	let tail: Promise<unknown> = Promise.resolve();
 	const ws = new Map<string, Set<() => void>>();
 	const wd = new Set<string>();
-	let off = 0;
+	let off = await lstat(roots(p).relaysEnded).then(
+		(s) => s.size,
+		() => 0,
+	);
 	let fsw: FSWatcher | undefined;
 	let tm: NodeJS.Timeout | undefined;
 	let rd = false;

@@ -36,6 +36,8 @@ interface PendingCall {
 	readonly timer: NodeJS.Timeout;
 }
 
+const END_GRACE_MS = 5000;
+
 class GuestDaemonSession {
 	readonly #project: string;
 	readonly #name: string;
@@ -51,6 +53,10 @@ class GuestDaemonSession {
 	#screenDaemon = false;
 	#wasReady = false;
 	#closed = false;
+	#retired = false;
+	#endTimer: NodeJS.Timeout | undefined;
+	readonly #ended: Promise<void>;
+	#resolveEnded!: () => void;
 	readonly #decoder = new StringDecoder("utf8");
 	#buffer = "";
 	readonly #controller = new AbortController();
@@ -74,29 +80,33 @@ class GuestDaemonSession {
 			this.#resolveReady = resolve;
 			this.#rejectReady = reject;
 		});
+		this.#ready.catch(() => undefined);
+		this.#ended = new Promise<void>((resolve) => {
+			this.#resolveEnded = resolve;
+		});
 		const readyTimer = setTimeout(() => {
 			this.close(new Error("MACHINE_GUEST_DAEMON_READY_TIMEOUT"));
 		}, connectTimeoutMs);
-		const execPipe = client.execInstancePipe;
-		if (!execPipe) {
+		if (!client.execInstancePipe) {
 			clearTimeout(readyTimer);
 			this.close(new Error("MACHINE_GUEST_DAEMON_UNSUPPORTED"));
 			return;
 		}
-		execPipe(
-			project,
-			name,
-			{
-				command: ["/usr/bin/node", helperPath, "daemon"],
-				environment: { PATH: "/usr/sbin:/usr/bin:/sbin:/bin", LANG: "C.UTF-8" },
-				cwd: "/",
-				stdin: this.#toGuest.read(),
-				stdout: (chunk) => this.#onChunk(chunk, readyTimer),
-				maxStdoutBytes: maxFrameBytes,
-				stderrTailBytes: 4096,
-			},
-			this.#controller.signal,
-		)
+		client
+			.execInstancePipe(
+				project,
+				name,
+				{
+					command: ["/usr/bin/node", helperPath, "daemon"],
+					environment: { PATH: "/usr/sbin:/usr/bin:/sbin:/bin", LANG: "C.UTF-8" },
+					cwd: "/",
+					stdin: this.#toGuest.read(),
+					stdout: (chunk) => this.#onChunk(chunk, readyTimer),
+					maxStdoutBytes: maxFrameBytes,
+					stderrTailBytes: 4096,
+				},
+				this.#controller.signal,
+			)
 			.then(
 				() => {
 					clearTimeout(readyTimer);
@@ -112,6 +122,10 @@ class GuestDaemonSession {
 
 	get closed(): boolean {
 		return this.#closed;
+	}
+
+	get usable(): boolean {
+		return !this.#closed && !this.#retired;
 	}
 
 	get wasReady(): boolean {
@@ -167,7 +181,7 @@ class GuestDaemonSession {
 		if (parsed.type === "reply" && typeof parsed.id === "string") {
 			const entry = this.#pending.get(parsed.id);
 			if (!entry) return;
-			this.#pending.delete(parsed.id);
+			this.#forget(parsed.id);
 			clearTimeout(entry.timer);
 			if (typeof parsed.error === "string") {
 				entry.reject(new MachineGuestDaemonRefusal(parsed.error));
@@ -178,7 +192,7 @@ class GuestDaemonSession {
 	}
 
 	async request(call: MachineGuestDaemonCall, signal: AbortSignal, timeoutMs = 30_000): Promise<unknown> {
-		if (this.#closed) throw new Error("MACHINE_GUEST_DAEMON_CLOSED");
+		if (!this.usable) throw new Error("MACHINE_GUEST_DAEMON_CLOSED");
 		signal.throwIfAborted();
 		let onReadyAbort: (() => void) | undefined;
 		try {
@@ -193,19 +207,20 @@ class GuestDaemonSession {
 		} finally {
 			if (onReadyAbort) signal.removeEventListener("abort", onReadyAbort);
 		}
-		if (this.#closed) throw new Error("MACHINE_GUEST_DAEMON_CLOSED");
+		if (!this.usable) throw new Error("MACHINE_GUEST_DAEMON_CLOSED");
 		if (call.expectedBootId !== undefined && this.#bootId !== call.expectedBootId) {
 			throw new MachineGuestDaemonRefusal("MACHINE_GUEST_BOOT_CHANGED");
 		}
 		const id = randomUUID();
 		return new Promise<unknown>((resolve, reject) => {
 			const timer = setTimeout(() => {
-				this.#pending.delete(id);
+				this.#forget(id);
+				signal.removeEventListener("abort", onAbort);
 				reject(new Error("MACHINE_GUEST_DAEMON_TIMEOUT"));
 			}, timeoutMs);
 			const onAbort = () => {
 				if (!this.#pending.has(id)) return;
-				this.#pending.delete(id);
+				this.#forget(id);
 				clearTimeout(timer);
 				reject(signal.reason instanceof Error ? signal.reason : new Error("MACHINE_GUEST_DAEMON_ABORTED"));
 			};
@@ -229,9 +244,29 @@ class GuestDaemonSession {
 		});
 	}
 
+	#forget(id: string): void {
+		this.#pending.delete(id);
+		if (this.#retired) this.#endWhenIdle();
+	}
+
+	#endWhenIdle(): void {
+		if (this.#closed || this.#endTimer || this.#pending.size) return;
+		this.#toGuest.end();
+		this.#endTimer = setTimeout(() => this.close(), END_GRACE_MS);
+	}
+
+	retire(): Promise<void> {
+		this.#retired = true;
+		if (this.#wasReady) this.#endWhenIdle();
+		else this.close();
+		return this.#ended;
+	}
+
 	close(reason?: Error): void {
 		if (this.#closed) return;
 		this.#closed = true;
+		clearTimeout(this.#endTimer);
+		this.#resolveEnded();
 		const error = reason ?? new Error("MACHINE_GUEST_DAEMON_CLOSED");
 		this.#rejectReady(error);
 		for (const [id, pending] of this.#pending) {
@@ -276,7 +311,7 @@ export class MachineGuestDaemonPool {
 
 	hasScreenDaemon(project: string, name: string): boolean {
 		const session = this.#sessions.get(`${project}/${name}`);
-		return session !== undefined && !session.closed && session.wasReady && session.screenDaemon;
+		return session?.usable === true && session.wasReady && session.screenDaemon;
 	}
 
 	async request(
@@ -288,8 +323,9 @@ export class MachineGuestDaemonPool {
 	): Promise<unknown> {
 		const key = `${project}/${name}`;
 		if (!this.supported || this.#unsupportedInstances.has(key)) throw new Error("MACHINE_GUEST_DAEMON_UNSUPPORTED");
+		signal.throwIfAborted();
 		let session = this.#sessions.get(key);
-		if (!session || session.closed) {
+		if (!session?.usable) {
 			session = new GuestDaemonSession(
 				this.#client,
 				project,
@@ -305,10 +341,8 @@ export class MachineGuestDaemonPool {
 		try {
 			return await session.request(call, signal, timeoutMs);
 		} catch (error) {
-			if (error instanceof MachineGuestDaemonRefusal) {
-				if (this.#sessions.get(key) === session && session.closed) this.#sessions.delete(key);
-				throw error;
-			}
+			if (!(error instanceof MachineGuestDaemonRefusal) && !signal.aborted) void session.retire();
+			if (this.#sessions.get(key) === session && !session.usable) this.#sessions.delete(key);
 			if (
 				!session.wasReady &&
 				!signal.aborted &&
@@ -318,9 +352,6 @@ export class MachineGuestDaemonPool {
 					error.message === "MACHINE_GUEST_DAEMON_FAILED")
 			) {
 				this.#unsupportedInstances.add(key);
-			}
-			if (this.#sessions.get(key) === session && session.closed) {
-				this.#sessions.delete(key);
 			}
 			throw error;
 		}
@@ -340,9 +371,10 @@ export class MachineGuestDaemonPool {
 		this.evict(project, name);
 	}
 
-	closeAll(): void {
-		for (const session of this.#sessions.values()) session.close();
+	async closeAll(): Promise<void> {
+		const ending = [...this.#sessions.values()].map((session) => session.retire());
 		this.#sessions.clear();
 		this.#unsupportedInstances.clear();
+		await Promise.all(ending);
 	}
 }

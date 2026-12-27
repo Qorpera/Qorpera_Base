@@ -1646,6 +1646,25 @@ describe("managed app supervision, rolling NDJSON logs, and crash summaries", ()
 		await expect(readFile(join(m.root, "state/inbox", `${commandId}.json`), "utf8")).rejects.toThrow();
 	});
 
+	it("ends a command as lost whose start was cut off before systemd had it, and never starts it later", async () => {
+		const m = await machine();
+		await prepareMachineGuest(m.machineId, 1, m.ports);
+		await refreshMachineLease(900_000, m.ports);
+		const commandId = await m.request("echo hi");
+		await startMachineCommand(commandId, m.ports);
+		const directory = join(m.root, "var", "commands", commandId);
+		await rm(join(directory, "launched.json"));
+		m.units.delete(`qorpera-machine-command-${commandId}.service`);
+		m.system.mockClear();
+		expect(await startMachineCommand(commandId, m.ports)).toMatchObject({ state: "unconfirmed", exitCode: null });
+		const earlier = new Date(Date.now() - 61_000);
+		await utimes(join(directory, "intent.json"), earlier, earlier);
+		expect(await readMachineCommand(commandId, {}, m.ports)).toMatchObject({ state: "lost", exitCode: null });
+		expect(await startMachineCommand(commandId, m.ports)).toMatchObject({ state: "lost", exitCode: null });
+		expect((await observeMachine([commandId], m.ports)).ended).toMatchObject([{ commandId, state: "lost" }]);
+		expect(m.system.mock.calls.filter(([executable]) => executable === "/usr/bin/systemd-run")).toEqual([]);
+	});
+
 	it("does not head-of-line block ping behind start waitMs and emits command-ended from relays-ended.log", async () => {
 		const m = await machine();
 		await prepareMachineGuest(m.machineId, 1, m.ports);
