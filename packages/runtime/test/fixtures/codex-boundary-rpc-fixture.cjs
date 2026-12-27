@@ -501,6 +501,10 @@ async function handle(message) {
 			write({ method: "turn/completed", params: { threadId: activeThreadId, turn: { id: activeTurnId, status: retrying ? "completed" : "failed", error: null } } });
 			return;
 		}
+		if (mode === "review-busy-named") {
+			write({ method: "turn/completed", params: { threadId: activeThreadId, turn: { id: activeTurnId, status: "failed", error: { message: "Rate limit", codexErrorInfo: "rateLimitExceeded" } } } });
+			return;
+		}
 		if (mode === "review-busy-turn") {
 			write({ method: "turn/completed", params: { threadId: activeThreadId, turn: { id: activeTurnId, status: "failed", error: { message: "Usage limit", codexErrorInfo: "usageLimitExceeded" } } } });
 			return;
@@ -555,6 +559,8 @@ async function handle(message) {
 			compactCompleted("failed", { message: "PRIVATE_PROVIDER_ERROR" });
 		} else if (mode === "compact-rate-limit" || mode === "compact-outage") {
 			compactCompleted("failed", { message: "PRIVATE_PROVIDER_ERROR", codexErrorInfo: { httpConnectionFailed: { httpStatusCode: mode === "compact-rate-limit" ? 429 : 503 } } });
+		} else if (mode === "compact-named-rate-limit") {
+			compactCompleted("failed", { message: "PRIVATE_PROVIDER_ERROR", codexErrorInfo: "rateLimitExceeded" });
 		} else if (mode === "review-compact") {
 			compactReply("1");
 			compactReplied();
@@ -918,6 +924,8 @@ async function handle(message) {
 			failed({ message: "PRIVATE_PROVIDER_ERROR", additionalDetails: "PRIVATE_PROVIDER_DETAILS", codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 503 } } });
 		} else if (mode === "terminal-rate-error") {
 			failed({ message: "PRIVATE_PROVIDER_ERROR", codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 429 } } });
+		} else if (mode === "terminal-named-rate-error") {
+			failed({ message: "PRIVATE_PROVIDER_ERROR", codexErrorInfo: "rateLimitExceeded" });
 		} else if (mode === "terminal-unauthorized") {
 			failed({ message: "PRIVATE_PROVIDER_ERROR", codexErrorInfo: "unauthorized" });
 		} else if (mode === "terminal-notice-then-null") {

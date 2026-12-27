@@ -493,9 +493,13 @@ export async function folderWriterFixture(
 							]);
 						const platform =
 							state?.status === "paused" &&
-							["member", "authorization_failed", "needs_model_account", "agent_archived"].includes(
-								state.pauseReason ?? "",
-							);
+							[
+								"member",
+								"authorization_failed",
+								"needs_model_account",
+								"agent_archived",
+								"provider_refused",
+							].includes(state.pauseReason ?? "");
 						if (previous && next.status !== previous.status) routineStates.delete(key);
 						else if (
 							platform &&
