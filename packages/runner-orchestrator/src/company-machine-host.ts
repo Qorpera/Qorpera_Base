@@ -1411,14 +1411,22 @@ export class LxdCompanyMachineHost {
 			this.#placements.ensure(e.placementId).clockSet = true;
 		} catch (error) {
 			signal.throwIfAborted();
-			this.#late.push({
-				placementId: e.placementId,
-				step: "start",
-				state: "pending",
-				code: `COMPANY_MACHINE_NOT_UNPAUSED:${errorCode(error).slice(0, 60)}`,
-			});
-			await client.setInstancePower(plan.project, plan.name, "stop", signal);
+			await this.#stopToBoot(e, plan, errorCode(error), signal);
 		}
+	}
+	async #stopToBoot(
+		e: CompanyMachineEntry,
+		plan: { readonly project: string; readonly name: string },
+		why: string,
+		signal: AbortSignal,
+	): Promise<void> {
+		this.#late.push({
+			placementId: e.placementId,
+			step: "start",
+			state: "pending",
+			code: `COMPANY_MACHINE_NOT_UNPAUSED:${why.slice(0, 60)}`,
+		});
+		await this.#options.client.setInstancePower(plan.project, plan.name, "stop", signal);
 	}
 
 	#pause(e: CompanyMachineEntry, signal: AbortSignal): Promise<boolean> {
@@ -1774,6 +1782,12 @@ export class LxdCompanyMachineHost {
 				await this.#custody(e, "qorpera_mark_company_machine_running", signal, { p_boot_id: bootId }),
 				"COMPANY_MACHINE_RUNNING_INVALID",
 			);
+			if (marked.state === "kept" && marked.reason === "MACHINE_BOOT_DUE") {
+				await this.#stopToBoot(e, plan, "COMPANY_MACHINE_BOOT_DUE", signal);
+				if ((await this.#physical(e, "running", signal)) === "not-now")
+					return { placementId: e.placementId, step: "start", state: "not-now" };
+				return this.#guest(e, signal);
+			}
 			if (marked.state !== "running") return { placementId: e.placementId, step: "guest", state: "not-now" };
 			placement.guest = undefined;
 			if (!folder) return { placementId: e.placementId, step: "start", state: "done" };

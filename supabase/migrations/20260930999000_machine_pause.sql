@@ -61,11 +61,15 @@ select pg_temp.machine_pause_patch(
 	if v_machine.desired_state = p_desired then return v_machine; end if;$new$]);
 
 select pg_temp.machine_pause_patch('public.qorpera_mark_company_machine_running(uuid,text,text,text,uuid)'::regprocedure, array[
+	$old$if v_placement.boot_id is distinct from p_boot_id then$old$,
+	$new$if v_placement.boot_id is distinct from p_boot_id and v_placement.boot_due
+		and exists (select 1 from public.qorpera_company_machine_boots before
+			where before.placement_id = v_placement.id and before.boot_id = p_boot_id) then
+		return jsonb_build_object('state','kept','reason','MACHINE_BOOT_DUE','machine',public.qorpera_company_machine_view(v_machine));
+	end if;
+	if v_placement.boot_id is distinct from p_boot_id then$new$,
 	$old$set running_at = clock_timestamp(), boot_id = p_boot_id where id = v_placement.id;$old$,
-	$new$set running_at = clock_timestamp(), boot_id = p_boot_id,
-			boot_due = boot_due and exists (select 1 from public.qorpera_company_machine_boots before
-				where before.placement_id = v_placement.id and before.boot_id = p_boot_id)
-		where id = v_placement.id;$new$,
+	$new$set running_at = clock_timestamp(), boot_id = p_boot_id, boot_due = false where id = v_placement.id;$new$,
 	$old$asked_by, restarted)$old$, $new$asked_by, restarted, unpaused)$new$,
 	$old$where answered.machine_id = v_machine.id and answered.ready_at >= v_machine.wanted_at)$old$,
 	$new$where answered.machine_id = v_machine.id and answered.ready_at >= v_machine.wanted_at),

@@ -133,6 +133,7 @@ async function world(
 	const replies = new Map<string, unknown>();
 	const faults = { unfreeze: false, clock: false, beforePause: false, freeze: false, suspend: false };
 	const allowed = { runs: Number.POSITIVE_INFINITY };
+	const bootDue = new Set<string>();
 	const daemons = { answer: false };
 	const slept = { ms: 0 };
 	const answers = new Map<string, unknown>();
@@ -176,6 +177,9 @@ async function world(
 			}
 			if (method === "qorpera_mark_company_machine_running" && e) {
 				const boot = args.p_boot_id as string;
+				if (bootDue.has(e.placementId) && marks.some((m) => m.placementId === e.placementId && m.boot === boot))
+					return { state: "kept", reason: "MACHINE_BOOT_DUE" };
+				bootDue.delete(e.placementId);
 				marks.push({
 					placementId: e.placementId,
 					boot,
@@ -392,6 +396,7 @@ async function world(
 		instances,
 		faults,
 		allowed,
+		bootDue,
 		daemons,
 		slept,
 		answers,
@@ -1125,6 +1130,32 @@ describe("a sleeping company machine stays paused in memory", () => {
 		);
 		expect(w.order).toEqual(["power:stop:0", "lxd:start:0", "sql:mark_company_machine_running:0"]);
 		expect(w.marks[1]?.boot).not.toBe(w.marks[0]?.boot);
+	});
+
+	it("boots a machine that was stopped and started again between the pass's list and its wake", async () => {
+		const w = await world([machine(10)], { pausedMemoryBytes: 16 * GIB });
+		await w.up();
+		await w.sleep(0);
+		const gate = w.gate("qorpera_authorize_executor_machine");
+		const waking = w.wake(0);
+		await gate.reached;
+		w.bootDue.add(id(11));
+		gate.open();
+		const outcomes = await waking;
+		expect(w.order).toEqual([
+			"power:unfreeze:0",
+			"guest:clock:0",
+			"sql:mark_company_machine_running:0",
+			"power:stop:0",
+			"lxd:start:0",
+			"sql:mark_company_machine_running:0",
+		]);
+		expect(w.marks).toHaveLength(2);
+		expect(w.marks[1]?.boot).not.toBe(w.marks[0]?.boot);
+		expect(outcomes).toContainEqual({ placementId: id(11), step: "start", state: "done" });
+		expect(outcomes.map((outcome) => outcome.code)).toContain(
+			"COMPANY_MACHINE_NOT_UNPAUSED:COMPANY_MACHINE_BOOT_DUE",
+		);
 	});
 
 	it("needs a client that can list machines to pause any", async () => {

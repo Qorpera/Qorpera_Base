@@ -6,7 +6,6 @@
 --    asked by the agent, not a restart.
 -- 2. The same boot marked again: no row.
 -- 3. A new boot while the last is still marked running (the guest restarted): a row marked restarted, with the old ask.
--- 4. A stop, and a member's wake on the disk it kept: the stop clears running_at as before, and the wake's boot gets a row
 -- 5. A boot kept out (no boot id): no row.
 -- 6. At any machine's boot, rows over 30 days old go, of any machine, the oldest first and at most 50 a time.
 -- 7. A move to a new disk with no new start (a folder retirement): its boot answered no ask, so it is marked restarted,

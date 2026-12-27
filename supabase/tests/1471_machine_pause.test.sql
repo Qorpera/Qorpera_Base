@@ -215,7 +215,7 @@ begin
 end $$;
 
 do $$
-declare v jsonb; v_by text; v_boot integer := 1;
+declare v jsonb; v_boots jsonb; v_by text; v_boot integer := 1;
 begin
 	foreach v_by in array array['member', 'agent'] loop
 		perform pg_temp.mp_sleep(false);
@@ -227,16 +227,17 @@ begin
 		perform pg_temp.mp_member('start');
 		perform pg_temp.base_assert((pg_temp.mp_machine()).desired_state = 'running' and pg_temp.mp_listed() -> 'mayPause' = 'false',
 			'6: a start right after that stop, before the executor looked, still asks for a boot');
-		begin
-			perform pg_temp.mp_wake();
-			raise exception using errcode = 'P1471', message = (pg_temp.mp_listed() -> 'mayPause')::text;
-		exception when sqlstate 'P1471' then
-			perform pg_temp.base_assert(sqlerrm = 'false', '6: a wake in the boot it had does not settle it');
-		end;
 		update public.qorpera_company_machine_placements set stop_authorized_at = null where id = (pg_temp.mp_placement()).id;
 		perform pg_temp.k6_observe();
 		v := pg_temp.mp_custody('qorpera_authorize_executor_machine', ', ''run''');
 		perform pg_temp.base_assert(v ->> 'intent' = 'run', '6: it gets its room: ' || v::text);
+		v_boots := pg_temp.mp_boots();
+		v := pg_temp.k6_running('carol-desktop', ('12760000-0000-4000-8000-0000000000b' || v_boot)::uuid);
+		perform pg_temp.base_assert(v ->> 'state' = 'kept' and v ->> 'reason' = 'MACHINE_BOOT_DUE',
+			'6: un-paused on a list from before the stop, it does not run in the boot it had: ' || v::text);
+		perform pg_temp.base_assert((pg_temp.mp_placement()).running_at is null and (pg_temp.mp_placement()).boot_id is null
+			and pg_temp.mp_boots() = v_boots and (pg_temp.mp_machine()).desired_state = 'running'
+			and pg_temp.mp_listed() -> 'mayPause' = 'false', '6: no wake is recorded, and its start still asks for a boot');
 		v_boot := v_boot + 1;
 		perform pg_temp.k6_running('carol-desktop', ('12760000-0000-4000-8000-0000000000b' || v_boot)::uuid);
 		perform pg_temp.base_assert(pg_temp.mp_listed() -> 'mayPause' = 'true', '6: a new boot does, and it may pause again');
