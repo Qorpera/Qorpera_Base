@@ -4423,6 +4423,7 @@ describe("scheduled agent and working hub right-click menus", () => {
 			failLegacyRename?: boolean;
 			failLegacyDelete?: boolean;
 			withWorking?: boolean;
+			codesOnKey?: () => Promise<boolean>;
 		} = {},
 	) {
 		stubFigureMotion();
@@ -4533,7 +4534,11 @@ describe("scheduled agent and working hub right-click menus", () => {
 				discardSurfaceSession,
 				discardExploration,
 			}),
-			{ renameLegacyRoutine, deleteLegacyRoutine },
+			{
+				renameLegacyRoutine,
+				deleteLegacyRoutine,
+				...(options.codesOnKey ? { codesOnKey: options.codesOnKey, userId: userA.id } : {}),
+			},
 		);
 		await store.load();
 		if (options.withWorking) await store.openSurface(website.slug);
@@ -4578,7 +4583,8 @@ describe("scheduled agent and working hub right-click menus", () => {
 	}
 
 	it("says why an accepted agent is off when it would run on the owner's API key, and asks before it is turned on", async () => {
-		const ctx = await setupRail();
+		const codes = vi.fn(async () => true);
+		const ctx = await setupRail({ codesOnKey: codes });
 		try {
 			const row = () => ctx.container.querySelector<HTMLElement>(`[data-scheduled-agent="${PULSE_ID}"]`)!;
 			const show = async (more: object, codesOnKey = true) => {
@@ -4629,6 +4635,16 @@ describe("scheduled agent and working hub right-click menus", () => {
 			}
 			toggle.mockClear();
 			await show({}, false);
+			codes.mockRejectedValueOnce(new Error("offline"));
+			row().querySelector<HTMLButtonElement>(".surface-switch")!.click();
+			await flush();
+			expect(toggle).not.toHaveBeenCalled();
+			row().querySelector<HTMLButtonElement>(".surface-switch")!.click();
+			await flush();
+			expect(dialog()!.textContent).toContain("Anthropic bills you for what Claude uses.");
+			press("Cancel");
+			await flush();
+			codes.mockResolvedValue(false);
 			row().querySelector<HTMLButtonElement>(".surface-switch")!.click();
 			await flush();
 			expect(dialog()).toBeNull();

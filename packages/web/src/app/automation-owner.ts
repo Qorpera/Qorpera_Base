@@ -61,10 +61,10 @@ export function automationOwnerView(
 					: t("{name} said no", { name: firstName(to.name) })
 				: surfaceClaude(automation)
 					? automationClaudeNote(automation)
-					: automation.status === "needs_attention"
-						? t("Paused: no model account pays for it")
-						: codesOnKey && automationOffForKey(automation, viewer)
-							? t("Switched off. It runs on your API key if you turn it on")
+					: codesOnKey && automationOffForKey(automation, viewer)
+						? t("Switched off. It runs on your API key if you turn it on")
+						: automation.status === "needs_attention"
+							? t("Paused: no model account pays for it")
 							: undefined;
 	return {
 		face: owner ?? "nobody",

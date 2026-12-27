@@ -923,4 +923,6 @@ export const SETTINGS: Record<string, string> = {
 		"Standard til baggrundsmedarbejdere, kodesessioner, Studio og Ops. En Claude-model kører på din Claude API-nøgle.",
 	"You already have a Claude API key, so this one was not saved. Use Replace key on it instead.":
 		"Du har allerede en Claude API-nøgle, så denne blev ikke gemt. Brug Udskift nøgle på den i stedet.",
+	"The key you were replacing is gone. Add the new one with Add account.":
+		"Den nøgle, du var ved at udskifte, er væk. Tilføj den nye med Tilføj konto.",
 };

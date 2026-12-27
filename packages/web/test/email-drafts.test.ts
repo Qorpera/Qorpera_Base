@@ -63,6 +63,41 @@ describe("email draft member transport", () => {
 		expect(request[1]).toMatchObject({ redirect: "error", credentials: "omit" });
 		expect(sessionStorage.length).toBe(0);
 	});
+	it("stores nothing of a draft with an API key in it, and goes on once the key is taken out", async () => {
+		const f = fixture();
+		const fetch = vi.fn(async () => new Response(JSON.stringify({ ...receipt, status: "sent", actionId })));
+		vi.stubGlobal("fetch", fetch);
+		const withKey = { ...content, body: "Use sk-ant-api03-FixtureKeyNotReal0123456789" };
+		for (const action of ["send", "save"] as const) {
+			await expect(f.client.act(session, interaction, action, withKey)).rejects.toThrow("so it was not sent");
+			expect(sessionStorage.length).toBe(0);
+		}
+		expect(f.rpc).not.toHaveBeenCalled();
+		await expect(f.client.read(session, interaction)).resolves.toMatchObject({ status: "ready" });
+		await expect(f.client.act(session, interaction, "send", content)).resolves.toMatchObject({ status: "sent" });
+		await f.client.act(session, interaction, "discard", withKey);
+		expect((f.rpc.mock.calls.at(-1) as unknown[]).slice(0, 2)).toMatchObject([
+			"qorpera_prepare_email_draft_action",
+			{ p_action: "discard", p_content: { to: [], cc: [], subject: "", body: "" } },
+		]);
+	});
+	it("lets go of an action with an API key that an earlier page kept", async () => {
+		const f = fixture();
+		const kept = `qorpera.email-action/v1:https://cloud.example.com:member-one:${session}:${interaction}`;
+		const capability = "a".repeat(43);
+		sessionStorage.setItem(
+			kept,
+			JSON.stringify({
+				clientActionId: actionId,
+				capability,
+				action: "send",
+				content: { ...content, body: "Use sk-ant-api03-FixtureKeyNotReal0123456789" },
+			}),
+		);
+		await expect(f.client.read(session, interaction)).resolves.toMatchObject({ status: "ready" });
+		expect(sessionStorage.length).toBe(0);
+		expect(f.rpc).toHaveBeenCalledTimes(1);
+	});
 	it("replays the same request after losing the response and reloading, never altered content", async () => {
 		const f = fixture();
 		vi.stubGlobal(

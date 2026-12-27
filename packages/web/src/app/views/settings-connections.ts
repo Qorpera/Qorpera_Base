@@ -657,6 +657,10 @@ export class ConnectionsView {
 			if (claudeResult?.ok) {
 				this.#claude = claudeResult.value;
 				this.#reconcileClaudeReset();
+				if (this.#keyForm?.replacing && !this.#claude.logins.some((login) => login.kind === "api_key")) {
+					this.#closeKeyForm();
+					this.#outcome = t("The key you were replacing is gone. Add the new one with Add account.");
+				}
 				if (this.#byKey !== paysWithClaudeKey()) {
 					this.#byKey = paysWithClaudeKey();
 					this.#onProvidersChanged?.();

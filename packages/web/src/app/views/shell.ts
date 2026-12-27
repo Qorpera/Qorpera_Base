@@ -2883,18 +2883,17 @@ async function deleteAutomation(company: CompanyController, automationId: string
 async function toggleAutomation(company: CompanyController, store: SurfacesStore, automationId: string): Promise<void> {
 	const automation = store.state.automations.find((item) => item.id === automationId);
 	if (!automation) return;
-	if (
-		store.state.codesOnKey &&
-		automationOffForKey(automation, company.userId) &&
-		!(await confirmDialog(
-			`${t("Turn on {title}? It runs on your Claude API key.", { title: automation.title })} ${claudeCosts()}`,
-			t("Turn on"),
-			false,
-			undefined,
-			company.signal,
-		))
-	)
-		return;
+	if (automationOffForKey(automation, company.userId)) {
+		company.reportRailError(undefined);
+		const costs = await store.codesOnKeyNow();
+		if (company.signal.aborted) return;
+		if (costs === undefined) {
+			company.reportRailError(t("That didn't work. Try again."));
+			return;
+		}
+		const question = `${t("Turn on {title}? It runs on your Claude API key.", { title: automation.title })} ${claudeCosts()}`;
+		if (costs && !(await confirmDialog(question, t("Turn on"), false, undefined, company.signal))) return;
+	}
 	await store.toggleAutomation(automationId, !automation.enabled);
 }
 

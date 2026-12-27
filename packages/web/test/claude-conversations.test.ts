@@ -6,7 +6,7 @@ import { OpenQuestions } from "../src/app/open-questions.ts";
 import { createConversationStarter } from "../src/app/start-conversation.ts";
 import { tellAgent } from "../src/app/tell-agent.ts";
 import { ConversationView } from "../src/app/views/conversation.ts";
-import { CloudRpcError, claudeRefusal, translateCloudErrors } from "../src/cloud/client.ts";
+import { ClaudeKeyInTextError, CloudRpcError, claudeRefusal, translateCloudErrors } from "../src/cloud/client.ts";
 import type { InteractionRequest } from "../src/cloud/interactions.ts";
 import type { WebClaudeLogin, WebNativeSubscription } from "../src/cloud/native-subscription.ts";
 import { asOpenCards } from "../src/cloud/open-decisions.ts";
@@ -1312,6 +1312,20 @@ describe("a member who pays with an API key", () => {
 		} as unknown as Parameters<typeof createConversationStarter>[0]);
 		await expect(start([staff.id], KEY_TEXT, new AbortController().signal)).rejects.toThrow(NOT_SENT);
 		expect(f.company.memberChats.send(userB.id, KEY_TEXT)).toBe(false);
+	});
+
+	it("keeps a message open when a quote or anything later holds a key, and never as maybe sent", async () => {
+		const f = await open({ claude: paysByKey(), logins: [apiKey()] });
+		f.write.mockRejectedValueOnce(new ClaudeKeyInTextError());
+		expect(await f.company.sendPrompt(session.sessionId, "Hello")).toBe(false);
+		expect(f.conversation.get()).toMatchObject({ draft: "Hello", sendError: NOT_SENT, sending: false });
+		expect(f.conversation.get().retrySend).toBeUndefined();
+		expect(f.conversation.get().optimistic).toEqual([]);
+		expect(await f.company.sendPrompt(session.sessionId, "Hello there")).toBe(true);
+		f.write.mockClear();
+		f.conversation.set({ quoteRecords: [{ words: KEY_TEXT, source: "Alice", ref: id(305) }] });
+		expect(await f.company.sendPrompt(session.sessionId, `«${KEY_TEXT}» look`)).toBe(false);
+		expect(f.write).not.toHaveBeenCalled();
 	});
 
 	it("never sends a key in the answer on a card, and says so there", async () => {

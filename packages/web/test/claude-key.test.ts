@@ -657,6 +657,36 @@ describe("the key's card", () => {
 		expect(f.defaults.set).not.toHaveBeenCalled();
 	});
 
+	it("closes the replace form when the key it replaces is gone, so a limit is asked for again", async () => {
+		const f = await open([key({ inUse: true })]);
+		press(card(id(74)), "Replace key");
+		await settle();
+		const input = field();
+		input.value = KEY;
+		press(card(id(74)), "Remove key");
+		press(card(id(74)).querySelector(".is-ready")!, "Remove key");
+		await settle();
+		await settle();
+		expect([form(), input.value]).toEqual([null, ""]);
+		expect(view.el.textContent).toContain("The key you were replacing is gone. Add the new one with Add account.");
+		await openForm();
+		await submit();
+		expect(said()).toContain("Set a monthly limit");
+		expect(f.vault.save).not.toHaveBeenCalled();
+		view.dispose();
+
+		const g = await open([key({ inUse: true })]);
+		press(card(id(74)), "Replace key");
+		await settle();
+		g.vault.save.mockImplementationOnce(async () => {
+			g.change([]);
+			throw new CloudRpcError("qorpera_begin_claude_key_save", { code: "55000", message: "x" }, 400);
+		});
+		await submit();
+		await settle();
+		expect(form()).toBeNull();
+	});
+
 	it("says that a removed key still exists at Anthropic, and asks first", async () => {
 		const f = await open([key({ inUse: true })]);
 		press(card(id(74)), "Remove key");

@@ -6,6 +6,7 @@ import type { CloudApi } from "../cloud/api.ts";
 import type { AppTreeNode, MemberAppLayout, MemberAppLayoutRead } from "../cloud/app-groups.ts";
 import { holdsClaudeKey } from "../cloud/claude-key-text.ts";
 import {
+	ClaudeKeyInTextError,
 	CloudRpcError,
 	claudeKeyInText,
 	claudeKeyRefusal,
@@ -3835,7 +3836,7 @@ export class CompanyController {
 		const trimmed = withReply(store.get().answering, text.trim(), files.length);
 		const quotes = placeQuotes(trimmed, store.get().quoteRecords ?? []);
 		if ((!trimmed && !files.length) || store.get().sending) return false;
-		if (holdsClaudeKey(trimmed)) {
+		if (holdsClaudeKey([trimmed, quotes])) {
 			store.set({ sendError: claudeKeyInText() });
 			return false;
 		}
@@ -3982,7 +3983,7 @@ export class CompanyController {
 			const onClaude = denied ? await this.#rereadClaude(sessionId) : true;
 			if (this.#stopped) return false;
 			const modelChanged = onClaude === false;
-			if (claudeRefused(error) || modelChanged) {
+			if (claudeRefused(error) || modelChanged || error instanceof ClaudeKeyInTextError) {
 				store.set((state) => ({
 					sending: false,
 					sendError: modelChanged

@@ -88,6 +88,21 @@ describe("uncertain agent creation", () => {
 		]);
 	});
 
+	it("keeps the form open when the responsibilities hold an API key, and says why", async () => {
+		const f = setup();
+		f.chooseCreate();
+		f.input("Agent name", "Ledger");
+		f.input("Agent responsibilities", "Use sk-ant-api03-FixtureKeyNotReal0123456789");
+		f.submit();
+		await vi.waitFor(() => expect(f.view.el.textContent).toContain("so it was not sent"));
+		expect(f.fake.commits).toHaveLength(0);
+		expect(f.view.el.querySelector<HTMLFieldSetElement>("fieldset")!.disabled).toBe(false);
+		expect(f.view.el.querySelector<HTMLButtonElement>('[type="submit"]')!.textContent).toBe("Create agent");
+		f.input("Agent responsibilities", "Keep the books.");
+		f.submit();
+		await vi.waitFor(() => expect(f.fake.has("QorperaOS/agents/ledger")).toBe(true));
+	});
+
 	it("keeps the submitted identity and draft across Back, then clears them after recovery", async () => {
 		const f = setup();
 		f.fake.loseAnswer();
