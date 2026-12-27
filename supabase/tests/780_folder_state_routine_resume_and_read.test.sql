@@ -29,7 +29,7 @@ begin
 	perform pg_temp.expect(pg_temp.commit(pg_temp.owner(), 'resume-0001', jsonb_build_array(pg_temp.inbox())), 1, 'saved');
 	v_version := (pg_temp.rt(e1)).current_version;
 	-- Each of the platform's pauses ends with an unchanged save of the active file, failures reset, no new version.
-	foreach v_reason in array array['authorization_failed', 'member', 'needs_model_account'] loop
+	foreach v_reason in array array['authorization_failed', 'member', 'needs_model_account', 'provider_refused'] loop
 		perform pg_temp.hold(v_reason);
 		perform pg_temp.expect(pg_temp.commit(pg_temp.owner(), 'resume-' || v_reason, jsonb_build_array(pg_temp.inbox())), 1, 'saved');
 		x := pg_temp.rt(e1);

@@ -34,6 +34,7 @@ export type MemberNotificationSubject =
 			staffAgentId: string;
 			routineId: string;
 			title: string;
+			refused?: true;
 	  }
 	| {
 			schema: "qorpera.member-notification.routine-payer-changed/v1";
@@ -196,6 +197,7 @@ function notification(value: unknown, profileId: string): MemberNotification {
 			staffAgentId: noticeUuid(s.staffAgentId),
 			routineId: noticeUuid(s.routineId),
 			title: s.title,
+			...(s.refused === true ? { refused: true as const } : {}),
 		};
 	} else if (kind === "run_no_progress" && s.schema === "qorpera.member-notification.run-no-progress/v1") {
 		subject = {

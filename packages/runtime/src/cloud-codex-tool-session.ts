@@ -44,6 +44,7 @@ import {
 	type CloudNativeContextRequest,
 } from "./cloud-native-context-composition.ts";
 import {
+	CODEX_ERROR_NAMES,
 	type NativeRuntimeFailureStage,
 	type NativeRuntimeUsageSignal,
 	nativeCodexErrorToken,
@@ -574,11 +575,8 @@ function compactUsage(
 	return usage.input < 0 || usage.cached < 0 || usage.output < 0 ? undefined : usage;
 }
 
-function compactStopReason(
-	signal: NativeRuntimeUsageSignal | null,
-	chatGptPlan: boolean,
-): MemoryCompactStopReason | null {
-	if (signal === "usage_limit" || (signal === "rate_limited" && chatGptPlan)) return "usage-limit";
+function compactStopReason(signal: NativeRuntimeUsageSignal | null): MemoryCompactStopReason | null {
+	if (signal === "usage_limit") return "usage-limit";
 	if (signal === "rate_limited") return "rate-limit";
 	return signal === "provider_outage" ? "outage" : null;
 }
@@ -588,19 +586,8 @@ function nativeErrorCategory(value: unknown): CloudRuntimeErrorCategory | undefi
 	if (typeof value === "string") {
 		if (["contextWindowExceeded", "sessionBudgetExceeded", "usageLimitExceeded"].includes(value))
 			return "budget_exhausted";
-		if (
-			[
-				"serverOverloaded",
-				"cyberPolicy",
-				"internalServerError",
-				"unauthorized",
-				"badRequest",
-				"threadRollbackFailed",
-				"sandboxError",
-				"other",
-			].includes(value)
-		)
-			return "provider_failed";
+		if (value === "rateLimitExceeded") return "transport_unavailable";
+		if (CODEX_ERROR_NAMES.includes(value)) return "provider_failed";
 		return undefined;
 	}
 	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
@@ -879,9 +866,12 @@ class CodexBoundaryRpc {
 	}
 
 	get usageSignal(): NativeRuntimeUsageSignal | null {
-		return this.chatGptPlan && this.#providerUsageSignal === "rate_limited"
-			? "usage_limit"
-			: this.#providerUsageSignal;
+		return this.#providerUsageSignal;
+	}
+	#usageSignalOf(info: unknown): NativeRuntimeUsageSignal | null {
+		const signal = nativeRuntimeUsageSignal(info);
+		// WHY: a plan's spent limit can arrive as a bare HTTP 429, but Codex names a passing rate limit on its own.
+		return this.chatGptPlan && signal === "rate_limited" && info !== "rateLimitExceeded" ? "usage_limit" : signal;
 	}
 	get codexError(): string | null {
 		return this.#providerErrorToken ?? null;
@@ -1834,7 +1824,7 @@ class CodexBoundaryRpc {
 	}
 
 	#compactStop(): MemoryCompactStop {
-		return new MemoryCompactStop(compactStopReason(this.#providerUsageSignal, this.chatGptPlan) ?? "outage");
+		return new MemoryCompactStop(compactStopReason(this.#providerUsageSignal) ?? "outage");
 	}
 
 	#compactMessage(message: Record<string, unknown>): boolean {
@@ -1898,7 +1888,7 @@ class CodexBoundaryRpc {
 			if (turn.bytes > MAX_COMPACT_REPLY_BYTES)
 				this.#endCompaction(thread.threadId, new Error("Native compaction reply too large"));
 		} else if (method === "error" && params.willRetry === false) {
-			turn.usageSignal = nativeRuntimeUsageSignal(object(params.error).codexErrorInfo);
+			turn.usageSignal = this.#usageSignalOf(object(params.error).codexErrorInfo);
 		} else if (method === "turn/completed") {
 			const ended = object(params.turn);
 			thread.turn = undefined;
@@ -1918,8 +1908,8 @@ class CodexBoundaryRpc {
 					? null
 					: error?.codexErrorInfo === undefined
 						? turn.usageSignal
-						: nativeRuntimeUsageSignal(error.codexErrorInfo);
-			const reason = compactStopReason(signal, this.chatGptPlan);
+						: this.#usageSignalOf(error.codexErrorInfo);
+			const reason = compactStopReason(signal);
 			turn.reject(reason ? new MemoryCompactStop(reason) : new Error("Native compaction did not complete"));
 			this.#endCompaction(thread.threadId);
 		}
@@ -2901,7 +2891,7 @@ class CodexBoundaryRpc {
 				const category = nativeErrorCategory(object(params.error).codexErrorInfo);
 				if (category && !params.willRetry) {
 					this.#providerErrorCategory = category;
-					this.#providerUsageSignal = nativeRuntimeUsageSignal(object(params.error).codexErrorInfo);
+					this.#providerUsageSignal = this.#usageSignalOf(object(params.error).codexErrorInfo);
 				}
 				if (!params.willRetry) this.#noteProviderErrorToken(object(params.error).codexErrorInfo);
 				return;
@@ -3063,7 +3053,7 @@ class CodexBoundaryRpc {
 				(turn.status !== "completed" || turn.error != null)
 			) {
 				if (error?.codexErrorInfo !== undefined)
-					this.#providerUsageSignal = nativeRuntimeUsageSignal(error.codexErrorInfo);
+					this.#providerUsageSignal = this.#usageSignalOf(error.codexErrorInfo);
 				this.#afterAnswerUsageSignal = this.usageSignal;
 				try {
 					this.#turnObservation?.finish("failed", {
@@ -3080,7 +3070,7 @@ class CodexBoundaryRpc {
 						? null
 						: error?.codexErrorInfo === undefined
 							? this.#providerUsageSignal
-							: nativeRuntimeUsageSignal(error.codexErrorInfo);
+							: this.#usageSignalOf(error.codexErrorInfo);
 				if (turn.status === "interrupted") this.#providerErrorToken = undefined;
 				else if (error?.codexErrorInfo !== undefined) this.#noteProviderErrorToken(error.codexErrorInfo);
 				this.fail(
