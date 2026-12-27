@@ -964,6 +964,15 @@ describe("Claude Code coding session failures", () => {
 		);
 		expect(codingFailureReason(`${WORDS} [code=CODING_CLAUDE_OUTPUT_LIMIT]`, { mine: true })).toBe(outputLimit);
 
+		for (const mine of [true, false])
+			for (const [words, code] of [
+				[WORDS, "CODING_CLAUDE_DECLINED"],
+				[`${WORDS} [code=CODING_CLAUDE_DECLINED]`, undefined],
+			] as const)
+				expect(codingFailureReason(words, { mine, claude: true }, code)).toBe(
+					"Claude's safety rules stopped this request. The files are kept. Word the task differently, or choose another model.",
+				);
+
 		const internalCodes = [
 			"CODING_CLAUDE_TOOLS_WRONG",
 			"CODING_CLAUDE_DRIVER_UNAVAILABLE",

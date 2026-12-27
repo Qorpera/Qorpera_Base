@@ -1089,6 +1089,8 @@ export const CONVERSATION: Record<string, string> = {
 		"Din Claude-organisation tillader ikke denne model. Opus 5.6 og Fable 5.2 kræver normalt, at data gemmes i 30 dage, og på en Enterprise-plan skal en administrator slå Opus 5.6 til. Spørg organisationens administrator.",
 	"The Claude organisation behind the account that pays does not allow this model. The member whose account it is can ask the organisation's admin to allow it.":
 		"Den Claude-organisation, der står bag den konto, der betaler, tillader ikke denne model. Det medlem, der ejer kontoen, kan bede organisationens administrator om at tillade den.",
+	"Claude's safety rules stopped this request. The files are kept. Word the task differently, or choose another model.":
+		"Claudes sikkerhedsregler stoppede denne opgave. Filerne er gemt. Formulér opgaven anderledes, eller vælg en anden model.",
 	"This key can't use this model. Choose another model, or a key that can.":
 		"Nøglen kan ikke bruge denne model. Vælg en anden model eller en nøgle, der kan.",
 	"The key that pays can't use this model. The member whose key it is can choose another model, or a key that can.":

@@ -587,6 +587,10 @@ const CLAUDE_CODING_OUTPUT_LIMIT = phrase(
 	"The session's output grew too large for one turn. The workspace is kept; a follow-up continues it.",
 );
 
+const CLAUDE_CODING_DECLINED = phrase(
+	"Claude's safety rules stopped this request. The files are kept. Word the task differently, or choose another model.",
+);
+
 const CLAUDE_CODING_BUSY = phrase(
 	"Claude turned the session's request away because too many requests came at once. The login is fine. The workspace is kept; a follow-up continues it.",
 );
@@ -637,6 +641,8 @@ function codingClaudeReason(code: string | undefined, mine: boolean): string | u
 			return mine ? CLAUDE_MODEL_NOT_ALLOWED : CLAUDE_MODEL_NOT_ALLOWED_FOR_OTHERS;
 		case "CODING_CLAUDE_OUTPUT_LIMIT":
 			return CLAUDE_CODING_OUTPUT_LIMIT;
+		case "CODING_CLAUDE_DECLINED":
+			return CLAUDE_CODING_DECLINED;
 	}
 	return undefined;
 }

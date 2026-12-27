@@ -2441,6 +2441,9 @@ its run ends.
 A routine whose runs keep being refused for it
 pauses as one ChatGPT refuses does (`provider_refused`), and its `refusal` says
 why.
+A coding turn that Claude's safety rules stop ends with `CODING_CLAUDE_DECLINED`:
+its files are kept, and the member is told to word the task differently or choose
+another model.
 
 2026-11-16 amendment: Extra high on GPT (founder, 16 November, asked "Extra
 high only for GPT, or Extra high and Max?": "Extra high only"). A conversation

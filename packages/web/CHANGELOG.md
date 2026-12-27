@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- A coding or Interface session that Claude's safety rules stopped says so, and to word the task differently or choose another model (`ui/run-failure.ts`, code `CODING_CLAUDE_DECLINED`), in English and Danish.
 - A routine paused because Claude refused its runs says why: the organisation does not allow the model, the API key can't use it, or the organisation's settings stop Claude (`app/views/agent-routines.ts`, `app/views/execution-notices.ts`, `cloud/routines.ts`, `cloud/member-notifications.ts`, field `refusal`), in English and Danish.
 - The app works with a database that offers Opus 5.5 and with one that offers 5.6 (`cloud/session-model.ts`): the menu shows the one the database names.
 - Opus 5.6 takes the place of Opus 5.5 wherever a Claude model is offered or shown (`cloud/session-model.ts`, `app/views/composer-models.ts`, `app/views/settings-default-models.ts`, migration `20260930998000`). Finished work on Opus 5.5 keeps its name. A run, coding session or new API key that is refused because the Claude organisation does not allow the model says so and names the organisation's admin (`ui/run-failure.ts`, `cloud/claude-key.ts`, `app/views/settings-connections.ts`; codes `CLAUDE_MODEL_NOT_ALLOWED`, `CODING_CLAUDE_MODEL_NOT_ALLOWED` and `model_not_allowed`), in English and Danish.

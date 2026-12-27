@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- A coding turn that Claude's safety rules stop ends with its own code, `CODING_CLAUDE_DECLINED`, instead of an unnamed failure (`cloud-native-coding-runtime.ts`).
 - For a routine paused as `provider_refused`, `manage_routine` shows the agent why the account that pays refused it and, after a change, says what to tell the member (`cloud-folder-client-indexes.ts`, `cloud-folder-routines.ts`, field `refusal`).
 - Agents are told that Opus 5.6 replaces Opus 5.5, and what to say when a member's Claude organisation does not allow it (`cloud-platform-updates.ts`, update `claude-opus-5-6`).
 - For a routine paused as `provider_refused`, `manage_routine` also tells the agent that a member with another login can choose that one for it in its Routines (`cloud-folder-routines.ts`).

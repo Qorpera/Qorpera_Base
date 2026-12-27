@@ -1240,6 +1240,8 @@ Off until a release declares `claudeKeys` beside `claudeEngine`. A key is a Clau
   allow Opus 5.6). Treat an unknown reason as `not_accepted`.
 - A run that ends with `[code=CLAUDE_MODEL_NOT_ALLOWED]`, or a coding session with `CODING_CLAUDE_MODEL_NOT_ALLOWED`:
   the payer's Claude organisation does not allow the model. Say to ask its admin; the login or key itself is fine.
+- A coding or Interface session with `CODING_CLAUDE_DECLINED`: Claude's safety rules stopped the request and the turn
+  ended. The files are kept. Say to word the task differently or choose another model; trying the same again does not help.
 - `qorpera_use_claude_login(p_login_id, p_costs_money default false)` and `qorpera_sign_out_claude_login(p_login_id,
   p_next_login_id default null, p_costs_money default false, p_none default false)`. Moving new Claude work to a key from a
   plan or from none needs `p_costs_money`, else `QRC05` (409): say that Anthropic bills for it, then ask again. `p_none`

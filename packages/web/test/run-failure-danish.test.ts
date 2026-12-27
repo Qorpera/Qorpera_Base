@@ -185,6 +185,9 @@ describe("Claude Code coding session failures, in Danish", () => {
 		expect(codingFailureReason("Stopped", { mine: true }, "CODING_CLAUDE_OUTPUT_LIMIT")).toBe(
 			"Sessionens output blev for stort til én tur. Arbejdsområdet er gemt; en opfølgning fortsætter den.",
 		);
+		expect(codingFailureReason("Stopped", { mine: true }, "CODING_CLAUDE_DECLINED")).toBe(
+			"Claudes sikkerhedsregler stoppede denne opgave. Filerne er gemt. Formulér opgaven anderledes, eller vælg en anden model.",
+		);
 		expect(
 			runFailureReason(
 				"Coding session ended before calling coding_finish. [code=CODING_TURN_ENDED_WITHOUT_SUBMISSION]",
