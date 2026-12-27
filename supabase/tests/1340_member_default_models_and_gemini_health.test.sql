@@ -123,7 +123,7 @@ begin
 	perform pg_temp.base_assert(v_defaults ->> 'schema' = 'qorpera.member-default-models/v1'
 		and v_defaults ->> 'conversationModel' = 'gpt-6.3-astra'
 		and v_defaults ->> 'conversationEffort' = 'low'
-		and v_defaults ->> 'codingModel' = 'claude-opus-5-5'
+		and v_defaults ->> 'codingModel' = 'claude-opus-5-6'
 		and v_defaults ->> 'codingEffort' = 'high'
 		and v_defaults -> 'storedConversationModel' = 'null'::jsonb
 		and v_defaults -> 'storedCodingModel' = 'null'::jsonb
@@ -133,7 +133,7 @@ begin
 
 	v_defaults := pg_temp.md_call(pg_temp.md_owner(), 'select public.qorpera_get_member_default_models(null)');
 	perform pg_temp.base_assert(v_defaults ->> 'schema' = 'qorpera.member-default-models/v1'
-		and v_defaults ->> 'codingModel' = 'claude-opus-5-5',
+		and v_defaults ->> 'codingModel' = 'claude-opus-5-6',
 		'2: account-wide defaults without company: ' || v_defaults::text);
 
 	v_defaults := pg_temp.md_call(pg_temp.md_owner(),
@@ -141,11 +141,11 @@ begin
 	perform pg_temp.base_assert(pg_temp.md_refused(v_defaults) = '22023', '2: empty partial update refused: ' || v_defaults::text);
 
 	v_defaults := pg_temp.md_call(pg_temp.md_owner(),
-		format('select public.qorpera_set_member_default_models(%L, ''gemini-4-neon'', ''low'', ''claude-opus-5-5'', ''high'', 0)', pg_temp.md_profile()));
+		format('select public.qorpera_set_member_default_models(%L, ''gemini-4-neon'', ''low'', ''claude-opus-5-6'', ''high'', 0)', pg_temp.md_profile()));
 	perform pg_temp.base_assert(pg_temp.md_refused(v_defaults) = 'QRC02', '2: Gemini default refused without key: ' || v_defaults::text);
 
 	v_defaults := pg_temp.md_call(pg_temp.md_owner(),
-		format('select public.qorpera_set_member_default_models(%L, ''gpt-6.2-sol'', ''max'', ''claude-opus-5-5'', ''high'', 0)', pg_temp.md_profile()));
+		format('select public.qorpera_set_member_default_models(%L, ''gpt-6.2-sol'', ''max'', ''claude-opus-5-6'', ''high'', 0)', pg_temp.md_profile()));
 	perform pg_temp.base_assert(pg_temp.md_refused(v_defaults) = '22023', '2: max effort on OpenAI refused: ' || v_defaults::text);
 
 	v_defaults := pg_temp.md_call(pg_temp.md_owner(),

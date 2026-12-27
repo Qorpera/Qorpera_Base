@@ -246,7 +246,7 @@ begin
 	);
 
 	insert into public.qorpera_member_default_models(user_id, coding_model, coding_effort)
-	values (v_owner, 'claude-opus-5-5', 'high')
+	values (v_owner, 'claude-opus-5-6', 'high')
 	on conflict (user_id) do update set coding_model = excluded.coding_model, coding_effort = excluded.coding_effort;
 
 	perform pg_temp.ssoc_as(v_owner);
@@ -286,9 +286,9 @@ begin
 		v_cs_studio.workspace_kind = 'surface_folder'
 			and v_cs_studio.repository is null
 			and v_cs_studio.harness = 'claude-code'
-			and v_cs_studio.model = 'claude-opus-5-5'
+			and v_cs_studio.model = 'claude-opus-5-6'
 			and v_worker_studio.claude_login_id = v_claude_login
-			and v_worker_studio.claude_model = 'claude-opus-5-5'
+			and v_worker_studio.claude_model = 'claude-opus-5-6'
 			and v_worker_studio.claude_effort = 'high',
 		'Studio coding session stores workspace_kind=surface_folder, null repository, and Claude choice: ' || to_jsonb(v_cs_studio)::text
 	);
@@ -296,7 +296,7 @@ begin
 		v_cs_ops.workspace_kind = 'surface_ops'
 			and v_cs_ops.repository is null
 			and v_cs_ops.harness = 'claude-code'
-			and v_cs_ops.model = 'claude-opus-5-5'
+			and v_cs_ops.model = 'claude-opus-5-6'
 			and v_worker_ops.claude_login_id = v_claude_login,
 		'Ops coding session stores workspace_kind=surface_ops, null repository, and Claude choice: ' || to_jsonb(v_cs_ops)::text
 	);

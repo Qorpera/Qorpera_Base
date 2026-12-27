@@ -118,7 +118,7 @@ end $$;
 
 select pg_temp.key_switch(true, true) \g /dev/null
 select pg_temp.cis_keep('key', pg_temp.key_save(pg_temp.key_kim(), 5000, true)::text) \g /dev/null
-select pg_temp.cis_default(pg_temp.key_kim(), 'claude-opus-5-5') \g /dev/null
+select pg_temp.cis_default(pg_temp.key_kim(), 'claude-opus-5-6') \g /dev/null
 select pg_temp.cis_keep('one', pg_temp.cis_post(pg_temp.key_kim(), pg_temp.cwf_alice(), 'Work on my key')::text) \g /dev/null
 savepoint kmo_run;
 
@@ -131,20 +131,20 @@ begin
 	perform pg_temp.base_assert(v ->> 'kind' = 'api_key' and v ->> 'claudeLoginId' = v_key::text and (v ->> 'remainingMicrousd')::bigint = 50000000,
 		'15: opened: ' || (v - 'encryptedEnvelopeBase64')::text);
 	perform pg_temp.base_assert(pg_temp.kmo_open(v_run, 1) ->> 'state' = 'current', '15: and asked again');
-	v := pg_temp.kmo_report(v_run, v_key, v_one, pg_temp.kmo_used('claude-opus-5-5', '{"input":100000,"output":10000}'));
+	v := pg_temp.kmo_report(v_run, v_key, v_one, pg_temp.kmo_used('claude-opus-5-6', '{"input":100000,"output":10000}'));
 	perform pg_temp.base_assert(v = '{"schema":"qorpera.claude-key-use/v1","stop":false,"reason":null,"holdUntil":null,"remainingMicrousd":49400000}',
 		'9: priced and booked: ' || v::text);
-	perform pg_temp.kmo_report(v_run, v_key, v_one, pg_temp.kmo_used('claude-opus-5-5', '{"input":100000,"output":10000}'));
-	perform pg_temp.kmo_report(v_run, v_key, v_one, pg_temp.kmo_used('claude-opus-5-5', '{"input":50000,"output":1}'));
+	perform pg_temp.kmo_report(v_run, v_key, v_one, pg_temp.kmo_used('claude-opus-5-6', '{"input":100000,"output":10000}'));
+	perform pg_temp.kmo_report(v_run, v_key, v_one, pg_temp.kmo_used('claude-opus-5-6', '{"input":50000,"output":1}'));
 	perform pg_temp.base_assert(pg_temp.kmo_spend(v_key) = 600000, '9: twice, late or out of order counts once: ' || pg_temp.kmo_spend(v_key));
 	perform pg_temp.kmo_report(v_run, v_key, v_one, pg_temp.kmo_used('claude-haiku-5-5', '{"input":1000000}'));
 	perform pg_temp.base_assert(pg_temp.kmo_spend(v_key) = 700000, '9: a model it no longer names stays counted');
-	perform pg_temp.kmo_report(v_run, v_key, v_two, pg_temp.kmo_used('claude-opus-5-5', '{"input":60000}'));
+	perform pg_temp.kmo_report(v_run, v_key, v_two, pg_temp.kmo_used('claude-opus-5-6', '{"input":60000}'));
 	perform pg_temp.base_assert(pg_temp.kmo_spend(v_key) = 940000, '9: a second process under the same lease is added');
-	perform pg_temp.kmo_report(v_run, v_key, v_two, pg_temp.kmo_used('claude-opus-5-5', '{"input":60000}'), '{"costMicrousd":500000}');
+	perform pg_temp.kmo_report(v_run, v_key, v_two, pg_temp.kmo_used('claude-opus-5-6', '{"input":60000}'), '{"costMicrousd":500000}');
 	perform pg_temp.base_assert(pg_temp.kmo_spend(v_key) = 1200000, '9: the higher of the tokens and the process''s own cost');
-	perform pg_temp.kmo_report(v_run, v_key, v_two, pg_temp.kmo_used('claude-opus-5-5', '{"input":60000}'), '{"costMicrousd":1}');
-	perform pg_temp.kmo_report(v_run, v_key, v_two, pg_temp.kmo_used('claude-opus-5-5', '{"input":100000}'));
+	perform pg_temp.kmo_report(v_run, v_key, v_two, pg_temp.kmo_used('claude-opus-5-6', '{"input":60000}'), '{"costMicrousd":1}');
+	perform pg_temp.kmo_report(v_run, v_key, v_two, pg_temp.kmo_used('claude-opus-5-6', '{"input":100000}'));
 	perform pg_temp.base_assert(pg_temp.kmo_spend(v_key) = 1200000, '9: never both, and never down');
 	perform pg_temp.kmo_report(v_run, v_key, v_two, '[]', '{"part":"review","costMicrousd":100000}');
 	perform pg_temp.base_assert(pg_temp.kmo_spend(v_key) = 1300000, '9: a review is counted for itself');
@@ -157,10 +157,10 @@ begin
 		('one field more', pg_temp.kmo_body(v_key, v_one, '[]', '{"month":"2026-01"}'), '22023'),
 		('one field less', pg_temp.kmo_body(v_key, v_one) - 'worked', '22023'),
 		('another part', pg_temp.kmo_body(v_key, v_one, '[]', '{"part":"other"}'), '22023'),
-		('less than nothing', pg_temp.kmo_body(v_key, v_one, pg_temp.kmo_used('claude-opus-5-5', '{"input":-1}')), '22023'),
-		('a fraction', pg_temp.kmo_body(v_key, v_one, pg_temp.kmo_used('claude-opus-5-5', '{"input":1.5}')), '22023'),
+		('less than nothing', pg_temp.kmo_body(v_key, v_one, pg_temp.kmo_used('claude-opus-5-6', '{"input":-1}')), '22023'),
+		('a fraction', pg_temp.kmo_body(v_key, v_one, pg_temp.kmo_used('claude-opus-5-6', '{"input":1.5}')), '22023'),
 		('a cost as text', pg_temp.kmo_body(v_key, v_one, '[]', '{"costMicrousd":"5"}'), '22023'),
-		('a model twice', pg_temp.kmo_body(v_key, v_one, pg_temp.kmo_used('claude-opus-5-5', '{}') || pg_temp.kmo_used('claude-opus-5-5', '{}')), '22023'),
+		('a model twice', pg_temp.kmo_body(v_key, v_one, pg_temp.kmo_used('claude-opus-5-6', '{}') || pg_temp.kmo_used('claude-opus-5-6', '{}')), '22023'),
 		('an unknown problem', pg_temp.kmo_body(v_key, v_one, '[]', '{"problem":{"kind":"cap","until":null}}'), '22023'),
 		('a time that is none', pg_temp.kmo_body(v_key, v_one, '[]', '{"problem":{"kind":"own_limit","until":"soon"}}'), '22023')) as listed(name, body, code) loop
 		v_text := pg_temp.kmo_refused(v_run, v_case.body);
@@ -171,7 +171,7 @@ begin
 		and pg_temp.kmo_spend(v_key) = 1300000 and pg_temp.kmo_spend(v_other) = 0, '9: and nothing of it is booked');
 
 	perform pg_temp.cwf_end(v_run);
-	perform pg_temp.kmo_report(v_run, v_key, v_two, pg_temp.kmo_used('claude-opus-5-5', '{"input":200000}'));
+	perform pg_temp.kmo_report(v_run, v_key, v_two, pg_temp.kmo_used('claude-opus-5-6', '{"input":200000}'));
 	perform pg_temp.base_assert(pg_temp.kmo_spend(v_key) = 1600000, '9: the last words of a run that has just ended count');
 	update public.qorpera_native_provider_connection_leases set released_at = clock_timestamp() - interval '25 hours'
 	where id = (v_run ->> 'leaseId')::uuid;
@@ -188,7 +188,7 @@ begin
 	foreach v_run in array v_runs loop
 		perform pg_temp.kmo_open(v_run);
 		perform pg_temp.base_assert(not (pg_temp.kmo_report(v_run, v_key, extensions.gen_random_uuid(),
-			pg_temp.kmo_used('claude-opus-5-5', '{"input":200000}')) ->> 'stop')::boolean, '10: three runs work');
+			pg_temp.kmo_used('claude-opus-5-6', '{"input":200000}')) ->> 'stop')::boolean, '10: three runs work');
 	end loop;
 	v := pg_temp.kmo_cap(v_kim, v_key, 240);
 	perform pg_temp.base_assert(v ->> 'loginId' = v_key::text and (v ->> 'monthlyCapCents')::bigint = 240
@@ -217,7 +217,7 @@ begin
 		and pg_temp.kmo_notice(v_key) = '[]'::jsonb and pg_temp.kmo_state(v_runs[1]) = 'ok', '11: a cent more lets everything go on: ' || v::text);
 	v := pg_temp.kmo_report(v_runs[3], v_key, extensions.gen_random_uuid());
 	perform pg_temp.base_assert(v ->> 'remainingMicrousd' = '10000' and not (v ->> 'stop')::boolean, '11: ' || v::text);
-	v := pg_temp.kmo_report(v_runs[3], v_key, extensions.gen_random_uuid(), pg_temp.kmo_used('claude-opus-5-5', '{"output":1000}'));
+	v := pg_temp.kmo_report(v_runs[3], v_key, extensions.gen_random_uuid(), pg_temp.kmo_used('claude-opus-5-6', '{"output":1000}'));
 	perform pg_temp.base_assert(v ->> 'reason' = 'cap' and jsonb_array_length(pg_temp.kmo_notice(v_key)) = 1, '10: until it is spent: ' || v::text);
 	v := pg_temp.kmo_cap(v_kim, v_key, null);
 	perform pg_temp.base_assert(v -> 'monthlyCapCents' = 'null'::jsonb and v -> 'hold' = 'null'::jsonb, '11: no limit: ' || v::text);
@@ -236,9 +236,9 @@ begin
 	update public.qorpera_claude_keys set notice_until = clock_timestamp() - interval '1 second' where login_id = v_key;
 	perform pg_temp.kmo_sweep();
 	perform pg_temp.base_assert((pg_temp.key_row(v_key)).notice_reason is null, '14: and the reason goes by its date');
-	v := pg_temp.kmo_report(v_runs[3], v_key, '14690000-0000-4000-8000-0000000000a1', pg_temp.kmo_used('claude-opus-5-5', '{"input":100000}'));
+	v := pg_temp.kmo_report(v_runs[3], v_key, '14690000-0000-4000-8000-0000000000a1', pg_temp.kmo_used('claude-opus-5-6', '{"input":100000}'));
 	perform pg_temp.key_spent(v_key, 400000, to_char(timezone('UTC', now()) - interval '1 month', 'YYYY-MM'));
-	v := pg_temp.kmo_report(v_runs[3], v_key, '14690000-0000-4000-8000-0000000000a1', pg_temp.kmo_used('claude-opus-5-5', '{"input":110000}'));
+	v := pg_temp.kmo_report(v_runs[3], v_key, '14690000-0000-4000-8000-0000000000a1', pg_temp.kmo_used('claude-opus-5-6', '{"input":110000}'));
 	perform pg_temp.base_assert(pg_temp.kmo_spend(v_key) = 40000 and v ->> 'remainingMicrousd' = '1960000',
 		'9: a run that works across the month''s end adds only what is new: ' || v::text);
 	perform pg_temp.base_assert(pg_temp.cis_member_error(pg_temp.clp_owner(), format('select public.qorpera_set_claude_key_cap(%L, 500, false)', v_key)) like '42501%'
@@ -271,11 +271,11 @@ begin
 		perform pg_temp.base_assert(jsonb_array_length(pg_temp.kmo_notice(v_key, false)) = 1 and pg_temp.kmo_notice(v_key) #>> '{0,until}' is not null,
 			'14: in one notice');
 	end loop;
-	perform pg_temp.kmo_report(v_run, v_key, extensions.gen_random_uuid(), pg_temp.kmo_used('claude-opus-5-5', '{"input":10}'));
+	perform pg_temp.kmo_report(v_run, v_key, extensions.gen_random_uuid(), pg_temp.kmo_used('claude-opus-5-6', '{"input":10}'));
 	perform pg_temp.base_assert((pg_temp.key_row(v_key)).trouble = 'credit' and pg_temp.kmo_state(v_run) = 'used_up',
 		'14: a response from before does not end a hold');
 	perform pg_temp.kmo_past(v_key);
-	v := pg_temp.kmo_report(v_run, v_key, extensions.gen_random_uuid(), pg_temp.kmo_used('claude-opus-5-5', '{"input":10}'));
+	v := pg_temp.kmo_report(v_run, v_key, extensions.gen_random_uuid(), pg_temp.kmo_used('claude-opus-5-6', '{"input":10}'));
 	perform pg_temp.base_assert((pg_temp.key_row(v_key)).trouble is null and pg_temp.kmo_notice(v_key) = '[]'::jsonb and not (v ->> 'stop')::boolean,
 		'14: one after it does, and the notice goes');
 	perform pg_temp.kmo_trouble(v_run, v_key, 'credit');
@@ -287,7 +287,7 @@ begin
 		'14: once put away it stays away, and the card still says it');
 	perform pg_temp.kmo_pause(v_run, (v ->> 'holdUntil')::timestamptz);
 	perform pg_temp.base_assert(pg_temp.kmo_waits(v_run), '10: its run waits');
-	perform pg_temp.kmo_report(v_run, v_key, extensions.gen_random_uuid(), pg_temp.kmo_used('claude-opus-5-5', '{"input":1000}'));
+	perform pg_temp.kmo_report(v_run, v_key, extensions.gen_random_uuid(), pg_temp.kmo_used('claude-opus-5-6', '{"input":1000}'));
 	begin
 		perform pg_temp.base_assert(pg_temp.kmo_spend(v_key) = 4080, '9: the last words of an attempt that paused count: ' || pg_temp.kmo_spend(v_key));
 		update public.qorpera_native_provider_connection_lease_history set released_at = clock_timestamp() - interval '25 hours'
@@ -364,7 +364,7 @@ begin
 	select pg_temp.clp_company(), id, id || '@example.test', 'Many', 'contributor' from unnest(v_users) as id;
 	foreach v_user in array v_users loop
 		v_key := pg_temp.key_save(v_user, 100, true);
-		perform pg_temp.cis_default(v_user, 'claude-opus-5-5');
+		perform pg_temp.cis_default(v_user, 'claude-opus-5-6');
 		perform pg_temp.crt_payer(v_user);
 	end loop;
 	v_keys := array(select key.login_id from public.qorpera_claude_keys as key join public.qorpera_claude_logins as login on login.id = key.login_id
@@ -421,7 +421,7 @@ begin
 	update public.qorpera_runner_jobs set lease_token_sha256 = v_sha where id = (v_run ->> 'jobId')::uuid;
 	set local session_replication_role = origin;
 	perform pg_temp.kmo_open(v_run);
-	v := jsonb_build_object('p_binding', v_run, 'p_report', pg_temp.kmo_body(v_key, v_process, pg_temp.kmo_used('claude-opus-5-5', '{"input":1000}')));
+	v := jsonb_build_object('p_binding', v_run, 'p_report', pg_temp.kmo_body(v_key, v_process, pg_temp.kmo_used('claude-opus-5-6', '{"input":1000}')));
 	v_text := pg_temp.kmo_host(v_run, 'qorpera_report_claude_key_use', v);
 	perform pg_temp.base_assert(v_text::jsonb ->> 'schema' = 'qorpera.claude-key-use/v1' and pg_temp.kmo_spend(v_key) = 4000, '9: a run host reports: ' || v_text);
 	v_text := pg_temp.kmo_host(v_run, 'qorpera_requeue_claude_key_work', jsonb_build_object('p_binding', v_run));
@@ -432,7 +432,7 @@ begin
 	perform pg_temp.base_assert(pg_temp.kmo_host(v_run, 'qorpera_native_mission_create', v_mission) like '{%', '9: at work it may do more');
 	perform pg_temp.cis_member(pg_temp.key_kim(), format('select public.qorpera_sign_out_claude_login(%L, p_none => true)', v_key));
 	perform pg_temp.base_assert((select status from public.qorpera_runner_jobs where id = (v_run ->> 'jobId')::uuid) = 'failed', '9: a removed key ends its run');
-	v := jsonb_set(v, '{p_report}', pg_temp.kmo_body(v_key, v_process, pg_temp.kmo_used('claude-opus-5-5', '{"input":3000}')));
+	v := jsonb_set(v, '{p_report}', pg_temp.kmo_body(v_key, v_process, pg_temp.kmo_used('claude-opus-5-6', '{"input":3000}')));
 	v_text := pg_temp.kmo_host(v_run, 'qorpera_report_claude_key_use', v);
 	perform pg_temp.base_assert(v_text::jsonb ->> 'reason' = 'removed' and pg_temp.kmo_spend(v_key) = 12000, '9: whose last words still count: ' || v_text);
 	perform pg_temp.base_assert(pg_temp.kmo_host(v_run, 'qorpera_report_claude_key_use', v, 'another-lease-token') = '42501'
@@ -520,7 +520,7 @@ declare v_kim constant uuid := pg_temp.key_kim(); v_key uuid := pg_temp.cis('key
 	v_process uuid := extensions.gen_random_uuid(); v_kind text;
 begin
 	perform pg_temp.kmo_open(v_run);
-	perform pg_temp.kmo_report(v_run, v_key, v_process, pg_temp.kmo_used('claude-opus-5-5', '{"input":100000}'));
+	perform pg_temp.kmo_report(v_run, v_key, v_process, pg_temp.kmo_used('claude-opus-5-6', '{"input":100000}'));
 	begin
 		v_new := pg_temp.key_save(v_kim, 5000, true, true);
 		perform pg_temp.base_assert(pg_temp.kmo_refused(v_run, pg_temp.kmo_body(v_new, v_process)) = '42501', '9: a run names only the key it opened');
@@ -530,11 +530,11 @@ begin
 				and (pg_temp.key_login(v_new)).refused_at is null and pg_temp.kmo_state(v_run) = 'ok' and not (v ->> 'stop')::boolean,
 				'10: what the old key meets never touches the new one: ' || v_kind || v::text);
 		end loop;
-		v := pg_temp.kmo_report(v_run, v_key, v_process, pg_temp.kmo_used('claude-opus-5-5', '{"input":200000}'));
+		v := pg_temp.kmo_report(v_run, v_key, v_process, pg_temp.kmo_used('claude-opus-5-6', '{"input":200000}'));
 		perform pg_temp.base_assert(pg_temp.kmo_spend(v_new) = 800000 and pg_temp.kmo_spend(v_key) = 400000 and v ->> 'remainingMicrousd' = '49200000',
 			'9: but what it still spends counts on the new one: ' || v::text);
 		perform pg_temp.kmo_cap(v_kim, v_new, 100);
-		v := pg_temp.kmo_report(v_run, v_key, v_process, pg_temp.kmo_used('claude-opus-5-5', '{"input":300000}'));
+		v := pg_temp.kmo_report(v_run, v_key, v_process, pg_temp.kmo_used('claude-opus-5-6', '{"input":300000}'));
 		perform pg_temp.base_assert(v ->> 'reason' = 'cap', '10: and stops at its limit: ' || v::text);
 		perform pg_temp.base_assert(pg_temp.kmo_open(v_run) ->> 'claudeLoginId' = v_new::text, '9: a next attempt opens the new one');
 		perform pg_temp.kmo_report(v_run, v_new, extensions.gen_random_uuid());
@@ -542,7 +542,7 @@ begin
 	exception when raise_exception then if sqlerrm <> 'kmo-undo' then raise; end if;
 	end;
 	perform pg_temp.cis_member(v_kim, format('select public.qorpera_sign_out_claude_login(%L)', v_key));
-	v := pg_temp.kmo_report(v_run, v_key, v_process, pg_temp.kmo_used('claude-opus-5-5', '{"input":200000}'));
+	v := pg_temp.kmo_report(v_run, v_key, v_process, pg_temp.kmo_used('claude-opus-5-6', '{"input":200000}'));
 	perform pg_temp.base_assert(v = '{"schema":"qorpera.claude-key-use/v1","stop":true,"reason":"removed","holdUntil":null,"remainingMicrousd":0}'
 		and pg_temp.kmo_spend(v_key) = 800000, '9: a removed key stops its boxes, and what they spent is counted: ' || v::text);
 	v_new := pg_temp.key_save(v_kim, 5000, true);
@@ -557,7 +557,7 @@ begin
 	perform pg_temp.cwf_end(pg_temp.cis('one')::jsonb);
 	v_plan := pg_temp.cis_post(v_owner, pg_temp.cwf_carol(), 'On my plan');
 	perform pg_temp.base_assert(pg_temp.clp_login_of((pg_temp.cwf_run(v_plan)).sponsor_binding_id) is null, '12: a ChatGPT conversation beside it');
-	perform pg_temp.cis_default(v_owner, 'gpt-6.2-sol', 'claude-opus-5-5', 'high');
+	perform pg_temp.cis_default(v_owner, 'gpt-6.2-sol', 'claude-opus-5-6', 'high');
 	v_key := pg_temp.key_save(v_owner, 1000, true);
 	v_gpt := pg_temp.cis_post(v_owner, pg_temp.cwf_alice(), 'Build it');
 	v_connection := public.qorpera_sponsor_binding_connection((pg_temp.cwf_run(v_gpt)).sponsor_binding_id);
@@ -572,7 +572,7 @@ begin
 			'10: a turn ChatGPT pays for opens the key');
 		v_kept := pg_temp.cis_service(format('select public.qorpera_requeue_claude_key_work(%L)', v_turn)) ->> 'state';
 		perform pg_temp.base_assert(v_kept = 'kept', '10: a key that works gives nothing back');
-		v := pg_temp.kmo_report(v_turn, v_key, extensions.gen_random_uuid(), pg_temp.kmo_used('claude-opus-5-5', '{"output":500000}'), '{"part":"work"}');
+		v := pg_temp.kmo_report(v_turn, v_key, extensions.gen_random_uuid(), pg_temp.kmo_used('claude-opus-5-6', '{"output":500000}'), '{"part":"work"}');
 		perform pg_temp.base_assert(v ->> 'reason' = 'cap', '10: at the limit it stops: ' || v::text);
 		v := pg_temp.cis_service(format('select public.qorpera_requeue_claude_key_work(%L)', v_turn));
 		perform pg_temp.base_assert(v = '{"schema":"qorpera.claude-key-requeue/v1","state":"waits"}', '10: back in its queue: ' || v::text);
@@ -631,7 +631,7 @@ do $$
 declare v_owner uuid := pg_temp.clp_owner(); v_key uuid; v_plan jsonb; v_keyed jsonb; v_before integer; v_connection uuid;
 begin
 	perform pg_temp.cwf_end(pg_temp.cis('one')::jsonb);
-	perform pg_temp.cis_default(v_owner, 'claude-opus-5-5');
+	perform pg_temp.cis_default(v_owner, 'claude-opus-5-6');
 	perform pg_temp.cwf_use(pg_temp.cwf_one());
 	v_plan := pg_temp.cis_post(v_owner, pg_temp.cwf_carol(), 'On my plan');
 	v_before := public.qorpera_claude_worker_active_count(v_owner);
@@ -772,7 +772,7 @@ declare v_owner uuid := pg_temp.clp_owner(); v_run jsonb; v_way text; v_wait num
 begin
 	perform pg_temp.cwf_end(pg_temp.cis('one')::jsonb);
 	perform pg_temp.cwf_use(pg_temp.cwf_one());
-	foreach v_way in array array['gpt-6.2-sol', 'claude-opus-5-5'] loop
+	foreach v_way in array array['gpt-6.2-sol', 'claude-opus-5-6'] loop
 		begin
 			perform pg_temp.cis_default(v_owner, v_way);
 			v_run := pg_temp.cis_post(v_owner, pg_temp.cwf_carol(), 'Go');
@@ -796,7 +796,7 @@ declare v_owner uuid := pg_temp.clp_owner(); v_key uuid; v_talk jsonb; v_home uu
 	v_before integer; v_at timestamptz;
 begin
 	perform pg_temp.cwf_end(pg_temp.cis('one')::jsonb);
-	perform pg_temp.cis_default(v_owner, 'claude-opus-5-5');
+	perform pg_temp.cis_default(v_owner, 'claude-opus-5-6');
 	v_key := pg_temp.key_save(v_owner, 5000, true);
 	v_talk := pg_temp.cis_post(v_owner, pg_temp.cwf_alice(), 'Go');
 	v_home := (pg_temp.key_helper(v_talk, 'helper-on-key', 'in-house', 'claude-code') ->> 'id')::uuid;
@@ -840,7 +840,7 @@ begin
 	return (public.qorpera_claim_coding_session('exec-1461', 60) ->> 'workerId')::uuid;
 end $$;
 select pg_temp.cwf_end(pg_temp.cis('one')::jsonb) \g /dev/null
-select pg_temp.cis_default(pg_temp.clp_owner(), 'gpt-6.2-sol', 'claude-opus-5-5', 'high') \g /dev/null
+select pg_temp.cis_default(pg_temp.clp_owner(), 'gpt-6.2-sol', 'claude-opus-5-6', 'high') \g /dev/null
 select pg_temp.cis_keep('okey', pg_temp.key_save(pg_temp.clp_owner(), 1000, true)::text) \g /dev/null
 select pg_temp.cis_keep('gpt', pg_temp.cis_post(pg_temp.clp_owner(), pg_temp.cwf_alice(), 'Build it')::text) \g /dev/null
 savepoint kmo_beside;

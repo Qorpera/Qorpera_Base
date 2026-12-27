@@ -244,7 +244,7 @@ declare v_kim constant uuid := pg_temp.key_kim(); v_key uuid; v_next uuid; v_tal
 begin
 	perform pg_temp.key_switch(true, true);
 	v_key := pg_temp.key_save(v_kim, 5000, true);
-	perform pg_temp.cis_default(v_kim, 'claude-opus-5-5');
+	perform pg_temp.cis_default(v_kim, 'claude-opus-5-6');
 	v_talk := pg_temp.cis_post(v_kim, pg_temp.cwf_alice(), 'Work on my key');
 	v_binding := (pg_temp.cwf_run(v_talk)).sponsor_binding_id;
 	perform pg_temp.base_assert(public.qorpera_binding_claude_key(v_binding) = v_key and (pg_temp.cwf_run(v_talk)).model_provider = 'anthropic'
@@ -287,7 +287,7 @@ begin
 	v_binding := (pg_temp.cis_automation(v_wide)).claude_binding_id;
 	v_session := pg_temp.cis_start(v_owner, 'Mine');
 	perform pg_temp.base_assert(pg_temp.cis_binding(v_session) = v_binding, '5: an Interface session on the plan');
-	perform pg_temp.clp_pick(pg_temp.cwf_carol(), 'claude-opus-5-5');
+	perform pg_temp.clp_pick(pg_temp.cwf_carol(), 'claude-opus-5-6');
 	v := pg_temp.cis_member(v_owner, format('select public.qorpera_start_agent_first_run(%L, %L)', pg_temp.cwf_environment(), pg_temp.cwf_carol()));
 	perform pg_temp.base_materialize();
 	select run.id into strict v_failed from public.qorpera_execution_runs as run where run.source_id = (v ->> 'turnRequestId')::uuid;
@@ -415,7 +415,7 @@ begin
 	perform pg_temp.key_switch(true, true);
 	delete from public.qorpera_member_default_models where user_id = v_owner;
 	v_key := pg_temp.key_save(v_owner, 5000, true);
-	perform pg_temp.key_coding(v_owner, 'claude-opus-5-5');
+	perform pg_temp.key_coding(v_owner, 'claude-opus-5-6');
 	v_gpt := pg_temp.crt_post_gpt(v_owner, pg_temp.cwf_alice(), 'On ChatGPT');
 	v := pg_temp.key_helper(v_gpt, 'chosen-helper');
 	perform pg_temp.base_assert(v ->> 'claude_login_id' = v_key::text and v ->> 'harness' = 'claude-code',
@@ -504,7 +504,7 @@ declare v_owner constant uuid := pg_temp.clp_owner(); v_key uuid; v_gpt jsonb; v
 begin
 	perform pg_temp.key_switch(true, true);
 	v_key := pg_temp.key_save(v_owner, 5000, true);
-	perform pg_temp.key_coding(v_owner, 'claude-opus-5-5');
+	perform pg_temp.key_coding(v_owner, 'claude-opus-5-6');
 	v_gpt := pg_temp.crt_post_gpt(v_owner, pg_temp.cwf_alice(), 'On ChatGPT');
 	v := pg_temp.key_helper(v_gpt, 'held-helper');
 	v_id := (v ->> 'id')::uuid;
@@ -573,7 +573,7 @@ begin
 	perform pg_temp.cis_sign_in(v_owner, null);
 	perform pg_temp.base_assert((pg_temp.key_login(v_key)).status = 'active' and (pg_temp.key_login(v_key)).in_use,
 		'5: a plan sign-in with no email to read ends no key');
-	perform pg_temp.cis_default(v_owner, 'claude-opus-5-5', 'claude-opus-5-5');
+	perform pg_temp.cis_default(v_owner, 'claude-opus-5-6', 'claude-opus-5-6');
 	v_talk := pg_temp.cis_post(v_owner, pg_temp.clp_bob(), 'On my key');
 	perform pg_temp.base_assert(public.qorpera_binding_claude_key((pg_temp.cwf_run(v_talk)).sponsor_binding_id) = v_key, '6: a conversation on Claude is on the key');
 	v := pg_temp.cwf_menu(pg_temp.clp_bob()) -> 'claude';
@@ -631,7 +631,7 @@ begin
 	perform pg_temp.key_switch(true, true);
 	delete from public.qorpera_member_default_models where user_id = v_owner;
 	v_key := pg_temp.key_save(v_owner, 5000, true);
-	perform pg_temp.key_coding(v_owner, 'claude-opus-5-5');
+	perform pg_temp.key_coding(v_owner, 'claude-opus-5-6');
 	v_mate := pg_temp.crt_post_company(pg_temp.cwf_member(), pg_temp.clp_bob(), 'A teammate asks');
 	v := pg_temp.key_agent_session(v_mate, 'Theirs');
 	v_theirs := (v ->> 'session')::uuid;
@@ -726,9 +726,9 @@ begin
 
 	v := pg_temp.cis_member(v_owner, format('select public.qorpera_get_member_default_models(%L)', pg_temp.clp_company()));
 	perform pg_temp.base_assert(v ->> 'codingModel' = 'gpt-6.3-astra' and v -> 'storedCodingModel' = 'null'::jsonb
-		and v -> 'codingModels' ? 'claude-opus-5-5', 'K21: with a key and no choice, coding shows what it runs on, and Claude can be chosen: ' || v::text);
+		and v -> 'codingModels' ? 'claude-opus-5-6', 'K21: with a key and no choice, coding shows what it runs on, and Claude can be chosen: ' || v::text);
 	v := pg_temp.cis_member(v_dana, format('select public.qorpera_get_member_default_models(%L)', pg_temp.clp_company()));
-	perform pg_temp.base_assert(v ->> 'codingModel' = 'claude-opus-5-5' and v -> 'storedCodingModel' = 'null'::jsonb, 'K21: a plan as before: ' || v::text);
+	perform pg_temp.base_assert(v ->> 'codingModel' = 'claude-opus-5-6' and v -> 'storedCodingModel' = 'null'::jsonb, 'K21: a plan as before: ' || v::text);
 	perform pg_temp.key_coding(v_owner, 'claude-fable-5-2');
 	v := pg_temp.cis_member(v_owner, format('select public.qorpera_get_member_default_models(%L)', pg_temp.clp_company()));
 	perform pg_temp.base_assert(v ->> 'codingModel' = 'claude-fable-5-2', 'K21: a choice is shown');
@@ -840,8 +840,8 @@ begin
 	v := pg_temp.key_agent_session(v_run, 'From the schedule');
 	perform pg_temp.base_assert(v ->> 'status' = 'enqueued' and v ->> 'login' is null, 'L5: nor a session it starts: ' || v::text);
 
-	perform pg_temp.crt_conversation(v_owner, 'claude-opus-5-5');
-	perform pg_temp.clp_pick(pg_temp.cwf_carol(), 'claude-opus-5-5');
+	perform pg_temp.crt_conversation(v_owner, 'claude-opus-5-6');
+	perform pg_temp.clp_pick(pg_temp.cwf_carol(), 'claude-opus-5-6');
 	v_talk := pg_temp.cis_post(v_owner, pg_temp.cwf_carol(), 'On my key');
 	perform pg_temp.base_assert(public.qorpera_binding_claude_key((pg_temp.cwf_run(v_talk)).sponsor_binding_id) = v_key, 'L5: a conversation on the key');
 	v := pg_temp.cis_host(v_talk, 'qorpera_native_surface_manage_automation', '{"p_action":"create","p_title":"By my agent","p_prompt":"Check the shop",
@@ -866,11 +866,11 @@ declare v_owner constant uuid := pg_temp.clp_owner(); v_plan constant uuid := pg
 begin
 	perform pg_temp.key_switch(true, true);
 	delete from public.qorpera_member_default_models where user_id = v_owner;
-	perform pg_temp.key_coding(v_owner, 'claude-opus-5-5');
-	perform pg_temp.clp_pick(pg_temp.cwf_carol(), 'claude-opus-5-5');
+	perform pg_temp.key_coding(v_owner, 'claude-opus-5-6');
+	perform pg_temp.clp_pick(pg_temp.cwf_carol(), 'claude-opus-5-6');
 	v_failed := pg_temp.cis_post(v_owner, pg_temp.cwf_carol(), 'Will fail');
 	perform pg_temp.c4_end_job((v_failed ->> 'runId')::uuid, 'failed');
-	perform pg_temp.clp_pick(pg_temp.cwf_alice(), 'claude-opus-5-5');
+	perform pg_temp.clp_pick(pg_temp.cwf_alice(), 'claude-opus-5-6');
 	v_talk := pg_temp.cis_post(v_owner, pg_temp.cwf_alice(), 'On my plan');
 	v_binding := (pg_temp.cwf_run(v_talk)).sponsor_binding_id;
 	perform pg_temp.base_assert(pg_temp.clp_login_of(v_binding) = v_plan, 'M: a conversation on the plan');
@@ -933,7 +933,7 @@ begin
 	end;
 	perform pg_temp.cwf_end(v_gpt);
 
-	perform pg_temp.clp_pick(pg_temp.cwf_alice(), 'claude-opus-5-5');
+	perform pg_temp.clp_pick(pg_temp.cwf_alice(), 'claude-opus-5-6');
 	v_talk := pg_temp.cis_post(v_owner, pg_temp.cwf_alice(), 'On my key');
 	perform pg_temp.base_assert(public.qorpera_binding_claude_key((pg_temp.cwf_run(v_talk)).sponsor_binding_id) = v_key, 'M: the conversation is on the key now');
 	perform pg_temp.cis_host(v_talk, 'qorpera_native_surface_manage_automation', jsonb_build_object('p_action', 'update', 'p_automation_id', v_aimed,

@@ -150,7 +150,7 @@ begin
 	delete from public.qorpera_member_default_models where user_id = v_owner;
 	perform pg_temp.base_assert(not (pg_temp.crt_payer(v_owner) ->> 'first')::boolean, '2: with both logins and no choice, ChatGPT is first');
 	perform pg_temp.base_assert(pg_temp.crt_login(pg_temp.crt_new(pg_temp.crt_member(v_owner), 'plain')) is null, '2: and pays');
-	perform pg_temp.crt_conversation(v_owner, 'claude-opus-5-5');
+	perform pg_temp.crt_conversation(v_owner, 'claude-opus-5-6');
 	perform pg_temp.base_assert((pg_temp.crt_payer(v_owner) ->> 'first')::boolean
 		and pg_temp.crt_login(pg_temp.crt_new(pg_temp.crt_member(v_owner), 'talks')) = pg_temp.cwf_one(),
 		'2: a member who talks on Claude has it pay');
@@ -208,7 +208,7 @@ begin
 				like 'a Claude login pays only for work its member starts; ' || v_case.words || '%' end, '6: ' || v_case.trigger::text || ': ' || v_text);
 		end loop;
 	end loop;
-	perform pg_temp.crt_conversation(v_owner, 'claude-opus-5-5');
+	perform pg_temp.crt_conversation(v_owner, 'claude-opus-5-6');
 	perform pg_temp.base_assert(pg_temp.crt_login(pg_temp.crt_new(pg_temp.c4_actor(v_gpt), 'from-gpt')) is null,
 		'4: a run on ChatGPT saves on ChatGPT, whatever its member''s default');
 end $$;
@@ -220,7 +220,7 @@ declare v_dana constant uuid := pg_temp.cis_dana(); v_owner uuid := pg_temp.clp_
 	v_move jsonb := '{"op":"move","from":"QorperaOS/agents/bob/routines/mine.md","to":"QorperaOS/agents/carol/routines/mine.md"}';
 	v_actors jsonb; v_views jsonb; v_commit public.qorpera_folder_commits; v_words text; v_state text; v_gpt_routine uuid;
 begin
-	perform pg_temp.crt_conversation(v_owner, 'claude-opus-5-5');
+	perform pg_temp.crt_conversation(v_owner, 'claude-opus-5-6');
 	perform pg_temp.crt_payer(v_owner);
 	v_id := pg_temp.crt_new(pg_temp.crt_member(v_owner), 'mine');
 	v_before := pg_temp.crt_version(v_id);
@@ -320,7 +320,7 @@ begin
 	end;
 
 	perform pg_temp.c4_end_job((v_company ->> 'runId')::uuid, 'failed');
-	perform pg_temp.clp_pick(pg_temp.clp_bob(), 'claude-opus-5-5');
+	perform pg_temp.clp_pick(pg_temp.clp_bob(), 'claude-opus-5-6');
 	v_claude := pg_temp.cis_post(v_owner, pg_temp.clp_bob(), 'On Claude');
 	v_text := pg_temp.crt_save(pg_temp.c4_actor(v_claude), 'mine', pg_temp.crt_file(v_id) || '{"status":"active","effort":"high"}');
 	perform pg_temp.base_assert(v_text = 'saved' and pg_temp.crt_login(v_id) = pg_temp.cwf_one() and (pg_temp.crt_row(v_id)).status = 'active',
@@ -390,7 +390,7 @@ begin
 	exception when raise_exception then if sqlerrm <> 'crt-undo' then raise; end if;
 	end;
 	begin
-		perform pg_temp.clp_pick(pg_temp.clp_bob(), 'claude-opus-5-5');
+		perform pg_temp.clp_pick(pg_temp.clp_bob(), 'claude-opus-5-6');
 		v := pg_temp.cis_post(v_owner, pg_temp.clp_bob(), 'Until the limit');
 		perform public.qorpera_record_provider_usage_signal(v, 'usage_limit', clock_timestamp() + interval '5 hours');
 		perform pg_temp.cwf_end(v);
@@ -419,7 +419,7 @@ begin
 		v_text := pg_temp.crt_save(pg_temp.crt_member(v_owner), 'picked', pg_temp.crt_file(v_id) || '{"title":"Later"}');
 		perform pg_temp.base_assert(v_text = 'saved' and (pg_temp.crt_row(v_id)).status = 'active' and pg_temp.crt_login(v_id) = pg_temp.cwf_one(),
 			'2: it is kept, and waits: ' || v_text);
-		perform pg_temp.crt_conversation(v_owner, 'claude-opus-5-5');
+		perform pg_temp.crt_conversation(v_owner, 'claude-opus-5-6');
 		v_text := pg_temp.crt_save(pg_temp.crt_member(v_owner), 'fresh', pg_temp.crt_parse(extensions.gen_random_uuid(), 'Fresh'));
 		perform pg_temp.base_assert(v_text like 'this routine would run on your Claude login, which needs a new sign-in%', '3: a new one is refused: '
 			|| v_text);
@@ -487,7 +487,7 @@ begin
 	v_text := pg_temp.crt_commit(pg_temp.crt_member(v_owner), jsonb_build_object('op', 'move', 'from', pg_temp.crt_path('picked'),
 		'to', pg_temp.crt_path('picked', 'alice')));
 	perform pg_temp.base_assert(v_text = c_off, '18: nor is it moved: ' || v_text);
-	perform pg_temp.crt_conversation(v_owner, 'claude-opus-5-5');
+	perform pg_temp.crt_conversation(v_owner, 'claude-opus-5-6');
 	perform pg_temp.base_assert(pg_temp.crt_payer(v_owner) is null or pg_temp.crt_payer(v_owner) = 'null'::jsonb, '18: Claude is not offered');
 	perform pg_temp.base_assert(pg_temp.crt_login(pg_temp.crt_new(pg_temp.crt_member(v_owner), 'off')) is null,
 		'18: a stored Claude default does not stop a save on ChatGPT');
@@ -550,7 +550,7 @@ do $$
 declare v_dana constant uuid := pg_temp.cis_dana(); v_owner uuid := pg_temp.clp_owner(); v_id uuid; v_text text; v_sql text; v_routine uuid;
 	v_todo text; v_follow jsonb; v_row public.qorpera_cloud_routines;
 begin
-	perform pg_temp.crt_conversation(v_owner, 'claude-opus-5-5');
+	perform pg_temp.crt_conversation(v_owner, 'claude-opus-5-6');
 	perform pg_temp.crt_payer(v_owner);
 	v_id := pg_temp.crt_new(pg_temp.crt_member(v_owner), 'legacy');
 	set local session_replication_role = replica;
@@ -626,7 +626,7 @@ declare v_dana constant uuid := pg_temp.cis_dana(); v_owner uuid := pg_temp.clp_
 begin
 	perform pg_temp.crt_conversation(v_owner, 'gpt-6.2-sol');
 	v_theirs := pg_temp.crt_new(pg_temp.crt_member(v_owner), 'machine-theirs');
-	perform pg_temp.clp_pick(pg_temp.clp_bob(), 'claude-opus-5-5');
+	perform pg_temp.clp_pick(pg_temp.clp_bob(), 'claude-opus-5-6');
 	create trigger crt_uncredited before insert on public.qorpera_folder_commits for each row execute function pg_temp.crt_uncredited();
 	foreach v_who in array array[v_owner, v_dana] loop
 		v_talk := pg_temp.cis_post(v_who, case v_who when v_owner then pg_temp.clp_bob() else pg_temp.cwf_alice() end, 'Write a routine on a machine');
@@ -684,7 +684,7 @@ begin
 	foreach v_kind in array array['off Claude', 'onto Claude', 'to a teammate'] loop
 		begin
 			v_id := extensions.gen_random_uuid();
-			if v_kind <> 'onto Claude' then perform pg_temp.clp_pick(pg_temp.clp_bob(), 'claude-opus-5-5'); end if;
+			if v_kind <> 'onto Claude' then perform pg_temp.clp_pick(pg_temp.clp_bob(), 'claude-opus-5-6'); end if;
 			v_run := pg_temp.cis_post(v_owner, pg_temp.clp_bob(), 'Keep an eye on it');
 			perform pg_temp.base_assert(pg_temp.crt_save(pg_temp.c4_actor(v_run), 'next', pg_temp.crt_once(v_id, interval '2 hours')) = 'saved'
 				and (pg_temp.crt_login(v_id) is null) = (v_kind = 'onto Claude'), '24: a dynamic routine, ' || v_kind);
@@ -743,9 +743,9 @@ begin
 	perform pg_temp.cwf_end(v_run);
 
 	v_binding := (select claude_binding_id from public.qorpera_surface_automations where id = v_wide);
-	perform pg_temp.crt_conversation(v_owner, 'claude-opus-5-5');
+	perform pg_temp.crt_conversation(v_owner, 'claude-opus-5-6');
 	v_id := extensions.gen_random_uuid();
-	perform pg_temp.clp_pick(pg_temp.clp_bob(), 'claude-opus-5-5');
+	perform pg_temp.clp_pick(pg_temp.clp_bob(), 'claude-opus-5-6');
 	v_run := pg_temp.cis_post(v_owner, pg_temp.clp_bob(), 'Keep an eye on it');
 	perform pg_temp.base_assert(pg_temp.crt_save(pg_temp.c4_actor(v_run), 'next', pg_temp.crt_once(v_id, interval '2 hours')) = 'saved', '25: a routine');
 	perform pg_temp.cwf_end(v_run);
@@ -783,8 +783,8 @@ declare v_dana constant uuid := pg_temp.cis_dana(); v_owner uuid := pg_temp.clp_
 	v_machine uuid := extensions.gen_random_uuid(); v_now uuid := extensions.gen_random_uuid(); v_run jsonb; v_actor jsonb; v_text text;
 	v_change jsonb := '{"instructions":"Something else."}';
 begin
-	perform pg_temp.crt_conversation(v_owner, 'claude-opus-5-5');
-	perform pg_temp.clp_pick(pg_temp.clp_bob(), 'claude-opus-5-5');
+	perform pg_temp.crt_conversation(v_owner, 'claude-opus-5-6');
+	perform pg_temp.clp_pick(pg_temp.clp_bob(), 'claude-opus-5-6');
 	v_run := pg_temp.cis_post(v_owner, pg_temp.clp_bob(), 'Keep an eye on it');
 	perform pg_temp.base_assert(pg_temp.crt_save(pg_temp.c4_actor(v_run), 'mine', pg_temp.crt_parse(v_id, 'Mine')) = 'saved'
 		and pg_temp.crt_owner(v_id) = v_owner, '26: a routine on Claude');
