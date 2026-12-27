@@ -60,6 +60,13 @@ select pg_temp.machine_pause_patch('public.qorpera_suspend_company_machine(uuid,
 	update public.qorpera_company_home_sessions set closed_at = clock_timestamp(), close_reason = 'boot_ended'
 	where placement_id = v_placement.id and closed_at is null;$new$]);
 
+select pg_temp.machine_pause_patch('public.qorpera_authorize_executor_machine(uuid,text,text,text,text)'::regprocedure, array[
+	$old$if p_intent = 'stop' then$old$,
+	$new$-- WHY: asleep, it gave its room back; powering off what stayed paused decides nothing about the wake it waits for.
+	if p_intent = 'stop' and v_placement.retired_at is null and v_machine.desired_state = 'running'
+		and v_demand.suspended_at is not null then null;
+	elsif p_intent = 'stop' then$new$]);
+
 select pg_temp.machine_pause_patch(
 	'public.qorpera_record_company_machine_stop(uuid,text,text,text,uuid,jsonb,boolean)'::regprocedure, array[
 	$old$insert into public.qorpera_company_machine_container_stops(machine_id,$old$,
@@ -81,6 +88,7 @@ do $$ declare v_owner name; begin
 		'public.qorpera_list_executor_machines(text,text)'::regprocedure,
 		'public.qorpera_mark_company_machine_running(uuid,text,text,text,uuid)'::regprocedure,
 		'public.qorpera_suspend_company_machine(uuid,text,text,text)'::regprocedure,
+		'public.qorpera_authorize_executor_machine(uuid,text,text,text,text)'::regprocedure,
 		'public.qorpera_record_company_machine_stop(uuid,text,text,text,uuid,jsonb,boolean)'::regprocedure)) loop
 		if v_owner in ('anon', 'authenticated', 'service_role', 'qorpera_secret_broker') then
 			raise exception 'A function 20260930999000 patches has an API owner'; end if;

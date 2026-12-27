@@ -90,6 +90,7 @@ export interface CompanyMachineAppSupervisorPorts {
 	readonly client: Pick<LxdTrackedClient, "pushInstanceFile" | "execInstance" | "readInstanceFile">;
 	readonly onBootShell: string;
 	readonly currentBoot: (placementId: string) => string | undefined;
+	readonly sleptSince: (placementId: string) => () => boolean;
 	readonly checkFolder: (authority: CompanyMachineAppAuthority, signal: AbortSignal) => Promise<void>;
 }
 
@@ -354,6 +355,7 @@ export class CompanyMachineAppSupervisor {
 		request: CompanyMachineAppStartRequest,
 		signal: AbortSignal,
 	): Promise<CompanyMachineAppStartResult> {
+		const slept = this.#ports.sleptSince(authority.placementId);
 		const bootId = validateAuthority(authority, this.#ports.currentBoot);
 		if (
 			!APP_SLUG.test(request.slug) ||
@@ -384,7 +386,7 @@ export class CompanyMachineAppSupervisor {
 			...(request.healthPath !== undefined ? { healthPath: request.healthPath } : {}),
 			...(request.cwd !== undefined ? { cwd: request.cwd } : {}),
 		};
-		const value = await this.#runGuestCommand(authority.placementId, bootId, ["app-start"], payload, signal);
+		const value = await this.#runGuestCommand(authority.placementId, bootId, slept, ["app-start"], payload, signal);
 		const parsed = parseAppStartResult(value, authority.machineId, request.slug);
 		await this.#ports.checkFolder(authority, signal);
 		return parsed;
@@ -395,10 +397,11 @@ export class CompanyMachineAppSupervisor {
 		slug: string,
 		signal: AbortSignal,
 	): Promise<CompanyMachineAppStopResult> {
+		const slept = this.#ports.sleptSince(authority.placementId);
 		const bootId = validateAuthority(authority, this.#ports.currentBoot);
 		if (!APP_SLUG.test(slug)) failAppInvalid();
 		await this.#ports.checkFolder(authority, signal);
-		const value = await this.#runGuestCommand(authority.placementId, bootId, ["app-stop", slug], null, signal);
+		const value = await this.#runGuestCommand(authority.placementId, bootId, slept, ["app-stop", slug], null, signal);
 		const parsed = parseAppStopResult(value, slug);
 		await this.#ports.checkFolder(authority, signal);
 		return parsed;
@@ -409,10 +412,18 @@ export class CompanyMachineAppSupervisor {
 		slug: string,
 		signal: AbortSignal,
 	): Promise<CompanyMachineAppHealthResult> {
+		const slept = this.#ports.sleptSince(authority.placementId);
 		const bootId = validateAuthority(authority, this.#ports.currentBoot);
 		if (!APP_SLUG.test(slug)) failAppInvalid();
 		await this.#ports.checkFolder(authority, signal);
-		const value = await this.#runGuestCommand(authority.placementId, bootId, ["app-health", slug], null, signal);
+		const value = await this.#runGuestCommand(
+			authority.placementId,
+			bootId,
+			slept,
+			["app-health", slug],
+			null,
+			signal,
+		);
 		const parsed = parseAppHealthResult(value, slug);
 		await this.#ports.checkFolder(authority, signal);
 		return parsed;
@@ -423,6 +434,7 @@ export class CompanyMachineAppSupervisor {
 		request: CompanyMachineAppReloadRequest,
 		signal: AbortSignal,
 	): Promise<CompanyMachineAppReloadResult> {
+		const slept = this.#ports.sleptSince(authority.placementId);
 		const bootId = validateAuthority(authority, this.#ports.currentBoot);
 		if (!APP_SLUG.test(request.slug)) failAppInvalid();
 		if (request.port !== undefined && !isValidPort(request.port)) failAppInvalid();
@@ -438,6 +450,7 @@ export class CompanyMachineAppSupervisor {
 		const value = await this.#runGuestCommand(
 			authority.placementId,
 			bootId,
+			slept,
 			["app-reload", request.slug],
 			payload,
 			signal,
@@ -452,6 +465,7 @@ export class CompanyMachineAppSupervisor {
 		request: CompanyMachineAppLogsRequest,
 		signal: AbortSignal,
 	): Promise<CompanyMachineAppLogsResult> {
+		const slept = this.#ports.sleptSince(authority.placementId);
 		const bootId = validateAuthority(authority, this.#ports.currentBoot);
 		if (!APP_SLUG.test(request.slug)) failAppInvalid();
 		if (request.stream !== undefined && !["stdout", "stderr", "all"].includes(request.stream)) failAppInvalid();
@@ -474,6 +488,7 @@ export class CompanyMachineAppSupervisor {
 		const value = await this.#runGuestCommand(
 			authority.placementId,
 			bootId,
+			slept,
 			["app-logs", request.slug],
 			payload,
 			signal,
@@ -486,6 +501,7 @@ export class CompanyMachineAppSupervisor {
 	async #runGuestCommand(
 		placementId: string,
 		bootId: string,
+		slept: () => boolean,
 		commandArgs: readonly string[],
 		inboxPayload: Record<string, unknown> | null,
 		signal: AbortSignal,
@@ -493,6 +509,10 @@ export class CompanyMachineAppSupervisor {
 		const name = lxdCompanyMachineName(placementId);
 		const nonce = randomUUID();
 		const args = [...commandArgs];
+		const awake = () => {
+			if (slept()) throw new Error("MACHINE_BOOT_CHANGED");
+		};
+		awake();
 		if (inboxPayload !== null) {
 			const inboxId = randomUUID();
 			await this.#ports.client.pushInstanceFile(
@@ -503,6 +523,7 @@ export class CompanyMachineAppSupervisor {
 				0o400,
 				signal,
 			);
+			awake();
 			args.push(inboxId);
 		}
 		await this.#ports.client.execInstance(

@@ -179,15 +179,34 @@ begin
 end $$;
 
 do $$
+declare v jsonb;
+begin
+	perform pg_temp.mp_sleep(false);
+	update public.qorpera_company_machines set desired_state = 'running', desired_by = 'member', wanted_at = clock_timestamp(),
+		last_used_at = clock_timestamp(), updated_at = clock_timestamp() where id = (pg_temp.mp_machine()).id;
+	update public.qorpera_company_machine_placements set stop_authorized_at = null where id = (pg_temp.mp_placement()).id;
+	perform pg_temp.base_assert(pg_temp.mp_listed() -> 'reserved' = 'false' and pg_temp.mp_listed() -> 'stopDue' = 'false',
+		'5: a wake that waits for room: ' || pg_temp.mp_listed()::text);
+	v := pg_temp.mp_custody('qorpera_authorize_executor_machine', ', ''stop''');
+	perform pg_temp.base_assert(v ->> 'intent' = 'stop', '5: the executor may power off what stayed paused: ' || v::text);
+	perform pg_temp.base_assert((pg_temp.mp_machine()).desired_state = 'running' and (pg_temp.mp_machine()).desired_by = 'member'
+		and (pg_temp.mp_placement()).stop_authorized_at is null, '5: and the wake is still asked for');
+	perform pg_temp.mp_wake();
+	v := pg_temp.mp_custody('qorpera_authorize_executor_machine', ', ''stop''');
+	perform pg_temp.base_assert(v ->> 'reason' = 'MACHINE_IN_USE', '5: awake again it is stopped only when idle: ' || v::text);
+	perform pg_temp.base_assert((pg_temp.mp_machine()).desired_state = 'running', '5: and stays wanted');
+end $$;
+
+do $$
 declare v_role text;
 begin
 	foreach v_role in array array['anon', 'authenticated', 'service_role', 'qorpera_secret_broker'] loop
 		perform pg_temp.base_assert(not has_function_privilege(v_role, 'public.qorpera_company_machine_may_pause('
 			'public.qorpera_company_machines,public.qorpera_company_machine_placements,public.qorpera_machine_executors)', 'execute')
-			and not has_table_privilege(v_role, 'public.qorpera_company_machine_boots', 'select'), '5: ' || v_role || ' reaches none of it');
+			and not has_table_privilege(v_role, 'public.qorpera_company_machine_boots', 'select'), '6: ' || v_role || ' reaches none of it');
 	end loop;
 	perform pg_temp.base_assert(has_function_privilege('service_role', 'public.qorpera_suspend_company_machine(uuid,text,text,text)', 'execute')
 		and has_function_privilege('service_role', 'public.qorpera_list_executor_machines(text,text)', 'execute'),
-		'5: the executor keeps its calls');
+		'6: the executor keeps its calls');
 end $$;
 rollback;

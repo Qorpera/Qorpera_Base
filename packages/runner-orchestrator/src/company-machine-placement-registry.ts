@@ -107,6 +107,7 @@ export interface PlacementRuntimeState<TEntry> {
 	streamStart?: number;
 	moverFailed?: MoverFailureState;
 	pointerUsers?: Map<string, number>;
+	fenceNonce?: string;
 	fenceCount?: number;
 	moverEnded?: number;
 	fencePublished?: PointerFence;

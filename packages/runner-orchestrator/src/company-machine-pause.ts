@@ -79,6 +79,7 @@ export interface PausedMachine {
 export class PausedMachineMemory {
 	readonly limitBytes: number;
 	readonly #machines = new Map<string, PausedMachine>();
+	readonly #leaving = new Map<string, "off" | "awake">();
 
 	constructor(limitBytes = 0) {
 		if (!Number.isSafeInteger(limitBytes) || limitBytes < 0) throw new Error("COMPANY_MACHINE_PAUSED_MEMORY_INVALID");
@@ -112,17 +113,34 @@ export class PausedMachineMemory {
 			if (!placementIds.has(placementId)) this.#machines.delete(placementId);
 	}
 
+	async leaves<T>(placementId: string, to: "off" | "awake", use: () => Promise<T>): Promise<T> {
+		this.#leaving.set(placementId, to);
+		try {
+			return await use();
+		} finally {
+			this.#leaving.delete(placementId);
+		}
+	}
+
 	longestAsleep(room: {
 		readonly forBytes?: number;
 		readonly shortBytes?: number;
-		readonly among: ReadonlyMap<string, unknown>;
+		readonly among: ReadonlyMap<string, number>;
 	}): string[] {
 		let over = this.bytes + (room.forBytes ?? 0) - this.limitBytes;
 		let short = room.shortBytes ?? 0;
+		for (const [placementId, to] of this.#leaving) {
+			const bytes = this.#machines.get(placementId)?.memoryBytes ?? 0;
+			over -= bytes;
+			if (to === "off") short -= bytes;
+		}
+		const turn = (machine: PausedMachine) => room.among.get(machine.placementId) as number;
 		const chosen: string[] = [];
 		for (const machine of [...this.#machines.values()]
-			.filter((machine) => room.among.has(machine.placementId))
-			.sort((a, b) => a.asleepSince - b.asleepSince || a.placementId.localeCompare(b.placementId))) {
+			.filter((machine) => room.among.has(machine.placementId) && !this.#leaving.has(machine.placementId))
+			.sort(
+				(a, b) => turn(a) - turn(b) || a.asleepSince - b.asleepSince || a.placementId.localeCompare(b.placementId),
+			)) {
 			if (over <= 0 && short <= 0) break;
 			chosen.push(machine.placementId);
 			over -= machine.memoryBytes;
