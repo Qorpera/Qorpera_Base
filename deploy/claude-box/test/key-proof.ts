@@ -1415,6 +1415,17 @@ export const KEY_SCENARIOS: Record<string, (standIn: StandIn) => Promise<void>> 
 			const code = await coding(standIn, { ...given, paid: true, timeoutMs: 60_000 }, () => script);
 			print(`model/coding/${who}/${name}`, { ms: code.ms, outcome: code.outcome, models: models(code), reports: code.reports });
 		}
+		const midway: Script = (seen) =>
+			turnOf(seen) === 0
+				? { content: [use("toolu_0_0", "Bash", { command: "echo begun > /company/begun.txt" })] }
+				: (MODEL_REFUSALS["403 the model"] as Reply);
+		for (const given of [{ key: true }, { login: "max" as const }]) {
+			const who = "key" in given ? "key" : "login";
+			const work = await workerRun(standIn, { ...given, timeoutMs: 30_000 }, midway);
+			print(`model/worker/${who}/midway`, { outcome: work.outcome, models: work.seen.map((entry) => entry.model) });
+			const code = await coding(standIn, { ...given, paid: true, timeoutMs: 60_000 }, () => midway);
+			print(`model/coding/${who}/midway`, { outcome: code.outcome, models: code.seen.map((entry) => entry.model) });
+		}
 	},
 	"key-thinking": async (standIn) => {
 		const ran = await conversation(standIn, { key: true }, (seen) =>
@@ -1430,6 +1441,31 @@ export const KEY_SCENARIOS: Record<string, (standIn: StandIn) => Promise<void>> 
 				.filter((tokens) => typeof tokens === "number").length,
 			sentBack: ran.seen[1]?.text.includes('"signature":"c2ln"') ?? null,
 		});
+		const helper: Script = (seen) => {
+			if (!JSON.stringify((seen.body.messages as unknown[])[0]).includes("SUBTASK"))
+				return turnOf(seen) === 0
+					? {
+							content: [
+								use("toolu_0_0", "Task", {
+									description: "Sub",
+									prompt: "SUBTASK: think.",
+									subagent_type: "general-purpose",
+									run_in_background: false,
+								}),
+							],
+						}
+					: { content: [say("Done.")] };
+			return turnOf(seen) === 0
+				? { think: { seconds: 3, tokens: 500 }, content: [use("toolu_1_0", "Bash", { command: "true" })], endUsage: { output_tokens: 1_600 } }
+				: { think: { seconds: 5, tokens: 500 }, content: [say("Thought.")], endUsage: { output_tokens: 2_600 } };
+		};
+		for (const [name, given] of [
+			["to its end", { key: true }],
+			["cut off", { key: true, removedAfterMs: 5_000 }],
+		] as [string, Given][]) {
+			const work = await workerRun(standIn, given, helper);
+			print(`thinking/helper, ${name}`, { outcome: work.outcome.outcome, requests: work.seen.length, reports: work.reports });
+		}
 	},
 	"key-loader": async (standIn) => {
 		const loader = "/usr/lib64/ld-linux-x86-64.so.2";
