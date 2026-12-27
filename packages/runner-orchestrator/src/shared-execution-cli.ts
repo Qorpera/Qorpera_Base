@@ -1,8 +1,11 @@
 #!/usr/bin/env node
+import { execFile } from "node:child_process";
 import { constants, realpathSync } from "node:fs";
-import { lstat, open } from "node:fs/promises";
+import { lstat, open, stat } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { claudeBoxHostProblem } from "@qorpera/contracts";
 import { withAbortScope } from "./abort-scope.ts";
 import { lxdNativeCompanyRuntimeFromEnvironment } from "./lxd-company-runtime.ts";
 import { nodeHttpFetch } from "./node-http-fetch.ts";
@@ -173,9 +176,27 @@ export async function sharedExecutionConfigFromEnvironment(): Promise<{
 	return { config, providerToken, host, port: integer("QORPERA_RUNNER_PROVIDER_PORT", 18_450, 1, 65_535) };
 }
 
+function claudeBoxProblemHere(): Promise<string | null> {
+	return claudeBoxHostProblem({
+		platform: process.platform,
+		architecture: process.arch,
+		isFile: (path) =>
+			stat(path).then(
+				(found) => found.isFile(),
+				() => false,
+			),
+		help: async (program) => (await promisify(execFile)(program, ["--help"], { timeout: 10_000 })).stdout,
+	});
+}
+
 async function main(): Promise<void> {
 	const { config, providerToken, host, port } = await sharedExecutionConfigFromEnvironment();
-	const backend = new SharedExecutionProviderBackend(config, { fetch: nodeHttpFetch });
+	const claudeProblem = await claudeBoxProblemHere();
+	if (claudeProblem) console.error(`This host offers no Claude runs: ${claudeProblem}`);
+	const backend = new SharedExecutionProviderBackend(
+		{ ...config, claudeRuns: claudeProblem === null },
+		{ fetch: nodeHttpFetch },
+	);
 	const service = new HttpCloudRunnerProviderService(backend, providerToken, host, port, {
 		nodeObservations: new ProviderNodeObservability({
 			providerAdapter: backend.adapterId,

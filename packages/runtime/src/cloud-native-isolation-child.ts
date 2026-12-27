@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { readFileSync, realpathSync, writeSync } from "node:fs";
+import { accessSync, constants, readFileSync, realpathSync, writeSync } from "node:fs";
 import { createServer as createHttpServer, type Server as HttpServer, type ServerResponse } from "node:http";
 import { createConnection, createServer, type Socket } from "node:net";
 import { isAbsolute, resolve } from "node:path";
@@ -38,6 +38,7 @@ function keepInheritedStdioBlocking(): void {
 const MCP_SOCKET = "/run/qorpera-home/mcp.sock";
 const MCP_BODY_BYTES = 4 * 1024 * 1024;
 const MCP_KEEPALIVE_MS = 10_000;
+const SEAL_MS = 10_000;
 
 export async function serveNativeMcp(configPath: string, socketPath = MCP_SOCKET): Promise<HttpServer> {
 	const config = JSON.parse(readFileSync(configPath, "utf8")) as {
@@ -110,6 +111,20 @@ export async function serveNativeMcp(configPath: string, socketPath = MCP_SOCKET
 	return server;
 }
 
+// WHY: the program is stopped until the mount stage has made its own file impossible to start again, so nothing an
+// organisation's settings name can start a second one here. A file on such a mount fails this check at once.
+async function untilSealed(program: string): Promise<void> {
+	for (const until = Date.now() + SEAL_MS; Date.now() < until; ) {
+		try {
+			accessSync(program, constants.X_OK);
+		} catch {
+			return;
+		}
+		await new Promise((resolveWait) => setTimeout(resolveWait, 2));
+	}
+	throw new Error("The program was not sealed");
+}
+
 /** Runs inside the empty network/PID namespace. The only outbound transport
  * is the mounted, host-filtered Unix relay; TLS remains native end-to-end. */
 export async function runNativeIsolationChild(args: string[]): Promise<void> {
@@ -152,7 +167,7 @@ export async function runNativeIsolationChild(args: string[]): Promise<void> {
 	const address = server.address();
 	if (!address || typeof address === "string") throw new Error("Native namespace proxy unavailable");
 	const proxy = `http://127.0.0.1:${address.port}`;
-	const { QORPERA_MCP_CONFIG: mcpConfig, ...given } = process.env;
+	const { QORPERA_MCP_CONFIG: mcpConfig, QORPERA_SEALED_PROGRAM: sealedProgram, ...given } = process.env;
 	const mcp = mcpConfig ? await serveNativeMcp(mcpConfig) : undefined;
 	const direct = mcp ? "127.0.0.1" : "";
 	const secretDescriptor =
@@ -172,6 +187,15 @@ export async function runNativeIsolationChild(args: string[]): Promise<void> {
 			no_proxy: direct,
 		},
 	});
+	if (sealedProgram) {
+		child.once("spawn", () => {
+			child.kill("SIGSTOP");
+			void untilSealed(sealedProgram).then(
+				() => child.kill("SIGCONT"),
+				() => child.kill("SIGKILL"),
+			);
+		});
+	}
 	const stop = (): void => {
 		child.kill("SIGTERM");
 	};

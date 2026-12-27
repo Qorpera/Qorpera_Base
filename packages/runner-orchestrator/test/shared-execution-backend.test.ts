@@ -176,6 +176,7 @@ async function fixture(
 		warmIdleMs?: number;
 		folderSearch?: boolean;
 		surfaceFirst?: boolean;
+		claudeRuns?: boolean;
 		executionHostCredential?: string;
 		runnerIdFor?: (runId: string) => string;
 		onRpc?: (name: string, body: Record<string, unknown>) => Promise<void> | void;
@@ -275,6 +276,7 @@ async function fixture(
 		nativeCompanyRuntime: runtime,
 		startTimeoutMs: 5000,
 		...(options.warmIdleMs === undefined ? {} : { warmIdleMs: options.warmIdleMs }),
+		...(options.claudeRuns !== undefined ? { claudeRuns: options.claudeRuns } : {}),
 		...(options.folderSearch ? { folderSearch: true } : {}),
 		executionHostCredential: options.executionHostCredential ?? hostCredential,
 	};
@@ -820,6 +822,18 @@ describe("shared execution provider backend", () => {
 		const sponsor = { ...work().sponsor, provider: "anthropic", nativeHarness: "claude-code" };
 		const modelPolicy = { ...work().modelPolicy, provider: "anthropic", model: "claude-opus-5-5" };
 		await f.backend.acquire(runId, work({ sponsor, modelPolicy }), new AbortController().signal);
+		expect(await liveJournalNames(f)).toHaveLength(1);
+	});
+
+	it("leaves a Claude run to another host when this one lacks a part of the Claude Code box", async () => {
+		const f = await fixture({ claudeRuns: false });
+		const signal = new AbortController().signal;
+		const sponsor = { ...work().sponsor, provider: "anthropic", nativeHarness: "claude-code" };
+		const modelPolicy = { ...work().modelPolicy, provider: "anthropic", model: "claude-opus-5-5" };
+		const refused = await f.backend.acquire(runId, work({ sponsor, modelPolicy }), signal).catch((value) => value);
+		expect(refused).toMatchObject({ state: "deferred", reason: "NODE_NOT_PREFERRED" });
+		expect(f.provisioned).toBe(0);
+		await f.backend.acquire(runId, work(), signal);
 		expect(await liveJournalNames(f)).toHaveLength(1);
 	});
 

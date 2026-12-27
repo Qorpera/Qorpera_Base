@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ClaudeKeyReport, ClaudeKeyReporter } from "@qorpera/runtime/cloud-claude-key-use";
+import { CLAUDE_KEY_GO_ON, type ClaudeKeyReport, type ClaudeKeyReporter } from "@qorpera/runtime/cloud-claude-key-use";
 import {
 	type CloudClaudeSessionOptions,
 	claudeConversationLoginFile,
@@ -10,6 +10,7 @@ import {
 } from "@qorpera/runtime/cloud-claude-tool-session";
 import type { ClaudeWorkerLogins } from "@qorpera/runtime/cloud-claude-worker";
 import { nativeRuntimeFailureMetadata } from "@qorpera/runtime/cloud-native-failure";
+import { nativeProviderFailureCode } from "@qorpera/runtime/cloud-native-provider-service";
 import type { CloudNativeFenceRequest } from "@qorpera/runtime/cloud-native-result-fence";
 import {
 	CLOUD_TOOL_RESULT_INSTRUCTIONS,
@@ -71,6 +72,7 @@ async function session(input: {
 	});
 	const views: { frame: CloudNativeFenceRequest; outputs: readonly CloudNativeFencedResult[]; shown: number }[] = [];
 	let claude: FakeClaude | undefined;
+	const boxes: FakeClaude[] = [];
 	let loginFiles: string[] = [];
 	const logins: ClaudeWorkerLogins = input.logins ?? {
 		open: async () => ({
@@ -95,6 +97,7 @@ async function session(input: {
 						.map((name) => readFile(join(options.loginFolder, name), "utf8")),
 				);
 				claude = new FakeClaude(options);
+				boxes.push(claude);
 				return fakeClaudeBox(claude, input.script);
 			},
 		},
@@ -118,6 +121,7 @@ async function session(input: {
 	return {
 		...outcome,
 		claude: claude as unknown as FakeClaude,
+		boxes,
 		views,
 		loginFiles: () => loginFiles,
 		left: async () => ({ run: await readdir(root), beside: await readdir(parent) }),
@@ -632,11 +636,13 @@ describe("a turn paid by an API key", () => {
 		remaining?: number | null;
 		poll?: () => Awaited<ReturnType<ClaudeWorkerLogins["open"]>>;
 		options?: Partial<CloudClaudeSessionOptions>;
+		tools?: CloudNativeTool[];
 	}) {
 		const reports: ClaudeKeyReport[] = [];
 		const limits: string[] = [];
 		const ran = await session({
 			script: input.script,
+			...(input.tools ? { tools: input.tools } : {}),
 			logins: {
 				open: async (_signal, known) =>
 					known === undefined
@@ -700,6 +706,7 @@ describe("a turn paid by an API key", () => {
 			},
 		});
 		expect(String(ran.error)).toContain("Your Anthropic organisation's settings do not allow this.");
+		expect(nativeProviderFailureCode(ran.error)).toBe("CLAUDE_ORGANISATION_SETTINGS");
 		expect(ran.claude.results).toEqual([]);
 	});
 
@@ -738,6 +745,104 @@ describe("a turn paid by an API key", () => {
 		expect(ran.limits).toEqual([UNTIL]);
 	});
 
+	it("has started in the database's eyes before a held key turns it away, so it is paused", async () => {
+		const order: string[] = [];
+		const ran = await keyed({
+			remaining: 0,
+			answer: () => {
+				order.push("asked");
+				return CAP;
+			},
+			options: {
+				beforeModelStart: async () => {
+					order.push("started");
+				},
+				opening: async () => {
+					order.push("opened");
+					return { prompt: "Hello" };
+				},
+			},
+			script: async () => undefined,
+		});
+		expect(order.slice(0, 2)).toEqual(["started", "asked"]);
+		expect(order).not.toContain("opened");
+		expect(ran.signal).toBe("usage_limit");
+	});
+
+	const overBudget = { is_error: true, subtype: "error_max_budget_usd", errors: ["Reached maximum budget"] };
+
+	it("goes on in a new box when the limit was raised while it worked, and books each box's own spend", async () => {
+		const read = vi.fn(said("the file"));
+		const ran = await keyed({
+			remaining: 2_000_000,
+			answer: () => ({ ...GO_ON, remainingMicrousd: 50_000_000 }),
+			options: { turnCorrection: async () => "Say it to the member." },
+			tools: [tool("read_file", read), tool("send_message", said("sent", true))],
+			script: async (claude, message) => {
+				if (!claude.options.resumeSessionId) {
+					await claude.init();
+					await claude.answer("", [{ id: "toolu_1", name: "read_file" }]);
+					claude.result({ ...overBudget, total_cost_usd: 2 });
+					return;
+				}
+				const spentBy = (total: number) => ({
+					total_cost_usd: total,
+					modelUsage: { "claude-opus-5-5": { inputTokens: total * 100 } },
+					model_usage_since_last_result: { "claude-opus-5-5": { inputTokens: 100, costUSD: 1 } },
+				});
+				if (message === 1) {
+					await claude.init();
+					await claude.answer("Went on.");
+					claude.result(spentBy(3));
+				} else {
+					await claude.answer("", [{ id: "toolu_2", name: "send_message" }]);
+					claude.result(spentBy(4));
+				}
+			},
+		});
+		expect(ran.error).toBeUndefined();
+		expect(ran.boxes.map((box) => box.heard)).toEqual([["Hello"], [CLAUDE_KEY_GO_ON, "Say it to the member."]]);
+		expect(ran.boxes[1]?.options).toMatchObject({
+			apiKey: KEY,
+			resumeSessionId: "11111111-1111-4111-8111-111111111111",
+		});
+		expect(ran.boxes[1]?.options.keyMeter?.maxBudgetUsd).toBe(50);
+		expect(ran.boxes[0]?.closed).toBe(true);
+		expect(read).toHaveBeenCalledTimes(1);
+		const spent = new Map(ran.reports.map((report) => [report.processId, report.costMicrousd]));
+		expect([...spent.values()][0]).toBe(2_000_000);
+		expect(spent.size).toBe(2);
+		expect(ran.limits).toEqual([]);
+		expect(await ran.left()).toEqual({ run: [], beside: ["run"] });
+	});
+
+	it("pauses at its budget when the database says the limit is reached", async () => {
+		const ran = await keyed({
+			remaining: 2_000_000,
+			answer: () => CAP,
+			script: async (claude) => {
+				await claude.init();
+				claude.result({ ...overBudget, total_cost_usd: 2 });
+			},
+		});
+		expect(ran.boxes).toHaveLength(1);
+		expect(ran.signal).toBe("usage_limit");
+		expect(ran.limits).toEqual([UNTIL]);
+	});
+
+	it("ends without the limit's words when a budget ended a turn that spent nothing", async () => {
+		const ran = await keyed({
+			remaining: 2_000_000,
+			script: async (claude) => {
+				await claude.init();
+				claude.result(overBudget);
+			},
+		});
+		expect(ran.boxes).toHaveLength(1);
+		expect(ran.signal).toBeNull();
+		expect(String(ran.error)).not.toContain("limit");
+	});
+
 	it("stops before the next answer after two reports nobody answered", async () => {
 		const ran = await keyed({
 			answer: () => ({}),
@@ -769,8 +874,7 @@ describe("a turn paid by an API key", () => {
 		["a short wait", { api_error_status: 429 }, "rate_limited", null],
 		["an outage", { api_error_status: 529 }, "provider_outage", null],
 		["no access", { api_error_status: 403 }, null, null],
-		["the budget", { subtype: "error_max_budget_usd", errors: ["Reached maximum budget"] }, "usage_limit", null],
-	])("says %s to the database and to the run", async (_what, result, signal, problem) => {
+	])("says %s to the database and to the run", async (what, result, signal, problem) => {
 		const ran = await keyed({
 			answer: (report) =>
 				report.problem
@@ -786,6 +890,9 @@ describe("a turn paid by an API key", () => {
 			problem ? [problem] : [],
 		);
 		expect(ran.limits).toEqual(signal === "usage_limit" && problem ? [UNTIL] : []);
+		expect(nativeProviderFailureCode(ran.error)).toBe(
+			what === "no access" ? "CLAUDE_KEY_NO_ACCESS" : "NATIVE_CLAUDE_ENGINE:PROVIDER_FAILED",
+		);
 	});
 
 	it("closes the box once the key is removed, and lets it finish when the key was replaced", async () => {
@@ -798,6 +905,19 @@ describe("a turn paid by an API key", () => {
 		});
 		expect(removed.claude.closed).toBe(true);
 		expect(String(removed.error)).toContain("removed their Claude API key");
+		const closed = await keyed({
+			options: { refreshMs: 5 },
+			poll: () => ({ refused: "NOT_OPEN" }),
+			script: async (claude) => {
+				await claude.init();
+			},
+		});
+		expect(closed.claude.closed).toBe(true);
+		expect(String(closed.error)).toContain("Claude API keys cannot be used here right now");
+		expect(nativeRuntimeFailureMetadata(closed.error)).toMatchObject({
+			category: "authority_unavailable",
+			usageSignal: null,
+		});
 		const replaced = await keyed({
 			options: { refreshMs: 5 },
 			poll: () => ({ claudeLoginId: randomUUID(), version: 2, apiKey: `${KEY}new`, remainingMicrousd: null }),

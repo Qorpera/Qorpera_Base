@@ -11,7 +11,7 @@ import {
 	claudeBoxInvocation,
 	claudeBoxSocketPaths,
 } from "@qorpera/runtime/cloud-claude-box";
-import type { ClaudeKeyReport } from "@qorpera/runtime/cloud-claude-key-use";
+import { CLAUDE_KEY_GO_ON, type ClaudeKeyReport } from "@qorpera/runtime/cloud-claude-key-use";
 import {
 	CLAUDE_WORKER_CATALOG,
 	CLAUDE_WORKER_SYSTEM_NOTE,
@@ -19,6 +19,7 @@ import {
 	type ClaudeWorkerLogins,
 	type ClaudeWorkerOpenedLogin,
 	ClaudeWorkerStream,
+	claudeKeyPauses,
 	claudeWorkerBlocked,
 	claudeWorkerBrief,
 	claudeWorkerPrompt,
@@ -36,6 +37,7 @@ import {
 	NATIVE_CLAUDE_CODE_EGRESS_HOSTS,
 	NATIVE_SOCKET_PATH_BYTES,
 } from "@qorpera/runtime/cloud-native-egress";
+import type { NativeRuntimeUsageSignal } from "@qorpera/runtime/cloud-native-failure";
 import { nativeRunRootPrefix } from "@qorpera/runtime/cloud-native-provider-host";
 import { CloudSecretBrokerBusyError } from "@qorpera/runtime/cloud-vault-database-failure";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -172,6 +174,7 @@ describe("what Claude Code is told", () => {
 			shellSocket: "/sock",
 			owner: { uid: 1000, gid: 1000 },
 			login: { folder: "/login" },
+			nodeFolder: "/opt/qorpera/f00d",
 			systemNote: true,
 		});
 		const bound = invocation.args.indexOf("/scratch/system-note.md");
@@ -240,6 +243,7 @@ describe("the stream", () => {
 			model: "claude-sonnet-5-5",
 			tools: [...CLAUDE_BOX_TOOLS],
 			credentialSource: "none",
+			serversConnected: true,
 		});
 		expect(stream.toolsAsAllowed()).toBe(true);
 		expect(stream.steps.map((step) => step.what)).toEqual([
@@ -383,7 +387,7 @@ function vault(options: { refused?: "SIGNED_OUT" | "NOT_OPEN" } = {}) {
 
 /** A stand-in box: it writes `lines` with a pause between them, runs `during` on its login folder, and ends; or it
  * waits for its signal. It records what it saw in its login folder at the start. */
-function standInBox(lines: string[], during?: (folder: string) => Promise<void>, wait = false) {
+function standInBox(lines: string[], during?: (folder: string) => Promise<void>, wait = false, later: string[][] = []) {
 	const seen: {
 		folder?: string;
 		files?: Record<string, string>;
@@ -416,7 +420,7 @@ function standInBox(lines: string[], during?: (folder: string) => Promise<void>,
 			});
 			options.signal.addEventListener("abort", () => void close(), { once: true });
 			async function* stream(): AsyncGenerator<string> {
-				for (const line of lines) {
+				for (const line of launch.mock.calls.length > 1 ? (later[launch.mock.calls.length - 2] ?? []) : lines) {
 					if (closed) return;
 					await new Promise((resolve) => setTimeout(resolve, 5));
 					yield line;
@@ -1469,11 +1473,12 @@ describe("a worker on an API key", () => {
 		lines: string[];
 		remaining?: number;
 		answer?: (report: ClaudeKeyReport, n: number) => unknown;
-		removed?: boolean;
+		removed?: "SIGNED_OUT" | "NOT_OPEN";
+		later?: string[][];
 		wait?: boolean;
 		keyPaysRun?: boolean;
 	}) {
-		const box = standInBox(input.lines, undefined, input.wait);
+		const box = standInBox(input.lines, undefined, input.wait, input.later);
 		const reports: ClaudeKeyReport[] = [];
 		const runRoot = await root();
 		const outcome = await runClaudeWorker({
@@ -1482,7 +1487,7 @@ describe("a worker on an API key", () => {
 			logins: {
 				open: async (_signal, known) => {
 					if (known !== undefined)
-						return input.removed ? { refused: "SIGNED_OUT" } : { current: true, version: 1 };
+						return input.removed ? { refused: input.removed } : { current: true, version: 1 };
 					return {
 						claudeLoginId: "22222222-2222-4222-8222-222222222222",
 						version: 1,
@@ -1567,8 +1572,11 @@ describe("a worker on an API key", () => {
 		const door = await keyed({ lines: [], remaining: 0, answer: () => HELD });
 		expect(door.box.launch).not.toHaveBeenCalled();
 		expect(door.outcome.key).toMatchObject({ reason: "cap", holdUntil: UNTIL });
-		const removed = await keyed({ lines: [started()], removed: true, wait: true });
+		const removed = await keyed({ lines: [started()], removed: "SIGNED_OUT", wait: true });
 		expect(removed.outcome.key).toMatchObject({ reason: "removed", signal: "sign_in_refused" });
+		const closed = await keyed({ lines: [started()], removed: "NOT_OPEN", wait: true });
+		expect(closed.outcome.key).toMatchObject({ reason: "not_open", signal: null, held: false });
+		expect(closed.outcome.summary).toBe("Claude API keys cannot be used here right now.");
 	});
 
 	it("tells the trouble a key met, without the key or Claude Code's raw words", async () => {
@@ -1581,6 +1589,85 @@ describe("a worker on an API key", () => {
 		const busy = { lines: [started(), refused({ api_error_status: 429 })] };
 		expect((await keyed(busy)).reports[0]?.problem).toEqual({ kind: "busy", until: null });
 		expect((await keyed({ ...busy, keyPaysRun: true })).reports).toEqual([]);
+	});
+
+	it("keeps a failed subagent's own notice out of the reports, and books what follows", async () => {
+		const ran = await keyed({
+			lines: [
+				started(),
+				JSON.stringify({
+					type: "assistant",
+					parent_tool_use_id: "t1",
+					error: "billing_error",
+					message: {
+						id: "notice",
+						model: "<synthetic>",
+						usage: { input_tokens: 0, output_tokens: 0 },
+						content: [{ type: "text", text: "Credit balance is too low" }],
+					},
+				}),
+				...response("a"),
+				refused({ api_error_status: 400, result: "strange" }),
+			],
+			answer: (report) => (report.models.some(({ model }) => /[<>]/.test(model)) ? {} : GO_ON),
+		});
+		expect(ran.reports.flatMap((report) => report.models.map(({ model }) => model))).not.toContain("<synthetic>");
+		expect(ran.reports.at(-1)?.models).toMatchObject([{ model: "claude-opus-5-5", input: 10, output: 5 }]);
+		expect(ran.reports.map((report) => report.problem)).toEqual([null]);
+		expect(ran.outcome.summary).toContain("strange");
+	});
+
+	it("goes on with what is left when only its start budget is spent, and stops when the key is capped", async () => {
+		const overBudget = [started(), ...response("a"), refused({ subtype: "error_max_budget_usd", total_cost_usd: 2 })];
+		const done = JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "Done." });
+		const raised = await keyed({
+			lines: overBudget,
+			later: [[started(), ...response("b"), done]],
+			remaining: 2_000_000,
+			answer: () => ({ ...GO_ON, remainingMicrousd: 50_000_000 }),
+		});
+		expect(raised.outcome).toMatchObject({ outcome: "succeeded", summary: "Done." });
+		expect(raised.box.launch.mock.calls.map(([options]) => options)).toMatchObject([
+			{ prompt: expect.not.stringContaining("cut off") },
+			{ prompt: CLAUDE_KEY_GO_ON, resumeSessionId: "s-1" },
+		]);
+		expect(new Set(raised.reports.map((report) => report.processId)).size).toBe(2);
+		expect(raised.left).toEqual([]);
+
+		const capped = await keyed({ lines: overBudget, remaining: 2_000_000, answer: () => HELD });
+		expect(capped.box.launch).toHaveBeenCalledTimes(1);
+		expect(capped.outcome.key).toMatchObject({ reason: "cap", signal: "usage_limit", holdUntil: UNTIL });
+	});
+
+	it("pauses the run a key pays for only when it can wait, and else keeps the report", () => {
+		const ended = (signal: NativeRuntimeUsageSignal | null, steps: number) =>
+			claudeKeyPauses({ steps, key: { reason: "cap", words: "", signal, holdUntil: null, held: true } });
+		expect([ended("usage_limit", 0), ended("usage_limit", 3)]).toEqual(["usage_limit", "usage_limit"]);
+		expect([ended("rate_limited", 0), ended("rate_limited", 3)]).toEqual(["rate_limited", null]);
+		expect([ended("sign_in_refused", 0), ended("sign_in_refused", 3)]).toEqual(["sign_in_refused", null]);
+		expect([ended("provider_outage", 0), ended("provider_outage", 3)]).toEqual([null, null]);
+		expect(claudeKeyPauses({ steps: 0 })).toBeNull();
+	});
+
+	it("blames the organisation for a missing tool only when every server connected", () => {
+		const begun = (status: string) => {
+			const stream = new ClaudeWorkerStream();
+			stream.push(
+				JSON.stringify({
+					type: "system",
+					subtype: "init",
+					session_id: "s",
+					model: "m",
+					apiKeySource: "none",
+					tools: CLAUDE_BOX_TOOLS,
+					mcp_servers: [{ name: "qorpera", status }],
+				}),
+			);
+			return stream.startedAs("plan", ["mcp__qorpera__coding_finish"]);
+		};
+		expect(begun("connected")).toBe("organisation");
+		expect(begun("failed")).toBe("wrong");
+		expect(begun("pending")).toBe("wrong");
 	});
 
 	it("counts a subagent's answers from their text until the end says better", async () => {

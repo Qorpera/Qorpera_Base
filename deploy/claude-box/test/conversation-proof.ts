@@ -22,7 +22,7 @@ const B = "/var/lib/conv-proof";
 const configuration = {
 	binary: `${P}/claude`,
 	entryPoint: `${P}/src/cloud-native-isolation-child.ts`,
-	shellClient: `${P}/src/cloud-claude-home-shell-client.ts`,
+	shellClient: `${P}/src/client.mjs`,
 	stage: "/nonexistent",
 	namespaceHelper: "/nonexistent",
 	sshfs: "/nonexistent",

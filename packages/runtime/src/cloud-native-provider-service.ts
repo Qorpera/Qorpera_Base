@@ -31,7 +31,7 @@ import {
 } from "./cloud-control-errors.ts";
 import { geminiProviderDiagnostic, geminiProviderFailureCode } from "./cloud-gemini-tool-session.ts";
 import { bearerTokenMatches, readBoundedJsonBody } from "./cloud-http-server-kit.ts";
-import { nativeRuntimeFailureMetadata } from "./cloud-native-failure.ts";
+import { nativeRuntimeFailureCode, nativeRuntimeFailureMetadata } from "./cloud-native-failure.ts";
 import {
 	isNativeHostPublishableKey,
 	NativeHostCredentialError,
@@ -162,6 +162,8 @@ export function nativeProviderFailureCode(error: unknown): string {
 		if (current instanceof CloudAgentNoFinalSend) return CLOUD_AGENT_NO_FINAL_SEND_CODE;
 		current = current.cause;
 	}
+	const namedCode = nativeRuntimeFailureCode(error);
+	if (namedCode) return namedCode;
 	const geminiCode = geminiProviderFailureCode(error);
 	if (geminiCode) return coded(geminiCode);
 	const failure = nativeRuntimeFailureMetadata(error);

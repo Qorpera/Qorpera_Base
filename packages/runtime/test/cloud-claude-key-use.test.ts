@@ -257,6 +257,59 @@ describe("the meter of a key", () => {
 		expect((await meter(() => "", 0).made.atTheDoor("turn"))?.reason).toBe("cap");
 	});
 
+	it("takes the start budget for the limit only when the database says so", async () => {
+		const room = meter(() => ({ ...GO_ON, remainingMicrousd: 50_000_000 }), 2_000_000);
+		const use = room.made.process("work");
+		use.began("a", "claude-opus-5-5", { input_tokens: 5 });
+		await use.finish();
+		expect(await use.goesOnAfterBudget()).toBe(true);
+		expect(claudeKeyEnd(room.made, { kind: "budget" })).toBeNull();
+		expect(room.made.maxBudgetUsd).toBe(50);
+
+		const capped = meter(() => CAP, 2_000_000);
+		const last = capped.made.process("work");
+		last.began("a", "claude-opus-5-5", { input_tokens: 5 });
+		expect(await last.goesOnAfterBudget()).toBe(false);
+		expect(claudeKeyEnd(capped.made, { kind: "budget" })).toMatchObject({ reason: "cap", holdUntil: UNTIL });
+
+		const silent = meter(() => "", 2_000_000);
+		const alone = silent.made.process("work");
+		alone.began("a", "claude-opus-5-5", { input_tokens: 5 });
+		expect(await alone.goesOnAfterBudget()).toBe(false);
+		expect(claudeKeyEnd(silent.made, { kind: "budget" })?.reason).toBe("unanswered");
+
+		const idle = meter(() => GO_ON, 2_000_000);
+		expect(await idle.made.process("work").goesOnAfterBudget()).toBe(false);
+		expect(idle.made.stop).toBeNull();
+	});
+
+	it("reports no model name the database refuses, from an answer or from the end", async () => {
+		const { made, reports } = meter();
+		const use = made.process("work");
+		use.began("a", "<synthetic>", {});
+		use.began("b", "claude-opus-5-5", { input_tokens: 5 });
+		use.settle({
+			total_cost_usd: 1,
+			modelUsage: { "<synthetic>": { inputTokens: 0 }, "claude-opus-5-5": { inputTokens: 5 } },
+		});
+		await use.finish();
+		expect(reports).toMatchObject([{ costMicrousd: 1_000_000, models: [{ model: "claude-opus-5-5" }] }]);
+	});
+
+	it("adds up a resumed process's own answers over more than one end", async () => {
+		const { made, reports } = meter();
+		const use = made.process("turn");
+		const ended = (total: number) => ({
+			total_cost_usd: total,
+			modelUsage: { "claude-opus-5-5": { inputTokens: total * 100, outputTokens: total * 10 } },
+			model_usage_since_last_result: { "claude-opus-5-5": { inputTokens: 100, outputTokens: 10, costUSD: 1 } },
+		});
+		use.settle(ended(3), true);
+		use.settle(ended(4), true);
+		await use.finish();
+		expect(reports.at(-1)).toMatchObject({ costMicrousd: 2_000_000, models: [{ input: 200, output: 20 }] });
+	});
+
 	it("names the trouble once, and only a helper's worn-out short waits as busy", async () => {
 		const { made, reports } = meter();
 		const use = made.process("work");

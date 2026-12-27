@@ -3,11 +3,12 @@ import { randomBytes } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { extname, isAbsolute, join } from "node:path";
 import type { Readable, Writable } from "node:stream";
+import { CLAUDE_BOX_SETPRIV } from "@qorpera/contracts";
 import type { CloudActionReviewer } from "./cloud-action-review.ts";
 import {
 	CLAUDE_BOX_CONFIGURATION,
 	CLAUDE_BOX_PATHS,
-	CLAUDE_BOX_SETPRIV,
+	CLAUDE_BOX_RESUME_SESSION_ID,
 	CLAUDE_WARM_REVIEWER_CONCURRENCY,
 	type ClaudeBoxConfiguration,
 	type ClaudeBoxSpending,
@@ -65,7 +66,10 @@ export function claudeConversationArguments(options: {
 	readonly model: CloudRuntimeClaudeModel;
 	readonly effort: CloudRuntimeClaudeEffort;
 	readonly spending?: ClaudeBoxSpending;
+	readonly resumeSessionId?: string;
 }): string[] {
+	if (options.resumeSessionId !== undefined && !CLAUDE_BOX_RESUME_SESSION_ID.test(options.resumeSessionId))
+		throw new Error("Invalid Claude session");
 	if (!Object.hasOwn(CLOUD_RUNTIME_CLAUDE_MODELS, options.model)) throw new Error("Invalid Claude model");
 	if (!CLOUD_RUNTIME_CLAUDE_EFFORTS.includes(options.effort)) throw new Error("Invalid Claude effort");
 	return [
@@ -95,6 +99,7 @@ export function claudeConversationArguments(options: {
 		options.effort,
 		"--max-turns",
 		String(CLAUDE_CONVERSATION_MAX_TURNS),
+		...(options.resumeSessionId ? ["--resume", options.resumeSessionId] : []),
 		...claudeBudgetArguments(options.spending?.maxBudgetUsd),
 	];
 }
@@ -152,6 +157,7 @@ export function claudeConversationInvocation(options: {
 	readonly loginFolder: string;
 	readonly keyOnDescriptor?: boolean;
 	readonly spending?: ClaudeBoxSpending;
+	readonly resumeSessionId?: string;
 	readonly model: CloudRuntimeClaudeModel;
 	readonly effort: CloudRuntimeClaudeEffort;
 	readonly extraCa?: string;
@@ -211,6 +217,7 @@ export interface ClaudeConversationBoxOptions {
 	readonly loginFolder: string;
 	readonly apiKey?: string;
 	readonly keyMeter?: ClaudeKeyMeter;
+	readonly resumeSessionId?: string;
 	readonly mcpSocketPath: string;
 	readonly system: string;
 	readonly model: CloudRuntimeClaudeModel;
@@ -336,6 +343,7 @@ export async function startClaudeConversationBox(
 				loginFolder,
 				keyOnDescriptor: secret !== undefined,
 				...(options.keyMeter ? { spending: claudeKeySpending(options.keyMeter) } : {}),
+				...(options.resumeSessionId ? { resumeSessionId: options.resumeSessionId } : {}),
 				model: options.model,
 				effort: options.effort,
 				...(options.proof?.extraCa ? { extraCa: options.proof.extraCa } : {}),

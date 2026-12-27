@@ -62,7 +62,7 @@ function probe(): void {
 		});
 	const names = Object.keys(process.env).filter((name) => /ANTHROPIC|KEY|TOKEN|DESCRIPTOR/.test(name));
 	probeFs.writeFileSync(
-		`/slot/home/probe-${process.argv[2] === "--mcp" ? "mcp" : "shell"}-${process.pid}.json`,
+		`/slot/home/probe-${String(process.argv[2]).split("/").at(-1)}-${process.pid}.json`,
 		JSON.stringify({
 			names,
 			ownEnvironment: JSON.stringify(process.env).includes(PROBE_MARK),
@@ -73,4 +73,4 @@ function probe(): void {
 		}),
 	);
 }
-if (process.argv[2] !== "--rg") setTimeout(() => probeTry(probe), 400);
+setTimeout(() => probeTry(probe), 400);

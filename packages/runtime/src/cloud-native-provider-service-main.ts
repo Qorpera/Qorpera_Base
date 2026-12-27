@@ -5,6 +5,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { readBoundedCloudResponse, withCloudDeadline } from "@qorpera/cloud-client/cloud-request";
 import { RealtimeClient } from "@supabase/realtime-js";
+import { claudeBoxProblemHere } from "./cloud-claude-box.ts";
 import { claudeKeyWorkWaits } from "./cloud-claude-key-use.ts";
 import type { CloudChatGptPlanAuth } from "./cloud-codex-tool-session.ts";
 import { createHttpCloudCodingCommandGateway, parseCloudCodingCommandUrl } from "./cloud-coding-command-http.ts";
@@ -411,6 +412,9 @@ export async function runNativeProviderHostServiceMain(environment: NodeJS.Proce
 			? new HttpCloudCodingControl({ supabaseUrl: baseUrl, serviceRoleKey: publishableKey, fetch: dispatch.fetch })
 			: undefined;
 		const commandPages = new CloudCommandPages();
+		const claudeProblem = secretBrokerOrigin ? await claudeBoxProblemHere() : null;
+		if (claudeProblem) console.error(`This host offers no Claude runs: ${claudeProblem}`);
+		const claudeRuns = claudeProblem === null;
 		const coding =
 			codingConfiguration && codingToken && codingControl
 				? new CloudNativeCodingRuntime({
@@ -437,7 +441,7 @@ export async function runNativeProviderHostServiceMain(environment: NodeJS.Proce
 						binarySha256: runtimeConfiguration.binarySha256,
 						isolation: runtimeConfiguration.isolation,
 						chatGptPlanAuth: runtimeConfiguration.chatGptPlanAuth,
-						...(secretBrokerOrigin && secretBrokerToken
+						...(claudeRuns && secretBrokerOrigin && secretBrokerToken
 							? {
 									claude: {
 										channel: (binding: CloudNativeToolBinding) =>
@@ -530,7 +534,7 @@ export async function runNativeProviderHostServiceMain(environment: NodeJS.Proce
 							}),
 					}
 				: {}),
-			...(codingConfiguration && codingToken && secretBrokerOrigin && secretBrokerToken
+			...(claudeRuns && codingConfiguration && codingToken && secretBrokerOrigin && secretBrokerToken
 				? {
 						claudeWorker: {
 							logins: {

@@ -44,6 +44,7 @@ import {
 	CLAUDE_WORKER_SYSTEM_NOTE,
 	type ClaudeWorkerOutcome,
 	type ClaudeWorkerTelemetry,
+	claudeKeyPauses,
 	claudeWorkerBlocked,
 	claudeWorkerBrief,
 	claudeWorkerLogins,
@@ -3461,7 +3462,6 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 				await this.#bindExecutionContext(binding, admission, contextSha256, contextBytes, runSignal);
 				input.composition.finish("succeeded", { outputBytes: contextBytes });
 				const home = await input.home;
-				const sessionId = randomUUID();
 				const reviewer = new CloudActionReviewChannel();
 				const notebooks = new CloudFolderNotebooks({
 					folder,
@@ -3585,7 +3585,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 								...(host.configuration ? { configuration: host.configuration } : {}),
 								...(host.proof ? { proof: host.proof } : {}),
 								channel: channelOf(binding) as CloudClaudeHomeChannel,
-								sessionId,
+								sessionId: randomUUID(),
 								machineId: home.machineId,
 								review: {
 									gate: cloudHomeActionReview(review),
@@ -3668,14 +3668,14 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 					stepHighlights: workerTelemetry?.stepHighlights ?? [],
 				});
 				runSignal.throwIfAborted();
-				if (outcome.key?.signal && binding.nativeHarness === "claude-code") {
-					if (outcome.key.signal === "usage_limit" && outcome.key.holdUntil)
-						input.onClaudeLimit(outcome.key.holdUntil);
+				const keySignal = binding.nativeHarness === "claude-code" ? claudeKeyPauses(outcome) : null;
+				if (outcome.key && keySignal) {
+					if (keySignal === "usage_limit" && outcome.key.holdUntil) input.onClaudeLimit(outcome.key.holdUntil);
 					throw tagNativeRuntimeFailure(
 						new Error(outcome.key.words),
 						"claude-worker",
 						"provider_failed",
-						outcome.key.signal,
+						keySignal,
 					);
 				}
 				if (

@@ -1,4 +1,5 @@
 export * from "./abort-scope.ts";
+export * from "./claude-box-host.ts";
 export * from "./cloud-code-checks.ts";
 export * from "./cloud-coding.ts";
 export * from "./cloud-coding-command.ts";
