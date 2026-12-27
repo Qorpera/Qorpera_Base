@@ -2429,6 +2429,9 @@ no work to another model, and ends the run with `CLAUDE_MODEL_NOT_ALLOWED`
 (coding: `CODING_CLAUDE_MODEL_NOT_ALLOWED`), which tells the member to ask their
 Claude organisation's admin. A new key refused for it is not saved
 (`model_not_allowed`).
+A routine whose runs keep being refused for it
+pauses as one ChatGPT refuses does (`provider_refused`), and its `refusal` says
+why.
 
 2026-11-16 amendment: Extra high on GPT (founder, 16 November, asked "Extra
 high only for GPT, or Extra high and Max?": "Extra high only"). A conversation

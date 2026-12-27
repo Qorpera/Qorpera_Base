@@ -255,6 +255,7 @@ function shown(routine: CloudCompanyFolderRoutine) {
 		path: routine.path,
 		status: routine.status,
 		...(routine.pauseReason ? { pauseReason: routine.pauseReason } : {}),
+		...(routine.refusal ? { refusal: routine.refusal } : {}),
 		...(routine.claude ? { claude: routine.claude } : {}),
 		nextRunAt: routine.nextRunAt,
 		runsUsed: routine.occurrences,
@@ -283,6 +284,22 @@ function waitingOnClaude({ own, state }: CloudCompanyFolderRoutineClaude, paused
 	return state === "used_up" ? `It waits until the limit of ${login} resets, and then goes on by itself.` : null;
 }
 
+function refusedRuns(refusal: string | undefined): string {
+	switch (refusal) {
+		case undefined:
+		case "chatgpt":
+			return "It is paused because ChatGPT refused its last runs, so the subscription behind its login may have ended: tell the member, and resume it once the login works again.";
+		case "model_not_allowed":
+			return "It is paused because the Claude organisation of the account that pays does not allow its model: tell the member to ask the organisation's admin, and resume it once the model is allowed. Signing in again does not help.";
+		case "key_no_access":
+			return "It is paused because the Claude API key that pays can't use its model: tell the member to check at Anthropic what the key may use, and resume it once the key can use it.";
+		case "organisation_settings":
+			return "It is paused because the settings of the Claude organisation of the account that pays do not allow Claude to work here: tell the member to ask the organisation's admin, and resume it once they allow it.";
+		default:
+			return "It is paused because the account that pays refused its last runs: tell the member to check that account in Settings, and resume it once it works again.";
+	}
+}
+
 function waiting(routine: CloudCompanyFolderRoutine): string | null {
 	const loginPause = routine.pauseReason === "needs_model_account" || routine.pauseReason === "authorization_failed";
 	if (routine.claude && (routine.status === "active" || (routine.status === "paused" && loginPause)))
@@ -293,7 +310,7 @@ function waiting(routine: CloudCompanyFolderRoutine): string | null {
 	if (routine.pauseReason === "authorization_failed")
 		return "It is paused because its model account stopped working: tell the member, and resume it once the account works again.";
 	if (routine.pauseReason === "provider_refused")
-		return "It is paused because ChatGPT refused its last runs, so the subscription behind its login may have ended: tell the member, and resume it once the login works again. A member with another login can also choose that one for it in your Routines.";
+		return `${refusedRuns(routine.refusal)} A member with another login can also choose that one for it in your Routines.`;
 	if (routine.pauseReason === "member") return "A member stopped it: resume it only if they want it back.";
 	if (routine.pauseReason === "agent_archived")
 		return "It was paused when its agent was archived: once the agent is active again, resume it if it should still run.";

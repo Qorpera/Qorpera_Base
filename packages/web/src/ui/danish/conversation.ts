@@ -551,8 +551,18 @@ export const CONVERSATION: Record<string, string> = {
 		"Dit login {account} har nået sin forbrugsgrænse, og det arbejde, det betalte for, er stoppet. Det fortsætter ikke af sig selv.",
 	"Your login reached its usage limit, and the work it paid for stopped. It does not go on by itself.":
 		"Dit login har nået sin forbrugsgrænse, og det arbejde, det betalte for, er stoppet. Det fortsætter ikke af sig selv.",
-	"{title} is paused because ChatGPT refused its last runs. Your ChatGPT subscription may have ended. Check the login in Settings → AI subscriptions, then turn it on again. If you have another login, you can choose it in the agent's Routines instead.":
-		"{title} er sat på pause, fordi ChatGPT afviste de seneste kørsler. Dit ChatGPT-abonnement kan være udløbet. Tjek loginnet under Indstillinger → AI-abonnementer, og slå rutinen til igen. Har du et andet login, kan du i stedet vælge det under agentens rutiner.",
+	"If you have another login, you can choose it in the agent's Routines instead.":
+		"Har du et andet login, kan du i stedet vælge det under agentens rutiner.",
+	"{title} is paused because your Claude organisation does not allow its model. Ask the organisation's admin to allow it, then turn the routine on again.":
+		"{title} er sat på pause, fordi din Claude-organisation ikke tillader modellen. Bed organisationens administrator om at tillade den, og slå så rutinen til igen.",
+	"{title} is paused because your Claude API key can't use its model. Check at Anthropic what the key may use, then turn the routine on again.":
+		"{title} er sat på pause, fordi din Claude API-nøgle ikke kan bruge modellen. Tjek hos Anthropic, hvad nøglen må bruge, og slå så rutinen til igen.",
+	"{title} is paused because your Claude organisation's settings do not allow Claude to work here. Ask the organisation's admin, then turn the routine on again.":
+		"{title} er sat på pause, fordi indstillingerne i din Claude-organisation ikke tillader, at Claude arbejder her. Spørg organisationens administrator, og slå så rutinen til igen.",
+	"{title} is paused because the account that pays refused its last runs. Check it in Settings → AI subscriptions, then turn the routine on again.":
+		"{title} er sat på pause, fordi den konto, der betaler, afviste de seneste kørsler. Tjek den under Indstillinger → AI-abonnementer, og slå så rutinen til igen.",
+	"{title} is paused because ChatGPT refused its last runs. Your ChatGPT subscription may have ended. Check the login in Settings → AI subscriptions, then turn it on again.":
+		"{title} er sat på pause, fordi ChatGPT afviste de seneste kørsler. Dit ChatGPT-abonnement kan være udløbet. Tjek loginnet under Indstillinger → AI-abonnementer, og slå rutinen til igen.",
 	"Use {account}": "Brug {account}",
 	"Use {account} for all {count} chats waiting on this login":
 		"Brug {account} til alle {count} chats, der venter på dette login",

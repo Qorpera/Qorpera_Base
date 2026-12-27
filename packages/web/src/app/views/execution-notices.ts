@@ -185,13 +185,42 @@ function sentence(
 		case "qorpera.member-notification.machine-capacity/v1":
 			return undefined;
 		case "routine-needs-model-account":
-			return subject.refused
-				? t(
-						"{title} is paused because ChatGPT refused its last runs. Your ChatGPT subscription may have ended. Check the login in Settings → AI subscriptions, then turn it on again. If you have another login, you can choose it in the agent's Routines instead.",
-						{ title: subject.title },
-					)
-				: undefined;
+			return subject.refused ? refusedRoutine(subject.title, subject.refusal) : undefined;
 	}
+}
+
+function refusedRoutine(title: string, refusal: string | undefined): string {
+	const why = (): string => {
+		switch (refusal) {
+			case undefined:
+			case "chatgpt":
+				return t(
+					"{title} is paused because ChatGPT refused its last runs. Your ChatGPT subscription may have ended. Check the login in Settings → AI subscriptions, then turn it on again.",
+					{ title },
+				);
+			case "model_not_allowed":
+				return t(
+					"{title} is paused because your Claude organisation does not allow its model. Ask the organisation's admin to allow it, then turn the routine on again.",
+					{ title },
+				);
+			case "key_no_access":
+				return t(
+					"{title} is paused because your Claude API key can't use its model. Check at Anthropic what the key may use, then turn the routine on again.",
+					{ title },
+				);
+			case "organisation_settings":
+				return t(
+					"{title} is paused because your Claude organisation's settings do not allow Claude to work here. Ask the organisation's admin, then turn the routine on again.",
+					{ title },
+				);
+			default:
+				return t(
+					"{title} is paused because the account that pays refused its last runs. Check it in Settings → AI subscriptions, then turn the routine on again.",
+					{ title },
+				);
+		}
+	};
+	return `${why()} ${t("If you have another login, you can choose it in the agent's Routines instead.")}`;
 }
 
 function told(items: readonly MemberNotification[]): MemberNotification[] {

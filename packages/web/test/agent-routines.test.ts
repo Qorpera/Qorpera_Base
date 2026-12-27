@@ -689,6 +689,16 @@ describe("agent routines section", () => {
 					runs_for_user_id: "someone",
 				},
 				{ ...row, routine_id: "10000000-0000-4000-8000-000000000024" },
+				...[
+					["30", "model_not_allowed"],
+					["31", null],
+					["32", "Not a name!"],
+				].map(([n, refusal]) => ({
+					...row,
+					routine_id: `10000000-0000-4000-8000-0000000000${n}`,
+					pause_reason: "provider_refused",
+					refusal,
+				})),
 			];
 		});
 		const signal = new AbortController().signal;
@@ -712,12 +722,17 @@ describe("agent routines section", () => {
 			).toBeUndefined();
 		expect(
 			listed
-				.filter((item) => !/-0000000000(2[5-9])$/.test(item.routineId))
+				.filter((item) => !/-0000000000(2[5-9]|3[0-2])$/.test(item.routineId))
 				.map((item) => [item.routineId, item.pauseReason, item.runsForUserId]),
 		).toEqual([
 			[row.routine_id, "needs_model_account", member],
 			["10000000-0000-4000-8000-000000000023", undefined, undefined],
 			["10000000-0000-4000-8000-000000000024", undefined, undefined],
+		]);
+		expect(listed.slice(-3).map((item) => [item.pauseReason, item.refusal])).toEqual([
+			["provider_refused", "model_not_allowed"],
+			["provider_refused", undefined],
+			["provider_refused", undefined],
 		]);
 	});
 	it("reads an ended routine and shows it as ended, next to the others", async () => {
@@ -4284,6 +4299,48 @@ describe("a routine on a Claude login", () => {
 		const back = page([on({}, { status: "paused", pauseReason: "needs_model_account" })]);
 		await listed(back.view);
 		expect(line(rowsOf(back.view.el)[0]!)).toMatch(/ · Paused$/);
+	});
+
+	it("says why Claude refused its runs, and lets its owner turn it on again or move it", async () => {
+		const reasons = [
+			["model_not_allowed", "Paused: the Claude organisation does not allow its model"],
+			["key_no_access", "Paused: the Claude API key can't use its model"],
+			["organisation_settings", "Paused: the Claude organisation's settings do not allow it"],
+			["something_new", "Paused: the account that pays refused its last runs"],
+			[undefined, "Paused: ChatGPT refused its last runs"],
+		] as const;
+		const stopped = (refusal?: string) =>
+			on({}, { status: "paused", pauseReason: "provider_refused", ...(refusal ? { refusal } : {}) });
+		for (const [refusal, words] of reasons) {
+			const f = page([stopped(refusal)]);
+			await listed(f.view);
+			expect(line(rowsOf(f.view.el)[0]!)?.split(" · ").at(-1)).toBe(words);
+			f.stop.abort();
+			document.body.replaceChildren();
+		}
+		const said = page([stopped()]);
+		said.routines.payer.mockResolvedValue(
+			parseRoutinePayer(payerRow({ pauseReason: "provider_refused", refusal: "model_not_allowed" }), ROUTINE_ID),
+		);
+		said.view.refresh();
+		await vi.waitFor(() => expect(line(rowsOf(said.view.el)[0]!)).toContain("does not allow its model"));
+		said.stop.abort();
+		document.body.replaceChildren();
+
+		const item = stopped("model_not_allowed");
+		const f = page([item]);
+		await listed(f.view);
+		editButton(f.view.el).click();
+		click(f.view.el, "Use another login");
+		await vi.waitFor(() => expect(f.view.el.querySelector(".routine-login select")).not.toBeNull());
+		expect([...field<HTMLSelectElement>(f.view.el, "Login").options].map((option) => option.value)).toEqual([
+			away.connectionId,
+		]);
+		click(f.view.el, "Cancel");
+		f.view.el.querySelector<HTMLElement>(".routine-switch")!.click();
+		await vi.waitFor(() =>
+			expect(f.routines.setEnabled).toHaveBeenCalledWith(item, "claude", true, expect.any(String)),
+		);
 	});
 
 	it("resumes on the member's own Claude login, and says when it can't pay", async () => {

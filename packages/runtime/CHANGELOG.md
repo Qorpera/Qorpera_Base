@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- For a routine paused as `provider_refused`, `manage_routine` shows the agent why the account that pays refused it and, after a change, says what to tell the member (`cloud-folder-client-indexes.ts`, `cloud-folder-routines.ts`, field `refusal`).
 - Agents are told that Opus 5.6 replaces Opus 5.5, and what to say when a member's Claude organisation does not allow it (`cloud-platform-updates.ts`, update `claude-opus-5-6`).
 - For a routine paused as `provider_refused`, `manage_routine` also tells the agent that a member with another login can choose that one for it in its Routines (`cloud-folder-routines.ts`).
 - A routine whose runs the model provider refuses three times in a row, over at least a day, pauses as `provider_refused` and tells the member who pays (`cloud-folder-routines.ts`, `cloud-routine-tools.ts`, migration `20260930987000_routine_pauses_on_refused_runs.sql`, SQL test `1457`). A scheduled agent with such a routine is switched off with it. Usage limits, rate limits and outages do not count.

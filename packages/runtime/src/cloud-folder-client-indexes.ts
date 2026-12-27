@@ -53,7 +53,7 @@ const ROUTINE_SPEC = compileKeySpec(
 		"cursor",
 		"file",
 	],
-	["instructionsTruncated", "claude"],
+	["instructionsTruncated", "claude", "refusal"],
 );
 const ROUTINE_CLAUDE_STATES = ["ok", "used_up", "sign_in", "ended", "off"] as const;
 const WORKER_SPEC = compileKeySpec(
@@ -118,6 +118,7 @@ export interface CloudCompanyFolderRoutine {
 	readonly routineId: string;
 	readonly status: "active" | "paused" | "concluded" | "expired" | "retired";
 	readonly pauseReason: string | null;
+	readonly refusal?: string;
 	readonly nextRunAt: string | null;
 	readonly occurrences: number;
 	readonly path: string;
@@ -369,6 +370,7 @@ export function parseAgentRoutines(
 			(expectedRoutineKey !== undefined && routine.routineKey !== expectedRoutineKey) ||
 			!ROUTINE_STATUSES.includes(routine.status as (typeof ROUTINE_STATUSES)[number]) ||
 			(routine.pauseReason !== null && typeof routine.pauseReason !== "string") ||
+			(routine.refusal !== undefined && routine.refusal !== null && typeof routine.refusal !== "string") ||
 			(routine.nextRunAt !== null && typeof routine.nextRunAt !== "string") ||
 			typeof routine.path !== "string" ||
 			(routine.file !== null &&
@@ -382,6 +384,7 @@ export function parseAgentRoutines(
 			routineId: folderUuid(routine.routineId),
 			status: routine.status as CloudCompanyFolderRoutine["status"],
 			pauseReason: routine.pauseReason as string | null,
+			...(routine.refusal ? { refusal: routine.refusal as string } : {}),
 			nextRunAt: routine.nextRunAt as string | null,
 			occurrences: counter(routine.occurrences),
 			path: routine.path,

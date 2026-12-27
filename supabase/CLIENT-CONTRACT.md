@@ -1572,6 +1572,10 @@ that names them is void.
   automation runs, is switched on, changed or moved, and, with `off`, for an automation once Claude works again. Each
   closes when the routine or automation is deleted, concluded or ends.
   Without `claude` the notice is as before.
+- With `refused: true` the subject may name `refusal`, why the account that pays refused the routine's runs: `chatgpt`,
+  `model_not_allowed`, `key_no_access` or `organisation_settings`. `qorpera_list_cloud_routines` and
+  `qorpera_get_routine_payer` give the same `refusal` beside a pause reason of `provider_refused`. Missing or null:
+  ChatGPT. Say a neutral text for a value you do not know.
 
 ### Member chats (20260930715000_member_messages)
 
