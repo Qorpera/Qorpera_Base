@@ -1403,6 +1403,7 @@ export class LxdCompanyMachineHost {
 		try {
 			// WHY: SQL still has it running in this boot, so only another boot id is recorded as its next start.
 			if (e.bootId !== null) throw new Error("COMPANY_MACHINE_SLEEP_NOT_RECORDED");
+			if (e.mayPause !== true) throw new Error("COMPANY_MACHINE_BOOT_DUE");
 			await withTimeoutScope(signal, UNPAUSE_MS, async (checked) => {
 				await client.setInstancePower(plan.project, plan.name, "unfreeze", checked);
 				await setGuestClock(client, plan.project, plan.name, checked, { script: COMPANY_MACHINE_WOKEN });

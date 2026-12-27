@@ -1,10 +1,11 @@
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { chmod, mkdtemp, realpath, rm } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { TimerOptions } from "node:timers";
 import type * as TimersPromises from "node:timers/promises";
+import { CLOUD_MACHINE_GUEST_PATHS } from "@qorpera/contracts";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { type LxdCompanyMachineBinding, lxdCompanyMachineName, lxdCompanyMachinePlan } from "../src/company-machine.ts";
 import {
@@ -24,6 +25,7 @@ import {
 	PausedMachineMemory,
 	setGuestClock,
 } from "../src/company-machine-pause.ts";
+import type { DesktopStreamRelease } from "../src/company-machine-stream-process.ts";
 import type { FolderControl, FolderReads } from "../src/folder-control.ts";
 import type {
 	LxdExecPipeRequest,
@@ -133,6 +135,7 @@ async function world(
 	const allowed = { runs: Number.POSITIVE_INFINITY };
 	const daemons = { answer: false };
 	const slept = { ms: 0 };
+	const answers = new Map<string, unknown>();
 	const gates = new Map<string, { opened: Promise<void>; reach: () => void }>();
 	const passes = async (at: string) => {
 		const gate = gates.get(at);
@@ -150,6 +153,7 @@ async function world(
 		call: vi.fn(async (method: string, args: Record<string, unknown>) => {
 			if (method === "qorpera_list_executor_machines") return structuredClone(machines);
 			await passes(method);
+			if (answers.has(method)) return answers.get(method);
 			const e = machines.find((m) => m.placementId === args.p_placement_id);
 			const said = method.replace(/^qorpera_/, "");
 			if (e && !["authorize_executor_machine", "record_company_machine_error"].includes(said))
@@ -390,6 +394,7 @@ async function world(
 		allowed,
 		daemons,
 		slept,
+		answers,
 		client,
 		gate: (at: string) => {
 			let reach = () => {};
@@ -951,6 +956,177 @@ describe("a sleeping company machine stays paused in memory", () => {
 		expect(w.client.execInstancePipe).not.toHaveBeenCalled();
 	});
 
+	type World = Awaited<ReturnType<typeof world>>;
+	const at = { placementId: id(11), desktopGeneration: 0 };
+	it.each<[string, (w: World, bootId: string) => Promise<unknown>, unknown]>([
+		[
+			"codingValue",
+			(w, bootId) => w.host.codingValue({ ...at, bootId, receiptId: id(9), target: {} }, w.signal),
+			{ refused: "MACHINE_BOOT_CHANGED" },
+		],
+		[
+			"accountFill",
+			(w, bootId) =>
+				w.host.accountFill(
+					{ ...at, bootId, receiptId: id(9), target: {} },
+					async () => ({ refused: { code: "UNASKED", message: "unasked" } }),
+					w.signal,
+				),
+			{ refused: "MACHINE_BOOT_CHANGED" },
+		],
+		[
+			"memberStart",
+			(w, bootId) => w.host.memberStart({ placementId: id(11), bootId, startId: id(9) }, w.signal),
+			{ refused: "MACHINE_BOOT_CHANGED" },
+		],
+		[
+			"memberAct, a click",
+			(w, bootId) =>
+				w.host.memberAct(
+					{
+						placementId: id(11),
+						bootId,
+						actionId: id(9),
+						action: { type: "click", x: 1, y: 1 },
+						seat: 1,
+						userId: id(8),
+					},
+					w.signal,
+				),
+			{ refused: "MACHINE_BOOT_CHANGED" },
+		],
+		[
+			"memberAct, typing",
+			(w, bootId) =>
+				w.host.memberAct(
+					{
+						placementId: id(11),
+						bootId,
+						actionId: id(9),
+						action: { type: "type", text: "hello" },
+						seat: 1,
+						userId: id(8),
+					},
+					w.signal,
+				),
+			{ refused: "MACHINE_BOOT_CHANGED" },
+		],
+		[
+			"memberLook",
+			(w, bootId) => w.host.memberLook({ ...at, bootId, userId: id(8), keepDesktop: false }, w.signal),
+			{ refused: "MACHINE_BOOT_CHANGED" },
+		],
+		[
+			"memberPointer",
+			async (w, bootId) => {
+				const move = () =>
+					w.host.memberPointer({
+						placementId: id(11),
+						bootId,
+						userId: id(8),
+						generation: 0,
+						private: false,
+						x: 1,
+						y: 1,
+					});
+				expect(move()).toEqual({ moved: true });
+				return vi.waitFor(() => {
+					const said = move();
+					expect(said).toHaveProperty("refused");
+					return said;
+				});
+			},
+			{ refused: "MACHINE_BOOT_CHANGED" },
+		],
+		[
+			"execServer",
+			(w, bootId) =>
+				w.host
+					.execServer({ placementId: id(11), sessionId: id(9), bootId }, w.signal)
+					.catch((error: Error) => error.message),
+			"HOME_SESSION_ENDED",
+		],
+		[
+			"execServer, files",
+			(w, bootId) =>
+				w.host
+					.execServer({ placementId: id(11), sessionId: id(9), bootId, kind: "sftp" }, w.signal)
+					.catch((error: Error) => error.message),
+			"HOME_SESSION_ENDED",
+		],
+	])("lets no %s into a machine that sleeps, though the boot is the one it had", async (_what, call, expected) => {
+		const w = await world([machine(10)], { pausedMemoryBytes: 16 * GIB });
+		await w.up();
+		const bootId = w.marks[0]?.boot as string;
+		w.answers.set("qorpera_folder_home_session_window", {
+			schema: "qorpera.folder-home-session/v1",
+			state: "open",
+			sessionId: id(9),
+			runId: id(9),
+			staffAgentId: id(9),
+			requestedByUserId: id(9),
+			machineId: id(10),
+			placementId: id(11),
+			bootId,
+		});
+		await w.sleep(0);
+		w.client.execInstancePipe.mockClear();
+		expect(await call(w, bootId)).toEqual(expected);
+		expect(w.client.execInstancePipe).not.toHaveBeenCalled();
+	});
+
+	it("lets no picture of a member's stream touch a machine that sleeps", async () => {
+		let release: DesktopStreamRelease | undefined;
+		const w = await world([machine(10)], {
+			pausedMemoryBytes: 16 * GIB,
+			desktopStreams: () => ({
+				ended: null,
+				watch: async (asked) => {
+					release = asked;
+					return "closed";
+				},
+			}),
+		});
+		await w.up();
+		const bootId = w.marks[0]?.boot as string;
+		w.answers.set("qorpera_member_machine_stream_release", {
+			schema: "qorpera.member-machine-stream-release/v1",
+			state: "refused",
+			reason: "MACHINE_NOT_RUNNING",
+		});
+		await w.sleep(0);
+		w.client.execInstancePipe.mockClear();
+		await w.host.memberStream(
+			{ placementId: id(11), bootId, userId: id(8), generation: 0, epoch: null },
+			{} as Parameters<LxdCompanyMachineHost["memberStream"]>[1],
+			w.signal,
+		);
+		w.host.memberPointer({
+			placementId: id(11),
+			bootId,
+			userId: id(8),
+			generation: 0,
+			private: false,
+			x: 1,
+			y: 1,
+		});
+		expect(await release?.(w.signal)).toEqual({ end: "MACHINE_NOT_RUNNING" });
+		expect(w.client.execInstancePipe).not.toHaveBeenCalled();
+	});
+
+	it("boots a paused machine that was stopped and started again before the executor looked", async () => {
+		const w = await world([machine(10)], { pausedMemoryBytes: 16 * GIB });
+		await w.up();
+		await w.sleep(0);
+		(w.machines[0] as CompanyMachineEntry).mayPause = false;
+		const outcomes = await w.wake(0);
+		expect(outcomes.map((outcome) => outcome.code)).toContain(
+			"COMPANY_MACHINE_NOT_UNPAUSED:COMPANY_MACHINE_BOOT_DUE",
+		);
+		expect(w.order).toEqual(["power:stop:0", "lxd:start:0", "sql:mark_company_machine_running:0"]);
+		expect(w.marks[1]?.boot).not.toBe(w.marks[0]?.boot);
+	});
+
 	it("needs a client that can list machines to pause any", async () => {
 		await expect(
 			world([machine(10)], {
@@ -1002,6 +1178,103 @@ describe("what the executor runs in a machine around a pause", () => {
 		expect(script).not.toMatch(/[\0\r\n]/);
 		expect(Buffer.byteLength(script)).toBeLessThanOrEqual(4096);
 		execFileSync("/bin/sh", ["-n", "-c", script]);
+	});
+
+	const quoted = (value: string) => `'${value}'`;
+	const guest = async (script: string, args: readonly string[] = [], stubs = "") => {
+		const root = await realpath(await mkdtemp(join(tmpdir(), "company-machine-guest-")));
+		roots.push(root);
+		const command = join(root, "commands");
+		await mkdir(join(command, "open"), { recursive: true });
+		await mkdir(join(command, "over"));
+		await writeFile(join(command, "open", "intent.json"), "{}");
+		await writeFile(join(command, "over", "intent.json"), "{}");
+		await writeFile(join(command, "over", "completion.json"), "kept");
+		for (const file of ["view.json", "shot.png", "log"]) await writeFile(join(root, file), "");
+		await writeFile(join(root, "procs"), "100\n201\n202\n");
+		const at = script
+			.replaceAll("/sys/fs/cgroup/system.slice/lxd-agent.service/cgroup.procs", `${root}/procs`)
+			.replaceAll("/run/qorpera-folder/view.json", `${root}/view.json`)
+			.replaceAll("/run/qorpera-screen/shots", `${root}/shot.png`)
+			.replaceAll(`${CLOUD_MACHINE_GUEST_PATHS.state}/commands`, command)
+			.replaceAll(/(?<=[ ;])\/(run|var|opt)\//g, `${root}/$1/`);
+		const held = [
+			`log() { echo "$*" >>${quoted(join(root, "log"))}; }`,
+			'systemctl() { case "$*" in *MainPID*) echo 100 ;; *ActiveState*) echo inactive ;; *is-enabled*) return 0 ;; *) log "systemctl $*" ;; esac; }',
+			`kill() { log "kill $2"; grep -vx "$2" ${quoted(join(root, "procs"))} >${quoted(join(root, "left"))}; cat ${quoted(join(root, "left"))} >${quoted(join(root, "procs"))}; }`,
+			"mountpoint() { return 1; }",
+			"sync() { log sync; }",
+			`date() { if [ "$1" = -s ]; then log "date $2"; echo "$2" | tr -d @. >${quoted(join(root, "clock"))}; else cat ${quoted(join(root, "clock"))} 2>/dev/null || echo 0; fi; }`,
+			stubs.replaceAll("ROOT", root),
+		].join("\n");
+		let ok = true;
+		try {
+			execFileSync("/bin/sh", ["-c", `${held}\n${at}`, "guest", ...args], { stdio: "pipe" });
+		} catch {
+			ok = false;
+		}
+		return {
+			ok,
+			log: (await readFile(join(root, "log"), "utf8")).split("\n").filter(Boolean),
+			files: await readdir(root),
+			completions: await Promise.all(
+				["open", "over"].map((name) => readFile(join(command, name, "completion.json"), "utf8").catch(() => null)),
+			),
+		};
+	};
+
+	it("ends every call, stops the units, takes the files, marks open commands lost and writes to disk, in that order", async () => {
+		const done = await guest(COMPANY_MACHINE_BEFORE_PAUSE, [], "sync() { log sync; echo 203 >>'ROOT/procs'; }");
+		expect(done.ok).toBe(true);
+		expect(done.log).toEqual([
+			"kill 201",
+			"kill 202",
+			expect.stringMatching(/^systemctl stop qorpera-machine\.slice docker\.service /),
+			"systemctl reset-failed qorpera-machine-folder.service",
+			"sync",
+			"kill 203",
+		]);
+		expect(done.files).not.toContain("view.json");
+		expect(done.files).not.toContain("shot.png");
+		expect(JSON.parse(done.completions[0] as string)).toEqual({
+			schema: "qorpera.machine-command-completion/v1",
+			state: "lost",
+			exitCode: null,
+		});
+		expect(done.completions[1]).toBe("kept");
+	});
+
+	it.each([
+		["the company folder is still mounted", "mountpoint() { return 0; }"],
+		[
+			"a unit still runs",
+			'systemctl() { case "$*" in *MainPID*) echo 100 ;; *ActiveState*docker*) echo active ;; *ActiveState*) echo inactive ;; esac; }',
+		],
+		["the agent is not there", "systemctl() { echo 0; }"],
+		["a call does not end", "kill() { :; }"],
+		["the disk takes no writes", "sync() { return 1; }"],
+	])("refuses the pause when %s", async (_what, stubs) => {
+		expect((await guest(COMPANY_MACHINE_BEFORE_PAUSE, [], stubs)).ok).toBe(false);
+	});
+
+	const time = ["1798371601.304", "1798371601304"];
+	it("sets the guest's clock and is content only with the time it reads back", async () => {
+		const set = await guest(GUEST_CLOCK_SET, time);
+		expect(set).toMatchObject({ ok: true, log: ["date @1798371601.304"] });
+		const reads = (ms: number) => `date() { [ "$1" = -s ] || echo ${ms}; }`;
+		expect((await guest(GUEST_CLOCK_SET, time, reads(1798371602304))).ok).toBe(true);
+		expect((await guest(GUEST_CLOCK_SET, time, reads(1798371602305))).ok).toBe(false);
+		expect((await guest(GUEST_CLOCK_SET, time, reads(1798371601303))).ok).toBe(false);
+		expect((await guest(GUEST_CLOCK_SET, time, "date() { return 1; }")).ok).toBe(false);
+	});
+
+	it("starts Docker again after a wake, and not when the clock is wrong", async () => {
+		const woken = await guest(COMPANY_MACHINE_WOKEN, time);
+		expect(woken).toMatchObject({
+			ok: true,
+			log: ["date @1798371601.304", "systemctl --no-block start docker.service"],
+		});
+		expect(await guest(COMPANY_MACHINE_WOKEN, time, "date() { echo 0; }")).toMatchObject({ ok: false, log: [] });
 	});
 
 	it("takes away what a sleep takes away today", () => {

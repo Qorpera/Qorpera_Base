@@ -13,6 +13,9 @@ comment on table public.qorpera_company_machine_boots is
 	'One row for every time a company machine came up, with the ask it answered: a boot, or a wake from a pause in the boot it had before (unpaused).';
 comment on column public.qorpera_company_machine_boots.unpaused is
 	'The placement ran in this boot before: the machine slept paused in its node''s memory and this wake let it go on, without a boot.';
+alter table public.qorpera_company_machine_placements add column boot_due boolean not null default false;
+comment on column public.qorpera_company_machine_placements.boot_due is
+	'An agent or a member stopped the machine since this placement last booted, asleep or awake: it is powered off, and its next start is a boot.';
 
 create function pg_temp.machine_pause_patch(p_function regprocedure, p_pairs text[]) returns void language plpgsql as $$
 declare v_definition text := pg_get_functiondef(p_function); v_index integer;
@@ -29,8 +32,9 @@ create function public.qorpera_company_machine_may_pause(p_machine public.qorper
 	p_placement public.qorpera_company_machine_placements, p_executor public.qorpera_machine_executors)
 returns boolean language sql stable security definer set search_path = '' as $$
 	select coalesce(p_placement.retired_at is null and p_placement.removed_at is null and p_executor.enabled
-		and p_machine.lifetime = 'task'
-		and (p_machine.desired_state = 'running' or (p_machine.desired_state = 'stopped' and p_machine.desired_by = 'kernel'))
+		and exists (select 1 from public.qorpera_runtime_nodes node
+			where node.machine_id_sha256 = p_executor.machine_id_sha256 and node.enabled)
+		and p_machine.lifetime = 'task' and p_machine.desired_state in ('running', 'stopped') and not p_placement.boot_due
 		and (p_placement.binding ->> 'project', p_placement.binding ->> 'storagePool', p_placement.binding ->> 'network',
 			p_placement.binding ->> 'providerId')
 			= (p_executor.policy ->> 'project', p_executor.policy ->> 'storagePool', p_executor.policy ->> 'network',
@@ -46,7 +50,22 @@ select pg_temp.machine_pause_patch('public.qorpera_list_executor_machines(text,t
 	$new$'stopDue',(placement.retired_at is not null or machine.desired_state <> 'running') and state.reserved,
 			'mayPause',public.qorpera_company_machine_may_pause(machine, placement, executor),$new$]);
 
+select pg_temp.machine_pause_patch(
+	'public.qorpera_set_company_machine_desired(public.qorpera_company_machines,text,text)'::regprocedure, array[
+	$old$if v_machine.removed_at is not null or v_machine.desired_state = 'deleted' or v_machine.desired_state = p_desired then return v_machine; end if;$old$,
+	$new$if v_machine.removed_at is not null or v_machine.desired_state = 'deleted' then return v_machine; end if;
+	if p_desired = 'stopped' and p_by <> 'kernel' then
+		update public.qorpera_company_machine_placements set boot_due = true
+		where machine_id = v_machine.id and retired_at is null and removed_at is null;
+	end if;
+	if v_machine.desired_state = p_desired then return v_machine; end if;$new$]);
+
 select pg_temp.machine_pause_patch('public.qorpera_mark_company_machine_running(uuid,text,text,text,uuid)'::regprocedure, array[
+	$old$set running_at = clock_timestamp(), boot_id = p_boot_id where id = v_placement.id;$old$,
+	$new$set running_at = clock_timestamp(), boot_id = p_boot_id,
+			boot_due = boot_due and exists (select 1 from public.qorpera_company_machine_boots before
+				where before.placement_id = v_placement.id and before.boot_id = p_boot_id)
+		where id = v_placement.id;$new$,
 	$old$asked_by, restarted)$old$, $new$asked_by, restarted, unpaused)$new$,
 	$old$where answered.machine_id = v_machine.id and answered.ready_at >= v_machine.wanted_at)$old$,
 	$new$where answered.machine_id = v_machine.id and answered.ready_at >= v_machine.wanted_at),

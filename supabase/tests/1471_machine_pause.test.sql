@@ -20,6 +20,17 @@ create function pg_temp.mp_told(p_containers boolean) returns jsonb language sql
 	select pg_temp.mp_custody('qorpera_record_company_machine_stop',
 		format(', %L, %L, %L', (pg_temp.mp_placement()).boot_id, '[]', p_containers))
 $$;
+create function pg_temp.mp_member(p_action text) returns jsonb language sql as $$
+	select pg_temp.k6_as_owner(format('select public.qorpera_member_manage_company_machine(%L, %L, %L)',
+		(pg_temp.mp_machine()).profile_id, (pg_temp.mp_machine()).id, p_action))
+$$;
+create function pg_temp.mp_agent_stop() returns jsonb language sql as $$
+	select public.qorpera_native_machine_manage(pg_temp.k6_binding(), '{"action":"stop","machine":"carol-desktop"}')
+$$;
+create function pg_temp.mp_serve(p_serving boolean) returns jsonb language sql as $$
+	select public.qorpera_set_runtime_node_serving(node.id, p_serving, node.version, 'test 1471')
+	from public.qorpera_runtime_nodes node where node.machine_id_sha256 = repeat('6', 64)
+$$;
 create function pg_temp.mp_sleep(p_containers boolean) returns void language plpgsql as $$
 declare v jsonb;
 begin
@@ -79,13 +90,13 @@ begin
 		perform pg_temp.base_assert(sqlerrm = 'false', '1: an always-on machine never does');
 	end;
 	begin
-		update public.qorpera_company_machines set desired_state = 'stopped', desired_by = 'member' where id = (pg_temp.mp_machine()).id;
+		perform pg_temp.mp_member('stop');
 		raise exception using errcode = 'P1471', message = (pg_temp.mp_listed() -> 'mayPause')::text;
 	exception when sqlstate 'P1471' then
 		perform pg_temp.base_assert(sqlerrm = 'false', '1: one that a member stopped is powered off');
 	end;
 	begin
-		update public.qorpera_company_machines set desired_state = 'stopped', desired_by = 'agent' where id = (pg_temp.mp_machine()).id;
+		perform pg_temp.mp_agent_stop();
 		raise exception using errcode = 'P1471', message = (pg_temp.mp_listed() -> 'mayPause')::text;
 	exception when sqlstate 'P1471' then
 		perform pg_temp.base_assert(sqlerrm = 'false', '1: one that its agent stopped is powered off');
@@ -95,6 +106,12 @@ begin
 		raise exception using errcode = 'P1471', message = (pg_temp.mp_listed() -> 'mayPause')::text;
 	exception when sqlstate 'P1471' then
 		perform pg_temp.base_assert(sqlerrm = 'false', '1: nor one on an executor that is switched off');
+	end;
+	begin
+		perform pg_temp.mp_serve(false);
+		raise exception using errcode = 'P1471', message = (pg_temp.mp_listed() -> 'mayPause')::text;
+	exception when sqlstate 'P1471' then
+		perform pg_temp.base_assert(sqlerrm = 'false', '1: nor one on a node that is being emptied');
 	end;
 	begin
 		update public.qorpera_machine_executors set policy = policy || '{"network":"qagent1"}' where owner = 'mx-1276';
@@ -198,15 +215,56 @@ begin
 end $$;
 
 do $$
+declare v jsonb; v_by text; v_boot integer := 1;
+begin
+	foreach v_by in array array['member', 'agent'] loop
+		perform pg_temp.mp_sleep(false);
+		perform case when v_by = 'member' then pg_temp.mp_member('stop') else pg_temp.mp_agent_stop() end;
+		perform pg_temp.base_assert((pg_temp.mp_machine()).desired_state = 'stopped' and pg_temp.mp_listed() -> 'mayPause' = 'false',
+			'6: asleep, it is stopped by the ' || v_by || ' and may stay paused no longer: ' || pg_temp.mp_listed()::text);
+		v := pg_temp.mp_custody('qorpera_authorize_executor_machine', ', ''stop''');
+		perform pg_temp.base_assert(v ->> 'intent' = 'stop', '6: the executor may power it off: ' || v::text);
+		perform pg_temp.mp_member('start');
+		perform pg_temp.base_assert((pg_temp.mp_machine()).desired_state = 'running' and pg_temp.mp_listed() -> 'mayPause' = 'false',
+			'6: a start right after that stop, before the executor looked, still asks for a boot');
+		begin
+			perform pg_temp.mp_wake();
+			raise exception using errcode = 'P1471', message = (pg_temp.mp_listed() -> 'mayPause')::text;
+		exception when sqlstate 'P1471' then
+			perform pg_temp.base_assert(sqlerrm = 'false', '6: a wake in the boot it had does not settle it');
+		end;
+		update public.qorpera_company_machine_placements set stop_authorized_at = null where id = (pg_temp.mp_placement()).id;
+		perform pg_temp.k6_observe();
+		v := pg_temp.mp_custody('qorpera_authorize_executor_machine', ', ''run''');
+		perform pg_temp.base_assert(v ->> 'intent' = 'run', '6: it gets its room: ' || v::text);
+		v_boot := v_boot + 1;
+		perform pg_temp.k6_running('carol-desktop', ('12760000-0000-4000-8000-0000000000b' || v_boot)::uuid);
+		perform pg_temp.base_assert(pg_temp.mp_listed() -> 'mayPause' = 'true', '6: a new boot does, and it may pause again');
+	end loop;
+end $$;
+
+do $$
+declare v jsonb;
+begin
+	perform pg_temp.mp_sleep(false);
+	perform pg_temp.mp_serve(false);
+	perform pg_temp.base_assert(pg_temp.mp_listed() -> 'mayPause' = 'false', '7: asleep on a node that is being emptied, it stays paused no longer');
+	v := pg_temp.mp_custody('qorpera_authorize_executor_machine', ', ''stop''');
+	perform pg_temp.base_assert(v ->> 'intent' = 'stop', '7: the executor may power it off there: ' || v::text);
+	perform pg_temp.mp_serve(true);
+	perform pg_temp.base_assert(pg_temp.mp_listed() -> 'mayPause' = 'true', '7: the node serves again, and it may pause');
+end $$;
+
+do $$
 declare v_role text;
 begin
 	foreach v_role in array array['anon', 'authenticated', 'service_role', 'qorpera_secret_broker'] loop
 		perform pg_temp.base_assert(not has_function_privilege(v_role, 'public.qorpera_company_machine_may_pause('
 			'public.qorpera_company_machines,public.qorpera_company_machine_placements,public.qorpera_machine_executors)', 'execute')
-			and not has_table_privilege(v_role, 'public.qorpera_company_machine_boots', 'select'), '6: ' || v_role || ' reaches none of it');
+			and not has_table_privilege(v_role, 'public.qorpera_company_machine_boots', 'select'), '8: ' || v_role || ' reaches none of it');
 	end loop;
 	perform pg_temp.base_assert(has_function_privilege('service_role', 'public.qorpera_suspend_company_machine(uuid,text,text,text)', 'execute')
 		and has_function_privilege('service_role', 'public.qorpera_list_executor_machines(text,text)', 'execute'),
-		'6: the executor keeps its calls');
+		'8: the executor keeps its calls');
 end $$;
 rollback;
