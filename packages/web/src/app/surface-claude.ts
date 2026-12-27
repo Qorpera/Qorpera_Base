@@ -215,6 +215,25 @@ export function automationOffForKey(automation: SurfaceAutomationSummary, viewer
 	);
 }
 
+export function automationOffOnKey(automation: SurfaceAutomationSummary, viewer: string | undefined): boolean {
+	const claude = surfaceClaude(automation);
+	return (
+		automation.ownable &&
+		viewer !== undefined &&
+		automation.ownerUserId === viewer &&
+		!automation.enabled &&
+		claude?.own === true &&
+		claude.kind === "api_key"
+	);
+}
+
+export function offKeyNote(automation: SurfaceAutomationSummary): string | undefined {
+	const state = surfaceClaude(automation)?.state;
+	if (state === "ended" || state === "off") return undefined;
+	if (state === "sign_in") return deadClaudeKey();
+	return t("Switched off. It runs on your API key if you turn it on");
+}
+
 export function automationClaudeNote(automation: SurfaceAutomationSummary): string | undefined {
 	const claude = surfaceClaude(automation);
 	if (!claude || !automation.enabled) return undefined;

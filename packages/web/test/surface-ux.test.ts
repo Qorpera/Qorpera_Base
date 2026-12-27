@@ -4654,6 +4654,39 @@ describe("scheduled agent and working hub right-click menus", () => {
 		}
 	});
 
+	it("asks with the cost before a company-wide agent made on the owner's API key is turned on", async () => {
+		const codesOnKey = vi.fn(async () => false);
+		const ctx = await setupRail({ codesOnKey });
+		try {
+			ctx.store.store.set((state) => ({
+				automations: state.automations.map((item) =>
+					item.id === PULSE_ID
+						? {
+								...item,
+								enabled: false,
+								status: "paused" as const,
+								claude: { own: true, state: "ok", kind: "api_key", resetsAt: null, ownerName: "Jonas" },
+							}
+						: item,
+				),
+			}));
+			await flush();
+			const row = ctx.container.querySelector<HTMLElement>(`[data-scheduled-agent="${PULSE_ID}"]`)!;
+			expect(row.textContent).toContain("Switched off. It runs on your API key if you turn it on");
+			const toggle = vi.spyOn(ctx.store, "toggleAutomation").mockResolvedValue(true);
+			row.querySelector<HTMLButtonElement>(".surface-switch")!.click();
+			await flush();
+			const dialog = document.querySelector<HTMLElement>('[role="alertdialog"]')!;
+			expect(dialog.textContent).toContain("Anthropic bills you for what Claude uses.");
+			expect([toggle, codesOnKey].map((call) => call.mock.calls.length)).toEqual([0, 0]);
+			[...dialog.querySelectorAll("button")].find((item) => item.textContent === "Turn on")!.click();
+			await flush();
+			expect(toggle).toHaveBeenCalledWith(PULSE_ID, true);
+		} finally {
+			ctx.dispose();
+		}
+	});
+
 	it("lets a teammate turn off a scheduled agent on someone else's Claude login, but not on again", async () => {
 		const ctx = await setupRail();
 		try {

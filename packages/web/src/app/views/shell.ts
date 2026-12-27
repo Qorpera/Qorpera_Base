@@ -90,7 +90,7 @@ import { type CompanyInterface, companyInterfaces, hiddenInterfaces } from "../i
 import { type PersonWhere, personWhere } from "../person-place.ts";
 import { contactPlaces, MEMBERS_ZONE, type RailContact, railContacts, weave } from "../rail-contacts.ts";
 import { appHash, conceptsHash, type Route, siteHash, surfaceHash } from "../router.ts";
-import { automationClosedByClaude, automationOffForKey } from "../surface-claude.ts";
+import { automationClosedByClaude, automationOffForKey, automationOffOnKey } from "../surface-claude.ts";
 import { surfaceLookOf, surfaceSubtitleOf } from "../surface-kinds.ts";
 import {
 	activeTaskSessions,
@@ -2883,9 +2883,10 @@ async function deleteAutomation(company: CompanyController, automationId: string
 async function toggleAutomation(company: CompanyController, store: SurfacesStore, automationId: string): Promise<void> {
 	const automation = store.state.automations.find((item) => item.id === automationId);
 	if (!automation) return;
-	if (automationOffForKey(automation, company.userId)) {
+	const onKey = automationOffOnKey(automation, company.userId);
+	if (onKey || automationOffForKey(automation, company.userId)) {
 		company.reportRailError(undefined);
-		const costs = await store.codesOnKeyNow();
+		const costs = onKey || (await store.codesOnKeyNow());
 		if (company.signal.aborted) return;
 		if (costs === undefined) {
 			company.reportRailError(t("That didn't work. Try again."));

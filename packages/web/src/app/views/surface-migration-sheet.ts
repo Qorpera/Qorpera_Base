@@ -1,4 +1,4 @@
-import { type ApplySurfaceMigrationInput, surfaceClaude } from "@qorpera/cloud-client/surfaces";
+import type { ApplySurfaceMigrationInput } from "@qorpera/cloud-client/surfaces";
 import type { SurfaceAutomationSummary, SurfaceMigrationChecklist, SurfaceSummary } from "@qorpera/contracts";
 import { claudeCosts } from "../../ui/claude-words.ts";
 import { SurfaceDialog } from "../../ui/dialog.ts";
@@ -11,7 +11,7 @@ import {
 	surfaceFigureChoices,
 	surfaceFigureIcon,
 } from "../../ui/surface-figure.ts";
-import { automationClosedByClaude, automationOffForKey } from "../surface-claude.ts";
+import { automationClosedByClaude, automationOffForKey, automationOffOnKey, offKeyNote } from "../surface-claude.ts";
 import { type SurfaceKind, surfaceKindFigure, surfaceKindSubtitle } from "../surface-kinds.ts";
 import { type AutomationLogin, migrationPending, type SurfacesStore } from "../surfaces-store.ts";
 import { createCodeSourceFields } from "./surface-repo-picker.ts";
@@ -616,8 +616,6 @@ const SCHEDULE_PRESETS: readonly string[] = [
 	phrase("Every hour"),
 ];
 
-const ownedBy = (automation: SurfaceAutomationSummary, userId: string | undefined): boolean =>
-	automation.ownable && userId !== undefined && automation.ownerUserId === userId;
 const runOn = (login: AutomationLogin) =>
 	login === "claude"
 		? t("Run on my Claude login")
@@ -705,16 +703,12 @@ export function openScheduleAgentSheet(
 	let codesOnKey = false;
 	const showKeyNote = () => {
 		const off = existing !== undefined && automationOffForKey(existing, store.userId);
-		const ties =
-			!existing || (!existing.targetSurfaceSlug && !surfaceClaude(existing) && ownedBy(existing, store.userId));
-		keyNote.textContent =
-			!codesOnKey || !targetSelect.value
-				? ""
-				: off
-					? `${t("Switched off. It runs on your API key if you turn it on")}. ${claudeCosts()}`
-					: ties
-						? `${t("Runs on your Claude API key.")} ${claudeCosts()}`
-						: "";
+		const why = `${t("Switched off. It runs on your API key if you turn it on")}. ${claudeCosts()}`;
+		if (existing && automationOffOnKey(existing, store.userId))
+			keyNote.textContent = offKeyNote(existing) === undefined ? "" : why;
+		else if (!codesOnKey || !targetSelect.value) keyNote.textContent = "";
+		else if (off) keyNote.textContent = why;
+		else keyNote.textContent = existing ? "" : `${t("Runs on your Claude API key.")} ${claudeCosts()}`;
 		keyNote.hidden = !keyNote.textContent;
 	};
 	targetSelect.addEventListener("change", showKeyNote);
