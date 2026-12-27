@@ -887,10 +887,11 @@ identity is live, `COMPUTE_IDENTITY_OCCUPIED`).
      value written down in 2, start the helper.
 
   Kept Claude logins are files Claude Code reads, so they stay. What the sign-in reads from Claude Code is the same on
-  2.1.358: `claude auth login --claudeai` prints Anthropic's link on claude.com (the code redirect on
-  platform.claude.com) and asks for the code on its input, and `claude auth status` answers JSON with `email`. Its JSON
-  now holds more keys, among them `configDirectory` and `loginExpiresAt`, so the login's `provider_account_reference`
-  (the sha256 of that output) differs between two sign-ins of one account; nothing reads it for a Claude login.
+  2.1.358: `claude auth login --claudeai` prints Anthropic's link, now a short one on claude.ai, and asks for the code
+  on its input, and `claude auth status` answers JSON with `email`. After a code without its second half (`#…`)
+  Claude Code only asks again, so the vault refuses such a code itself. The status JSON now holds more keys, among
+  them `configDirectory` and `loginExpiresAt`, so the login's `provider_account_reference` (the sha256 of that output)
+  differs between two sign-ins of one account; nothing reads it for a Claude login.
 - **Rollback:** delete the member's row from `qorpera_claude_sign_in_members`. That stops new Claude sign-ins and
   those in flight: the vault's read refuses them, so their code is never taken and nothing is saved. Kept Claude
   logins stay until their member signs out (or delete their rows). Removing `claudePath`/`claudeSha256` from the

@@ -44,7 +44,8 @@ const RESULT_SCHEMA = "qorpera.native-provider-login-result/v1";
 const CLAUDE_CODE_SCHEMA = "qorpera.claude-sign-in-code/v1";
 /** The sealed field of a Claude login: Claude Code's login files (`qorpera.claude-login-files/v1`). */
 export const CLAUDE_LOGIN_FIELD = "claude_login_files";
-const CLAUDE_CODE = /^[\x21-\x7e]{8,512}$/;
+// WHY: Claude Code goes on waiting after a code without its second half, and the member would never hear of it.
+const CLAUDE_CODE = /^(?=[\x21-\x7e]{8,512}$)[^#]+#[^#]+$/;
 const SAVE_DEADLINE_MS = 15_000;
 /** Refused lookups in a row (about 6 s of collections) before a finished login is dropped. */
 const REFUSALS_BEFORE_END = 3;
