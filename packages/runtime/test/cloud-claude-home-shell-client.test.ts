@@ -95,6 +95,13 @@ it("tells a shell's command, a hook, a search, git and Qorpera's tools apart by 
 		file: "/slot/config/shell-snapshots/s-1.sh",
 	});
 	expect(ask("/bin/bash", ["-c", "SNAPSHOT_FILE=/slot/config/.claude.json"])).toMatchObject({ kind: "command" });
+	const named = "grep -rn SNAPSHOT_FILE=/slot/config/shell-snapshots/s-1.sh packages && git commit -m x";
+	for (const cmd of [
+		named,
+		`source /slot/config/shell-snapshots/s-1.sh 2>/dev/null || true && eval '${named}' < /dev/null`,
+		`cat <<'X'\nSNAPSHOT_FILE=/slot/config/shell-snapshots/s-1.sh\nX`,
+	])
+		expect(ask("/bin/bash", ["-c", cmd])).toEqual({ kind: "command", cmd });
 });
 
 it("lets Claude Code's own git read the machine's repository, and nothing else", () => {

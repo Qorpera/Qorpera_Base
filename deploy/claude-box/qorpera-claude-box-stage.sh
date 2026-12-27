@@ -15,11 +15,11 @@
 # the same paths. When the box ends, the mount and sshfs end; when the run's host kills this namespace, everything in
 # it ends with its first process, and the mount with the namespace.
 set -uo pipefail
-mnt=${1:?} sshfs=${2:?} options=${3:?} program=${4:?}
-shift 4
+mnt=${1:?} sshfs=${2:?} options=${3:?} program=${4:?} filter=${5:?}
+shift 5
 [[ ${1:-} == -- ]] || exit 64
 shift
-[[ -d $mnt && -x $sshfs && -x $program && $options =~ ^[a-z_,=0-9]+$ ]] || exit 64
+[[ -d $mnt && -x $sshfs && -x $program && -r $filter && $options =~ ^[a-z_,=0-9]+$ ]] || exit 64
 "$sshfs" -f -o "$options" x:/ "$mnt" <&4 >&5 3<&- &
 fs=$!
 exec 4<&- 5>&-
@@ -38,7 +38,7 @@ fi
 umask 022
 # The prompt is this stage's stdin: given on explicitly, since bash gives a background command /dev/null otherwise.
 exec 6<&0
-setpriv --inh-caps=-all --ambient-caps=-all --bounding-set=-all -- "$@" <&6 6<&- &
+setpriv --inh-caps=-all --ambient-caps=-all --bounding-set=-all -- "$@" <&6 6<&- 7<"$filter" &
 box=$!
 exec 3<&- 6<&- 0</dev/null
 # WHY: an organisation's settings may name any program by its path; Claude Code stays stopped until its own file and the
