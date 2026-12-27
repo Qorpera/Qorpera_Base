@@ -59,11 +59,11 @@ import { CLOUD_RUNTIME_CLAUDE_EFFORTS } from "./cloud-runtime-policy.ts";
 
 export const CLAUDE_CODE_PIN = Object.freeze({
 	package: "@anthropic-ai/claude-code-linux-x64",
-	version: "2.1.325",
-	bytes: 365_842_960,
-	sha256: "0dc4f4a9a165fc60746d7ae8489712e5fc352f1e7ad4eb22e7141bd0812eb0cf",
+	version: "2.1.358",
+	bytes: 326_460_080,
+	sha256: "b4867406bbf4053e627d466a46dde08b509962e4f0cd240deefc08ed440617d5",
 });
-export const CLAUDE_CODE_MINIMUM_VERSION = "2.1.311";
+export const CLAUDE_CODE_MINIMUM_VERSION = "2.1.354";
 
 export const CLAUDE_BOX_CONFIGURATION = Object.freeze({
 	binary: "/opt/qorpera-harnesses/native-claude/claude",

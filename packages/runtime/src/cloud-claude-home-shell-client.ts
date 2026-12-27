@@ -4,7 +4,11 @@ import { constants } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CLAUDE_HOME_ENVIRONMENT_MARK, cloudClaudeGitCommand, cloudClaudeQuoted } from "./cloud-claude-home-command.ts";
-import { cloudClaudeSnapshotFile } from "./cloud-claude-home-snapshot.ts";
+import {
+	type CloudClaudeSnapshotAsk,
+	cloudClaudeAsksForEnvironment,
+	cloudClaudeSnapshotAsk,
+} from "./cloud-claude-home-snapshot.ts";
 
 const SOCKET = "/run/qorpera-home/shell.sock";
 const MCP_SOCKET = "/run/qorpera-home/mcp.sock";
@@ -133,7 +137,7 @@ export type CloudClaudeHomeAsk =
 	| { readonly kind: "tools" }
 	| { readonly kind: "hook" }
 	| { readonly kind: "nothing" }
-	| { readonly kind: "snapshot"; readonly file: string }
+	| ({ readonly kind: "snapshot" } & CloudClaudeSnapshotAsk)
 	| { readonly kind: "command"; readonly cmd: string };
 
 export function cloudClaudeHomeAsk(
@@ -155,9 +159,9 @@ export function cloudClaudeHomeAsk(
 	const cmd = said < 0 ? undefined : args.slice(said + 1).find((arg) => !arg.startsWith("-"));
 	if (cmd === undefined) return { kind: "command", cmd: `exec bash ${cloudClaudeQuoted(args)}` };
 	if (cmd === CLAUDE_HOME_REVIEW_HOOK) return { kind: "hook" };
-	if (cmd === "env") return { kind: "nothing" };
-	const snapshot = cloudClaudeSnapshotFile(cmd);
-	if (snapshot) return { kind: "snapshot", file: snapshot };
+	if (cloudClaudeAsksForEnvironment(cmd)) return { kind: "nothing" };
+	const snapshot = cloudClaudeSnapshotAsk(cmd);
+	if (snapshot) return { kind: "snapshot", ...snapshot };
 	return { kind: "command", cmd };
 }
 
@@ -179,6 +183,7 @@ function main(): void {
 	if (ask.kind === "nothing") process.exit(1);
 	if (ask.kind === "snapshot") {
 		writeFileSync(ask.file, "# The agent's machine has its own shell settings.\n", { mode: 0o600 });
+		write(1, Buffer.from(ask.says));
 		process.exit(0);
 	}
 	const hook = ask.kind === "hook";

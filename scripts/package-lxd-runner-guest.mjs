@@ -9,9 +9,6 @@ import { verifyNativeCompanyArtifact } from "./native-company-artifact.mjs";
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const NATIVE_CLAUDE_ARTIFACT = "deploy/first-node/native-claude/linux-x64-artifact.json";
 
-/** The unmodified Claude Code the image fetches by its npm integrity and checks by size and sha-256 (the Claude Code
- * box's binary; the node's own Claude sign-in path links to the same file). Never older than its minimum, 2.1.311 at
- * least: older versions leak the sign-in in the box's set-up. */
 function nativeClaudeVersion(artifact) {
 	const version = (text) => (/^\d+\.\d+\.\d+$/.test(text ?? "") ? text.split(".").map(Number) : undefined);
 	const atLeast = (a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
@@ -25,7 +22,7 @@ function nativeClaudeVersion(artifact) {
 		source?.package !== "@anthropic-ai/claude-code-linux-x64" ||
 		!current ||
 		!minimum ||
-		atLeast(minimum, [2, 1, 311]) < 0 ||
+		atLeast(minimum, [2, 1, 354]) < 0 ||
 		atLeast(current, minimum) < 0 ||
 		source?.tarball !== `${source.registry}/${source.package}/-/claude-code-linux-x64-${source.version}.tgz` ||
 		!/^sha512-[A-Za-z0-9+/]{86}==$/.test(source?.integrity) ||

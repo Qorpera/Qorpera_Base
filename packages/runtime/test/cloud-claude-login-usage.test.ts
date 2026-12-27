@@ -33,7 +33,7 @@ const CONFIRM = [
 ];
 
 describe("Claude Code's usage, as it reports it", () => {
-	it("reads a run's rate_limit_event (2.1.325, utilization 0-1, epoch seconds)", () => {
+	it("reads a run's rate_limit_event (utilization 0-1, epoch seconds)", () => {
 		expect(
 			claudeUsageFromRateLimitInfo(
 				{
@@ -305,7 +305,7 @@ describe("the reset screen, read off Claude Code's terminal", () => {
 		expect(readClaudeResetScreen(screen(["❯ /limit-reset", "  · Checking…"]), NOW)).toBeUndefined();
 	});
 
-	it("knows each answer Claude Code 2.1.325 gives, and no other", () => {
+	it("knows each answer Claude Code gives, and no other", () => {
 		expect(claudeResetAnswer("No reset to use · you're not at a usage limit right now", NOW)).toEqual({
 			kind: "none",
 		});

@@ -252,7 +252,7 @@ const exited = (message: Record<string, unknown>, send: (line: Record<string, un
 	send({ method: "process/closed", params: { processId } });
 };
 const claudeInvocation = (word: string) =>
-	`source /slot/config/shell-snapshots/snapshot-bash-1-a.sh 2>/dev/null || true && eval ${word} < /dev/null && pwd -P >| /tmp/claude-abcd-cwd`;
+	`source /slot/config/shell-snapshots/snapshot-bash-ricwhbbbvorq.sh 2>/dev/null || true && eval ${word} < /dev/null && pwd -P >| /tmp/claude-abcd-cwd`;
 
 it("reviews each command before anything of it reaches the home, and a refused one never opens a channel", async () => {
 	const home = fakeHome(exited);
@@ -318,7 +318,7 @@ const PNG = Buffer.from(
 	"base64",
 );
 const asClaudeCode = (command: string) =>
-	`source /slot/config/shell-snapshots/snapshot-bash-1700000000000-abc123.sh && eval '${command.replaceAll("'", "'\\''")}' < /dev/null && pwd -P >| /tmp/claude-1a2b-cwd`;
+	`source /slot/config/shell-snapshots/snapshot-bash-ricwhbbbvorq.sh && eval '${command.replaceAll("'", "'\\''")}' < /dev/null && pwd -P >| /tmp/claude-1a2b-cwd`;
 
 function pictureHome(place = 0, real?: string) {
 	return fakeHome((message, send) => {

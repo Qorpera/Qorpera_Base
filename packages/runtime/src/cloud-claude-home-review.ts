@@ -35,7 +35,7 @@ export const CLAUDE_FILE_UNACCOUNTED =
 export const CLAUDE_REVIEW_FAILED =
 	"REVIEW_UNAVAILABLE: The safety review of this action could not run, so it did not happen. You may try the identical action once more; if it fails again, say so in your report.";
 
-const SNAPSHOT = /^source \/slot\/config\/shell-snapshots\/snapshot-[a-z]{1,16}-\d{1,20}-[a-z0-9]{1,32}\.sh /;
+const SNAPSHOT = /^source \/slot\/config\/shell-snapshots\/snapshot-bash-[a-z0-9]{1,64}\.sh /;
 const CWD_FILE = / < \/dev\/null && pwd -P >\| \/tmp\/claude-[0-9a-f]{1,16}-cwd$/;
 const BARE = /^[A-Za-z0-9_/.,:@%+=-]$/;
 const RIPGREP_ARGUMENT = /^'((?:[^']|'\\'')*)'(?: |$)/;

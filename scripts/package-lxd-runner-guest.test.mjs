@@ -211,8 +211,6 @@ test("packages the complete pinned LXD runner guest contract", async (t) => {
 		}
 		assert.match(installer, /apt-get install --yes[^\n]*\bcrun\b/);
 		assert.match(installer, /apt-get install --yes[^\n]*\bbubblewrap\b/);
-		// One Claude Code on the image: the pinned unmodified build, never the harness packages' (2.1.231 leaked the
-		// sign-in in the box's set-up; nothing older than 2.1.311 stays).
 		assert.match(installer, /apt-get install --yes[^\n]*\bsshfs\b/);
 		const harness = JSON.parse(await readFile(join(repositoryRoot, "deploy/lxd-runner-guest/harness/package.json"), "utf-8"));
 		assert.deepEqual(Object.keys(harness.dependencies), ["@openai/codex"]);
