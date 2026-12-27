@@ -114,6 +114,8 @@ export function claudeConversationEnvironment(
 	return {
 		...environment,
 		MCP_TOOL_TIMEOUT: String(TOOL_WAIT_MS),
+		// WHY: without it Claude Code gives up on a tool of an HTTP server that is silent for five minutes.
+		CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT: "0",
 		QORPERA_MCP_CONFIG: CLAUDE_BOX_PATHS.mcpConfig,
 		// WHY: a request made again without streaming has no end of message, and no call runs before that.
 		CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK: "1",

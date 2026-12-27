@@ -530,14 +530,19 @@ const SCENARIOS: Record<string, Scenario> = {
 	long: {
 		tools: [
 			tool("read_file", async () => {
-				await new Promise((resolve) => setTimeout(resolve, 400_000));
+				await new Promise((resolve) => setTimeout(resolve, Number(process.env.LONG_WAIT_MS ?? 400_000)));
 				return { kind: "text", value: "after a long wait" };
 			}),
 			...standard().slice(1),
 		],
 		script: (seen) =>
 			conversation(seen) === 0 ? { content: [use("toolu_1", "read_file")] } : { content: [use("toolu_2", "report_work")] },
-		check: ({ seen }) => ({ requests: seen.length, shown: seen[1]?.text.includes("after a long wait") }),
+		check: ({ seen }) => ({
+			requests: seen.length,
+			shown: seen[1]?.text.includes("after a long wait"),
+			gapMs: Math.round((seen[1]?.at ?? 0) - (seen[0]?.at ?? 0)),
+			last: seen[1] ? lastUser(seen[1]).slice(0, 900) : null,
+		}),
 	},
 };
 

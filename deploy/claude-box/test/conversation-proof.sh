@@ -2,6 +2,7 @@
 set -uo pipefail
 LABEL=${1:?label}
 shift
+[[ ${1:-} == --wait-ms ]] && { LONG_WAIT_MS=$2; shift 2; }
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/../../.." && pwd)
 P=/opt/qorpera-conv-proof
@@ -53,7 +54,7 @@ systemd-run --quiet --pipe --wait --collect --uid=65534 --gid=65534 --working-di
 	-p ProtectSystem=strict -p ProtectHome=yes -p ProtectProc=invisible -p ProcSubset=all -p ProtectKernelTunables=no \
 	-p ProtectKernelModules=yes -p ProtectControlGroups=yes -p RestrictSUIDSGID=yes -p LockPersonality=yes -p PrivateTmp=yes \
 	-p "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK" -p TasksMax=1024 -p ReadWritePaths=$B \
-	-p UMask=0077 "$(command -v node)" $P/conversation-proof.bundle.mjs "$LABEL" "$@" </dev/null 2>&1
+	-p UMask=0077 ${LONG_WAIT_MS:+--setenv=LONG_WAIT_MS=$LONG_WAIT_MS} "$(command -v node)" $P/conversation-proof.bundle.mjs "$LABEL" "$@" </dev/null 2>&1
 say "PROOF $LABEL end rc=$?"
 [[ -z $(pgrep -u 65534) ]] && echo "no process of the proof's account left"
 exit 0

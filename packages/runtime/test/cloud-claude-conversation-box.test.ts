@@ -26,6 +26,7 @@ it("keeps files, an organisation's text and another model out of a conversation"
 		CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK: "1",
 		CLAUDE_CODE_NO_MODEL_FALLBACK: "1",
 		CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK: "1",
+		CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT: "0",
 	});
 	expect(claudeConversationEnvironment()).not.toHaveProperty("CLAUDE_CODE_SHELL_PREFIX");
 	const set = invocation.flatMap((word, index) => (word === "--setenv" ? [invocation[index + 1]] : []));
