@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
 import { readFileSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -24,8 +24,10 @@ import {
 	claudeBoxArguments,
 	claudeBoxEnvironment,
 	claudeBoxInvocation,
+	claudeBoxLibraryPrograms,
 	claudeBoxMountOptions,
 	claudeBoxNoChildrenFilter,
+	claudeBoxNoMemoryFilesFilter,
 	claudeBoxSettings,
 	claudeBoxStartStage,
 	claudeBoxStdoutLines,
@@ -55,6 +57,7 @@ const base = {
 	shellSocket: `${scratch}/shell.sock`,
 	owner: { uid: 997, gid: 996 },
 	nodeFolder: "/opt/qorpera/f00d",
+	libraryPrograms: ["/usr/lib/x86_64-linux-gnu/glib-2.0/gio-launch-desktop"],
 };
 
 /** The pairs of `--flag a b` in the box's part of the command. */
@@ -258,6 +261,7 @@ it("makes the mount in the run's own namespace and starts the box without a capa
 		"/usr/bin/sshfs",
 		"passive,nosuid,nodev,noexec,follow_symlinks,uid=997,gid=996",
 		"/opt/qorpera-harnesses/native-claude/claude",
+		`${scratch}/no-memory-files.bpf`,
 		"--",
 	]);
 	const box = args.slice(split + 1);
@@ -288,7 +292,14 @@ it("makes the mount in the run's own namespace and starts the box without a capa
 		["/usr/lib/x86_64-linux-gnu", "/usr/lib/x86_64-linux-gnu"],
 		["/usr/lib64", "/usr/lib64"],
 		...["bash", "sh", "git"].map((name) => [`${scratch}/home-program`, `/usr/bin/${name}`]),
+		["/dev/null", "/usr/lib/x86_64-linux-gnu/glib-2.0/gio-launch-desktop"],
 	]);
+	expect(box).toContain("--as-pid-1");
+	expect(box[box.indexOf("--seccomp") + 1]).toBe("7");
+	const lastMount = Math.max(...["--bind", "--ro-bind", "--dev", "--tmpfs"].map((flag) => box.lastIndexOf(flag)));
+	const closed = box.flatMap((word, index) => (word === "--remount-ro" && index > lastMount ? [box[index + 1]] : []));
+	expect(closed).toEqual(["/run", "/dev", "/"]);
+	expect(box.filter((_word, index) => box[index - 1] === "--tmpfs")).toEqual(["/run"]);
 	expect(box.slice(-17)).toEqual([
 		"/opt/qorpera/f00d/node",
 		"/opt/qorpera/native-entry.mjs",
@@ -985,8 +996,7 @@ it("runs up to maxConcurrency reviews in parallel when configured and recycles w
 	await expect(pool.review(input, new AbortController().signal)).rejects.toThrow("The reviewer is closed");
 });
 
-it("lets Claude Code make threads and no process, in the kernel's own words", () => {
-	const filter = claudeBoxNoChildrenFilter();
+const filterAnswers = (filter: Buffer) => {
 	const steps = Array.from({ length: filter.length / 8 }, (_, index) => ({
 		code: filter.readUInt16LE(index * 8),
 		matched: filter.readUInt8(index * 8 + 2),
@@ -1009,6 +1019,40 @@ it("lets Claude Code make threads and no process, in the kernel's own words", ()
 			if (step.code === 0x35) at += held >= step.value ? step.matched : step.otherwise;
 		}
 	};
+	return asked;
+};
+
+it("lets no program of a worker's box make a file that lives in memory alone", () => {
+	const asked = filterAnswers(claudeBoxNoMemoryFilesFilter());
+	const unknown = 0x0005_0026;
+	for (const call of [319, 447, 0x4000_0000 + 319]) expect(asked(call)).toBe(unknown);
+	for (const call of [0, 56, 57, 59, 318, 320]) expect(asked(call)).toBe(0x7fff_0000);
+	expect(asked(319, 0, 0x4000_0003)).toBe(0x8000_0000);
+});
+
+it("finds the programs that lie among the libraries, and no library", async () => {
+	const folder = await mkdtemp(join(tmpdir(), "qorpera-libraries-"));
+	try {
+		await mkdir(join(folder, "glib-2.0"));
+		for (const [name, mode] of [
+			["libc.so.6", 0o755],
+			["libz.so", 0o755],
+			["glib-2.0/launch", 0o755],
+			["scanner", 0o755],
+			["notes.txt", 0o644],
+		] as const)
+			await writeFile(join(folder, name), "", { mode });
+		expect(await claudeBoxLibraryPrograms([folder])).toEqual([
+			join(folder, "glib-2.0/launch"),
+			join(folder, "scanner"),
+		]);
+	} finally {
+		await rm(folder, { recursive: true, force: true });
+	}
+});
+
+it("lets Claude Code make threads and no process, in the kernel's own words", () => {
+	const asked = filterAnswers(claudeBoxNoChildrenFilter());
 	const allowed = 0x7fff_0000;
 	const refused = 0x0005_0001;
 	expect(asked(57)).toBe(refused);

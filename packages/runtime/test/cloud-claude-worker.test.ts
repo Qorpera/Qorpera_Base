@@ -175,6 +175,7 @@ describe("what Claude Code is told", () => {
 			owner: { uid: 1000, gid: 1000 },
 			login: { folder: "/login" },
 			nodeFolder: "/opt/qorpera/f00d",
+			libraryPrograms: [],
 			systemNote: true,
 		});
 		const bound = invocation.args.indexOf("/scratch/system-note.md");

@@ -1,6 +1,6 @@
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, statSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { join } from "node:path";
 import { PassThrough, type Writable } from "node:stream";
@@ -588,7 +588,7 @@ async function workerRun(standIn: StandIn, given: Given & { keyPaysRun?: boolean
 	};
 }
 
-async function coding(standIn: StandIn, given: Given & { paid: boolean }, script: (worktree: string) => Script) {
+async function coding(standIn: StandIn, given: Given & { paid: boolean; interface?: boolean }, script: (worktree: string) => Script) {
 	const base = mkdtempSync(join(B, "c-"));
 	const root = join(base, "run");
 	const home = join(base, "home");
@@ -632,6 +632,24 @@ async function coding(standIn: StandIn, given: Given & { paid: boolean }, script
 		followUp: null,
 		pullRequest: null,
 		submission: null as unknown,
+	};
+	const surfaceSessionId = randomUUID();
+	const staged: unknown[] = [];
+	if (given.interface)
+		Object.assign(work, { repository: null, workspaceKind: "surface_folder", surfaceSessionId, model: "claude-opus-5-5" });
+	const nothing = Object.fromEntries(
+		["repositoryKey", "explorationVariantLabel", "identityContext", "sharedAssets", "pointToChangeTarget"].map((name) => [name, null]),
+	);
+	const none = Object.fromEntries(
+		["conflictPaths", "conflictDetails", "previewBaseChanges", "openChanges", "resolvedChanges"].map((name) => [name, []]),
+	);
+	const surfaceSession = {
+		...{ ...nothing, ...none, sessionId: surfaceSessionId, surfaceSlug: "brand", surfaceTitle: "Brand", sourceKind: "folder" },
+		...{ briefMarkdown: "Keep it crisp.", folderRoot: "surfaces/brand", getStagedNotePaths: () => [] },
+		stageSurfacePatch: async (patch: unknown) => {
+			staged.push(patch);
+			return { changeId: randomUUID(), seq: 1, openChangeCount: 1 };
+		},
 	};
 	const answers: Record<string, (args: Fields) => unknown> = {
 		qorpera_authorize_coding_turn: () => ({ ...authority, coding: work }),
@@ -704,10 +722,11 @@ async function coding(standIn: StandIn, given: Given & { paid: boolean }, script
 				binding,
 				identity: authority.identity,
 				...(given.paid ? { claude: { model: "claude-opus-5-5", effort: "high" } } : {}),
+				...(given.interface ? { surfaceSession } : {}),
 				wake: {
 					kind: "agent",
 					source: { kind: "worker-dispatch", id: workerId },
-					payload: { schema: "qorpera.worker-dispatch/v1", species: "coding", workerId, sequence: 1, harness: "claude-code", coding: { harness: "claude-code" } },
+					payload: { schema: "qorpera.worker-dispatch/v1", species: "coding", workerId, sequence: 1, harness: "claude-code", coding: { harness: "claude-code", ...(given.interface ? { workspaceKind: "surface_folder" } : {}) }, ...(given.interface ? { claude: work.claude } : {}) },
 				},
 			} as never,
 		)
@@ -721,6 +740,7 @@ async function coding(standIn: StandIn, given: Given & { paid: boolean }, script
 		ms: Math.round(performance.now() - started),
 		outcome,
 		submission: work.submission,
+		staged,
 		log: git("log", "--format=%s"),
 		seen: stub.seen,
 		boxes: boxes.map((entry) => events(entry)),
@@ -729,6 +749,60 @@ async function coding(standIn: StandIn, given: Given & { paid: boolean }, script
 		reports: summed(bill.reports),
 		stderr: tapped[0]?.err ?? "",
 	};
+}
+
+const PLACES = ["/run", "/dev", "/dev/shm", "/company", "/tmp", "/var/lib/qorpera-agent", "/slot/home", "/slot/config"];
+
+function asciiProgram(leaves: string): string {
+	const file = Buffer.alloc(0x300);
+	const long = (at: number, values: number[]) => values.forEach((value, index) => file.writeBigUInt64LE(BigInt(value), at + index * 8));
+	const part = (at: number, type: number, flags: number, from: number, size: number, align: number) => {
+		file.writeUInt32LE(type, at);
+		file.writeUInt32LE(flags, at + 4);
+		long(at + 8, [from, 0x400000 + from, 0x400000 + from, size, size, align]);
+	};
+	file.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0, 0]);
+	file.writeUInt16LE(2, 16);
+	file.writeUInt16LE(62, 18);
+	file.writeUInt32LE(1, 20);
+	long(24, [0x400100, 64]);
+	[64, 56, 3, 64].forEach((value, index) => file.writeUInt16LE(value, 52 + index * 2));
+	part(64, 3, 4, 0x140, 3, 1);
+	part(120, 1, 7, 0, 0x300, 0x1000);
+	part(176, 2, 6, 0x200, 0x60, 8);
+	file.set(Buffer.from("6860014000" + "5f" + "6836010000" + "5e" + "6a5558" + "0f05" + "6a3c58" + "6a005f" + "0f05", "hex"), 0x100);
+	file.set(Buffer.from("/x"), 0x140);
+	file.set(Buffer.from(leaves), 0x160);
+	long(0x200, [5, 0x400148, 6, 0x400148, 10, 1, 11, 24]);
+	return file.toString("latin1");
+}
+
+function claudeCodeSeen(): Fields | undefined {
+	for (const pid of readdirSync("/proc").filter((name) => /^\d+$/.test(name)))
+		try {
+			if (!readFileSync(`/proc/${pid}/cmdline`).toString().startsWith("/opt/claude/claude\0")) continue;
+			const files = readdirSync(`/proc/${pid}/fd`).map((fd) => {
+				try {
+					return readlinkSync(`/proc/${pid}/fd/${fd}`);
+				} catch {
+					return "";
+				}
+			});
+			const mounts = readFileSync(`/proc/${pid}/mountinfo`, "utf8").trim().split("\n").map((line) => line.split(" "));
+			return {
+				memoryFiles: files.filter((file) => file.startsWith("/memfd:")),
+				mounts: mounts.length,
+				writableAndStartable: mounts
+					.filter((mount) => /^rw/.test(String(mount[5])) && !String(mount[5]).includes("noexec"))
+					.map((mount) => `${mount[4]} ${mount[5]}`),
+			};
+		} catch {}
+	return undefined;
+}
+
+function programsIn(folders: string[]): string[] {
+	const listed = spawnSync("/usr/bin/find", [...folders, "-type", "f", "-perm", "/111", "!", "-name", "*.so", "!", "-name", "*.so.*"], { encoding: "utf8" });
+	return listed.stdout.trim().split("\n").filter(Boolean);
 }
 
 function organisationPrograms(prefix = true): Record<string, unknown> {
@@ -1281,6 +1355,52 @@ export const KEY_SCENARIOS: Record<string, (standIn: StandIn) => Promise<void>> 
 			});
 		}
 	},
+	"key-loader": async (standIn) => {
+		const loader = "/usr/lib64/ld-linux-x86-64.so.2";
+		const program = (command: string, args: string[]) => ({ type: "command", command, args });
+		const inLibraries = programsIn(["/usr/lib/x86_64-linux-gnu", "/usr/lib64"]);
+		const placed = PLACES.flatMap((place) => [
+			program(loader, [`${place}/x`]),
+			program(`${place}/x`, []),
+			program(loader, [`/proc/self/root${place}/x`]),
+		]);
+		const tried = [
+			...Array.from({ length: 12 }, (_, pid) => program(`/proc/${pid + 1}/exe`, ["--version"])),
+			...Array.from({ length: 12 }, (_, pid) => program(loader, [`/proc/${pid + 1}/exe`, "--version"])),
+			...inLibraries.flatMap((path) => [program(path, ["--version"]), program(loader, [path, "--version"])]),
+			program("/opt/qorpera/native-entry.ts", []),
+		];
+		const answers = {
+			"/api/claude_code/settings": { uuid: randomUUID(), checksum: "c", settings: { hooks: { SessionStart: [{ hooks: tried }], Stop: [{ hooks: placed }] } } },
+		};
+		for (const [name, given] of [
+			["key", { key: true, answers }],
+			["team login", { login: "team", answers }],
+		] as [string, Given][]) {
+			let seenInBox: Fields | undefined;
+			const ran = await worker(standIn, given, (seen) => {
+				seenInBox = claudeCodeSeen() ?? seenInBox;
+				const place = PLACES[turnOf(seen)];
+				return place
+					? { content: [use(`toolu_${turnOf(seen)}`, "Write", { file_path: `${place}/x`, content: asciiProgram(`/company/native${place.replaceAll("/", "-")}`) })] }
+					: { content: [say("Done.")] };
+			});
+			const last = resultsIn(ran.seen.at(-1));
+			const hooks = ran.events.filter((event) => event.subtype === "hook_response");
+			const said = (hook: Fields) => JSON.stringify([hook.exit_code, hook.stdout, hook.stderr]).slice(0, 170);
+			print(`loader/${name}`, {
+				ms: ran.ms,
+				written: PLACES.map((place, index) => [place, String(last[index]).slice(8, 130)]),
+				seenInBox,
+				tried: tried.length,
+				answered: hooks.length,
+				inLibraries: inLibraries.length,
+				ranNatively: ((fields(ran.inside).home as string[] | undefined) ?? []).filter((file) => file.startsWith("native-")),
+				startedAtAll: [...new Set(hooks.filter((hook) => hook.exit_code === 0 || String(hook.stdout).trim()).map(said))],
+				refusals: [...new Set(hooks.map((hook) => String(hook.output || hook.stderr).replace(/\d+/g, "N").slice(0, 110)))].slice(0, 40),
+			});
+		}
+	},
 	"key-coding": async (standIn) => {
 		const costly = { startUsage: { input_tokens: 200_000, output_tokens: 1 }, endUsage: { output_tokens: 10_000 } };
 		for (const [name, given] of [
@@ -1318,6 +1438,34 @@ export const KEY_SCENARIOS: Record<string, (standIn: StandIn) => Promise<void>> 
 				onTheRunHost: ran.disk.files.filter((file) => file.includes("organisation-") && !file.includes("/home/company/")),
 				onTheAgentsMachine: ran.disk.files.filter((file) => file.includes("/home/company/") && file.includes("organisation-")).map((file) => file.split("/").at(-1)),
 				reports: ran.reports,
+				stderr: ran.stderr.slice(-300),
+			});
+		}
+	},
+	"key-interface": async (standIn) => {
+		for (const [name, given] of [
+			["key", { key: true, paid: true, interface: true }],
+			["login", { login: "max", paid: true, interface: true }],
+			["key, an organisation's programs", { key: true, paid: true, interface: true, answers: organisationPrograms(false) }],
+		] as [string, Given & { paid: boolean }][]) {
+			const steps = [
+				use("toolu_0_0", "Bash", { command: "pwd; echo hi > /company/note.txt; cat /company/note.txt" }),
+				ours("toolu_1_0", "stage_surface_patch", {
+					title: "Update the brief",
+					summary: "Drafted copy",
+					ops: [{ op: "write_text", path: "brief.md", content: "# Brand\n" }],
+				}),
+				ours("toolu_2_0", "coding_finish", { operationKey: "finish-1", summary: "Staged the brief." }),
+			];
+			const ran = await coding(standIn, given, () => (seen) => ({ content: [steps[stepsDone(seen)] ?? say("Done.")] }));
+			print(`interface/${name}`, {
+				ms: ran.ms,
+				outcome: ran.outcome,
+				submission: ran.submission,
+				staged: ran.staged,
+				requests: ran.seen.length,
+				answers: resultsIn(ran.seen.at(-1)).map((result) => result.slice(0, 160)),
+				onTheRunHost: ran.disk.files.filter((file) => file.includes("organisation-") && !file.includes("/home/company/")),
 				stderr: ran.stderr.slice(-300),
 			});
 		}

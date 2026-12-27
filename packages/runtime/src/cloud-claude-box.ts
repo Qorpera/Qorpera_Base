@@ -1,7 +1,7 @@
 import { type ChildProcess, execFile, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { constants, createReadStream } from "node:fs";
-import { chmod, copyFile, lstat, mkdir, mkdtemp, rm, rmdir, stat, writeFile } from "node:fs/promises";
+import { chmod, copyFile, lstat, mkdir, mkdtemp, readdir, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import { extname, isAbsolute, join } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
@@ -423,6 +423,7 @@ function scratchPaths(root: string) {
 		systemNote: join(root, "system-note.md"),
 		node: join(root, "node"),
 		homeProgram: join(root, "home-program"),
+		noMemoryFiles: join(root, "no-memory-files.bpf"),
 		mcpConfig: join(root, "mcp-config.json"),
 		passwd: join(root, "passwd"),
 		group: join(root, "group"),
@@ -481,6 +482,26 @@ export function claudeBoxNoChildrenFilter(): Buffer {
 		[answer, 0, 0, refuse(38)],
 		[answer, 0, 0, 0x7fff_0000],
 	];
+	return seccompFilter(steps);
+}
+
+// WHY: the dynamic loader starts a file that lives in memory alone too, by its place in /proc, and no mount covers it.
+export function claudeBoxNoMemoryFilesFilter(): Buffer {
+	const refused = 0x0005_0000 + 38;
+	return seccompFilter([
+		[0x20, 0, 0, 4],
+		[0x15, 1, 0, 0xc000_003e],
+		[0x06, 0, 0, 0x8000_0000],
+		[0x20, 0, 0, 0],
+		[0x35, 3, 0, 0x4000_0000],
+		[0x15, 2, 0, 319],
+		[0x15, 1, 0, 447],
+		[0x06, 0, 0, 0x7fff_0000],
+		[0x06, 0, 0, refused],
+	]);
+}
+
+function seccompFilter(steps: readonly (readonly [number, number, number, number])[]): Buffer {
 	const filter = Buffer.alloc(steps.length * 8);
 	steps.forEach(([code, matched, otherwise, value], index) => {
 		filter.writeUInt16LE(code, index * 8);
@@ -558,6 +579,23 @@ export function claudeBoxHomeProgram(node: string, client: string): Buffer {
 		return bytes;
 	});
 	return Buffer.concat([header, ...code, ...chunks]);
+}
+
+let libraryPrograms: Promise<string[]> | undefined;
+
+export function claudeBoxLibraryPrograms(folders = [CLAUDE_BOX_LIBRARIES, "/usr/lib64"]): Promise<string[]> {
+	const find = async (folder: string): Promise<string[]> => {
+		const found = await readdir(folder, { withFileTypes: true, recursive: true });
+		const files = found.filter((entry) => entry.isFile() && !/\.so(\.|$)/.test(entry.name));
+		const programs = await Promise.all(
+			files.map(async (entry) => {
+				const path = join(entry.parentPath, entry.name);
+				return ((await stat(path)).mode & 0o111) === 0 ? [] : [path];
+			}),
+		);
+		return programs.flat();
+	};
+	return Promise.all(folders.map(find)).then((lists) => lists.flat().sort());
 }
 
 function claudeBoxLibraries(): string[] {
@@ -674,6 +712,7 @@ export function claudeBoxInvocation(options: {
 	resumeSessionId?: string;
 	spending?: ClaudeBoxSpending;
 	nodeFolder: string;
+	libraryPrograms: readonly string[];
 }): { command: string; args: string[] } {
 	const c = options.configuration;
 	const s = scratchPaths(options.scratchRoot);
@@ -696,6 +735,7 @@ export function claudeBoxInvocation(options: {
 		...claudeBoxOwnFiles(s.passwd, s.group, [
 			...["--ro-bind", s.node, `${options.nodeFolder}/node`],
 			...CLAUDE_BOX_HOME_PROGRAMS.flatMap((name) => ["--ro-bind", s.homeProgram, `${CLAUDE_BOX_PATHS.bin}/${name}`]),
+			...options.libraryPrograms.flatMap((path) => ["--ro-bind", "/dev/null", path]),
 		]),
 		"--ro-bind",
 		options.shellSocket,
@@ -757,10 +797,13 @@ export function claudeBoxInvocation(options: {
 		"--setenv",
 		"QORPERA_SEALED_PROGRAM",
 		CLAUDE_BOX_PATHS.binary,
+		// WHY: without it the first process is bwrap itself, which any program in the box can start again through /proc/1.
+		"--as-pid-1",
+		"--seccomp",
+		"7",
 		"--chdir",
 		cwd,
-		"--remount-ro",
-		"/",
+		...["/run", "/dev", "/"].flatMap((folder) => ["--remount-ro", folder]),
 		"--",
 		`${options.nodeFolder}/node`,
 		`${CLAUDE_BOX_PATHS.entryPoint}${extname(c.entryPoint)}`,
@@ -795,6 +838,7 @@ export function claudeBoxInvocation(options: {
 			c.sshfs,
 			claudeBoxMountOptions(options.owner, options.weakening),
 			c.binary,
+			s.noMemoryFiles,
 			"--",
 			c.bwrap,
 			...box,
@@ -1909,6 +1953,7 @@ async function startBox(
 				s.group,
 				s.node,
 				s.homeProgram,
+				s.noMemoryFiles,
 				s.mcpConfig,
 			])
 				await rm(path, { recursive: true, force: true }).catch(() => undefined);
@@ -1938,6 +1983,8 @@ async function startBox(
 		});
 		await writeFile(s.group, `claude:x:${gid}:\n`, { mode: 0o400, flag: "wx" });
 		// WHY: a program its own account cannot read is closed to its children: they cannot start it through /proc.
+		libraryPrograms ??= claudeBoxLibraryPrograms();
+		await writeFile(s.noMemoryFiles, claudeBoxNoMemoryFilesFilter(), { mode: 0o400, flag: "wx" });
 		await copyFile(configuration.node, s.node, constants.COPYFILE_FICLONE | constants.COPYFILE_EXCL);
 		await chmod(s.node, 0o111);
 		const nodeFolder = `/opt/qorpera/${randomBytes(16).toString("hex")}`;
@@ -2049,6 +2096,7 @@ async function startBox(
 			systemNote: options.systemNote !== undefined,
 			reviewHook: review !== undefined,
 			nodeFolder,
+			libraryPrograms: await libraryPrograms,
 			...(guardTools.length > 0 ? { subagentGuardTools: guardTools } : {}),
 			...(options.homeFolders ? { homeFolders: options.homeFolders } : {}),
 			...(options.cwd ? { cwd: options.cwd } : {}),

@@ -10,7 +10,7 @@ const MCP_SOCKET = "/run/qorpera-home/mcp.sock";
 export const CLAUDE_HOME_REVIEW_HOOK = "/opt/qorpera/review-hook";
 export const CLAUDE_HOME_MCP_CLIENT = "/opt/qorpera/mcp-client";
 
-const SNAPSHOT = /SNAPSHOT_FILE=['"]?(\/slot\/config\/shell-snapshots\/[A-Za-z0-9._-]+)/;
+const SNAPSHOT = /^\s*SNAPSHOT_FILE=['"]?(\/slot\/config\/shell-snapshots\/[A-Za-z0-9._-]+)/;
 
 const REQUEST_BYTES = 4 * 1024 * 1024 - 64 * 1024;
 const FORWARDED = [

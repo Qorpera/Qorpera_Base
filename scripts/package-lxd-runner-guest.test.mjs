@@ -441,7 +441,7 @@ test("qorpera-claude-box-stage ends a box whose own program it cannot make unsta
 			"/bin/bash",
 			[
 				"-c",
-				'exec 4</dev/null 5>/dev/null; exec /bin/bash "$1" "$2" "$3" passive /bin/sleep -- /bin/sleep 4',
+				'exec 4</dev/null 5>/dev/null; exec /bin/bash "$1" "$2" "$3" passive /bin/sleep /dev/null -- /bin/sleep 4',
 				"_",
 				join(repositoryRoot, "deploy/claude-box/qorpera-claude-box-stage.sh"),
 				mnt,
@@ -456,7 +456,7 @@ test("qorpera-claude-box-stage ends a box whose own program it cannot make unsta
 	}
 });
 
-test("qorpera-claude-box-stage bounds sshfs teardown with SIGKILL and preserves the box exit code", async () => {
+test("qorpera-claude-box-stage hands the box its filter, bounds sshfs teardown with SIGKILL and preserves the box exit code", async () => {
 	const work = await mkdtemp(join(tmpdir(), "qorpera-claude-box-stage-test-"));
 	let sshfsPid = 0;
 	try {
@@ -478,18 +478,21 @@ test("qorpera-claude-box-stage bounds sshfs teardown with SIGKILL and preserves 
 			`#!/bin/sh\ntrap '' TERM\necho $$ > "${pidFile}"\nwhile :; do sleep 1; done\n`,
 			{ mode: 0o755 },
 		);
+		const filter = join(work, "filter");
+		await writeFile(filter, "filter\n");
 		const started = Date.now();
 		const stagePath = join(repositoryRoot, "deploy/claude-box/qorpera-claude-box-stage.sh");
 		const run = spawnSync(
 			"/bin/bash",
 			[
 				"-c",
-				'exec 4</dev/null 5>/dev/null; exec /bin/bash "$1" "$2" "$3" passive /bin/false -- /bin/sh -c \'while [ ! -s "$1" ]; do sleep 0.01; done; exit 7\' _ "$4"',
+				'exec 4</dev/null 5>/dev/null; exec /bin/bash "$1" "$2" "$3" passive /bin/false "$5" -- /bin/sh -c \'while [ ! -s "$1" ]; do sleep 0.01; done; [ "$(cat <&7)" = filter ] || exit 9; exit 7\' _ "$4"',
 				"_",
 				stagePath,
 				mnt,
 				stubSshfs,
 				pidFile,
+				filter,
 			],
 			{
 				cwd: work,
