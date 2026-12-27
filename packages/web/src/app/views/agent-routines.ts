@@ -10,6 +10,7 @@ import {
 	describeCloudRoutineTrigger,
 	parseCloudRoutineTrigger,
 } from "@qorpera/cloud-client/cloud-routines";
+import { ClaudeKeyInTextError } from "../../cloud/client.ts";
 import { WebCompanyFolderRejectedError, withProblems } from "../../cloud/company-folder-writes.ts";
 import { planLogin, type WebMemberConnection } from "../../cloud/native-subscription.ts";
 import { CLAUDE_PAYER, claudeRefused } from "../../cloud/payer.ts";
@@ -1631,16 +1632,19 @@ export class AgentRoutines {
 				if (error instanceof WebRoutineChangedError) after = routine ? "reopen" : "made";
 				else if (error instanceof WebRoutineGoneError && routine) after = "gone";
 				else
-					status.textContent = claudeRefused(error)
-						? claudeCannotStart()
-						: error instanceof WebRoutineLoginRefusedError
-							? refusalWords(error.reason)
-							: error instanceof WebRoutineNoPayerError
-								? noPayer()
-								: error instanceof WebCompanyFolderRejectedError
-									? // Nothing was written; the file's or the hook's problems say why, in English.
-										withProblems(t("The routine could not be saved."), error.problems)
-									: t("The routine could not be saved. Your draft is still here.");
+					status.textContent =
+						error instanceof ClaudeKeyInTextError
+							? error.message
+							: claudeRefused(error)
+								? claudeCannotStart()
+								: error instanceof WebRoutineLoginRefusedError
+									? refusalWords(error.reason)
+									: error instanceof WebRoutineNoPayerError
+										? noPayer()
+										: error instanceof WebCompanyFolderRejectedError
+											? // Nothing was written; the file's or the hook's problems say why, in English.
+												withProblems(t("The routine could not be saved."), error.problems)
+											: t("The routine could not be saved. Your draft is still here.");
 			} finally {
 				this.#busy = false;
 				// A form whose new routine was made stays shut until it opens on that routine: its save id is done, and a

@@ -14,7 +14,7 @@
  * again). */
 
 import { holdsClaudeKey } from "../cloud/claude-key-text.ts";
-import { describeError } from "../cloud/client.ts";
+import { claudeKeyInText, describeError } from "../cloud/client.ts";
 import {
 	type CodingHarness,
 	type CodingSession,
@@ -29,7 +29,7 @@ import {
 import { modelName } from "../cloud/session-model.ts";
 import type { HostedStaffAgent, JsonValue } from "../cloud/types.ts";
 import { agentFigure } from "./avatar.ts";
-import { claudeHoldText, claudeKeyInText } from "./claude-words.ts";
+import { claudeHoldText } from "./claude-words.ts";
 import {
 	conversationTimestampLabel,
 	conversationTimestampTitle,

@@ -1314,6 +1314,63 @@ describe("a member who pays with an API key", () => {
 		expect(f.company.memberChats.send(userB.id, KEY_TEXT)).toBe(false);
 	});
 
+	it("never sends a key in the answer on a card, and says so there", async () => {
+		const f = await open({ claude: paysByKey(), logins: [apiKey()] });
+		const answer = vi.spyOn(f.api, "answerInteraction").mockResolvedValue({ inputId: id(121), position: 1 });
+		const review = vi.spyOn(f.api, "answerActionReview");
+		const answers: Record<string, string[] | { token: string }>[] = [
+			{ values: [KEY_TEXT] },
+			{ fields: { token: KEY_TEXT } },
+		];
+		for (const typed of answers) {
+			await expect(f.company.answerInteraction(session.sessionId, id(60), "answered", typed)).rejects.toThrow(
+				NOT_SENT,
+			);
+			expect(f.conversation.get().interactionError).toBe(NOT_SENT);
+			expect(f.conversation.get().interactionAnswers).toBeUndefined();
+		}
+		await expect(f.company.answerActionReview(session.sessionId, id(61), "allow_once", KEY_TEXT)).rejects.toThrow(
+			NOT_SENT,
+		);
+		expect([answer, review].map((call) => call.mock.calls.length)).toEqual([0, 0]);
+		await f.company.answerInteraction(session.sessionId, id(60), "answered", { values: ["Blue"] });
+		expect(answer).toHaveBeenCalledTimes(1);
+	});
+
+	it("asks its question also where Claude cannot pay", async () => {
+		for (const claude of [
+			{ runs: true, state: "none" },
+			{ runs: true, state: "sign_in", email: "me@example.com" },
+		] as const) {
+			const logins = [
+				claudeLogin(60, { inUse: claude.state === "sign_in", needsSignIn: claude.state === "sign_in" }),
+			];
+			const f = await open({ claude, logins: [...logins, apiKey({ inUse: false })] });
+			loginRow(f)!.click();
+			[...loginPage(f).querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')]
+				.find((item) => item.textContent === "Claude API key …cdef")!
+				.click();
+			await settle();
+			expect(line(f)).toContain(`Use your API key for new Claude work?${COSTS}`);
+			press(f, "Use the key");
+			await settle();
+			expect(f.native.useClaude).toHaveBeenCalledWith(id(64), expect.any(AbortSignal), true);
+			f.view.dispose();
+			document.body.replaceChildren();
+		}
+	});
+
+	it("sends a member with an unused key to Use this, not to a model the menu lacks", async () => {
+		const f = await open({ logins: [apiKey({ inUse: false })] });
+		expect(line(f)).toBe(
+			"Your Claude API key is not in use. Press Use this in Settings → AI subscriptions, or connect ChatGPT there.",
+		);
+		f.view.dispose();
+		document.body.replaceChildren();
+		const plan = await open({ logins: [claudeLogin(60, { inUse: true }), apiKey({ inUse: false })] });
+		expect(line(plan)).toBe(CONNECT);
+	});
+
 	it("reads the key of a paused and a failed run for its owner only", () => {
 		const owned = { provider: "anthropic", kind: "api_key", keyHint: "…cdef", holdReason: "credit" };
 		const run = (own: boolean) =>

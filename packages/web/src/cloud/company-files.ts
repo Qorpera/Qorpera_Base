@@ -6,6 +6,7 @@ import {
 } from "@qorpera/cloud-client/cloud-member-folder";
 import { withCloudDeadline } from "@qorpera/cloud-client/cloud-request";
 import type { Cloud } from "./client.ts";
+import { refuseClaudeKey } from "./client.ts";
 import { type CodeDownloadCalls, codeDownloadCalls } from "./code-downloads.ts";
 import { memberRouteTarget } from "./deployment-config.ts";
 import { forgetKeptObjects, KeptObjects } from "./kept-objects.ts";
@@ -111,9 +112,11 @@ export class WebCompanyFiles {
 			kept: memberFileCache(memberId).kept,
 			fetch: async (input, init) => {
 				this.current();
+				const address = input instanceof Request ? input.url : String(input);
+				if (/\/rest\/v1\/rpc\/|\/v1\/company-data\//.test(address)) refuseClaudeKey(init?.body);
 				// Enable the public bridge only after its deployment has been accepted.
 				// This is a configured transport selection, never a fallback after a write.
-				const target = memberRouteTarget(cloud.config, input instanceof Request ? input.url : String(input));
+				const target = memberRouteTarget(cloud.config, address);
 				const response = await fetch(input instanceof Request ? new Request(target, input) : target, {
 					...init,
 					credentials: "omit",

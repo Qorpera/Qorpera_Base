@@ -403,8 +403,8 @@ export const AGENTS: Record<string, string> = {
 	"tomorrow {time}": "i morgen {time}",
 	"Paused: {name}'s Claude account no longer pays for it here":
 		"På pause: {name}s Claude-konto kan ikke længere betale for den",
-	"Paused: your Claude API key no longer pays for it here. Add a key in Settings, then turn it on again":
-		"På pause: din Claude API-nøgle kan ikke længere betale for den. Tilføj en nøgle under Indstillinger, og slå den til igen",
+	"Paused: your Claude API key no longer pays for it here. Add a key in Settings and press Use this, then turn it on again":
+		"På pause: din Claude API-nøgle kan ikke længere betale for den. Tilføj en nøgle under Indstillinger, tryk på Brug denne, og slå den så til igen",
 	"Paused: your Claude API key no longer pays for it here":
 		"På pause: din Claude API-nøgle kan ikke længere betale for den",
 	"This ran on the Claude account of someone who has left. Open it to use your own login.":

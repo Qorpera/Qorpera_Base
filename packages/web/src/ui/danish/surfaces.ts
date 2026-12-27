@@ -1370,8 +1370,8 @@ export const SURFACES: Record<string, string> = {
 	"Runs on your Claude API key.": "Kører på din Claude API-nøgle.",
 	"Your Claude API key is busy with other work. Work here starts when there is room.":
 		"Din Claude API-nøgle er optaget af andet arbejde. Arbejdet her starter, når der er plads.",
-	"Your Claude API key no longer pays for work here, so it has stopped. Add a key in Settings → AI subscriptions, then reply here to go on.":
-		"Din Claude API-nøgle betaler ikke længere for arbejdet her, så det er stoppet. Tilføj en nøgle under Indstillinger → AI-abonnementer, og svar så her for at gå videre.",
+	"Your Claude API key no longer pays for work here, so it has stopped. Add a key in Settings → AI subscriptions and press Use this, then reply here to go on.":
+		"Din Claude API-nøgle betaler ikke længere for arbejdet her, så det er stoppet. Tilføj en nøgle under Indstillinger → AI-abonnementer, tryk på Brug denne, og svar så her for at gå videre.",
 	"This session ran on the Claude account of someone who has left.":
 		"Sessionen kørte på en Claude-konto fra en, der ikke er her længere.",
 	"Runs on {name}'s Claude account.": "Kører på {name}s Claude-konto.",
@@ -1389,8 +1389,8 @@ export const SURFACES: Record<string, string> = {
 		"Arbejdet stoppede, før det var færdigt. Det kørte på en Claude-konto fra en, der ikke er her længere. Start din egen session for at gå videre.",
 	"The work on {name}'s Claude account stopped before it was done. Only {name} can go on here.":
 		"Arbejdet på {name}s Claude-konto stoppede, før det var færdigt. Kun {name} kan gå videre her.",
-	"The work stopped because your Claude API key no longer works. Add a key in Settings → AI subscriptions, then reply here to go on.":
-		"Arbejdet stoppede, fordi din Claude API-nøgle ikke virker længere. Tilføj en nøgle under Indstillinger → AI-abonnementer, og svar så her for at gå videre.",
+	"The work stopped because your Claude API key no longer works. Add a key in Settings → AI subscriptions and press Use this, then reply here to go on.":
+		"Arbejdet stoppede, fordi din Claude API-nøgle ikke virker længere. Tilføj en nøgle under Indstillinger → AI-abonnementer, tryk på Brug denne, og svar så her for at gå videre.",
 	"The next run waits until {name}'s Claude account works again":
 		"Næste kørsel venter, til {name}s Claude-konto virker igen",
 	"{name}'s Claude account can't pay right now. The next run waits until {time}":
@@ -1399,8 +1399,8 @@ export const SURFACES: Record<string, string> = {
 		"Næste kørsel venter, til {name}s Claude-konto kan betale igen",
 	"Paused: it ran on the Claude account of someone who has left":
 		"På pause: den kørte på en Claude-konto fra en, der ikke er her længere",
-	"Your Claude API key no longer pays for it. Add a key in Settings, and it starts by itself at its next time":
-		"Din Claude API-nøgle betaler ikke længere for den. Tilføj en nøgle under Indstillinger, så starter den selv næste gang",
+	"Your Claude API key no longer pays for it. Once a key is in use in Settings, it starts by itself at its next time":
+		"Din Claude API-nøgle betaler ikke længere for den. Når en nøgle er i brug under Indstillinger, starter den selv næste gang",
 	"{name}'s Claude account no longer pays for it. It starts by itself at its next time once {name} has fixed that":
 		"{name}s Claude-konto betaler ikke længere for den. Den starter selv næste gang, når {name} har ordnet det",
 	"This runs on {name}'s Claude account. Only {name} can change it or turn it on.":

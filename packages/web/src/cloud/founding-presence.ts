@@ -1,5 +1,6 @@
 import { PresenceSignatures } from "@qorpera/cloud-client/presence-signatures";
 import { REALTIME_SUBSCRIBE_STATES, type RealtimeChannel } from "@supabase/supabase-js";
+import { holdsClaudeKey } from "./claude-key-text.ts";
 import { type Cloud, CloudRpcError } from "./client.ts";
 import { array, cloudRecord, cloudUuid, UUID_PATTERN } from "./parse.ts";
 import { freeTopicWithin, heldChannels } from "./realtime-channel.ts";
@@ -447,6 +448,7 @@ export function joinFoundingPresence(
 			track();
 		},
 		sendLive(at, text, caret, typing, own) {
+			if (holdsClaudeKey(text)) return;
 			const words = text.slice(0, FOUNDING_LIVE_MAX_UNITS);
 			const place = caret === null ? null : Math.max(0, Math.min(caret, words.length));
 			publish("live", [at, words, place, typing, own], { field: at, text: words, caret: place, typing, own });

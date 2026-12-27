@@ -432,6 +432,34 @@ describe("adding a key in Settings", () => {
 		expect(words.size).toBe(5);
 	});
 
+	it("never takes a key saved elsewhere as proof that this one was saved", async () => {
+		const refusal = (code: string) => new CloudRpcError("qorpera_begin_claude_key_save", { code, message: "x" }, 409);
+		const other = key({ loginId: id(76), keyHint: "…zzzz", inUse: true });
+		for (const [error, words] of [
+			[
+				refusal("23505"),
+				"You already have a Claude API key, so this one was not saved. Use Replace key on it instead.",
+			],
+			[refusal("55000"), "The key could not be saved. Paste it and try again."],
+			[new ClaudeKeyRefusedError("not_accepted"), "Anthropic did not accept this key. Check it and paste it again."],
+			[new TypeError("Failed to fetch"), "The key could not be saved. Paste it and try again."],
+		] as const) {
+			const f = await open([]);
+			await openForm();
+			box(0).click();
+			box(1).click();
+			f.vault.save.mockImplementationOnce(async () => {
+				f.change([other]);
+				throw error;
+			});
+			await submit();
+			expect(said()).toBe(words);
+			expect(view.el.textContent).not.toContain("The key is saved");
+			expect(f.defaults.set).not.toHaveBeenCalled();
+			view.dispose();
+		}
+	});
+
 	it("reads the list again before it says that a save failed", async () => {
 		const f = await open([]);
 		await openForm();
@@ -486,6 +514,21 @@ describe("adding a key in Settings", () => {
 		expect(f.defaults.set).not.toHaveBeenCalled();
 		expect(view.el.textContent).toContain(
 			"The key is saved and in use. Choose Claude under Default models to use it for new chats and coding.",
+		);
+	});
+
+	it("names the setting in Danish when the default models could not be changed", async () => {
+		setLanguagePreference("da");
+		await open([], { defaults: { conversationModels: ["gpt-6.3-astra"] } });
+		picker()
+			.find((item) => item.textContent === "Claude API-nøgle")!
+			.click();
+		await settle();
+		box(0).click();
+		box(1).click();
+		await submit();
+		expect(view.el.textContent).toContain(
+			"Nøglen er gemt og i brug. Vælg Claude under Standardmodeller for at bruge den til nye chats og kodning.",
 		);
 	});
 

@@ -5,7 +5,14 @@ import { withAbortScopes } from "../cloud/abort-scope.ts";
 import type { CloudApi } from "../cloud/api.ts";
 import type { AppTreeNode, MemberAppLayout, MemberAppLayoutRead } from "../cloud/app-groups.ts";
 import { holdsClaudeKey } from "../cloud/claude-key-text.ts";
-import { CloudRpcError, claudeKeyRefusal, claudeRefusal, connectionLost, describeError } from "../cloud/client.ts";
+import {
+	CloudRpcError,
+	claudeKeyInText,
+	claudeKeyRefusal,
+	claudeRefusal,
+	connectionLost,
+	describeError,
+} from "../cloud/client.ts";
 import { createWebCodingEnvironment } from "../cloud/coding-environment.ts";
 import {
 	type CodingSession,
@@ -98,7 +105,6 @@ import type { WaitingKind, WaitingWork } from "../cloud/waiting-work.ts";
 import { appNoteHeader, appNoteLead, splitAppNote, withReply } from "../cloud/wall-reply.ts";
 import { type WorksForCalls, worksForCalls } from "../cloud/works-for.ts";
 import { attachmentProblemText } from "../ui/attachments.ts";
-import { claudeKeyInText } from "../ui/claude-words.ts";
 import type { FigureChoice } from "../ui/figure-picker.ts";
 import { isGroupChat } from "../ui/group-chat.ts";
 import { type MailAddressCalls, mailboxRefusal } from "../ui/mail-address.ts";
@@ -3500,6 +3506,12 @@ export class CompanyController {
 		this.#watchWork(20_000);
 	}
 
+	#refuseKeyInAnswer(sessionId: string, answer: unknown): void {
+		if (!holdsClaudeKey(answer)) return;
+		this.conversation(sessionId).set({ interactionError: claudeKeyInText() });
+		throw new CardRefusal(claudeKeyInText());
+	}
+
 	async answerInteraction(
 		sessionId: string,
 		interactionId: string,
@@ -3507,6 +3519,7 @@ export class CompanyController {
 		answer: Record<string, JsonValue> = {},
 	): Promise<void> {
 		this.assertCanSend(sessionId);
+		this.#refuseKeyInAnswer(sessionId, answer);
 		await this.#submitCardAnswer(sessionId, interactionId, { outcome, answer }, async () => {
 			return this.#payCard(
 				sessionId,
@@ -3537,6 +3550,7 @@ export class CompanyController {
 			store.set({ interactionError: answerRefusal(error) });
 			throw error;
 		}
+		this.#refuseKeyInAnswer(sessionId, ruleText);
 		await this.#submitCardAnswer(
 			sessionId,
 			reviewId,

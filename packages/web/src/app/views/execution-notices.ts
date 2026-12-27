@@ -98,8 +98,8 @@ function sentence(
 			if (key)
 				return `${stopped} ${
 					subject.automation
-						? t("It goes on by itself once you add a key in Settings.")
-						: t("Add a key in Settings, then turn it on again.")
+						? t("It goes on by itself once a key is in use in Settings.")
+						: t("Add a key in Settings and press Use this, then turn it on again.")
 				}`;
 			return `${stopped} ${
 				subject.automation

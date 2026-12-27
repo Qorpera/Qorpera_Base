@@ -120,6 +120,12 @@ async function setup(useBridge = true) {
 
 const urls = (fetch: { mock: { calls: unknown[][] } }) => fetch.mock.calls.map(([url]) => String(url));
 
+it("searches the company's files for no Anthropic API key", async () => {
+	const f = await setup();
+	await expect(f.company.folder().search("sk-ant-api03-FixtureKeyNotReal0123456789", 10, f.signal)).rejects.toThrow();
+	expect(f.fetch).not.toHaveBeenCalled();
+});
+
 describe("the product's member folder transport", () => {
 	it("routes the member routes through the member company gateway once it is configured", async () => {
 		const f = await setup();

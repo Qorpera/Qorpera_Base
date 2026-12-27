@@ -184,6 +184,19 @@ describe("a founding table's live presence", () => {
 		expect(last(annaTab.tabs)?.[0]).toMatchObject({ userId: bo, visible: false, field: null });
 	});
 
+	it("never passes on words with an Anthropic API key in them", async () => {
+		const hub = new Hub();
+		const annaTab = open(hub, anna);
+		const boTab = open(hub, bo);
+		await settle();
+		boTab.handle.sendLive("vision", "Coffee sk-ant-api03-FixtureKeyNotReal0123456789", 6, true, true);
+		await settle();
+		expect(annaTab.lives).toEqual([]);
+		boTab.handle.sendLive("vision", "Coffee", 6, true, true);
+		await settle();
+		expect(annaTab.lives).toHaveLength(1);
+	});
+
 	it("passes on a tab's signed words and caret, and drops forged, replayed and stranger messages", async () => {
 		const hub = new Hub();
 		const annaTab = open(hub, anna);

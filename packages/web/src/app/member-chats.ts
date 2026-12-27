@@ -1,5 +1,5 @@
 import { holdsClaudeKey } from "../cloud/claude-key-text.ts";
-import { CloudRpcError } from "../cloud/client.ts";
+import { CloudRpcError, claudeKeyInText } from "../cloud/client.ts";
 import {
 	MEMBER_CHAT_PAGE,
 	MEMBER_CHAT_READ_MAX,
@@ -16,7 +16,6 @@ import {
 	memberChatImageName,
 } from "../cloud/member-chats.ts";
 import { type SessionAttachmentProblem, sessionAttachmentProblem } from "../cloud/session-attachments.ts";
-import { claudeKeyInText } from "../ui/claude-words.ts";
 import { pictureSha256 } from "../ui/picture-file.ts";
 import { t } from "../ui/preferences.ts";
 import { Store } from "./state.ts";

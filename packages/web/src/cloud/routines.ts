@@ -31,7 +31,8 @@ import {
 	type SurfaceClaude,
 } from "@qorpera/cloud-client/surfaces";
 import { isRecord } from "@qorpera/contracts";
-import { type Cloud, CloudRpcError } from "./client.ts";
+import { addsClaudeKey } from "./claude-key-text.ts";
+import { ClaudeKeyInTextError, type Cloud, CloudRpcError, refuseClaudeKey } from "./client.ts";
 import {
 	deleteStateFile,
 	folderNames,
@@ -739,6 +740,7 @@ export function createWebRoutines(
 			conclusion: null,
 			instructions: fields.instructions,
 		});
+		refuseClaudeKey(text);
 		const tried = new Set<string>();
 		for (let attempt = 1; ; attempt++) {
 			const agent = (await from.stateFolders(signal)).agents.find(
@@ -803,6 +805,7 @@ export function createWebRoutines(
 		let known = base;
 		for (let attempt = 0; ; attempt++) {
 			const text = rewriteRoutine(known.text, known.file, editOf(draft, known.file));
+			if (addsClaudeKey(text, known.text)) throw new ClaudeKeyInTextError();
 			const file = routineOf(known.path, text);
 			if (JSON.stringify(file) === JSON.stringify(known.file)) return attempt ? "saved" : "unchanged";
 			await login();

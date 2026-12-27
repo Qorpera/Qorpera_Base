@@ -9,7 +9,13 @@ import {
 import type { SurfaceAutomationSummary, SurfaceSession, SurfaceSummary } from "@qorpera/contracts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { automationOwnerView } from "../src/app/automation-owner.ts";
-import { claudeCannotStart, claudeLine, closedByClaude } from "../src/app/surface-claude.ts";
+import {
+	automationClaudeNote,
+	claudeCannotStart,
+	claudeLine,
+	closedByClaude,
+	routineClaudeNote,
+} from "../src/app/surface-claude.ts";
 import type { AutomationLogin, SurfacesStore } from "../src/app/surfaces-store.ts";
 import { AppWorkbenchView } from "../src/app/views/app-workbench-view.ts";
 import { SurfaceAgentsWindow } from "../src/app/views/surface-agents-window.ts";
@@ -782,11 +788,22 @@ describe("a session on the member's own API key", () => {
 			used_up: `You reached the limit you set at Anthropic. Work goes on ${time}.`,
 			sign_in: "Your Claude API key no longer works. Add a new one in Settings → AI subscriptions.",
 			slots: "Your Claude API key is busy with other work. Work here starts when there is room.",
-			ended: "Your Claude API key no longer pays for work here, so it has stopped. Add a key in Settings → AI subscriptions, then reply here to go on.",
+			ended: "Your Claude API key no longer pays for work here, so it has stopped. Add a key in Settings → AI subscriptions and press Use this, then reply here to go on.",
 			off: "Claude can't run work here right now.",
 		};
 		for (const state of SURFACE_CLAUDE_STATES)
 			expect(claudeLine(paid({ ...mine, state, resetsAt: RESET, holdReason: "own_limit" }))).toBe(lines[state]);
+	});
+
+	it("says that a new key must be put in use, for a session, an automation and a routine", () => {
+		const ended = claude({ ...mine, state: "ended" });
+		const automation = { enabled: true, claude: ended } as unknown as SurfaceAutomationSummary;
+		for (const said of [
+			claudeLine(paid({ ...mine, state: "ended" }, { state: "failed" })),
+			routineClaudeNote(ended, false, true),
+		])
+			expect(said).toContain("and press Use this");
+		expect(automationClaudeNote(automation)).toContain("Once a key is in use in Settings");
 	});
 
 	it("reads a teammate's payer without its kind, even if the cloud sent it", async () => {

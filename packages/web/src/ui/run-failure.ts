@@ -215,7 +215,7 @@ const CLAUDE_OUTAGE = phrase(
 const CLAUDE_PASSED_BY = phrase("This waited for a new Claude sign-in. A newer message went on without it.");
 const CLAUDE_KEY_PASSED_BY = phrase("This waited for a working Claude API key. A newer message went on without it.");
 const CLAUDE_KEY_ENDED = phrase(
-	"The Claude API key that paid for this work is gone, so the work stopped. Add a key in Settings → AI subscriptions, or choose another model for this conversation.",
+	"The Claude API key that paid for this work is gone, so the work stopped. Add a key in Settings → AI subscriptions and press Use this, or choose another model for this conversation.",
 );
 const CLAUDE_KEY_REASONS: Partial<Record<RunFailureKind, string>> = {
 	rate_limited: phrase("Claude turned this run away because too many requests came at once. Your API key is fine."),
