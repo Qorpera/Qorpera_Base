@@ -1067,10 +1067,8 @@ export const CONVERSATION: Record<string, string> = {
 		"Claude afviste eller kunne ikke svare på sessionens forespørgsel. Tjek hos Anthropic, hvad din API-nøgle må bruge. Arbejdsområdet er gemt; en opfølgning fortsætter det.",
 	"Claude refused or could not answer the session's request. The member whose account pays for it can look at it in Settings → AI subscriptions. The workspace is kept; a follow-up continues it.":
 		"Claude afviste eller kunne ikke svare på sessionens forespørgsel. Det medlem, hvis konto betaler, kan se på den under Indstillinger → AI-abonnementer. Arbejdsområdet er gemt; en opfølgning fortsætter det.",
-<<<<<<< HEAD
 	"Your Claude API key is not in use. Press Use this in Settings → AI subscriptions, or connect ChatGPT there.":
 		"Din Claude API-nøgle er ikke i brug. Tryk på Brug denne under Indstillinger → AI-abonnementer, eller forbind ChatGPT samme sted.",
-=======
 	"Your Anthropic organisation's settings do not allow Claude to work here. Ask its administrator, or use another key.":
 		"Indstillingerne i din Anthropic-organisation tillader ikke, at Claude arbejder her. Spørg organisationens administrator, eller brug en anden nøgle.",
 	"The Anthropic organisation behind the account that pays does not allow Claude to work here. The member whose account it is can ask its administrator, or use another key.":
@@ -1079,5 +1077,4 @@ export const CONVERSATION: Record<string, string> = {
 		"Nøglen kan ikke bruge denne model. Vælg en anden model eller en nøgle, der kan.",
 	"The key that pays can't use this model. The member whose key it is can choose another model, or a key that can.":
 		"Den nøgle, der betaler, kan ikke bruge denne model. Det medlem, der ejer nøglen, kan vælge en anden model eller en nøgle, der kan.",
->>>>>>> feat/claude-own-key-proof
 };
