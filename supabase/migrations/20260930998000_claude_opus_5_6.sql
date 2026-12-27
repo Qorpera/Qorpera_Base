@@ -7,18 +7,26 @@ $$;
 revoke all on function public.qorpera_claude_model_now(text)
 	from public, anon, authenticated, service_role, qorpera_secret_broker;
 
--- WHY: a runtime refuses a Claude model it does not know, so each bundle says which Opus its runtime takes; those that
--- were here before this migration take 5.5.
-alter table public.qorpera_runtime_bundles add column claude_opus text not null default 'claude-opus-5-5'
-	check (claude_opus in ('claude-opus-5-5', 'claude-opus-5-6'));
-alter table public.qorpera_runtime_bundles alter column claude_opus set default 'claude-opus-5-6';
+-- WHY: a runtime refuses a Claude model it does not know. A bundle's manifest holds the hash of the file that names its
+-- models, and these five are every version of that file with Opus 5.5; the row's age or version says nothing of it.
+create function public.qorpera_bundle_knows_opus_5_6(p_bundle_id uuid)
+returns boolean language sql stable security definer set search_path = '' as $$
+	select not exists (select 1 from public.qorpera_runtime_bundles as bundle
+		where bundle.id = coalesce(p_bundle_id, (select active.runtime_bundle_id from public.qorpera_active_runtime_bundle as active
+				where active.singleton))
+			and bundle.manifest -> 'implementation' ->> 'packages/runtime/src/cloud-runtime-policy.ts' in (
+				'1cd117b672b8ba8b7629e57197582ace610bd4c4fa6122160b6a4adb0ed1ded1',
+				'24e923ef544216d3e953c801e844e39719033159f318f6318a22cce5888882ec',
+				'7468a1b21c3a170e2d2d68ec0b32c5064daeabac162670097fa67028b2e61179',
+				'5d38fe082d4f325c815e69f0b91b7f4f049cb58306befcd78d3351c56963c363',
+				'e4f45862c349f60b8c333dd9d9fdff5ed32c6dc4a557f02a699a62317beaebf6'))
+$$;
 create function public.qorpera_claude_model_for(p_model text, p_bundle_id uuid)
 returns text language sql stable security definer set search_path = '' as $$
-	select case when p_model like 'claude-opus-%' then coalesce((select bundle.claude_opus from public.qorpera_runtime_bundles as bundle
-		where bundle.id = coalesce(p_bundle_id, (select active.runtime_bundle_id from public.qorpera_active_runtime_bundle as active
-			where active.singleton))), 'claude-opus-5-6') else p_model end
+	select case when p_model not like 'claude-opus-%' then p_model
+		when public.qorpera_bundle_knows_opus_5_6(p_bundle_id) then 'claude-opus-5-6' else 'claude-opus-5-5' end
 $$;
-revoke all on function public.qorpera_claude_model_for(text, uuid)
+revoke all on function public.qorpera_bundle_knows_opus_5_6(uuid), public.qorpera_claude_model_for(text, uuid)
 	from public, anon, authenticated, service_role, qorpera_secret_broker;
 
 create function pg_temp.opus_replace(p_function regprocedure, p_old text, p_new text, p_count integer default 1)
@@ -208,7 +216,7 @@ begin$new$),
 	-- WHY: the runtime before this release refuses a routine with a key it does not know.
 	('public.qorpera_agent_routine_view(public.qorpera_cloud_routines,uuid)', $old$'concludedAt', p_routine.concluded_at)$old$,
 		$new$'concludedAt', p_routine.concluded_at)
-		|| case when public.qorpera_routine_refusal(p_routine) is null then '{}'::jsonb
+		|| case when public.qorpera_routine_refusal(p_routine) is null or not public.qorpera_bundle_knows_opus_5_6(null) then '{}'::jsonb
 			else jsonb_build_object('refusal', public.qorpera_routine_refusal(p_routine)) end$new$),
 	('public.qorpera_get_routine_payer(uuid)', $old$'pauseReason', v_routine.pause_reason,$old$,
 		$new$'pauseReason', v_routine.pause_reason, 'refusal', public.qorpera_routine_refusal(v_routine),$new$),
@@ -225,8 +233,11 @@ begin$new$),
 				else 'The background work ended without reporting a result.' end$new$),
 	('public.qorpera_coding_turn_failure(public.qorpera_runtime_workers,text)',
 		$old$	elsif v_job.id is not null and v_code ~ '^[A-Z0-9_]{1,42}(:[A-Z0-9_]{1,42})?$'$old$,
-		$new$	elsif v_code in ('CODING_CLAUDE_MODEL_NOT_ALLOWED', 'CODING_CLAUDE_KEY_NO_ACCESS', 'CODING_CLAUDE_ORGANISATION_SETTINGS') then
+		$new$	elsif v_code in ('CODING_CLAUDE_MODEL_NOT_ALLOWED', 'CODING_CLAUDE_KEY_NO_ACCESS', 'CODING_CLAUDE_ORGANISATION_SETTINGS',
+		'CODING_CLAUDE_DECLINED') then
 		v_report := case v_code
+			when 'CODING_CLAUDE_DECLINED' then 'Claude''s safety rules stopped this request, so the coding turn stopped. The same '
+				|| 'request is likely to be stopped again: word the task differently or choose another model.'
 			when 'CODING_CLAUDE_MODEL_NOT_ALLOWED' then 'The member''s Claude organisation does not allow this model, so the coding '
 				|| 'turn stopped. An admin of that organisation must allow it first; another try or a new sign-in does not help.'
 			when 'CODING_CLAUDE_KEY_NO_ACCESS' then 'The member''s Anthropic API key has no access to this model, so the coding turn '

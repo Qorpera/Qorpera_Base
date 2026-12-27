@@ -11,8 +11,8 @@ export interface RpcCatalogEntry {
 export const RPC_CATALOG_META = {
 	migrationCount: 1017,
 	lastMigration: "20260930998000_claude_opus_5_6.sql",
-	migrationsSha256: "07e9f120acf3a0f3def95b1366fbe98c4924b175e0ab6a74652a6b08c7446cd9",
-	rpcCount: 3335,
+	migrationsSha256: "597ec5fde030b3425a8acef882305bf8c02b15823583e61e6f76c5a5e8fe4bae",
+	rpcCount: 3336,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -245,6 +245,7 @@ export const RPC_CATALOG = {
 	qorpera_broker_principal_event_verifications_due: { overloads: [{ r: ["p_principal_id","p_capability_sha256"], o: [] }], roles: [] },
 	qorpera_broker_principal_github_autosync_due: { overloads: [{ r: ["p_principal_id","p_capability_sha256"], o: [] }], roles: [] },
 	qorpera_broker_principal_google_mailboxes_due: { overloads: [{ r: ["p_principal_id","p_capability_sha256"], o: [] }], roles: [] },
+	qorpera_bundle_knows_opus_5_6: { overloads: [{ r: ["p_bundle_id"], o: [] }], roles: [] },
 	qorpera_bundle_supports_image_model: { overloads: [{ r: ["p_bundle_id"], o: [] }], roles: [] },
 	qorpera_can_authorize_profile: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: ["anon","authenticated","service_role"] },
 	qorpera_can_delete_member_chat_image: { overloads: [{ r: ["p_object_name"], o: [] }], roles: ["authenticated"] },

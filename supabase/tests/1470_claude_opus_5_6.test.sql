@@ -41,6 +41,23 @@ create function pg_temp.opm_automation(p_run jsonb, p_title text) returns uuid l
 	select (pg_temp.cis_host(p_run, 'qorpera_native_surface_manage_automation', jsonb_build_object('p_action', 'create', 'p_title', p_title,
 		'p_prompt', 'Check it', 'p_schedule_summary', 'Every day · 09:00')) ->> 'id')::uuid
 $$;
+create function pg_temp.opm_bundle(p_policy_sha256 text) returns uuid language sql as $$
+	insert into public.qorpera_runtime_bundles(bundle_key, version, manifest, sha256)
+	select made.bundle_key, made.version, made.manifest, encode(extensions.digest(convert_to(made.manifest::text, 'utf8'), 'sha256'), 'hex')
+	from (select bundle.bundle_key, (select max(version) + 1 from public.qorpera_runtime_bundles) as version,
+			bundle.manifest || jsonb_build_object('implementation', coalesce(bundle.manifest -> 'implementation', '{}')
+				|| jsonb_build_object('packages/runtime/src/cloud-runtime-policy.ts', p_policy_sha256)) as manifest
+		from public.qorpera_active_runtime_bundle as active join public.qorpera_runtime_bundles as bundle on bundle.id = active.runtime_bundle_id
+		where active.singleton) as made
+	returning id
+$$;
+create function pg_temp.opm_activate(p_bundle uuid) returns void language sql as $$
+	update public.qorpera_active_runtime_bundle set runtime_bundle_id = bundle.id, runtime_bundle_sha256 = bundle.sha256
+	from public.qorpera_runtime_bundles as bundle where singleton and bundle.id = p_bundle
+$$;
+create function pg_temp.opm_v310() returns text language sql immutable as $$
+	select 'e4f45862c349f60b8c333dd9d9fdff5ed32c6dc4a557f02a699a62317beaebf6'
+$$;
 create function pg_temp.opm_refuse(p_run uuid, p_code text) returns void language sql as $$
 	update public.qorpera_runner_jobs set status = 'failed', lease_token_sha256 = null, lease_expires_at = null, finished_at = clock_timestamp(),
 		last_error = 'Native provider bridge request failed (422) [code=' || p_code || ']'
@@ -79,7 +96,7 @@ do $$
 declare v_names text; v_case record; v_role text; v_text text;
 begin
 	select string_agg(kind || ' ' || name, ', ' order by kind, name) into v_names from pg_temp.opm_defs('opus-5-5');
-	perform pg_temp.base_assert(v_names = 'constraint qorpera_execution_runs_claude_model_check, constraint qorpera_runtime_bundles_claude_opus_check, constraint qorpera_runtime_workers_claude_model_check, function qorpera_claude_key_prices',
+	perform pg_temp.base_assert(v_names = 'constraint qorpera_execution_runs_claude_model_check, constraint qorpera_runtime_workers_claude_model_check, function qorpera_claude_key_prices, function qorpera_claude_model_for',
 		'1: 5.5 is left in the price table and in what a run and a worker may have run on: ' || v_names);
 	perform pg_temp.base_assert(not exists (select 1 from pg_temp.opm_defs('opus 5.5')), '1: and its name nowhere');
 	foreach v_role in array array['anon', 'authenticated', 'service_role', 'qorpera_secret_broker'] loop
@@ -88,6 +105,7 @@ begin
 			and not has_function_privilege(v_role, 'public.qorpera_coding_session_model_now()', 'execute')
 			and not has_function_privilege(v_role, 'public.qorpera_surface_session_model_now()', 'execute')
 			and not has_function_privilege(v_role, 'public.qorpera_claude_model_for(text,uuid)', 'execute')
+			and not has_function_privilege(v_role, 'public.qorpera_bundle_knows_opus_5_6(uuid)', 'execute')
 			and not has_function_privilege(v_role, 'public.qorpera_run_provider_refusal(uuid)', 'execute')
 			and not has_function_privilege(v_role, 'public.qorpera_routine_refusal(public.qorpera_cloud_routines)', 'execute'), '1: closed to ' || v_role);
 	end loop;
@@ -123,7 +141,7 @@ begin
 	drop function public.qorpera_coding_session_model_now();
 	drop function public.qorpera_claude_model_now(text);
 	drop function public.qorpera_claude_model_for(text, uuid);
-	alter table public.qorpera_runtime_bundles drop column claude_opus;
+	drop function public.qorpera_bundle_knows_opus_5_6(uuid);
 	for v in select conrelid::regclass as target, conname as name, pg_get_constraintdef(oid) as definition from pg_constraint
 		where pg_get_constraintdef(oid) like '%claude-opus-5-6%' loop
 		execute format('alter table %s drop constraint %I, add constraint %I %s', v.target, v.name, v.name,
@@ -133,6 +151,8 @@ begin
 end $$;
 
 select pg_temp.key_switch(true, true) \g /dev/null
+select pg_temp.cis_keep('new_bundle', pg_temp.opm_bundle(repeat('5', 64))::text) \g /dev/null
+select pg_temp.opm_activate(pg_temp.opm_bundle(pg_temp.opm_v310())) \g /dev/null
 do $$
 declare v_owner constant uuid := pg_temp.clp_owner(); v_talk jsonb; v jsonb; v_run jsonb;
 begin
@@ -213,7 +233,7 @@ do $$
 declare v_names text; v_left text;
 begin
 	select string_agg(kind || ' ' || name, ', ' order by kind, name) into v_names from pg_temp.opm_defs('opus-5-5');
-	perform pg_temp.base_assert(v_names = 'constraint qorpera_execution_runs_claude_model_check, constraint qorpera_runtime_bundles_claude_opus_check, constraint qorpera_runtime_workers_claude_model_check, function qorpera_claude_key_prices',
+	perform pg_temp.base_assert(v_names = 'constraint qorpera_execution_runs_claude_model_check, constraint qorpera_runtime_workers_claude_model_check, function qorpera_claude_key_prices, function qorpera_claude_model_for',
 		'4: the migration changes each definition: ' || v_names);
 	select string_agg(held.place, ', ') into v_left from (
 		select 'defaults' as place from public.qorpera_member_default_models where 'claude-opus-5-5' in (conversation_model, coding_model)
@@ -244,7 +264,7 @@ begin
 		and (pg_temp.cis_session(pg_temp.cis('finished')::uuid)).claude_model = 'claude-opus-5-5', '5: and so does what ended: '
 			|| concat_ws(' | ', pg_temp.opm_models('opus-was'), pg_temp.opm_models('opus-coded'), (pg_temp.cis_session(pg_temp.cis('finished')::uuid)).claude_model));
 end $$;
-select pg_temp.key_switch(true, true) \g /dev/null
+select pg_temp.opm_activate(pg_temp.cis('new_bundle')::uuid) \g /dev/null
 savepoint opm_moved;
 
 do $$
@@ -407,9 +427,11 @@ begin
 		and v_worker.result ->> 'summary' like '%Claude organisation does not allow this model%admin%', '8: a worker says why: ' || v_worker.result::text);
 
 	v_worker := pg_temp.opm_worker('opus-codes');
-	foreach v_code in array array['CODING_CLAUDE_MODEL_NOT_ALLOWED', 'CODING_CLAUDE_KEY_NO_ACCESS', 'CODING_CLAUDE_ORGANISATION_SETTINGS'] loop
+	foreach v_code in array array['CODING_CLAUDE_MODEL_NOT_ALLOWED', 'CODING_CLAUDE_KEY_NO_ACCESS', 'CODING_CLAUDE_ORGANISATION_SETTINGS',
+		'CODING_CLAUDE_DECLINED'] loop
 		v := public.qorpera_coding_turn_failure(v_worker, 'The coding turn did not finish: refused [code=' || v_code || ']');
 		v_said := case v_code when 'CODING_CLAUDE_MODEL_NOT_ALLOWED' then '%Claude organisation does not allow this model%admin%new sign-in does not help%'
+			when 'CODING_CLAUDE_DECLINED' then '%safety rules stopped%word the task differently or choose another model%files the turn wrote stay%'
 			when 'CODING_CLAUDE_KEY_NO_ACCESS' then '%API key has no access to this model%admin%' else '%settings%Anthropic organisation%admin%' end;
 		perform pg_temp.base_assert(v ->> 'reason' = v_code and v ->> 'summary' like v_said and v ->> 'summary' not like '%Qorpera''s side%'
 			and v ->> 'summary' not like '%follow-up%', '8: a coding session says why: ' || v::text);
@@ -441,6 +463,10 @@ begin
 				and public.qorpera_agent_routine_view(v_row) ->> 'refusal' = v_case.refusal
 				and (select item ->> 'refusal' from jsonb_array_elements(v) as item where item ->> 'routine_id' = v_routine::text) = v_case.refusal,
 				'9: the third over a day pauses it, and all say why: ' || to_jsonb(v_row)::text || ' ' || coalesce(v_subject::text, 'no notice'));
+			perform pg_temp.opm_activate(pg_temp.opm_bundle(pg_temp.opm_v310()));
+			perform pg_temp.base_assert(not public.qorpera_agent_routine_view(v_row) ? 'refusal'
+				and pg_temp.crt_read(v_owner, v_routine) ->> 'refusal' = v_case.refusal, '9: after a rollback the agent''s view leaves it out');
+			perform pg_temp.opm_activate(pg_temp.cis('new_bundle')::uuid);
 			update public.qorpera_cloud_routines set status = 'active', pause_reason = null where id = v_routine;
 			v_row := pg_temp.crt_row(v_routine);
 			perform pg_temp.base_assert(v_row.provider_refusals = 0 and v_row.provider_refusal is null
@@ -452,14 +478,13 @@ begin
 end $$;
 rollback to savepoint opm_quiet;
 do $$
-declare v_run jsonb; v_worker jsonb; v_turn jsonb; v text; v_late uuid;
+declare v_run jsonb; v_worker jsonb; v_turn jsonb; v text; v_late uuid; v_new uuid; v_hotfix uuid;
 begin
 	perform pg_temp.cwf_end(pg_temp.cis('talk')::jsonb);
 	perform pg_temp.key_switch(false, false);
-	set local session_replication_role = replica;
-	update public.qorpera_runtime_bundles set claude_opus = 'claude-opus-5-5'
-	where id = (select runtime_bundle_id from public.qorpera_active_runtime_bundle where singleton);
-	set local session_replication_role = origin;
+	v_new := pg_temp.opm_bundle(repeat('5', 64));
+	v_hotfix := pg_temp.opm_bundle(pg_temp.opm_v310());
+	perform pg_temp.opm_activate(v_hotfix);
 	perform pg_temp.cis_default(pg_temp.clp_owner(), 'gpt-6.3-astra', 'claude-opus-5-6', 'high');
 	perform pg_temp.clp_pick(pg_temp.cwf_alice(), 'claude-opus-5-6');
 	v_run := pg_temp.cwf_post(pg_temp.cwf_alice(), 'On ChatGPT, before the new runtime');
@@ -484,11 +509,17 @@ begin
 	perform pg_temp.key_helper(v_run, 'late-helper', 'in-house', 'claude-code');
 	perform pg_temp.c4_drain();
 	v_late := (pg_temp.opm_worker('late-helper')).occurrence_id;
-	perform pg_temp.key_switch(false, false);
+	perform pg_temp.opm_activate(v_new);
 	v_turn := pg_temp.cwf_go(pg_temp.cwf_worker_wake((pg_temp.opm_worker('late-helper')).id));
 	v := public.qorpera_folder_read_wake(v_turn) #>> '{payload,claude,model}';
 	perform pg_temp.base_assert((select payload #>> '{claude,model}' from public.qorpera_wake_occurrences where id = v_late) = 'claude-opus-5-5'
 		and v = 'claude-opus-5-6', '10: one queued before the new runtime runs on 5.6 in it: ' || coalesce(v, 'none'));
+	perform pg_temp.key_helper(v_run, 'back-helper', 'in-house', 'claude-code');
+	perform pg_temp.opm_activate(v_hotfix);
+	perform pg_temp.c4_drain();
+	v_turn := pg_temp.cwf_go(pg_temp.cwf_worker_wake((pg_temp.opm_worker('back-helper')).id));
+	v := public.qorpera_folder_read_wake(v_turn) #>> '{payload,claude,model}';
+	perform pg_temp.base_assert(v = 'claude-opus-5-5', '10: and after a rollback the older runtime hears its own name again: ' || coalesce(v, 'none'));
 end $$;
 rollback to savepoint opm_quiet;
 do $$

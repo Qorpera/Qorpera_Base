@@ -1,5 +1,16 @@
 -- @fixture 856_folder_company_creation.test.sql until "-- 4. No usable login"
 
+-- WHY: the newest activation among the migrations is of a runtime that knows Opus 5.5; what is tested here runs on the next.
+with made as (
+	insert into public.qorpera_runtime_bundles(bundle_key, version, manifest, sha256)
+	select next.bundle_key, next.version, next.manifest, encode(extensions.digest(convert_to(next.manifest::text, 'utf8'), 'sha256'), 'hex')
+	from (select bundle.bundle_key, (select max(version) + 1 from public.qorpera_runtime_bundles) as version,
+			jsonb_set(bundle.manifest, '{implementation,packages/runtime/src/cloud-runtime-policy.ts}', to_jsonb(repeat('5', 64))) as manifest
+		from public.qorpera_active_runtime_bundle as active join public.qorpera_runtime_bundles as bundle on bundle.id = active.runtime_bundle_id
+		where active.singleton) as next
+	returning id, sha256)
+update public.qorpera_active_runtime_bundle set runtime_bundle_id = made.id, runtime_bundle_sha256 = made.sha256 from made where singleton;
+
 create function pg_temp.ssoc_assert(p_condition boolean, p_message text)
 returns void language plpgsql as $$
 begin
