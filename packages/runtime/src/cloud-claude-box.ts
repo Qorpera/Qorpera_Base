@@ -581,11 +581,27 @@ export function claudeBoxHomeProgram(node: string, client: string): Buffer {
 	return Buffer.concat([header, ...code, ...chunks]);
 }
 
-let libraryPrograms: Promise<string[]> | undefined;
+export function rememberedOnceItWorks<T>(find: () => Promise<T>): () => Promise<T> {
+	let known: Promise<T> | undefined;
+	return () => {
+		if (known) return known;
+		const finding = find();
+		known = finding;
+		finding.catch(() => {
+			known = undefined;
+		});
+		return finding;
+	};
+}
+
+const libraryProgramsHere = rememberedOnceItWorks(() => claudeBoxLibraryPrograms());
 
 export function claudeBoxLibraryPrograms(folders = [CLAUDE_BOX_LIBRARIES, "/usr/lib64"]): Promise<string[]> {
 	const find = async (folder: string): Promise<string[]> => {
-		const found = await readdir(folder, { withFileTypes: true, recursive: true });
+		const found = await readdir(folder, { withFileTypes: true, recursive: true }).catch((error) => {
+			if (error.code === "ENOENT" && error.path === folder) return [];
+			throw error;
+		});
 		const files = found.filter((entry) => entry.isFile() && !/\.so(\.|$)/.test(entry.name));
 		const programs = await Promise.all(
 			files.map(async (entry) => {
@@ -1801,6 +1817,7 @@ export interface ClaudeCodeBoxOptions {
 		transport?: NativeEgressTransport;
 		extraCa?: string;
 		weakening?: ClaudeBoxProofWeakening;
+		libraryPrograms?: () => Promise<string[]>;
 		onLone?: (change: ClaudeFileChange) => void;
 		onReviewerFailure?: (stderr: string) => void;
 	};
@@ -1901,6 +1918,8 @@ async function startBox(
 		(!options.systemNote || Buffer.byteLength(options.systemNote) > CLAUDE_BOX_SYSTEM_NOTE_MAX_BYTES)
 	)
 		throw new Error("Invalid Claude system note");
+	progress.stage = "parts";
+	const libraryPrograms = await (options.proof?.libraryPrograms ?? libraryProgramsHere)();
 	progress.stage = "scratch";
 	await privateDirectory(options.scratchRoot);
 	progress.stage = "socket-path";
@@ -1983,7 +2002,6 @@ async function startBox(
 		});
 		await writeFile(s.group, `claude:x:${gid}:\n`, { mode: 0o400, flag: "wx" });
 		// WHY: a program its own account cannot read is closed to its children: they cannot start it through /proc.
-		libraryPrograms ??= claudeBoxLibraryPrograms();
 		await writeFile(s.noMemoryFiles, claudeBoxNoMemoryFilesFilter(), { mode: 0o400, flag: "wx" });
 		await copyFile(configuration.node, s.node, constants.COPYFILE_FICLONE | constants.COPYFILE_EXCL);
 		await chmod(s.node, 0o111);
@@ -2096,7 +2114,7 @@ async function startBox(
 			systemNote: options.systemNote !== undefined,
 			reviewHook: review !== undefined,
 			nodeFolder,
-			libraryPrograms: await libraryPrograms,
+			libraryPrograms,
 			...(guardTools.length > 0 ? { subagentGuardTools: guardTools } : {}),
 			...(options.homeFolders ? { homeFolders: options.homeFolders } : {}),
 			...(options.cwd ? { cwd: options.cwd } : {}),

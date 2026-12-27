@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, closeSync, mkdtempSync, openSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, mkdtempSync, openSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { claudeBoxHomeProgram } from "@qorpera/runtime/cloud-claude-box";
 import {
@@ -90,10 +90,6 @@ it("tells a shell's command, a hook, a search, git and Qorpera's tools apart by 
 	expect(ask("rg", ["-n", "x"])).toEqual({ kind: "command", cmd: "exec rg '-n' 'x'" });
 	expect(ask("/bin/bash", ["--version"])).toEqual({ kind: "command", cmd: "exec bash '--version'" });
 	expect(ask("/bin/bash", ["-c", "env"])).toEqual({ kind: "nothing" });
-	expect(ask("/bin/bash", ["-c", "-l", "SNAPSHOT_FILE=/slot/config/shell-snapshots/s-1.sh\ntrue"])).toEqual({
-		kind: "snapshot",
-		file: "/slot/config/shell-snapshots/s-1.sh",
-	});
 	expect(ask("/bin/bash", ["-c", "SNAPSHOT_FILE=/slot/config/.claude.json"])).toMatchObject({ kind: "command" });
 	const named = "grep -rn SNAPSHOT_FILE=/slot/config/shell-snapshots/s-1.sh packages && git commit -m x";
 	for (const cmd of [
@@ -102,6 +98,26 @@ it("tells a shell's command, a hook, a search, git and Qorpera's tools apart by 
 		`cat <<'X'\nSNAPSHOT_FILE=/slot/config/shell-snapshots/s-1.sh\nX`,
 	])
 		expect(ask("/bin/bash", ["-c", cmd])).toEqual({ kind: "command", cmd });
+});
+
+it("answers for Claude Code's own snapshot script alone, whole and unchanged", () => {
+	const script = readFileSync(join(import.meta.dirname, "fixtures/claude-code-2.1.325-snapshot.sh.txt"), "utf8");
+	const [, file] = /^SNAPSHOT_FILE=(.*)\n/.exec(script) as RegExpExecArray;
+	const [, mark] = /'(CLAUDE_CODE_END_\w+)'/.exec(script) as RegExpExecArray;
+	const asked = (cmd: string) => cloudClaudeHomeAsk("/bin/bash", ["-c", "-l", cmd]);
+	expect(asked(script)).toEqual({ kind: "snapshot", file });
+	expect(asked(script.replaceAll(mark as string, "CLAUDE_CODE_END_0a"))).toEqual({ kind: "snapshot", file });
+	for (const [what, cmd] of [
+		["more after it", `${script}git commit -m x`],
+		["more before it", `git commit -m x; ${script}`],
+		["the first line and a command", `SNAPSHOT_FILE=${file}\ngit commit -m x`],
+		["the first line alone", `SNAPSHOT_FILE=${file}`],
+		["a command on the first line", script.replace("\n", "; git commit -m x\n")],
+		["a changed line", script.replace('echo "# Snapshot file"', "git commit -m x".padEnd(22))],
+		["a command after an early mark", script.replace(`'${mark}'\n`, `'${mark}'\n${mark}\ngit commit -m x\n`)],
+		["another folder", script.replace("/slot/config/", "/company/")],
+	] as const)
+		expect(asked(cmd), what).toEqual({ kind: "command", cmd });
 });
 
 it("lets Claude Code's own git read the machine's repository, and nothing else", () => {

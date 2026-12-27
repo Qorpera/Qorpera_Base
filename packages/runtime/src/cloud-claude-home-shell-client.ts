@@ -4,13 +4,12 @@ import { constants } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CLAUDE_HOME_ENVIRONMENT_MARK, cloudClaudeGitCommand, cloudClaudeQuoted } from "./cloud-claude-home-command.ts";
+import { cloudClaudeSnapshotFile } from "./cloud-claude-home-snapshot.ts";
 
 const SOCKET = "/run/qorpera-home/shell.sock";
 const MCP_SOCKET = "/run/qorpera-home/mcp.sock";
 export const CLAUDE_HOME_REVIEW_HOOK = "/opt/qorpera/review-hook";
 export const CLAUDE_HOME_MCP_CLIENT = "/opt/qorpera/mcp-client";
-
-const SNAPSHOT = /^\s*SNAPSHOT_FILE=['"]?(\/slot\/config\/shell-snapshots\/[A-Za-z0-9._-]+)/;
 
 const REQUEST_BYTES = 4 * 1024 * 1024 - 64 * 1024;
 const FORWARDED = [
@@ -157,8 +156,8 @@ export function cloudClaudeHomeAsk(
 	if (cmd === undefined) return { kind: "command", cmd: `exec bash ${cloudClaudeQuoted(args)}` };
 	if (cmd === CLAUDE_HOME_REVIEW_HOOK) return { kind: "hook" };
 	if (cmd === "env") return { kind: "nothing" };
-	const snapshot = SNAPSHOT.exec(cmd);
-	if (snapshot) return { kind: "snapshot", file: snapshot[1] as string };
+	const snapshot = cloudClaudeSnapshotFile(cmd);
+	if (snapshot) return { kind: "snapshot", file: snapshot };
 	return { kind: "command", cmd };
 }
 

@@ -154,6 +154,35 @@ describe.skipIf(process.platform !== "linux")("the box's start", () => {
 		expect(claudeBoxFailureCode(closedChannel)).toBe("box-files-channel");
 	});
 
+	it("does not start when the libraries cannot be looked through, and opens nothing of the home", async () => {
+		const { channel, opened } = home();
+		const root = await scratch();
+		const failure = await startClaudeCodeBox(
+			{
+				configuration: { ...CLAUDE_BOX_CONFIGURATION, node: process.execPath },
+				scratchRoot: root,
+				login: { token: "sk-ant-oat01-test" },
+				channel,
+				sessionId: SESSION,
+				machineId: MACHINE,
+				prompt: "hi",
+				signal: new AbortController().signal,
+				proof: {
+					libraryPrograms: async () => {
+						throw Object.assign(new Error("denied"), { code: "EACCES" });
+					},
+				},
+			},
+			standIn,
+		).then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+		expect(claudeBoxFailureCode(failure)).toBe("box-parts:EACCES");
+		expect(opened).toEqual([]);
+		expect(readdirSync(root)).toEqual([]);
+	});
+
 	it("refuses a tool or a model it does not know before anything of the home opens (review round 2, F3)", async () => {
 		for (const bad of [
 			{ tools: ["Bash", "WebFetch"] },
