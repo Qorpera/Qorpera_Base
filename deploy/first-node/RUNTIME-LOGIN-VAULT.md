@@ -1043,9 +1043,10 @@ A member may keep their own Anthropic API key beside their Claude plan logins. I
   edge function. The vault checks the shape first (only `sk-ant-api03-`), then the ticket, then makes one free
   `count_tokens` call to `api.anthropic.com` (Opus 5.6, 8 s at most), then seals and saves. A refusal answers 422 with a
   fixed reason: `not_a_key`, `wrong_kind` (an admin key or a login token), `not_accepted` (401), `needs_workspace`,
-  `no_model` (403, 404) or `model_not_allowed` (400: the organisation keeps no data, which Opus 5.6 needs). Any other answer, or none, saves the key with `checked: false`. If the database's answer is
-  lost, the vault repeats the save with the same envelope, three attempts in all. Anthropic's own words are never
-  logged or passed on.
+  `model_not_allowed` (a 400 that asks for data retention, or a 403 `permission_error` or 404 `not_found_error` that
+  speaks of the model) or `no_model` (any other 403 or 404). Any other answer, or none, saves the key with
+  `checked: false`. If the database's answer is lost, the vault repeats the save with the same envelope, three attempts in all.
+  Anthropic's own words are never logged or passed on.
 - **Opening.** A run opens a key through `/v1/claude-logins/open`, as it opens a plan login, and gets an answer of its
   own (`qorpera.claude-key-for-run/v1`). A key is never renewed or sealed back. A poll answers `current`, or
   `SIGNED_OUT` once the key is removed. A vault or run host from before this release refuses a key.

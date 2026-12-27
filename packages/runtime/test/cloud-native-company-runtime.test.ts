@@ -21,6 +21,7 @@ import type {
 } from "@qorpera/runtime/cloud-company-path-presence";
 import { CloudControlRpcEnded, CloudControlRpcRefused } from "@qorpera/runtime/cloud-control-errors";
 import { CloudFolderSearch } from "@qorpera/runtime/cloud-folder-search-tool";
+import { CloudFolderWorkers } from "@qorpera/runtime/cloud-folder-workers";
 import { GeminiCapReachedError, GeminiKeyRevokedError } from "@qorpera/runtime/cloud-gemini-tool-session";
 import { CLOUD_LIGHT_ASK_NAME_APP_GROUP, composeCloudLightAsk } from "@qorpera/runtime/cloud-light-ask";
 import { CloudNativeCodingRuntime } from "@qorpera/runtime/cloud-native-coding-runtime";
@@ -1962,58 +1963,73 @@ it.each([
 	},
 );
 
-it("ends a Claude Code worker's run as a model its organisation does not allow, with no fallback and no signal", async () => {
-	const f = await fixture(
-		"company-claude-worker",
-		false,
-		undefined,
-		false,
-		false,
-		10_000,
-		false,
-		{},
-		{
-			homeChannel: () => ({ open: vi.fn() }) as never,
-			claudeWorker: {
-				logins: {
-					origin: "https://vault.example",
-					runtimeToken: "t".repeat(43),
-					companyId: randomUUID(),
-					holder: () => "holder",
-					fetch: vi.fn(async () => new Response(null, { status: 500 })),
+it.each([
+	["saved", true],
+	["lost", false],
+])(
+	"tells the agent of a model the organisation does not allow (its report %s), and ends the run as that",
+	async (_what, saves) => {
+		const f = await fixture(
+			"company-claude-worker",
+			false,
+			undefined,
+			false,
+			false,
+			10_000,
+			false,
+			{},
+			{
+				homeChannel: () => ({ open: vi.fn() }) as never,
+				claudeWorker: {
+					logins: {
+						origin: "https://vault.example",
+						runtimeToken: "t".repeat(43),
+						companyId: randomUUID(),
+						holder: () => "holder",
+						fetch: vi.fn(async () => new Response(null, { status: 500 })),
+					},
 				},
 			},
-		},
-	);
-	const original = f.pathCall.getMockImplementation()!;
-	f.pathCall.mockImplementation(async (method, args, signal) => {
-		if (method === "qorpera_company_home_available")
-			return {
-				schema: "qorpera.company-home/v1",
-				available: true,
-				machine: "home-a",
-				machineId: "33333333-3333-4333-8333-333333333333",
-			};
-		if (method === "qorpera_claude_worker_run_facts")
-			return { schema: "qorpera.claude-worker-run-facts/v1", member: "Ada", outputs: [] };
-		return original(method, args, signal);
-	});
-	vi.mocked(runClaudeWorker).mockResolvedValueOnce({
-		outcome: "blocked",
-		summary: "The member's Claude organisation does not allow this model.",
-		steps: 0,
-		claudeSide: "model_not_allowed",
-	});
-	const error = await f.runtime
-		.execute(f.request, f.identityRoot, new AbortController().signal)
-		.catch((thrown: unknown) => thrown);
-	expect(nativeProviderFailureCode(error)).toBe("CLAUDE_MODEL_NOT_ALLOWED");
-	expect(nativeRuntimeFailureMetadata(error)).toMatchObject({ stage: "claude-worker", usageSignal: null });
-	const calls = f.pathCall.mock.calls.map(([method]) => String(method));
-	expect(calls).not.toContain("qorpera_claude_worker_fall_back");
-	expect(calls).not.toContain("qorpera_record_provider_usage_signal");
-	expect(calls.some((method) => method.startsWith("qorpera_folder_worker_commit"))).toBe(false);
-});
+		);
+		const original = f.pathCall.getMockImplementation()!;
+		f.pathCall.mockImplementation(async (method, args, signal) => {
+			if (method === "qorpera_company_home_available")
+				return {
+					schema: "qorpera.company-home/v1",
+					available: true,
+					machine: "home-a",
+					machineId: "33333333-3333-4333-8333-333333333333",
+				};
+			if (method === "qorpera_claude_worker_run_facts")
+				return { schema: "qorpera.claude-worker-run-facts/v1", member: "Ada", outputs: ["notes/plan.md"] };
+			return original(method, args, signal);
+		});
+		vi.mocked(runClaudeWorker).mockResolvedValueOnce({
+			outcome: "blocked",
+			summary: "The member's Claude organisation does not allow this model.",
+			steps: 0,
+			claudeSide: "model_not_allowed",
+		});
+		const report = vi.spyOn(CloudFolderWorkers.prototype, "report");
+		if (saves) report.mockResolvedValueOnce({ kind: "text", value: '{"outcome":"saved"}' });
+		const error = await f.runtime
+			.execute(f.request, f.identityRoot, new AbortController().signal)
+			.catch((thrown: unknown) => thrown);
+		expect(report.mock.calls.map(([given]) => given)).toEqual([
+			expect.objectContaining({
+				outcome: "blocked",
+				summary: "The member's Claude organisation does not allow this model.",
+				outputs: ["notes/plan.md"],
+			}),
+		]);
+		report.mockRestore();
+		expect(nativeProviderFailureCode(error)).toBe("CLAUDE_MODEL_NOT_ALLOWED");
+		expect(nativeRuntimeFailureMetadata(error)).toMatchObject({ stage: "claude-worker", usageSignal: null });
+		const calls = f.pathCall.mock.calls.map(([method]) => String(method));
+		expect(calls).not.toContain("qorpera_claude_worker_fall_back");
+		expect(calls).not.toContain("qorpera_record_provider_usage_signal");
+	},
+);
 
 // Every database call the Claude Code worker's run makes through the runtime's path control is one a real host can make:
 // in HttpCloudCompanyPathControl's list and in the native host dispatch's (NATIVE_HOST_CALLS). The suite's stand-in path

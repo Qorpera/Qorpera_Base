@@ -3679,11 +3679,6 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 					stepHighlights: workerTelemetry?.stepHighlights ?? [],
 				});
 				runSignal.throwIfAborted();
-				if (outcome.claudeSide === "model_not_allowed")
-					throw nameNativeRuntimeFailure(
-						tagNativeRuntimeFailure(new Error(outcome.summary), "claude-worker", "provider_failed"),
-						CLAUDE_MODEL_NOT_ALLOWED_CODE,
-					);
 				const keySignal = binding.nativeHarness === "claude-code" ? claudeKeyPauses(outcome) : null;
 				if (outcome.key && keySignal) {
 					if (keySignal === "usage_limit" && outcome.key.holdUntil) input.onClaudeLimit(outcome.key.holdUntil);
@@ -3719,6 +3714,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 				if (
 					outcome.claudeSide &&
 					outcome.claudeSide !== "key" &&
+					outcome.claudeSide !== "model_not_allowed" &&
 					(await this.#claudeWorkerFellBack(binding, outcome.claudeSide, outputs, runSignal))
 				)
 					return {
@@ -3740,13 +3736,25 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 					...(outputs.length ? { outputs } : {}),
 				};
 				const reportText = JSON.stringify(report);
-				const saved = await workers.report(report, {
-					companyId: identity.companyId,
-					runId: binding.runId,
-					callId: `claude-code-report-${binding.runId}`,
-					argumentSha256: createHash("sha256").update(reportText).digest("hex"),
-					signal: runSignal,
-				});
+				const refused =
+					outcome.claudeSide === "model_not_allowed"
+						? nameNativeRuntimeFailure(
+								tagNativeRuntimeFailure(new Error(outcome.summary), "claude-worker", "provider_failed"),
+								CLAUDE_MODEL_NOT_ALLOWED_CODE,
+							)
+						: undefined;
+				const saved = await workers
+					.report(report, {
+						companyId: identity.companyId,
+						runId: binding.runId,
+						callId: `claude-code-report-${binding.runId}`,
+						argumentSha256: createHash("sha256").update(reportText).digest("hex"),
+						signal: runSignal,
+					})
+					.catch((error: unknown) => {
+						runSignal.throwIfAborted();
+						throw refused ?? error;
+					});
 				const answer =
 					saved.kind === "text"
 						? (JSON.parse(saved.value) as { outcome?: unknown; reason?: unknown; problems?: unknown })
@@ -3754,7 +3762,9 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 				if (answer.outcome !== "saved")
 					throw new Error(
 						`The Claude Code worker's report was not saved (${String(answer.outcome)}: ${String(answer.reason)} ${JSON.stringify(answer.problems ?? []).slice(0, 600)})`,
+						{ cause: refused },
 					);
+				if (refused) throw refused;
 				return {
 					providerSessionId: claudeWorkerSessionId(outcome),
 					delivery: { messageCount: 0, finalMessageId: null },

@@ -319,8 +319,10 @@ describe("runCloudClaudeToolSession", () => {
 		});
 		expect(nativeRuntimeFailureMetadata(moved.error)).toMatchObject({
 			stage: "claude-engine",
-			category: "invalid_response",
+			category: "provider_failed",
+			usageSignal: null,
 		});
+		expect(nativeProviderFailureCode(moved.error)).toBe("CLAUDE_MODEL_NOT_ALLOWED");
 		expect(execute).not.toHaveBeenCalled();
 	});
 
@@ -705,6 +707,12 @@ describe("a turn paid by an API key", () => {
 		["starts a key on another model", true, { model: "claude-opus-5-5" }, {}],
 		["is told no data is kept", false, {}, { api_error_status: 400, result: NO_DATA_KEPT }],
 		["is told no data is kept, on a key", true, {}, { api_error_status: 400, result: NO_DATA_KEPT }],
+		[
+			"is refused the model, on a key",
+			true,
+			{},
+			{ api_error_status: 403, api_error_type: "permission_error", result: "API Error: 403 model: claude-opus-5-6" },
+		],
 		[
 			"is refused the model",
 			false,

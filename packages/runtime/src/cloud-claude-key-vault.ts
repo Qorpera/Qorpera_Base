@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { parseRecord, parseUuid, SHA256_HEX_PATTERN } from "@qorpera/contracts";
 import { withAbortScopes } from "./abort-scope.ts";
-import { claudeNeedsDataRetention } from "./cloud-claude-key-use.ts";
+import { claudeModelRefusedBy } from "./cloud-claude-key-use.ts";
 import type { CloudSecretKeyring } from "./cloud-secret-crypto.ts";
 import { cloudVaultDatabaseBusy, cloudVaultFailureClass } from "./cloud-vault-database-failure.ts";
 
@@ -174,7 +174,8 @@ export async function probeClaudeApiKey(
 				if (reply.status === 401) return { probe: "not_accepted", confirmed: type === "authentication_error" };
 				if (reply.status === 400 && WORKSPACE_NEEDED.test(message))
 					return { probe: "needs_workspace", confirmed: true };
-				if (claudeNeedsDataRetention(reply.status, message)) return { probe: "model_not_allowed", confirmed: true };
+				if (claudeModelRefusedBy(reply.status, type, message))
+					return { probe: "model_not_allowed", confirmed: true };
 				if (reply.status === 403 || reply.status === 404) return { probe: "no_model", confirmed: true };
 				return { probe: "unclear", confirmed: false };
 			},

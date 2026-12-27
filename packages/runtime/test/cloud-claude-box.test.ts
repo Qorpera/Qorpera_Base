@@ -13,6 +13,7 @@ import {
 	CLAUDE_BOX_DENY,
 	CLAUDE_BOX_HOME_FOLDERS,
 	CLAUDE_BOX_PATHS,
+	CLAUDE_BOX_SUBAGENTS,
 	CLAUDE_BOX_SYSTEM_NOTE_MAX_BYTES,
 	CLAUDE_BOX_TOOLS,
 	CLAUDE_BOX_TOOLS_KEPT_OUT,
@@ -40,7 +41,6 @@ import {
 	WarmClaudeReviewer,
 	WarmClaudeReviewerPool,
 } from "@qorpera/runtime/cloud-claude-box";
-
 import { claudeConversationInvocation } from "@qorpera/runtime/cloud-claude-conversation-box";
 import {
 	CLAUDE_SUBAGENT_GUARD_HOOK_SECONDS,
@@ -48,6 +48,7 @@ import {
 	cloudClaudeSubagentTerminalToolGuard,
 } from "@qorpera/runtime/cloud-claude-home-review";
 import { ClaudeKeyMeter, type ClaudeKeyReport } from "@qorpera/runtime/cloud-claude-key-use";
+import { NATIVE_CLAUDE_CODE_CONNECTIONS } from "@qorpera/runtime/cloud-native-egress";
 import { expect, it, vi } from "vitest";
 
 const root = join(import.meta.dirname, "../../..");
@@ -217,6 +218,10 @@ it("hands a token in on descriptor 3 only, and keeps HOME and the config folder 
 	expect(token.USE_BUILTIN_RIPGREP).toBe("0");
 	expect(token.PATH).toBe("/opt/qorpera/bin:/usr/bin:/bin");
 	expect(token.NODE_EXTRA_CA_CERTS).toBeUndefined();
+	expect(token.CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS).toBe("20");
+	expect(CLAUDE_BOX_SUBAGENTS + 1 + CLAUDE_WARM_REVIEWER_CONCURRENCY).toBeLessThan(NATIVE_CLAUDE_CODE_CONNECTIONS);
+	expect(token.CLAUDE_CODE_NO_MODEL_FALLBACK).toBe("1");
+	expect(token.CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK).toBe("1");
 	const folder = claudeBoxEnvironment({ login: "folder" });
 	expect(folder.CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR).toBeUndefined();
 	for (const environment of [token, folder])

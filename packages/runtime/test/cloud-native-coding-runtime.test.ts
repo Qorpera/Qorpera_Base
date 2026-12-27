@@ -3530,6 +3530,11 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 		for (const events of [
 			[KEY_INIT, NO_DATA_KEPT],
 			[{ ...KEY_INIT, model: "claude-opus-5-5" }, ...answered("a")],
+			[
+				KEY_INIT,
+				...answered("a"),
+				{ type: "assistant", parent_tool_use_id: null, message: { model: "claude-opus-5-5", content: [] } },
+			],
 		]) {
 			const ran = await claudeTurn({ paid: true, open: keyed(), events });
 			expect(nativeProviderFailureCode(ran.error)).toBe("CODING_CLAUDE_MODEL_NOT_ALLOWED");

@@ -273,6 +273,10 @@ export function claudePlanLimitReset(info: unknown): string | undefined {
 
 export type ClaudeWrongStart = "organisation" | "model" | "wrong";
 
+export function ofClaudeModel(model: string, chosen: string): boolean {
+	return model === chosen || model.startsWith(`${chosen}-`);
+}
+
 export class ClaudeWorkerStream {
 	readonly #now: () => number;
 	readonly #open = new Map<
@@ -304,12 +308,17 @@ export class ClaudeWorkerStream {
 	errorStatus: number | null = null;
 	signedOut = false;
 	modelRefused = false;
+	otherModel = false;
+	readonly #model: string | undefined;
+	readonly #latest = new Map<string, string>();
+	readonly #grown = new Map<string, unknown>();
 	beforeInit = false;
 	usage: ClaudeLoginUsage | null = null;
 	resumed = false;
 	#notice = "";
 
-	constructor(now: () => number = () => performance.now(), use?: ClaudeKeyProcess) {
+	constructor(now: () => number = () => performance.now(), use?: ClaudeKeyProcess, model?: string) {
+		this.#model = model;
 		this.#now = now;
 		this.#use = use;
 	}
@@ -405,6 +414,10 @@ export class ClaudeWorkerStream {
 			};
 			return [];
 		}
+		if (event.type === "system") {
+			this.#grew(event);
+			return [];
+		}
 		if (event.type === "stream_event") {
 			if (this.#use && !event.parent_tool_use_id) this.#meter(this.#use, event.event);
 			return [];
@@ -419,6 +432,8 @@ export class ClaudeWorkerStream {
 		const message = (event.message ?? {}) as Record<string, unknown>;
 		const content = Array.isArray(message.content) ? (message.content as Record<string, unknown>[]) : [];
 		if (event.type === "assistant") {
+			if (this.#model !== undefined && !event.parent_tool_use_id && typeof message.model === "string")
+				this.otherModel ||= message.model !== "<synthetic>" && !ofClaudeModel(message.model, this.#model);
 			const parsedUsage = parseClaudeUsageObject(message.usage);
 			if (
 				this.#use &&
@@ -428,6 +443,10 @@ export class ClaudeWorkerStream {
 			) {
 				this.#use.began(message.id, String(message.model), message.usage);
 				this.#use.said(message.id, claudeSaidLength(content));
+				const parent = String(event.parent_tool_use_id);
+				this.#latest.set(parent, message.id);
+				this.#use.grewTo(message.id, this.#grown.get(parent));
+				this.#grown.delete(parent);
 				this.#use.succeeded();
 				void this.#use.report();
 			}
@@ -548,6 +567,19 @@ export class ClaudeWorkerStream {
 				this.signedOut = true;
 		}
 		return [];
+	}
+
+	#grew(event: Record<string, unknown>): void {
+		const parent = event.tool_use_id;
+		if (!this.#use || typeof parent !== "string") return;
+		const { total_tokens: tokens } = (event.usage ?? {}) as { total_tokens?: unknown };
+		// WHY: Claude Code tells of a call's progress just before the message that makes the call, so that is the message
+		// it speaks of; at the end of the subagent it is the last one.
+		if (event.subtype === "task_progress") this.#grown.set(parent, tokens);
+		if (event.subtype === "task_notification") {
+			this.#use.grewTo(this.#latest.get(parent) ?? "", tokens);
+			void this.#use.report();
+		}
 	}
 
 	#meter(use: ClaudeKeyProcess, value: unknown): void {
@@ -903,7 +935,7 @@ export async function runClaudeWorker(options: ClaudeWorkerRunOptions): Promise<
 	let scratchRoot: string | undefined;
 	let refresher: ClaudeWorkerLoginRefresher | undefined;
 	let box: ClaudeCodeBox | undefined;
-	const stream = new ClaudeWorkerStream(undefined, use);
+	const stream = new ClaudeWorkerStream(undefined, use, options.brief.claude?.model);
 	let outcome: ClaudeWorkerOutcome;
 	try {
 		outcome = await (async (): Promise<ClaudeWorkerOutcome> => {
@@ -994,6 +1026,10 @@ export async function runClaudeWorker(options: ClaudeWorkerRunOptions): Promise<
 								break;
 							}
 							options.step?.({ start: { model: stream.init.model, sessionId: stream.init.sessionId } });
+						}
+						if (stream.otherModel) {
+							toolsWrong = "model";
+							break;
 						}
 					}
 					overflowed = box.overflowed?.() === true;

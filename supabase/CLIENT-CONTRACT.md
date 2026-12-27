@@ -1236,8 +1236,8 @@ Off until a release declares `claudeKeys` beside `claudeEngine`. A key is a Clau
   here, or `p_replace` with no key to replace: start over as a new key), 42501 (not an editor). The key itself goes from the browser to `serviceOrigin` only, never to an RPC. After any
   failed save read the list again before saying anything: the save may have gone through. A refused key answers 422
   `{schema: 'qorpera.claude-key-refused/v1', reason}`: `not_a_key`, `wrong_kind`, `not_accepted`, `needs_workspace`,
-  `no_model` or `model_not_allowed` (the key's organisation does not allow Opus 5.6). Treat an unknown reason as
-  `not_accepted`.
+  `no_model` (a 403 or 404 that does not speak of the model) or `model_not_allowed` (the key's organisation does not
+  allow Opus 5.6). Treat an unknown reason as `not_accepted`.
 - A run that ends with `[code=CLAUDE_MODEL_NOT_ALLOWED]`, or a coding session with `CODING_CLAUDE_MODEL_NOT_ALLOWED`:
   the payer's Claude organisation does not allow the model. Say to ask its admin; the login or key itself is fine.
 - `qorpera_use_claude_login(p_login_id, p_costs_money default false)` and `qorpera_sign_out_claude_login(p_login_id,

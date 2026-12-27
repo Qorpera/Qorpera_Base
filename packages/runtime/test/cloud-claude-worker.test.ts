@@ -1005,6 +1005,36 @@ describe("a model the account's organisation does not allow", () => {
 	});
 });
 
+describe("a worker whose model changes while it works", () => {
+	const claude = { model: "claude-opus-5-6", effort: "high" } as const;
+	const by = (model: string, id: string, parent: string | null = null) =>
+		JSON.stringify({
+			type: "assistant",
+			parent_tool_use_id: parent,
+			message: { model, content: [{ type: "tool_use", id, name: "Bash", input: { command: "make" } }] },
+		});
+	const start = [init(undefined, claude.model), by("claude-opus-5-6", "t1"), answer("t1")];
+
+	it("stops when its own conversation goes over to another model", async () => {
+		const outcome = await runWith([...start, by("claude-opus-5-5", "t2"), answer("t2"), result("Done.")], undefined, {
+			...brief,
+			claude,
+		});
+		expect(outcome).toMatchObject({ outcome: "blocked", claudeSide: "model_not_allowed", steps: 1 });
+	});
+
+	it("goes on with a dated name of the model, a notice of Claude Code's own, and a subagent on another model", async () => {
+		const lines = [
+			...start,
+			by("claude-opus-5-6-20261221", "t2"),
+			by("<synthetic>", "t3"),
+			by("claude-haiku-5-5", "t4", "t2"),
+			result("Done."),
+		];
+		expect(await runWith(lines, undefined, { ...brief, claude })).toMatchObject({ outcome: "succeeded" });
+	});
+});
+
 describe("review round 1 of #1835", () => {
 	it("F1: a successful run whose words speak of rate limits, resets and logins is succeeded, with its own report", async () => {
 		const report =
@@ -1716,6 +1746,40 @@ describe("a worker on an API key", () => {
 		expect(begun("connected")).toBe("organisation");
 		expect(begun("failed")).toBe("wrong");
 		expect(begun("pending")).toBe("wrong");
+	});
+
+	it("counts what a subagent thought in silence when the run is cut off before its end", async () => {
+		const sub = (id: string, prompt: number, block: object) =>
+			JSON.stringify({
+				type: "assistant",
+				parent_tool_use_id: "t1",
+				message: {
+					id,
+					model: "claude-opus-5-6",
+					usage: { input_tokens: prompt, output_tokens: 1 },
+					content: [block],
+				},
+			});
+		const grew = (subtype: string, tokens: number) =>
+			JSON.stringify({ type: "system", subtype, tool_use_id: "t1", usage: { total_tokens: tokens } });
+		const thought = { type: "thinking", thinking: "", signature: "c2ln" };
+		const call = (id: string) => ({ type: "tool_use", id, name: "Bash", input: {} });
+		const ran = await keyed({
+			lines: [
+				started(),
+				sub("one", 100, thought),
+				grew("task_progress", 1_605),
+				sub("one", 100, call("s1")),
+				grew("task_progress", 2_350),
+				sub("two", 2_000, call("s2")),
+				sub("three", 2_500, thought),
+				grew("task_notification", 4_200),
+				grew("task_notification", 4_200),
+			],
+		});
+		expect(ran.reports.at(-1)?.models).toMatchObject([
+			{ model: "claude-opus-5-6", input: 4_600, output: 1_505 + 350 + 1_700 },
+		]);
 	});
 
 	it("counts a subagent's answers from their text until the end says better", async () => {

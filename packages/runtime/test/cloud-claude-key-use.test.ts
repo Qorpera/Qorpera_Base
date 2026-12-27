@@ -54,6 +54,7 @@ describe("a model the account's organisation does not allow", () => {
 			true,
 		],
 		["another refusal", 403, "permission_error", "API Error: 403 This account may not use this resource", false],
+		["something else that is not there", 404, "not_found_error", "API Error: 404 no such file", false],
 		["another bad request", 400, "invalid_request_error", "API Error: 400 messages.0: wrong", false],
 		["the same words with no refusal", 500, "api_error", NO_DATA_KEPT, false],
 	])("tells %s", (_what, api_error_status, api_error_type, result, refused) => {
@@ -82,11 +83,43 @@ it("counts what a model has thought when its thinking does not stream", async ()
 	expect(reports.at(-1)?.models).toMatchObject([{ model: "claude-opus-5-6", input: 10, output: 601 }]);
 });
 
+it("counts what a subagent's request grew to, and books only the final count once it is known", async () => {
+	const { made, reports } = meter();
+	const use = made.process("work");
+	use.began("sub", "claude-opus-5-6", { input_tokens: 100, cache_read_input_tokens: 50, output_tokens: 1 });
+	use.grewTo("sub", 1_655);
+	use.grewTo("sub", 900);
+	use.grewTo("sub", undefined);
+	use.grewTo("another", 9_999);
+	await use.report();
+	expect(reports.at(-1)?.models).toMatchObject([{ input: 100, cacheRead: 50, output: 1_505 }]);
+	use.settle({
+		total_cost_usd: 0.03,
+		modelUsage: { "claude-opus-5-6": { inputTokens: 100, cacheReadInputTokens: 50, outputTokens: 1_400 } },
+	});
+	await use.finish();
+	expect(reports.at(-1)?.models).toMatchObject([{ input: 100, cacheRead: 50, output: 1_400 }]);
+});
+
 describe("what an answer from Anthropic means for a key", () => {
 	it.each([
 		["a refused key", { api_error_status: 401, api_error_type: "authentication_error" }, { kind: "refused" }],
 		["no access", { api_error_status: 403, error: "authentication_failed" }, { kind: "no_access" }],
-		["an unknown model", { api_error_status: 404 }, { kind: "no_access" }],
+		["nothing there", { api_error_status: 404 }, { kind: "no_access" }],
+		[
+			"a refused model",
+			{ api_error_status: 403, api_error_type: "permission_error", result: "API Error: 403 model: claude-opus-5-6" },
+			{ kind: "model_not_allowed" },
+		],
+		[
+			"a model that is not there for it",
+			{
+				api_error_status: 404,
+				api_error_type: "not_found_error",
+				result: "There's an issue with the selected model (claude-opus-5-6).",
+			},
+			{ kind: "model_not_allowed" },
+		],
 		["no data kept", { api_error_status: 400, result: NO_DATA_KEPT }, { kind: "model_not_allowed" }],
 		["another bad request", { api_error_status: 400, result: "API Error: 400 messages.0: wrong" }, null],
 		["no credit by status", { api_error_status: 402, api_error_type: "billing_error" }, { kind: "credit" }],

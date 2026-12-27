@@ -124,8 +124,6 @@ export function claudeConversationEnvironment(
 		QORPERA_MCP_CONFIG: CLAUDE_BOX_PATHS.mcpConfig,
 		// WHY: a request made again without streaming has no end of message, and no call runs before that.
 		CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK: "1",
-		CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK: "1",
-		CLAUDE_CODE_NO_MODEL_FALLBACK: "1",
 	};
 }
 

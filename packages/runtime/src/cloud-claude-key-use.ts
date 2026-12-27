@@ -21,7 +21,6 @@ const OWN_LIMIT = /you have reached your specified [a-z ]{0,40}usage limits/i;
 const OWN_LIMIT_UNTIL = /regain access on (\d{4}-\d{2}-\d{2}) at (\d{2}:\d{2}) UTC/i;
 const NO_CREDIT = /credit balance is too low/i;
 const NEEDS_DATA_RETENTION = /your organization or workspace must have data retention enabled/i;
-const MODEL_NOT_THERE = /there's an issue with the selected model/i;
 
 type Fields = Record<string, unknown>;
 
@@ -39,15 +38,18 @@ export interface ClaudeKeyProblem {
 	readonly until: string | null;
 }
 
-export function claudeNeedsDataRetention(status: number | null, text: string): boolean {
-	return status === 400 && NEEDS_DATA_RETENTION.test(text);
+export function claudeModelRefusedBy(status: number | null, type: unknown, text: string): boolean {
+	const names = (status === 403 && type === "permission_error") || (status === 404 && type === "not_found_error");
+	return names ? /\bmodel\b/i.test(text) : status === 400 && NEEDS_DATA_RETENTION.test(text);
 }
 
-export function claudeModelRefused(event: Record<string, unknown>): boolean {
+export function claudeModelRefused(event: Record<string, unknown>, words = ""): boolean {
 	const status = typeof event.api_error_status === "number" ? event.api_error_status : null;
-	const text = typeof event.result === "string" ? event.result : "";
-	if (status === 403) return event.api_error_type === "permission_error" && /\bmodel\b/i.test(text);
-	return claudeNeedsDataRetention(status, text) || (status === 404 && MODEL_NOT_THERE.test(text));
+	return claudeModelRefusedBy(
+		status,
+		event.api_error_type,
+		`${typeof event.result === "string" ? event.result : ""} ${words}`,
+	);
 }
 
 export type ClaudeKeyFailure =
@@ -72,7 +74,7 @@ export function claudeKeyFailure(event: Record<string, unknown>, words = ""): Cl
 	}
 	if (status === 429)
 		return { kind: event.api_error_code === "enforced_spend_limit_reached" ? "anthropic_cap" : "brief" };
-	if (claudeNeedsDataRetention(status, text)) return { kind: "model_not_allowed" };
+	if (claudeModelRefused(event, words)) return { kind: "model_not_allowed" };
 	if (status === 403 || status === 404) return { kind: "no_access" };
 	if (status !== null && status >= 500) return { kind: "outage" };
 	return null;
@@ -197,6 +199,7 @@ interface Response {
 	readonly model: string;
 	readonly counts: Counts;
 	said: number;
+	output: number;
 	exact: boolean;
 }
 
@@ -294,7 +297,7 @@ export class ClaudeKeyProcess {
 		const known = this.#responses.get(id);
 		const counts = claudeKeyCounts(usage);
 		if (!known) {
-			this.#responses.set(id, { model, counts: { ...counts, output: 0 }, said: 0, exact: false });
+			this.#responses.set(id, { model, counts: { ...counts, output: 0 }, said: 0, output: 0, exact: false });
 			return;
 		}
 		for (const name of COUNTS) if (name !== "output") known.counts[name] = Math.max(known.counts[name], counts[name]);
@@ -303,6 +306,15 @@ export class ClaudeKeyProcess {
 	said(id: string, characters: number): void {
 		const response = this.#responses.get(id);
 		if (response) response.said += characters;
+	}
+
+	// WHY: Claude Code tells how large a subagent's latest request has grown, its silent thinking with it; what came out
+	// is that less what went in.
+	grewTo(id: string, tokens: unknown): void {
+		const response = this.#responses.get(id);
+		if (!response) return;
+		const { input, cacheRead, write5m, write1h } = response.counts;
+		response.output = Math.max(response.output, count(tokens) - input - cacheRead - write5m - write1h);
 	}
 
 	ended(id: string, usage: unknown): void {
@@ -381,7 +393,7 @@ export class ClaudeKeyProcess {
 				counts.input + counts.cacheRead + counts.write5m + counts.write1h > LONG_PROMPT_TOKENS;
 			const output = response.exact
 				? counts.output
-				: Math.max(counts.output, Math.ceil(response.said / CHARS_PER_TOKEN));
+				: Math.max(counts.output, response.output, Math.ceil(response.said / CHARS_PER_TOKEN));
 			for (const name of COUNTS) use[long ? LONG[name] : name] += name === "output" ? output : counts[name];
 		}
 		for (const [model, settled] of this.#settled) {

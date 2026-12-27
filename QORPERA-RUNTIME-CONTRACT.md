@@ -2428,7 +2428,14 @@ reason is neither a refused sign-in nor a refused key: it holds no login, moves
 no work to another model, and ends the run with `CLAUDE_MODEL_NOT_ALLOWED`
 (coding: `CODING_CLAUDE_MODEL_NOT_ALLOWED`), which tells the member to ask their
 Claude organisation's admin. A new key refused for it is not saved
-(`model_not_allowed`).
+(`model_not_allowed`). On a login and on a key alike these answers of Anthropic
+count as such a refusal: a 400 that asks for data retention, a 403
+`permission_error` and a 404 `not_found_error` that speak of the model, and
+Claude Code starting on or going over to another model than the one chosen. On
+a login any other 403 is a refused sign-in and any other 404 an ordinary
+failure; on a key both are `CLAUDE_KEY_NO_ACCESS` (saving: `no_model`). A Claude
+worker stopped this way saves its blocked report, with what it changed, before
+its run ends.
 A routine whose runs keep being refused for it
 pauses as one ChatGPT refuses does (`provider_refused`), and its `refusal` says
 why.

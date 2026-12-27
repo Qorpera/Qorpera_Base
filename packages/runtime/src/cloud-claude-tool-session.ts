@@ -45,6 +45,7 @@ import {
 	claudeKeyMeter,
 	claudePlanLimitReset,
 	claudeWorkerScratchPrefix,
+	ofClaudeModel,
 	openClaudeLoginWhenRenewed,
 	parseClaudeUsageObject,
 	watchClaudeKey,
@@ -480,8 +481,7 @@ class ClaudeConversationTurn implements CloudClaudeMcpTurn {
 			this.#finishMessage("failed");
 			const message = fields(event.message);
 			const model = String(message.model);
-			if (model !== this.#options.model && !model.startsWith(`${this.#options.model}-`))
-				throw new ClaudeSessionFailure("Claude Code moved to another model", "invalid_response");
+			if (!ofClaudeModel(model, this.#options.model)) throw modelNotAllowed();
 			this.#message = {
 				id: typeof message.id === "string" ? message.id : "",
 				calls: [],

@@ -2165,7 +2165,7 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 								if (turnSignal.aborted) closeOnAbort();
 								else turnSignal.addEventListener("abort", closeOnAbort, { once: true });
 								const use = meter?.process("work");
-								const stream = new ClaudeWorkerStream(undefined, use);
+								const stream = new ClaudeWorkerStream(undefined, use, claudeChoice?.model);
 								stream.resumed = resumeSessionId !== undefined;
 								const unheard = meter?.onStop(closeOnAbort);
 								const attemptSpan = context.observability?.start("model_turn");
@@ -2209,6 +2209,10 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 												toolsWrong = started;
 												break;
 											}
+										}
+										if (stream.otherModel && !submitted) {
+											toolsWrong = "model";
+											break;
 										}
 										if (submitted && (!meter || stream.result)) {
 											stopAfterSubmit();

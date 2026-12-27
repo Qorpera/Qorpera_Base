@@ -27,8 +27,8 @@ const MAX_HELLO_BYTES = 65_536;
 // Bounds per connection only: 8 at once, 5 s to connect and 30 s idle. A run's relay counts no bytes and no connections
 // over its life (no caps on runs, 5 Oct 2026; it stopped a run after 64 MiB or 128 connections until then).
 const MAX_CONNECTIONS = 8;
-// WHY: Claude Code opens a connection per call in flight: about a dozen as an interactive read starts, 21 for
-// a turn's 20 parallel subagents, its own ceiling; at eight they were refused and retried.
+// WHY: Claude Code opens a connection per call in flight: about a dozen as an interactive read starts, 21 for the 20
+// subagents the box lets work at once (CLAUDE_BOX_SUBAGENTS); at eight they were refused and retried.
 export const NATIVE_CLAUDE_CODE_CONNECTIONS = 32;
 const IDLE_MS = 30_000;
 /** How long a connection may be silent while a picture is being made (`allowLongWaits`): Codex's images request sends

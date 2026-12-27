@@ -105,6 +105,12 @@ describe.skipIf(process.platform !== "linux")("Claude Code's screens, read and p
 		const lines = await log();
 		expect(lines).toContain('CREDENTIALS {"claudeAiOauth":{"accessToken":"CANARY-READER"}}');
 		expect(lines).toContain('SETTINGS {"hasCompletedOnboarding":true}');
+		const asked = JSON.parse((lines.find((line) => line.startsWith('ARGS ["-p"')) as string).slice(5)) as string[];
+		expect(JSON.parse(asked[asked.indexOf("--settings") + 1] as string)).toEqual({
+			syncClaudeAiSkills: false,
+			syncClaudeAiPlugins: false,
+			disableAllHooks: true,
+		});
 		expect(lines.filter((line) => line.startsWith("KEY ") && line.includes("\\r"))).toEqual([]);
 		expect((await readdir(root)).filter((name) => name.startsWith("qorpera-claude-read-"))).toEqual([]);
 	});
