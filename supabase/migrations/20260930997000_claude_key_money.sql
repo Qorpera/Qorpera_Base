@@ -408,6 +408,15 @@ select pg_temp.ckm_replace('public.qorpera_claude_worker_lease_take(public.qorpe
 $old$, $new$	if public.qorpera_claude_key_waits(public.qorpera_claude_worker_login_now(p_worker)) then return false; end if;
 	if public.qorpera_claude_worker_active_count(v_owner, p_worker.id)
 $new$);
+select pg_temp.ckm_replace('public.qorpera_claude_worker_active_count(uuid,uuid)'::regprocedure,
+	$old$				where login.id = lease.claude_login_id and login.status = 'needs_sign_in'))$old$,
+	$new$				where login.id = lease.claude_login_id and login.status = 'needs_sign_in')
+			and not exists (select 1 from public.qorpera_claude_keys as key
+				join public.qorpera_wake_occurrences as wake on wake.id = lease.wake_id
+				join public.qorpera_execution_runs as paused on paused.id = wake.run_id
+				join public.qorpera_runner_jobs as job on job.id = paused.job_id
+				where key.login_id = lease.claude_login_id and job.status = 'queued'
+					and public.qorpera_claude_key_held_until(key.login_id) is not null))$new$);
 select pg_temp.ckm_replace('public.qorpera_claude_run_holds(uuid,uuid,uuid)'::regprocedure,
 	$old$		and not exists (select 1 from public.qorpera_wake_occurrences as wake
 $old$, $new$		and not (login.kind = 'api_key' and public.qorpera_claude_key_held_until(login.id) is not null
@@ -471,6 +480,43 @@ returns boolean language sql stable security definer set search_path = '' as $$
 		and not exists (select 1 from public.qorpera_claude_key_opens as opened where opened.run_id = p_run_id
 			and opened.lease_id = p_lease_id and opened.login_id = p_login_id)
 $$;
+create function public.qorpera_claude_key_pause_until(p_run_id uuid, p_login_id uuid, p_replaced boolean, p_timed boolean)
+returns timestamptz language sql stable security definer set search_path = '' as $$
+	select greatest(coalesce(public.qorpera_claude_key_held_until(p_login_id), statement_timestamp()), statement_timestamp()
+		+ case when p_replaced or public.qorpera_claude_key_held_until(p_login_id) is not null then interval '1 minute'
+			when not p_timed then interval '6 hours'
+			else (array[1, 10, 60, 360])[least(4, 1 + (select count(*)::integer from public.qorpera_execution_run_events as paused
+				where paused.run_id = p_run_id and paused.event_type = 'run_paused' and paused.payload ->> 'pausedFor' is null
+					and paused.created_at > statement_timestamp() - interval '1 day'))] * interval '1 minute' end)
+$$;
+select pg_temp.ckm_replace('public.qorpera_resume_run_from_log(uuid,text,boolean)'::regprocedure, sides.old, sides.new)
+from (values ($old$	v_paused_for text;
+begin
+$old$, $new$	v_paused_for text;
+	v_key uuid;
+	v_replaced boolean := false;
+begin
+$new$),
+	($old$	v_rate_limit_until := public.qorpera_rate_limit_wait_until(v_job.id);
+$old$, $new$	v_rate_limit_until := public.qorpera_rate_limit_wait_until(v_job.id);
+	select login.id into v_key from public.qorpera_run_claude_login(v_run) as login where login.kind = 'api_key';
+	if v_key is not null then
+		-- WHY: a limit raised or a hold ended at this moment is seen here, or its release sees this job waiting.
+		perform 1 from public.qorpera_claude_keys as held where held.login_id = v_key for share;
+		v_replaced := exists (select 1 from public.qorpera_native_provider_connection_leases as lease where lease.run_id = v_run.id
+			and lease.assignment_id = v_job.client_lease_id and public.qorpera_claude_key_replaced_in(v_run.id, lease.id, v_key));
+		if v_replaced and v_rate_limit_until is null and exists (select 1 from public.qorpera_provider_connection_usage_signals as refused
+			where refused.run_id = v_run.id and refused.sponsor_version = v_run.sponsor_version and refused.signal_kind = 'sign_in_refused'
+				and refused.assignment_id = v_job.client_lease_id) then
+			v_rate_limit_until := statement_timestamp() + interval '1 minute';
+		end if;
+	end if;
+$new$),
+	($old$			else v_signal.observed_at + interval '6 hours' end, statement_timestamp() + interval '1 minute');
+$old$, $new$			else v_signal.observed_at + interval '6 hours' end, statement_timestamp() + interval '1 minute');
+		if v_key is not null then
+			v_until := public.qorpera_claude_key_pause_until(v_run.id, v_key, v_replaced, v_signal.resets_at is not null); end if;
+$new$)) as sides(old, new);
 create function public.qorpera_requeue_claude_key_work(p_binding jsonb)
 returns jsonb language plpgsql security definer set search_path = '' set lock_timeout = '5s' as $$
 declare v_worker public.qorpera_runtime_workers%rowtype; v_targets jsonb := '[]'::jsonb; v_run public.qorpera_execution_runs%rowtype;
@@ -658,7 +704,8 @@ begin
 			'qorpera_claude_key_report_valid', 'qorpera_claude_key_month_end', 'qorpera_claude_key_capped',
 			'qorpera_claude_key_held_until', 'qorpera_claude_key_waits', 'qorpera_tell_claude_key_owner', 'qorpera_claude_key_pass',
 			'qorpera_note_claude_key_opened', 'qorpera_report_claude_key_use', 'qorpera_claude_key_held_suffix',
-			'qorpera_requeue_claude_key_work', 'qorpera_claude_key_replaced_in', 'qorpera_owned_claude_key', 'qorpera_set_claude_key_cap', 'qorpera_retry_claude_key',
+			'qorpera_requeue_claude_key_work', 'qorpera_claude_key_replaced_in', 'qorpera_claude_key_pause_until',
+			'qorpera_owned_claude_key', 'qorpera_set_claude_key_cap', 'qorpera_retry_claude_key',
 			'qorpera_take_claude_key_check', 'qorpera_finish_claude_key_check', 'qorpera_claude_key_mark') loop
 		execute format('revoke all on function %s from public, anon, authenticated, service_role, qorpera_secret_broker', v_function);
 	end loop;

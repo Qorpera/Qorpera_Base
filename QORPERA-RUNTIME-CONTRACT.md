@@ -2816,14 +2816,18 @@ work on a key stops as it does when Claude is switched off.
    highest known price, and books the increase on the login the run opened, in
    the month in UTC. Numbers never go down. At the limit the next report tells
    every box to stop, until the 1st or until the owner raises the limit.
-8. **Three different stops.** A limit reached, missing credit and a dead key are
-   told apart. Anthropic's own limits, missing credit and a lasting refusal for
-   too many requests hold the key for a time. Work it pays for then waits as for
-   a used-up plan; work it does inside another login's run goes back to its queue
-   and never holds that login. A held key takes none of the member's places for
-   work at once. Its owner is told until Claude answers again. A first refusal of
-   the key makes new work wait for the vault's own check. Only when the vault
-   confirms it is the key erased, and after 7 days the work waiting for it ends.
+8. **Three different stops.** A limit reached, missing credit and a dead key
+   are told apart. Anthropic's own limits, missing credit and a lasting refusal
+   for too many requests hold the key for a time. Work it pays for then waits
+   as for a used-up plan; work it does inside another login's run goes back to
+   its queue and never holds that login. A held key takes none of the member's
+   places for work at once. A run the key pays for waits as long as the key is
+   held when the run stops, never longer: a limit raised or a key replaced
+   while it still worked lets it go on after a minute. A stop nobody recorded
+   comes back at growing intervals. Its owner is told until Claude answers
+   again. A first refusal of the key makes new work wait for the vault's own
+   check. Only when the vault confirms it is the key erased, and after 7 days
+   the work waiting for it ends.
 9. **What others see.** Kind, last four characters and the reason for a hold go
    to the owner only. Colleagues see what they see for a plan. Every answer about
    a plan to the vault and to a run stays as it was.
