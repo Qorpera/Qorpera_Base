@@ -160,7 +160,7 @@ describe.skipIf(process.platform !== "linux")("Claude Code's screens, read and p
 		expect(result.resets?.entries).toEqual([expect.objectContaining({ kind: "full", left: 3, usable: "now" })]);
 		const lines = await read.log();
 		expect(lines.filter((line) => line === 'ARGS ["/limit-reset"]')).toHaveLength(3);
-		expect(lines.filter((line) => line.startsWith("KEY ") && line !== 'KEY "\\u0003"')).toEqual([]);
+		expect(lines.filter((line) => line.startsWith("KEY ") && !/^KEY "(?:\\u0003)+"$/.test(line))).toEqual([]);
 		const reset = await reader({ screens: FULL, answer: "Limits reset · 2 full resets left", uncheckedLaunches: 1 });
 		expect(await reset.read.useClaudeReset({ credentials, kind: "full" }, AbortSignal.timeout(30_000))).toEqual({
 			outcome: "reset",

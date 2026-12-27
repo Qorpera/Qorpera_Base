@@ -9,10 +9,10 @@ export interface RpcCatalogEntry {
 }
 
 export const RPC_CATALOG_META = {
-	migrationCount: 1016,
-	lastMigration: "20260930997000_claude_key_money.sql",
-	migrationsSha256: "4e344cf25ad7c2ab0c532c531c8210044386aefa3c2b08cd9ec2ad8d89dd5863",
-	rpcCount: 3329,
+	migrationCount: 1017,
+	lastMigration: "20260930998000_claude_opus_5_6.sql",
+	migrationsSha256: "32ba185f9e85e62f83f1b5ba48fbacf02a46f843003f9af4d02d6ad43e8fbed6",
+	rpcCount: 3332,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -400,6 +400,7 @@ export const RPC_CATALOG = {
 	qorpera_claude_login_used_up_until: { overloads: [{ r: ["p_login"], o: [] }], roles: [] },
 	qorpera_claude_logins_listed: { overloads: [{ r: ["p_user_id"], o: [] }], roles: [] },
 	qorpera_claude_model_limit: { overloads: [{ r: ["p_usage","p_known","p_full_reading"], o: [] }], roles: [] },
+	qorpera_claude_model_now: { overloads: [{ r: ["p_model"], o: [] }], roles: [] },
 	qorpera_claude_owner_words: { overloads: [{ r: ["p_profile_id","p_binding_id"], o: [] }], roles: [] },
 	qorpera_claude_payer_full: { overloads: [{ r: ["p_run","p_connection_id"], o: [] }], roles: [] },
 	qorpera_claude_payer_stands: { overloads: [{ r: ["p_connection_id","p_profile_id","p_requester"], o: [] }], roles: [] },
@@ -433,6 +434,7 @@ export const RPC_CATALOG = {
 	qorpera_claude_worker_machine_wakeable: { overloads: [{ r: ["p_profile_id","p_staff_agent_id","p_run_id"], o: [] }], roles: [] },
 	qorpera_claude_worker_member_name: { overloads: [{ r: ["p_profile_id","p_user_id"], o: [] }], roles: [] },
 	qorpera_claude_worker_member_problem: { overloads: [{ r: ["p_profile_id","p_run_id"], o: [] }], roles: [] },
+	qorpera_claude_worker_model_now: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_claude_worker_on_home: { overloads: [{ r: ["p_machine","p_staff_agent_id","p_member_user_id"], o: [] }], roles: [] },
 	qorpera_claude_worker_problem: { overloads: [{ r: ["p_profile_id","p_staff_agent_id","p_run_id"], o: [] }], roles: [] },
 	qorpera_claude_worker_resolve: { overloads: [{ r: ["p_worker_id","p_run_id","p_requester_user_id"], o: [] }], roles: [] },
@@ -592,6 +594,7 @@ export const RPC_CATALOG = {
 	qorpera_coding_session_login_candidates: { overloads: [{ r: ["p_worker","p_harness"], o: [] }], roles: [] },
 	qorpera_coding_session_login_state: { overloads: [{ r: ["p_worker"], o: [] }], roles: [] },
 	qorpera_coding_session_machine_repository: { overloads: [{ r: ["p_session"], o: [] }], roles: [] },
+	qorpera_coding_session_model_now: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_coding_session_narrow: { overloads: [{ r: ["p_worker_id"], o: [] }], roles: [] },
 	qorpera_coding_session_owner_row: { overloads: [{ r: ["p_worker_id"], o: [] }], roles: [] },
 	qorpera_coding_session_queue: { overloads: [{ r: ["p_worker","p_action","p_run_id","p_text"], o: [] }], roles: [] },
