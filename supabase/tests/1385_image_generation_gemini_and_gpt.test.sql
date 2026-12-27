@@ -15,12 +15,17 @@ $$;
 
 create function pg_temp.img_activate(p_with_image_bundle boolean) returns public.qorpera_runtime_bundles language plpgsql as $$
 declare v_active public.qorpera_runtime_bundles; v_manifest jsonb; v_bundle public.qorpera_runtime_bundles;
+	v_policy jsonb;
 begin
+	-- WHY: Alice's run is moved onto this bundle below, and a run keeps the model policy it was made with.
+	select b.manifest -> 'modelPolicy' into strict v_policy from public.qorpera_execution_runs run
+	join public.qorpera_runtime_bundles b on b.id = run.runtime_bundle_id
+	where run.id = (pg_temp.c4_alice() ->> 'runId')::uuid;
 	select b.* into strict v_active from public.qorpera_active_runtime_bundle a
 	join public.qorpera_runtime_bundles b on b.id = a.runtime_bundle_id where a.singleton;
 	-- WHY: Keep section 10 on the wake-based studio picture lane tested here while v284+ is active.
 	v_manifest := jsonb_set(
-		jsonb_set(v_active.manifest #- '{modelPolicy,claudeOpus}', '{modelPolicy,geminiChoice}', '"thread"'),
+		jsonb_set(jsonb_set(v_active.manifest, '{modelPolicy}', v_policy), '{modelPolicy,geminiChoice}', '"thread"'),
 		'{modelPolicy,claudeChoice}', '"thread"'
 	) #- '{implementation,packages/runtime/src/cloud-surface-coding-tools.ts}';
 	if p_with_image_bundle then
