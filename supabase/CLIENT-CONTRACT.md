@@ -1247,8 +1247,9 @@ Off until a release declares `claudeKeys` beside `claudeEngine`. A key is a Clau
 - An automation aimed at an Interface that a member accepts, or takes when nobody owns it, while a key would do its
   coding arrives with `enabled: false` and `status: 'paused'`. So does each one an agent makes in a conversation on a key.
   Say why, and let the owner switch it on: `qorpera_toggle_automation` by the owner then puts one aimed at an Interface on
-  the key, so show the cost first. One for the whole company goes there with `qorpera_set_automation_login`. Anybody
-  else's switch, and aiming one at an Interface later, leaves it off the key.
+  the key, so show the cost first. One for the whole company that an agent made on a key arrives with its `claude` part
+  (`kind: 'api_key'`) and off: the owner's switch starts it there, so show the cost then too, and a colleague's is refused.
+  Any other one for the whole company goes to the key with `qorpera_set_automation_login`. Anybody else's switch, and aiming one at an Interface later, leaves it off the key.
 - Overlapping changes made on a key are not combined by themselves. The repair answers `failed` with `errorDetail` "These
   changes were made on a member's own Claude account. Combine them yourself to go on.", and their sessions get the line
   "These changes overlap and were made on a member's own Claude account, so nothing combines them by itself. Combine them

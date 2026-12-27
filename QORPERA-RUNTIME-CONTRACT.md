@@ -2779,13 +2779,18 @@ work on a key stops as it does when Claude is switched off.
 3. **No silent spending.** Only its owner's own act, with the cost said, puts work
    on a key: saving it for use, "Use this", or signing out of a plan to it. A plan
    that ends, a refusal or a sign-out never does; a member may have no login In
-   use. Work whose login has ended goes on only with a login of the same kind.
+   use. What exists keeps its own kind of login, whoever touches it: a change an
+   agent makes from the other kind is saved without moving an automation or
+   routine, and is refused for a mission, an Interface session, a coding session or
+   a helper. Trying a failed answer again stays on its kind too.
+   Work whose login has ended goes on only with a login of the same kind.
    Otherwise it stops and its owner is told and chooses. An automation is on a key
    only when its owner put it there: they made it themselves, switched it on, or
    chose the login. Whatever else an automation or a routine starts on another
    login never uses a key. One aimed at an Interface that a member accepts or
    takes over, and any one an agent makes in a conversation on a key, arrives
-   switched off when a key would do its work. A colleague's switch or change puts
+   switched off when a key would do its work. One for the whole company that an
+   agent makes there is on the key already and waits for its owner's switch. A colleague's switch or change puts
    nothing on the owner's key.
 4. **What may pick a key.** A conversation on Claude. A new routine or automation
    when Claude is the owner's model for conversations, never because nothing else
