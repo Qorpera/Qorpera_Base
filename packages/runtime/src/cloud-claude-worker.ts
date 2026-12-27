@@ -237,6 +237,7 @@ export interface ClaudeWorkerResult {
 	readonly subtype: string;
 	readonly isError: boolean;
 	readonly text: string;
+	readonly declined?: true;
 	readonly turns: number | null;
 	readonly totalCostUsd?: number | null;
 	readonly durationMs?: number | null;
@@ -434,6 +435,11 @@ export class ClaudeWorkerStream {
 		if (event.type === "assistant") {
 			if (this.#model !== undefined && !event.parent_tool_use_id && typeof message.model === "string")
 				this.otherModel ||= message.model !== "<synthetic>" && !ofClaudeModel(message.model, this.#model);
+			// WHY: such a message stands for a request that failed, and what Claude Code then tells of its size is its prompt.
+			if (message.model === "<synthetic>" && typeof event.parent_tool_use_id === "string") {
+				this.#latest.delete(event.parent_tool_use_id);
+				this.#grown.delete(event.parent_tool_use_id);
+			}
 			const parsedUsage = parseClaudeUsageObject(message.usage);
 			if (
 				this.#use &&
@@ -552,6 +558,7 @@ export class ClaudeWorkerStream {
 				subtype: typeof event.subtype === "string" ? event.subtype : "",
 				isError: event.is_error === true || event.subtype !== "success",
 				text,
+				...(event.stop_reason === "refusal" ? { declined: true } : {}),
 				turns: typeof event.num_turns === "number" ? event.num_turns : null,
 				...(totalCostUsd !== undefined ? { totalCostUsd } : {}),
 				...(durationMs !== undefined ? { durationMs } : {}),
@@ -576,7 +583,7 @@ export class ClaudeWorkerStream {
 		// WHY: Claude Code tells of a call's progress just before the message that makes the call, so that is the message
 		// it speaks of; at the end of the subagent it is the last one.
 		if (event.subtype === "task_progress") this.#grown.set(parent, tokens);
-		if (event.subtype === "task_notification") {
+		if (event.subtype === "task_notification" && event.status === "completed") {
 			this.#use.grewTo(this.#latest.get(parent) ?? "", tokens);
 			void this.#use.report();
 		}
@@ -665,6 +672,7 @@ export const CLAUDE_WORKER_WORDS = Object.freeze({
 			? "Claude Code stopped before it finished, without a report. Part of the work may be done: look at the files before you try again."
 			: "Claude Code stopped before it finished, without a report, and before it did anything. Try again later.",
 	failed: (words: string) => `Claude Code could not finish the work. It said: "${words}".`,
+	declined: (words: string) => `Claude's safety rules stopped this work. Claude Code said: "${words}".`,
 });
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1127,7 +1135,9 @@ export async function runClaudeWorker(options: ClaudeWorkerRunOptions): Promise<
 						facts.steps > 0 ? facts : { ...facts, claudeSide: "could_not_start" },
 					);
 				return blocked(
-					CLAUDE_WORKER_WORDS.failed(oneLine(withoutClaudeKeys(result.text || result.subtype), WORDS_CHARS)),
+					CLAUDE_WORKER_WORDS[result.declined ? "declined" : "failed"](
+						oneLine(withoutClaudeKeys(result.text || result.subtype), WORDS_CHARS),
+					),
 					facts,
 				);
 			}

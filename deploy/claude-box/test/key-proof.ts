@@ -30,6 +30,7 @@ export interface KeyProofReply {
 	details?: Fields;
 	startUsage?: Fields;
 	endUsage?: Fields;
+	stopReason?: "refusal" | "max_tokens";
 	think?: { readonly seconds: number; readonly tokens: number };
 }
 interface Seen {
@@ -1427,6 +1428,59 @@ export const KEY_SCENARIOS: Record<string, (standIn: StandIn) => Promise<void>> 
 			const code = await coding(standIn, { ...given, paid: true, timeoutMs: 60_000 }, () => midway);
 			print(`model/coding/${who}/midway`, { outcome: code.outcome, models: code.seen.map((entry) => entry.model) });
 		}
+	},
+	"key-declined": async (standIn) => {
+		const declined: Reply = { content: [], stopReason: "refusal" };
+		const midway: Script = (seen) =>
+			turnOf(seen) === 0
+				? { content: [use("toolu_0_0", "Bash", { command: "echo begun > /company/begun.txt" })] }
+				: declined;
+		for (const given of [{ key: true }, { login: "max" as const }]) {
+			const who = "key" in given ? "key" : "login";
+			const work = await workerRun(standIn, given, midway);
+			print(`declined/worker/${who}`, {
+				outcome: work.outcome,
+				models: work.seen.map((entry) => entry.model),
+				result: told(work.events).result,
+				reports: work.reports,
+			});
+			for (const surface of [false, true]) {
+				const code = await coding(standIn, { ...given, paid: true, interface: surface }, () => midway);
+				print(`declined/${surface ? "interface" : "coding"}/${who}`, {
+					outcome: code.outcome,
+					models: code.seen.map((entry) => entry.model),
+					boxes: code.boxes.length,
+					home: code.home,
+				});
+			}
+		}
+		const helper: Script = (seen) => {
+			if (!JSON.stringify((seen.body.messages as unknown[])[0]).includes("SUBTASK"))
+				return turnOf(seen) === 0
+					? {
+							content: [
+								use("toolu_0_0", "Task", {
+									description: "Sub",
+									prompt: "SUBTASK: read.",
+									subagent_type: "general-purpose",
+									run_in_background: false,
+								}),
+							],
+						}
+					: { content: [say("Done.")] };
+			return turnOf(seen) === 0
+				? { content: [use("toolu_1_0", "Bash", { command: "true" })], startUsage: { input_tokens: 20_000, output_tokens: 1 } }
+				: { ...declined, startUsage: { input_tokens: 50_000, output_tokens: 1 } };
+		};
+		const work = await workerRun(standIn, { key: true }, helper);
+		print("declined/helper", {
+			outcome: work.outcome.outcome,
+			told: work.events
+				.filter((event) => /^task_(progress|notification)$/.test(String(event.subtype)))
+				.map((event) => [event.subtype, event.status, fields(event.usage).total_tokens]),
+			synthetic: work.events.filter((event) => fields(event.message).model === "<synthetic>").map((event) => event.parent_tool_use_id),
+			booked: work.reports.map((report) => report.models.map((model) => [(model as Fields).input, (model as Fields).output])),
+		});
 	},
 	"key-thinking": async (standIn) => {
 		const ran = await conversation(standIn, { key: true }, (seen) =>

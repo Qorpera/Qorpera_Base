@@ -2330,6 +2330,8 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 								const turnedAway = !claudePays || stream.result === null || stream.result.isError;
 								if (stream.modelRefused && turnedAway)
 									throw claudeFailure("CODING_CLAUDE_MODEL_NOT_ALLOWED", "provider_failed");
+								if (stream.result?.declined && turnedAway)
+									throw claudeFailure("CODING_CLAUDE_DECLINED", "provider_failed");
 								if (stream.signedOut && turnedAway)
 									throw claudeFailure("CODING_CLAUDE_SIGNED_OUT", "provider_failed", "sign_in_refused");
 								if (claudePays && turnedAway && stream.planLimit && (stream.errorStatus ?? 429) === 429) {

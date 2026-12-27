@@ -3526,6 +3526,25 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 		{ type: "stream_event", parent_tool_use_id: null, event: { type: "message_stop" } },
 	];
 
+	it.each([
+		["a login pays", { paid: true }],
+		["a key pays", { paid: true, open: keyed() }],
+		["another login pays the run", { paid: false }],
+	])("stops at once, and once, when Claude's safety rules decline and %s", async (_what, given) => {
+		const declined = {
+			type: "result",
+			subtype: "success",
+			is_error: true,
+			stop_reason: "refusal",
+			result: "flagged",
+		};
+		const ran = await claudeTurn({ ...given, events: ["open" in given ? KEY_INIT : CLAUDE_INIT, declined] });
+		expect(nativeProviderFailureCode(ran.error)).toBe("CODING_CLAUDE_DECLINED");
+		expect(nativeRuntimeFailureMetadata(ran.error)?.usageSignal ?? null).toBeNull();
+		expect(ran.launch).toHaveBeenCalledTimes(1);
+		expect(ran.reports.flatMap((report) => report.problem ?? [])).toEqual([]);
+	});
+
 	it("names a model the key's organisation does not allow, with no hold on the key", async () => {
 		for (const events of [
 			[KEY_INIT, NO_DATA_KEPT],

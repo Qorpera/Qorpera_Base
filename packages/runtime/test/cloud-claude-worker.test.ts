@@ -1005,6 +1005,22 @@ describe("a model the account's organisation does not allow", () => {
 	});
 });
 
+it("says that Claude's safety rules stopped the work, in Claude Code's words", async () => {
+	const said = "API Error: Opus 5.6's safeguards flagged this message.";
+	const outcome = await runWith([
+		init(),
+		use("t1", "Bash", { command: "make" }),
+		answer("t1"),
+		JSON.stringify({ type: "result", subtype: "success", is_error: true, stop_reason: "refusal", result: said }),
+	]);
+	expect(outcome).toMatchObject({
+		outcome: "blocked",
+		needs: `Claude's safety rules stopped this work. Claude Code said: "${said}".`,
+		steps: 1,
+	});
+	expect(outcome.claudeSide).toBeUndefined();
+});
+
 describe("a worker whose model changes while it works", () => {
 	const claude = { model: "claude-opus-5-6", effort: "high" } as const;
 	const by = (model: string, id: string, parent: string | null = null) =>
@@ -1761,7 +1777,13 @@ describe("a worker on an API key", () => {
 				},
 			});
 		const grew = (subtype: string, tokens: number) =>
-			JSON.stringify({ type: "system", subtype, tool_use_id: "t1", usage: { total_tokens: tokens } });
+			JSON.stringify({
+				type: "system",
+				subtype,
+				tool_use_id: "t1",
+				status: "completed",
+				usage: { total_tokens: tokens },
+			});
 		const thought = { type: "thinking", thinking: "", signature: "c2ln" };
 		const call = (id: string) => ({ type: "tool_use", id, name: "Bash", input: {} });
 		const ran = await keyed({
@@ -1780,6 +1802,38 @@ describe("a worker on an API key", () => {
 		expect(ran.reports.at(-1)?.models).toMatchObject([
 			{ model: "claude-opus-5-6", input: 4_600, output: 1_505 + 350 + 1_700 },
 		]);
+	});
+
+	it.each([
+		["a request that failed", "completed", "<synthetic>"],
+		["a subagent that did not finish", "failed", "claude-opus-5-6"],
+	])("books no prompt as output after %s", async (_what, status, model) => {
+		const sub = (id: string, name: string, prompt: number) =>
+			JSON.stringify({
+				type: "assistant",
+				parent_tool_use_id: "t1",
+				message: {
+					id,
+					model: name,
+					usage: { input_tokens: prompt, output_tokens: 1 },
+					content: [{ type: "text", text: "abc" }],
+				},
+			});
+		const ran = await keyed({
+			lines: [
+				started(),
+				sub("one", "claude-opus-5-6", 20_000),
+				...(model === "<synthetic>" ? [sub("notice", model, 0)] : []),
+				JSON.stringify({
+					type: "system",
+					subtype: "task_notification",
+					tool_use_id: "t1",
+					status,
+					usage: { total_tokens: 50_000 },
+				}),
+			],
+		});
+		expect(ran.reports.at(-1)?.models).toMatchObject([{ input: 20_000, output: 1 }]);
 	});
 
 	it("counts a subagent's answers from their text until the end says better", async () => {
