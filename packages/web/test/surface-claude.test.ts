@@ -732,6 +732,19 @@ describe("a scheduled agent on a Claude login", () => {
 			}
 		});
 
+		it("says why one an agent made on the key is off, to its owner only", () => {
+			const made = freeOn({ kind: "api_key", keyHint: "…cdef" });
+			const note = (item: SurfaceAutomationSummary, viewer = id(1)) =>
+				automationOwnerView(item, viewer, "owner", members).note;
+			expect(note(made)).toBe("Switched off. It runs on your API key if you turn it on");
+			expect(note(made, id(2))).toBeUndefined();
+			expect(note(freeOn({ own: false }), id(2))).toBeUndefined();
+			expect(note(freeOn({}))).toBeUndefined();
+			expect(note({ ...made, enabled: true })).toBeUndefined();
+			expect(note(freeOn({ kind: "api_key", state: "sign_in" }))).toContain("no longer works");
+			expect(note(freeOn({ kind: "api_key", state: "off" }))).toBeUndefined();
+		});
+
 		it("knows why one just taken over or accepted arrives switched off", async () => {
 			const nobody = {
 				...base,
@@ -771,11 +784,19 @@ describe("a scheduled agent on a Claude login", () => {
 				[undefined, true, "", ""],
 				[undefined, true, "website", `Runs on your Claude API key. ${COST}`],
 				[undefined, false, "website", ""],
-				[free, true, "website", `Runs on your Claude API key. ${COST}`],
+				[free, true, "website", ""],
 				[off, true, "website", `Switched off. It runs on your API key if you turn it on. ${COST}`],
 				[{ ...off, enabled: true, status: "idle" }, true, "website", ""],
 				[{ ...off, ownerUserId: id(2) }, true, "website", ""],
-				[on({ kind: "api_key" }), true, "website", ""],
+				[{ ...on({ kind: "api_key" }), enabled: true }, true, "website", ""],
+				[
+					freeOn({ kind: "api_key" }),
+					false,
+					"",
+					`Switched off. It runs on your API key if you turn it on. ${COST}`,
+				],
+				[{ ...freeOn({ kind: "api_key" }), enabled: true }, false, "", ""],
+				[freeOn({}), false, "", ""],
 			];
 			for (const [automation, codes, target, said] of cases) {
 				const store = storeWith(
