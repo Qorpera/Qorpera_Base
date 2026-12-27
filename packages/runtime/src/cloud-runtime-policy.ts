@@ -37,6 +37,7 @@ export const CLOUD_RUNTIME_MODEL_POLICY = Object.freeze({
 	claudeChoice: "thread",
 	threadEfforts: CLOUD_RUNTIME_THREAD_EFFORTS,
 	geminiChoice: "thread",
+	claudeOpus: "claude-opus-5-6",
 } as const);
 
 export const CLOUD_RUNTIME_SERVICE_TIERS = Object.freeze(["fast", "standard"] as const);

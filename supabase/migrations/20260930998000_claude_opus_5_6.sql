@@ -7,23 +7,16 @@ $$;
 revoke all on function public.qorpera_claude_model_now(text)
 	from public, anon, authenticated, service_role, qorpera_secret_broker;
 
--- WHY: a runtime refuses a Claude model it does not know. A bundle's manifest holds the hash of the file that names its
--- models, and these five are every version of that file with Opus 5.5; the row's age or version says nothing of it.
+-- WHY: a runtime refuses a Claude model it does not know, so a bundle that knows Opus 5.6 says so in its manifest.
 create function public.qorpera_bundle_knows_opus_5_6(p_bundle_id uuid)
 returns boolean language sql stable security definer set search_path = '' as $$
-	select not exists (select 1 from public.qorpera_runtime_bundles as bundle
-		where bundle.id = coalesce(p_bundle_id, (select active.runtime_bundle_id from public.qorpera_active_runtime_bundle as active
-				where active.singleton))
-			and bundle.manifest -> 'implementation' ->> 'packages/runtime/src/cloud-runtime-policy.ts' in (
-				'1cd117b672b8ba8b7629e57197582ace610bd4c4fa6122160b6a4adb0ed1ded1',
-				'24e923ef544216d3e953c801e844e39719033159f318f6318a22cce5888882ec',
-				'7468a1b21c3a170e2d2d68ec0b32c5064daeabac162670097fa67028b2e61179',
-				'5d38fe082d4f325c815e69f0b91b7f4f049cb58306befcd78d3351c56963c363',
-				'e4f45862c349f60b8c333dd9d9fdff5ed32c6dc4a557f02a699a62317beaebf6'))
+	select coalesce((select bundle.manifest_head #>> '{modelPolicy,claudeOpus}' = 'claude-opus-5-6'
+		from public.qorpera_runtime_bundles as bundle where bundle.id = coalesce(p_bundle_id,
+			(select active.runtime_bundle_id from public.qorpera_active_runtime_bundle as active where active.singleton))), false)
 $$;
 create function public.qorpera_claude_model_for(p_model text, p_bundle_id uuid)
 returns text language sql stable security definer set search_path = '' as $$
-	select case when p_model not like 'claude-opus-%' then p_model
+	select case when p_model is null or p_model not like 'claude-opus-%' then p_model
 		when public.qorpera_bundle_knows_opus_5_6(p_bundle_id) then 'claude-opus-5-6' else 'claude-opus-5-5' end
 $$;
 revoke all on function public.qorpera_bundle_knows_opus_5_6(uuid), public.qorpera_claude_model_for(text, uuid)
@@ -247,5 +240,11 @@ begin$new$),
 			|| ' The files the turn wrote stay in the session''s workspace as it left them.';
 	elsif v_job.id is not null and v_code ~ '^[A-Z0-9_]{1,42}(:[A-Z0-9_]{1,42})?$'$new$)
 ) as told(target, old, new);
+select pg_temp.opus_replace(checked.target::regprocedure, $old$'geminiChoice','claudeEngine','claudeKeys'] <> '{}'::jsonb$old$,
+	$new$'geminiChoice','claudeEngine','claudeKeys','claudeOpus'] <> '{}'::jsonb
+		or ((v_manifest -> 'modelPolicy') ? 'claudeOpus'
+			and v_manifest -> 'modelPolicy' -> 'claudeOpus' is distinct from '"claude-opus-5-6"'::jsonb)$new$)
+from (values ('public.qorpera_execution_runtime_manifest(public.qorpera_execution_runs)'),
+	('public.qorpera_execution_runtime_manifest_head(public.qorpera_execution_runs)')) as checked(target);
 drop function pg_temp.opus_replace(regprocedure, text, text, integer);
 drop function public.qorpera_run_refused_by_provider(uuid);

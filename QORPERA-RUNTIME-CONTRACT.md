@@ -2421,8 +2421,8 @@ qorperas claude models with opus 5.6 instead of 5.5"). Migration
 `20260930998000`. Wherever Claude is offered, picked or used by default, the
 models are `claude-opus-5-6` and `claude-fable-5-2`; stored choices of
 `claude-opus-5-5` move to 5.6 and 5.5 is not offered beside it. Waiting work and
-a coding session or worker that is followed up take 5.6 at their next start;
-until the new runtime is active, a run gets the name its own bundle knows. A
+a coding session or worker that is followed up take 5.6 at their next start; a
+run always gets the name its own bundle knows, also after a rollback. A
 finished run, its cost and its usage record keep the model that ran, and the app
 still names it "Opus 5.5". Opus 5.6 normally needs 30-day data retention, as Fable 5.2 does,
 and is off on an Enterprise plan until an admin turns it on. A refusal for either

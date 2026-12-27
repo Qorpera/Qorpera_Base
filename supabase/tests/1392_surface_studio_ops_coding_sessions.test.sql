@@ -5,7 +5,7 @@ with made as (
 	insert into public.qorpera_runtime_bundles(bundle_key, version, manifest, sha256)
 	select next.bundle_key, next.version, next.manifest, encode(extensions.digest(convert_to(next.manifest::text, 'utf8'), 'sha256'), 'hex')
 	from (select bundle.bundle_key, (select max(version) + 1 from public.qorpera_runtime_bundles) as version,
-			jsonb_set(bundle.manifest, '{implementation,packages/runtime/src/cloud-runtime-policy.ts}', to_jsonb(repeat('5', 64))) as manifest
+			jsonb_set(bundle.manifest, '{modelPolicy,claudeOpus}', '"claude-opus-5-6"') as manifest
 		from public.qorpera_active_runtime_bundle as active join public.qorpera_runtime_bundles as bundle on bundle.id = active.runtime_bundle_id
 		where active.singleton) as next
 	returning id, sha256)
