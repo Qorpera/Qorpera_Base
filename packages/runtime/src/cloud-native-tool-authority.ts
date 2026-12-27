@@ -16,6 +16,16 @@ export const CLOUD_TOOL_REQUEST_MAX_MS = 300_000;
 const REFRESH_MS = 10_000;
 const SHA256 = /^[0-9a-f]{64}$/;
 
+export type CloudNativePayer =
+	| { readonly provider: "openai"; readonly nativeHarness: "codex-cli" }
+	| { readonly provider: "anthropic"; readonly nativeHarness: "claude-code" };
+
+export function cloudNativePayer(provider: unknown, nativeHarness: unknown): CloudNativePayer | undefined {
+	if (provider === "openai" && nativeHarness === "codex-cli") return { provider, nativeHarness };
+	if (provider === "anthropic" && nativeHarness === "claude-code") return { provider, nativeHarness };
+	return undefined;
+}
+
 export interface CloudNativeToolBinding {
 	readonly leaseId: string;
 	readonly runId: string;
@@ -24,8 +34,8 @@ export interface CloudNativeToolBinding {
 	readonly assignmentId: string;
 	readonly credentialCapsuleId: string;
 	readonly computeIdentityId: string;
-	readonly provider: "openai";
-	readonly nativeHarness: "codex-cli";
+	readonly provider: CloudNativePayer["provider"];
+	readonly nativeHarness: CloudNativePayer["nativeHarness"];
 	readonly model: string;
 }
 
@@ -53,8 +63,8 @@ export interface CloudNativeToolIdentity {
 	readonly runtimeBundleSha256: string;
 	readonly reasoningEffort: CloudRuntimeReasoningEffort;
 	readonly reasoningPolicySha256: string;
-	readonly provider: "openai";
-	readonly nativeHarness: "codex-cli";
+	readonly provider: CloudNativePayer["provider"];
+	readonly nativeHarness: CloudNativePayer["nativeHarness"];
 	readonly model: string;
 }
 
@@ -76,12 +86,12 @@ function authorityObject(value: unknown): Record<string, unknown> {
 
 export function parseCloudNativeToolBinding(value: unknown): CloudNativeToolBinding {
 	const input = authorityObject(value);
+	const payer = cloudNativePayer(input.provider, input.nativeHarness);
 	const keys = ["leaseId", "runId", "jobId", "runnerId", "assignmentId", "credentialCapsuleId", "computeIdentityId"];
 	if (
 		keys.some((key) => typeof input[key] !== "string" || !UUID.test(input[key] as string)) ||
 		Object.keys(input).some((key) => ![...keys, "provider", "nativeHarness", "model"].includes(key)) ||
-		input.provider !== "openai" ||
-		input.nativeHarness !== "codex-cli" ||
+		!payer ||
 		typeof input.model !== "string" ||
 		!input.model.trim() ||
 		input.model.length > 160 ||
@@ -96,8 +106,7 @@ export function parseCloudNativeToolBinding(value: unknown): CloudNativeToolBind
 		assignmentId: input.assignmentId as string,
 		credentialCapsuleId: input.credentialCapsuleId as string,
 		computeIdentityId: input.computeIdentityId as string,
-		provider: "openai",
-		nativeHarness: "codex-cli",
+		...payer,
 		model: input.model,
 	});
 }

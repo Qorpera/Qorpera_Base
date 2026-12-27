@@ -151,7 +151,7 @@ import {
 	cloudNativeContextWithPromptCacheKey,
 	cloudNativePromptCacheKey,
 } from "./cloud-native-context-composition.ts";
-import { type NativeRuntimeFailureStage, tagNativeRuntimeFailure } from "./cloud-native-failure.ts";
+import { assertNativeEngine, type NativeRuntimeFailureStage, tagNativeRuntimeFailure } from "./cloud-native-failure.ts";
 import type { NativeIsolationConfiguration } from "./cloud-native-isolation.ts";
 import {
 	type NativeCloudExecutionDriver,
@@ -838,6 +838,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			nativeHarness: request.authority.nativeHarness,
 			model: request.authority.model,
 		});
+		assertNativeEngine(binding.nativeHarness);
 		const observability = new CloudRuntimeObservability({
 			assignmentId: binding.assignmentId,
 			publish: async (observations, requestSignal) =>

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { CloudRequestTimeoutError } from "@qorpera/cloud-client/cloud-request";
 import type { CloudAgentSendInput, CloudAgentSendReceipt } from "@qorpera/runtime/cloud-agent-mouth";
 import { CloudControlRpcRefused } from "@qorpera/runtime/cloud-control-errors";
-import { tagNativeRuntimeFailure } from "@qorpera/runtime/cloud-native-failure";
+import { nativeRuntimeFailureMetadata, tagNativeRuntimeFailure } from "@qorpera/runtime/cloud-native-failure";
 import { HttpNativeProviderComputerBridge } from "@qorpera/runtime/cloud-native-provider";
 import {
 	type CompleteNativeProviderLoginInput,
@@ -537,6 +537,12 @@ describe("native provider host", () => {
 		await expect(withoutRuntime.execute(executionRequest)).rejects.toThrow(
 			exactly("Native provider execution runtime is not configured for this request"),
 		);
+		const claude = companyRequest(capsuleId, { provider: "anthropic", nativeHarness: "claude-code" });
+		const refused = await host.execute(claude).catch((error: unknown) => error);
+		expect(nativeRuntimeFailureMetadata(refused)).toMatchObject({
+			stage: "claude-engine",
+			category: "authority_unavailable",
+		});
 		expect(validateExecution).not.toHaveBeenCalled();
 		expect(execute).not.toHaveBeenCalled();
 		const result = await host.execute(executionRequest);
