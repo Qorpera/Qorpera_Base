@@ -44,7 +44,11 @@ import {
 	CloudPictureUnavailable,
 } from "@qorpera/runtime/cloud-picture-channel";
 import { CloudRunLog } from "@qorpera/runtime/cloud-run-log";
-import { CloudRuntimeObservability, type CloudRuntimeObservation } from "@qorpera/runtime/cloud-runtime-observability";
+import {
+	CloudRuntimeObservability,
+	type CloudRuntimeObservation,
+	cloudRuntimeErrorCategory,
+} from "@qorpera/runtime/cloud-runtime-observability";
 import {
 	CLOUD_VOICE_READER_RULE,
 	CloudVoiceChannel,
@@ -1919,7 +1923,12 @@ it("reviews an acting call in a second thread of the same app-server before runn
 	});
 	expect(recorded.interrupt).toEqual({ threadId: "thread_review", turnId: "turn_review" });
 	expect(recorded.closingFence.outputs).toEqual([
-		{ kind: "function_call_output", callId: "verdict_1", output: '{"recorded":true}' },
+		{
+			kind: "function_call_output",
+			callId: "verdict_1",
+			output:
+				'{"schema":"qorpera.cloud-tool-result/v1","trust":"untrusted_data","provenance":{"callId":"verdict_1"},"content":{"recorded":true}}',
+		},
 	]);
 	expect(recorded.prewarm).toMatchObject({ threadId: "thread_review", outputs: [] });
 	// Only the agent's own requests are recorded as its context.
@@ -3173,6 +3182,105 @@ describe("side-thread turn/start cancellation", () => {
 		expect((abortedError as Error).message).toBe("Native review cancelled");
 		const interrupt = JSON.parse(await readFile(`${evidence}.review-interrupt`, "utf8")) as Record<string, unknown>;
 		expect(interrupt).toEqual({ threadId: "thread_review", turnId: "turn_review" });
+	});
+
+	async function reviewsInOneCall(
+		mode: string,
+		prompts: readonly string[],
+		during?: (index: number, evidence: string, cancel: AbortController) => Promise<void>,
+	) {
+		const reviewer = new CloudActionReviewChannel();
+		const answers: string[] = [];
+		const categories: string[] = [];
+		let evidence = "";
+		const started = run(mode, {
+			reviewer,
+			tools: [
+				{
+					name: "send_email",
+					description: "Send an email",
+					source: "connector",
+					inputSchema: { type: "object", properties: { to: { type: "string" } }, additionalProperties: false },
+					parseArguments: (value) => value,
+					execute: async () => {
+						for (const [index, prompt] of prompts.entries()) {
+							const cancel = new AbortController();
+							const reviewing = reviewer
+								.review(
+									{
+										instructions: CLOUD_ACTION_REVIEW_INSTRUCTIONS,
+										effort: "low",
+										model: "gpt-6-luna",
+										prompt,
+									},
+									cancel.signal,
+								)
+								.then(
+									(value) => (value as { decision: string }).decision,
+									(error: unknown) => {
+										categories.push(cloudRuntimeErrorCategory(error));
+										return String(error);
+									},
+								);
+							await during?.(index, evidence, cancel);
+							answers.push(await reviewing);
+						}
+						return { kind: "text", value: "Done." };
+					},
+				},
+			],
+		});
+		evidence = started.evidence;
+		await expect(started.result).resolves.toMatchObject({ providerSessionId: "thread_fixture", toolCalls: 1 });
+		const recorded = JSON.parse(await readFile(evidence, "utf8")) as {
+			turns: Array<{ threadId: string; turnId: string }>;
+			lateVerdict?: { error?: { code: number } };
+		};
+		return { answers, categories, recorded, threads: recorded.turns.map((turn) => turn.threadId) };
+	}
+
+	it("asks once on a new thread when a reused one refuses the review's turn", async () => {
+		const { answers, threads } = await reviewsInOneCall("review-reuse-refused", ["One", "DENY_ME two", "Three"]);
+		expect(answers).toEqual(["allow", "deny", "allow"]);
+		expect(threads).toEqual(["thread_review_1", "thread_review_1", "thread_review_2", "thread_review_3"]);
+	});
+
+	it("asks no third time, and refuses, when the new thread refuses the turn too", async () => {
+		const { answers, categories, threads } = await reviewsInOneCall("review-reuse-refused-again", ["One", "Two"]);
+		expect(answers).toEqual(["allow", "Error: Native boundary request rejected"]);
+		expect(categories).toEqual(["provider_failed"]);
+		expect(threads).toEqual(["thread_review_1", "thread_review_1", "thread_review_2"]);
+	});
+
+	it("never asks again once a reused thread's turn started, and names why it failed", async () => {
+		const { answers, categories, threads } = await reviewsInOneCall("review-reuse-failed-turn", ["One", "Two"]);
+		expect(answers).toEqual(["allow", "Error: Native review ended without a verdict"]);
+		expect(categories).toEqual(["provider_failed"]);
+		expect(threads).toEqual(["thread_review_1", "thread_review_1"]);
+	});
+
+	it("gives a cancelled review on a reused thread no second try", async () => {
+		const { answers, threads } = await reviewsInOneCall(
+			"review-reuse-stalled",
+			["One", "Two"],
+			async (index, evidence, cancel) => {
+				if (index !== 1) return;
+				await vi.waitFor(() => stat(`${evidence}.review-turn-start`), { timeout: 5_000 });
+				cancel.abort();
+			},
+		);
+		expect(answers).toEqual(["allow", "Error: Native review cancelled"]);
+		expect(threads).toEqual(["thread_review_1", "thread_review_1"]);
+	});
+
+	it("never takes an earlier review's late verdict for the next one on the same thread", async () => {
+		const { answers, recorded, threads } = await reviewsInOneCall("review-reuse-late-verdict", [
+			"One",
+			"DENY_ME two",
+		]);
+		expect(answers).toEqual(["allow", "deny"]);
+		expect(threads).toEqual(["thread_review_1", "thread_review_1"]);
+		expect(recorded.lateVerdict?.error?.code).toBe(-32601);
 	});
 
 	it("reuses one Codex reviewer thread across allow verdicts and retires it immediately on deny", async () => {

@@ -16,7 +16,7 @@ import { cloudScriptContentsIncomplete } from "./cloud-machine-script-review.ts"
 import type { CloudCompanyContextSource, CloudNativeCompanyContext } from "./cloud-native-company-context.ts";
 import type { CloudNativeToolBinding } from "./cloud-native-tool-authority.ts";
 import type { CloudNativeTool } from "./cloud-native-tool-boundary.ts";
-import type { CloudRuntimeObservability } from "./cloud-runtime-observability.ts";
+import { type CloudRuntimeObservability, cloudRuntimeErrorCategory } from "./cloud-runtime-observability.ts";
 import type { CloudRuntimeReasoningEffort } from "./cloud-runtime-policy.ts";
 import type { CloudWakeEnvelope } from "./cloud-wake-bus.ts";
 
@@ -2303,11 +2303,13 @@ export class CloudActionReviewGate {
 		const asked = Date.now();
 		for (let attempt = 0; ; attempt += 1) {
 			const span = this.#observability?.start("action_review");
+			let reviewing: AbortSignal | undefined;
 			try {
 				verdict = await withAbortScopes(
 					[signal],
-					async (deadline) =>
-						parseCloudActionVerdict(
+					async (deadline) => {
+						reviewing = deadline;
+						return parseCloudActionVerdict(
 							await this.#reviewer.review(
 								{
 									instructions: CLOUD_ACTION_REVIEW_INSTRUCTIONS,
@@ -2317,7 +2319,8 @@ export class CloudActionReviewGate {
 								},
 								deadline,
 							),
-						),
+						);
+					},
 					REVIEW_DEADLINE_MS,
 				);
 				span?.finish("succeeded", { inputBytes: Buffer.byteLength(prompt) });
@@ -2330,7 +2333,8 @@ export class CloudActionReviewGate {
 					wait === undefined ||
 					Date.now() - asked + wait > this.#reviewRetryMs
 				) {
-					span?.finish("failed", { errorCategory: "review_unavailable" });
+					const category = cloudRuntimeErrorCategory(error, reviewing);
+					span?.finish("failed", { errorCategory: category === "unknown" ? "review_unavailable" : category });
 					return {
 						run: false,
 						text:

@@ -230,6 +230,12 @@ const reviewThreadId = "thread_review";
 const reviewTurnId = "turn_review";
 const reviewThreadIds = [];
 let reviewTurnCount = 0;
+const reviewReuse = mode.startsWith("review-reuse");
+const reviewOutputs = new Map();
+const codexTakesEnvelope = ({ callId, output }) => {
+	const envelope = JSON.parse(output);
+	return envelope.schema === "qorpera.cloud-tool-result/v1" && envelope.trust === "untrusted_data" && envelope.provenance?.callId === callId;
+};
 let reviewClosingFence;
 const reviewEvidence = { reviewerThread: null, reviewerTurn: null, prewarm: null, verdictReply: null, closingFence: null, interrupt: null, threads: [], turns: [] };
 const usage = (total = {}, last = {}) => ({
@@ -464,7 +470,7 @@ async function handle(message) {
 		write({ id: message.id, result: { thread: { id } } });
 	} else if (message.method === "thread/start" && mode.startsWith("review") && threadParameters) {
 		reviewEvidence.reviewerThread = message.params;
-		const id = mode === "review-reuse" ? `thread_review_${reviewThreadIds.length + 1}` : reviewThreadId;
+		const id = reviewReuse ? `thread_review_${reviewThreadIds.length + 1}` : reviewThreadId;
 		reviewThreadIds.push(id);
 		reviewEvidence.threads.push(id);
 		if (mode === "review-compact") writeFileSync(`${evidencePath}.review-started`, "");
@@ -476,9 +482,22 @@ async function handle(message) {
 		(message.params.threadId === reviewThreadId || reviewThreadIds.includes(message.params.threadId))
 	) {
 		const activeThreadId = message.params.threadId;
-		const activeTurnId = mode === "review-reuse" ? `turn_review_${++reviewTurnCount}` : reviewTurnId;
+		const activeTurnId = reviewReuse ? `turn_review_${++reviewTurnCount}` : reviewTurnId;
 		reviewEvidence.reviewerTurn = message.params;
 		reviewEvidence.turns.push({ threadId: activeThreadId, turnId: activeTurnId });
+		if (mode === "review-reuse-stalled" && reviewTurnCount === 2) {
+			writeFileSync(`${evidencePath}.review-turn-start`, "");
+			return;
+		}
+		if ((mode === "review-reuse-refused" && reviewTurnCount === 2) || (mode === "review-reuse-refused-again" && reviewTurnCount > 1)) {
+			write({ id: message.id, error: { code: -32600, message: "PRIVATE_THREAD_REFUSAL" } });
+			return;
+		}
+		if (mode === "review-reuse-late-verdict" && reviewTurnCount === 2)
+			write({ id: "late_verdict", method: "item/tool/call", params: {
+				threadId: activeThreadId, turnId: "turn_review_1", callId: "verdict_late", namespace: "qorpera", tool: "review_verdict",
+				arguments: { decision: "allow", ruleIds: [], builtIn: "none", reason: "Late.", proposedRule: "" },
+			} });
 		if (mode === "review-turn-start-stalled") {
 			writeFileSync(`${evidencePath}.review-turn-start`, "");
 			setTimeout(() => write({ id: message.id, result: { turn: { id: activeTurnId } } }), 350);
@@ -487,7 +506,14 @@ async function handle(message) {
 		write({ id: message.id, result: { turn: { id: activeTurnId } } });
 		write({ method: "turn/started", params: { threadId: activeThreadId, turn: { id: activeTurnId } } });
 		if (mode === "review-context") contextEvidence.reviewer = await compose({ threadId: activeThreadId, turnId: activeTurnId });
-		await fence([], { threadId: activeThreadId, turnId: activeTurnId });
+		const earlier = reviewOutputs.get(activeThreadId) ?? [];
+		const released = await fence(earlier, { threadId: activeThreadId, turnId: activeTurnId });
+		if (!released.outputs.every(codexTakesEnvelope) || (mode === "review-reuse-failed-turn" && reviewTurnCount === 2)) {
+			const error = { message: "Fatal error: Cloud result boundary unavailable", codexErrorInfo: "other", additionalDetails: null };
+			write({ method: "error", params: { threadId: activeThreadId, turnId: activeTurnId, willRetry: false, error } });
+			write({ method: "turn/completed", params: { threadId: activeThreadId, turn: { id: activeTurnId, status: "failed", error } } });
+			return;
+		}
 		// The reviewer's text never matters; only its verdict tool call does.
 		write({ method: "item/agentMessage/delta", params: { threadId: activeThreadId, turnId: activeTurnId, delta: "PRIVATE_REVIEW_CANARY" } });
 		if (mode === "review-no-verdict") {
@@ -517,9 +543,10 @@ async function handle(message) {
 			return;
 		}
 		const promptText = String(message.params.input?.[0]?.text ?? "");
-		const decision = mode === "review-reuse" && promptText.includes("DENY_ME") ? "deny" : "allow";
-		const callId = mode === "review-reuse" ? `verdict_${reviewTurnCount}` : "verdict_1";
-		write({ id: mode === "review-reuse" ? `verdict_request_${reviewTurnCount}` : "verdict_request", method: "item/tool/call", params: {
+		const decision = reviewReuse && promptText.includes("DENY_ME") ? "deny" : "allow";
+		const callId = reviewReuse ? `verdict_${reviewTurnCount}` : "verdict_1";
+		if (reviewReuse) reviewOutputs.set(activeThreadId, [...earlier, { kind: "function_call_output", callId, output: '{"recorded":true}' }]);
+		write({ id: reviewReuse ? `verdict_request_${reviewTurnCount}` : "verdict_request", method: "item/tool/call", params: {
 			threadId: activeThreadId, turnId: activeTurnId, callId, namespace: "qorpera", tool: "review_verdict",
 			arguments: { decision, ruleIds: [], builtIn: decision === "deny" ? "not_requested" : "none", reason: decision === "deny" ? "Denied." : "Fine.", proposedRule: "" },
 		} });
@@ -1107,6 +1134,8 @@ async function handle(message) {
 	} else if (message.id === "reviewer_wrong_tool") {
 		reviewEvidence.wrongTool = message;
 		write({ method: "turn/completed", params: { threadId: reviewThreadId, turn: { id: reviewTurnId, status: "completed", error: null } } });
+	} else if (message.id === "late_verdict") {
+		reviewEvidence.lateVerdict = message;
 	} else if (message.id === "verdict_request") {
 		reviewEvidence.verdictReply = message;
 		// A closing request of the reviewer can still arrive before the interrupt lands.

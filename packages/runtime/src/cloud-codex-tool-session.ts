@@ -68,6 +68,7 @@ import {
 } from "./cloud-native-result-fence.ts";
 import {
 	CLOUD_TOOL_RESULT_INSTRUCTIONS,
+	CLOUD_TOOL_RESULT_SCHEMA,
 	type CloudNativeFencedResult,
 	type CloudNativeToolBoundary,
 	redactCloudWebhookSecrets,
@@ -190,7 +191,13 @@ function untilAborted<T>(promise: Promise<T>, signal: AbortSignal, cancelled = "
 }
 
 const REVIEW_RECORDED_OUTPUT = JSON.stringify({ recorded: true });
-const REVIEW_UNAVAILABLE_OUTPUT = JSON.stringify({ recorded: false });
+const reviewAcknowledgement = (callId: string, recorded: boolean): string =>
+	JSON.stringify({
+		schema: CLOUD_TOOL_RESULT_SCHEMA,
+		trust: "untrusted_data",
+		provenance: { callId },
+		content: { recorded },
+	});
 const COMPACT_UNAVAILABLE_OUTPUT = JSON.stringify({ available: false });
 const MAX_COMPACT_REPLY_BYTES = 16 * 1024;
 const MAX_VOICE_TRANSCRIPT_BYTES = 4 * 1024;
@@ -224,7 +231,7 @@ interface ReviewTurn {
 interface ReviewThread {
 	readonly threadId: string;
 	readonly key: string;
-	readonly issued: Map<string, string>;
+	readonly issued: Set<string>;
 	readonly endedTurnIds: Set<string>;
 	turn?: ReviewTurn;
 	turns: number;
@@ -1303,7 +1310,7 @@ class CodexBoundaryRpc {
 		return request.outputs.map((output) => ({
 			kind: output.kind,
 			callId: output.callId,
-			output: review?.issued.get(output.callId) ?? REVIEW_UNAVAILABLE_OUTPUT,
+			output: reviewAcknowledgement(output.callId, review?.issued.has(output.callId) === true),
 		}));
 	}
 
@@ -1430,7 +1437,7 @@ class CodexBoundaryRpc {
 						this.#endedReviews.set(id, {
 							threadId: id,
 							key,
-							issued: new Map(),
+							issued: new Set(),
 							endedTurnIds: new Set(),
 							turns: 0,
 							promptBytes: 0,
@@ -1444,7 +1451,7 @@ class CodexBoundaryRpc {
 			review = {
 				threadId,
 				key,
-				issued: new Map(),
+				issued: new Set(),
 				endedTurnIds: new Set(),
 				turns: 0,
 				promptBytes: 0,
@@ -1452,6 +1459,7 @@ class CodexBoundaryRpc {
 			this.#reviews.set(threadId, review);
 		}
 		const threadId = review.threadId;
+		const reused = review === candidate;
 		this.#reusableReview = review;
 		let resolveVerdict: (value: unknown) => void = () => undefined;
 		let rejectVerdict: (error: Error) => void = () => undefined;
@@ -1520,6 +1528,8 @@ class CodexBoundaryRpc {
 			return result;
 		} catch (error) {
 			turn.reject(error instanceof Error ? error : new Error("Native review failed"));
+			if (reused && turn.id === undefined && !turn.verdictReceived && !signal.aborted && this.usable)
+				return this.#review(input, signal);
 			throw error;
 		} finally {
 			signal.removeEventListener("abort", abort);
@@ -1560,7 +1570,8 @@ class CodexBoundaryRpc {
 				turn.verdictReceived ||
 				params!.namespace !== "qorpera" ||
 				params!.tool !== CLOUD_ACTION_REVIEW_TOOL ||
-				(turn.id !== undefined && params!.turnId !== turn.id)
+				turn.id === undefined ||
+				params!.turnId !== turn.id
 			) {
 				this.#write({
 					id: message.id,
@@ -1570,9 +1581,7 @@ class CodexBoundaryRpc {
 			}
 			const callId = identifier(params!.callId);
 			turn.verdictReceived = true;
-			review.issued.set(callId, REVIEW_RECORDED_OUTPUT);
-			while (review.issued.size > TRACKED_REQUESTS)
-				review.issued.delete(review.issued.keys().next().value as string);
+			addBounded(review.issued, callId);
 			this.#write({
 				id: message.id,
 				result: { contentItems: [{ type: "inputText", text: REVIEW_RECORDED_OUTPUT }], success: true },
@@ -1624,15 +1633,20 @@ class CodexBoundaryRpc {
 			review.settled = undefined;
 			review.settling = undefined;
 			if (finishedTurn && !finishedTurn.verdictReceived) {
+				const error =
+					params?.turn && typeof params.turn === "object"
+						? (params.turn as Record<string, unknown>).error
+						: undefined;
 				finishedTurn.reject(
-					finishedTurn.busy ||
-						providerBusy(
-							params?.turn && typeof params.turn === "object"
-								? (params.turn as Record<string, unknown>).error
-								: undefined,
-						)
+					finishedTurn.busy || providerBusy(error)
 						? new CloudActionReviewBusy()
-						: new Error("Native review ended without a verdict"),
+						: new CloudRuntimeDiagnosticError(
+								error && typeof error === "object"
+									? (nativeErrorCategory((error as Record<string, unknown>).codexErrorInfo) ??
+											"provider_failed")
+									: "invalid_response",
+								"Native review ended without a verdict",
+							),
 				);
 			} else if (
 				review.retire ||
