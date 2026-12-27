@@ -28,7 +28,7 @@ if (args[0] === "-p") {
 	if (process.stdin.isTTY) process.stdin.setRawMode(true);
 	const prompt = args[0];
 	const kind = prompt.split(" ")[1] || "";
-	const draw = (lines) => (lines.some((line) => line.includes("Enter to confirm")) && log("DRAWN confirm " + Date.now()), process.stdout.write("\\x1b[2J\\x1b[H" + ["\\u276f " + prompt, "\\u2500\\u2500\\u2500\\u2500"].concat(lines).join("\\r\\n")));
+	const draw = (lines) => (lines.some((line) => line.includes("enter to confirm")) && log("DRAWN confirm " + Date.now()), process.stdout.write("\\x1b[2J\\x1b[H" + ["\\u276f " + prompt, "\\u2500\\u2500\\u2500\\u2500"].concat(lines).join("\\r\\n")));
 	const launches = Number(fs.existsSync(path + ".launches") ? fs.readFileSync(path + ".launches", "utf8") : "0") + 1;
 	fs.writeFileSync(path + ".launches", String(launches));
 	if (launches <= (scenario.uncheckedLaunches || 0)) draw(["  \\u23bf  Couldn't check for a reset right now · try again in a moment"]);
@@ -54,7 +54,7 @@ const confirm = (words: string, count: string, focusYes = true) => [
 	`  ${focusYes ? "❯ " : "  "}Yes, use my ${words}`,
 	`  ${focusYes ? "  " : "❯ "}No, keep it`,
 	"",
-	"  Enter to confirm · Esc to cancel",
+	"  enter to confirm · esc to cancel",
 ];
 
 const roots: string[] = [];

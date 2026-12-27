@@ -29,7 +29,7 @@ const CONFIRM = [
 	"  ❯ Yes, use my full reset",
 	"    No, keep it",
 	"",
-	"  Enter to confirm · Esc to cancel",
+	"  enter to confirm · esc to cancel",
 ];
 
 describe("Claude Code's usage, as it reports it", () => {
@@ -249,6 +249,11 @@ describe("the reset screen, read off Claude Code's terminal", () => {
 		expect(readClaudeResetScreen(screen(noFocused), NOW)).toMatchObject({ kind: "confirm", yesFocused: false });
 	});
 
+	it("reads a confirm whose reset ends in another year", () => {
+		const later = CONFIRM.map((line) => line.replace("use by Dec 1, 11:13am", "use by Jan 10, 2027, 11:17am"));
+		expect(readClaudeResetScreen(screen(later), NOW)).toMatchObject({ left: 3, useBy: "2027-01-10T11:17:00.000Z" });
+	});
+
 	it("refuses a confirm whose words it does not know", () => {
 		const changed = CONFIRM.map((line) => line.replace("Yes, use my full reset", "Yes, refill now"));
 		expect(readClaudeResetScreen(screen(changed), NOW)).toBeUndefined();
@@ -273,7 +278,7 @@ describe("the reset screen, read off Claude Code's terminal", () => {
 			"  ❯ Use a 5-hour reset (2 left, until Dec 1)",
 			"    Use a weekly reset (1 left, until Dec 1)",
 			"",
-			"  Enter to confirm · Esc to cancel",
+			"  enter to confirm · esc to cancel",
 		];
 		expect(readClaudeResetScreen(screen(chooser), NOW)).toEqual({
 			kind: "choose",
@@ -345,6 +350,9 @@ describe("the reset screen, read off Claude Code's terminal", () => {
 		expect(claudeScreenDate("Dec 1, 10:51am", NOW)).toBe("2026-12-01T10:51:00.000Z");
 		expect(claudeScreenDate("Jan 3, 12:05pm", NOW)).toBe("2027-01-03T12:05:00.000Z");
 		expect(claudeScreenDate("Nov 16", NOW)).toBe("2026-11-16T00:00:00.000Z");
+		expect(claudeScreenDate("Jan 10, 2027, 11:17am", NOW)).toBe("2027-01-10T11:17:00.000Z");
+		expect(claudeScreenDate("Jan 10, 2027", NOW)).toBe("2027-01-10T00:00:00.000Z");
+		expect(claudeScreenDate("Jan 10, 2031", NOW)).toBeNull();
 		expect(claudeScreenDate("Feb 30", NOW)).toBeNull();
 		expect(claudeScreenDate("tomorrow", NOW)).toBeNull();
 	});

@@ -32,7 +32,7 @@ vi.mock("node:child_process", async (original) => {
 					'  "  \\u276f Yes, use my full reset",',
 					'  "    No, keep it",',
 					'  "",',
-					'  "  Enter to confirm \\u00b7 Esc to cancel",',
+					'  "  enter to confirm \\u00b7 esc to cancel",',
 					'].join("\\r\\n"));',
 					"setTimeout(() => process.exit(0), 2000);",
 				].join("\n");
