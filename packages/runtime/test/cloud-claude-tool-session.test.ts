@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { ClaudeKeyReport, ClaudeKeyReporter } from "@qorpera/runtime/cloud-claude-key-use";
 import {
 	type CloudClaudeSessionOptions,
 	claudeConversationLoginFile,
@@ -49,6 +50,7 @@ async function session(input: {
 	script: FakeClaudeScript;
 	options?: Partial<CloudClaudeSessionOptions>;
 	logins?: ClaudeWorkerLogins;
+	reportKeyUse?: ClaudeKeyReporter;
 }) {
 	const parent = await realpath(await mkdtemp(join(tmpdir(), "qce-")));
 	roots.push(parent);
@@ -85,6 +87,7 @@ async function session(input: {
 	const running = runCloudClaudeToolSession({
 		host: {
 			logins,
+			...(input.reportKeyUse ? { reportKeyUse: input.reportKeyUse } : {}),
 			launch: async (options) => {
 				loginFiles = await Promise.all(
 					(await readdir(options.loginFolder))
@@ -609,4 +612,245 @@ describe("claudeConversationLoginFile", () => {
 		expect(ran.error).toBeUndefined();
 		expect(written).not.toContain("user:profile");
 	});
+});
+
+describe("a turn paid by an API key", () => {
+	const KEY = ["sk-ant", "api03", "testtesttesttesttest"].join("-");
+	const UNTIL = "2099-01-01T00:00:00.000Z";
+	const GO_ON = {
+		schema: "qorpera.claude-key-use/v1",
+		stop: false,
+		reason: null,
+		holdUntil: null,
+		remainingMicrousd: null,
+	};
+	const CAP = { ...GO_ON, stop: true, reason: "cap", holdUntil: UNTIL, remainingMicrousd: 0 };
+
+	async function keyed(input: {
+		script: FakeClaudeScript;
+		answer?: (report: ClaudeKeyReport, n: number) => unknown;
+		remaining?: number | null;
+		poll?: () => Awaited<ReturnType<ClaudeWorkerLogins["open"]>>;
+		options?: Partial<CloudClaudeSessionOptions>;
+	}) {
+		const reports: ClaudeKeyReport[] = [];
+		const limits: string[] = [];
+		const ran = await session({
+			script: input.script,
+			logins: {
+				open: async (_signal, known) =>
+					known === undefined
+						? {
+								claudeLoginId: "22222222-2222-4222-8222-222222222222",
+								version: 1,
+								apiKey: KEY,
+								remainingMicrousd: input.remaining ?? null,
+							}
+						: (input.poll?.() ?? { current: true, version: 1 }),
+			},
+			reportKeyUse: async (report) => {
+				reports.push(report);
+				return input.answer ? input.answer(report, reports.length) : GO_ON;
+			},
+			options: { onLimit: (at) => limits.push(at), ...input.options },
+		});
+		return { ...ran, reports, limits, signal: nativeRuntimeFailureMetadata(ran.error)?.usageSignal };
+	}
+
+	it("hands the key to the box alone, meters each answer, and keeps no copy", async () => {
+		const ran = await keyed({
+			script: async (claude) => {
+				await claude.init();
+				await claude.answer("Looking.", [{ id: "toolu_1", name: "read_file" }]);
+				await claude.answer("", [{ id: "toolu_2", name: "send_message" }]);
+				claude.result();
+			},
+		});
+		expect(ran.error).toBeUndefined();
+		expect(ran.claude.options.apiKey).toBe(KEY);
+		expect(ran.loginFiles()).toEqual([]);
+		expect(ran.reports.at(-1)).toMatchObject({
+			claudeLoginId: "22222222-2222-4222-8222-222222222222",
+			part: "turn",
+			models: [{ model: "claude-opus-5-5", input: 200, output: 14 }],
+			problem: null,
+		});
+		expect(new Set(ran.reports.map((report) => report.processId)).size).toBe(1);
+		expect(JSON.stringify(ran.reports)).not.toContain(KEY);
+	});
+
+	it.each([
+		["a key, but Claude Code says it runs on a login", true, "none"],
+		["a login, but Claude Code says it runs on a key", false, "ANTHROPIC_API_KEY"],
+	])("stops before a call runs when it was given %s", async (_what, key, apiKeySource) => {
+		const script: FakeClaudeScript = async (claude) => {
+			await claude.init({ apiKeySource });
+			await claude.answer("", [{ id: "toolu_1", name: "read_file" }]);
+		};
+		const ran = key ? await keyed({ script }) : await session({ script });
+		expect(String(ran.error)).toContain("did not start as Qorpera runs it");
+		expect(ran.claude.results).toEqual([]);
+	});
+
+	it("names the organisation when its settings put a helper's key in place", async () => {
+		const ran = await keyed({
+			script: async (claude) => {
+				await claude.init({ apiKeySource: "apiKeyHelper" });
+				await claude.answer("", [{ id: "toolu_1", name: "read_file" }]);
+			},
+		});
+		expect(String(ran.error)).toContain("Your Anthropic organisation's settings do not allow this.");
+		expect(ran.claude.results).toEqual([]);
+	});
+
+	it("pauses at the cap before the next answer: the call's result never reaches Claude Code", async () => {
+		const ran = await keyed({
+			answer: (_report, n) => (n === 1 ? GO_ON : CAP),
+			script: async (claude) => {
+				await claude.init();
+				await claude.answer("", [{ id: "toolu_1", name: "read_file" }]);
+				await claude.answer("", [{ id: "toolu_2", name: "read_file" }]);
+				await claude.answer("", [{ id: "toolu_3", name: "read_file" }]);
+			},
+		});
+		expect(ran.claude.results.map((entry) => entry.id)).toEqual(["toolu_1"]);
+		expect(ran.signal).toBe("usage_limit");
+		expect(ran.limits).toEqual([UNTIL]);
+		expect(ran.claude.closed).toBe(true);
+	});
+
+	it("lets a turn that has said its last word end, also at the cap", async () => {
+		const ran = await keyed({
+			answer: () => CAP,
+			script: async (claude) => {
+				await claude.init();
+				await claude.answer("", [{ id: "toolu_1", name: "send_message" }]);
+				claude.result();
+			},
+		});
+		expect(ran.error).toBeUndefined();
+	});
+
+	it("starts nothing when nothing is left", async () => {
+		const ran = await keyed({ remaining: 0, answer: () => CAP, script: async () => undefined });
+		expect(ran.claude).toBeUndefined();
+		expect(ran.signal).toBe("usage_limit");
+		expect(ran.limits).toEqual([UNTIL]);
+	});
+
+	it("stops before the next answer after two reports nobody answered", async () => {
+		const ran = await keyed({
+			answer: () => ({}),
+			script: async (claude) => {
+				await claude.init();
+				await claude.answer("", [{ id: "toolu_1", name: "read_file" }]);
+				await claude.answer("", [{ id: "toolu_2", name: "read_file" }]);
+			},
+		});
+		expect(ran.claude.results).toEqual([]);
+		expect(String(ran.error)).toContain("could not be recorded");
+		expect(ran.signal).toBeNull();
+	});
+
+	it.each([
+		["refused", { api_error_status: 401 }, "sign_in_refused", { kind: "refused", until: null }],
+		[
+			"credit",
+			{ api_error_status: 400, result: "Credit balance is too low" },
+			"usage_limit",
+			{ kind: "credit", until: null },
+		],
+		[
+			"anthropic_cap",
+			{ api_error_status: 429, api_error_code: "enforced_spend_limit_reached" },
+			"usage_limit",
+			{ kind: "anthropic_cap", until: null },
+		],
+		["a short wait", { api_error_status: 429 }, "rate_limited", null],
+		["an outage", { api_error_status: 529 }, "provider_outage", null],
+		["no access", { api_error_status: 403 }, null, null],
+		["the budget", { subtype: "error_max_budget_usd", errors: ["Reached maximum budget"] }, "usage_limit", null],
+	])("says %s to the database and to the run", async (_what, result, signal, problem) => {
+		const ran = await keyed({
+			answer: (report) =>
+				report.problem
+					? { ...CAP, reason: report.problem.kind, holdUntil: report.problem.kind === "refused" ? null : UNTIL }
+					: GO_ON,
+			script: async (claude) => {
+				await claude.init();
+				claude.result({ is_error: true, ...result });
+			},
+		});
+		expect(ran.signal).toBe(signal);
+		expect(ran.reports.flatMap((report) => (report.problem ? [report.problem] : []))).toEqual(
+			problem ? [problem] : [],
+		);
+		expect(ran.limits).toEqual(signal === "usage_limit" && problem ? [UNTIL] : []);
+	});
+
+	it("closes the box once the key is removed, and lets it finish when the key was replaced", async () => {
+		const removed = await keyed({
+			options: { refreshMs: 5 },
+			poll: () => ({ refused: "SIGNED_OUT" }),
+			script: async (claude) => {
+				await claude.init();
+			},
+		});
+		expect(removed.claude.closed).toBe(true);
+		expect(String(removed.error)).toContain("removed their Claude API key");
+		const replaced = await keyed({
+			options: { refreshMs: 5 },
+			poll: () => ({ claudeLoginId: randomUUID(), version: 2, apiKey: `${KEY}new`, remainingMicrousd: null }),
+			script: async (claude) => {
+				await claude.init();
+				await new Promise((resolve) => setTimeout(resolve, 40));
+				await claude.answer("", [{ id: "toolu_1", name: "send_message" }]);
+				claude.result();
+			},
+		});
+		expect(replaced.error).toBeUndefined();
+		expect(new Set(replaced.reports.map((report) => report.claudeLoginId))).toEqual(
+			new Set(["22222222-2222-4222-8222-222222222222"]),
+		);
+	});
+
+	it("sends the last totals once more when the run's job ended midway", async () => {
+		const job = new AbortController();
+		const ran = await keyed({
+			options: { signal: job.signal },
+			answer: (_report, n) => {
+				if (n > 1) return GO_ON;
+				job.abort(new Error("The job ended"));
+				return {};
+			},
+			script: async (claude) => {
+				await claude.init();
+				await claude.answer("", [{ id: "toolu_1", name: "read_file" }]);
+			},
+		});
+		expect(ran.error).toBeDefined();
+		expect(ran.claude.results).toEqual([]);
+		expect(ran.reports.length).toBeGreaterThan(1);
+		expect(ran.reports.at(-1)?.models).toMatchObject([{ input: 100, output: 7 }]);
+	});
+
+	it("runs no key it cannot meter", async () => {
+		const ran = await session({
+			script: async () => undefined,
+			logins: {
+				open: async () => ({ claudeLoginId: randomUUID(), version: 1, apiKey: KEY, remainingMicrousd: null }),
+			},
+		});
+		expect(String(ran.error)).toContain("cannot record what a Claude API key costs");
+		expect(ran.claude).toBeUndefined();
+	});
+});
+
+it("says in words when the organisation's settings take a tool away, on a login too", async () => {
+	const ran = await session({
+		script: async (claude) => {
+			await claude.init({ tools: ["mcp__qorpera__read_file", "mcp__qorpera__send_message"] });
+		},
+	});
+	expect(String(ran.error)).toContain("Your Anthropic organisation's settings do not allow this.");
 });

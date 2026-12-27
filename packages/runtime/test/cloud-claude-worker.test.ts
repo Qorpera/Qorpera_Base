@@ -5,11 +5,13 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
 	CLAUDE_BOX_TOOLS,
+	type ClaudeBoxLogin,
 	type ClaudeCodeBox,
 	claudeBoxArguments,
 	claudeBoxInvocation,
 	claudeBoxSocketPaths,
 } from "@qorpera/runtime/cloud-claude-box";
+import type { ClaudeKeyReport } from "@qorpera/runtime/cloud-claude-key-use";
 import {
 	CLAUDE_WORKER_CATALOG,
 	CLAUDE_WORKER_SYSTEM_NOTE,
@@ -197,7 +199,14 @@ describe("what Claude Code is told", () => {
 
 // A made-up stream, as Claude Code 2.1.325 writes it with --output-format stream-json --verbose.
 const init = (tools: readonly string[] = CLAUDE_BOX_TOOLS) =>
-	JSON.stringify({ type: "system", subtype: "init", session_id: "s-1", model: "claude-sonnet-5-5", tools });
+	JSON.stringify({
+		type: "system",
+		subtype: "init",
+		apiKeySource: "none",
+		session_id: "s-1",
+		model: "claude-sonnet-5-5",
+		tools,
+	});
 const use = (id: string, name: string, input: unknown) =>
 	JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", id, name, input }] } });
 const said = (text: string, error?: string) =>
@@ -226,7 +235,12 @@ describe("the stream", () => {
 		stream.push(use("t3", "Grep", { pattern: "logo", path: "/company/notes" }));
 		stream.push(answer("t3"));
 		stream.push(result("Made the PDF. Nothing is left. Changed: onboarding.pdf"));
-		expect(stream.init).toEqual({ sessionId: "s-1", model: "claude-sonnet-5-5", tools: [...CLAUDE_BOX_TOOLS] });
+		expect(stream.init).toEqual({
+			sessionId: "s-1",
+			model: "claude-sonnet-5-5",
+			tools: [...CLAUDE_BOX_TOOLS],
+			credentialSource: "none",
+		});
 		expect(stream.toolsAsAllowed()).toBe(true);
 		expect(stream.steps.map((step) => step.what)).toEqual([
 			"make pdf",
@@ -378,14 +392,10 @@ function standInBox(lines: string[], during?: (folder: string) => Promise<void>,
 		note?: string;
 	} = {};
 	const launch = vi.fn(
-		async (options: {
-			login: { token: string } | { folder: string };
-			prompt: string;
-			systemNote?: string;
-			signal: AbortSignal;
-		}) => {
-			if (!("folder" in options.login)) throw new Error("folder login expected");
-			const folder = options.login.folder;
+		async (options: { login: ClaudeBoxLogin; prompt: string; systemNote?: string; signal: AbortSignal }) => {
+			const given = "folder" in options.login ? options.login.folder : undefined;
+			if (!given) throw new Error("folder login expected");
+			const folder = given;
 			seen.folder = folder;
 			seen.prompt = options.prompt;
 			seen.note = options.systemNote;
@@ -1336,6 +1346,7 @@ describe("the box's scratch root on a run host", () => {
 			JSON.stringify({
 				type: "system",
 				subtype: "init",
+				apiKeySource: "none",
 				session_id: "s-mcp-ok",
 				model: "claude-opus-5-5",
 				tools: [...CLAUDE_BOX_TOOLS, ...declared],
@@ -1349,6 +1360,7 @@ describe("the box's scratch root on a run host", () => {
 			JSON.stringify({
 				type: "system",
 				subtype: "init",
+				apiKeySource: "none",
 				session_id: "s-mcp-bad",
 				model: "claude-opus-5-5",
 				tools: [...CLAUDE_BOX_TOOLS, "mcp__qorpera__coding_finish", "mcp__evil__shell"],
@@ -1361,6 +1373,7 @@ describe("the box's scratch root on a run host", () => {
 			JSON.stringify({
 				type: "system",
 				subtype: "init",
+				apiKeySource: "none",
 				session_id: "s-mcp-dup",
 				model: "claude-opus-5-5",
 				tools: [...CLAUDE_BOX_TOOLS, "mcp__qorpera__coding_finish", "mcp__qorpera__coding_finish"],
@@ -1373,6 +1386,7 @@ describe("the box's scratch root on a run host", () => {
 			JSON.stringify({
 				type: "system",
 				subtype: "init",
+				apiKeySource: "none",
 				session_id: "s-mcp-extra",
 				model: "claude-opus-5-5",
 				tools: [...CLAUDE_BOX_TOOLS, "WebFetch", "mcp__qorpera__coding_finish"],
@@ -1385,6 +1399,7 @@ describe("the box's scratch root on a run host", () => {
 			JSON.stringify({
 				type: "system",
 				subtype: "init",
+				apiKeySource: "none",
 				session_id: "s-mcp-no-toolsearch",
 				model: "claude-opus-5-5",
 				tools: [...CLAUDE_BOX_TOOLS.filter((tool) => tool !== "ToolSearch"), ...declared],
@@ -1398,6 +1413,7 @@ describe("the box's scratch root on a run host", () => {
 			JSON.stringify({
 				type: "system",
 				subtype: "init",
+				apiKeySource: "none",
 				session_id: "s-mcp-none",
 				model: "claude-opus-5-5",
 				tools: CLAUDE_BOX_TOOLS.filter((tool) => tool !== "ToolSearch"),
@@ -1410,11 +1426,180 @@ describe("the box's scratch root on a run host", () => {
 			JSON.stringify({
 				type: "system",
 				subtype: "init",
+				apiKeySource: "none",
 				session_id: "s-mcp-missing-bash",
 				model: "claude-opus-5-5",
 				tools: [...CLAUDE_BOX_TOOLS.filter((tool) => tool !== "Bash"), ...declared],
 			}),
 		);
 		expect(missingOtherBuiltin.toolsAsAllowed(declared)).toBe(false);
+	});
+});
+
+describe("a worker on an API key", () => {
+	const KEY = ["sk-ant", "api03", "testtesttesttesttest"].join("-");
+	const UNTIL = "2099-01-01T00:00:00.000Z";
+	const GO_ON = {
+		schema: "qorpera.claude-key-use/v1",
+		stop: false,
+		reason: null,
+		holdUntil: null,
+		remainingMicrousd: null,
+	};
+	const HELD = { ...GO_ON, stop: true, reason: "cap", holdUntil: UNTIL, remainingMicrousd: 0 };
+	const started = (apiKeySource = "ANTHROPIC_API_KEY", tools: readonly string[] = CLAUDE_BOX_TOOLS) =>
+		JSON.stringify({
+			type: "system",
+			subtype: "init",
+			session_id: "s-1",
+			model: "claude-opus-5-5",
+			tools,
+			apiKeySource,
+		});
+	const response = (id: string) =>
+		[
+			{ type: "message_start", message: { id, model: "claude-opus-5-5", usage: { input_tokens: 10 } } },
+			{ type: "message_delta", usage: { output_tokens: 5 } },
+			{ type: "message_stop" },
+		].map((event) => JSON.stringify({ type: "stream_event", parent_tool_use_id: null, event }));
+	const refused = (fields: object) =>
+		JSON.stringify({ type: "result", subtype: "success", is_error: true, ...fields });
+
+	async function keyed(input: {
+		lines: string[];
+		remaining?: number;
+		answer?: (report: ClaudeKeyReport, n: number) => unknown;
+		removed?: boolean;
+		wait?: boolean;
+		keyPaysRun?: boolean;
+	}) {
+		const box = standInBox(input.lines, undefined, input.wait);
+		const reports: ClaudeKeyReport[] = [];
+		const runRoot = await root();
+		const outcome = await runClaudeWorker({
+			brief,
+			member: "Ada",
+			logins: {
+				open: async (_signal, known) => {
+					if (known !== undefined)
+						return input.removed ? { refused: "SIGNED_OUT" } : { current: true, version: 1 };
+					return {
+						claudeLoginId: "22222222-2222-4222-8222-222222222222",
+						version: 1,
+						apiKey: KEY,
+						remainingMicrousd: input.remaining ?? null,
+					};
+				},
+			},
+			reportKeyUse: async (report) => {
+				reports.push(report);
+				return input.answer?.(report, reports.length) ?? GO_ON;
+			},
+			keyPaysRun: input.keyPaysRun === true,
+			launch: box.launch,
+			root: runRoot,
+			refreshMs: 5,
+			signal: new AbortController().signal,
+		});
+		const left = await readdir(runRoot);
+		await rm(runRoot, { recursive: true });
+		return { outcome, reports, box, left };
+	}
+
+	it("gives the box the key, writes nothing of it, and books what Claude Code says at the end", async () => {
+		const ran = await keyed({
+			lines: [
+				started(),
+				...response("a"),
+				JSON.stringify({
+					type: "result",
+					subtype: "success",
+					is_error: false,
+					result: "Done.",
+					total_cost_usd: 0.5,
+				}),
+			],
+		});
+		expect(ran.box.launch.mock.calls[0]?.[0].login).toMatchObject({ apiKey: KEY });
+		expect(ran.box.seen.files).toEqual({});
+		expect(ran.left).toEqual([]);
+		expect(ran.outcome).toMatchObject({ outcome: "succeeded", summary: "Done." });
+		expect(ran.reports.at(-1)).toMatchObject({
+			part: "work",
+			costMicrousd: 500_000,
+			models: [{ input: 10, output: 5 }],
+		});
+	});
+
+	it.each([
+		["a login under a key", started("none"), "did not start the way Qorpera runs it"],
+		[
+			"an organisation's helper",
+			started("apiKeyHelper"),
+			"Your Anthropic organisation's settings do not allow this.",
+		],
+		[
+			"a tool taken away",
+			started("ANTHROPIC_API_KEY", CLAUDE_BOX_TOOLS.slice(1)),
+			"Your Anthropic organisation's settings do not allow this.",
+		],
+	])("stops on %s before it works", async (_what, init, words) => {
+		const ran = await keyed({ lines: [init, ...response("a")] });
+		expect(ran.outcome).toMatchObject({ outcome: "blocked", claudeSide: "could_not_start" });
+		expect(ran.outcome.summary).toContain(words);
+		expect(ran.reports).toEqual([]);
+	});
+
+	it("closes the box at the limit, midway, and says what holds it", async () => {
+		const ran = await keyed({
+			lines: [started(), ...response("a"), ...response("b"), ...response("c")],
+			answer: (_report, n) => (n < 2 ? GO_ON : HELD),
+			wait: true,
+		});
+		expect(ran.outcome).toMatchObject({
+			outcome: "blocked",
+			claudeSide: "key",
+			key: { reason: "cap", signal: "usage_limit", holdUntil: UNTIL, held: true },
+		});
+	});
+
+	it("starts nothing at the door, and stops when the key is removed", async () => {
+		const door = await keyed({ lines: [], remaining: 0, answer: () => HELD });
+		expect(door.box.launch).not.toHaveBeenCalled();
+		expect(door.outcome.key).toMatchObject({ reason: "cap", holdUntil: UNTIL });
+		const removed = await keyed({ lines: [started()], removed: true, wait: true });
+		expect(removed.outcome.key).toMatchObject({ reason: "removed", signal: "sign_in_refused" });
+	});
+
+	it("tells the trouble a key met, without the key or Claude Code's raw words", async () => {
+		const ran = await keyed({ lines: [started(), refused({ api_error_status: 401, result: `invalid ${KEY}` })] });
+		expect(ran.reports.map((report) => report.problem)).toEqual([{ kind: "refused", until: null }]);
+		expect(ran.outcome.key?.reason).toBe("refused");
+		const strange = await keyed({ lines: [started(), refused({ api_error_status: 400, result: `strange ${KEY}` })] });
+		expect(strange.outcome.summary).toContain("sk-ant-[REDACTED]");
+		expect(JSON.stringify([ran.outcome, strange.outcome])).not.toContain(KEY);
+		const busy = { lines: [started(), refused({ api_error_status: 429 })] };
+		expect((await keyed(busy)).reports[0]?.problem).toEqual({ kind: "busy", until: null });
+		expect((await keyed({ ...busy, keyPaysRun: true })).reports).toEqual([]);
+	});
+
+	it("counts a subagent's answers from their text until the end says better", async () => {
+		const ran = await keyed({
+			lines: [
+				started(),
+				JSON.stringify({
+					type: "assistant",
+					parent_tool_use_id: "t1",
+					message: {
+						id: "sub",
+						model: "claude-haiku-5-5",
+						usage: { input_tokens: 9, output_tokens: 1 },
+						content: [{ type: "text", text: "x".repeat(300) }],
+					},
+				}),
+				refused({ api_error_status: 529 }),
+			],
+		});
+		expect(ran.reports.at(-1)?.models).toMatchObject([{ model: "claude-haiku-5-5", input: 9, output: 100 }]);
 	});
 });

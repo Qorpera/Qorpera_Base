@@ -10,6 +10,20 @@ import {
 	type ClaudeCodeBoxOptions,
 	claudeBoxStartStage,
 } from "./cloud-claude-box.ts";
+import {
+	CLAUDE_HELPER_SOURCE,
+	CLAUDE_KEY_SOURCE,
+	CLAUDE_ORGANISATION_WORDS,
+	type ClaudeKeyEnd,
+	type ClaudeKeyFailure,
+	ClaudeKeyMeter,
+	type ClaudeKeyProcess,
+	type ClaudeKeyReporter,
+	claudeKeyEnd,
+	claudeKeyFailure,
+	claudeSaidLength,
+	withoutClaudeKeys,
+} from "./cloud-claude-key-use.ts";
 import { type ClaudeLoginFileName, wipeClaudeLoginFolder } from "./cloud-claude-login-renewal.ts";
 import {
 	type ClaudeLoginUsage,
@@ -22,7 +36,11 @@ import { CloudHomeChannelRefused } from "./cloud-home-channel.ts";
 import type { ModelLoginRunBinding } from "./cloud-model-login-vault.ts";
 import type { CloudRuntimeObservability, CloudRuntimeObservationSpan } from "./cloud-runtime-observability.ts";
 import { type CloudRuntimeClaudeChoice, isCloudRuntimeClaudeChoice } from "./cloud-runtime-policy.ts";
-import { type ClaudeLoginRunClient, openClaudeLoginForRun } from "./cloud-secret-broker-http.ts";
+import {
+	type ClaudeLoginRunClient,
+	type OpenedClaudeKey,
+	openClaudeCredentialForRun,
+} from "./cloud-secret-broker-http.ts";
 import { CloudSecretBrokerBusyError } from "./cloud-vault-database-failure.ts";
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -255,7 +273,15 @@ export class ClaudeWorkerStream {
 	uncounted = 0;
 	subagentCalls = 0;
 	maxSubagentDepth = 0;
-	init: { readonly sessionId: string; readonly model: string; readonly tools: readonly string[] } | null = null;
+	init: {
+		readonly sessionId: string;
+		readonly model: string;
+		readonly tools: readonly string[];
+		readonly credentialSource: string | null;
+	} | null = null;
+	keyFailure: ClaudeKeyFailure | null = null;
+	readonly #use: ClaudeKeyProcess | undefined;
+	#response = "";
 	result: ClaudeWorkerResult | null = null;
 	limit: { readonly words: string; toolsAfter: number } | null = null;
 	planLimit: { readonly resetsAt: string | null } | null = null;
@@ -263,9 +289,12 @@ export class ClaudeWorkerStream {
 	signedOut = false;
 	beforeInit = false;
 	usage: ClaudeLoginUsage | null = null;
+	resumed = false;
+	#notice = "";
 
-	constructor(now: () => number = () => performance.now()) {
+	constructor(now: () => number = () => performance.now(), use?: ClaudeKeyProcess) {
 		this.#now = now;
+		this.#use = use;
 	}
 
 	get tokenUsage(): ClaudeWorkerTokenUsage {
@@ -327,7 +356,12 @@ export class ClaudeWorkerStream {
 				tools: Array.isArray(event.tools)
 					? event.tools.filter((tool): tool is string => typeof tool === "string")
 					: [],
+				credentialSource: typeof event.apiKeySource === "string" ? event.apiKeySource : null,
 			};
+			return [];
+		}
+		if (event.type === "stream_event") {
+			if (this.#use && !event.parent_tool_use_id) this.#meter(this.#use, event.event);
 			return [];
 		}
 		if (event.type === "rate_limit_event") {
@@ -341,6 +375,12 @@ export class ClaudeWorkerStream {
 		const content = Array.isArray(message.content) ? (message.content as Record<string, unknown>[]) : [];
 		if (event.type === "assistant") {
 			const parsedUsage = parseClaudeUsageObject(message.usage);
+			if (this.#use && event.parent_tool_use_id && typeof message.id === "string") {
+				this.#use.began(message.id, String(message.model), message.usage);
+				this.#use.said(message.id, claudeSaidLength(content));
+				this.#use.succeeded();
+				void this.#use.report();
+			}
 			if (parsedUsage) {
 				const messageKey =
 					typeof message.id === "string" && message.id ? message.id : `anon:${++this.#anonymousMessageSeq}`;
@@ -357,6 +397,7 @@ export class ClaudeWorkerStream {
 				.filter((block) => block?.type === "text" && typeof block.text === "string")
 				.map((block) => block.text as string)
 				.join(" ");
+			if (typeof event.error === "string") this.#notice = `${event.error} ${said}`;
 			if (event.error === "rate_limit")
 				this.limit ??= { words: limitWords(said || "Claude Code's plan limit is reached"), toolsAfter: 0 };
 			if (event.error === "authentication_failed") this.signedOut = true;
@@ -410,6 +451,8 @@ export class ClaudeWorkerStream {
 			return done;
 		}
 		if (event.type === "result" && this.result === null) {
+			this.#use?.settle(event, this.resumed);
+			this.keyFailure = this.#use && event.is_error === true ? claudeKeyFailure(event, this.#notice) : null;
 			const text = typeof event.result === "string" ? event.result : "";
 			const usage = parseClaudeUsageObject(event.usage);
 			const totalCostUsd =
@@ -454,6 +497,29 @@ export class ClaudeWorkerStream {
 				this.signedOut = true;
 		}
 		return [];
+	}
+
+	#meter(use: ClaudeKeyProcess, value: unknown): void {
+		const event = (value ?? {}) as Record<string, unknown>;
+		if (event.type === "message_start") {
+			const message = (event.message ?? {}) as Record<string, unknown>;
+			this.#response = String(message.id ?? "");
+			use.began(this.#response, String(message.model), message.usage);
+		} else if (event.type === "content_block_delta") {
+			const said = (event.delta ?? {}) as Record<string, unknown>;
+			for (const text of [said.text, said.thinking, said.partial_json])
+				if (typeof text === "string") use.said(this.#response, text.length);
+		} else if (event.type === "message_delta") use.ended(this.#response, event.usage);
+		else if (event.type === "message_stop") void use.report();
+	}
+
+	startedAs(login: "plan" | "key", allowedMcpTools?: readonly string[]): "as-asked" | "organisation" | "wrong" {
+		if (this.init?.credentialSource === CLAUDE_HELPER_SOURCE) return "organisation";
+		if (this.init?.credentialSource !== (login === "key" ? CLAUDE_KEY_SOURCE : "none")) return "wrong";
+		if (this.toolsAsAllowed(allowedMcpTools)) return "as-asked";
+		const known: readonly string[] = [...CLAUDE_BOX_TOOLS, ...(allowedMcpTools ?? [])];
+		const { tools } = this.init;
+		return tools.length < known.length && tools.every((tool) => known.includes(tool)) ? "organisation" : "wrong";
 	}
 
 	toolsAsAllowed(allowedMcpTools?: readonly string[]): boolean {
@@ -529,6 +595,7 @@ export interface ClaudeWorkerLogins {
 		knownVersion?: number,
 	): Promise<
 		| ClaudeWorkerOpenedLogin
+		| OpenedClaudeKey
 		| { readonly refused: "SIGNED_OUT" | "NOT_OPEN" }
 		| { readonly current: true; readonly version: number }
 	>;
@@ -538,6 +605,7 @@ export { wipeClaudeLoginFolder };
 
 const BUSY_RETRY_MS = 5_000;
 const BUSY_RETRIES = 6;
+const KEY_WATCH_MS = 30_000;
 
 export async function openClaudeLoginWhenRenewed(
 	logins: ClaudeWorkerLogins,
@@ -551,6 +619,33 @@ export async function openClaudeLoginWhenRenewed(
 			if (!(error instanceof CloudSecretBrokerBusyError) || attempt >= BUSY_RETRIES) throw error;
 			await delay(retryMs, undefined, { signal });
 		}
+	}
+}
+
+export function claudeKeyMeter(opened: OpenedClaudeKey, send: ClaudeKeyReporter | undefined): ClaudeKeyMeter {
+	if (!send) throw new Error("This run cannot record what a Claude API key costs");
+	return new ClaudeKeyMeter({
+		claudeLoginId: opened.claudeLoginId,
+		remainingMicrousd: opened.remainingMicrousd,
+		send,
+	});
+}
+
+export async function watchClaudeKey(options: {
+	readonly logins: ClaudeWorkerLogins;
+	readonly opened: OpenedClaudeKey;
+	readonly meter: ClaudeKeyMeter;
+	readonly signal: AbortSignal;
+	readonly everyMs: number;
+}): Promise<void> {
+	const { logins, opened, meter, signal, everyMs } = options;
+	while (!signal.aborted && !meter.stop) {
+		await delay(everyMs, undefined, { signal, ref: false }).catch(() => undefined);
+		if (signal.aborted) return;
+		const now = await withAbortScopes([signal], (asked) => logins.open(asked, opened.version), KEY_WATCH_MS).catch(
+			() => undefined,
+		);
+		if (now && "refused" in now) meter.end({ reason: "removed", holdUntil: null });
 	}
 }
 
@@ -583,7 +678,7 @@ export class ClaudeWorkerLoginRefresher {
 			this.ended = true;
 			return;
 		}
-		if ("current" in next) return;
+		if ("current" in next || "apiKey" in next) return;
 		try {
 			const credentials = next.files.get(".credentials.json");
 			// WHY: a run keeps the Claude login it started on; another login's files never replace its own.
@@ -603,7 +698,7 @@ export class ClaudeWorkerLoginRefresher {
 // ---------------------------------------------------------------------------------------------------------------------
 // The run
 
-export type ClaudeWorkerClaudeSide = "signed_out" | "not_open" | "limit" | "could_not_start";
+export type ClaudeWorkerClaudeSide = "signed_out" | "not_open" | "limit" | "could_not_start" | "key";
 
 /** How a Claude Code worker's run ended, for its report. */
 export interface ClaudeWorkerOutcome {
@@ -619,6 +714,7 @@ export interface ClaudeWorkerOutcome {
 	readonly steps: number;
 	readonly login?: { readonly refreshed: number };
 	readonly boxFailure?: string;
+	readonly key?: ClaudeKeyEnd;
 }
 
 export interface ClaudeWorkerRunOptions {
@@ -630,13 +726,15 @@ export interface ClaudeWorkerRunOptions {
 	readonly launch: (
 		options: Pick<
 			ClaudeCodeBoxOptions,
-			"scratchRoot" | "login" | "prompt" | "systemNote" | "signal" | "model" | "effort"
+			"scratchRoot" | "login" | "prompt" | "systemNote" | "signal" | "model" | "effort" | "keyMeter"
 		>,
 	) => Promise<ClaudeCodeBox>;
 	readonly root: string;
 	/** Each step as it finishes, for the run's work log. Never throws back into the run. */
 	readonly step?: (step: ClaudeWorkerStep | { readonly start: { model: string; sessionId: string } }) => void;
 	readonly usage?: (usage: ClaudeLoginUsage) => void;
+	readonly reportKeyUse?: ClaudeKeyReporter;
+	readonly keyPaysRun?: boolean;
 	readonly observability?: CloudRuntimeObservability;
 	readonly onTelemetry?: (telemetry: ClaudeWorkerTelemetry) => void;
 	readonly signal: AbortSignal;
@@ -683,6 +781,13 @@ function blocked(words: string, extra: Partial<ClaudeWorkerOutcome> & { steps?: 
 	};
 }
 
+function keyBlocked(
+	end: ClaudeKeyEnd,
+	facts: Partial<ClaudeWorkerOutcome> & { steps?: number } = {},
+): ClaudeWorkerOutcome {
+	return blocked(`${end.words}.`, { ...facts, claudeSide: "key", key: end });
+}
+
 /**
  * One Claude Code worker's run, from the open of its login to its outcome. Throws only when the run itself is stopped
  * (its signal); every other failure is an outcome, blocked, in its words. The login folder is removed before this
@@ -705,31 +810,45 @@ export async function runClaudeWorker(options: ClaudeWorkerRunOptions): Promise<
 			: blocked(CLAUDE_WORKER_WORDS.notOpen(member), { claudeSide: "not_open" });
 	if ("current" in opened) return blocked(CLAUDE_WORKER_WORDS.openFailed(member), { claudeSide: "could_not_start" });
 	const login = opened;
+	const key = "apiKey" in login ? login : undefined;
+	let meter: ClaudeKeyMeter | undefined;
+	if (key) {
+		try {
+			meter = claudeKeyMeter(key, options.reportKeyUse);
+		} catch {
+			return blocked(CLAUDE_WORKER_WORDS.openFailed(member), { claudeSide: "could_not_start" });
+		}
+		if (await meter.atTheDoor("work")) return keyBlocked(claudeKeyEnd(meter, null) as ClaudeKeyEnd);
+		signal.throwIfAborted();
+	}
+	const use = meter?.process("work");
 	const folder = join(options.root, "claude-login");
 	let scratchRoot: string | undefined;
 	let refresher: ClaudeWorkerLoginRefresher | undefined;
 	let box: ClaudeCodeBox | undefined;
-	const stream = new ClaudeWorkerStream();
+	const stream = new ClaudeWorkerStream(undefined, use);
 	let outcome: ClaudeWorkerOutcome;
 	try {
 		outcome = await (async (): Promise<ClaudeWorkerOutcome> => {
 			try {
 				await mkdir(folder, { mode: 0o700 });
 				scratchRoot = await mkdtemp(claudeWorkerScratchPrefix(options.root));
-				for (const [name, bytes] of login.files)
-					await writeFile(join(folder, name), bytes, { mode: 0o600, flag: "wx" });
+				if ("files" in login)
+					for (const [name, bytes] of login.files)
+						await writeFile(join(folder, name), bytes, { mode: 0o600, flag: "wx" });
 			} catch {
 				// The run's folders could not be made: nothing of Claude Code ran (what was written goes in `finally`).
 				signal.throwIfAborted();
 				return blocked(CLAUDE_WORKER_WORDS.openFailed(member), { claudeSide: "could_not_start" });
 			} finally {
-				for (const bytes of login.files.values()) bytes.fill(0);
+				if ("files" in login) for (const bytes of login.files.values()) bytes.fill(0);
 			}
-			refresher = new ClaudeWorkerLoginRefresher(options.logins, folder, login);
+			refresher = "files" in login ? new ClaudeWorkerLoginRefresher(options.logins, folder, login) : undefined;
 			try {
 				box = await options.launch({
 					scratchRoot: scratchRoot as string,
-					login: { folder },
+					login: key ? { apiKey: key.apiKey, folder } : { folder },
+					...(meter ? { keyMeter: meter } : {}),
 					prompt: claudeWorkerPrompt(options.brief),
 					systemNote: CLAUDE_WORKER_SYSTEM_NOTE,
 					signal,
@@ -750,9 +869,19 @@ export async function runClaudeWorker(options: ClaudeWorkerRunOptions): Promise<
 			}
 			const watching = new AbortController();
 			const keepFresh = refresher;
+			const activeBox = box;
+			const unheard = meter?.onStop(() => void activeBox.close().catch(() => undefined));
 			const watch = (async () => {
 				const every = options.refreshMs ?? 60_000;
-				while (!watching.signal.aborted && !keepFresh.ended) {
+				if (key && meter)
+					await watchClaudeKey({
+						logins: options.logins,
+						opened: key,
+						meter,
+						signal: AbortSignal.any([signal, watching.signal]),
+						everyMs: every,
+					});
+				while (keepFresh && !watching.signal.aborted && !keepFresh.ended) {
 					await delay(every, undefined, { signal: watching.signal, ref: false }).catch(() => undefined);
 					if (watching.signal.aborted) break;
 					await withAbortScopes([signal, watching.signal], (refreshSignal) =>
@@ -760,7 +889,7 @@ export async function runClaudeWorker(options: ClaudeWorkerRunOptions): Promise<
 					).catch(() => undefined);
 				}
 			})();
-			let toolsWrong = false;
+			let toolsWrong: "wrong" | "organisation" | null = null;
 			let overflowed = false;
 			let completed = false;
 			const turnSpan: CloudRuntimeObservationSpan | undefined = options.observability?.start("model_turn");
@@ -775,12 +904,13 @@ export async function runClaudeWorker(options: ClaudeWorkerRunOptions): Promise<
 					}
 					if (stream.usage && stream.usage !== usage) options.usage?.(stream.usage);
 					if (stream.beforeInit) {
-						toolsWrong = true;
+						toolsWrong = "wrong";
 						break;
 					}
 					if (!hadInit && stream.init) {
-						if (!stream.toolsAsAllowed()) {
-							toolsWrong = true;
+						const started = stream.startedAs(key ? "key" : "plan");
+						if (started !== "as-asked") {
+							toolsWrong = started;
 							break;
 						}
 						options.step?.({ start: { model: stream.init.model, sessionId: stream.init.sessionId } });
@@ -799,8 +929,9 @@ export async function runClaudeWorker(options: ClaudeWorkerRunOptions): Promise<
 					totalTokens: telemetry.tokens.totalTokens,
 				});
 				options.onTelemetry?.(telemetry);
+				unheard?.();
 				watching.abort();
-				if (toolsWrong || !completed) {
+				if (toolsWrong || !completed || meter?.stop) {
 					await box.close().catch(() => undefined);
 					let exitTimer: ReturnType<typeof setTimeout> | undefined;
 					await Promise.race([
@@ -815,13 +946,21 @@ export async function runClaudeWorker(options: ClaudeWorkerRunOptions): Promise<
 					await box.exited;
 				}
 				await watch;
+				if (use) {
+					use.failed(stream.keyFailure, options.keyPaysRun !== true);
+					await use.finish();
+				}
 			}
 			signal.throwIfAborted();
 			const facts = {
 				steps: stream.steps.length + stream.uncounted,
 				...(stream.init ? { model: stream.init.model, sessionId: stream.init.sessionId } : {}),
 			};
-			if (toolsWrong) return blocked(CLAUDE_WORKER_WORDS.toolsWrong, { ...facts, claudeSide: "could_not_start" });
+			if (toolsWrong)
+				return blocked(toolsWrong === "organisation" ? CLAUDE_ORGANISATION_WORDS : CLAUDE_WORKER_WORDS.toolsWrong, {
+					...facts,
+					claudeSide: "could_not_start",
+				});
 			if (overflowed)
 				return blocked(
 					CLAUDE_WORKER_WORDS.outputLimit(facts.steps > 0),
@@ -832,11 +971,13 @@ export async function runClaudeWorker(options: ClaudeWorkerRunOptions): Promise<
 				return {
 					outcome: "succeeded",
 					summary: claudeWorkerReportText(
-						stream.result.text || "Claude Code finished and said nothing more.",
+						withoutClaudeKeys(stream.result.text) || "Claude Code finished and said nothing more.",
 						SUMMARY_BYTES,
 					),
 					...facts,
 				};
+			const ended = meter && claudeKeyEnd(meter, stream.keyFailure);
+			if (ended) return keyBlocked(ended, facts);
 			if (stream.limit)
 				return blocked(CLAUDE_WORKER_WORDS.limit(member, stream.limit.words, stream.limit.toolsAfter === 0), {
 					...facts,
@@ -850,7 +991,10 @@ export async function runClaudeWorker(options: ClaudeWorkerRunOptions): Promise<
 					CLAUDE_WORKER_WORDS.cut(facts.steps > 0),
 					facts.steps > 0 ? facts : { ...facts, claudeSide: "could_not_start" },
 				);
-			return blocked(CLAUDE_WORKER_WORDS.failed(oneLine(result.text || result.subtype, WORDS_CHARS)), facts);
+			return blocked(
+				CLAUDE_WORKER_WORDS.failed(oneLine(withoutClaudeKeys(result.text || result.subtype), WORDS_CHARS)),
+				facts,
+			);
 		})();
 	} finally {
 		await box?.close().catch(() => undefined);
@@ -892,7 +1036,7 @@ export const CLAUDE_WORKER_CATALOG = Object.freeze({
 });
 
 export function claudeWorkerLogins(client: ClaudeLoginRunClient, binding: ModelLoginRunBinding): ClaudeWorkerLogins {
-	return { open: (signal, knownVersion) => openClaudeLoginForRun(client, binding, signal, knownVersion) };
+	return { open: (signal, knownVersion) => openClaudeCredentialForRun(client, binding, signal, knownVersion) };
 }
 
 const CLAUDE_CODE_TEMPORARY_FILE = /^(.+)\.tmp\.[1-9][0-9]{0,9}\.[0-9a-f]{12}$/;

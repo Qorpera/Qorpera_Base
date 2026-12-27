@@ -71,6 +71,10 @@ export { CLOUD_SURFACE_ESCALATION_WAKE_SCHEMA };
 /** A todo's or a worker's key, as manage_worker takes it. */
 const WORK_KEY = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 
+function heldAgain(key: string, prefix: string): boolean {
+	return key.startsWith(prefix) && /^[1-9]\d{0,8}$/.test(key.slice(prefix.length));
+}
+
 function closed(value: unknown, keys: readonly string[]): Record<string, unknown> {
 	if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid cloud wake");
 	const object = value as Record<string, unknown>;
@@ -687,6 +691,8 @@ export function parseCloudWakeEnvelope(value: unknown, identity: CloudNativeTool
 				throw new Error("Invalid worker dispatch wake");
 		}
 		const surfaceCodingRoot = coding && surfaceSessionNamed;
+		const claudeWork =
+			harnessNamed || (coding && (work.coding as { harness?: unknown } | null)?.harness === "claude-code");
 		const validParent = surfaceCodingRoot
 			? parentRunId === null && work.parentRunId === null
 			: parentRunId !== null &&
@@ -705,6 +711,7 @@ export function parseCloudWakeEnvelope(value: unknown, identity: CloudNativeTool
 			!Number.isSafeInteger(work.sequence) ||
 			(work.sequence as number) < 1 ||
 			(source.occurrenceKey !== `worker-dispatch:${source.id}:${work.sequence}` &&
+				!(claudeWork && heldAgain(source.occurrenceKey, `worker-dispatch:${source.id}:${work.sequence}:held:`)) &&
 				(coding ||
 					harnessNamed ||
 					source.occurrenceKey !== `worker-dispatch:${source.id}:${work.sequence}:codex`)) ||

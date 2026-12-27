@@ -29,6 +29,7 @@ import {
 } from "./cloud-claude-box.ts";
 import type { LaunchClaudeConversationBox } from "./cloud-claude-conversation-box.ts";
 import type { CloudClaudeHomeChannel } from "./cloud-claude-home-shell.ts";
+import { type ClaudeKeyReporter, claudeKeyWorkWaits } from "./cloud-claude-key-use.ts";
 import type { ClaudeLoginUsage } from "./cloud-claude-login-usage.ts";
 import type { CloudClaudePictures } from "./cloud-claude-picture-command.ts";
 import {
@@ -860,6 +861,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 		const claudeHost = this.#claudeWorker;
 		if (!claudeHost) assertNativeEngine(binding.nativeHarness);
 		let limitResetsAt: string | undefined;
+		let claudePaidByKey = false;
 		const observability = new CloudRuntimeObservability({
 			assignmentId: binding.assignmentId,
 			publish: async (observations, requestSignal) =>
@@ -1076,6 +1078,9 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 					home: homeRequest,
 					composition,
 					observability,
+					onClaudeLimit: (resetsAt) => {
+						limitResetsAt = resetsAt;
+					},
 				});
 			}
 			if (wake.kind === "agent" && wake.source.kind === "light-ask") {
@@ -1390,6 +1395,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 						tools: offeredTools,
 						visionAgreed: cloudVisionAgreed(vision),
 						...(isClaudeRun ? { claudeRuns: true } : {}),
+						...(claudePaidByKey ? { claudePaidByKey: true } : {}),
 						...(this.#surfaceFirst ? { surfaceFirst: true } : {}),
 					};
 					const updates = offeredTools.has("record_reflection") ? platformUpdates?.context : undefined;
@@ -1575,6 +1581,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 						? {
 								host: {
 									logins: claudeWorkerLogins(claudeHost.logins, claudeLoginBinding(binding)),
+									reportKeyUse: this.#claudeKeyReporter(binding),
 									...(claudeHost.configuration ? { configuration: claudeHost.configuration } : {}),
 									...(claudeHost.proof ? { proof: claudeHost.proof } : {}),
 									...(claudeHost.launchConversation ? { launch: claudeHost.launchConversation } : {}),
@@ -1582,6 +1589,9 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 								model: context.claude.model,
 								effort: context.claude.effort,
 								root: identityRoot,
+								onPaidByKey: () => {
+									claudePaidByKey = true;
+								},
 								onUsage: (usage: ClaudeLoginUsage) => claudeUsage?.record(usage),
 								onLimit: (resetsAt: string) => {
 									limitResetsAt = resetsAt;
@@ -3362,6 +3372,23 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 		return { providerSessionId: lastProviderSessionId, delivery: { messageCount: 0, finalMessageId: null } };
 	}
 
+	#claudeKeyReporter(binding: CloudNativeToolBinding): ClaudeKeyReporter {
+		return (report, signal) =>
+			this.#paths.call("qorpera_report_claude_key_use", { p_binding: binding, p_report: report }, signal);
+	}
+
+	async #claudeKeyWorkWaits(binding: CloudNativeToolBinding, signal: AbortSignal): Promise<boolean> {
+		try {
+			return claudeKeyWorkWaits(
+				await this.#paths.call("qorpera_requeue_claude_key_work", { p_binding: binding }, signal),
+			);
+		} catch {
+			signal.throwIfAborted();
+			console.error("The Claude Code worker was not put back in its queue");
+			return false;
+		}
+	}
+
 	#claudeUsageRecorder(binding: CloudNativeToolBinding) {
 		let at = 0;
 		let owed: ClaudeLoginUsage | undefined;
@@ -3407,6 +3434,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			home: Promise<CloudCompanyHome | undefined>;
 			composition: ReturnType<CloudRuntimeObservability["start"]>;
 			observability: CloudRuntimeObservability;
+			onClaudeLimit: (resetsAt: string) => void;
 		},
 	): Promise<{ providerSessionId: string; delivery: { messageCount: number; finalMessageId: string | null } }> {
 		const { binding, identity, wake } = input;
@@ -3580,6 +3608,8 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 							}),
 						root: identityRoot,
 						usage: claudeUsage.record,
+						reportKeyUse: this.#claudeKeyReporter(binding),
+						keyPaysRun: binding.nativeHarness === "claude-code",
 						step: (step) => {
 							if (!log) return;
 							try {
@@ -3638,6 +3668,25 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 					stepHighlights: workerTelemetry?.stepHighlights ?? [],
 				});
 				runSignal.throwIfAborted();
+				if (outcome.key?.signal && binding.nativeHarness === "claude-code") {
+					if (outcome.key.signal === "usage_limit" && outcome.key.holdUntil)
+						input.onClaudeLimit(outcome.key.holdUntil);
+					throw tagNativeRuntimeFailure(
+						new Error(outcome.key.words),
+						"claude-worker",
+						"provider_failed",
+						outcome.key.signal,
+					);
+				}
+				if (
+					outcome.key?.held &&
+					binding.nativeHarness !== "claude-code" &&
+					(await this.#claudeKeyWorkWaits(binding, runSignal))
+				)
+					return {
+						providerSessionId: claudeWorkerSessionId(outcome),
+						delivery: { messageCount: 0, finalMessageId: null },
+					};
 				if (log) await withAbortScopes([], (closeSignal) => log.close(closeSignal), 10_000).catch(() => undefined);
 				const outputs = home
 					? (
@@ -3653,6 +3702,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 					: [];
 				if (
 					outcome.claudeSide &&
+					outcome.claudeSide !== "key" &&
 					(await this.#claudeWorkerFellBack(binding, outcome.claudeSide, outputs, runSignal))
 				)
 					return {
@@ -3788,7 +3838,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 
 	async #claudeWorkerFellBack(
 		binding: CloudNativeToolBinding,
-		reason: NonNullable<ClaudeWorkerOutcome["claudeSide"]>,
+		reason: Exclude<NonNullable<ClaudeWorkerOutcome["claudeSide"]>, "key">,
 		changed: readonly string[],
 		signal: AbortSignal,
 	): Promise<boolean> {

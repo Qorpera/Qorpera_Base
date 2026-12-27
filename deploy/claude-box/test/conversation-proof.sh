@@ -2,6 +2,7 @@
 set -uo pipefail
 LABEL=${1:?label}
 shift
+[[ ${1:-} == --wait-ms ]] && { LONG_WAIT_MS=$2; shift 2; }
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/../../.." && pwd)
 P=/opt/qorpera-conv-proof
@@ -23,6 +24,12 @@ install -m 0555 $L/claude $P/claude
 for f in cloud-claude-home-shell-client cloud-native-isolation-child; do
 	install -m 0444 "packages/runtime/src/$f.ts" "$P/src/$f.ts"
 done
+sed 's/"3" ||$/"3" \&\&/; s/CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR/CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR/' $P/src/cloud-native-isolation-child.ts >$P/src/entry-without-key.ts
+sed 's/^\t\tclient.pipe(relay);/\t\tclient.once("data", (first) => process.stderr.write(`ASKED ${String(first).split("\\r\\n")[0]}\\n`));\n&/' $P/src/cloud-native-isolation-child.ts >$P/src/entry-asked.ts
+cat "$HERE/key-probe-head.ts" packages/runtime/src/cloud-claude-home-shell-client.ts >$P/src/client-probe.ts
+install -m 0555 deploy/claude-box/qorpera-claude-box-stage.sh $P/stage.sh
+(cd $L && apt-get download sshfs >/dev/null 2>&1 && dpkg -x sshfs_*.deb sshfs) && install -m 0555 $L/sshfs/usr/bin/sshfs $P/sshfs
+chmod 0444 $P/src/*.ts
 npx esbuild "$HERE/conversation-proof.ts" --bundle --platform=node --format=esm --target=node22 --log-level=warning \
 	--alias:@qorpera/contracts=./packages/contracts/src/index.ts \
 	--alias:@qorpera/cloud-client=./packages/cloud-client/src \
@@ -42,12 +49,12 @@ install -d -o 65534 -g 65534 -m 0700 $B
 
 say "PROOF $LABEL $* start"
 systemd-run --quiet --pipe --wait --collect --uid=65534 --gid=65534 --working-directory=$P \
-	-p NoNewPrivileges=yes -p PrivateDevices=yes \
+	-p NoNewPrivileges=yes -p PrivateDevices=yes -p "DeviceAllow=/dev/fuse rw" -p BindPaths=/dev/fuse \
 	-p CapabilityBoundingSet= -p AmbientCapabilities= -p "RestrictNamespaces=user mnt pid net ipc uts cgroup" \
 	-p ProtectSystem=strict -p ProtectHome=yes -p ProtectProc=invisible -p ProcSubset=all -p ProtectKernelTunables=no \
 	-p ProtectKernelModules=yes -p ProtectControlGroups=yes -p RestrictSUIDSGID=yes -p LockPersonality=yes -p PrivateTmp=yes \
 	-p "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK" -p TasksMax=1024 -p ReadWritePaths=$B \
-	-p UMask=0077 "$(command -v node)" $P/conversation-proof.bundle.mjs "$LABEL" "$@" </dev/null 2>&1
+	-p UMask=0077 ${LONG_WAIT_MS:+--setenv=LONG_WAIT_MS=$LONG_WAIT_MS} "$(command -v node)" $P/conversation-proof.bundle.mjs "$LABEL" "$@" </dev/null 2>&1
 say "PROOF $LABEL end rc=$?"
 [[ -z $(pgrep -u 65534) ]] && echo "no process of the proof's account left"
 exit 0

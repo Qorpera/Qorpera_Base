@@ -755,6 +755,13 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		title: "Claude answers conversations itself",
 		text: "Where a member's Claude login pays for conversations, a conversation on Claude is answered by Claude, and what it starts stays on that login: workers, coding (harness claude-code), Interface sessions, missions, Scheduled Agents and the routines you save there. Such a routine runs on a clock, at a chosen time or when a todo or human task is done, never on files, events, code or data. At the plan's limit work waits; a routine whose login ends pauses and its owner is told. Nothing moves to another login by itself. Leave harness out for other workers, and ask for answers on a card. Claude has no web search, picture or voice tool.",
 	},
+	{
+		id: "claude-own-api-key",
+		kind: "behaviour",
+		date: "2026-12-26",
+		title: "A member's own Anthropic API key can pay for Claude",
+		text: "A member can save their own Anthropic API key in Settings. Work on Claude it pays for is billed to them by Anthropic, up to the monthly limit they chose. A Claude worker or coding session uses such a key only for a member who chose Claude for coding. When the limit is reached, the credit is gone or the key no longer works, that work waits and the member is told: tell them what waits and why, and never ask for a key in chat; it is typed only in Settings.",
+	},
 ]);
 
 export const REFLECTION_DECISIONS = ["use", "later", "not", "reviewed"] as const;

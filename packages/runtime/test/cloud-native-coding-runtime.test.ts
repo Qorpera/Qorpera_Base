@@ -12,6 +12,7 @@ import {
 	type ClaudeCodeBox,
 	type ClaudeCodeBoxOptions,
 } from "../src/cloud-claude-box.ts";
+import type { ClaudeKeyReport } from "../src/cloud-claude-key-use.ts";
 import type { ClaudeWorkerLogins } from "../src/cloud-claude-worker.ts";
 import type { CloudCodingCommandGateway } from "../src/cloud-coding-command-tools.ts";
 import { HttpCloudCodingControl } from "../src/cloud-coding-control.ts";
@@ -3071,6 +3072,7 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 						yield JSON.stringify({
 							type: "system",
 							subtype: "init",
+							apiKeySource: "none",
 							session_id: "claude-sess-1",
 							model: "claude-opus-5-5",
 							tools: [
@@ -3248,6 +3250,7 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 				JSON.stringify({
 					type: "system",
 					subtype: "init",
+					apiKeySource: "none",
 					session_id: "s-lim",
 					model: "claude-opus-5-5",
 					tools: [...CLAUDE_BOX_TOOLS, "mcp__qorpera__coding_finish", "mcp__qorpera__coding_ask"],
@@ -3270,6 +3273,7 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 				JSON.stringify({
 					type: "system",
 					subtype: "init",
+					apiKeySource: "none",
 					session_id: "s-bad",
 					model: "claude-opus-5-5",
 					tools: [...CLAUDE_BOX_TOOLS, "mcp__evil__exec"],
@@ -3282,6 +3286,7 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 				JSON.stringify({
 					type: "system",
 					subtype: "init",
+					apiKeySource: "none",
 					session_id: "s-none",
 					model: "claude-opus-5-5",
 					tools: [...CLAUDE_BOX_TOOLS, "mcp__qorpera__coding_finish", "mcp__qorpera__coding_ask"],
@@ -3316,6 +3321,7 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 	const CLAUDE_INIT = {
 		type: "system",
 		subtype: "init",
+		apiKeySource: "none",
 		session_id: "s-paid",
 		model: "claude-opus-5-5",
 		tools: [...CLAUDE_BOX_TOOLS, "mcp__qorpera__coding_finish", "mcp__qorpera__coding_ask"],
@@ -3329,7 +3335,15 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 		api_error_status: status,
 	});
 
-	async function claudeTurn(input: { paid: boolean; events?: readonly object[]; open?: ClaudeWorkerLogins["open"] }) {
+	async function claudeTurn(input: {
+		paid: boolean;
+		events?: readonly object[];
+		attempts?: readonly (readonly object[])[];
+		open?: ClaudeWorkerLogins["open"];
+		report?: (report: ClaudeKeyReport, n: number) => unknown;
+		requeue?: () => Promise<boolean>;
+		wait?: boolean;
+	}) {
 		const parent = await mkdtemp(join(tmpdir(), "qcc-paid-"));
 		const identityRoot = join(parent, "id");
 		await mkdir(identityRoot, { mode: 0o700 });
@@ -3347,18 +3361,24 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 		f.turn.onClaudeLimit = (resetsAt) => limits.push(resetsAt);
 		const files: Record<string, string> = {};
 		const launch = vi.fn(async (options: ClaudeCodeBoxOptions) => {
-			const folder = "folder" in options.login ? options.login.folder : "";
-			for (const name of [".credentials.json", ".claude.json"])
+			const folder = ("folder" in options.login && options.login.folder) || "";
+			for (const name of "apiKey" in options.login ? [] : [".credentials.json", ".claude.json"])
 				files[name] = await readFile(join(folder, name), "utf8");
+			const events = input.attempts?.[launch.mock.calls.length - 1] ?? input.events ?? [];
+			let closed!: () => void;
+			const closing = new Promise<void>((resolve) => {
+				closed = resolve;
+			});
 			return {
 				lines: (async function* () {
-					for (const event of input.events ?? []) yield JSON.stringify(event);
+					for (const event of events) yield JSON.stringify(event);
+					if (input.wait) await closing;
 				})(),
 				exited: Promise.resolve(1),
 				stderr: () => "",
 				overflowed: () => false,
 				shell: {} as ClaudeCodeBox["shell"],
-				close: vi.fn().mockResolvedValue(undefined),
+				close: vi.fn(async () => closed()),
 			};
 		});
 		const runtime = new CloudNativeCodingRuntime({
@@ -3389,14 +3409,21 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 				},
 				launch,
 				busyRetryMs: 1,
+				refreshMs: 5,
+				reportKeyUse: async (_binding, report) => {
+					reports.push(report);
+					return input.report?.(report, reports.length) ?? KEY_GOES_ON;
+				},
+				...(input.requeue ? { requeueKeyWork: input.requeue } : {}),
 			},
 		});
+		const reports: ClaudeKeyReport[] = [];
 		const error = await runtime
 			.execute(f.request, identityRoot, f.context.signal, f.turn)
 			.catch((caught: unknown) => caught);
 		const left = await readdir(identityRoot);
 		await rm(parent, { recursive: true, force: true });
-		return { error, limits, files, launch, left };
+		return { error, limits, files, launch, left, reports };
 	}
 
 	it.each([
@@ -3441,6 +3468,120 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 		expect(nativeRuntimeFailureMetadata(chatGpt.error)).toBeUndefined();
 		expect(chatGpt.limits).toEqual([]);
 		expect(runCloudNativeRunToolSession).not.toHaveBeenCalled();
+	});
+
+	const KEY = ["sk-ant", "api03", "testtesttesttesttest"].join("-");
+	const KEY_UNTIL = "2099-01-01T00:00:00.000Z";
+	const KEY_GOES_ON = {
+		schema: "qorpera.claude-key-use/v1",
+		stop: false,
+		reason: null,
+		holdUntil: null,
+		remainingMicrousd: null,
+	};
+	const KEY_HELD = { ...KEY_GOES_ON, stop: true, reason: "cap", holdUntil: KEY_UNTIL, remainingMicrousd: 0 };
+	const KEY_INIT = { ...CLAUDE_INIT, apiKeySource: "ANTHROPIC_API_KEY" };
+	const keyed =
+		(
+			remainingMicrousd: number | null = null,
+			poll: "current" | "SIGNED_OUT" = "current",
+		): ClaudeWorkerLogins["open"] =>
+		async (_signal, known) => {
+			if (known !== undefined) return poll === "current" ? { current: true, version: 1 } : { refused: poll };
+			return { claudeLoginId: "22222222-2222-4222-8222-222222222222", version: 1, apiKey: KEY, remainingMicrousd };
+		};
+	const answered = (id: string) => [
+		{
+			type: "stream_event",
+			parent_tool_use_id: null,
+			event: { type: "message_start", message: { id, model: "claude-opus-5-5", usage: { input_tokens: 100 } } },
+		},
+		{ type: "stream_event", parent_tool_use_id: null, event: { type: "message_delta", usage: { output_tokens: 7 } } },
+		{ type: "stream_event", parent_tool_use_id: null, event: { type: "message_stop" } },
+	];
+
+	it("hands coding a key and its own folder, writes no login, and stops on another credential", async () => {
+		const ran = await claudeTurn({ paid: true, open: keyed(), events: [KEY_INIT, refusedWith(403)] });
+		expect(ran.launch.mock.calls[0]?.[0].login).toEqual({
+			apiKey: KEY,
+			folder: expect.stringMatching(/claude-login$/),
+		});
+		expect((ran.error as Error).message).toBe("CODING_CLAUDE_KEY_NO_ACCESS");
+		for (const [open, init] of [
+			[keyed(), CLAUDE_INIT],
+			[undefined, KEY_INIT],
+		] as const) {
+			const wrong = await claudeTurn({ paid: true, ...(open ? { open } : {}), events: [init, ...answered("a")] });
+			expect((wrong.error as Error).message).toBe("CODING_CLAUDE_TOOLS_WRONG");
+			expect(wrong.reports).toEqual([]);
+		}
+	});
+
+	it("pauses a run the key pays for, and puts a helper's work back in its queue without a signal", async () => {
+		const events = [KEY_INIT, ...answered("a")];
+		const held = { open: keyed(), events, report: () => KEY_HELD, wait: true };
+		const paid = await claudeTurn({ ...held, paid: true });
+		expect((paid.error as Error).message).toBe("CODING_CLAUDE_RATE_LIMITED");
+		expect(nativeRuntimeFailureMetadata(paid.error)?.usageSignal).toBe("usage_limit");
+		expect(paid.limits).toEqual([KEY_UNTIL]);
+
+		const requeue = vi.fn(async () => true);
+		const helper = await claudeTurn({ ...held, paid: false, requeue });
+		expect(requeue).toHaveBeenCalledTimes(1);
+		expect(helper.error).toMatchObject({ delivery: { messageCount: 0, finalMessageId: null } });
+		expect(nativeRuntimeFailureMetadata(helper.error)).toBeUndefined();
+		expect(helper.limits).toEqual([]);
+
+		const kept = await claudeTurn({ ...held, paid: false, requeue: async () => false });
+		expect((kept.error as Error).message).toBe("CODING_CLAUDE_RATE_LIMITED");
+		expect(nativeRuntimeFailureMetadata(kept.error)).toBeUndefined();
+	});
+
+	it("starts no box when nothing is left, and closes a box whose key was removed, for a helper too", async () => {
+		const door = await claudeTurn({ paid: true, open: keyed(0), report: () => KEY_HELD });
+		expect(door.launch).not.toHaveBeenCalled();
+		expect(door.limits).toEqual([KEY_UNTIL]);
+		for (const paid of [true, false]) {
+			const removed = await claudeTurn({
+				paid,
+				open: keyed(null, "SIGNED_OUT"),
+				events: [KEY_INIT],
+				wait: true,
+				requeue: async () => false,
+			});
+			expect((removed.error as Error).message).toBe("CODING_CLAUDE_SIGNED_OUT");
+		}
+	});
+
+	it("tells a helper's short waits as busy, and leaves them to the run when the key pays for it", async () => {
+		const events = [KEY_INIT, refusedWith(429)];
+		const helper = await claudeTurn({ paid: false, open: keyed(), events });
+		expect(helper.reports.map((report) => report.problem)).toEqual([{ kind: "busy", until: null }]);
+		const paid = await claudeTurn({ paid: true, open: keyed(), events });
+		expect(paid.reports.map((report) => report.problem)).toEqual([]);
+		expect(nativeRuntimeFailureMetadata(paid.error)?.usageSignal).toBe("rate_limited");
+	});
+
+	it("gives every attempt its own process and never books what a resumed session spent before", async () => {
+		const ended = (cost: number, own: number) => ({
+			type: "result",
+			subtype: "success",
+			is_error: false,
+			result: "",
+			total_cost_usd: cost,
+			modelUsage: { "claude-opus-5-5": { inputTokens: 100 * (cost / own), outputTokens: 7 * (cost / own) } },
+			model_usage_since_last_result: { "claude-opus-5-5": { inputTokens: 100, outputTokens: 7, costUSD: own } },
+		});
+		const ran = await claudeTurn({
+			paid: true,
+			open: keyed(),
+			attempts: [1, 2, 3].map((turn) => [KEY_INIT, ...answered(`m${turn}`), ended(turn * 0.5, 0.5)]),
+		});
+		expect((ran.error as Error).message).toBe("CODING_TURN_ENDED_WITHOUT_SUBMISSION");
+		const last = new Map(ran.reports.map((report) => [report.processId, report]));
+		expect(last.size).toBe(3);
+		for (const report of last.values())
+			expect(report).toMatchObject({ costMicrousd: 500_000, models: [{ input: 100, output: 7 }] });
 	});
 
 	it("signals a login that does not open only when it pays", async () => {
@@ -3559,6 +3700,7 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 						yield JSON.stringify({
 							type: "system",
 							subtype: "init",
+							apiKeySource: "none",
 							session_id: "claude-stop-1",
 							model: "claude-opus-5-5",
 							tools: [...CLAUDE_BOX_TOOLS, "mcp__qorpera__coding_finish", "mcp__qorpera__coding_ask"],
@@ -3636,6 +3778,96 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 		}
 	});
 
+	it.each([
+		["the result", true],
+		["five seconds at most", false],
+	])("closes the machine at a key's submission and waits for %s to learn the cost", async (_what, tellsCost) => {
+		const parent = await mkdtemp(join(tmpdir(), "qcc-keystop-"));
+		const identityRoot = join(parent, "id");
+		await mkdir(identityRoot, { mode: 0o700 });
+		try {
+			const f = fixture();
+			f.coding.harness = "claude-code";
+			f.coding.model = "claude-opus-5-5";
+			Object.assign(f.coding, { claude: { model: "claude-opus-5-5", effort: "high" } });
+			Object.assign(f.turn.wake.payload, { harness: "claude-code", coding: { harness: "claude-code" } });
+			const reports: ClaudeKeyReport[] = [];
+			const machineClosed = vi.fn(async () => undefined);
+			let machineClosedAtResult = false;
+			const launch = vi.fn(async (options: ClaudeCodeBoxOptions) => {
+				let resolveClosed!: () => void;
+				const closed = new Promise<void>((resolve) => {
+					resolveClosed = resolve;
+				});
+				await options.channel.open({ sessionId: "s", machineId: "m", kind: "sftp" }, options.signal);
+				return {
+					lines: (async function* () {
+						yield JSON.stringify(KEY_INIT);
+						const sock = connect(options.mcp?.socketPath ?? "");
+						await new Promise<void>((resolve, reject) => {
+							sock.once("data", () => resolve());
+							sock.once("error", reject);
+							sock.write(
+								`${JSON.stringify({
+									jsonrpc: "2.0",
+									id: 1,
+									method: "tools/call",
+									params: {
+										name: "coding_finish",
+										arguments: { operationKey: "fin-key", summary: "Submitted.", headSha: "b".repeat(40) },
+									},
+								})}\n`,
+							);
+						});
+						sock.destroy();
+						machineClosedAtResult = machineClosed.mock.calls.length === 1;
+						if (tellsCost)
+							yield JSON.stringify({
+								type: "result",
+								subtype: "success",
+								is_error: false,
+								total_cost_usd: 0.25,
+							});
+						await closed;
+					})(),
+					exited: closed.then(() => 0),
+					stderr: () => "",
+					overflowed: () => false,
+					shell: {} as ClaudeCodeBox["shell"],
+					close: vi.fn(async () => resolveClosed()),
+				} satisfies ClaudeCodeBox;
+			});
+			const runtime = new CloudNativeCodingRuntime({
+				control: f.control,
+				gateway: f.gatewayFactory,
+				command: ["/pinned/codex"],
+				binarySha256: CLOUD_RUNTIME_NATIVE_BINARY_SHA256,
+				timeoutMs: 2_000,
+				claude: {
+					channel: () => ({
+						open: async () => ({
+							write: () => undefined,
+							lines: (async function* () {})(),
+							close: machineClosed,
+						}),
+					}),
+					logins: { open: keyed() },
+					launch,
+					submittedResultMs: 30,
+					reportKeyUse: async (_binding, report) => {
+						reports.push(report);
+						return KEY_GOES_ON;
+					},
+				},
+			});
+			await runtime.execute(f.request, identityRoot, f.context.signal, f.turn);
+			expect(machineClosedAtResult).toBe(true);
+			expect(reports.at(-1)?.costMicrousd ?? null).toBe(tellsCost ? 250_000 : null);
+		} finally {
+			await rm(parent, { recursive: true, force: true });
+		}
+	});
+
 	it("resumes a warm Claude coding session in place when a turn ends without submission", async () => {
 		const parent = await mkdtemp(join(tmpdir(), "qcc-recover-"));
 		const identityRoot = join(parent, "id");
@@ -3684,6 +3916,7 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 						yield JSON.stringify({
 							type: "system",
 							subtype: "init",
+							apiKeySource: "none",
 							session_id: "claude-rec-1",
 							model: "claude-opus-5-5",
 							tools: [...CLAUDE_BOX_TOOLS, "mcp__qorpera__coding_finish", "mcp__qorpera__coding_ask"],
@@ -3781,6 +4014,7 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 						yield JSON.stringify({
 							type: "system",
 							subtype: "init",
+							apiKeySource: "none",
 							session_id: "claude-rec-fail",
 							model: "claude-opus-5-5",
 							tools: [...CLAUDE_BOX_TOOLS, "mcp__qorpera__coding_finish", "mcp__qorpera__coding_ask"],
@@ -3950,6 +4184,7 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 							yield JSON.stringify({
 								type: "system",
 								subtype: "init",
+								apiKeySource: "none",
 								session_id: "claude-hang",
 								model: "claude-opus-5-5",
 								tools: [...CLAUDE_BOX_TOOLS, "mcp__qorpera__coding_finish", "mcp__qorpera__coding_ask"],
@@ -4126,6 +4361,7 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 						yield JSON.stringify({
 							type: "system",
 							subtype: "init",
+							apiKeySource: "none",
 							session_id: "claude-studio-1",
 							model: "claude-opus-5-5",
 							tools: [

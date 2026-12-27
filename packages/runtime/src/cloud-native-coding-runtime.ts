@@ -25,7 +25,8 @@ import {
 	type ClaudeCodeBoxOptions,
 	launchClaudeCodeBox,
 } from "./cloud-claude-box.ts";
-import type { CloudClaudeHomeChannel } from "./cloud-claude-home-shell.ts";
+import type { CloudClaudeHomeChannel, CloudClaudeHomeStream } from "./cloud-claude-home-shell.ts";
+import { type ClaudeKeyEnd, type ClaudeKeyReport, claudeKeyEnd } from "./cloud-claude-key-use.ts";
 import type { ClaudeLoginUsage } from "./cloud-claude-login-usage.ts";
 import { CLOUD_CLAUDE_MCP_SERVER_NAME, CloudClaudeMcpBridge } from "./cloud-claude-mcp-bridge.ts";
 import { claudeConversationLoginFile } from "./cloud-claude-tool-session.ts";
@@ -34,10 +35,12 @@ import {
 	type ClaudeWorkerLogins,
 	ClaudeWorkerStream,
 	claudeBoxFailureCode,
+	claudeKeyMeter,
 	claudeWorkerLogins,
 	claudeWorkerScratchPrefix,
 	claudeWorkerSessionId,
 	openClaudeLoginWhenRenewed,
+	watchClaudeKey,
 	wipeClaudeLoginFolder,
 } from "./cloud-claude-worker.ts";
 import type { CloudChatGptPlanAuth, CloudCodexSubagentChannel } from "./cloud-codex-tool-session.ts";
@@ -220,8 +223,15 @@ export interface CloudCodingClaudeHost {
 		usage: ClaudeLoginUsage,
 		signal: AbortSignal,
 	) => Promise<void>;
+	readonly reportKeyUse?: (
+		binding: CloudNativeToolBinding,
+		report: ClaudeKeyReport,
+		signal: AbortSignal,
+	) => Promise<unknown>;
+	readonly requeueKeyWork?: (binding: CloudNativeToolBinding, signal: AbortSignal) => Promise<boolean>;
 	readonly refreshMs?: number;
 	readonly busyRetryMs?: number;
+	readonly submittedResultMs?: number;
 }
 export interface CloudNativeCodingDriver {
 	readonly supportsFolderWrites?: boolean;
@@ -344,6 +354,22 @@ const CODING_CLAUDE_SHELL_BASE_ENV = Object.freeze({
 });
 const CLOUD_CLAUDE_USAGE_EVERY_MS = 60_000;
 const CLOUD_CLAUDE_USAGE_MS = 10_000;
+const SUBMITTED_RESULT_MS = 5_000;
+
+const CODING_KEY_CODES: Record<ClaudeKeyEnd["reason"], string> = {
+	cap: "CODING_CLAUDE_RATE_LIMITED",
+	budget: "CODING_CLAUDE_RATE_LIMITED",
+	credit: "CODING_CLAUDE_RATE_LIMITED",
+	own_limit: "CODING_CLAUDE_RATE_LIMITED",
+	anthropic_cap: "CODING_CLAUDE_RATE_LIMITED",
+	busy: "CODING_CLAUDE_RATE_LIMITED",
+	brief: "CODING_CLAUDE_BUSY",
+	refused: "CODING_CLAUDE_SIGNED_OUT",
+	removed: "CODING_CLAUDE_SIGNED_OUT",
+	no_access: "CODING_CLAUDE_KEY_NO_ACCESS",
+	outage: "CODING_CLAUDE_UNAVAILABLE",
+	unanswered: "CODING_CLAUDE_UNAVAILABLE",
+};
 
 function isClaudeWorkerLogins(value: ClaudeLoginRunClient | ClaudeWorkerLogins): value is ClaudeWorkerLogins {
 	return "open" in value && typeof value.open === "function";
@@ -1905,6 +1931,38 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 								: claudeFailure("CODING_CLAUDE_NOT_OPEN", "authority_unavailable");
 						if ("current" in opened)
 							throw claudeFailure("CODING_CLAUDE_LOGIN_UNAVAILABLE", "authority_unavailable");
+						const { reportKeyUse, requeueKeyWork } = claudeHost;
+						const key = "apiKey" in opened ? opened : undefined;
+						const meter = key
+							? claudeKeyMeter(
+									key,
+									reportKeyUse && ((report, reportSignal) => reportKeyUse(binding, report, reportSignal)),
+								)
+							: undefined;
+						const keyEnded = async (
+							end: ClaudeKeyEnd,
+							session: { model?: string; sessionId?: string } = {},
+						): Promise<{
+							providerSessionId: string;
+							delivery: { messageCount: number; finalMessageId: string | null };
+						}> => {
+							if (claudePays && end.signal === "usage_limit" && end.holdUntil)
+								context.onClaudeLimit?.(end.holdUntil);
+							if (
+								!claudePays &&
+								end.held &&
+								(await requeueKeyWork?.(binding, turnSignal).catch(() => {
+									turnSignal.throwIfAborted();
+									return false;
+								}))
+							)
+								return {
+									providerSessionId: claudeWorkerSessionId(session),
+									delivery: { messageCount: 0, finalMessageId: null },
+								};
+							throw claudeFailure(CODING_KEY_CODES[end.reason], "provider_failed", end.signal);
+						};
+						if (meter && (await meter.atTheDoor("work"))) return await keyEnded(claudeKeyEnd(meter, null)!);
 						const loginFile = claudePays
 							? claudeConversationLoginFile
 							: (_name: string, bytes: Buffer): Buffer => bytes;
@@ -1940,24 +1998,37 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 						};
 						const watching = new AbortController();
 						let watch: Promise<void> | undefined;
+						let resultTimer: ReturnType<typeof setTimeout> | undefined;
 						try {
 							try {
 								await mkdir(loginFolder, { mode: 0o700 });
 								scratchRoot = await mkdtemp(claudeWorkerScratchPrefix(identityRoot));
-								for (const [name, bytes] of login.files)
-									await writeFile(join(loginFolder, name), loginFile(name, bytes), {
-										mode: 0o600,
-										flag: "wx",
-									});
+								if ("files" in login)
+									for (const [name, bytes] of login.files)
+										await writeFile(join(loginFolder, name), loginFile(name, bytes), {
+											mode: 0o600,
+											flag: "wx",
+										});
 							} catch {
 								turnSignal.throwIfAborted();
 								throw new Error("CODING_CLAUDE_LOGIN_UNAVAILABLE");
 							} finally {
-								for (const bytes of login.files.values()) bytes.fill(0);
+								if ("files" in login) for (const bytes of login.files.values()) bytes.fill(0);
 							}
-							const refresher = new ClaudeWorkerLoginRefresher(logins, loginFolder, login, loginFile);
+							const refresher =
+								"files" in login
+									? new ClaudeWorkerLoginRefresher(logins, loginFolder, login, loginFile)
+									: undefined;
+							const homeStreams = new Set<CloudClaudeHomeStream>();
 							let submittedClosed = false;
+							const closeHomeAfterSubmit = (): void => {
+								if (resultTimer) return;
+								for (const stream of homeStreams) void stream.close().catch(() => undefined);
+								resultTimer = setTimeout(stopAfterSubmit, claudeHost.submittedResultMs ?? SUBMITTED_RESULT_MS);
+								resultTimer.unref?.();
+							};
 							const stopAfterSubmit = (): void => {
+								clearTimeout(resultTimer);
 								if (!submittedClosed && box) {
 									submittedClosed = true;
 									void box.close().catch(() => undefined);
@@ -1969,15 +2040,17 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 								onBeforeToolCall: () => (submitted ? "CODING_COMMAND_AFTER_SUBMISSION" : undefined),
 								onAfterToolCall: () => {
 									// WHY: Close the box and its exec/sftp channels immediately on durable submission so Claude cannot mutate the worktree while the executor publishes.
-									if (submitted) stopAfterSubmit();
+									if (submitted) (meter ? closeHomeAfterSubmit : stopAfterSubmit)();
 								},
 							});
 							await mcpBridge.listen(scratchRoot);
 							const codingChannel = claudeHost.channel(binding);
 							const boxChannel: CloudClaudeHomeChannel = {
-								open: ({ kind }, channelSignal) => {
-									if (submitted) return Promise.reject(new Error("CODING_COMMAND_AFTER_SUBMISSION"));
-									return codingChannel.open({ scope, ...(kind ? { kind } : {}) }, channelSignal);
+								open: async ({ kind }, channelSignal) => {
+									if (submitted) throw new Error("CODING_COMMAND_AFTER_SUBMISSION");
+									const stream = await codingChannel.open({ scope, ...(kind ? { kind } : {}) }, channelSignal);
+									if (meter) homeStreams.add(stream);
+									return stream;
 								},
 							};
 							const rawSystemNote = preparedSurface
@@ -1997,7 +2070,15 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 							);
 							watch = (async () => {
 								const every = claudeHost.refreshMs ?? 60_000;
-								while (!watching.signal.aborted && !refresher.ended) {
+								if (key && meter)
+									await watchClaudeKey({
+										logins,
+										opened: key,
+										meter,
+										signal: AbortSignal.any([turnSignal, watching.signal]),
+										everyMs: every,
+									});
+								while (refresher && !watching.signal.aborted && !refresher.ended) {
 									await delay(every, undefined, { signal: watching.signal, ref: false }).catch(
 										() => undefined,
 									);
@@ -2031,7 +2112,8 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 								try {
 									box = await launcher({
 										scratchRoot: attemptScratchRoot,
-										login: { folder: loginFolder },
+										login: key ? { apiKey: key.apiKey, folder: loginFolder } : { folder: loginFolder },
+										...(meter ? { keyMeter: meter } : {}),
 										channel: boxChannel,
 										sessionId: scope.requestId,
 										machineId: scope.vmId,
@@ -2076,13 +2158,16 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 								};
 								if (turnSignal.aborted) closeOnAbort();
 								else turnSignal.addEventListener("abort", closeOnAbort, { once: true });
-								const stream = new ClaudeWorkerStream();
+								const use = meter?.process("work");
+								const stream = new ClaudeWorkerStream(undefined, use);
+								stream.resumed = resumeSessionId !== undefined;
+								const unheard = meter?.onStop(closeOnAbort);
 								const attemptSpan = context.observability?.start("model_turn");
 								if (isRecoveryAttempt) {
 									attemptSpan?.child("turn_correction").finish("succeeded");
 									attemptSpan?.child("recovery_attempt").finish("succeeded");
 								}
-								let toolsWrong = false;
+								let toolsWrong: "wrong" | "organisation" | null = null;
 								let overflowed = false;
 								let completed = false;
 								let exitCode: number | undefined;
@@ -2105,14 +2190,17 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 											}
 										}
 										if (stream.beforeInit) {
-											toolsWrong = true;
+											toolsWrong = "wrong";
 											break;
 										}
-										if (!hadInit && stream.init && !stream.toolsAsAllowed(declaredMcpTools)) {
-											toolsWrong = true;
-											break;
+										if (!hadInit && stream.init) {
+											const started = stream.startedAs(key ? "key" : "plan", declaredMcpTools);
+											if (started !== "as-asked") {
+												toolsWrong = started;
+												break;
+											}
 										}
-										if (submitted) {
+										if (submitted && (!meter || stream.result)) {
 											stopAfterSubmit();
 											break;
 										}
@@ -2155,7 +2243,8 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 										},
 									);
 									turnSignal.removeEventListener("abort", closeOnAbort);
-									if (toolsWrong || submittedClosed || !completed) {
+									unheard?.();
+									if (toolsWrong || submittedClosed || !completed || meter?.stop) {
 										await activeBox.close().catch(() => undefined);
 										let exitTimer: ReturnType<typeof setTimeout> | undefined;
 										exitCode = await Promise.race([
@@ -2171,6 +2260,10 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 										await activeBox.close().catch(() => undefined);
 									}
 									if (box === activeBox) box = undefined;
+									if (use) {
+										use.failed(stream.keyFailure, !claudePays);
+										await use.finish();
+									}
 									await rm(attemptScratchRoot, {
 										recursive: true,
 										force: true,
@@ -2179,6 +2272,7 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 									}).catch(() => undefined);
 								}
 								if (stream.init) latestInit = stream.init;
+								if (toolsWrong === "organisation") throw new Error("CODING_CLAUDE_ORGANISATION_SETTINGS");
 								if (toolsWrong) {
 									throw new Error("CODING_CLAUDE_TOOLS_WRONG", {
 										cause: new Error(
@@ -2202,6 +2296,11 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 									throw new Error("CODING_TURN_TIMED_OUT");
 								turnSignal.throwIfAborted();
 								if (overflowed) throw new Error("CODING_CLAUDE_OUTPUT_LIMIT");
+								const ended = meter && claudeKeyEnd(meter, stream.keyFailure);
+								if (ended && ended.reason !== "outage")
+									return await keyEnded(ended, {
+										...(latestInit ? { model: latestInit.model, sessionId: latestInit.sessionId } : {}),
+									});
 								const turnedAway = !claudePays || stream.result === null || stream.result.isError;
 								if (stream.signedOut && turnedAway)
 									throw claudeFailure("CODING_CLAUDE_SIGNED_OUT", "provider_failed", "sign_in_refused");
@@ -2242,6 +2341,7 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 						} finally {
 							subagentManager?.dispose();
 							watching.abort();
+							clearTimeout(resultTimer);
 							await box?.close().catch(() => undefined);
 							await watch;
 							await flushOwedUsage();

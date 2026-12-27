@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
-import { realpathSync, writeSync } from "node:fs";
+import { readFileSync, realpathSync, writeSync } from "node:fs";
+import { createServer as createHttpServer, type Server as HttpServer, type ServerResponse } from "node:http";
 import { createConnection, createServer, type Socket } from "node:net";
 import { isAbsolute, resolve } from "node:path";
 import { Writable } from "node:stream";
@@ -32,6 +33,81 @@ function keepInheritedStdioBlocking(): void {
 		stream.on("error", () => undefined);
 		Object.defineProperty(process, name, { configurable: true, enumerable: true, value: stream });
 	}
+}
+
+const MCP_SOCKET = "/run/qorpera-home/mcp.sock";
+const MCP_BODY_BYTES = 4 * 1024 * 1024;
+const MCP_KEEPALIVE_MS = 10_000;
+
+export async function serveNativeMcp(configPath: string, socketPath = MCP_SOCKET): Promise<HttpServer> {
+	const config = JSON.parse(readFileSync(configPath, "utf8")) as {
+		mcpServers: Record<string, { url: string; headers: { Authorization: string } }>;
+	};
+	const [given] = Object.values(config.mcpServers);
+	if (!given?.url || !given.headers?.Authorization) throw new Error("Invalid native MCP configuration");
+	const url = new URL(given.url);
+	const waiting = new Map<string, ServerResponse>();
+	const socket = createConnection(socketPath);
+	let pending = "";
+	const drop = (): void => {
+		for (const reply of waiting.values()) reply.destroy();
+		waiting.clear();
+	};
+	socket.setEncoding("utf8");
+	socket.on("error", drop);
+	socket.on("close", drop);
+	socket.on("data", (chunk: string) => {
+		const lines = (pending + chunk).split("\n");
+		pending = lines.pop() ?? "";
+		for (const line of lines) {
+			const id = JSON.stringify((JSON.parse(line) as { id?: unknown }).id);
+			const reply = waiting.get(id);
+			waiting.delete(id);
+			reply?.end(`event: message\ndata: ${line}\n\n`);
+		}
+	});
+	const server = createHttpServer((request, reply) => {
+		const refuse = (status: number): void => {
+			reply.writeHead(status).end();
+		};
+		if (request.headers.authorization !== given.headers.Authorization) return refuse(403);
+		if (request.method !== "POST" || request.url !== url.pathname) return refuse(405);
+		const chunks: Buffer[] = [];
+		let size = 0;
+		request.on("data", (chunk: Buffer) => {
+			size += chunk.length;
+			if (size > MCP_BODY_BYTES) request.destroy();
+			else chunks.push(chunk);
+		});
+		request.on("end", () => {
+			let message: { id?: unknown; method?: unknown };
+			try {
+				message = JSON.parse(Buffer.concat(chunks).toString("utf8")) as typeof message;
+			} catch {
+				return refuse(400);
+			}
+			if (socket.destroyed) return refuse(502);
+			const id = JSON.stringify(message.id);
+			if (id !== undefined && waiting.has(id)) return refuse(400);
+			socket.write(`${JSON.stringify(message)}\n`);
+			if (id === undefined || typeof message.method !== "string") return refuse(202);
+			reply.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store" });
+			reply.write(": waiting\n\n");
+			waiting.set(id, reply);
+			const alive = setInterval(() => reply.write(": waiting\n\n"), MCP_KEEPALIVE_MS);
+			reply.once("close", () => {
+				clearInterval(alive);
+				if (waiting.get(id) === reply) waiting.delete(id);
+			});
+		});
+	});
+	server.requestTimeout = 0;
+	server.once("close", () => socket.destroy());
+	await new Promise<void>((resolveListen, reject) => {
+		server.once("error", reject);
+		server.listen(Number(url.port), url.hostname, () => resolveListen());
+	});
+	return server;
 }
 
 /** Runs inside the empty network/PID namespace. The only outbound transport
@@ -76,21 +152,24 @@ export async function runNativeIsolationChild(args: string[]): Promise<void> {
 	const address = server.address();
 	if (!address || typeof address === "string") throw new Error("Native namespace proxy unavailable");
 	const proxy = `http://127.0.0.1:${address.port}`;
-	// Claude Code's sign-in, when the run has it as a token, is descriptor 3 (CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR,
-	// slice C2): passed on as it is, never read here. Every other run passes 0-2 only.
-	const tokenDescriptor = process.env.CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR === "3";
+	const { QORPERA_MCP_CONFIG: mcpConfig, ...given } = process.env;
+	const mcp = mcpConfig ? await serveNativeMcp(mcpConfig) : undefined;
+	const direct = mcp ? "127.0.0.1" : "";
+	const secretDescriptor =
+		process.env.CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR === "3" ||
+		process.env.CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR === "3";
 	const child = spawn(command, commandArgs, {
-		stdio: tokenDescriptor ? ["inherit", "inherit", "inherit", 3] : "inherit",
+		stdio: secretDescriptor ? ["inherit", "inherit", "inherit", 3] : "inherit",
 		env: {
-			...process.env,
+			...given,
 			HTTPS_PROXY: proxy,
 			HTTP_PROXY: proxy,
 			https_proxy: proxy,
 			http_proxy: proxy,
 			ALL_PROXY: proxy,
 			all_proxy: proxy,
-			NO_PROXY: "",
-			no_proxy: "",
+			NO_PROXY: direct,
+			no_proxy: direct,
 		},
 	});
 	const stop = (): void => {
@@ -107,6 +186,8 @@ export async function runNativeIsolationChild(args: string[]): Promise<void> {
 	} finally {
 		process.removeListener("SIGTERM", stop);
 		process.removeListener("SIGINT", stop);
+		mcp?.closeAllConnections();
+		mcp?.close();
 		for (const socket of sockets) socket.destroy();
 		await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
 	}

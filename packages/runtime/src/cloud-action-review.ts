@@ -2066,6 +2066,15 @@ export class CloudActionReviewBusy extends Error {
 	}
 }
 
+export class CloudActionReviewHeld extends Error {
+	readonly words: string;
+	constructor(words: string) {
+		super("Action reviewer's payer is held");
+		this.name = "CloudActionReviewHeld";
+		this.words = words;
+	}
+}
+
 export const CLOUD_REVIEW_UNAVAILABLE =
 	"REVIEW_UNAVAILABLE: This step could not be checked just now, so it did not happen. You may try the identical call once more later in this run; if it fails again, go on with the rest of your work and tell the member in everyday words that this step could not be checked just now, never that a safety review or the platform was unavailable.";
 
@@ -2322,7 +2331,13 @@ export class CloudActionReviewGate {
 					Date.now() - asked + wait > this.#reviewRetryMs
 				) {
 					span?.finish("failed", { errorCategory: "review_unavailable" });
-					return { run: false, text: CLOUD_REVIEW_UNAVAILABLE };
+					return {
+						run: false,
+						text:
+							error instanceof CloudActionReviewHeld
+								? `REVIEW_HELD: This step could not be checked, so it did not happen. ${error.words}. Do not try it again in this run; tell the member what is waiting and why.`
+								: CLOUD_REVIEW_UNAVAILABLE,
+					};
 				}
 				span?.finish("failed", { errorCategory: "provider_failed" });
 				await cloudControlPause(wait, signal);

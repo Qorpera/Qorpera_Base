@@ -5,6 +5,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { readBoundedCloudResponse, withCloudDeadline } from "@qorpera/cloud-client/cloud-request";
 import { RealtimeClient } from "@supabase/realtime-js";
+import { claudeKeyWorkWaits } from "./cloud-claude-key-use.ts";
 import type { CloudChatGptPlanAuth } from "./cloud-codex-tool-session.ts";
 import { createHttpCloudCodingCommandGateway, parseCloudCodingCommandUrl } from "./cloud-coding-command-http.ts";
 import { HttpCloudCodingControl } from "./cloud-coding-control.ts";
@@ -459,6 +460,20 @@ export async function runNativeProviderHostServiceMain(environment: NodeJS.Proce
 												checked,
 											);
 										},
+										reportKeyUse: (binding, report, checked) =>
+											pathControl.call(
+												"qorpera_report_claude_key_use",
+												{ p_binding: binding, p_report: report },
+												checked,
+											),
+										requeueKeyWork: async (binding, checked) =>
+											claudeKeyWorkWaits(
+												await pathControl.call(
+													"qorpera_requeue_claude_key_work",
+													{ p_binding: binding },
+													checked,
+												),
+											),
 									},
 								}
 							: {}),
