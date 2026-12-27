@@ -164,7 +164,7 @@ function sentence(
 		case "routine-needs-model-account":
 			return subject.refused
 				? t(
-						"{title} is paused because ChatGPT refused its last runs. Your ChatGPT subscription may have ended. Check the login in Settings → AI subscriptions, then turn it on again.",
+						"{title} is paused because ChatGPT refused its last runs. Your ChatGPT subscription may have ended. Check the login in Settings → AI subscriptions, then turn it on again. If you have another login, you can choose it in the agent's Routines instead.",
 						{ title: subject.title },
 					)
 				: undefined;

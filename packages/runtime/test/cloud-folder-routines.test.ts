@@ -599,6 +599,7 @@ it("tells the model what a conflict, a refusal, a waiting change and a routine t
 			.content,
 	);
 	expect(refusedRuns.next).toContain("ChatGPT refused its last runs");
+	expect(refusedRuns.next).toContain("A member with another login can also choose that one for it in your Routines.");
 	// A read-back that fails never fails the saved change.
 	const x = await fixture({ folders: [ROUTINES] });
 	vi.spyOn(x.folder, "agentRoutines").mockRejectedValueOnce(new Error("index unavailable"));

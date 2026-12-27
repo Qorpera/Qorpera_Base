@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- For a routine paused as `provider_refused`, `manage_routine` also tells the agent that a member with another login can choose that one for it in its Routines (`cloud-folder-routines.ts`).
 - A routine whose runs the model provider refuses three times in a row, over at least a day, pauses as `provider_refused` and tells the member who pays (`cloud-folder-routines.ts`, `cloud-routine-tools.ts`, migration `20260930987000_routine_pauses_on_refused_runs.sql`, SQL test `1457`). A scheduled agent with such a routine is switched off with it. Usage limits, rate limits and outages do not count.
 - Codex 0.177.3's error names are pinned (`cloud-native-failure.ts`, `cloud-codex-tool-session.ts`): a turn ended by one of eleven newer names, such as `modelNotFound`, was logged as `codexError=unknown`, so nobody could tell why every turn failed from 19 December 2026. `rateLimitExceeded` now counts as a rate limit that passes, on a ChatGPT plan too, where a bare HTTP 429 still reads as the plan's usage limit. Its run ends as `transport_unavailable`, like a 429's. The other new names stay `provider_failed`.
 - GitHub connections subscribe to deployment statuses. Website previews distinguish the working revision from successful production deployments reported for the connected address. Website agents name tasks and alternatives in the member’s language.

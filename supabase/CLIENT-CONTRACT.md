@@ -1182,9 +1182,10 @@ Built switched off with plan logins. Show none of it while plan logins are switc
   `since` is then when the routine was made. `canPay` is whether the login can pay now; `waitsFor` says why not:
   `login` (the routine waits as `needs_model_account` until someone picks one), `usage_limit` (the routine keeps the
   login, and its runs stop until the limit resets) or `sign_in` (its member must sign in to it again in Settings);
-  null when `canPay`. Show "Paid by <member or the company> since <since>", with that reason, and when `canPay`
-  is false a "Choose a login" control: set picks one of the caller's own
-  logins (the caller becomes the routine's saver; any member who may write the routine's file) or, for an owner or
+  null when `canPay`. Show "Paid by <member or the company> since <since>", with that reason, and a "Choose a login"
+  control when `canPay` is false, or when the routine paused as `provider_refused`, whose login may still read as able
+  to pay: there a resume first offers the caller's other logins that can pay, the refused one last. Set picks one of
+  the caller's own logins (the caller becomes the routine's saver; any member who may write the routine's file) or, for an owner or
   admin, a company account (the saver stays), and answers the same shape. Set never consents a login: bind it for
   work while away first (the editor's consent-and-bind step), else it answers 22023.
   A routine that waited, or that paused because its runs were refused (`provider_refused`), runs again. Refusals: 42501 "Routine is unavailable" (not a member who may write the

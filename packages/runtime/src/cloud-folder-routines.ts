@@ -293,7 +293,7 @@ function waiting(routine: CloudCompanyFolderRoutine): string | null {
 	if (routine.pauseReason === "authorization_failed")
 		return "It is paused because its model account stopped working: tell the member, and resume it once the account works again.";
 	if (routine.pauseReason === "provider_refused")
-		return "It is paused because ChatGPT refused its last runs, so the subscription behind its login may have ended: tell the member, and resume it once the login works again.";
+		return "It is paused because ChatGPT refused its last runs, so the subscription behind its login may have ended: tell the member, and resume it once the login works again. A member with another login can also choose that one for it in your Routines.";
 	if (routine.pauseReason === "member") return "A member stopped it: resume it only if they want it back.";
 	if (routine.pauseReason === "agent_archived")
 		return "It was paused when its agent was archived: once the agent is active again, resume it if it should still run.";

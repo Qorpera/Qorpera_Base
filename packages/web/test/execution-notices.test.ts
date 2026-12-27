@@ -308,6 +308,9 @@ describe("company notices", () => {
 		const refused = setup([routine(true, 78)]);
 		await settle();
 		expect(refused.view.el.textContent).toContain("Morning brief is paused because ChatGPT refused its last runs.");
+		expect(refused.view.el.textContent).toContain(
+			"If you have another login, you can choose it in the agent's Routines instead.",
+		);
 	});
 
 	it("silences operational run_no_progress and machine-capacity notices", async () => {
