@@ -52,6 +52,7 @@ chmod 0400 $P/tls/ca.key
 [[ -n $BUNDLE_ONLY ]] && { say "BUNDLED"; exit 0; }
 install -d -o 65534 -g 65534 -m 0700 $B
 
+CODEX=$(bash "$HERE/codex-pin.sh") || exit 1
 say "PROOF $LABEL $* start"
 systemd-run --quiet --pipe --wait --collect --uid=65534 --gid=65534 --working-directory=$P \
 	-p NoNewPrivileges=yes -p PrivateDevices=yes -p "DeviceAllow=/dev/fuse rw" -p BindPaths=/dev/fuse \
@@ -59,7 +60,7 @@ systemd-run --quiet --pipe --wait --collect --uid=65534 --gid=65534 --working-di
 	-p ProtectSystem=strict -p ProtectHome=yes -p ProtectProc=invisible -p ProcSubset=all -p ProtectKernelTunables=no \
 	-p ProtectKernelModules=yes -p ProtectControlGroups=yes -p RestrictSUIDSGID=yes -p LockPersonality=yes -p PrivateTmp=yes \
 	-p "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK" -p TasksMax=1024 -p ReadWritePaths=$B \
-	-p UMask=0077 ${LONG_WAIT_MS:+--setenv=LONG_WAIT_MS=$LONG_WAIT_MS} "$(command -v node)" $P/runtime/src/conversation-proof.bundle.mjs "$LABEL" "$@" </dev/null 2>&1
+	-p UMask=0077 --setenv=PROOF_CODEX="$CODEX" ${LONG_WAIT_MS:+--setenv=LONG_WAIT_MS=$LONG_WAIT_MS} "$(command -v node)" $P/runtime/src/conversation-proof.bundle.mjs "$LABEL" "$@" </dev/null 2>&1
 say "PROOF $LABEL end rc=$?"
 [[ -z $(pgrep -u 65534) ]] && echo "no process of the proof's account left"
 exit 0

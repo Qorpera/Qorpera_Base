@@ -28,7 +28,8 @@ build)
 		"--banner:js=import { createRequire as __clu_require } from \"node:module\"; const require = __clu_require(import.meta.url);" \
 		--outfile=$W/clu/client.mjs || { echo "BUNDLE FAILED"; exit 1; }
 	pinned_claude $W/clu/claude || exit 1
-	cp /opt/qorpera-codex-fence/codex $W/clu/codex
+	CODEX=$(bash "$HERE/codex-pin.sh") || exit 1
+	cp "$CODEX" $W/clu/codex
 	say "Claude Code = the pin $CLAUDE_SHA256; Codex $(sha256sum $W/clu/codex | cut -c1-16) (the test VM's pinned fence Codex)"
 	T=$W/clu/tls
 	openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 -subj "/CN=clu vault proof CA" \

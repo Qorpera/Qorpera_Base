@@ -2,7 +2,7 @@ import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, statSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { PassThrough, type Writable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { CloudActionReviewChannel } from "../../../packages/runtime/src/cloud-action-review.ts";
@@ -459,10 +459,11 @@ function homeChannel(home: string, commands: string[] = []): CloudClaudeHomeChan
 				};
 			},
 		};
+	const codex = process.env.PROOF_CODEX ?? "/opt/qorpera-codex-fence/codex";
 	const program = (kind: string) =>
 		kind === "sftp"
 			? ["/usr/lib/openssh/sftp-server"]
-			: ["/opt/qorpera-codex-fence/codex", "exec-server", "--listen", "stdio"];
+			: [codex, "exec-server", "--listen", "stdio"];
 	return {
 		open: async ({ kind = "exec" }) => {
 			const child = spawn(
@@ -471,7 +472,7 @@ function homeChannel(home: string, commands: string[] = []): CloudClaudeHomeChan
 					...["--unshare-user", "--unshare-pid", "--unshare-net", "--die-with-parent", "--clearenv"],
 					...["--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib"],
 					...["--symlink", "usr/lib64", "/lib64", "--ro-bind", "/etc", "/etc", "--proc", "/proc", "--dev", "/dev"],
-					...["--ro-bind", "/opt/qorpera-codex-fence", "/opt/qorpera-codex-fence"],
+					...["--ro-bind", dirname(codex), dirname(codex)],
 					...["--bind", `${home}/company`, "/company", "--bind", `${home}/tmp`, "/tmp"],
 					...["--bind", `${home}/agent`, "/var/lib/qorpera-agent"],
 					...["--tmpfs", "/usr/local/bin", "--ro-bind", `${P}/rg`, "/usr/local/bin/rg"],

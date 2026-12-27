@@ -22,11 +22,10 @@ echo "home: $(X sh -c 'echo $(hostname) $(uname -r) $(. /etc/os-release; echo $P
 # The home's lines of build-machine-image.sh (the agent account, its sudo rule, its Codex home, the pinned Codex)
 X sh -c 'getent group qorpera-agent >/dev/null || groupadd --gid 2000 qorpera-agent; id qorpera-agent >/dev/null 2>&1 || useradd --uid 2000 --gid 2000 --home-dir /var/lib/qorpera-agent --create-home --shell /bin/bash qorpera-agent; install -d -o qorpera-agent -g qorpera-agent -m 0700 /var/lib/qorpera-agent/.codex; install -d -o qorpera-agent -g qorpera-agent -m 0755 /company; install -d -m 0755 /opt/qorpera-machine'
 L file push "$HERE/../../machine/qorpera-agent.sudoers" $H/etc/sudoers.d/qorpera-agent --uid 0 --gid 0 --mode 0440
-CODEX=${QORPERA_CODEX_FENCE_BINARY:-/opt/qorpera-codex-fence/codex}
 PIN=$(node -p "require(process.argv[1]).artifact.sha256" "$HERE/../../first-node/native-codex/linux-x64-artifact.json")
 [[ "$PIN" =~ ^[0-9a-f]{64}$ ]]
 if [[ "$(X sh -c 'sha256sum /opt/qorpera-machine/codex 2>/dev/null | cut -d" " -f1')" != "$PIN" ]]; then
-	echo "$PIN  $CODEX" | sha256sum -c -
+	CODEX=$(bash "$HERE/codex-pin.sh")
 	lxc file push - "$H/opt/qorpera-machine/codex" --uid 0 --gid 0 --mode 0555 <"$CODEX"
 fi
 X sh -c "echo '$PIN  /opt/qorpera-machine/codex' | sha256sum -c -"
