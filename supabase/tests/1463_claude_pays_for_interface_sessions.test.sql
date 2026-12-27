@@ -533,7 +533,8 @@ $$;
 create function pg_temp.cis_resets() returns void language plpgsql as $$
 begin
 	set local session_replication_role = replica;
-	update public.qorpera_provider_connection_usage_signals set resets_at = clock_timestamp() - interval '1 second'
+	-- WHY: a limit holds while its reset is after statement_timestamp(), which stands still in a do block; the clock runs on.
+	update public.qorpera_provider_connection_usage_signals set resets_at = statement_timestamp() - interval '1 second'
 	where signal_kind = 'usage_limit';
 	set local session_replication_role = origin;
 end $$;
@@ -592,7 +593,7 @@ declare v_dana constant uuid := pg_temp.cis_dana(); v_owner uuid := pg_temp.clp_
 begin
 	v_session := pg_temp.cis_start(v_dana, 'Hero');
 	perform pg_temp.base_assert(pg_temp.cis_paid(pg_temp.cis_binding(v_session)), '10: a member with only Claude starts on Claude');
-	perform pg_temp.base_assert((pg_temp.cwf_run(pg_temp.cis_turn(v_session))).model_id = 'claude-opus-5-5', '10: with its standard model');
+	perform pg_temp.base_assert((pg_temp.cwf_run(pg_temp.cis_turn(v_session))).model_id = 'claude-opus-5-6', '10: with its standard model');
 	v := pg_temp.cis_member(v_dana, format('select public.qorpera_spawn_cross_surface_session(%L, ''shop'', ''Go on'')', pg_temp.cis('portal')));
 	perform pg_temp.base_assert(pg_temp.cis_paid(pg_temp.cis_binding((v ->> 'id')::uuid)), '10: hands off on Claude: ' || v::text);
 	v := pg_temp.cis_member(v_dana, format('select public.qorpera_start_surface_session(%L, ''Two ways'', ''Two ways'',
@@ -633,7 +634,7 @@ begin
 	perform pg_temp.base_assert(v_text = 'QRC04 QRC04 QRC04', '10: Claude that needs a new sign-in is not swapped for ChatGPT: ' || v_text);
 	insert into public.qorpera_member_default_models(user_id, coding_model, coding_effort) values (v_owner, 'gpt-6.2-sol', 'high');
 	perform pg_temp.base_assert(pg_temp.cis_start_error(v_owner) = 'ok', '10: unless ChatGPT is chosen');
-	update public.qorpera_member_default_models set coding_model = 'claude-opus-5-5' where user_id = v_owner;
+	update public.qorpera_member_default_models set coding_model = 'claude-opus-5-6' where user_id = v_owner;
 	perform pg_temp.cis_member(v_owner, format('select to_jsonb(public.qorpera_sign_out_claude_login(%L))', pg_temp.cwf_two()));
 	perform pg_temp.cis_member(v_owner, format('select to_jsonb(public.qorpera_sign_out_claude_login(%L))', v_login));
 	perform pg_temp.base_assert(pg_temp.cis_start_error(v_owner) = 'QRC04', '10: a chosen Claude without a login is refused');
@@ -666,7 +667,7 @@ begin
 
 	v_paid := pg_temp.cis_post(v_dana, pg_temp.cwf_alice(), 'Look at the shop');
 	v_gpt := pg_temp.cis_post(v_owner, pg_temp.cwf_carol(), 'Look at it too');
-	perform pg_temp.clp_pick(pg_temp.clp_bob(), 'claude-opus-5-5');
+	perform pg_temp.clp_pick(pg_temp.clp_bob(), 'claude-opus-5-6');
 	v_mine := pg_temp.cis_post(v_owner, pg_temp.clp_bob(), 'And here');
 	perform pg_temp.base_assert((pg_temp.cwf_run(v_gpt)).model_provider = 'openai' and (pg_temp.cwf_run(v_mine)).model_provider = 'anthropic',
 		'11: runs of both kinds');
@@ -1116,7 +1117,7 @@ begin
 	perform pg_temp.cwf_end(v_talk);
 	perform pg_temp.cis_member(v_dana, format('select to_jsonb(public.qorpera_sign_out_claude_login(%L))', pg_temp.cis('login')));
 	perform pg_temp.cis_sign_in(v_dana, 'other@example.test');
-	perform pg_temp.cis_default(v_dana, 'claude-opus-5-5');
+	perform pg_temp.cis_default(v_dana, 'claude-opus-5-6');
 	v_talk := pg_temp.cis_post(v_dana, pg_temp.cwf_alice(), 'More tasks');
 	foreach v_name in array array['qorpera_native_mission_add_tasks', 'qorpera_native_surface_start_session',
 		'qorpera_native_spawn_cross_surface_session'] loop
@@ -1129,7 +1130,7 @@ begin
 				else jsonb_build_object('p_source_surface_id', pg_temp.cis('shop'), 'p_target_surface_slug', 'portal', 'p_prompt', 'Go on') end);
 			select surface_session_id into strict v_session from public.qorpera_swarm_tasks where mission_id = v_mission;
 			perform pg_temp.base_assert((select claude_binding_id = (pg_temp.cwf_run(v_talk)).sponsor_binding_id and claude_binding_id <> v_before
-				and claude_model = 'claude-opus-5-5' and claude_effort is not distinct from (pg_temp.cwf_run(v_talk)).claude_effort
+				and claude_model = 'claude-opus-5-6' and claude_effort is not distinct from (pg_temp.cwf_run(v_talk)).claude_effort
 				from public.qorpera_missions where id = v_mission) and pg_temp.cis_binding(v_session) = (pg_temp.cwf_run(v_talk)).sponsor_binding_id
 				and pg_temp.cis_read(v_dana, v_session) ->> 'state' = 'ok', '24: a mission goes on with the login that adds to it: ' || v_name);
 			raise exception 'cis-undo';
@@ -1173,7 +1174,7 @@ begin
 			and pg_temp.cis_service(format('select public.qorpera_surface_trigger_automation(%L)', v_theirs)) ->> 'status' = 'started',
 			'25: nor is another started by hand: ' || v_text);
 		begin
-			update public.qorpera_member_default_models set coding_model = 'claude-opus-5-5' where user_id = v_owner;
+			update public.qorpera_member_default_models set coding_model = 'claude-opus-5-6' where user_id = v_owner;
 			perform pg_temp.cis_member(v_dana, format('select public.qorpera_offer_surface_automation(%L, %L)', v_mine, v_owner));
 			perform pg_temp.cis_member(v_owner, format('select public.qorpera_answer_surface_automation_offer(%L, true)',
 				(select id from public.qorpera_surface_automation_offers where automation_id = v_mine and status = 'open')));
@@ -1338,7 +1339,7 @@ begin
 		end;
 		v_press := format('select public.qorpera_ensure_surface_reconciliation(%L, %L::uuid[], array[''src/a.ts''], true)', pg_temp.cis('shop'), v_mine);
 		begin
-			update public.qorpera_member_default_models set coding_model = 'claude-opus-5-5' where user_id = v_owner;
+			update public.qorpera_member_default_models set coding_model = 'claude-opus-5-6' where user_id = v_owner;
 			begin
 				perform pg_temp.cis_refuse(pg_temp.cwf_one());
 				v_text := pg_temp.cis_member_error(v_owner, v_press);
@@ -1349,7 +1350,7 @@ begin
 			exception when raise_exception then if sqlerrm <> 'cis-undo' then raise; end if;
 			end;
 			begin
-				perform pg_temp.clp_pick(pg_temp.clp_bob(), 'claude-opus-5-5');
+				perform pg_temp.clp_pick(pg_temp.clp_bob(), 'claude-opus-5-6');
 				v_talk := pg_temp.cis_post(v_owner, pg_temp.clp_bob(), 'Until the limit');
 				perform pg_temp.cis_limit(v_talk);
 				perform pg_temp.base_assert((pg_temp.cis_look(v_owner, v_mine, true)).id = v_held.id, '31: nor is one that waits swapped for another');

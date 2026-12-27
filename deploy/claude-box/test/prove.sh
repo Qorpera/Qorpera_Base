@@ -20,21 +20,17 @@ B=/var/lib/c2-proof
 export C2_HOME=qorpera-machine-c2e000000000400080000000000000d2
 PLACEMENT=c2e00000-0000-4000-8000-0000000000d2
 X() { lxc exec $C2_HOME -- "$@" </dev/null; }
+. "$HERE/pin.sh"
 say() { echo "$(date -u +%H:%M:%S) $*"; }
 
 # Claude Code from npm (unmodified) and sshfs from its .deb (unpacked, not installed), into the lane folder.
 install -d -m 0755 $L $L/pkg $L/cc
-if [[ ! -x $L/cc/2.1.325/claude ]]; then
-	rm -rf $L/pkg/cc; mkdir -p $L/pkg/cc
-	(cd $L/pkg/cc && npm pack --silent "@anthropic-ai/claude-code-linux-x64@2.1.325" >/dev/null && tar xzf ./*.tgz)
-	install -d -m 0755 $L/cc/2.1.325; install -m 0555 $L/pkg/cc/package/claude $L/cc/2.1.325/claude
-fi
 if [[ ! -x $L/sshfs/usr/bin/sshfs ]]; then
 	(cd $L/pkg && rm -f sshfs_*.deb && apt-get download sshfs >/dev/null 2>&1 && dpkg -x sshfs_*.deb $L/sshfs)
 fi
 # The driver's parts, root-owned and not writable by anyone else (rootOwnedFile).
 install -d -m 0755 $P $P/src $P/test $P/scen $P/tls
-[[ $(sha256sum $P/claude 2>/dev/null | cut -c1-16) == 0dc4f4a9a165fc60 ]] || install -m 0555 $L/cc/2.1.325/claude $P/claude
+pinned_claude $P/claude || exit 1
 install -m 0555 $L/sshfs/usr/bin/sshfs $P/sshfs
 for f in cloud-claude-box cloud-claude-home-shell cloud-native-egress cloud-native-isolation cloud-native-isolation-child; do
 	install -m 0444 "$REPO/packages/runtime/src/$f.ts" "$P/src/$f.ts"

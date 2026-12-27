@@ -7,18 +7,13 @@ REPO=$(cd "$HERE/../../.." && pwd)
 P=/opt/qorpera-ccap-proof
 B=/var/lib/ccap-proof
 L=/var/tmp/ccap-proof-parts
-PIN=0dc4f4a9a165fc60
+. "$HERE/pin.sh"
 say() { echo "$(date -u +%H:%M:%S) $*"; }
 trap 'rm -rf $P $B $L; ls -d $P $B $L 2>&1 | sed "s/^/left: /"' EXIT
 cd "$REPO" || exit 2
 rm -rf $P $B $L
 install -d -m 0755 $L $P $P/src $P/test $P/tls
-if [[ $(sha256sum /home/tester/lanes/agent-box-C2/cc/2.1.325/claude 2>/dev/null | cut -c1-16) == "$PIN" ]]; then
-	cp /home/tester/lanes/agent-box-C2/cc/2.1.325/claude $L/claude
-else
-	(cd $L && npm pack --silent "@anthropic-ai/claude-code-linux-x64@2.1.325" >/dev/null && tar xzf ./*.tgz && mv package/claude claude && rm -rf package ./*.tgz)
-fi
-[[ $(sha256sum $L/claude | cut -c1-16) == "$PIN" ]] || { echo "Claude Code is not the pin"; exit 1; }
+pinned_claude $L/claude || exit 1
 (cd $L && apt-get download sshfs >/dev/null 2>&1 && dpkg -x sshfs_*.deb sshfs) || { echo "no sshfs"; exit 1; }
 [[ -x /usr/lib/openssh/sftp-server ]] || { echo "no sftp-server"; exit 1; }
 install -m 0555 $L/claude $P/claude

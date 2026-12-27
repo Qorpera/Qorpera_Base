@@ -10,7 +10,7 @@ import { authorizeHomeSession } from "../../coding-worker/home-session-authority
 import { MachineCommandRouter } from "../../coding-worker/machine-command-routing.ts";
 import { LxdCompanyMachineHost } from "../../../packages/runner-orchestrator/src/company-machine-host.ts";
 import { LxdUnixClient } from "../../../packages/runner-orchestrator/src/lxd-client.ts";
-import { CLAUDE_BOX_CONFIGURATION } from "../../../packages/runtime/src/cloud-claude-box.ts";
+import { CLAUDE_BOX_CONFIGURATION, CLAUDE_CODE_PIN } from "../../../packages/runtime/src/cloud-claude-box.ts";
 import {
 	CloudClaudeLoginRenewer,
 	checkClaudeLogin,
@@ -25,7 +25,7 @@ import { CLAUDE_LOGIN_FILES_SCHEMA } from "../../../packages/runtime/src/cloud-m
 import { CLAUDE_LOGIN_FIELD } from "../../../packages/runtime/src/cloud-model-login-vault-sign-in.ts";
 import { CloudNativeCompanyRuntime } from "../../../packages/runtime/src/cloud-native-company-runtime.ts";
 import { CloudPictureFailure } from "../../../packages/runtime/src/cloud-picture-channel.ts";
-import { nativeRuntimeFailureMetadata } from "../../../packages/runtime/src/cloud-native-failure.ts";
+import { nativeRuntimeFailureCode, nativeRuntimeFailureMetadata } from "../../../packages/runtime/src/cloud-native-failure.ts";
 import { NativeHostDispatch } from "../../../packages/runtime/src/cloud-native-host-dispatch.ts";
 import { nativeRunRootPrefix } from "../../../packages/runtime/src/cloud-native-provider-host.ts";
 import { SupabaseNativeProviderControlPlane } from "../../../packages/runtime/src/cloud-native-provider-service.ts";
@@ -254,6 +254,7 @@ interface RunResult {
 	readonly providerSessionId?: string;
 	readonly error?: string;
 	readonly stage?: string;
+	readonly code?: string;
 	readonly leftInRoot?: string[];
 	readonly root?: string;
 	readonly leftInSlot?: string[];
@@ -839,6 +840,19 @@ select pg_temp.base_claims('service_role') \\g /dev/null
 			const bytes = found?.sha ? objects.get(found.sha) : undefined;
 			return found ? `${bytes?.toString("utf8") ?? ""}\n${JSON.stringify(found.parse)}` : null;
 		};
+		const viewCommitted = (runId: string, file: string) => {
+			const commit = randomUUID();
+			const path = `QorperaOS/agents/alice/todos/onboarding/${file}`;
+			session(`set local session_replication_role = replica;
+				insert into public.qorpera_folder_commits(id, environment_id, operation_key, actor_kind, actor_id, session_kind, run_id,
+					view_id, view_kind, units)
+				values ('${commit}', '${ENVIRONMENT}', 'c4c-boundary-${commit}', 'staff_agent', '${ALICE}', 'in_house',
+					'${runId}', extensions.gen_random_uuid(), 'test_machine', '[]'::jsonb);
+				insert into public.qorpera_folder_path_versions(version, environment_id, path, key_sha256, op, kind, commit_id, unit_no)
+				values (extensions.gen_random_uuid(), '${ENVIRONMENT}', '${path}',
+					extensions.digest(public.qorpera_folder_key('${path}'), 'sha256'), 'write', 'file', '${commit}', 1);
+				set local session_replication_role = origin;`);
+		};
 		let runCount = 0;
 		const slotRuns: { label: string; root?: string; left?: string[] }[] = [];
 		const slotUnit = spawnSync(
@@ -974,16 +988,7 @@ select pg_temp.base_claims('service_role') \\g /dev/null
 				await sleep(150);
 			}
 			await sleep(1000);
-			session(`set local session_replication_role = replica;
-				insert into public.qorpera_folder_commits(id, environment_id, operation_key, actor_kind, actor_id, session_kind, run_id,
-					view_id, view_kind, units)
-				values ('c4c00000-0000-4000-8000-0000000000f1', '${ENVIRONMENT}', 'c4c-last-boundary', 'staff_agent', '${ALICE}', 'in_house',
-					'${b1.runId}', extensions.gen_random_uuid(), 'test_machine', '[]'::jsonb);
-				insert into public.qorpera_folder_path_versions(version, environment_id, path, key_sha256, op, kind, commit_id, unit_no)
-				values (extensions.gen_random_uuid(), '${ENVIRONMENT}', 'QorperaOS/agents/alice/todos/onboarding/pdf/onboarding.md',
-					extensions.digest(public.qorpera_folder_key('QorperaOS/agents/alice/todos/onboarding/pdf/onboarding.md'), 'sha256'),
-					'write', 'file', 'c4c00000-0000-4000-8000-0000000000f1', 1);
-				set local session_replication_role = origin;`);
+			viewCommitted(b1.runId as string, "pdf/onboarding.md");
 			return Date.now();
 		})();
 		const r1 = await runWorker(b1, work);
@@ -992,7 +997,7 @@ select pg_temp.base_claims('service_role') \\g /dev/null
 		const boundaryAt = await lastBoundary;
 		if (r1.ok && r1.providerSessionId) complete(b1, r1.providerSessionId);
 		const results1 = resultsText("pdf");
-		check("run-1", r1.ok && /^claude-code\/2\.1\.325\/[^/]+\/[^/]+$/.test(r1.providerSessionId ?? ""), `the run: ${r1.providerSessionId ?? r1.error}`);
+		check("run-1", r1.ok && (r1.providerSessionId ?? "").split("/").slice(0, 2).join("/") === `claude-code/${CLAUDE_CODE_PIN.version}`, `the run: ${r1.providerSessionId ?? r1.error}`);
 		check("results-1", results1?.includes("outcome: succeeded") === true && results1.includes("I made onboarding.md"), `results.md: ${results1?.replaceAll("\n", " | ")}`);
 		check("files-1", (results("pdf")?.parse as { files?: unknown } | null)?.files !== undefined
 			&& JSON.stringify((results("pdf")?.parse as { files?: unknown }).files) === JSON.stringify(["QorperaOS/agents/alice/todos/onboarding/pdf/onboarding.md"]),
@@ -1067,16 +1072,17 @@ select pg_temp.base_claims('service_role') \\g /dev/null
 
 		// 4c. The plan's limit and an ended sign-in, as Anthropic answers them (429 with its unified limit headers; 401), in
 		// Claude Code's own words on its own stream.
-		const failRun = async (key: string, workerId: string, fail: Record<string, unknown>, steps: unknown[]) => {
+		const failRun = async (key: string, workerId: string, fail: Record<string, unknown>, steps: unknown[], changed?: string) => {
 			drain();
 			dispatch(key, workerId, key);
 			drain();
 			const binding = leased(start(workerId));
 			const path = join(P, `scen-c4c-${key}.json`);
+			if (changed) viewCommitted(binding.runId as string, `${key}/${changed}`);
 			writeFileSync(path, JSON.stringify({ label: key, nonce: randomBytes(4).toString("hex"), steps, final: "never", expiresIn: 1, fail }), { mode: 0o444 });
 			const run = await runWorker(binding, path);
 			if (run.ok && run.providerSessionId) complete(binding, run.providerSessionId);
-			return { run, text: resultsText(key) ?? "" };
+			return { run, runId: binding.runId, text: resultsText(key) ?? "" };
 		};
 		const limited = await failRun("limit", "c4c00000-0000-4000-8000-0000000000b6", {
 			status: 429,
@@ -1100,7 +1106,23 @@ select pg_temp.base_claims('service_role') \\g /dev/null
 		check("signed-out-401", ended.run.ok && ended.text.includes("outcome: blocked")
 			&& ended.text.includes("Claude Code could not sign in as Member: their Claude sign-in has ended. Ask them to sign in again."),
 			`results.md: ${ended.text.replaceAll("\n", " | ").slice(0, 600)}`);
-		for (const label of [`run${runCount - 1}`, `run${runCount}`]) {
+		const refusedWorker = "c4c00000-0000-4000-8000-0000000000bd";
+		const turnedAway = await failRun("refusedmodel", refusedWorker, {
+			status: 403,
+			after: 1,
+			body: { type: "error", error: { type: "permission_error", message: "model: claude-opus-5-6" } },
+		}, [T("Write", "write", { file_path: `${out("refusedmodel")}/begun.md`, content: "begun\n" })], "begun.md");
+		session(`set local session_replication_role = replica; select pg_temp.c4_end_job('${turnedAway.runId}', 'failed');
+			set local session_replication_role = origin;
+			update public.qorpera_wake_occurrences set status = 'failed', finished_at = clock_timestamp()
+			where run_id = '${turnedAway.runId}' and status not in ('completed', 'failed', 'cancelled');`);
+		drain();
+		const refusedRow = worker(refusedWorker);
+		check("refused-model", !turnedAway.run.ok && turnedAway.run.code === "CLAUDE_MODEL_NOT_ALLOWED" && turnedAway.text.includes("outcome: blocked")
+			&& turnedAway.text.includes("The member's Claude organisation does not allow this model.") && JSON.stringify(refusedRow?.result).includes("begun.md") && turnedAway.text.includes("begun.md")
+			&& refusedRow?.state === "blocked" && refusedRow?.claude_fallback_sequence === null,
+			`the run ended ${turnedAway.run.code}; the worker ${refusedRow?.state}, its result ${JSON.stringify(refusedRow?.result)}; results.md: ${turnedAway.text.replaceAll("\n", " | ").slice(0, 600)}`);
+		for (const label of [`run${runCount - 2}`, `run${runCount - 1}`, `run${runCount}`]) {
 			const lines = readFileSync(join(B, `stub-${label}.jsonl`), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as { kind: string; status?: number });
 			say(`${label} stub: ${lines.filter((l) => l.kind === "failed").map((l) => l.status).join(",")} failed answers, ${lines.filter((l) => l.kind === "refresh").length} renewals`);
 		}
@@ -1635,7 +1657,7 @@ async function runProcess(): Promise<void> {
 		result = { ok: true, providerSessionId: executed.providerSessionId };
 	} catch (error) {
 		const metadata = nativeRuntimeFailureMetadata(error) as { stage?: string } | undefined;
-		result = { ok: false, error: String((error as Error)?.stack ?? error).slice(0, 3000), stage: metadata?.stage };
+		result = { ok: false, error: String((error as Error)?.stack ?? error).slice(0, 3000), stage: metadata?.stage, code: nativeRuntimeFailureCode(error) };
 	}
 	release();
 	await sleep(500);

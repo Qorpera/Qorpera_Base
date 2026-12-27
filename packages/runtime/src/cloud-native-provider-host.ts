@@ -155,7 +155,7 @@ function claudeSignInPage(link: string): boolean {
 		return false;
 	}
 }
-const CLAUDE_SIGN_IN_CODE = /^[\x21-\x7e]{8,512}$/;
+const CLAUDE_SIGN_IN_CODE = /^(?=[\x21-\x7e]{8,512}$)[^#]+#[^#]+$/;
 
 export interface NativeHarnessDriver {
 	beginLogin(

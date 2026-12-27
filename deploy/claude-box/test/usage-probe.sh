@@ -3,13 +3,9 @@ set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 L=/home/tester/lanes/agent-box-C2
 R=/var/lib/clu-probe-$$
-install -d -m 0755 $L $L/pkg $L/cc
-if [[ ! -x $L/cc/2.1.325/claude ]]; then
-	rm -rf $L/pkg/cc; mkdir -p $L/pkg/cc
-	(cd $L/pkg/cc && npm pack --silent "@anthropic-ai/claude-code-linux-x64@2.1.325" >/dev/null && tar xzf ./*.tgz)
-	install -d -m 0755 $L/cc/2.1.325; install -m 0555 $L/pkg/cc/package/claude $L/cc/2.1.325/claude
-fi
-[[ $(sha256sum $L/cc/2.1.325/claude | cut -c1-16) == 0dc4f4a9a165fc60 ]] || { echo "not the pinned build"; exit 1; }
+. "$HERE/pin.sh"
+C=$L/cc/$CLAUDE_VERSION/claude
+pinned_claude $C || exit 1
 install -d -m 0755 $R $R/tls
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 -subj "/CN=usage probe CA" \
 	-keyout $R/tls/ca.key -out $R/tls/ca.pem 2>/dev/null
@@ -28,7 +24,7 @@ if [[ " $* " == *" reader-"* ]]; then
 	chmod 0444 $R/reader.bundle.mjs
 	export USAGE_READER_BUNDLE=$R/reader.bundle.mjs USAGE_NODE=$(command -v node)
 fi
-python3 "$HERE/usage-probe.py" $R $L/cc/2.1.325/claude $R/tls/ca.pem $R/tls/server.pem $R/tls/server.key "$@"
+python3 "$HERE/usage-probe.py" $R $C $R/tls/ca.pem $R/tls/server.pem $R/tls/server.key "$@"
 RC=$?
 rm -rf $R
 exit $RC

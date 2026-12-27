@@ -21,7 +21,7 @@ begin
 	perform pg_temp.base_claims('service_role');
 	select * into v_run from public.qorpera_execution_runs where id = (v_binding ->> 'runId')::uuid;
 	v_context := public.qorpera_describe_company_run_context(v_binding);
-	perform pg_temp.base_assert(v_context -> 'claude' = '{"model": "claude-opus-5-5", "effort": "high"}'::jsonb
+	perform pg_temp.base_assert(v_context -> 'claude' = '{"model": "claude-opus-5-6", "effort": "high"}'::jsonb
 		and v_run.model_id = v_run.claude_model, '1: the run carries the pick it is paid for: ' || coalesce(v_context ->> 'claude', 'none'));
 	perform pg_temp.base_assert(not v_context ? 'gemini'
 		and not public.qorpera_describe_company_run_context(v_plain) ? 'claude', '1: a run ChatGPT pays for carries none');

@@ -59,11 +59,13 @@ import { CLOUD_RUNTIME_CLAUDE_EFFORTS } from "./cloud-runtime-policy.ts";
 
 export const CLAUDE_CODE_PIN = Object.freeze({
 	package: "@anthropic-ai/claude-code-linux-x64",
-	version: "2.1.325",
-	bytes: 365_842_960,
-	sha256: "0dc4f4a9a165fc60746d7ae8489712e5fc352f1e7ad4eb22e7141bd0812eb0cf",
+	version: "2.1.358",
+	bytes: 326_460_080,
+	sha256: "b4867406bbf4053e627d466a46dde08b509962e4f0cd240deefc08ed440617d5",
 });
-export const CLAUDE_CODE_MINIMUM_VERSION = "2.1.311";
+// WHY: each subagent at work holds a connection, and the relay and the box's entry carry 32 for a run.
+export const CLAUDE_BOX_SUBAGENTS = 20;
+export const CLAUDE_CODE_MINIMUM_VERSION = "2.1.354";
 
 export const CLAUDE_BOX_CONFIGURATION = Object.freeze({
 	binary: "/opt/qorpera-harnesses/native-claude/claude",
@@ -366,6 +368,9 @@ export function claudeBoxEnvironment(options: {
 		CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
 		DISABLE_TELEMETRY: "1",
 		DISABLE_ERROR_REPORTING: "1",
+		CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS: String(CLAUDE_BOX_SUBAGENTS),
+		CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK: "1",
+		CLAUDE_CODE_NO_MODEL_FALLBACK: "1",
 		...(options.mcp ? { ENABLE_TOOL_SEARCH: "false" } : {}),
 		...(options.tmpDir ? { CLAUDE_CODE_TMPDIR: options.tmpDir } : {}),
 		// WHY: Claude Code reads any file a message names after an @ into the model's context, even with no tools.

@@ -17,10 +17,9 @@ import { OfficialCliNativeHarnessDriver } from "../../../packages/runtime/src/cl
 
 const [mode, claude, ...rest] = process.argv.slice(2);
 
-/** A made-up code in Anthropic's shape (`<code>#<state>`), with the state of the link Claude Code printed. */
 function madeUpCode(link: string | undefined): string {
 	const state = link ? new URL(link).searchParams.get("state") : null;
-	return `c2i-made-up-${randomBytes(12).toString("hex")}${state ? `#${state}` : ""}`;
+	return `c2i-made-up-${randomBytes(12).toString("hex")}#${state ?? randomBytes(32).toString("base64url")}`;
 }
 
 /** The link without its long query values (a PKCE challenge and a state; neither is a secret, both are noise). */

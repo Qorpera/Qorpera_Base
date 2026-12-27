@@ -260,7 +260,21 @@ describe("company notices member read", () => {
 		f = setup();
 		const refused = routineNotice("routine_needs_model_account", 102);
 		f.fetch.mockResolvedValueOnce(Response.json([{ ...refused, subject: { ...refused.subject, refused: true } }]));
-		expect(await f.client.listNotifications()).toMatchObject([{ subject: { refused: true } }]);
+		const [plain] = await f.client.listNotifications();
+		expect(plain?.subject).toMatchObject({ refused: true });
+		expect(plain?.subject).not.toHaveProperty("refusal");
+		for (const [refusal, read] of [
+			["model_not_allowed", "model_not_allowed"],
+			["something_new", "something_new"],
+			[null, undefined],
+			["Not a name!", undefined],
+		] as const) {
+			f.fetch.mockResolvedValueOnce(
+				Response.json([{ ...refused, subject: { ...refused.subject, refused: true, refusal } }]),
+			);
+			const [notice] = await f.client.listNotifications();
+			expect((notice?.subject as { refusal?: string }).refusal).toBe(read);
+		}
 		for (const bad of [
 			{ ...routineNotice("routine_needs_model_account", 100), profile_id: id(99) },
 			{ ...routineNotice("routine_needs_model_account", 100), subject: null },

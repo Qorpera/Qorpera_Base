@@ -762,6 +762,13 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		title: "A member's own Anthropic API key can pay for Claude",
 		text: "A member can save their own Anthropic API key in Settings. Work on Claude it pays for is billed to them by Anthropic, up to the monthly limit they chose. A Claude worker or coding session uses such a key only for a member who chose Claude for coding. When the limit is reached, the credit is gone or the key no longer works, that work waits and the member is told: tell them what waits and why, and never ask for a key in chat; it is typed only in Settings.",
 	},
+	{
+		id: "claude-opus-5-6",
+		kind: "model",
+		date: "2026-12-27",
+		title: "Claude Opus 5.6 replaces Opus 5.5",
+		text: "Opus 5.6 takes the place of Opus 5.5 wherever a member picks Claude: conversations, coding, workers, Interface sessions, Scheduled Agents and routines. Choices of Opus 5.5 moved to it; Fable 5.2 is still there. Some Claude organisations do not allow Opus 5.6: it normally needs 30-day data retention, and on an Enterprise plan an admin must turn it on. When work stops for that, tell the member to ask the organisation's admin. Signing in again does not help, and Fable 5.2 needs the same retention.",
+	},
 ]);
 
 export const REFLECTION_DECISIONS = ["use", "later", "not", "reviewed"] as const;

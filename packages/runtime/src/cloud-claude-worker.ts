@@ -15,6 +15,7 @@ import {
 	CLAUDE_HELPER_SOURCE,
 	CLAUDE_KEY_GO_ON,
 	CLAUDE_KEY_SOURCE,
+	CLAUDE_MODEL_NOT_ALLOWED_WORDS,
 	CLAUDE_ORGANISATION_WORDS,
 	type ClaudeKeyEnd,
 	type ClaudeKeyFailure,
@@ -23,6 +24,8 @@ import {
 	type ClaudeKeyReporter,
 	claudeKeyEnd,
 	claudeKeyFailure,
+	claudeModelRefused,
+	claudeSaidInDelta,
 	claudeSaidLength,
 	withoutClaudeKeys,
 } from "./cloud-claude-key-use.ts";
@@ -234,6 +237,7 @@ export interface ClaudeWorkerResult {
 	readonly subtype: string;
 	readonly isError: boolean;
 	readonly text: string;
+	readonly declined?: true;
 	readonly turns: number | null;
 	readonly totalCostUsd?: number | null;
 	readonly durationMs?: number | null;
@@ -268,6 +272,12 @@ export function claudePlanLimitReset(info: unknown): string | undefined {
 	return at > Date.now() && at < Date.now() + LIMIT_RESET_MAX_MS ? new Date(at).toISOString() : undefined;
 }
 
+export type ClaudeWrongStart = "organisation" | "model" | "wrong";
+
+export function ofClaudeModel(model: string, chosen: string): boolean {
+	return model === chosen || model.startsWith(`${chosen}-`);
+}
+
 export class ClaudeWorkerStream {
 	readonly #now: () => number;
 	readonly #open = new Map<
@@ -298,12 +308,18 @@ export class ClaudeWorkerStream {
 	planLimit: { readonly resetsAt: string | null } | null = null;
 	errorStatus: number | null = null;
 	signedOut = false;
+	modelRefused = false;
+	otherModel = false;
+	readonly #model: string | undefined;
+	readonly #latest = new Map<string, string>();
+	readonly #grown = new Map<string, unknown>();
 	beforeInit = false;
 	usage: ClaudeLoginUsage | null = null;
 	resumed = false;
 	#notice = "";
 
-	constructor(now: () => number = () => performance.now(), use?: ClaudeKeyProcess) {
+	constructor(now: () => number = () => performance.now(), use?: ClaudeKeyProcess, model?: string) {
+		this.#model = model;
 		this.#now = now;
 		this.#use = use;
 	}
@@ -399,6 +415,10 @@ export class ClaudeWorkerStream {
 			};
 			return [];
 		}
+		if (event.type === "system") {
+			this.#grew(event);
+			return [];
+		}
 		if (event.type === "stream_event") {
 			if (this.#use && !event.parent_tool_use_id) this.#meter(this.#use, event.event);
 			return [];
@@ -413,6 +433,13 @@ export class ClaudeWorkerStream {
 		const message = (event.message ?? {}) as Record<string, unknown>;
 		const content = Array.isArray(message.content) ? (message.content as Record<string, unknown>[]) : [];
 		if (event.type === "assistant") {
+			if (this.#model !== undefined && !event.parent_tool_use_id && typeof message.model === "string")
+				this.otherModel ||= message.model !== "<synthetic>" && !ofClaudeModel(message.model, this.#model);
+			// WHY: such a message stands for a request that failed, and what Claude Code then tells of its size is its prompt.
+			if (message.model === "<synthetic>" && typeof event.parent_tool_use_id === "string") {
+				this.#latest.delete(event.parent_tool_use_id);
+				this.#grown.delete(event.parent_tool_use_id);
+			}
 			const parsedUsage = parseClaudeUsageObject(message.usage);
 			if (
 				this.#use &&
@@ -422,6 +449,10 @@ export class ClaudeWorkerStream {
 			) {
 				this.#use.began(message.id, String(message.model), message.usage);
 				this.#use.said(message.id, claudeSaidLength(content));
+				const parent = String(event.parent_tool_use_id);
+				this.#latest.set(parent, message.id);
+				this.#use.grewTo(message.id, this.#grown.get(parent));
+				this.#grown.delete(parent);
 				this.#use.succeeded();
 				void this.#use.report();
 			}
@@ -497,6 +528,7 @@ export class ClaudeWorkerStream {
 		if (event.type === "result" && this.result === null) {
 			this.#use?.settle(event, this.resumed);
 			this.keyFailure = this.#use && event.is_error === true ? claudeKeyFailure(event, this.#notice) : null;
+			this.modelRefused = !this.#use && event.is_error === true && claudeModelRefused(event);
 			const text = typeof event.result === "string" ? event.result : "";
 			const usage = parseClaudeUsageObject(event.usage);
 			const totalCostUsd =
@@ -526,6 +558,7 @@ export class ClaudeWorkerStream {
 				subtype: typeof event.subtype === "string" ? event.subtype : "",
 				isError: event.is_error === true || event.subtype !== "success",
 				text,
+				...(event.stop_reason === "refusal" ? { declined: true } : {}),
 				turns: typeof event.num_turns === "number" ? event.num_turns : null,
 				...(totalCostUsd !== undefined ? { totalCostUsd } : {}),
 				...(durationMs !== undefined ? { durationMs } : {}),
@@ -543,24 +576,40 @@ export class ClaudeWorkerStream {
 		return [];
 	}
 
+	#grew(event: Record<string, unknown>): void {
+		const parent = event.tool_use_id;
+		if (!this.#use || typeof parent !== "string") return;
+		const { total_tokens: tokens } = (event.usage ?? {}) as { total_tokens?: unknown };
+		// WHY: Claude Code tells of a call's progress just before the message that makes the call, so that is the message
+		// it speaks of; at the end of the subagent it is the last one.
+		if (event.subtype === "task_progress") this.#grown.set(parent, tokens);
+		if (event.subtype === "task_notification" && event.status === "completed") {
+			this.#use.grewTo(this.#latest.get(parent) ?? "", tokens);
+			void this.#use.report();
+		}
+	}
+
 	#meter(use: ClaudeKeyProcess, value: unknown): void {
 		const event = (value ?? {}) as Record<string, unknown>;
 		if (event.type === "message_start") {
 			const message = (event.message ?? {}) as Record<string, unknown>;
 			this.#response = String(message.id ?? "");
 			use.began(this.#response, String(message.model), message.usage);
-		} else if (event.type === "content_block_delta") {
-			const said = (event.delta ?? {}) as Record<string, unknown>;
-			for (const text of [said.text, said.thinking, said.partial_json])
-				if (typeof text === "string") use.said(this.#response, text.length);
-		} else if (event.type === "message_delta") use.ended(this.#response, event.usage);
+		} else if (event.type === "content_block_delta") use.said(this.#response, claudeSaidInDelta(event.delta));
+		else if (event.type === "message_delta") use.ended(this.#response, event.usage);
 		else if (event.type === "message_stop") void use.report();
 	}
 
-	startedAs(login: "plan" | "key", allowedMcpTools?: readonly string[]): "as-asked" | "organisation" | "wrong" {
+	startedAs(
+		login: "plan" | "key",
+		model: string | undefined,
+		allowedMcpTools?: readonly string[],
+	): "as-asked" | ClaudeWrongStart {
 		if (this.init?.credentialSource === CLAUDE_HELPER_SOURCE) return "organisation";
 		if (this.init?.credentialSource !== (login === "key" ? CLAUDE_KEY_SOURCE : "none")) return "wrong";
-		if (this.toolsAsAllowed(allowedMcpTools)) return "as-asked";
+		// WHY: Claude Code starts on another model when the account's organisation does not allow the one it was given.
+		if (this.toolsAsAllowed(allowedMcpTools))
+			return model === undefined || this.init.model === model ? "as-asked" : "model";
 		const known: readonly string[] = [...CLAUDE_BOX_TOOLS, ...(allowedMcpTools ?? [])];
 		const { tools, serversConnected } = this.init;
 		return serversConnected && tools.length < known.length && tools.every((tool) => known.includes(tool))
@@ -623,6 +672,7 @@ export const CLAUDE_WORKER_WORDS = Object.freeze({
 			? "Claude Code stopped before it finished, without a report. Part of the work may be done: look at the files before you try again."
 			: "Claude Code stopped before it finished, without a report, and before it did anything. Try again later.",
 	failed: (words: string) => `Claude Code could not finish the work. It said: "${words}".`,
+	declined: (words: string) => `Claude's safety rules stopped this work. Claude Code said: "${words}".`,
 });
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -751,7 +801,13 @@ export class ClaudeWorkerLoginRefresher {
 // ---------------------------------------------------------------------------------------------------------------------
 // The run
 
-export type ClaudeWorkerClaudeSide = "signed_out" | "not_open" | "limit" | "could_not_start" | "key";
+export type ClaudeWorkerClaudeSide =
+	| "signed_out"
+	| "not_open"
+	| "limit"
+	| "could_not_start"
+	| "key"
+	| "model_not_allowed";
 
 /** How a Claude Code worker's run ended, for its report. */
 export interface ClaudeWorkerOutcome {
@@ -887,7 +943,7 @@ export async function runClaudeWorker(options: ClaudeWorkerRunOptions): Promise<
 	let scratchRoot: string | undefined;
 	let refresher: ClaudeWorkerLoginRefresher | undefined;
 	let box: ClaudeCodeBox | undefined;
-	const stream = new ClaudeWorkerStream(undefined, use);
+	const stream = new ClaudeWorkerStream(undefined, use, options.brief.claude?.model);
 	let outcome: ClaudeWorkerOutcome;
 	try {
 		outcome = await (async (): Promise<ClaudeWorkerOutcome> => {
@@ -953,7 +1009,7 @@ export async function runClaudeWorker(options: ClaudeWorkerRunOptions): Promise<
 						).catch(() => undefined);
 					}
 				})();
-				let toolsWrong: "wrong" | "organisation" | null = null;
+				let toolsWrong: ClaudeWrongStart | null = null;
 				let overflowed = false;
 				let completed = false;
 				const turnSpan: CloudRuntimeObservationSpan | undefined = options.observability?.start("model_turn");
@@ -972,12 +1028,16 @@ export async function runClaudeWorker(options: ClaudeWorkerRunOptions): Promise<
 							break;
 						}
 						if (!hadInit && stream.init) {
-							const started = stream.startedAs(key ? "key" : "plan");
+							const started = stream.startedAs(key ? "key" : "plan", options.brief.claude?.model);
 							if (started !== "as-asked") {
 								toolsWrong = started;
 								break;
 							}
 							options.step?.({ start: { model: stream.init.model, sessionId: stream.init.sessionId } });
+						}
+						if (stream.otherModel) {
+							toolsWrong = "model";
+							break;
 						}
 					}
 					overflowed = box.overflowed?.() === true;
@@ -1021,6 +1081,8 @@ export async function runClaudeWorker(options: ClaudeWorkerRunOptions): Promise<
 					steps: stream.steps.length + stream.uncounted,
 					...(stream.init ? { model: stream.init.model, sessionId: stream.init.sessionId } : {}),
 				};
+				if (toolsWrong === "model" || stream.modelRefused || stream.keyFailure?.kind === "model_not_allowed")
+					return blocked(`${CLAUDE_MODEL_NOT_ALLOWED_WORDS}.`, { ...facts, claudeSide: "model_not_allowed" });
 				if (toolsWrong)
 					return blocked(
 						toolsWrong === "organisation" ? CLAUDE_ORGANISATION_WORDS : CLAUDE_WORKER_WORDS.toolsWrong,
@@ -1073,7 +1135,9 @@ export async function runClaudeWorker(options: ClaudeWorkerRunOptions): Promise<
 						facts.steps > 0 ? facts : { ...facts, claudeSide: "could_not_start" },
 					);
 				return blocked(
-					CLAUDE_WORKER_WORDS.failed(oneLine(withoutClaudeKeys(result.text || result.subtype), WORDS_CHARS)),
+					CLAUDE_WORKER_WORDS[result.declined ? "declined" : "failed"](
+						oneLine(withoutClaudeKeys(result.text || result.subtype), WORDS_CHARS),
+					),
 					facts,
 				);
 			}

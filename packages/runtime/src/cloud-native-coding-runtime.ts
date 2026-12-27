@@ -34,6 +34,7 @@ import {
 	ClaudeWorkerLoginRefresher,
 	type ClaudeWorkerLogins,
 	ClaudeWorkerStream,
+	type ClaudeWrongStart,
 	claudeBoxFailureCode,
 	claudeKeyMeter,
 	claudeWorkerLogins,
@@ -367,6 +368,7 @@ const CODING_KEY_CODES: Record<ClaudeKeyEnd["reason"], string> = {
 	removed: "CODING_CLAUDE_SIGNED_OUT",
 	not_open: "CODING_CLAUDE_NOT_OPEN",
 	no_access: "CODING_CLAUDE_KEY_NO_ACCESS",
+	model_not_allowed: "CODING_CLAUDE_MODEL_NOT_ALLOWED",
 	outage: "CODING_CLAUDE_UNAVAILABLE",
 	unanswered: "CODING_CLAUDE_UNAVAILABLE",
 };
@@ -2163,7 +2165,7 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 								if (turnSignal.aborted) closeOnAbort();
 								else turnSignal.addEventListener("abort", closeOnAbort, { once: true });
 								const use = meter?.process("work");
-								const stream = new ClaudeWorkerStream(undefined, use);
+								const stream = new ClaudeWorkerStream(undefined, use, claudeChoice?.model);
 								stream.resumed = resumeSessionId !== undefined;
 								const unheard = meter?.onStop(closeOnAbort);
 								const attemptSpan = context.observability?.start("model_turn");
@@ -2171,7 +2173,7 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 									attemptSpan?.child("turn_correction").finish("succeeded");
 									attemptSpan?.child("recovery_attempt").finish("succeeded");
 								}
-								let toolsWrong: "wrong" | "organisation" | null = null;
+								let toolsWrong: ClaudeWrongStart | null = null;
 								let overflowed = false;
 								let completed = false;
 								let exitCode: number | undefined;
@@ -2198,11 +2200,19 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 											break;
 										}
 										if (!hadInit && stream.init) {
-											const started = stream.startedAs(key ? "key" : "plan", declaredMcpTools);
+											const started = stream.startedAs(
+												key ? "key" : "plan",
+												claudeChoice?.model,
+												declaredMcpTools,
+											);
 											if (started !== "as-asked") {
 												toolsWrong = started;
 												break;
 											}
+										}
+										if (stream.otherModel && !submitted) {
+											toolsWrong = "model";
+											break;
 										}
 										if (submitted && (!meter || stream.result)) {
 											stopAfterSubmit();
@@ -2277,6 +2287,8 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 								}
 								if (stream.init) latestInit = stream.init;
 								if (toolsWrong === "organisation") throw new Error("CODING_CLAUDE_ORGANISATION_SETTINGS");
+								if (toolsWrong === "model")
+									throw claudeFailure("CODING_CLAUDE_MODEL_NOT_ALLOWED", "provider_failed");
 								if (toolsWrong) {
 									throw new Error("CODING_CLAUDE_TOOLS_WRONG", {
 										cause: new Error(
@@ -2316,6 +2328,10 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 										...(latestInit ? { model: latestInit.model, sessionId: latestInit.sessionId } : {}),
 									});
 								const turnedAway = !claudePays || stream.result === null || stream.result.isError;
+								if (stream.modelRefused && turnedAway)
+									throw claudeFailure("CODING_CLAUDE_MODEL_NOT_ALLOWED", "provider_failed");
+								if (stream.result?.declined && turnedAway)
+									throw claudeFailure("CODING_CLAUDE_DECLINED", "provider_failed");
 								if (stream.signedOut && turnedAway)
 									throw claudeFailure("CODING_CLAUDE_SIGNED_OUT", "provider_failed", "sign_in_refused");
 								if (claudePays && turnedAway && stream.planLimit && (stream.errorStatus ?? 429) === 429) {

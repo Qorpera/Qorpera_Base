@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { CLOUD_RUNTIME_CLAUDE_MODELS } from "../packages/runtime/src/cloud-runtime-policy.ts";
 import { CLOUD_RUNTIME_ENTRY_POINTS, cloudRuntimeBundle, generateCloudRuntimeBundle, runtimeManifestText } from "./generate-cloud-runtime-bundle.mjs";
 import {
 	committedRuntimeBundle,
@@ -73,7 +74,9 @@ test("pins every packaged entrypoint and detects code, generated-output and arti
 			claudeChoice: "thread",
 			threadEfforts: ["xhigh"],
 			geminiChoice: "thread",
+			claudeOpus: "claude-opus-5-6",
 		});
+		assert.deepEqual(Object.keys(CLOUD_RUNTIME_CLAUDE_MODELS).filter((model) => model.startsWith("claude-opus-")), [initial.manifest.modelPolicy.claudeOpus]);
 		for (const path of Object.values(CLOUD_RUNTIME_ENTRY_POINTS)) assert.match(initial.manifest.implementation[path], /^[0-9a-f]{64}$/);
 		assert.equal(initial.manifest.implementation["supabase/migrations"], initial.manifest.components.authorization);
 		assert.match(initial.manifest.implementation["supabase/migrations"], /^[0-9a-f]{64}$/);

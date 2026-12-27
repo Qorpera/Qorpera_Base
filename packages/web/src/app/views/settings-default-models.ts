@@ -558,7 +558,7 @@ export class DefaultModelsView {
 		const missingExtraProviders =
 			!convModels.includes("gemini-4-neon") ||
 			(showImageRow && !state.imageModels.includes("gemini-3-pro-image")) ||
-			!state.codingModels.includes("claude-opus-5-5");
+			!state.codingModels.some((id) => modelProvider(id) === "anthropic");
 
 		const refocusRole =
 			document.activeElement instanceof HTMLElement && this.el.contains(document.activeElement)

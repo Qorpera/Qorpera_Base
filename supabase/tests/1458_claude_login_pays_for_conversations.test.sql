@@ -81,12 +81,12 @@ do $$
 declare v_run public.qorpera_execution_runs; v_wake public.qorpera_wake_occurrences;
 begin
 	perform pg_temp.clp_activate(false);
-	perform pg_temp.clp_pick(pg_temp.clp_bob(), 'claude-opus-5-5');
+	perform pg_temp.clp_pick(pg_temp.clp_bob(), 'claude-opus-5-6');
 	perform pg_temp.base_assert(pg_temp.clp_post(pg_temp.clp_bob(), 'Off') = 'ok', '1: a post while the engine is off');
 	perform pg_temp.base_materialize();
 	v_wake := pg_temp.clp_newest(pg_temp.clp_bob());
 	v_run := pg_temp.clp_run(v_wake.id);
-	perform pg_temp.base_assert(v_run.model_provider = 'openai' and v_run.claude_model = 'claude-opus-5-5'
+	perform pg_temp.base_assert(v_run.model_provider = 'openai' and v_run.claude_model = 'claude-opus-5-6'
 		and not exists (select 1 from public.qorpera_claude_login_links),
 		'1: off by default: the run is paid as before and no Claude login is linked');
 	perform pg_temp.base_assert(public.qorpera_claude_background_cap(pg_temp.clp_owner())
@@ -104,7 +104,7 @@ begin
 	v_wake := pg_temp.clp_newest(pg_temp.clp_bob());
 	v_run := pg_temp.clp_run(v_wake.id);
 	perform pg_temp.base_assert(v_run.id is not null, '2: the post is a run: ' || coalesce(v_wake.blocked_reason, v_wake.status));
-	perform pg_temp.base_assert(v_run.model_provider = 'anthropic' and v_run.model_id = 'claude-opus-5-5'
+	perform pg_temp.base_assert(v_run.model_provider = 'anthropic' and v_run.model_id = 'claude-opus-5-6'
 		and v_run.sponsored_by_user_id = pg_temp.clp_owner()
 		and pg_temp.clp_login_of(v_run.sponsor_binding_id) = '14580000-0000-4000-8000-0000000000c1',
 		'2: the login in use pays, whatever payer the client sent: ' || to_jsonb(v_run)::text);
@@ -119,7 +119,7 @@ begin
 	perform set_config('qorpera_test.clp_binding', v_binding::text, false);
 	v := public.qorpera_describe_native_tool_authority(v_binding);
 	perform pg_temp.base_assert(v #>> '{identity,provider}' = 'anthropic' and v #>> '{identity,nativeHarness}' = 'claude-code'
-		and v #>> '{identity,model}' = 'claude-opus-5-5', '3: a tool call is checked against the Claude login: ' || v::text);
+		and v #>> '{identity,model}' = 'claude-opus-5-6', '3: a tool call is checked against the Claude login: ' || v::text);
 	perform pg_temp.base_assert(pg_temp.clp_state(format('select public.qorpera_describe_native_tool_authority(%L)',
 		v_binding || '{"provider":"openai","nativeHarness":"codex-cli"}')) = '42501', '3: never as a ChatGPT run');
 	perform pg_temp.base_assert(pg_temp.clp_state(format('select public.qorpera_folder_native_actor(%L)',
@@ -429,7 +429,7 @@ begin
 			'9: a worker of a GPT conversation takes the login in use');
 		set local session_replication_role = replica;
 		update public.qorpera_execution_runs set sponsor_binding_id = v_run.sponsor_binding_id, model_provider = 'anthropic',
-			model_id = 'claude-opus-5-5' where id = v_id;
+			model_id = 'claude-opus-5-6' where id = v_id;
 		update public.qorpera_execution_sponsor_reservations set binding_id = v_run.sponsor_binding_id, sponsor_version = 1,
 			provider_connection_id = public.qorpera_sponsor_binding_connection(v_run.sponsor_binding_id),
 			provider_connection_version = 1 where run_id = v_id;
@@ -442,7 +442,7 @@ begin
 			'92400000-0000-4000-8000-000000000030', v_id, pg_temp.clp_owner()) = '14580000-0000-4000-8000-0000000000c1',
 			'9: a worker of a Claude conversation takes the login that pays for it');
 		v := pg_temp.c4_dispatch(pg_temp.c4_alice() || jsonb_build_object('provider', 'anthropic', 'nativeHarness', 'claude-code',
-			'model', 'claude-opus-5-5', 'credentialCapsuleId', v_binding ->> 'credentialCapsuleId'), 'clp-dispatch',
+			'model', 'claude-opus-5-6', 'credentialCapsuleId', v_binding ->> 'credentialCapsuleId'), 'clp-dispatch',
 			'QorperaOS/agents/alice/todos/onboarding/clp', pg_temp.c4_brief('14580000-0000-4000-8000-0000000000d1'));
 		perform pg_temp.base_assert(v -> 'units' -> 0 ->> 'outcome' = 'saved'
 			and (pg_temp.c4_worker('14580000-0000-4000-8000-0000000000d1')).claude_login_id = '14580000-0000-4000-8000-0000000000c1',
@@ -458,7 +458,7 @@ begin
 		set local session_replication_role = origin;
 		perform pg_temp.base_assert(public.qorpera_member_first_run_sponsor(pg_temp.clp_company(), pg_temp.clp_owner()) is null,
 			'9: a member with no ChatGPT login');
-		perform pg_temp.clp_pick('92400000-0000-4000-8000-000000000032', 'claude-opus-5-5');
+		perform pg_temp.clp_pick('92400000-0000-4000-8000-000000000032', 'claude-opus-5-6');
 		perform pg_temp.base_claims('authenticated', pg_temp.clp_owner());
 		v := public.qorpera_start_agent_first_run(v_environment, '92400000-0000-4000-8000-000000000032');
 		perform pg_temp.base_claims('service_role');
@@ -534,7 +534,7 @@ do $$
 declare v_wake public.qorpera_wake_occurrences; v_binding jsonb := current_setting('qorpera_test.clp_binding')::jsonb;
 begin
 	insert into public.qorpera_session_models(session_id, model_id, reasoning_effort, version, updated_by_user_id)
-	values (pg_temp.clp_session('92400000-0000-4000-8000-000000000033'), 'claude-opus-5-5', 'high', 1, pg_temp.clp_owner());
+	values (pg_temp.clp_session('92400000-0000-4000-8000-000000000033'), 'claude-opus-5-6', 'high', 1, pg_temp.clp_owner());
 	perform pg_temp.clp_activate(false);
 	perform pg_temp.base_assert(not public.qorpera_session_wants_claude(pg_temp.clp_session('92400000-0000-4000-8000-000000000033'),
 		pg_temp.clp_owner()),

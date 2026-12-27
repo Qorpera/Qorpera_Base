@@ -14,7 +14,7 @@ const invocation = claudeConversationInvocation({
 	relayPath: "/run/box/relay.sock",
 	mcpSocketPath: "/run/box/mcp.sock",
 	loginFolder: "/run/login",
-	model: "claude-opus-5-5",
+	model: "claude-opus-5-6",
 	effort: "high",
 });
 
@@ -38,7 +38,7 @@ it("keeps files, an organisation's text and another model out of a conversation"
 });
 
 it("gives Claude Code none of its own tools and only Qorpera's server", () => {
-	const args = claudeConversationArguments({ model: "claude-opus-5-5", effort: "high" });
+	const args = claudeConversationArguments({ model: "claude-opus-5-6", effort: "high" });
 	expect(args[args.indexOf("--tools") + 1]).toBe("");
 	expect(args).toContain("--strict-mcp-config");
 	expect(args[args.indexOf("--setting-sources") + 1]).toBe("user");
@@ -91,7 +91,7 @@ it("hands a key over on a descriptor alone, with few retries and what is left as
 		loginFolder: "/run/login",
 		keyOnDescriptor: true,
 		spending: { maxRetries: 2, maxBudgetUsd: 1.25 },
-		model: "claude-opus-5-5",
+		model: "claude-opus-5-6",
 		effort: "high",
 	});
 	const set = Object.fromEntries(

@@ -51,6 +51,8 @@ const USAGE_ARGUMENTS = [
 	"--setting-sources",
 	"user",
 	"--strict-mcp-config",
+	"--settings",
+	'{"syncClaudeAiSkills":false,"syncClaudeAiPlugins":false,"disableAllHooks":true}',
 	"--tools",
 	"",
 ];

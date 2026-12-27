@@ -150,7 +150,21 @@ async function standIn(script: (seen: Seen) => Reply, answers: Record<string, un
 					},
 				});
 				const blocks = answer.content ?? [];
-				blocks.forEach((block, index) => {
+				const thought = answer.think ? 1 : 0;
+				if (answer.think) {
+					send("content_block_start", { index: 0, content_block: { type: "thinking", thinking: "", signature: "" } });
+					for (let second = 0; second < answer.think.seconds; second += 1) {
+						send("content_block_delta", {
+							index: 0,
+							delta: { type: "thinking_delta", thinking: "", estimated_tokens: answer.think.tokens },
+						});
+						await new Promise((resolve) => setTimeout(resolve, 1_000));
+					}
+					send("content_block_delta", { index: 0, delta: { type: "signature_delta", signature: "c2ln" } });
+					send("content_block_stop", { index: 0 });
+				}
+				blocks.forEach((block, at) => {
+					const index = at + thought;
 					if (block.type === "text") {
 						send("content_block_start", { index, content_block: { type: "text", text: "" } });
 						send("content_block_delta", { index, delta: { type: "text_delta", text: block.text } });
@@ -262,7 +276,7 @@ const ROUTINE_BINDING: CloudNativeToolBinding = {
 	computeIdentityId: randomUUID(),
 	provider: "anthropic",
 	nativeHarness: "claude-code",
-	model: "claude-opus-5-5",
+	model: "claude-opus-5-6",
 };
 const { credentialCapsuleId: _capsule, ...ROUTINE_RUN } = ROUTINE_BINDING;
 const ROUTINE_IDENTITY = {
@@ -379,6 +393,17 @@ const SCENARIOS: Record<string, Scenario> = {
 			toldItDidNotRun: seen[1]?.text.includes("MESSAGE_CUT_OFF"),
 			streamed: seen.map((entry) => entry.body.stream === true),
 			ran,
+		}),
+	},
+	thinking: {
+		script: (seen) =>
+			conversation(seen) === 0
+				? { think: { seconds: 45, tokens: 300 }, content: [use("toolu_1", "read_file")], endUsage: { output_tokens: 14_000 } }
+				: { content: [use("toolu_2", "report_work")] },
+		check: ({ seen, ran }) => ({
+			ran,
+			gapsMs: seen.slice(1).map((entry, index) => Math.round(entry.at - (seen[index]?.at ?? 0))),
+			sentBack: seen[1]?.text.includes('"signature":"c2ln"'),
 		}),
 	},
 	slowstream: {
@@ -614,7 +639,7 @@ async function run(name: string): Promise<void> {
 			},
 		},
 		boundary,
-		model: "claude-opus-5-5",
+		model: "claude-opus-5-6",
 		effort: "high",
 		root,
 		prompt: scenario.prompt ?? "Hello",

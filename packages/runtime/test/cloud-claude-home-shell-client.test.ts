@@ -63,6 +63,8 @@ it("maps a descriptor of Claude Code's to the home's file only inside the home's
 	).toBe("exec rg '-n' '/dev/fd/7'");
 });
 
+const SNAPSHOT_SCRIPT = readFileSync(join(import.meta.dirname, "fixtures/claude-code-2.1.358-snapshot.sh.txt"), "utf8");
+
 it("blocks empty and oversized pre-tool hooks before allowing the tool call", () => {
 	for (const input of ["", "x".repeat(4 * 1024 * 1024)]) {
 		const answer = spawnSync(
@@ -89,7 +91,6 @@ it("tells a shell's command, a hook, a search, git and Qorpera's tools apart by 
 	expect(ask("/opt/qorpera/mcp-client", [])).toEqual({ kind: "tools" });
 	expect(ask("rg", ["-n", "x"])).toEqual({ kind: "command", cmd: "exec rg '-n' 'x'" });
 	expect(ask("/bin/bash", ["--version"])).toEqual({ kind: "command", cmd: "exec bash '--version'" });
-	expect(ask("/bin/bash", ["-c", "env"])).toEqual({ kind: "nothing" });
 	expect(ask("/bin/bash", ["-c", "SNAPSHOT_FILE=/slot/config/.claude.json"])).toMatchObject({ kind: "command" });
 	const named = "grep -rn SNAPSHOT_FILE=/slot/config/shell-snapshots/s-1.sh packages && git commit -m x";
 	for (const cmd of [
@@ -101,23 +102,28 @@ it("tells a shell's command, a hook, a search, git and Qorpera's tools apart by 
 });
 
 it("answers for Claude Code's own snapshot script alone, whole and unchanged", () => {
-	const script = readFileSync(join(import.meta.dirname, "fixtures/claude-code-2.1.325-snapshot.sh.txt"), "utf8");
-	const [, file] = /^SNAPSHOT_FILE=(.*)\n/.exec(script) as RegExpExecArray;
-	const [, mark] = /'(CLAUDE_CODE_END_\w+)'/.exec(script) as RegExpExecArray;
+	const [, file] = /\n +SNAPSHOT_FILE=(.*)\n/.exec(SNAPSHOT_SCRIPT) as RegExpExecArray;
 	const asked = (cmd: string) => cloudClaudeHomeAsk("/bin/bash", ["-c", "-l", cmd]);
-	expect(asked(script)).toEqual({ kind: "snapshot", file });
-	expect(asked(script.replaceAll(mark as string, "CLAUDE_CODE_END_0a"))).toEqual({ kind: "snapshot", file });
+	const says = "--- claude-code-snapshot-started ---\n";
+	expect(asked(SNAPSHOT_SCRIPT)).toEqual({ kind: "snapshot", file, says });
 	for (const [what, cmd] of [
-		["more after it", `${script}git commit -m x`],
-		["more before it", `git commit -m x; ${script}`],
+		["more after it", `${SNAPSHOT_SCRIPT}git commit -m x`],
+		["more before it", `git commit -m x; ${SNAPSHOT_SCRIPT}`],
 		["the first line and a command", `SNAPSHOT_FILE=${file}\ngit commit -m x`],
-		["the first line alone", `SNAPSHOT_FILE=${file}`],
-		["a command on the first line", script.replace("\n", "; git commit -m x\n")],
-		["a changed line", script.replace('echo "# Snapshot file"', "git commit -m x".padEnd(22))],
-		["a command after an early mark", script.replace(`'${mark}'\n`, `'${mark}'\n${mark}\ngit commit -m x\n`)],
-		["another folder", script.replace("/slot/config/", "/company/")],
+		["the start alone", SNAPSHOT_SCRIPT.slice(0, SNAPSHOT_SCRIPT.indexOf(file as string)) + file],
+		["a command after the file's name", SNAPSHOT_SCRIPT.replace(".sh\n", ".sh; git commit -m x\n")],
+		["a changed line", SNAPSHOT_SCRIPT.replace('echo "# Snapshot file"', "git commit -m x".padEnd(22))],
+		["another folder", SNAPSHOT_SCRIPT.replace("/slot/config/", "/company/")],
 	] as const)
 		expect(asked(cmd), what).toEqual({ kind: "command", cmd });
+});
+
+it("keeps Claude Code's question for the shell's variables off the agent's machine, and no other command", () => {
+	const guard = /\n +(\{ 'eval' .*)\n/.exec(SNAPSHOT_SCRIPT)?.[1] as string;
+	const asked = (cmd: string) => cloudClaudeHomeAsk("/bin/bash", ["-c", cmd]);
+	expect(asked(`${guard} && env`)).toEqual({ kind: "nothing" });
+	for (const cmd of ["env", `${guard} && env; id`, `${guard.replace("'eval'", "'eval' ")} && env`, "id && env"])
+		expect(asked(cmd), cmd).toEqual({ kind: "command", cmd });
 });
 
 it("lets Claude Code's own git read the machine's repository, and nothing else", () => {

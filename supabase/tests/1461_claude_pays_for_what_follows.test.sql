@@ -478,11 +478,11 @@ begin
 	end;
 	begin
 		insert into public.qorpera_member_default_models(user_id, coding_model, coding_effort)
-		values (pg_temp.clp_owner(), 'claude-opus-5-5', 'max');
+		values (pg_temp.clp_owner(), 'claude-opus-5-6', 'max');
 		v_worker := extensions.gen_random_uuid();
 		perform pg_temp.cwf_saved(pg_temp.cwf_dispatch(v_talk, 'with-opus', pg_temp.cwf_brief(v_worker, 'coding', 'claude-code')),
 			'5: a member with a Claude coding model');
-		perform pg_temp.base_assert(pg_temp.cwf_on_claude(pg_temp.cwf_coding_turn(v_worker), 'claude-opus-5-5', 'max'),
+		perform pg_temp.base_assert(pg_temp.cwf_on_claude(pg_temp.cwf_coding_turn(v_worker), 'claude-opus-5-6', 'max'),
 			'5: the run names the model that codes');
 		raise exception 'cwf-undo';
 	exception when raise_exception then if sqlerrm <> 'cwf-undo' then raise; end if;
@@ -566,7 +566,7 @@ begin
 	perform pg_temp.cwf_coding_done(v_turn, v_codex);
 	perform pg_temp.cwf_end(v_gpt);
 	perform pg_temp.clp_clear();
-	perform pg_temp.clp_pick(pg_temp.cwf_alice(), 'claude-opus-5-5');
+	perform pg_temp.clp_pick(pg_temp.cwf_alice(), 'claude-opus-5-6');
 	v_talk := pg_temp.cwf_post(pg_temp.cwf_alice(), 'And on Claude again');
 	v_state := pg_temp.cwf_problem(pg_temp.c4_followup(v_talk, 'claude-followup', 'QorperaOS/agents/alice/todos/onboarding/on-codex', 'Go on.'));
 	perform pg_temp.base_assert(v_state like '%is not paid by that login. Start a new coding session with harness claude-code%',
@@ -635,28 +635,28 @@ begin
 		'9: reading it writes nothing');
 	v := pg_temp.cwf_menu(v_bob);
 
-	perform pg_temp.base_assert(pg_temp.cwf_defaults('claude-opus-5-5', 'xhigh') = 'ok', '10: Claude is a conversation default');
+	perform pg_temp.base_assert(pg_temp.cwf_defaults('claude-opus-5-6', 'xhigh') = 'ok', '10: Claude is a conversation default');
 	perform pg_temp.base_claims('authenticated', pg_temp.clp_owner());
 	v := public.qorpera_get_member_default_models(pg_temp.clp_company());
-	perform pg_temp.base_assert(v ->> 'conversationModel' = 'claude-opus-5-5' and v ->> 'conversationEffort' = 'xhigh'
-		and v -> 'conversationModels' @> '["claude-opus-5-5","claude-fable-5-2"]'
-		and v #> '{conversationEfforts,claude-opus-5-5}' = '["low","medium","high","xhigh"]'::jsonb
-		and public.qorpera_get_member_default_models(null) -> 'conversationModels' @> '["claude-opus-5-5"]',
+	perform pg_temp.base_assert(v ->> 'conversationModel' = 'claude-opus-5-6' and v ->> 'conversationEffort' = 'xhigh'
+		and v -> 'conversationModels' @> '["claude-opus-5-6","claude-fable-5-2"]'
+		and v #> '{conversationEfforts,claude-opus-5-6}' = '["low","medium","high","xhigh"]'::jsonb
+		and public.qorpera_get_member_default_models(null) -> 'conversationModels' @> '["claude-opus-5-6"]',
 		'10: and listed as one: ' || v::text);
 	perform pg_temp.base_claims('authenticated', pg_temp.cwf_member());
-	perform pg_temp.base_assert(not public.qorpera_get_member_default_models(pg_temp.clp_company()) -> 'conversationModels' ? 'claude-opus-5-5'
-		and pg_temp.clp_state(format('select public.qorpera_set_member_default_models(%L, ''claude-opus-5-5'', null, null, null, 0)',
+	perform pg_temp.base_assert(not public.qorpera_get_member_default_models(pg_temp.clp_company()) -> 'conversationModels' ? 'claude-opus-5-6'
+		and pg_temp.clp_state(format('select public.qorpera_set_member_default_models(%L, ''claude-opus-5-6'', null, null, null, 0)',
 			pg_temp.clp_company())) = 'QRC02'
-		and pg_temp.clp_state('select public.qorpera_set_member_default_models(null, ''claude-opus-5-5'', null, null, null, 0)') = 'QRC02',
+		and pg_temp.clp_state('select public.qorpera_set_member_default_models(null, ''claude-opus-5-6'', null, null, null, 0)') = 'QRC02',
 		'10: not for a member without Claude');
 	perform pg_temp.base_claims('service_role');
 	v := pg_temp.cwf_menu(v_bob);
-	perform pg_temp.base_assert(v ->> 'model_id' = 'claude-opus-5-5' and v ->> 'reasoning_effort' = 'xhigh'
+	perform pg_temp.base_assert(v ->> 'model_id' = 'claude-opus-5-6' and v ->> 'reasoning_effort' = 'xhigh'
 		and (v #>> '{claude,runs}')::boolean and (pg_temp.cwf_menu(v_bob, pg_temp.cwf_member()) #>> '{claude,runs}')::boolean = false,
 		'10: a conversation with no model is then on Claude for that member alone: ' || v::text);
 
 	v_talk := pg_temp.cwf_post(v_bob, 'On my default');
-	perform pg_temp.base_assert(pg_temp.cwf_on_claude(v_talk, 'claude-opus-5-5', 'xhigh')
+	perform pg_temp.base_assert(pg_temp.cwf_on_claude(v_talk, 'claude-opus-5-6', 'xhigh')
 		and not exists (select 1 from public.qorpera_session_models where session_id = v_session),
 		'10: a Claude login pays, and the conversation keeps no model: ' || to_jsonb(pg_temp.cwf_run(v_talk))::text);
 	perform pg_temp.cwf_end(v_talk);
@@ -664,7 +664,7 @@ begin
 	perform public.qorpera_set_session_service_tier(v_session, 'standard', 0);
 	perform pg_temp.base_claims('service_role');
 	v_talk := pg_temp.cwf_post(v_bob, 'With a speed but no model');
-	perform pg_temp.base_assert(pg_temp.cwf_on_claude(v_talk, 'claude-opus-5-5', 'xhigh') and (select model_id is null and not claude_engine
+	perform pg_temp.base_assert(pg_temp.cwf_on_claude(v_talk, 'claude-opus-5-6', 'xhigh') and (select model_id is null and not claude_engine
 		from public.qorpera_session_models where session_id = v_session), '10: a row without a model changes nothing');
 	perform pg_temp.cwf_end(v_talk);
 	perform pg_temp.clp_pick(v_bob, null);
@@ -674,7 +674,7 @@ begin
 	perform pg_temp.base_assert((select model_id is null and reasoning_effort = 'max' from public.qorpera_session_models
 		where session_id = v_session), '10: saving an effort does not put everyone''s conversation on Claude');
 	v_talk := pg_temp.cwf_post(v_bob, 'With more thought');
-	perform pg_temp.base_assert(pg_temp.cwf_on_claude(v_talk, 'claude-opus-5-5', 'max'), '10: and it holds for the member''s own messages: '
+	perform pg_temp.base_assert(pg_temp.cwf_on_claude(v_talk, 'claude-opus-5-6', 'max'), '10: and it holds for the member''s own messages: '
 		|| to_jsonb(pg_temp.cwf_run(v_talk))::text);
 	perform pg_temp.cwf_end(v_talk);
 
@@ -715,7 +715,7 @@ begin
 			and (select count(*) from public.qorpera_wake_occurrences) = v_wakes,
 			'10: with the switch off a stored Claude default is refused, never ChatGPT''s');
 		v := pg_temp.cwf_menu(v_bob);
-		perform pg_temp.base_assert(not v ? 'claude' and v ->> 'model_id' = 'claude-opus-5-5', '10: and still shown as the choice');
+		perform pg_temp.base_assert(not v ? 'claude' and v ->> 'model_id' = 'claude-opus-5-6', '10: and still shown as the choice');
 		perform pg_temp.base_assert(pg_temp.cwf_defaults('claude-fable-5-2') = 'QRC02', '10: nor chosen anew');
 		perform pg_temp.base_assert(pg_temp.cwf_defaults('gpt-6.2-sol') = 'ok' and pg_temp.clp_post(v_bob, 'Another default') = 'ok'
 			and pg_temp.clp_login_of((pg_temp.clp_newest(v_bob)).sponsor_binding_id) is null, '10: until the member chooses another');
@@ -754,10 +754,10 @@ begin
 		perform pg_temp.base_assert(not public.qorpera_member_may_pick_claude(pg_temp.clp_company(), pg_temp.clp_owner())
 			and public.qorpera_member_may_talk_on_claude(pg_temp.clp_company(), pg_temp.clp_owner()),
 			'11: talking on Claude needs no agent machines');
-		v := pg_temp.clp_pick(v_dave, 'claude-opus-5-5');
-		perform pg_temp.base_assert(v ->> 'model_id' = 'claude-opus-5-5' and v -> 'models' ? 'claude-opus-5-5', '11: so it is picked without');
+		v := pg_temp.clp_pick(v_dave, 'claude-opus-5-6');
+		perform pg_temp.base_assert(v ->> 'model_id' = 'claude-opus-5-6' and v -> 'models' ? 'claude-opus-5-6', '11: so it is picked without');
 		perform pg_temp.base_claims('authenticated', pg_temp.cwf_member());
-		perform pg_temp.base_assert(pg_temp.clp_state(format('select public.qorpera_set_session_model(%L, ''claude-opus-5-5'', 0, null)',
+		perform pg_temp.base_assert(pg_temp.clp_state(format('select public.qorpera_set_session_model(%L, ''claude-opus-5-6'', 0, null)',
 			pg_temp.clp_session(pg_temp.cwf_carol()))) = 'QRC02', '11: but not by a member without Claude');
 		perform pg_temp.base_claims('service_role');
 		update public.qorpera_profile_members set role = 'viewer' where profile_id = pg_temp.clp_company() and user_id = pg_temp.cwf_member();
@@ -765,7 +765,7 @@ begin
 		perform pg_temp.base_assert(not public.qorpera_member_may_talk_on_claude(pg_temp.clp_company(), pg_temp.cwf_member()),
 			'11: nor by a viewer');
 		perform pg_temp.clp_activate(false);
-		perform pg_temp.base_assert(not pg_temp.cwf_menu(pg_temp.cwf_carol()) -> 'models' ? 'claude-opus-5-5',
+		perform pg_temp.base_assert(not pg_temp.cwf_menu(pg_temp.cwf_carol()) -> 'models' ? 'claude-opus-5-6',
 			'11: with the switch off the machines count again');
 		raise exception 'cwf-undo';
 	exception when raise_exception then if sqlerrm <> 'cwf-undo' then raise; end if;
@@ -880,14 +880,14 @@ begin
 	exception when raise_exception then if sqlerrm <> 'cwf-undo' then raise; end if;
 	end;
 
-	perform pg_temp.base_assert(pg_temp.cwf_defaults('claude-opus-5-5') = 'ok', '12: the member''s default is Claude');
+	perform pg_temp.base_assert(pg_temp.cwf_defaults('claude-opus-5-6') = 'ok', '12: the member''s default is Claude');
 	select count(*) into v_before from public.qorpera_session_models;
 	perform pg_temp.base_commit(pg_temp.base_owner(), 'cwf-hire-emil', jsonb_build_array(pg_temp.base_hire('emil', v_emil, 'Emil')));
 	perform pg_temp.base_assert(pg_temp.clp_login_of((pg_temp.cwf_first_request(v_emil)).sponsor_binding_id) = pg_temp.cwf_two()
 		and (select count(*) from public.qorpera_session_models) = v_before, '12: an agent the member hires starts on it too');
 	perform pg_temp.base_materialize();
 	perform pg_temp.base_assert((select run.model_id from public.qorpera_execution_runs run
-		where run.source_id = (pg_temp.cwf_first_request(v_emil)).id) = 'claude-opus-5-5', '12: on the default''s model');
+		where run.source_id = (pg_temp.cwf_first_request(v_emil)).id) = 'claude-opus-5-6', '12: on the default''s model');
 	perform pg_temp.clp_clear();
 	perform pg_temp.base_assert((select hired_by_member from public.qorpera_agent_first_runs where staff_agent_id = v_emil)
 		and not (select hired_by_member from public.qorpera_agent_first_runs where staff_agent_id = v_dora), '12: who hired is kept');
@@ -1082,7 +1082,7 @@ begin
 		'qorpera_native_spawn_cross_surface_session', jsonb_build_object('p_source_surface_id', v_missing,
 			'p_target_surface_slug', 'shop', 'p_prompt', 'Build it'),
 		'qorpera_native_surface_steer_session', jsonb_build_object('p_session_id', v_missing, 'p_message', 'Go on'));
-	perform pg_temp.clp_pick(pg_temp.cwf_alice(), 'claude-opus-5-5');
+	perform pg_temp.clp_pick(pg_temp.cwf_alice(), 'claude-opus-5-6');
 	v_paid := pg_temp.cwf_post(pg_temp.cwf_alice(), 'On Claude beside it');
 	for v_name, v_arguments in select key, value from jsonb_each(v_calls) loop
 		v_state := pg_temp.cwf_host(v_talk, v_name, v_arguments);

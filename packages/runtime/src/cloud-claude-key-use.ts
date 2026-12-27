@@ -6,6 +6,7 @@ export const CLAUDE_KEY_SOURCE = "ANTHROPIC_API_KEY";
 export const CLAUDE_HELPER_SOURCE = "apiKeyHelper";
 export const CLAUDE_KEY_MAX_RETRIES = 2;
 export const CLAUDE_ORGANISATION_WORDS = "Your Anthropic organisation's settings do not allow this.";
+export const CLAUDE_MODEL_NOT_ALLOWED_WORDS = "The member's Claude organisation does not allow this model";
 
 const REPORT_MS = 10_000;
 const UNANSWERED_STOPS = 2;
@@ -19,6 +20,7 @@ const HOLDS: readonly string[] = ["cap", "credit", "own_limit", "anthropic_cap",
 const OWN_LIMIT = /you have reached your specified [a-z ]{0,40}usage limits/i;
 const OWN_LIMIT_UNTIL = /regain access on (\d{4}-\d{2}-\d{2}) at (\d{2}:\d{2}) UTC/i;
 const NO_CREDIT = /credit balance is too low/i;
+const NEEDS_DATA_RETENTION = /your organization or workspace must have data retention enabled/i;
 
 type Fields = Record<string, unknown>;
 
@@ -36,8 +38,24 @@ export interface ClaudeKeyProblem {
 	readonly until: string | null;
 }
 
+export function claudeModelRefusedBy(status: number | null, type: unknown, text: string): boolean {
+	const names = (status === 403 && type === "permission_error") || (status === 404 && type === "not_found_error");
+	return names ? /\bmodel\b/i.test(text) : status === 400 && NEEDS_DATA_RETENTION.test(text);
+}
+
+export function claudeModelRefused(event: Record<string, unknown>, words = ""): boolean {
+	const status = typeof event.api_error_status === "number" ? event.api_error_status : null;
+	return claudeModelRefusedBy(
+		status,
+		event.api_error_type,
+		`${typeof event.result === "string" ? event.result : ""} ${words}`,
+	);
+}
+
 export type ClaudeKeyFailure =
-	| { readonly kind: "refused" | "credit" | "anthropic_cap" | "brief" | "no_access" | "outage" }
+	| {
+			readonly kind: "refused" | "credit" | "anthropic_cap" | "brief" | "no_access" | "model_not_allowed" | "outage";
+	  }
 	| { readonly kind: "budget" }
 	| { readonly kind: "own_limit"; readonly until: string | null };
 
@@ -56,6 +74,7 @@ export function claudeKeyFailure(event: Record<string, unknown>, words = ""): Cl
 	}
 	if (status === 429)
 		return { kind: event.api_error_code === "enforced_spend_limit_reached" ? "anthropic_cap" : "brief" };
+	if (claudeModelRefused(event, words)) return { kind: "model_not_allowed" };
 	if (status === 403 || status === 404) return { kind: "no_access" };
 	if (status !== null && status >= 500) return { kind: "outage" };
 	return null;
@@ -88,13 +107,14 @@ export function claudeKeyEnd(meter: ClaudeKeyMeter, failure: ClaudeKeyFailure | 
 			brief: "rate_limited",
 			outage: "provider_outage",
 			no_access: null,
+			model_not_allowed: null,
 		};
 		return {
 			reason: failure.kind,
 			words: claudeKeyFailureWords(failure),
 			signal: signals[failure.kind],
 			holdUntil: stop?.holdUntil ?? (failure.kind === "own_limit" ? failure.until : null),
-			held: failure.kind !== "no_access" && failure.kind !== "outage",
+			held: !["no_access", "model_not_allowed", "outage"].includes(failure.kind),
 		};
 	}
 	if (!stop) return null;
@@ -117,7 +137,9 @@ export function claudeKeyStopSignal(stop: ClaudeKeyStop): NativeRuntimeUsageSign
 	return stop.reason === "unanswered" || stop.reason === "not_open" ? null : "sign_in_refused";
 }
 
-export function claudeKeyStopWords(reason: ClaudeKeyStop["reason"] | "no_access" | "outage"): string {
+export function claudeKeyStopWords(
+	reason: ClaudeKeyStop["reason"] | "no_access" | "model_not_allowed" | "outage",
+): string {
 	switch (reason) {
 		case "cap":
 			return "The member's monthly limit for their Claude API key is reached";
@@ -138,6 +160,8 @@ export function claudeKeyStopWords(reason: ClaudeKeyStop["reason"] | "no_access"
 			return "What this work costs could not be recorded, so it was stopped";
 		case "no_access":
 			return "The member's Claude API key cannot use this model";
+		case "model_not_allowed":
+			return CLAUDE_MODEL_NOT_ALLOWED_WORDS;
 		case "outage":
 			return "Claude is unavailable";
 	}
@@ -175,6 +199,7 @@ interface Response {
 	readonly model: string;
 	readonly counts: Counts;
 	said: number;
+	output: number;
 	exact: boolean;
 }
 
@@ -183,6 +208,16 @@ export function claudeSaidLength(content: unknown): number {
 		const said = block.text ?? block.thinking ?? (block.input === undefined ? "" : JSON.stringify(block.input));
 		return sum + (typeof said === "string" ? said.length : 0);
 	}, 0);
+}
+
+export function claudeSaidInDelta(value: unknown): number {
+	const delta = fields(value);
+	const text = [delta.text, delta.thinking, delta.partial_json].reduce<number>(
+		(sum, said) => sum + (typeof said === "string" ? said.length : 0),
+		0,
+	);
+	// WHY: a model whose thinking does not stream says only how many tokens it has thought so far.
+	return text + count(delta.estimated_tokens) * CHARS_PER_TOKEN;
 }
 
 export type ClaudeKeyPart = "turn" | "review" | "work";
@@ -262,7 +297,7 @@ export class ClaudeKeyProcess {
 		const known = this.#responses.get(id);
 		const counts = claudeKeyCounts(usage);
 		if (!known) {
-			this.#responses.set(id, { model, counts: { ...counts, output: 0 }, said: 0, exact: false });
+			this.#responses.set(id, { model, counts: { ...counts, output: 0 }, said: 0, output: 0, exact: false });
 			return;
 		}
 		for (const name of COUNTS) if (name !== "output") known.counts[name] = Math.max(known.counts[name], counts[name]);
@@ -271,6 +306,15 @@ export class ClaudeKeyProcess {
 	said(id: string, characters: number): void {
 		const response = this.#responses.get(id);
 		if (response) response.said += characters;
+	}
+
+	// WHY: Claude Code tells how large a subagent's latest request has grown, its silent thinking with it; what came out
+	// is that less what went in.
+	grewTo(id: string, tokens: unknown): void {
+		const response = this.#responses.get(id);
+		if (!response) return;
+		const { input, cacheRead, write5m, write1h } = response.counts;
+		response.output = Math.max(response.output, count(tokens) - input - cacheRead - write5m - write1h);
 	}
 
 	ended(id: string, usage: unknown): void {
@@ -349,7 +393,7 @@ export class ClaudeKeyProcess {
 				counts.input + counts.cacheRead + counts.write5m + counts.write1h > LONG_PROMPT_TOKENS;
 			const output = response.exact
 				? counts.output
-				: Math.max(counts.output, Math.ceil(response.said / CHARS_PER_TOKEN));
+				: Math.max(counts.output, response.output, Math.ceil(response.said / CHARS_PER_TOKEN));
 			for (const name of COUNTS) use[long ? LONG[name] : name] += name === "output" ? output : counts[name];
 		}
 		for (const [model, settled] of this.#settled) {

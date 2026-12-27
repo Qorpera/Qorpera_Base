@@ -13,7 +13,7 @@ do $$
 declare v_wake public.qorpera_wake_occurrences; v_run public.qorpera_execution_runs;
 begin
 	perform pg_temp.clp_clear();
-	perform pg_temp.clp_pick(pg_temp.clp_bob(), 'claude-opus-5-5');
+	perform pg_temp.clp_pick(pg_temp.clp_bob(), 'claude-opus-5-6');
 	perform pg_temp.base_assert(pg_temp.clp_post(pg_temp.clp_bob(), 'On Claude') = 'ok', 'the post on Claude');
 	perform pg_temp.base_materialize();
 	v_run := pg_temp.clp_run((pg_temp.clp_newest(pg_temp.clp_bob())).id);

@@ -117,6 +117,7 @@ export interface WebRoutineFile {
  * routine waits, and the member its current version runs for. */
 export type WebRoutine = CloudRoutine & {
 	pauseReason?: string;
+	refusal?: string;
 	runsForUserId?: string;
 	/** The current version is a resume (20260929985000): `plan_turned_on` when its member turned on work while
 	 * away for the ChatGPT plan that pays. */
@@ -133,6 +134,7 @@ export interface WebRoutinePayer {
 	readonly routineVersion: number;
 	readonly status: CloudRoutine["status"];
 	readonly pauseReason: string | null;
+	readonly refusal?: string;
 	/** The login its current version runs on; null when the cloud finds none behind it. */
 	readonly connectionId: string | null;
 	/** A member's own login or a company account; null without a login. */
@@ -261,6 +263,10 @@ export function parseMemberRoutineClaude(value: unknown): MemberRoutineClaude | 
 
 /** A `qorpera.routine-payer/v1` answer for `routineId`. Anything else is not read: a payer that names no member
  * for a member's login, or one for a company account, is as wrong as a missing field. */
+function routineRefusal(value: unknown): { refusal?: string } {
+	return typeof value === "string" && /^[a-z_]{1,64}$/.test(value) ? { refusal: value } : {};
+}
+
 export function parseRoutinePayer(value: unknown, routineId: string): WebRoutinePayer {
 	const v = routineRecord(value);
 	const id = (item: unknown): item is string => typeof item === "string" && UUID_PATTERN.test(item);
@@ -298,6 +304,7 @@ export function parseRoutinePayer(value: unknown, routineId: string): WebRoutine
 		routineVersion: v.routineVersion as number,
 		status: v.status as CloudRoutine["status"],
 		pauseReason: v.pauseReason as string | null,
+		...routineRefusal(v.refusal),
 		connectionId: v.connectionId as string | null,
 		payer: v.payer as WebRoutinePayer["payer"],
 		payerUserId: v.payerUserId as string | null,
@@ -629,6 +636,7 @@ export function createWebRoutines(
 			return {
 				...routine,
 				...(typeof reason === "string" && /^[a-z_]{1,64}$/.test(reason) ? { pauseReason: reason } : {}),
+				...routineRefusal(row?.refusal),
 				...(typeof member === "string" && UUID_PATTERN.test(member) ? { runsForUserId: member } : {}),
 				...(typeof resumed === "string" &&
 				/^[a-z_]{1,64}$/.test(resumed) &&

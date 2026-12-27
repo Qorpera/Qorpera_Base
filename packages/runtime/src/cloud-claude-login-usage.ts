@@ -363,16 +363,17 @@ const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "
 
 export function claudeScreenDate(text: string, now = new Date()): string | null {
 	const match =
-		/^(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{1,2})(?:, (\d{1,2})(?::(\d{2}))?(am|pm))?$/.exec(
+		/^(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{1,2})(?:, (\d{4}))?(?:, (\d{1,2})(?::(\d{2}))?(am|pm))?$/.exec(
 			text.trim(),
 		);
 	if (!match) return null;
 	const month = MONTHS.indexOf(match[1]!);
 	const day = Number(match[2]);
-	const hour = match[3] === undefined ? 0 : (Number(match[3]) % 12) + (match[5] === "pm" ? 12 : 0);
-	const minute = match[4] === undefined ? 0 : Number(match[4]);
+	const hour = match[4] === undefined ? 0 : (Number(match[4]) % 12) + (match[6] === "pm" ? 12 : 0);
+	const minute = match[5] === undefined ? 0 : Number(match[5]);
 	if (day < 1 || day > 31 || hour > 23 || minute > 59) return null;
-	for (const year of [now.getUTCFullYear() - 1, now.getUTCFullYear(), now.getUTCFullYear() + 1]) {
+	const near = [now.getUTCFullYear() - 1, now.getUTCFullYear(), now.getUTCFullYear() + 1];
+	for (const year of match[3] === undefined ? near : [Number(match[3])]) {
 		const at = Date.UTC(year, month, day, hour, minute);
 		if (new Date(at).getUTCDate() !== day) continue;
 		if (at >= now.getTime() - 2 * 86_400_000 && at < now.getTime() + 366 * 86_400_000)
@@ -427,7 +428,7 @@ function answerLine(lines: readonly string[]): string | undefined {
 
 export function readClaudeResetScreen(lines: readonly string[], now = new Date()): ClaudeResetScreen | undefined {
 	const trimmed = lines.map((line) => line.trim());
-	const footer = trimmed.lastIndexOf("Enter to confirm · Esc to cancel");
+	const footer = trimmed.lastIndexOf("enter to confirm · esc to cancel");
 	if (footer >= 0) {
 		let titleAt = footer - 1;
 		while (

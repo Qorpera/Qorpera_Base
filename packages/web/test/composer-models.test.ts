@@ -20,7 +20,7 @@ afterEach(() => {
 });
 
 const GPT_OFFERED = ["gpt-6.3-astra", "gpt-6.2-sol"];
-const ALL_OFFERED = [...GPT_OFFERED, "claude-fable-5-2", "claude-opus-5-5"];
+const ALL_OFFERED = [...GPT_OFFERED, "claude-fable-5-2", "claude-opus-5-6"];
 
 async function setup(groupChat = false) {
 	const f = fixture();
@@ -431,12 +431,12 @@ describe("composer model selector", () => {
 		expect(part(panel, "fast").hidden).toBe(true);
 		expect(slider(panel).getAttribute("aria-valuemax")).toBe("4");
 		part(panel, "pick").click();
-		expect(listed(panel)).toEqual(["Fable 5.2", "Opus 5.5"]);
-		choice(panel, "Opus 5.5").click();
+		expect(listed(panel)).toEqual(["Fable 5.2", "Opus 5.6"]);
+		choice(panel, "Opus 5.6").click();
 		await settle();
 		expect(f.set).toHaveBeenLastCalledWith(
 			session.sessionId,
-			{ modelId: "claude-opus-5-5" },
+			{ modelId: "claude-opus-5-6" },
 			1,
 			expect.any(AbortSignal),
 		);
@@ -444,7 +444,7 @@ describe("composer model selector", () => {
 		await slide(panel, "End");
 		expect(f.set).toHaveBeenLastCalledWith(session.sessionId, { reasoningEffort: "max" }, 2, expect.any(AbortSignal));
 		expect(part(panel, "title").textContent).toBe("Max");
-		expect(button(f.view.el, "Model: Opus 5.5, Max effort").textContent).toContain("Opus 5.5 · Max");
+		expect(button(f.view.el, "Model: Opus 5.6, Max effort").textContent).toContain("Opus 5.6 · Max");
 		provider.click();
 		await settle();
 		expect(f.set).toHaveBeenLastCalledWith(
@@ -455,6 +455,30 @@ describe("composer model selector", () => {
 		);
 		expect(button(f.view.el, "Model: GPT-6.3 Astra, High effort, Fast")).toBeTruthy();
 	});
+	it.each([
+		["claude-opus-5-5", "Opus 5.5"],
+		["claude-opus-5-6", "Opus 5.6"],
+	])("offers the one Opus the cloud names, %s, and keeps a conversation already on it", async (modelId, name) => {
+		const f = await setup();
+		f.models.set(session.sessionId, {
+			sessionId: session.sessionId,
+			modelId,
+			reasoningEffort: "max",
+			models: [...GPT_OFFERED, "claude-fable-5-2", modelId],
+			version: 0,
+		});
+		const panel = await open(f.view);
+		expect(button(f.view.el, `Model: ${name}, Max effort`).textContent).toContain(`${name} · Max`);
+		expect(part(panel, "provider").getAttribute("aria-label")).toBe("Switch to GPT");
+		part(panel, "pick").click();
+		expect(listed(panel)).toEqual(["Fable 5.2", name]);
+		expect(choice(panel, name).getAttribute("aria-checked")).toBe("true");
+		choice(panel, "Fable 5.2").click();
+		await settle();
+		await choose(panel, name);
+		expect(f.set).toHaveBeenLastCalledWith(session.sessionId, { modelId }, 1, expect.any(AbortSignal));
+		expect(part(panel, "pick").textContent).toBe(name);
+	});
 	it("offers Extra high on GPT where the cloud names it, and steps Claude's Max down to it", async () => {
 		const f = await setup();
 		const gpt = ["low", "medium", "high", "xhigh"];
@@ -464,7 +488,7 @@ describe("composer model selector", () => {
 			modelId: "gpt-6.3-astra",
 			reasoningEffort: "high",
 			models: ALL_OFFERED,
-			efforts: { "gpt-6.3-astra": gpt, "gpt-6.2-sol": gpt, "claude-fable-5-2": claude, "claude-opus-5-5": claude },
+			efforts: { "gpt-6.3-astra": gpt, "gpt-6.2-sol": gpt, "claude-fable-5-2": claude, "claude-opus-5-6": claude },
 			version: 0,
 		});
 		const panel = await open(f.view);
@@ -547,20 +571,20 @@ describe("composer model selector", () => {
 		const f = await setup();
 		f.models.set(session.sessionId, {
 			sessionId: session.sessionId,
-			modelId: "claude-opus-5-5",
+			modelId: "claude-opus-5-6",
 			reasoningEffort: "max",
 			models: GPT_OFFERED,
 			version: 0,
 		});
 		const panel = await open(f.view);
-		expect(part(panel, "pick").textContent).toBe("Opus 5.5");
+		expect(part(panel, "pick").textContent).toBe("Opus 5.6");
 		const provider = part(panel, "provider") as HTMLButtonElement;
 		expect(provider.hidden).toBe(false);
 		expect(provider.disabled).toBe(false);
 		part(panel, "pick").click();
-		expect(listed(panel)).toEqual(["Opus 5.5"]);
-		expect(choice(panel, "Opus 5.5").getAttribute("aria-checked")).toBe("true");
-		expect(choice(panel, "Opus 5.5").disabled).toBe(true);
+		expect(listed(panel)).toEqual(["Opus 5.6"]);
+		expect(choice(panel, "Opus 5.6").getAttribute("aria-checked")).toBe("true");
+		expect(choice(panel, "Opus 5.6").disabled).toBe(true);
 		expect(document.activeElement).toBe(part(panel, "pick"));
 		provider.click();
 		await settle();
@@ -586,10 +610,10 @@ describe("composer model selector", () => {
 	});
 	it("offers what a cloud before GPT-6.2 Sol names: GPT-6 Astra and GPT-6.1 Sol, Astra first back from Claude", async () => {
 		const f = await setup();
-		const before = ["gpt-6-astra", "gpt-6.1-sol", "claude-fable-5-2", "claude-opus-5-5"];
+		const before = ["gpt-6-astra", "gpt-6.1-sol", "claude-fable-5-2", "claude-opus-5-6"];
 		f.models.set(session.sessionId, {
 			sessionId: session.sessionId,
-			modelId: "claude-opus-5-5",
+			modelId: "claude-opus-5-6",
 			reasoningEffort: "high",
 			models: before,
 			version: 0,

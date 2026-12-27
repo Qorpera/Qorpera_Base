@@ -237,6 +237,7 @@ async function run(kind: string, n: number, port: number): Promise<Record<string
 		ms: Date.now() - t0,
 		exit: code,
 		result: result ? { subtype: result.subtype, isError: result.is_error, text: String(result.result ?? "").slice(0, 80) } : null,
+		helpers: (result?.subagent_stats as Record<string, unknown> | undefined) ?? null,
 		apiRetries: events.filter((event) => event.type === "system" && event.subtype === "api_retry").length,
 		apiRetryErrors: [
 			...new Set(

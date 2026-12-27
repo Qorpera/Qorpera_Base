@@ -347,6 +347,7 @@ export const HOSTED_DB_SCRIPTS = [
 	"scripts/test-folder-core-acceptance.mjs",
 	"scripts/test-folder-key.mjs",
 	"scripts/test-rpc-contracts-live.mjs",
+	"scripts/test-migrations-after-usage-wait.mjs",
 ];
 
 const OWN_SERVER_SCRIPTS = new Set([
@@ -358,6 +359,7 @@ function scriptStartPoints(names) {
 		"20260926034000_runtime_bundle_activation_v128.sql",
 		"20260928489995_runtime_node_agent_exit_placement.sql",
 		"20260930506000_company_machine_repository_retired.sql",
+		"20260930874000_choose_exploration_keeps_staged.sql",
 	].filter((name) => names.includes(name));
 }
 
@@ -391,6 +393,7 @@ const SECOND_LANE = new Set([
 const THIRD_LANE = new Set([
 	"scripts/test-runtime-roll.mjs",
 	"scripts/test-object-gateway-company-creation.mjs",
+	"scripts/test-migrations-after-usage-wait.mjs",
 ]);
 
 export function startInTurn(scripts, environment, lane = () => 0) {

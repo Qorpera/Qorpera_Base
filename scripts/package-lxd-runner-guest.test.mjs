@@ -211,8 +211,6 @@ test("packages the complete pinned LXD runner guest contract", async (t) => {
 		}
 		assert.match(installer, /apt-get install --yes[^\n]*\bcrun\b/);
 		assert.match(installer, /apt-get install --yes[^\n]*\bbubblewrap\b/);
-		// One Claude Code on the image: the pinned unmodified build, never the harness packages' (2.1.231 leaked the
-		// sign-in in the box's set-up; nothing older than 2.1.311 stays).
 		assert.match(installer, /apt-get install --yes[^\n]*\bsshfs\b/);
 		const harness = JSON.parse(await readFile(join(repositoryRoot, "deploy/lxd-runner-guest/harness/package.json"), "utf-8"));
 		assert.deepEqual(Object.keys(harness.dependencies), ["@openai/codex"]);
@@ -480,19 +478,23 @@ test("qorpera-claude-box-stage hands the box its filter, bounds sshfs teardown w
 		);
 		const filter = join(work, "filter");
 		await writeFile(filter, "filter\n");
+		// WHY: the stage looks for a process of this very file, and Ubuntu 26.04 has one file for /bin/false and sleep.
+		const program = join(work, "program");
+		await writeFile(program, "#!/bin/sh\n", { mode: 0o755 });
 		const started = Date.now();
 		const stagePath = join(repositoryRoot, "deploy/claude-box/qorpera-claude-box-stage.sh");
 		const run = spawnSync(
 			"/bin/bash",
 			[
 				"-c",
-				'exec 4</dev/null 5>/dev/null; exec /bin/bash "$1" "$2" "$3" passive /bin/false "$5" -- /bin/sh -c \'while [ ! -s "$1" ]; do sleep 0.01; done; [ "$(cat <&7)" = filter ] || exit 9; exit 7\' _ "$4"',
+				'exec 4</dev/null 5>/dev/null; exec /bin/bash "$1" "$2" "$3" passive "$6" "$5" -- /bin/sh -c \'while [ ! -s "$1" ]; do sleep 0.01; done; [ "$(cat <&7)" = filter ] || exit 9; exit 7\' _ "$4"',
 				"_",
 				stagePath,
 				mnt,
 				stubSshfs,
 				pidFile,
 				filter,
+				program,
 			],
 			{
 				cwd: work,

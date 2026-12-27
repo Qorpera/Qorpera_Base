@@ -152,7 +152,7 @@ function loginLabels(logins: readonly RoutineLogin[], claude: NamedClaude | null
  * the routine index's (`pause_reason`): a member or its agent paused it, it could not start with the access it had, no
  * model account pays for it, or its agent was archived (F2's P15, which pauses an archived agent's routines; the pause
  * stays until a member resumes the routine, also after the agent is active again). */
-function pauseWords(reason: string | undefined, agentName: string): string | null {
+function pauseWords(reason: string | undefined, agentName: string, refusal?: string): string | null {
 	switch (reason) {
 		case "member":
 			return t("Paused by a member");
@@ -163,11 +163,27 @@ function pauseWords(reason: string | undefined, agentName: string): string | nul
 		case "needs_model_account":
 			return t("Paused: no model account pays for it");
 		case "provider_refused":
-			return t("Paused: ChatGPT refused its last runs");
+			return providerRefusalWords(refusal);
 		case "agent_archived":
 			return t("Paused when its agent was archived");
 		default:
 			return null;
+	}
+}
+
+function providerRefusalWords(refusal: string | undefined): string {
+	switch (refusal) {
+		case undefined:
+		case "chatgpt":
+			return t("Paused: ChatGPT refused its last runs");
+		case "model_not_allowed":
+			return t("Paused: the Claude organisation does not allow its model");
+		case "key_no_access":
+			return t("Paused: the Claude API key can't use its model");
+		case "organisation_settings":
+			return t("Paused: the Claude organisation's settings do not allow it");
+		default:
+			return t("Paused: the account that pays refused its last runs");
 	}
 }
 
@@ -642,8 +658,13 @@ export class AgentRoutines {
 		if (routine.pauseReason === "needs_model_account" && this.#claudeOf(routine)) return t("Paused");
 		// Paused as the member sees it: the reason belongs to the read that said paused.
 		return (
-			(routine.status === "paused" ? pauseWords(routine.pauseReason, this.#agent().displayName) : null) ??
-			t("Paused")
+			(routine.status === "paused"
+				? pauseWords(
+						routine.pauseReason,
+						this.#agent().displayName,
+						routine.refusal ?? this.#payers.get(routine.routineId)?.refusal,
+					)
+				: null) ?? t("Paused")
 		);
 	}
 	/** "Paid by you since 4 Oct": the member's own login, another member's, or a company account. */
