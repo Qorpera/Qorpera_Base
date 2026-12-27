@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Claude login usage and resets, step 2: what the pinned, unmodified Claude Code 2.1.325 says and does for a plan's
+"""Claude login usage and resets, step 2: what the pinned, unmodified Claude Code says and does for a plan's
 usage and its limit resets, read against usage-stub.py behind usage-proxy.py (api.anthropic.com only, as the vault
 helper's egress for these reads). No real sign-in: every token is a made-up canary. Claude Code runs as nobody, its
 config folder a private copy. As root (usage-probe.sh makes the binary, the CA and the folder).

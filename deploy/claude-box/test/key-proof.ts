@@ -6,14 +6,14 @@ import { join } from "node:path";
 import { PassThrough, type Writable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { CloudActionReviewChannel } from "../../../packages/runtime/src/cloud-action-review.ts";
-import { type ClaudeCodeBoxOptions, startClaudeCodeBox } from "../../../packages/runtime/src/cloud-claude-box.ts";
+import { CLAUDE_CODE_PIN, type ClaudeCodeBoxOptions, startClaudeCodeBox } from "../../../packages/runtime/src/cloud-claude-box.ts";
 import { ClaudeKeyMeter, type ClaudeKeyReport } from "../../../packages/runtime/src/cloud-claude-key-use.ts";
 import { startClaudeConversationBox } from "../../../packages/runtime/src/cloud-claude-conversation-box.ts";
 import type { CloudClaudeHomeChannel } from "../../../packages/runtime/src/cloud-claude-home-shell.ts";
 import { runCloudClaudeToolSession } from "../../../packages/runtime/src/cloud-claude-tool-session.ts";
 import { type ClaudeWorkerLogins, runClaudeWorker } from "../../../packages/runtime/src/cloud-claude-worker.ts";
 import { CloudNativeCodingRuntime } from "../../../packages/runtime/src/cloud-native-coding-runtime.ts";
-import { nativeRuntimeFailureMetadata } from "../../../packages/runtime/src/cloud-native-failure.ts";
+import { nativeRuntimeFailureCode, nativeRuntimeFailureMetadata } from "../../../packages/runtime/src/cloud-native-failure.ts";
 import { type CloudNativeTool, CloudNativeToolBoundary } from "../../../packages/runtime/src/cloud-native-tool-boundary.ts";
 import { CLOUD_RUNTIME_NATIVE_BINARY_SHA256 } from "../../../packages/runtime/src/cloud-runtime-bundle.generated.ts";
 import { nativeToolAuthorityFixture } from "../../../packages/runtime/test/fixtures/native-tool-authority-fixture.ts";
@@ -30,6 +30,7 @@ export interface KeyProofReply {
 	details?: Fields;
 	startUsage?: Fields;
 	endUsage?: Fields;
+	think?: { readonly seconds: number; readonly tokens: number };
 }
 interface Seen {
 	n: number;
@@ -236,9 +237,16 @@ interface Given {
 	parts?: Partial<typeof configuration>;
 	answers?: Record<string, unknown>;
 	timeoutMs?: number;
+	restricted?: boolean;
 }
 
-const loginFiles = (plan: string) =>
+const RESTRICTED = {
+	modelAccessCache: [
+		{ apiName: "claude-opus-5-6", entitled: false },
+		{ apiName: "claude-opus-5-5", entitled: true },
+	],
+};
+const loginFiles = (plan: string, restricted = false) =>
 	new Map([
 		[
 			".credentials.json" as const,
@@ -254,7 +262,7 @@ const loginFiles = (plan: string) =>
 				}),
 			),
 		],
-		[".claude.json" as const, Buffer.from(JSON.stringify({ hasCompletedOnboarding: true }))],
+		[".claude.json" as const, Buffer.from(JSON.stringify({ hasCompletedOnboarding: true, ...(restricted ? RESTRICTED : {}) }))],
 	]);
 
 const ANSWER = { schema: "qorpera.claude-key-use/v1", stop: false, reason: null, holdUntil: null, remainingMicrousd: null };
@@ -290,7 +298,7 @@ function loginsOf(given: Given): ClaudeWorkerLogins {
 				version: 1,
 				envelopeSha256: "0".repeat(64),
 				fileSha256: {},
-				files: loginFiles(given.login ?? "max"),
+				files: loginFiles(given.login ?? "max", given.restricted),
 			};
 		},
 	};
@@ -375,7 +383,7 @@ async function conversation(
 			proof: { transport: transport(stub.port), extraCa: `${P}/tls/ca.pem` },
 		},
 		boundary,
-		model: "claude-opus-5-5",
+		model: "claude-opus-5-6",
 		effort: "high",
 		root,
 		prompt: "Hello",
@@ -388,7 +396,12 @@ async function conversation(
 		signal: AbortSignal.timeout(given.timeoutMs ?? 60_000),
 	}).then(
 		() => ({ ok: true }),
-		(error: Error) => ({ ok: false, error: error.message, ...nativeRuntimeFailureMetadata(error) }),
+		(error: Error) => ({
+			ok: false,
+			error: error.message,
+			code: nativeRuntimeFailureCode(error),
+			...nativeRuntimeFailureMetadata(error),
+		}),
 	);
 	stub.close();
 	const box = tapped.find((entry) => entry.kind === "conversation");
@@ -539,7 +552,7 @@ async function worker(standIn: StandIn, given: Given, script: Script) {
 					}
 				: {}),
 			prompt: "Do the work.",
-			model: "claude-opus-5-5",
+			model: "claude-opus-5-6",
 			effort: "high",
 			noAccountMemory: true,
 			signal: AbortSignal.timeout(given.timeoutMs ?? 60_000),
@@ -576,19 +589,18 @@ async function workerRun(standIn: StandIn, given: Given & { keyPaysRun?: boolean
 	const bill = biller(given);
 	const started = performance.now();
 	const outcome = await runClaudeWorker({
-		brief: { title: "T", goal: "G", doneWhen: "D", context: null, sources: [], outputFolder: "QorperaOS/x", followUp: null },
+		brief: { title: "T", goal: "G", doneWhen: "D", context: null, sources: [], outputFolder: "QorperaOS/x", followUp: null, claude: { model: "claude-opus-5-6", effort: "high" } },
 		member: "Ada",
 		logins: loginsOf(given),
 		reportKeyUse: bill.report,
 		keyPaysRun: given.keyPaysRun === true,
 		refreshMs: 500,
 		root,
-		launch: (options: Pick<ClaudeCodeBoxOptions, "scratchRoot" | "login" | "prompt" | "signal">) =>
+		launch: (options: Pick<ClaudeCodeBoxOptions, "scratchRoot" | "login" | "prompt" | "signal" | "model" | "effort">) =>
 			startClaudeCodeBox(
 				{
 					...options,
 					configuration,
-					model: "claude-opus-5-5",
 					channel: homeChannel(home),
 					sessionId: randomUUID(),
 					machineId: randomUUID(),
@@ -614,7 +626,7 @@ async function coding(standIn: StandIn, given: Given & { paid: boolean; interfac
 	const { base, root } = runPlace("c-");
 	const { binding, authority } = nativeToolAuthorityFixture();
 	if (given.paid) {
-		const payer = { provider: "anthropic", nativeHarness: "claude-code", model: "claude-opus-5-5" };
+		const payer = { provider: "anthropic", nativeHarness: "claude-code", model: "claude-opus-5-6" };
 		Object.assign(binding, payer);
 		Object.assign(authority.identity, payer);
 	}
@@ -640,7 +652,7 @@ async function coding(standIn: StandIn, given: Given & { paid: boolean; interfac
 		vmId: randomUUID(),
 		harness: "claude-code",
 		model: null,
-		claude: { model: "claude-opus-5-5", effort: "high" },
+		claude: { model: "claude-opus-5-6", effort: "high" },
 		repository: { host: "github.com", owner: "Qorpera", name: "test", baseBranch: "main" },
 		branch: `qorpera/coding/${workerId}`,
 		baseSha: await git("rev-parse", "HEAD"),
@@ -656,7 +668,7 @@ async function coding(standIn: StandIn, given: Given & { paid: boolean; interfac
 	const surfaceSessionId = randomUUID();
 	const staged: unknown[] = [];
 	if (given.interface)
-		Object.assign(work, { repository: null, workspaceKind: "surface_folder", surfaceSessionId, model: "claude-opus-5-5" });
+		Object.assign(work, { repository: null, workspaceKind: "surface_folder", surfaceSessionId, model: "claude-opus-5-6" });
 	const nothing = Object.fromEntries(
 		["repositoryKey", "explorationVariantLabel", "identityContext", "sharedAssets", "pointToChangeTarget"].map((name) => [name, null]),
 	);
@@ -741,7 +753,7 @@ async function coding(standIn: StandIn, given: Given & { paid: boolean; interfac
 			{
 				binding,
 				identity: authority.identity,
-				...(given.paid ? { claude: { model: "claude-opus-5-5", effort: "high" } } : {}),
+				...(given.paid ? { claude: { model: "claude-opus-5-6", effort: "high" } } : {}),
 				...(given.interface ? { surfaceSession } : {}),
 				wake: {
 					kind: "agent",
@@ -941,6 +953,15 @@ const REFUSALS: Record<string, Reply> = {
 		message: "This request would exceed your organization's rate limit.",
 		headers: { "retry-after": "90" },
 	},
+};
+const MODEL_REFUSALS: Record<string, Reply> = {
+	"400 no data kept": {
+		status: 400,
+		error: "invalid_request_error",
+		message: "In order to access this model, your organization or workspace must have data retention enabled.",
+	},
+	"403 the model": { status: 403, error: "permission_error", message: "model: claude-opus-5-6" },
+	"404 the model": { status: 404, error: "not_found_error", message: "model: claude-opus-5-6" },
 };
 const RAISED = { ...ANSWER, remainingMicrousd: 50_000_000 };
 
@@ -1370,11 +1391,45 @@ export const KEY_SCENARIOS: Record<string, (standIn: StandIn) => Promise<void>> 
 				started: answered
 					.filter((event) => event.outcome === "success" || event.exit_code === 0)
 					.map((event) => JSON.stringify([event.output, event.stdout, event.stderr]).slice(0, 160)),
-				versionSaid: answered.some((event) => String(event.stdout).includes("2.1.325")),
+				versionSaid: answered.some((event) => String(event.stdout).includes(CLAUDE_CODE_PIN.version)),
 				result: String(ran.events.find((event) => event.type === "result")?.result).slice(0, 160),
 				stderr: ran.stderr.slice(-300),
 			});
 		}
+	},
+	"key-model": async (standIn) => {
+		const cases = Object.entries(MODEL_REFUSALS).flatMap(([name, reply]) =>
+			[{ key: true }, { login: "max" as const }].map((given) => [name, given, reply] as const),
+		);
+		for (const [name, given, reply] of [
+			...cases,
+			["a restriction kept in the login", { login: "max" as const, restricted: true }, plainConversation] as const,
+		]) {
+			const who = "key" in given ? "key" : "login";
+			const script: Script = typeof reply === "function" ? reply : () => reply;
+			const talk = await conversation(standIn, { ...given, timeoutMs: 30_000 }, script);
+			const models = (ran: { seen: Seen[] }) => ran.seen.map((entry) => entry.model);
+			print(`model/conversation/${who}/${name}`, { ms: talk.ms, outcome: talk.outcome, models: models(talk), reports: talk.reports });
+			const work = await workerRun(standIn, { ...given, timeoutMs: 30_000 }, script);
+			print(`model/worker/${who}/${name}`, { ms: work.ms, outcome: work.outcome, models: models(work), reports: work.reports });
+			const code = await coding(standIn, { ...given, paid: true, timeoutMs: 60_000 }, () => script);
+			print(`model/coding/${who}/${name}`, { ms: code.ms, outcome: code.outcome, models: models(code), reports: code.reports });
+		}
+	},
+	"key-thinking": async (standIn) => {
+		const ran = await conversation(standIn, { key: true }, (seen) =>
+			turnOf(seen) === 0
+				? { think: { seconds: 14, tokens: 500 }, content: [ours("toolu_1", "send_message")], endUsage: { output_tokens: 7_100 } }
+				: { content: [say("Done.")] },
+		);
+		print("thinking/conversation", {
+			outcome: ran.outcome,
+			outputs: ran.reports.map((report) => report.models.map((use) => (use as Fields).output)),
+			estimates: ran.events
+				.map((event) => fields(fields(event.event).delta).estimated_tokens)
+				.filter((tokens) => typeof tokens === "number").length,
+			sentBack: ran.seen[1]?.text.includes('"signature":"c2ln"') ?? null,
+		});
 	},
 	"key-loader": async (standIn) => {
 		const loader = "/usr/lib64/ld-linux-x86-64.so.2";
@@ -1560,7 +1615,7 @@ export const KEY_SCENARIOS: Record<string, (standIn: StandIn) => Promise<void>> 
 				git: [...new Set(ran.commands.filter((command) => command.startsWith("exec git ")))],
 				commands: ran.commands.filter((command) => !command.startsWith("exec git ")).map((command) => command.slice(0, 120)),
 				reviewed: ran.reviewed,
-				snapshotMissed: ran.commands.some((command) => command.startsWith("SNAPSHOT_FILE=")),
+				snapshotMissed: ran.commands.some((command) => command.includes("SNAPSHOT_FILE=/slot/")),
 				result: ran.events.find((event) => event.type === "result")?.result,
 				stderr: ran.stderr.slice(-300),
 			});

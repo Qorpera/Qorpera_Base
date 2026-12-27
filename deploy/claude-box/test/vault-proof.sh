@@ -7,6 +7,7 @@ REPO=$(cd "$HERE/../../.." && pwd)
 W=/var/lib/clu-vault-proof
 S=clu-vault
 SX() { lxc exec $S -- "$@" </dev/null; }
+. "$HERE/pin.sh"
 say() { echo "$(date -u +%H:%M:%S) $*"; }
 up() {
 	for _ in $(seq 1 300); do SX systemctl is-active --quiet basic.target 2>/dev/null && break; sleep 1; done
@@ -26,14 +27,9 @@ build)
 		--alias:@qorpera/contracts=./packages/contracts/src/index.ts \
 		"--banner:js=import { createRequire as __clu_require } from \"node:module\"; const require = __clu_require(import.meta.url);" \
 		--outfile=$W/clu/client.mjs || { echo "BUNDLE FAILED"; exit 1; }
-	pin=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["artifact"]["sha256"])' deploy/first-node/native-claude/linux-x64-artifact.json)
-	install -d -m 0700 $W/cc
-	(cd $W/cc && npm pack --silent "@anthropic-ai/claude-code-linux-x64@2.1.325" >/dev/null && tar xzf ./*.tgz)
-	[[ $(sha256sum $W/cc/package/claude | cut -d' ' -f1) == "$pin" ]] || { echo "NOT THE PINNED CLAUDE CODE"; exit 1; }
-	mv $W/cc/package/claude $W/clu/claude
-	rm -rf $W/cc
+	pinned_claude $W/clu/claude || exit 1
 	cp /opt/qorpera-codex-fence/codex $W/clu/codex
-	say "Claude Code = the pin $pin; Codex $(sha256sum $W/clu/codex | cut -c1-16) (the test VM's pinned fence Codex)"
+	say "Claude Code = the pin $CLAUDE_SHA256; Codex $(sha256sum $W/clu/codex | cut -c1-16) (the test VM's pinned fence Codex)"
 	T=$W/clu/tls
 	openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 -subj "/CN=clu vault proof CA" \
 		-keyout $T/ca.key -out $T/ca.pem 2>/dev/null
@@ -62,7 +58,7 @@ build)
 	kill $PROXY
 	SX rm -rf /root/clu
 	tar -C $W -cf - clu | lxc exec $S -- tar -C /root --no-same-owner -xf -
-	SX bash /root/clu/vault-setup.sh /root/clu
+	SX bash /root/clu/vault-setup.sh /root/clu "$CLAUDE_SHA256"
 	rc=$?
 	rm -rf $W
 	exit $rc

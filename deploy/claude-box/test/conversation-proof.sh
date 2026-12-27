@@ -10,20 +10,14 @@ REPO=$(cd "$HERE/../../.." && pwd)
 P=/opt/qorpera-conv-proof
 B=/var/lib/conv-proof
 L=/var/tmp/conv-proof-parts
-PIN=0dc4f4a9a165fc60
+. "$HERE/pin.sh"
 say() { echo "$(date -u +%H:%M:%S) $*"; }
 [[ -n $BUNDLE_ONLY ]] || trap 'rm -rf $P $B $L; ls -d $P $B $L 2>&1 | sed "s/^/left: /"' EXIT
 cd "$REPO" || exit 2
 rm -rf $P $B $L
 install -d -m 0755 $L $P $P/src $P/test $P/tls $P/runtime $P/runtime/src
 parts() {
-	if [[ $(sha256sum /home/tester/claude-engine-20261226/claude 2>/dev/null | cut -c1-16) == "$PIN" ]]; then
-		cp /home/tester/claude-engine-20261226/claude $L/claude
-	else
-		(cd $L && npm pack --silent "@anthropic-ai/claude-code-linux-x64@2.1.325" >/dev/null && tar xzf ./*.tgz && mv package/claude claude && rm -rf package ./*.tgz)
-	fi
-	[[ $(sha256sum $L/claude | cut -c1-16) == "$PIN" ]] || { echo "Claude Code is not the pin"; exit 1; }
-	install -m 0555 $L/claude $P/claude
+	pinned_claude $P/claude || exit 1
 	install -m 0444 packages/runtime/src/cloud-native-isolation-child.ts $P/src/cloud-native-isolation-child.ts
 	client() { npx esbuild "$1" --bundle --platform=node --format=esm --target=node22 --log-level=warning --outfile="$2"; }
 	client packages/runtime/src/cloud-claude-home-shell-client.ts $P/src/client.mjs
