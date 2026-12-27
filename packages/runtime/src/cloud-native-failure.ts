@@ -39,12 +39,23 @@ export interface NativeRuntimeFailureMetadata {
 }
 
 /** Codex's `codexErrorInfo` discriminants without a payload, as pinned. */
-const CODEX_ERROR_NAMES: readonly string[] = [
+export const CODEX_ERROR_NAMES: readonly string[] = [
 	"contextWindowExceeded",
 	"sessionBudgetExceeded",
 	"usageLimitExceeded",
+	"apiKeySpendLimitExceeded",
+	"projectSpendLimitExceeded",
+	"organizationSpendLimitExceeded",
+	"rateLimitExceeded",
+	"flexUnavailable",
 	"serverOverloaded",
+	"modelNotFound",
+	"policyCapacityUnavailable",
 	"cyberPolicy",
+	"bioPolicy",
+	"misalignmentPolicyViolation",
+	"tooManyDenials",
+	"inferenceHookDenied",
 	"internalServerError",
 	"unauthorized",
 	"badRequest",
@@ -141,6 +152,7 @@ export function assertNativeEngine(nativeHarness: string): void {
 /** Pinned Codex discriminants only; context budgets and arbitrary 429 text are not quota exhaustion. */
 export function nativeRuntimeUsageSignal(value: unknown): NativeRuntimeUsageSignal | null {
 	if (value === "usageLimitExceeded") return "usage_limit";
+	if (value === "rateLimitExceeded") return "rate_limited";
 	if (value === "unauthorized") return "sign_in_refused";
 	if (value === "serverOverloaded" || value === "internalServerError") return "provider_outage";
 	if (!value || typeof value !== "object" || Array.isArray(value)) return null;

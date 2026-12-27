@@ -9,10 +9,10 @@ export interface RpcCatalogEntry {
 }
 
 export const RPC_CATALOG_META = {
-	migrationCount: 1007,
-	lastMigration: "20260930989000_claude_engine_runs_conversations.sql",
-	migrationsSha256: "54c9279328dae545999513a05f13679b83099eec895cf2dfc5eaefdcd935424f",
-	rpcCount: 3191,
+	migrationCount: 1009,
+	lastMigration: "20260930994000_coding_company_payer_kind.sql",
+	migrationsSha256: "6c5ffc60eaa37dc4ab1db1d6ddb75e077257ec23978cf65fdbc2336b445bc299",
+	rpcCount: 3194,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -2542,6 +2542,8 @@ export const RPC_CATALOG = {
 	qorpera_routine_occurrence_lifecycle: { overloads: [{ r: [], o: [] }], roles: ["service_role"] },
 	qorpera_routine_occurrence_recorded: { overloads: [{ r: [], o: [] }], roles: ["service_role"] },
 	qorpera_routine_pending_follows_routine: { overloads: [{ r: [], o: [] }], roles: [] },
+	qorpera_routine_provider_refusal: { overloads: [{ r: [], o: [] }], roles: [] },
+	qorpera_routine_refusal_pause_ended: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_routine_resume_restarts_schedule: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_routine_schedule_timing: { overloads: [{ r: ["p_trigger"], o: [] }], roles: [] },
 	qorpera_routine_stop_unseen: { overloads: [{ r: ["p_routine_id"], o: [] }], roles: [] },
@@ -2573,6 +2575,7 @@ export const RPC_CATALOG = {
 	qorpera_run_no_progress_since: { overloads: [{ r: ["p_run_id","p_started_at"], o: [] }], roles: [] },
 	qorpera_run_rate_limit_pause: { overloads: [{ r: ["p_run_id"], o: [] }], roles: [] },
 	qorpera_run_rate_limited: { overloads: [{ r: ["p_run_id"], o: [] }], roles: [] },
+	qorpera_run_refused_by_provider: { overloads: [{ r: ["p_run_id"], o: [] }], roles: [] },
 	qorpera_run_resumes_from_log: { overloads: [{ r: ["p_run_id"], o: [] }], roles: [] },
 	qorpera_run_resumes_from_receipts: { overloads: [{ r: ["p_run_id"], o: [] }], roles: [] },
 	qorpera_run_review_origin: { overloads: [{ r: ["p_run"], o: [] }], roles: [] },
