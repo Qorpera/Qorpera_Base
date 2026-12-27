@@ -302,6 +302,28 @@ describe("shared drafts above the composer", () => {
 		expect(status.hidden).toBe(true);
 	});
 
+	it("never shares a draft with an Anthropic API key in it, the member's own or a teammate's", async () => {
+		const s = await setup([draft(userB.id, "Plan", 3)]);
+		s.put.mockResolvedValue({ status: "ok", draft: draft(userB.id, "Plan x", 4, { editorUserId: userA.id }) });
+		s.notches()[0]!.click();
+		await settle();
+		const status = s.panel()!.querySelector<HTMLElement>(".draft-panel-status")!;
+		type(s.panelInput(), "Plan sk-ant-api03-FixtureKeyNotReal0123456789");
+		await vi.advanceTimersByTimeAsync(20_000);
+		expect(s.put).not.toHaveBeenCalled();
+		expect(status.textContent).toBe(
+			"This has an Anthropic API key in it, so it was not sent. Take the key out. A key belongs only in Settings → AI subscriptions.",
+		);
+		type(s.panelInput(), "Plan x");
+		await vi.advanceTimersByTimeAsync(310);
+		expect(s.put).toHaveBeenCalledWith(roomId, userB.id, 3, "Plan x", []);
+		s.put.mockClear();
+		type(s.composer(), "Mine sk-ant-api03-FixtureKeyNotReal0123456789");
+		await vi.advanceTimersByTimeAsync(20_000);
+		expect(s.put).not.toHaveBeenCalled();
+		expect(document.body.textContent).toContain("so it was not sent");
+	});
+
 	it("writes a text shortened just before its panel closes (quotes follow-up F2)", async () => {
 		const s = await setup([draft(userB.id, "Plan", 3)]);
 		s.notches()[0]!.click();

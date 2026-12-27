@@ -1292,6 +1292,7 @@ export class SessionExecutionView {
 	}
 
 	#claudeLine(claude: SessionClaude, refusalShown: boolean): HTMLElement | null {
+		if (this.#claudeAsk) return this.#claudeCard();
 		if (!claudeCanPay(claude)) {
 			const idle = this.#claudeLogins?.some((login) => login.kind === "api_key") && !this.#claudeInUse();
 			if (refusalShown && !idle) return null;
@@ -1476,7 +1477,12 @@ export class SessionExecutionView {
 		if (signIn) return signInAgain;
 		if (atLimit.length)
 			return t("Your model accounts have reached their usage limits. Sending resumes when an account resets.");
-		if (this.#claudeLogins?.some((login) => login.kind === "api_key" && !login.needsSignIn))
+		const key = this.#claudeLogins?.find((login) => login.kind === "api_key" && !login.needsSignIn);
+		if (key && !this.#claudeInUse())
+			return t(
+				"Your Claude API key is not in use. Press Use this in Settings → AI subscriptions, or connect ChatGPT there.",
+			);
+		if (key?.inUse)
 			return t(
 				"This conversation runs on ChatGPT. Choose Claude as its model to use your API key, or connect ChatGPT in Settings → AI subscriptions.",
 			);

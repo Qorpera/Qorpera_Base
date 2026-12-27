@@ -211,6 +211,24 @@ describe("rewriting a state file", () => {
 		expect(fake.text(PATH)).toContain("name: Launch day");
 	});
 
+	it("takes no new Anthropic API key, but still changes a file that already holds one", async () => {
+		const key = "sk-ant-api03-FixtureKeyNotReal0123456789";
+		const fake = folderFake();
+		fake.put(PATH, `${group("Launch")}\n${key}\n`);
+		const options = (rewrite: (text: string) => string) => ({
+			locate: async () => PATH,
+			rewrite,
+			key: () => `web:test:${crypto.randomUUID()}`,
+			gone: "Gone.",
+			failure: "Not saved.",
+		});
+		const rename = options((text) => text.replace("name: Launch", "name: Launch day"));
+		await expect(rewriteStateFile(fake.folder, rename, signal(), check)).resolves.toBe(true);
+		const paste = options((text) => `${text}${key}other\n`);
+		await expect(rewriteStateFile(fake.folder, paste, signal(), check)).rejects.toThrow("so it was not sent");
+		expect(fake.commits).toHaveLength(1);
+	});
+
 	it("says the file is gone when it has no path or no entry", async () => {
 		const fake = folderFake();
 		const options = {

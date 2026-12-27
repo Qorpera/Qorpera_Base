@@ -3788,6 +3788,26 @@ describe("a routine on a Claude login", () => {
 		expect(none.log).toEqual([CONSENT, SPONSOR, "commit"]);
 	});
 
+	it("writes no Anthropic API key into a routine, and says so in the form", async () => {
+		const prompt = "Use sk-ant-api03-FixtureKeyNotReal0123456789";
+		const fake = seeded();
+		const f = writer(fake);
+		await expect(f.routines.save(newDraft({ prompt }), account, "one")).rejects.toThrow("so it was not sent");
+		const opened = await f.routines.open(indexed(routineText()));
+		await expect(f.routines.save(editDraft(opened, { prompt }), account, "two")).rejects.toThrow(
+			"so it was not sent",
+		);
+		expect(fake.commits).toHaveLength(0);
+
+		const g = mountFolder([], { fake: seeded({ text: null }) });
+		await openEditor(g.view, "New routine");
+		field(g.view.el, "Routine name").value = "Weekly close";
+		field<HTMLTextAreaElement>(g.view.el, "What to do").value = prompt;
+		click(g.view.el, "Save");
+		await vi.waitFor(() => expect(status(g.view.el)).toContain("so it was not sent"));
+		g.stop.abort();
+	});
+
 	it("saves nothing when Claude can't pay for the routine", async () => {
 		const f = writer(seeded({ text: null }), undefined, () => {
 			throw refused();

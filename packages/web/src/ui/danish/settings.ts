@@ -901,7 +901,7 @@ export const SETTINGS: Record<string, string> = {
 		"Qorpera kunne ikke se, om nøglen blev gemt. Tryk på Opdater, før du prøver igen.",
 	"The key could not be saved. Paste it and try again.": "Nøglen kunne ikke gemmes. Sæt den ind, og prøv igen.",
 	"The key is saved and in use. Choose Claude under Default models to use it for new chats and coding.":
-		"Nøglen er gemt og i brug. Vælg Claude under Indstillinger → AI-abonnementertandardmodeller for at bruge den til nye chats og kodning.",
+		"Nøglen er gemt og i brug. Vælg Claude under Standardmodeller for at bruge den til nye chats og kodning.",
 	"The key is saved.": "Nøglen er gemt.",
 	"The key is saved. Anthropic could not check it yet.": "Nøglen er gemt. Anthropic kunne ikke tjekke den endnu.",
 	"The monthly limit could not be saved. Try again.": "Den månedlige grænse kunne ikke gemmes. Prøv igen.",
@@ -921,4 +921,6 @@ export const SETTINGS: Record<string, string> = {
 	"Sign out and use the key": "Log ud, og brug nøglen",
 	"Default for background workers, coding sessions, Studio, and Ops. A Claude model runs on your Claude API key.":
 		"Standard til baggrundsmedarbejdere, kodesessioner, Studio og Ops. En Claude-model kører på din Claude API-nøgle.",
+	"You already have a Claude API key, so this one was not saved. Use Replace key on it instead.":
+		"Du har allerede en Claude API-nøgle, så denne blev ikke gemt. Brug Udskift nøgle på den i stedet.",
 };

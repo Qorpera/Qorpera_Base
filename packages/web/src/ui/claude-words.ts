@@ -61,12 +61,6 @@ export function deadClaudeKey(): string {
 	return t("Your Claude API key no longer works. Add a new one in Settings → AI subscriptions.");
 }
 
-export function claudeKeyInText(): string {
-	return t(
-		"This has an Anthropic API key in it, so it was not sent. Take the key out. A key belongs only in Settings → AI subscriptions.",
-	);
-}
-
 export function claudeCosts(): string {
 	return t("Anthropic bills you for what Claude uses.");
 }

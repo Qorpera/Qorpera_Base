@@ -11,6 +11,8 @@ import {
 	freeCompanyStateName,
 	parseCompanyStateFile,
 } from "@qorpera/cloud-client/company-state-files";
+import { addsClaudeKey } from "./claude-key-text.ts";
+import { ClaudeKeyInTextError, refuseClaudeKey } from "./client.ts";
 
 /*
  * A member's changes to a folder-v2 company's state files (folder core C4, P34a-2;
@@ -169,6 +171,7 @@ export async function createStateFolder(
 	signal: AbortSignal,
 	check: () => void,
 ): Promise<string> {
+	refuseClaudeKey([creation.name, creation.contents]);
 	const taken = await folderNames(folder, creation.parent, signal);
 	check();
 	for (const name of creation.reserved ?? []) taken.add(name);
@@ -224,6 +227,7 @@ export async function rewriteStateFile(
 		if (path === null || current === null) throw new Error(options.gone);
 		const text = options.rewrite(current.text, path);
 		if (text === null) return false;
+		if (addsClaudeKey(text, current.text)) throw new ClaudeKeyInTextError();
 		const parsed = parseStateFile(path, text);
 		if (!parsed.ok) throw invalid(options.failure, parsed.problems);
 		if (options.beforeWrite) {

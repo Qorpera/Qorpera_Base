@@ -53,7 +53,7 @@ import {
 	type SurfaceWorkspace,
 } from "@qorpera/contracts";
 import { holdsClaudeKey } from "../cloud/claude-key-text.ts";
-import { claudeKeyInText } from "../ui/claude-words.ts";
+import { claudeKeyInText } from "../cloud/client.ts";
 import { phrase, t } from "../ui/preferences.ts";
 import { type SurfaceFigureId, surfaceFigureIcon } from "../ui/surface-figure.ts";
 import { deepEqual } from "./deep-equal.ts";

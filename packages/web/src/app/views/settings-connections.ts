@@ -12,6 +12,7 @@ import {
 	type WebClaudeKey,
 } from "../../cloud/claude-key.ts";
 import { startsAsClaudeKey } from "../../cloud/claude-key-text.ts";
+import { CloudRpcError } from "../../cloud/client.ts";
 import type { WebDefaultModels } from "../../cloud/default-models.ts";
 import { formatUsdCents, formatUsdMicrodollars } from "../../cloud/gemini-key.ts";
 import {
@@ -942,19 +943,24 @@ export class ConnectionsView {
 			checked = (await key.client.save(input, signal)).checked;
 		} catch (error) {
 			if (signal.aborted) return undefined;
+			if (error instanceof ClaudeKeyRefusedError) return keyRefusal(error.reason);
+			if (error instanceof CloudRpcError) {
+				void this.#refresh();
+				return error.code === "23505"
+					? t("You already have a Claude API key, so this one was not saved. Use Replace key on it instead.")
+					: t("The key could not be saved. Paste it and try again.");
+			}
+			const hint = `…${input.apiKey.trim().slice(-4)}`;
 			let made: boolean;
 			try {
 				made = (await this.#client.listClaudeLogins!(signal)).logins.some(
-					(login) => login.kind === "api_key" && !before.has(login.loginId),
+					(login) => login.kind === "api_key" && !before.has(login.loginId) && login.keyHint === hint,
 				);
 			} catch {
 				return t("Qorpera could not see whether the key was saved. Press Refresh before you try again.");
 			}
 			if (signal.aborted) return undefined;
-			if (!made)
-				return error instanceof ClaudeKeyRefusedError
-					? keyRefusal(error.reason)
-					: t("The key could not be saved. Paste it and try again.");
+			if (!made) return t("The key could not be saved. Paste it and try again.");
 		}
 		let defaulted = true;
 		if (input.use && !input.replace) defaulted = await useClaudeByDefault(key.defaults, signal).catch(() => false);

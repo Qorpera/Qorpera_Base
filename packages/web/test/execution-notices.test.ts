@@ -649,12 +649,12 @@ describe("work that waits for the member's Claude login", () => {
 			],
 			[
 				routine("ended"),
-				"Morning brief is paused because your Claude API key no longer pays for it here. Add a key in Settings, then turn it on again.",
+				"Morning brief is paused because your Claude API key no longer pays for it here. Add a key in Settings and press Use this, then turn it on again.",
 				true,
 			],
 			[
 				routine("ended", {}, true),
-				"Morning brief is paused because your Claude API key no longer pays for it here. It goes on by itself once you add a key in Settings.",
+				"Morning brief is paused because your Claude API key no longer pays for it here. It goes on by itself once a key is in use in Settings.",
 				true,
 			],
 			[

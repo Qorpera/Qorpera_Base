@@ -91,7 +91,7 @@ function keyLine(claude: SurfaceClaude): string {
 			return t("Your Claude API key is busy with other work. Work here starts when there is room.");
 		case "ended":
 			return t(
-				"Your Claude API key no longer pays for work here, so it has stopped. Add a key in Settings → AI subscriptions, then reply here to go on.",
+				"Your Claude API key no longer pays for work here, so it has stopped. Add a key in Settings → AI subscriptions and press Use this, then reply here to go on.",
 			);
 		case "off":
 			return t("Claude can't run work here right now.");
@@ -147,7 +147,7 @@ export function claudeFailure(session: SurfaceSession): string | undefined {
 				});
 	if (claude.kind === "api_key" && (claude.state === "ended" || claude.state === "sign_in"))
 		return t(
-			"The work stopped because your Claude API key no longer works. Add a key in Settings → AI subscriptions, then reply here to go on.",
+			"The work stopped because your Claude API key no longer works. Add a key in Settings → AI subscriptions and press Use this, then reply here to go on.",
 		);
 	if (claude.state === "ended" || claude.state === "sign_in")
 		return t(
@@ -195,7 +195,7 @@ export function automationClaudeNote(automation: SurfaceAutomationSummary): stri
 		case "ended":
 			if (claude.kind === "api_key")
 				return t(
-					"Your Claude API key no longer pays for it. Add a key in Settings, and it starts by itself at its next time",
+					"Your Claude API key no longer pays for it. Once a key is in use in Settings, it starts by itself at its next time",
 				);
 			return own
 				? t(
@@ -221,7 +221,7 @@ export function routineClaudeNote(claude: SurfaceClaude, running: boolean, canWr
 			if (claude.kind === "api_key")
 				return canWrite
 					? t(
-							"Paused: your Claude API key no longer pays for it here. Add a key in Settings, then turn it on again",
+							"Paused: your Claude API key no longer pays for it here. Add a key in Settings and press Use this, then turn it on again",
 						)
 					: t("Paused: your Claude API key no longer pays for it here");
 			return canWrite

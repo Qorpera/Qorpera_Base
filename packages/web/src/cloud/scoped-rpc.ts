@@ -1,7 +1,7 @@
 import { readBoundedCloudResponse } from "@qorpera/cloud-client/cloud-request";
 import { parseServerTiming, QORPERA_TRACE_ID_HEADER, SERVER_TIMING_HEADER } from "@qorpera/contracts";
 import { withScopedCloudDeadline } from "./abort-scope.ts";
-import { type Cloud, CloudRpcError } from "./client.ts";
+import { type Cloud, CloudRpcError, refuseClaudeKey } from "./client.ts";
 
 const ACCESS_TOKEN_PATTERN = /^[A-Za-z0-9._~-]{1,8192}$/;
 
@@ -79,6 +79,7 @@ export async function fetchScopedCloudRpc(options: ScopedCloudRpcFetchOptions): 
 		deadline.throwIfAborted();
 		checkCurrent();
 	};
+	refuseClaudeKey(body);
 	check();
 	const { data, error } = await cloud.supabase.auth.getSession();
 	check();

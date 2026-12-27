@@ -36,6 +36,22 @@ function silentCloud(): { cloud: Cloud; asked: string[] } {
 	return { cloud, asked };
 }
 
+describe("a call with an Anthropic API key in it", () => {
+	it("never leaves the browser, whatever it is for, and says why", async () => {
+		const { cloud, asked } = silentCloud();
+		const key = "sk-ant-api03-FixtureKeyNotReal0123456789";
+		for (const args of [{ p_body: `Use ${key}` }, { p_answer: { values: [key] } }, { p_items: [{ text: key }] }]) {
+			await expect(cloud.rpc("qorpera_send_member_mail", args)).rejects.toThrow(
+				"This has an Anthropic API key in it, so it was not sent. Take the key out. A key belongs only in Settings → AI subscriptions.",
+			);
+			expect(() => cloud.supabase.rpc("qorpera_update_surface_automation", args)).toThrow("so it was not sent");
+		}
+		expect(asked).toEqual([]);
+		void cloud.rpc("qorpera_send_member_mail", { p_body: "A key starts with sk-ant-" }).catch(() => undefined);
+		await vi.waitFor(() => expect(asked).toHaveLength(1));
+	});
+});
+
 describe("a cloud that never answers", () => {
 	it("gives up on a database call after twenty seconds, as a lost connection", async () => {
 		vi.useFakeTimers();

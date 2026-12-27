@@ -994,9 +994,10 @@ export const CONVERSATION: Record<string, string> = {
 		"Den sidste kørsel af {title} blev ikke færdig, fordi din Claude API-nøgle ikke længere kan betale for den.",
 	"{title} is paused because your Claude API key no longer pays for it here.":
 		"{title} er sat på pause, fordi din Claude API-nøgle ikke længere kan betale for den.",
-	"It goes on by itself once you add a key in Settings.":
-		"Den fortsætter selv, når du har tilføjet en nøgle under Indstillinger.",
-	"Add a key in Settings, then turn it on again.": "Tilføj en nøgle under Indstillinger, og slå den til igen.",
+	"It goes on by itself once a key is in use in Settings.":
+		"Den fortsætter selv, når en nøgle er i brug under Indstillinger.",
+	"Add a key in Settings and press Use this, then turn it on again.":
+		"Tilføj en nøgle under Indstillinger, tryk på Brug denne, og slå den så til igen.",
 	"Use your API key for new Claude work?": "Skal nyt Claude-arbejde bruge din API-nøgle?",
 	"Use the key": "Brug nøglen",
 	"Or keep going with {other}.": "Eller fortsæt med {other}.",
@@ -1032,8 +1033,8 @@ export const CONVERSATION: Record<string, string> = {
 		"Din Claude API-nøgle kunne ikke betale for sessionen, så den kunne ikke køre. Tilføj en ny under Indstillinger, AI-abonnementer, og send så en besked for at fortsætte.",
 	"This waited for a working Claude API key. A newer message went on without it.":
 		"Det her ventede på en Claude API-nøgle, der virker. En nyere besked gik videre uden det.",
-	"The Claude API key that paid for this work is gone, so the work stopped. Add a key in Settings → AI subscriptions, or choose another model for this conversation.":
-		"Den Claude API-nøgle, der betalte for arbejdet, er væk, så arbejdet stoppede. Tilføj en nøgle under Indstillinger → AI-abonnementer, eller vælg en anden model til samtalen.",
+	"The Claude API key that paid for this work is gone, so the work stopped. Add a key in Settings → AI subscriptions and press Use this, or choose another model for this conversation.":
+		"Den Claude API-nøgle, der betalte for arbejdet, er væk, så arbejdet stoppede. Tilføj en nøgle under Indstillinger → AI-abonnementer, og tryk på Brug denne, eller vælg en anden model til samtalen.",
 	"Claude turned this run away because too many requests came at once. Your API key is fine.":
 		"Claude afviste kørslen, fordi der kom for mange forespørgsler på én gang. Din API-nøgle fejler ikke noget.",
 	"Claude no longer accepts your API key, so the work stopped. Add a new one in Settings → AI subscriptions.":
@@ -1066,4 +1067,6 @@ export const CONVERSATION: Record<string, string> = {
 		"Claude afviste eller kunne ikke svare på sessionens forespørgsel. Tjek hos Anthropic, hvad din API-nøgle må bruge. Arbejdsområdet er gemt; en opfølgning fortsætter det.",
 	"Claude refused or could not answer the session's request. The member whose account pays for it can look at it in Settings → AI subscriptions. The workspace is kept; a follow-up continues it.":
 		"Claude afviste eller kunne ikke svare på sessionens forespørgsel. Det medlem, hvis konto betaler, kan se på den under Indstillinger → AI-abonnementer. Arbejdsområdet er gemt; en opfølgning fortsætter det.",
+	"Your Claude API key is not in use. Press Use this in Settings → AI subscriptions, or connect ChatGPT there.":
+		"Din Claude API-nøgle er ikke i brug. Tryk på Brug denne under Indstillinger → AI-abonnementer, eller forbind ChatGPT samme sted.",
 };

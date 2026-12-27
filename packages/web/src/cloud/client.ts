@@ -1,5 +1,6 @@
 import { parseServerTiming, QORPERA_TRACE_ID_HEADER, SERVER_TIMING_HEADER, TraceRecorder } from "@qorpera/contracts";
 import { createClient, navigatorLock, processLock, type SupabaseClient } from "@supabase/supabase-js";
+import { holdsClaudeKey } from "./claude-key-text.ts";
 import type { CloudConfig } from "./config.ts";
 
 export class CloudRpcError extends Error {
@@ -355,6 +356,11 @@ export function createCloud(config: CloudConfig): Cloud {
 		},
 		realtime: { params: { eventsPerSecond: 10 } },
 	});
+	const send = supabase.rpc.bind(supabase);
+	supabase.rpc = ((...call: Parameters<typeof send>) => {
+		refuseClaudeKey(call[1]);
+		return send(...call);
+	}) as typeof supabase.rpc;
 	return {
 		config,
 		supabase,
@@ -405,6 +411,22 @@ let t: (source: string) => string = (source) => source;
 
 export function translateCloudErrors(translate: (source: string) => string): void {
 	t = translate;
+}
+
+export class ClaudeKeyInTextError extends Error {
+	constructor() {
+		super(claudeKeyInText());
+	}
+}
+
+export function claudeKeyInText(): string {
+	return t(
+		"This has an Anthropic API key in it, so it was not sent. Take the key out. A key belongs only in Settings → AI subscriptions.",
+	);
+}
+
+export function refuseClaudeKey(value: unknown): void {
+	if (holdsClaudeKey(value)) throw new ClaudeKeyInTextError();
 }
 
 export function claudeKeyRefusal(): string {
