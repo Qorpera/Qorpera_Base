@@ -12,7 +12,14 @@ export const CLAUDE_KEYS_URL = "https://platform.claude.com/settings/keys";
 
 const API_KEY = /^sk-ant-api03-[A-Za-z0-9_-]{20,240}$/;
 const CAPABILITY_PATTERN = /^[A-Za-z0-9_-]{32,256}$/;
-const REFUSALS = ["not_a_key", "wrong_kind", "not_accepted", "needs_workspace", "no_model"] as const;
+const REFUSALS = [
+	"not_a_key",
+	"wrong_kind",
+	"not_accepted",
+	"needs_workspace",
+	"no_model",
+	"model_not_allowed",
+] as const;
 
 export type ClaudeKeyRefusal = (typeof REFUSALS)[number];
 

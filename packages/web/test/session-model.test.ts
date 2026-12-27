@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CloudRpcError } from "../src/cloud/client.ts";
-import { createWebSessionModel } from "../src/cloud/session-model.ts";
+import { createWebSessionModel, modelName, modelProvider, SESSION_MODELS } from "../src/cloud/session-model.ts";
 import { deferred, fixture, id, session, settle, userA, userB } from "./fixtures.ts";
 
 afterEach(() => {
@@ -76,10 +76,19 @@ describe("conversation model transport", () => {
 		await expect(f.control.read(session.sessionId)).rejects.toThrow("Invalid conversation model response.");
 	});
 
+	it("offers Opus 5.6 alone, and still names work that ran on Opus 5.5 as Claude's", () => {
+		expect(SESSION_MODELS.filter((item) => item.provider === "anthropic").map((item) => item.name)).toEqual([
+			"Fable 5.2",
+			"Opus 5.6",
+		]);
+		expect(modelName("claude-opus-5-5")).toBe("Opus 5.5");
+		expect(modelProvider("claude-opus-5-5")).toBe("anthropic");
+	});
+
 	it("keeps the cloud's code when Claude may not be picked, and its words out of the message", async () => {
 		const f = setup();
 		f.fetch.mockResolvedValueOnce(Response.json({ code: "QRC02", message: "server words" }, { status: 403 }));
-		await expect(f.control.set(session.sessionId, { modelId: "claude-opus-5-5" }, 0)).rejects.toMatchObject({
+		await expect(f.control.set(session.sessionId, { modelId: "claude-opus-5-6" }, 0)).rejects.toMatchObject({
 			code: "QRC02",
 			status: 403,
 			message: "You do not have permission to select this conversation's model.",
@@ -265,7 +274,8 @@ describe("conversation model transport", () => {
 
 	it.each([
 		{ modelId: "gpt-6-sol" },
-		{ modelId: "claude-opus-5-5", reasoningEffort: "ultra" },
+		{ modelId: "claude-opus-5-5" },
+		{ modelId: "claude-opus-5-6", reasoningEffort: "ultra" },
 		{ modelId: "gpt-6.3-astra", reasoningEffort: "max" },
 	])("refuses a selection the client does not offer %j", async (selection) => {
 		const f = setup();
@@ -303,11 +313,11 @@ describe("conversation model transport", () => {
 	it("saves a Claude model with an effort only Claude has", async () => {
 		const f = setup();
 		f.fetch.mockResolvedValueOnce(
-			Response.json({ ...model, model_id: "claude-opus-5-5", reasoning_effort: "max", version: 1 }),
+			Response.json({ ...model, model_id: "claude-opus-5-6", reasoning_effort: "max", version: 1 }),
 		);
 		expect(
-			await f.control.set(session.sessionId, { modelId: "claude-opus-5-5", reasoningEffort: "max" }, 0),
-		).toMatchObject({ modelId: "claude-opus-5-5", reasoningEffort: "max" });
+			await f.control.set(session.sessionId, { modelId: "claude-opus-5-6", reasoningEffort: "max" }, 0),
+		).toMatchObject({ modelId: "claude-opus-5-6", reasoningEffort: "max" });
 	});
 
 	it("reads and saves Gemini 4 Neon with cap status and rejects max effort", async () => {

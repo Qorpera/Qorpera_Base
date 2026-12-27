@@ -2416,6 +2416,20 @@ default. Migration 20260930784000. Built, not live: Claude goes live with the
 release cut whose bundle declares `claudeChoice`; GPT-6.1 Sol with the
 migration.
 
+2026-12-27 amendment: Opus 5.6 replaces Opus 5.5 (founder: "we need to update
+qorperas claude models with opus 5.6 instead of 5.5"). Migration
+`20260930998000`. Wherever Claude is offered, picked or used by default, the
+models are `claude-opus-5-6` and `claude-fable-5-2`; stored choices of
+`claude-opus-5-5` move to 5.6 and 5.5 is not offered beside it. A finished run,
+its cost and its usage record keep the model that ran, and the app still names
+it "Opus 5.5". Opus 5.6 normally needs 30-day data retention, as Fable 5.2 does,
+and is off on an Enterprise plan until an admin turns it on. A refusal for either
+reason is neither a refused sign-in nor a refused key: it holds no login, moves
+no work to another model, and ends the run with `CLAUDE_MODEL_NOT_ALLOWED`
+(coding: `CODING_CLAUDE_MODEL_NOT_ALLOWED`), which tells the member to ask their
+Claude organisation's admin. A new key refused for it is not saved
+(`model_not_allowed`).
+
 2026-11-16 amendment: Extra high on GPT (founder, 16 November, asked "Extra
 high only for GPT, or Extra high and Max?": "Extra high only"). A conversation
 on a GPT model may pick effort `xhigh`; `max` stays Claude only, and `xhigh`
@@ -2730,7 +2744,7 @@ Migrations `20260930993000` and `20260930995000`. Off until a release declares
    todo or human task. Never a file, an event, code, an app or data. Only work
    its owner or their agents did on a todo brings a chosen time forward.
 5. **Its runs** are the owner's. They use the owner's Claude model for
-   conversations, else Opus 5.5, at the routine's effort. An automation keeps the
+   conversations, else Opus 5.6, at the routine's effort. An automation keeps the
    model and effort of the run that made it. What the run starts follows the
    rules for a conversation on Claude: helpers, coworkers, coding, Interface
    sessions, hires and Claude Code workers.

@@ -1234,7 +1234,12 @@ Off until a release declares `claudeKeys` beside `claudeEngine`. A key is a Clau
   limit and In use of the old one as they are when the save completes.
   Refusals: 23505 (the caller has a key here, also one that no longer works: ask, then send `p_replace`), 55000 (not open
   here, or `p_replace` with no key to replace: start over as a new key), 42501 (not an editor). The key itself goes from the browser to `serviceOrigin` only, never to an RPC. After any
-  failed save read the list again before saying anything: the save may have gone through.
+  failed save read the list again before saying anything: the save may have gone through. A refused key answers 422
+  `{schema: 'qorpera.claude-key-refused/v1', reason}`: `not_a_key`, `wrong_kind`, `not_accepted`, `needs_workspace`,
+  `no_model` or `model_not_allowed` (the key's organisation does not allow Opus 5.6). Treat an unknown reason as
+  `not_accepted`.
+- A run that ends with `[code=CLAUDE_MODEL_NOT_ALLOWED]`, or a coding session with `CODING_CLAUDE_MODEL_NOT_ALLOWED`:
+  the payer's Claude organisation does not allow the model. Say to ask its admin; the login or key itself is fine.
 - `qorpera_use_claude_login(p_login_id, p_costs_money default false)` and `qorpera_sign_out_claude_login(p_login_id,
   p_next_login_id default null, p_costs_money default false, p_none default false)`. Moving new Claude work to a key from a
   plan or from none needs `p_costs_money`, else `QRC05` (409): say that Anthropic bills for it, then ask again. `p_none`

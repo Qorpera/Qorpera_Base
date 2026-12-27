@@ -892,6 +892,8 @@ export const SETTINGS: Record<string, string> = {
 		"Nøglen gælder for flere workspaces. Lav en nøgle til ét workspace, og sæt den ind her.",
 	"This key can't use Claude Opus. Check at Anthropic what the key may use.":
 		"Nøglen kan ikke bruge Claude Opus. Tjek hos Anthropic, hvad nøglen må bruge.",
+	"Your Claude organisation does not allow Opus 5.6, so the key was not saved. The model normally needs 30-day data retention. Ask the organisation's admin to allow it, then paste the key again.":
+		"Din Claude-organisation tillader ikke Opus 5.6, så nøglen blev ikke gemt. Modellen kræver normalt, at data gemmes i 30 dage. Bed organisationens administrator om at tillade den, og sæt så nøglen ind igen.",
 	"Anthropic did not accept this key. Check it and paste it again.":
 		"Anthropic godtog ikke nøglen. Tjek den, og sæt den ind igen.",
 	"That is an API key, not the code from Claude. Add it with Add account, Claude API key.":

@@ -107,7 +107,7 @@ async function open(
 	} = {},
 ) {
 	const f = fixture();
-	const state = { claude: options.claude, logins: options.logins ?? [], modelId: "claude-opus-5-5", version: 0 };
+	const state = { claude: options.claude, logins: options.logins ?? [], modelId: "claude-opus-5-6", version: 0 };
 	const write = vi.fn<SessionInputWriter>(options.write ?? (async () => ({ inputId: id(120) })));
 	const company = new CompanyController(f.api, profileA, userA.id, write);
 	const load = vi.spyOn(company, "loadConversation").mockResolvedValue();
@@ -117,7 +117,7 @@ async function open(
 		sessionId: session.sessionId,
 		modelId: state.modelId,
 		reasoningEffort: "high",
-		models: ["gpt-6.3-astra", "claude-opus-5-5"],
+		models: ["gpt-6.3-astra", "claude-opus-5-6"],
 		...(state.claude ? { claude: state.claude } : {}),
 		version: state.version,
 	});
@@ -991,7 +991,7 @@ describe("notes, questions and new conversations with only a Claude login", () =
 		expect(accounts.sessionClaude).toHaveBeenCalledOnce();
 	});
 
-	function starter(f: ReturnType<typeof member>, conversationDefault = "claude-opus-5-5") {
+	function starter(f: ReturnType<typeof member>, conversationDefault = "claude-opus-5-6") {
 		const fake = folderFake();
 		return {
 			fake,

@@ -895,6 +895,11 @@ describe("a Claude run an organisation's settings or a key's reach stopped", () 
 			"This key can't use this model. Choose another model, or a key that can.",
 			"The key that pays can't use this model. The member whose key it is can choose another model, or a key that can.",
 		],
+		[
+			"CLAUDE_MODEL_NOT_ALLOWED",
+			"Your Claude organisation does not allow this model. Opus 5.6 and Fable 5.2 normally need 30-day data retention, and on an Enterprise plan an admin must turn on Opus 5.6. Ask the organisation's admin.",
+			"The Claude organisation behind the account that pays does not allow this model. The member whose account it is can ask the organisation's admin to allow it.",
+		],
 	])("says %s in a conversation and in a coding session", (code, mine, theirs) => {
 		const error = BRIDGE(code);
 		expect(runFailureReason(error, "failed", false, own)).toBe(mine);

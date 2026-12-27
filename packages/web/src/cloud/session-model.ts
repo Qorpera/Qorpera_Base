@@ -15,13 +15,14 @@ export const SESSION_MODELS = [
 	// WHY: a cloud before 20260930816000 still offers GPT-6.1 Sol; the list shows only the models the cloud names.
 	{ id: "gpt-6.1-sol", name: "GPT-6.1 Sol", provider: "openai" },
 	{ id: "claude-fable-5-2", name: "Fable 5.2", provider: "anthropic" },
-	{ id: "claude-opus-5-5", name: "Opus 5.5", provider: "anthropic" },
+	{ id: "claude-opus-5-6", name: "Opus 5.6", provider: "anthropic" },
 	{ id: "gemini-4-neon", name: "Gemini 4 Neon", provider: "google" },
 ] as const satisfies ReadonlyArray<{ id: string; name: string; provider: SessionProvider }>;
 
 export const EARLIER_MODEL_NAMES: Readonly<Record<string, string>> = {
 	"gpt-6-sol": "GPT-6 Sol",
 	"gpt-6-luna": "GPT-6 Luna",
+	"claude-opus-5-5": "Opus 5.5",
 };
 
 export const MODELS_BEFORE_LIST: readonly string[] = ["gpt-6-astra", "gpt-6-sol", "gpt-6-luna"];
@@ -49,7 +50,10 @@ export const EFFORTS_BEFORE_LIST: Record<SessionProvider, readonly SessionEffort
 };
 
 export function modelProvider(modelId: string | undefined): SessionProvider {
-	return SESSION_MODELS.find((model) => model.id === modelId)?.provider ?? "openai";
+	return (
+		SESSION_MODELS.find((model) => model.id === modelId)?.provider ??
+		(modelId?.startsWith("claude-") ? "anthropic" : "openai")
+	);
 }
 
 export function modelEfforts(

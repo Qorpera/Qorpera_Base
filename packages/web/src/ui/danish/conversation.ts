@@ -1075,6 +1075,10 @@ export const CONVERSATION: Record<string, string> = {
 		"Indstillingerne i din Anthropic-organisation tillader ikke, at Claude arbejder her. Spørg organisationens administrator, eller brug en anden nøgle.",
 	"The Anthropic organisation behind the account that pays does not allow Claude to work here. The member whose account it is can ask its administrator, or use another key.":
 		"Den Anthropic-organisation, der står bag den konto, der betaler, tillader ikke, at Claude arbejder her. Det medlem, der ejer kontoen, kan spørge organisationens administrator eller bruge en anden nøgle.",
+	"Your Claude organisation does not allow this model. Opus 5.6 and Fable 5.2 normally need 30-day data retention, and on an Enterprise plan an admin must turn on Opus 5.6. Ask the organisation's admin.":
+		"Din Claude-organisation tillader ikke denne model. Opus 5.6 og Fable 5.2 kræver normalt, at data gemmes i 30 dage, og på en Enterprise-plan skal en administrator slå Opus 5.6 til. Spørg organisationens administrator.",
+	"The Claude organisation behind the account that pays does not allow this model. The member whose account it is can ask the organisation's admin to allow it.":
+		"Den Claude-organisation, der står bag den konto, der betaler, tillader ikke denne model. Det medlem, der ejer kontoen, kan bede organisationens administrator om at tillade den.",
 	"This key can't use this model. Choose another model, or a key that can.":
 		"Nøglen kan ikke bruge denne model. Vælg en anden model eller en nøgle, der kan.",
 	"The key that pays can't use this model. The member whose key it is can choose another model, or a key that can.":

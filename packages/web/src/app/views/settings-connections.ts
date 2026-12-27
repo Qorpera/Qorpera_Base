@@ -276,6 +276,10 @@ function keyRefusal(reason: ClaudeKeyRefusal | undefined): string {
 			return t("This key works in several workspaces. Make a key for one workspace and paste it here.");
 		case "no_model":
 			return t("This key can't use Claude Opus. Check at Anthropic what the key may use.");
+		case "model_not_allowed":
+			return t(
+				"Your Claude organisation does not allow Opus 5.6, so the key was not saved. The model normally needs 30-day data retention. Ask the organisation's admin to allow it, then paste the key again.",
+			);
 		default:
 			return t("Anthropic did not accept this key. Check it and paste it again.");
 	}
