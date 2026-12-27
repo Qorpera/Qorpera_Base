@@ -212,7 +212,16 @@ describe("coding executor service configuration", () => {
 			parseCodingExecutorConfiguration({ ...fixture(), machines: { ...machines, folderHelperSha256s: [] } })
 				.machines,
 		).toEqual({ ...machines, previousHelperSha256s: [], folderHelperSha256s: [], folder: false });
+		for (const pausedMemoryBytes of [0, 24 * 1024 ** 3])
+			expect(
+				parseCodingExecutorConfiguration({ ...fixture(), machines: { ...upgraded, pausedMemoryBytes } }).machines,
+			).toEqual({ ...upgraded, folder: false, pausedMemoryBytes });
 		for (const bad of [
+			{ ...machines, pausedMemoryBytes: -1 },
+			{ ...machines, pausedMemoryBytes: 1.5 },
+			{ ...machines, pausedMemoryBytes: "24" },
+			{ ...machines, pausedMemoryBytes: null },
+			{ ...machines, pausedMemoryBytes: 1024 ** 4 + 1 },
 			{ ...machines, helperSha256: "x" },
 			{ ...machines, previousHelperSha256s: ["b".repeat(64)] },
 			{ ...machines, previousHelperSha256s: "c".repeat(64) },

@@ -801,7 +801,7 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 				}
 				continue;
 			}
-			if (result.state === "recovery-required")
+			if (result.state === "recovery-required" || result.state === "paused")
 				throw new Error(
 					result.lxdStatus
 						? `CODING_HOST_VM_RECOVERY_REQUIRED:LXD_REFUSED_${result.lxdStatus}`

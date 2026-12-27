@@ -107,6 +107,7 @@ export interface PlacementRuntimeState<TEntry> {
 	streamStart?: number;
 	moverFailed?: MoverFailureState;
 	pointerUsers?: Map<string, number>;
+	fenceNonce?: string;
 	fenceCount?: number;
 	moverEnded?: number;
 	fencePublished?: PointerFence;
@@ -114,6 +115,7 @@ export interface PlacementRuntimeState<TEntry> {
 	homeCodex?: HomeCodexState;
 	homeSftp?: string;
 	verifiedHelper?: VerifiedHelperState;
+	clockSet?: boolean;
 }
 
 export class PlacementRuntimeRegistry<TEntry> {

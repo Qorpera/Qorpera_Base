@@ -269,6 +269,7 @@ export function lxdCompanyMachineJournalPlan(
 			device: "network",
 		},
 		disposable: true,
+		pauses: true,
 		text: plan.text,
 		assertInstance: (instance: LxdInstanceRecord, intent: CodingMachineIntent) => {
 			if (intent === "stop" || intent === "delete")

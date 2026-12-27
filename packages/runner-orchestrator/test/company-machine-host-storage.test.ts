@@ -230,6 +230,7 @@ async function fixture() {
 			return { content: Buffer.from(JSON.stringify(replies.get(nonce))), uid: 0, gid: 0, mode: 0o600 };
 		}),
 		pushInstanceFile: vi.fn(async () => {}),
+		setInstancePower: vi.fn(async () => {}),
 	};
 	const host = new LxdCompanyMachineHost({
 		// A pass waits for every step here.

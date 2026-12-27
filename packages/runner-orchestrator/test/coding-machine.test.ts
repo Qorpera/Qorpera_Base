@@ -505,6 +505,21 @@ describe("a coding machine's journaled lifecycle", () => {
 		expect(() => assertLxdCodingMachineInstance(f.value, storage, instance)).toThrow("CODING_MACHINE_DRIFTED");
 		await expect(f.reconcile()).rejects.toThrow("CODING_MACHINE_DRIFTED");
 	});
+	it("leaves a member's machine that is paused to an operator, and knows a pause only for a plan that pauses", async () => {
+		const f = await fixture();
+		for (const expected of ["pending", "pending", "running"]) expect((await f.reconcile()).state).toBe(expected);
+		const instance = f.instance();
+		if (!instance) throw new Error("missing fixture VM");
+		instance.status = "Frozen";
+		instance.statusCode = 110;
+		for (const wanted of ["running", "stopped", "deleted"] as const)
+			expect((await f.reconcile(wanted)).state).toBe("recovery-required");
+		const pauses = { ...f.options, plan: { ...f.journal, pauses: true as const } };
+		expect((await reconcileCodingMachine(pauses)).state).toBe("paused");
+		expect(f.client.submitInstanceOperation).toHaveBeenCalledTimes(2);
+		expect((await reconcileCodingMachine({ ...pauses, desiredState: "stopped" })).state).toBe("pending");
+		expect(f.client.submitInstanceOperation.mock.calls.at(-1)?.[1]).toMatchObject({ action: "stop", force: true });
+	});
 	it("settles a member's machine that stopped by itself (the host watchdog, a node reboot) as stopped", async () => {
 		const f = await fixture();
 		for (const expected of ["pending", "pending", "running"]) expect((await f.reconcile()).state).toBe(expected);

@@ -111,7 +111,7 @@ set session_replication_role = origin;
 -- 3. Nothing else in the entry moved.
 select pg_temp.check((select array_agg(key order by key) from jsonb_object_keys(pg_temp.entry('12310000-0000-4000-8000-0000000000a1')) key)
 	= array['asleepSince','binding','bindingText','bootId','commands','createdAt','desiredState','instanceSha256','lastError','lastUsedAt',
-		'lifetime','machineId','placementId','released','removeDue','removing','reserved','retired','runningAt','schema','sleepDue','starter',
+		'lifetime','machineId','mayPause','placementId','released','removeDue','removing','reserved','retired','runningAt','schema','sleepDue','starter',
 		'stopDue','timeZone'],
 	'the entry has the keys the executor reads, the starter and the company''s time zone (20260930739000): '
 	|| (select string_agg(key, ',' order by key) from jsonb_object_keys(pg_temp.entry('12310000-0000-4000-8000-0000000000a1')) key));

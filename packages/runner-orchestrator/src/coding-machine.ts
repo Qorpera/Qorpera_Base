@@ -295,6 +295,7 @@ export interface CodingMachineJournalPlan {
 	readonly agentPlug?: { readonly claim: AgentPlugClaim; readonly device: string };
 	readonly disposable?: true;
 	readonly selfStops?: true;
+	readonly pauses?: true;
 	assertInstance(instance: LxdInstanceRecord, intent: CodingMachineIntent): void;
 }
 export function lxdCodingMachineJournalPlan(
@@ -368,7 +369,7 @@ export interface CodingMachineReconcileOptions {
 	projectAllowsAgentCard?: (project: string, signal: AbortSignal) => Promise<boolean>;
 }
 export interface CodingMachineReconcileResult {
-	state: "running" | "stopped" | "absent" | "deleted" | "pending" | "recovery-required";
+	state: "running" | "paused" | "stopped" | "absent" | "deleted" | "pending" | "recovery-required";
 	machineId: string;
 	instanceName: string;
 	instanceSha256: string;
@@ -475,10 +476,13 @@ async function failedInARow(
 		}
 	}
 }
-function physical(instance: LxdInstanceRecord): "running" | "stopped" | "other" {
+export function isPausedInstance(instance: Pick<LxdInstanceRecord, "status" | "statusCode">): boolean {
+	return instance.status === "Frozen" && instance.statusCode === 110;
+}
+function physical(plan: CodingMachineJournalPlan, instance: LxdInstanceRecord): "running" | "stopped" | "other" {
 	if (instance.status === "Running" && instance.statusCode === 103) return "running";
 	if (instance.status === "Stopped" && instance.statusCode === 102) return "stopped";
-	return "other";
+	return plan.pauses && isPausedInstance(instance) ? "running" : "other";
 }
 function effectFromView(
 	action: Action,
@@ -490,7 +494,7 @@ function effectFromView(
 	if (!observed) return action === "create" ? "failed" : null;
 	plan.assertInstance(observed, intent);
 	if (action === "create") return "succeeded";
-	const seen = physical(observed);
+	const seen = physical(plan, observed);
 	if (seen === "other") return null;
 	if (action === "rebuild") return seen === "stopped" ? "failed" : null;
 	return seen === (action === "stop" ? "stopped" : "running") ? "succeeded" : "failed";
@@ -941,7 +945,7 @@ export async function reconcileCodingMachine(
 		if (
 			tail.state !== "failed" ||
 			intent !== "delete" ||
-			physical(instance) !== "stopped" ||
+			physical(plan, instance) !== "stopped" ||
 			(await failedInARow(root, current, "delete")) >= MAX_FAILED_ATTEMPTS
 		)
 			return result("recovery-required");
@@ -960,7 +964,8 @@ export async function reconcileCodingMachine(
 			action = "create";
 		} else {
 			plan.assertInstance(instance, intent);
-			const seen = physical(instance);
+			const seen = physical(plan, instance);
+			const running = () => result(plan.pauses && isPausedInstance(instance) ? "paused" : "running");
 			if (tail.state === "failed") {
 				if (seen === "stopped") {
 					if (intent === "stop") return result("stopped");
@@ -982,7 +987,7 @@ export async function reconcileCodingMachine(
 					(await failedInARow(root, current, "stop")) < MAX_FAILED_ATTEMPTS
 				)
 					action = "stop";
-				else if (seen === "running" && intent === "run" && plan.disposable) return result("running");
+				else if (seen === "running" && intent === "run" && plan.disposable) return running();
 				else return result("recovery-required");
 			} else {
 				let expected: "running" | "stopped" = tail.action === "start" ? "running" : "stopped";
@@ -1003,7 +1008,8 @@ export async function reconcileCodingMachine(
 				if (intent === "delete") {
 					if (expected !== "stopped") return result("recovery-required");
 					action = "delete";
-				} else if ((intent === "run") === (expected === "running")) return result(expected);
+				} else if ((intent === "run") === (expected === "running"))
+					return expected === "running" ? running() : result(expected);
 				else action = intent === "run" ? "start" : "stop";
 			}
 		}
@@ -1012,7 +1018,7 @@ export async function reconcileCodingMachine(
 		((action === "start" || action === "rebuild") && current.events.length > MAX_EVENTS - 6) ||
 		(action === "delete" && current.events.length > MAX_RETAINED_EVENTS - 3)
 	) {
-		const stopped = instance !== undefined && physical(instance) === "stopped";
+		const stopped = instance !== undefined && physical(plan, instance) === "stopped";
 		const selfStopped =
 			((plan.disposable === true && (tail?.action === "start" || tail?.action === "create")) ||
 				(plan.selfStops === true && tail?.action === "start" && tail.state === "succeeded") ||
