@@ -95,6 +95,7 @@ describe("the list of platform updates", () => {
 		const said = (id: string) => PLATFORM_UPDATES.find((entry) => entry.id === id)?.text ?? "";
 		expect(said("claude-answers-conversations")).toContain("is now answered by Claude");
 		expect(said("claude-answers-conversations")).toContain("it never moves to another login");
+		expect(said("claude-answers-conversations")).toContain("Interface sessions stay on that login");
 		expect(said("claude-in-conversations")).toContain(
 			"Where their Claude login pays for conversations, Claude answers there itself",
 		);

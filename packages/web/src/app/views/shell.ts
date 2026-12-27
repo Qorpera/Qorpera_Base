@@ -89,6 +89,7 @@ import { type CompanyInterface, companyInterfaces, hiddenInterfaces } from "../i
 import { type PersonWhere, personWhere } from "../person-place.ts";
 import { contactPlaces, MEMBERS_ZONE, type RailContact, railContacts, weave } from "../rail-contacts.ts";
 import { appHash, conceptsHash, type Route, siteHash, surfaceHash } from "../router.ts";
+import { automationClosedByClaude } from "../surface-claude.ts";
 import { surfaceLookOf, surfaceSubtitleOf } from "../surface-kinds.ts";
 import {
 	activeTaskSessions,
@@ -2552,10 +2553,11 @@ function syncAgentsHub(company: CompanyController, input: AgentsHubInput): HTMLE
 		const when = targetTitle ? `${targetTitle} · ${automation.scheduleSummary}` : automation.scheduleSummary;
 		const line = owned.note ? `${owned.note} · ${when}` : when;
 		const offered = owned.offeredToYou;
+		const closed = !automation.enabled && automationClosedByClaude(automation) !== undefined;
 		const key = `automation:${automation.id}`;
 		const faceKey = owned.face === "nobody" ? "nobody" : owned.face ? `${owned.face.userId}:${owned.face.name}` : "";
 		const standKey = `${automation.id}\0${automation.enabled ? 1 : 0}\0${automation.title}`;
-		const shown = `${locale}\0${automation.id}\0${automation.title}\0${line}\0${automation.enabled ? 1 : 0}\0${busy ? 1 : 0}\0${faceKey}\0${offered ? `${offered.offerId}:${offered.from.name}` : ""}\0${owned.mayTake ? 1 : 0}`;
+		const shown = `${locale}\0${automation.id}\0${automation.title}\0${line}\0${automation.enabled ? 1 : 0}\0${busy ? 1 : 0}\0${faceKey}\0${offered ? `${offered.offerId}:${offered.from.name}` : ""}\0${owned.mayTake ? 1 : 0}\0${closed ? 1 : 0}`;
 		scheduledOrderParts.push(key);
 		const taken = takeHubRow(hub.scheduledRows, nextScheduled, key, shown, (kept) => {
 			let stand = reusableStand(kept, standKey);
@@ -2607,7 +2609,7 @@ function syncAgentsHub(company: CompanyController, input: AgentsHubInput): HTMLE
 				role: "switch",
 				"aria-checked": String(automation.enabled),
 				"aria-label": t("Turn {name} on or off", { name: automation.title }),
-				disabled: busy,
+				disabled: busy || closed,
 				onclick: (event: MouseEvent) => {
 					event.stopPropagation();
 					void store.toggleAutomation(automation.id, !automation.enabled);

@@ -17,6 +17,7 @@ import { gitHubAutosyncPieceLine } from "../../ui/github-autosync-card.ts";
 import { framePage, htmlScriptSignature } from "../../ui/page-frame.ts";
 import { t } from "../../ui/preferences.ts";
 import { uiScale } from "../../ui/scale.ts";
+import { claudeLine, claudeSessionText, closedByClaude, waitsForClaude } from "../surface-claude.ts";
 import { surfaceMessageLength } from "../surface-message-length.ts";
 import {
 	formatTrackTitle,
@@ -111,7 +112,8 @@ function isClosedSession(session: Pick<SurfaceSession, "state">): boolean {
 }
 
 function trackStateMeta(session: SurfaceSession): { readonly label: string; readonly tone: string } {
-	if (isWorkingSession(session)) return { label: t("Working"), tone: "running" };
+	if (isWorkingSession(session))
+		return { label: waitsForClaude(session) ? t("Waiting") : t("Working"), tone: "running" };
 	if (isVerifyingSession(session)) return { label: t("Verifying"), tone: "running" };
 	if (session.state === "needs_input") return { label: t("Needs you"), tone: "attention" };
 	if (session.state === "failed") return { label: t("Failed"), tone: "danger" };
@@ -650,6 +652,13 @@ export class AppWorkbenchView {
 		const home = selected ? this.#thread : this.#pageComposerSlot;
 		if (this.#composerForm.parentElement !== home) home.append(this.#composerForm);
 		const context = `${surface.id}:${selected?.id ?? "new"}`;
+		if (!selected && !this.#drafts.get(context)?.text) {
+			const text = this.#host.store.takeUnsentStart(surface.id);
+			if (text && context === this.#composerContext && !this.#composerInput.value) {
+				this.#composerInput.value = text;
+				this.#syncComposerHeight();
+			} else if (text && context !== this.#composerContext) this.#drafts.set(context, { text, files: [] });
+		}
 		if (context === this.#composerContext) return;
 		if (this.#composerContext) {
 			const text = this.#composerInput.value;
@@ -1241,6 +1250,7 @@ export class AppWorkbenchView {
 			discardBusy,
 			closed,
 			selected.state,
+			closedByClaude(selected) ?? null,
 			this.#panelOpen,
 			this.#panelTab,
 			this.#browserScope,
@@ -1323,7 +1333,7 @@ export class AppWorkbenchView {
 						h("span", null, t("Try it")),
 					)
 				: null,
-			writable && selected.state === "failed"
+			writable && selected.state === "failed" && !closedByClaude(selected)
 				? h(
 						"button",
 						{
@@ -1383,6 +1393,7 @@ export class AppWorkbenchView {
 				selected.id,
 				selected.state,
 				running,
+				waitsForClaude(selected),
 				selected.currentActivity ?? null,
 				steps,
 				selected.checksSummary ?? null,
@@ -1426,6 +1437,7 @@ export class AppWorkbenchView {
 			sessionImages?.messages.length ?? 0,
 			openArtifactId,
 			Boolean(store.state.busy[`reply:${selected.id}`]),
+			closedByClaude(selected) ?? null,
 			optionBusy,
 		]);
 		if (threadKey === this.#threadKey) {
@@ -1503,7 +1515,7 @@ export class AppWorkbenchView {
 			const replyBusy = Boolean(store.state.busy[`reply:${selected.id}`]);
 			specs.push({
 				id: `question:${selected.id}`,
-				key: JSON.stringify([selected.question, replyBusy]),
+				key: JSON.stringify([selected.question, replyBusy, closedByClaude(selected) ?? null]),
 				build: () => this.#renderQuestionCard(selected),
 			});
 		}
@@ -1519,7 +1531,8 @@ export class AppWorkbenchView {
 		running: boolean,
 		steps: readonly SurfaceSessionProgressStep[],
 	): HTMLElement {
-		const activity = session.currentActivity || (running ? t("Working…") : null);
+		const waits = running && waitsForClaude(session);
+		const activity = session.currentActivity || (waits ? t("Waiting") : running ? t("Working…") : null);
 		const checks = session.checksSummary;
 		return h(
 			"section",
@@ -1601,7 +1614,7 @@ export class AppWorkbenchView {
 				"div",
 				{ class: "workbench-msg is-system" },
 				h("span", { class: "workbench-msg-system-dot", "aria-hidden": "true" }),
-				h("span", { class: "workbench-msg-system-text" }, message.text),
+				h("span", { class: "workbench-msg-system-text" }, claudeSessionText(message.text)),
 				h("time", { class: "workbench-msg-time", datetime: message.createdAt }, fmtTime(message.createdAt)),
 			);
 		}
@@ -1609,7 +1622,7 @@ export class AppWorkbenchView {
 			return h(
 				"article",
 				{ class: "workbench-msg is-assistant" },
-				h("div", { class: "workbench-msg-body" }, cachedSurfaceMarkdown(message.text)),
+				h("div", { class: "workbench-msg-body" }, cachedSurfaceMarkdown(claudeSessionText(message.text))),
 			);
 		}
 		if (message.authorKind === "agent") {
@@ -1657,7 +1670,7 @@ export class AppWorkbenchView {
 
 	#renderQuestionCard(session: SurfaceSession): HTMLElement {
 		const question = session.question!;
-		const busy = Boolean(this.#host.store.state.busy[`reply:${session.id}`]);
+		const busy = Boolean(this.#host.store.state.busy[`reply:${session.id}`]) || closedByClaude(session) !== undefined;
 		return h(
 			"section",
 			{ class: "workbench-question-card" },
@@ -2388,7 +2401,8 @@ export class AppWorkbenchView {
 		const length = surfaceMessageLength(this.#composerInput.value);
 		const textReady = this.#composerInput.value.trim().length > 0 && !length.tooLong && !this.#images.problem;
 
-		this.#composerLength.textContent = length.note;
+		const closed = closedByClaude(resolved);
+		this.#composerLength.textContent = length.note || (resolved && claudeLine(resolved)) || "";
 		this.#composerLength.classList.toggle("is-over", length.tooLong);
 		if (length.tooLong) {
 			this.#composerLength.setAttribute("role", "status");
@@ -2397,21 +2411,23 @@ export class AppWorkbenchView {
 			this.#composerLength.removeAttribute("role");
 			this.#composerInput.removeAttribute("aria-invalid");
 		}
-		this.#composerInput.disabled = !canWrite || Boolean(discarded);
+		this.#composerInput.disabled = !canWrite || Boolean(discarded) || closed !== undefined;
 		this.#images.setDisabled(this.#composerInput.disabled || running);
 		this.#composerInput.placeholder = !resolved
 			? t("Describe a change…")
-			: running
-				? resolved.pendingSteer
-					? t("Reply queued…")
-					: t("Reply…")
-				: discarded
-					? t("This session was discarded. Start a new one from the sessions page.")
-					: needsInput
-						? t("Answer or reply…")
-						: completed
-							? t("Ask for a follow-up change…")
-							: t("Reply…");
+			: closed && !discarded
+				? closed
+				: running
+					? resolved.pendingSteer
+						? t("Reply queued…")
+						: t("Reply…")
+					: discarded
+						? t("This session was discarded. Start a new one from the sessions page.")
+						: needsInput
+							? t("Answer or reply…")
+							: completed
+								? t("Ask for a follow-up change…")
+								: t("Reply…");
 		if (!this.#composerInput.value) this.#composerInput.style.height = "";
 
 		const disabled = !textReady || busy || this.#composerInput.disabled;

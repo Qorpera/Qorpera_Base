@@ -5,6 +5,7 @@ import { FIGURE_IDS, type FigureId, figureElement } from "../../ui/avatar.ts";
 import { h, icon, personAvatar } from "../../ui/dom.ts";
 import type { Activity, Ask } from "../../ui/figure-motion.ts";
 import { t } from "../../ui/preferences.ts";
+import { waitsForClaude } from "../surface-claude.ts";
 import { isRunningSession, isVerifyingSession, type SurfaceTeammate, sessionHeld } from "../surfaces-store.ts";
 
 // WHY: The Crown is the Co-Founder's alone, so sessions draw only from the staff crew.
@@ -39,7 +40,10 @@ export function sessionCrew(sessionId: string): { readonly figure: FigureId; rea
 export function crewLook(session: SurfaceSession): CrewLook {
 	if (session.state === "needs_input" && !isVerifyingSession(session))
 		return { tone: "waiting", activity: "Idle", alive: true, label: t("Paused") };
-	if (isRunningSession(session)) return { tone: "working", activity: "Working", alive: true, label: t("Working") };
+	if (isRunningSession(session))
+		return waitsForClaude(session)
+			? { tone: "waiting", activity: "Idle", alive: true, label: t("Waiting") }
+			: { tone: "working", activity: "Working", alive: true, label: t("Working") };
 	if (session.state === "failed") return { tone: "attention", activity: "Idle", alive: true, label: t("Failed") };
 	if (sessionHeld(session) || session.state === "completed")
 		return { tone: "merged", activity: "Idle", alive: false, label: t("Merged") };
@@ -49,12 +53,17 @@ export function crewLook(session: SurfaceSession): CrewLook {
 export function explorationCrewLook(variants: readonly SurfaceSession[]): CrewLook {
 	if (
 		variants.some(
-			(variant) => isRunningSession(variant) && (variant.state !== "needs_input" || isVerifyingSession(variant)),
+			(variant) =>
+				isRunningSession(variant) &&
+				!waitsForClaude(variant) &&
+				(variant.state !== "needs_input" || isVerifyingSession(variant)),
 		)
 	)
 		return { tone: "working", activity: "Working", alive: true, label: t("Working") };
 	if (variants.some((variant) => variant.state === "needs_input"))
 		return { tone: "waiting", activity: "Idle", alive: true, label: t("Paused") };
+	if (variants.some((variant) => isRunningSession(variant) && waitsForClaude(variant)))
+		return { tone: "waiting", activity: "Idle", alive: true, label: t("Waiting") };
 	if (variants.some((variant) => variant.state === "failed"))
 		return { tone: "attention", activity: "Idle", alive: true, label: t("Failed") };
 	return { tone: "ready", activity: "Idle", alive: true, label: t("Ready") };

@@ -2480,7 +2480,7 @@ describe("several Claude logins, one In use", () => {
 		const strip = claudeLoginCard(id(70))!.querySelector<HTMLElement>(".connection-resets.is-ready")!;
 		expect(strip.querySelector("strong")!.textContent).toBe("Sign out of this Claude login?");
 		expect(strip.querySelector("small")!.textContent).toBe(
-			"New Claude work moves to home@example.com. Chats this login pays for stop right away, also work that is running or waiting.",
+			"New Claude work moves to home@example.com. Chats and waiting work on this login stop. Claude Code work already running may finish first.",
 		);
 		expect(buttons(strip)).toEqual(["Sign out", "Cancel"]);
 		press(strip, "Cancel");
@@ -2511,7 +2511,7 @@ describe("several Claude logins, one In use", () => {
 		await settle();
 		const strip = claudeLoginCard(id(70))!.querySelector<HTMLElement>(".connection-resets")!;
 		expect(strip.querySelector("small")!.textContent).toBe(
-			"Pick the login new Claude work uses. Chats this login pays for stop right away, also work that is running or waiting.",
+			"Pick the login new Claude work uses. Chats and waiting work on this login stop. Claude Code work already running may finish first.",
 		);
 		expect(buttons(strip)).toEqual(["Use home@example.com", "Use spare@example.com", "Cancel"]);
 	});
@@ -2523,7 +2523,7 @@ describe("several Claude logins, one In use", () => {
 		expect(client.signOutClaude).not.toHaveBeenCalled();
 		const strip = claudeLoginCard(id(70))!.querySelector<HTMLElement>(".connection-resets.is-ready")!;
 		expect(strip.querySelector("small")!.textContent).toBe(
-			"Chats this login pays for stop right away, also work that is running or waiting.",
+			"Chats and waiting work on this login stop. Claude Code work already running may finish first.",
 		);
 		expect(buttons(strip)).toEqual(["Sign out", "Cancel"]);
 		press(strip, "Sign out");

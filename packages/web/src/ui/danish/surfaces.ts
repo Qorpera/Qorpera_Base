@@ -343,6 +343,80 @@ export const SURFACES: Record<string, string> = {
 	"This session failed. Retry to try again.": "Denne session mislykkedes. Prøv igen for at fortsætte.",
 	"Merging “{title}”…": "Fletter “{title}”…",
 	"{name}'s turn": "{name}s tur",
+
+	"Your Claude login can't pay for this right now. Sign in to Claude in Settings → AI subscriptions, then try again.":
+		"Dit Claude-login kan ikke betale for det lige nu. Log ind på Claude under Indstillinger → AI-abonnementer, og prøv igen.",
+	"This session runs on {name}'s Claude login. Start your own session to go on.":
+		"Sessionen kører på {name}s Claude-login. Start din egen session for at gå videre.",
+	"Runs on your Claude login.": "Kører på dit Claude-login.",
+	"Runs on {name}'s Claude login.": "Kører på {name}s Claude-login.",
+	"Your Claude login is used up until {time}. Work here waits until then.":
+		"Dit Claude-login er brugt op indtil {time}. Arbejdet her venter så længe.",
+	"{name}'s Claude login is used up until {time}. Work here waits until then.":
+		"{name}s Claude-login er brugt op indtil {time}. Arbejdet her venter så længe.",
+	"Your Claude login is used up. Work here waits until it resets.":
+		"Dit Claude-login er brugt op. Arbejdet her venter, til det nulstilles.",
+	"{name}'s Claude login is used up. Work here waits until it resets.":
+		"{name}s Claude-login er brugt op. Arbejdet her venter, til det nulstilles.",
+	"Work here waits for you to sign in to Claude again in Settings → AI subscriptions.":
+		"Arbejdet her venter på, at du logger ind på Claude igen under Indstillinger → AI-abonnementer.",
+	"Work here waits for {name} to sign in to Claude again.":
+		"Arbejdet her venter på, at {name} logger ind på Claude igen.",
+	"Your Claude login is busy with other work. Work here starts when there is room.":
+		"Dit Claude-login har travlt med andet arbejde. Arbejdet her starter, når der er plads.",
+	"{name}'s Claude login is busy with other work. Work here starts when there is room.":
+		"{name}s Claude-login har travlt med andet arbejde. Arbejdet her starter, når der er plads.",
+	"Your Claude login is signed out, so work here has stopped. Sign in to Claude in Settings → AI subscriptions, then reply here to go on.":
+		"Dit Claude-login er logget ud, så arbejdet her er stoppet. Log ind på Claude under Indstillinger → AI-abonnementer, og svar så her for at gå videre.",
+	"{name}'s Claude login is signed out, so work here has stopped.":
+		"{name}s Claude-login er logget ud, så arbejdet her er stoppet.",
+	"Claude can't run work here right now.": "Claude kan ikke arbejde her lige nu.",
+	"The work on {name}'s Claude login stopped before it was done. Only {name} can go on here.":
+		"Arbejdet på {name}s Claude-login stoppede, før det var færdigt. Kun {name} kan gå videre her.",
+	"The work stopped because Claude needs you to sign in. Sign in to Claude in Settings → AI subscriptions, then reply here to go on.":
+		"Arbejdet stoppede, fordi du skal logge ind på Claude. Log ind på Claude under Indstillinger → AI-abonnementer, og svar så her for at gå videre.",
+	"The work on Claude stopped before it was done. Reply here to go on.":
+		"Arbejdet på Claude stoppede, før det var færdigt. Svar her for at gå videre.",
+	"The Claude login that pays for this session cannot pay right now. Its owner can sign in to Claude in Settings, then reply here to go on.":
+		"Det Claude-login, der betaler for sessionen, kan ikke betale lige nu. Ejeren kan logge ind på Claude under Indstillinger og så svare her for at gå videre.",
+	"The next run waits until you sign in to Claude again": "Næste kørsel venter, til du logger ind på Claude igen",
+	"The next run waits until {name} signs in to Claude again":
+		"Næste kørsel venter, til {name} logger ind på Claude igen",
+	"Your Claude login is used up. The next run waits until {time}":
+		"Dit Claude-login er brugt op. Næste kørsel venter indtil {time}",
+	"{name}'s Claude login is used up. The next run waits until {time}":
+		"{name}s Claude-login er brugt op. Næste kørsel venter indtil {time}",
+	"The next run waits until your Claude login resets": "Næste kørsel venter, til dit Claude-login nulstilles",
+	"The next run waits until {name}'s Claude login resets": "Næste kørsel venter, til {name}s Claude-login nulstilles",
+	"Its Claude login is signed out. Once you are signed in to Claude in Settings, it starts by itself at its next time":
+		"Dens Claude-login er logget ud. Når du er logget ind på Claude under Indstillinger, starter den selv næste gang",
+	"Its Claude login is signed out. Once {name} is signed in to Claude in Settings, it starts by itself at its next time":
+		"Dens Claude-login er logget ud. Når {name} er logget ind på Claude under Indstillinger, starter den selv næste gang",
+	"Paused: it ran on the Claude login of someone who has left":
+		"På pause: den kørte på et Claude-login fra en, der ikke er her længere",
+	"This ran on the Claude login of someone who has left. Make a new one to go on.":
+		"Den kørte på et Claude-login fra en, der ikke er her længere. Lav en ny for at gå videre.",
+	"This session ran on the Claude login of someone who has left.":
+		"Sessionen kørte på et Claude-login fra en, der ikke er her længere.",
+	"This session ran on the Claude login of someone who has left. Start your own session to go on.":
+		"Sessionen kørte på et Claude-login fra en, der ikke er her længere. Start din egen session for at gå videre.",
+	"The work stopped before it was done. It ran on the Claude login of someone who has left. Start your own session to go on.":
+		"Arbejdet stoppede, før det var færdigt. Det kørte på et Claude-login fra en, der ikke er her længere. Start din egen session for at gå videre.",
+	"These changes overlap and are paid for by different accounts, so nothing combines them by itself. Combine them yourself to go on.":
+		"Ændringerne overlapper og betales af forskellige konti, så de bliver ikke lagt sammen af sig selv. Læg dem selv sammen for at gå videre.",
+	"The Claude plan that pays for this session reached its limit. The work goes on by itself when the limit resets.":
+		"Det Claude-abonnement, der betaler for sessionen, har nået sin grænse. Arbejdet fortsætter af sig selv, når grænsen nulstilles.",
+	"The Claude login that pays for this session needs a new sign-in. The work goes on by itself after that.":
+		"Der skal logges ind igen på det Claude-login, der betaler for sessionen. Derefter fortsætter arbejdet af sig selv.",
+	"Claude did not accept the login that pays for this session. The work tries again by itself in a few minutes.":
+		"Claude godtog ikke det login, der betaler for sessionen. Arbejdet prøver selv igen om få minutter.",
+	"These changes overlap, and the Claude login of the member who approved cannot pay for combining them right now. They can sign in to Claude in Settings, then approve again.":
+		"Ændringerne overlapper, og Claude-login'et hos den, der godkendte, kan ikke betale for at lægge dem sammen lige nu. Vedkommende kan logge ind på Claude under Indstillinger og så godkende igen.",
+	"The agent was not told about this, because the Claude login that pays for this session cannot pay right now: {text}":
+		"Agenten har ikke fået det at vide, fordi det Claude-login, der betaler for sessionen, ikke kan betale lige nu: {text}",
+	"Paused: Claude can't run work here right now": "På pause: Claude kan ikke arbejde her lige nu",
+	"This runs on {name}'s Claude login. Only {name} can change it or turn it on.":
+		"Den kører på {name}s Claude-login. Kun {name} kan ændre den eller slå den til.",
 	"Note to {names}": "Note til {names}",
 	"Teammates to write to": "Kolleger at skrive til",
 	"A teammate left you a note": "En kollega har skrevet en note til dig",

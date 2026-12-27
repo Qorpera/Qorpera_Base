@@ -2558,11 +2558,10 @@ sign-in of the same account (26 December, what follows, item 8).
    its model. Work and waiting work never move on or off a Claude login. A
    hand-off to an agent that works for another member stays the starter's.
 4. **What it does not pay for yet.** Routines, scheduled agents, light asks,
-   Interface sessions, proposal reviews, and work an event or a file change
-   starts. A run on a Claude login that saves, changes or moves a routine, or
-   starts or continues an Interface session, a mission or an Interface
-   automation, is refused; no other account pays instead. A human task such a
-   run made stays unpaid until a member chooses to pay for it.
+   company-wide automations, proposal reviews, and work an event or a file
+   change starts. A run on a Claude login that saves, changes or moves a routine
+   or a company-wide automation is refused; no other account pays instead. A
+   human task such a run made stays unpaid until a member chooses to pay for it.
 5. **Whose it is.** Only the login's owner, in a company where they are an
    owner, admin or contributor, on the Claude sign-in list, served by the vault
    that keeps the login. This holds at the run's start and at every tool call.
@@ -2612,8 +2611,9 @@ Migration `20260930989000`. Off until a release declares `claudeEngine`.
    names, and the run pauses until then. A full plan that the account's
    extra usage still answers for is not a limit. A refused sign-in, a rate limit and an
    outage are recorded as on any login. The plan's meter follows the run.
-9. **What it does not run.** Light asks, Interface sessions and coding with a
-   harness other than `claude-code` are refused (`NATIVE_CLAUDE_ENGINE`). A
+9. **What it does not run.** Light asks, an Interface turn outside the coding
+   path, and coding with a harness other than `claude-code` are refused
+   (`NATIVE_CLAUDE_ENGINE`). A
    Claude turn has no pictures, voice, narration, web search or helper agents
    yet.
 
@@ -2663,6 +2663,42 @@ Migration `20260930989000`. Off until a release declares `claudeEngine`.
    While no release declares the switch, the member's other login takes over In
    use at once, as before.
    The member's own sign-out ends the work at once.
+
+2026-12-26 amendment: Interface sessions on a Claude login (founder, 26
+December: "Let Claude pay for Interface sessions and the automatic work around
+them"). Migration `20260930992000`. Off until a release declares `claudeEngine`.
+
+1. **One stored payer.** A session that starts on Claude stores the binding of
+   the Claude login that pays. That login pays for every turn, check, fix,
+   review, report and repair the session causes, and its owner is their
+   requester. The payer never goes from ChatGPT to Claude or back. It changes
+   only to another Claude login of the same owner.
+2. **Which sessions.** One asked for by a run on the member's Claude login, by a
+   mission or an automation started that way, or one a member starts in person
+   while Claude Code is what does their coding. Every other session keeps the
+   rules above.
+3. **Only its owner goes on with it.** A reply, retry or steer by anyone else is
+   refused, a run that ChatGPT pays for included. This is an exception to the
+   2026-11-23 amendment. A teammate starts their own session. A note that starts
+   no turn stays open to everyone.
+4. **Repairs.** Changes that all come from one owner's Claude sessions are
+   repaired on that login, also when a teammate's preview sets it off. Only a
+   press counts as in person: a member who combines, approves or retries pays by
+   their own rule. An automatic repair never mixes payers: it does not start,
+   and the session says so. One that replaces another keeps its payer. A repair
+   that waits for a login that cannot pay gives way to the press of another
+   member who can pay.
+5. **Automations aimed at an Interface** store the payer too. Only the owner
+   changes them or switches them on. Anyone may pause them. A new owner's own
+   rule decides anew, and one without an owner does not run. One that is still
+   working or waiting starts no second run. When its login has ended it takes the
+   login its owner has In use.
+6. **When it cannot pay.** At a limit, without a free slot or without a sign-in
+   the work waits, also a turn that was already running, and spends no retry.
+   When Claude refuses a sign-in in the middle of a turn, the turn is tried again
+   five times within half an hour before that counts as a failure.
+   When the login has ended the work stops and says so, and the owner's reply
+   goes on with the login they have In use, or is refused (`QRC04`).
 
 2026-10-01 amendment: a usage limit stops the run (founder decision, Sign in
 with ChatGPT choice 3). When the login paying for a run reaches its usage

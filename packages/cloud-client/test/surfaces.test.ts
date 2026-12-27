@@ -1,7 +1,7 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { describe, expect, it, vi } from "vitest";
 import { CloudRequestTimeoutError } from "../src/cloud-request.ts";
-import { CloudSurfacesClient } from "../src/surfaces.ts";
+import { CloudSurfacesClient, CloudSurfacesError, surfaceClaude } from "../src/surfaces.ts";
 
 describe("cloud-client surface session images", () => {
 	const surfaceId = "29600000-0000-4000-8000-000000000001";
@@ -33,6 +33,95 @@ describe("cloud-client surface session images", () => {
 		const rpc = vi.fn(async () => ({ data, error: null }));
 		return { rpc, client: new CloudSurfacesClient({ rpc } as unknown as SupabaseClient) };
 	}
+
+	it("reads whose Claude login pays, and leaves a session without it as it was", async () => {
+		const plain = await fixture().client.replySurfaceSession(sessionId, "Go on");
+		expect(plain).not.toHaveProperty("claude");
+		expect(surfaceClaude(plain)).toBeUndefined();
+		const claude = { own: false, state: "used_up", resetsAt: "2099-01-01T00:00:00+00:00", ownerName: "Sofie" };
+		const read = (value: unknown) =>
+			fixture({ ...session, claude: value }).client.replySurfaceSession(sessionId, "Go on");
+		expect(surfaceClaude(await read(claude))).toEqual(claude);
+		expect(surfaceClaude(await read({ own: true, state: "ok" }))).toEqual({
+			own: true,
+			state: "ok",
+			resetsAt: null,
+			ownerName: null,
+		});
+		expect(await read(null)).not.toHaveProperty("claude");
+		await expect(read({ ...claude, state: "unknown" })).rejects.toThrow("Invalid session.claude");
+		await expect(read({ ...claude, own: "no" })).rejects.toThrow("Invalid session.claude");
+	});
+
+	it("reads it on each session of a workspace and on automations", async () => {
+		const claude = { own: true, state: "ok", resetsAt: null, ownerName: "Me" };
+		const surface = {
+			id: surfaceId,
+			slug: "website",
+			title: "Website",
+			group: "products",
+			archetype: "live_build",
+			status: "active",
+			icon: "globe",
+			sourceKind: "code_repo",
+			repositoryKey: "thetaband/site",
+			folderRoot: null,
+			siteSlug: "thetaband",
+			previewMode: "static_site",
+			autoPublish: false,
+			liveUrl: null,
+			hasUnpublishedChanges: false,
+			unpublishedChangeCount: 0,
+			activeSessionCount: 1,
+			runningSessionCount: 0,
+			pendingChangeCount: 0,
+			needsAttentionCount: 0,
+			sortOrder: 0,
+		};
+		const frame = {
+			previewId: null,
+			status: "live_baseline",
+			doorActionUrl: null,
+			memberPass: null,
+			activeRoute: "/",
+			toggledChangeIds: [],
+			conflictReport: null,
+			errorDetail: null,
+		};
+		const workspace = await fixture({
+			surface,
+			briefSummary: null,
+			activeSessions: [session, { ...session, claude }],
+			recentHistory: [{ ...session, claude }],
+			explorations: [],
+			previewState: { surfaceId, mode: "single", primary: frame, compareFrames: [] },
+		}).client.getSurfaceWorkspace(surfaceId);
+		expect(workspace.activeSessions.map((item) => surfaceClaude(item))).toEqual([undefined, claude]);
+		expect(workspace.recentHistory.map((item) => surfaceClaude(item))).toEqual([claude]);
+		const automation = {
+			id: sessionId,
+			key: "tidy",
+			title: "Tidy",
+			scheduleSummary: "Every day · 09:00",
+			targetSurfaceSlug: "website",
+			outputMode: "surface_session",
+			enabled: true,
+			status: "idle",
+			ownable: true,
+			ownerUserId: null,
+			offer: null,
+		};
+		const listed = await fixture([automation, { ...automation, claude }]).client.listAutomations(surfaceId);
+		expect(listed.map((item) => surfaceClaude(item))).toEqual([undefined, claude]);
+	});
+
+	it("keeps the code of a refusal", async () => {
+		const rpc = vi.fn(async () => ({ data: null, error: { message: "No", code: "QRC04" } }));
+		const client = new CloudSurfacesClient({ rpc } as unknown as SupabaseClient);
+		const refusal = await client.startSurfaceSession(surfaceId, "Build it").catch((error: unknown) => error);
+		expect(refusal).toBeInstanceOf(CloudSurfacesError);
+		expect(refusal).toMatchObject({ code: "QRC04" });
+	});
 
 	it("starts and replies through the plain RPCs without images", async () => {
 		const { rpc, client } = fixture();

@@ -494,8 +494,8 @@ export function wallCheck(path: string, text: string): void {
 }
 
 export type SurfaceFilePolicy =
-	| { readonly mode: "cofounder"; readonly allowExplicitMemberDoc?: boolean; readonly claudeRuns?: boolean }
-	| { readonly mode: "worker"; readonly claudeRuns?: boolean }
+	| { readonly mode: "cofounder"; readonly allowExplicitMemberDoc?: boolean }
+	| { readonly mode: "worker" }
 	| {
 			readonly mode: "surface_worker";
 			readonly writableRoots: readonly string[];
@@ -509,9 +509,6 @@ const QUESTION_ONLY =
 	"under data/ this session saves only a named question, data/<database>/queries/<name>.sql (a lower-case name of a-z, 0-9 and single hyphens, at most 60), in a database that already exists";
 
 type PolicyTarget = "file" | "folder" | "other";
-
-const NO_SESSIONS_ON_CLAUDE =
-	"Its sessions cannot be started from a conversation on Claude yet: tell the member, who can start one in the Interface.";
 
 const COFOUNDER_DOC_SPRAWL_ROOTS = new Set([
 	"strategy",
@@ -551,7 +548,7 @@ function enforceSurfaceFilePolicy(
 	}
 	if ((policy.mode === "cofounder" || policy.mode === "worker") && root === APPS_FOLDER) {
 		throw new CloudToolRefusal(
-			`SURFACE_FILE_POLICY_REFUSED: legacy "apps/" interfaces are retired in Surface-First mode. Use the Strategy surface (surfaces/strategy) or create a Custom Studio Surface via create_surface (archetype: "studio", sourceKind: "folder")${policy.claudeRuns ? `. ${NO_SESSIONS_ON_CLAUDE}` : " and stage work via start_surface_session instead."}`,
+			'SURFACE_FILE_POLICY_REFUSED: legacy "apps/" interfaces are retired in Surface-First mode. Use the Strategy surface (surfaces/strategy) or create a Custom Studio Surface via create_surface (archetype: "studio", sourceKind: "folder") and stage work via start_surface_session instead.',
 		);
 	}
 	if (policy.mode === "worker") return null;
@@ -559,7 +556,7 @@ function enforceSurfaceFilePolicy(
 		if (policy.allowExplicitMemberDoc) return null;
 		if (COFOUNDER_DOC_SPRAWL_ROOTS.has(root)) {
 			throw new CloudToolRefusal(
-				`SURFACE_FILE_POLICY_REFUSED: writing under "${root}/" is blocked in Surface-First mode to prevent doc sprawl. ${policy.claudeRuns ? "Strategic and planning work belongs in the Strategy surface (or a Custom Studio Surface): place" : "Stage strategic or planning work in the Strategy surface (or a Custom Studio Surface) via start_surface_session, or place"} a concise Note under QorperaOS/surfaces/<slug>/notes/.${policy.claudeRuns ? ` ${NO_SESSIONS_ON_CLAUDE}` : ""}`,
+				`SURFACE_FILE_POLICY_REFUSED: writing under "${root}/" is blocked in Surface-First mode to prevent doc sprawl. Stage strategic or planning work in the Strategy surface (or a Custom Studio Surface) via start_surface_session, or place a concise Note under QorperaOS/surfaces/<slug>/notes/.`,
 			);
 		}
 		return null;

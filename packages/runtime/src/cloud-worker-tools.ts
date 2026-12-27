@@ -536,7 +536,8 @@ function buildParentTools(
 							type: "string",
 							minLength: 1,
 							maxLength: 39,
-							description: `On qorpera, a short lowercase area such as company. Never surfaces or a repo bound whole to an Interface (${options.claudeRuns ? "its sessions cannot be started from a conversation on Claude yet" : "use start_surface_session"}; monorepo subfolders leave other folders open).`,
+							description:
+								"On qorpera, a short lowercase area such as company. Never surfaces or a repo bound whole to an Interface (use start_surface_session; monorepo subfolders leave other folders open).",
 						},
 						name: {
 							type: "string",
@@ -714,7 +715,7 @@ function buildParentTools(
 						}
 						if (repository.owner.toLowerCase() === "surfaces") {
 							throw new CloudToolArgumentRefusal(
-								`Repositories under surfaces/<slug> (and repositories bound whole to a company Interface) belong to that Interface and must be changed through ${options.claudeRuns ? "its own sessions, which cannot be started from a conversation on Claude yet. Tell the member" : "start_surface_session or steer_surface_session, not manage_worker"}.`,
+								"Repositories under surfaces/<slug> (and repositories bound whole to a company Interface) belong to that Interface and must be changed through start_surface_session or steer_surface_session, not manage_worker.",
 							);
 						}
 					}

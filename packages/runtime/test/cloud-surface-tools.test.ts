@@ -1450,13 +1450,6 @@ describe("cloud surface runtime tools", () => {
 		expect(surfaceMandate).not.toContain("hires the team");
 		expect(surfaceMandate).not.toContain("weekday planning routine");
 
-		const claudeMandate = cloudActionReviewMandate(cofounderContext, null, vision, {
-			surfaceFirst: true,
-			claudeRuns: true,
-		});
-		expect(claudeMandate).toContain("creates and archives product or custom surfaces");
-		expect(claudeMandate).not.toMatch(/start_surface_session|manage_surface_automation/);
-
 		const legacyDefaultMandate = cloudActionReviewMandate(cofounderContext, null, vision);
 		const legacyExplicitFalseMandate = cloudActionReviewMandate(cofounderContext, null, vision, {
 			surfaceFirst: false,

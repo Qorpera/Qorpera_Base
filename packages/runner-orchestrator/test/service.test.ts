@@ -534,6 +534,22 @@ describe("runner orchestrator service boundary", () => {
 			surfaceKind: "website",
 			placement: { strategy: "reuse_machine" as const, machineId: runnerId, activeTurns: 0, targetDensity: 6 },
 		};
+		const unavailable = createDefaultSurfaceWorkerConfig({
+			controlPlane: Object.assign(Object.create(fakeControl), {
+				enqueueSurfaceSessionRun: async () => ({ status: "unavailable", reason: "claude_unavailable" }),
+			}),
+			providerAdapter: fakeProvider,
+			orchestratorId,
+		});
+		await expect(
+			unavailable.dispatchSessionTurn(
+				{ ...sampleSession, leaseToken: runnerId },
+				runnerId,
+				new AbortController().signal,
+			),
+		).rejects.toThrow(
+			"The Claude login that pays for this session cannot pay right now. Its owner can sign in to Claude in Settings, then reply here to go on.",
+		);
 		await config.dispatchSessionTurn(sampleSession, runnerId, new AbortController().signal);
 		expect(controlActions).toEqual([
 			{

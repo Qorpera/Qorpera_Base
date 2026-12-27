@@ -1,6 +1,8 @@
+import { surfaceClaude } from "@qorpera/cloud-client/surfaces";
 import type { SurfaceAutomationSummary } from "@qorpera/contracts";
 import type { HostedProfileMember, HostedProfileRole } from "../cloud/types.ts";
 import { t } from "../ui/preferences.ts";
+import { automationClaudeNote } from "./surface-claude.ts";
 
 export interface AutomationPerson {
 	readonly userId: string;
@@ -56,9 +58,11 @@ export function automationOwnerView(
 				? to.userId === viewer
 					? t("You said no")
 					: t("{name} said no", { name: firstName(to.name) })
-				: automation.status === "needs_attention"
-					? t("Paused: no model account pays for it")
-					: undefined;
+				: surfaceClaude(automation)
+					? automationClaudeNote(automation)
+					: automation.status === "needs_attention"
+						? t("Paused: no model account pays for it")
+						: undefined;
 	return {
 		face: owner ?? "nobody",
 		offeredToYou: undefined,

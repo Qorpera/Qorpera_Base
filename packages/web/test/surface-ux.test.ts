@@ -4577,6 +4577,39 @@ describe("scheduled agent and working hub right-click menus", () => {
 		};
 	}
 
+	it("lets a teammate turn off a scheduled agent on someone else's Claude login, but not on again", async () => {
+		const ctx = await setupRail();
+		try {
+			const lever = () =>
+				ctx.container.querySelector<HTMLButtonElement>(`[data-scheduled-agent="${PULSE_ID}"] .surface-switch`)!;
+			const show = async (enabled: boolean, own?: boolean) => {
+				ctx.store.store.set((state) => ({
+					automations: state.automations.map((item) =>
+						item.id === PULSE_ID
+							? {
+									...item,
+									enabled,
+									claude:
+										own === undefined ? undefined : { own, state: "ok", resetsAt: null, ownerName: "Anna" },
+								}
+							: item,
+					),
+				}));
+				await flush();
+			};
+			await show(true, false);
+			expect(lever().disabled).toBe(false);
+			await show(false, false);
+			expect(lever().disabled).toBe(true);
+			await show(false, true);
+			expect(lever().disabled).toBe(false);
+			await show(false);
+			expect(lever().disabled).toBe(false);
+		} finally {
+			ctx.dispose();
+		}
+	});
+
 	it("opens Rename, Copy ID, and Delete on both surface automations and legacy routines in a one-member company", async () => {
 		const writeText = vi.fn(async () => undefined);
 		Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });

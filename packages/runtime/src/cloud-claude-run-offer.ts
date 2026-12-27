@@ -1,15 +1,6 @@
 import type { JsonValue } from "@qorpera/contracts";
 import { type CloudNativeTool, CloudToolArgumentRefusal } from "./cloud-native-tool-boundary.ts";
 import { type CloudToolKind, cloudToolsOnDemand } from "./cloud-native-tools-on-demand.ts";
-import type { CloudRuntimeToolOperation } from "./cloud-runtime-observability.ts";
-
-const CLOSED_TOOLS: ReadonlySet<string> = new Set([
-	"start_surface_session",
-	"steer_surface_session",
-	"manage_surface_automation",
-	"manage_mission",
-	"spawn_cross_surface_session",
-] satisfies CloudRuntimeToolOperation[]);
 
 export const CLAUDE_RUN_WORDS: readonly (readonly [string, string])[] = [
 	[
@@ -39,38 +30,13 @@ export const CLAUDE_RUN_WORDS: readonly (readonly [string, string])[] = [
 	],
 	[
 		" (or a coding/write worker) — every dispatched agent runs on the same full-capability machine with read access across the company.",
-		" through a worker or a coding session with harness claude-code, as far as those reach it.",
+		" (or a worker). Every session runs on a full-capability coding machine with read access across the company; a worker has the tools you have.",
 	],
 	[
 		"every dispatched agent runs on the same full-capability coding machine under the hood with read access across the company's files and Interfaces.",
 		"every dispatched agent has read access across the company's files and Interfaces.",
 	],
-	[
-		" There are no standing role-x or role-y agents: every session you dispatch runs on the same full-capability coding machine with read access across all Company Files and Interfaces.",
-		" There are no standing role-x or role-y agents.",
-	],
 	["running on a full-capability company machine with read access", "with read access"],
-	[
-		"launch a high-effort Strategy surface session with start_surface_session (and spin up focused market research when needed) so the work lives where founders can",
-		"the work belongs in a session on the Strategy surface (hand focused market research to workers meanwhile), where founders can",
-	],
-	[
-		" On Day 0, immediately launch a 2-to-3-direction Identity exploration so founders can compare brand, voice, and design token directions right away and every downstream surface inherits a coherent foundation.",
-		" Identity comes first, so every downstream surface inherits a coherent brand, voice, and design tokens.",
-	],
-	[
-		"immediately launch a 2-to-3-direction Identity exploration, activate 1 to 2 core product surfaces (greenfield live_build surfaces auto-provision code/surfaces/<slug>/), and kick off initial staged explorations so the founders have tangible previewable work waiting in sessions. Send a brief, warm hello reflecting what you understood and what is already underway,",
-		"activate 1 to 2 core product surfaces (greenfield live_build surfaces auto-provision code/surfaces/<slug>/). Send a brief, warm hello reflecting what you understood, what is set up, and that the design work itself starts in the Interfaces,",
-	],
-	[
-		"Before launching a recovery or follow-up session, check each surface's existing open changes",
-		"Before asking for more work on a surface, check its existing open changes",
-	],
-	[
-		" When delegating multiple reports, analyses, or blog posts to a Surface session, ask for each report or post as its own structured report (or standalone HTML page) staged as its own separate change rather than bundled Markdown files.",
-		"",
-	],
-	[" before starting new sessions.", "."],
 	[
 		"Each agent works for one member whose ChatGPT plan carries its work; a new hire works for the founder who hired it.",
 		"Each agent works for one member, whose ChatGPT login carries its routines and other unattended work; a new hire works for the founder who hired it, and what follows from this conversation runs on their Claude login.",
@@ -89,21 +55,12 @@ export const CLAUDE_RUN_WORDS: readonly (readonly [string, string])[] = [
 		"Real software lives in a coding session (manage_worker, species coding) with",
 		"Real software lives in a coding session (manage_worker, species coding, harness claude-code: the only one a conversation on Claude can start) with",
 	],
-	[
-		" A worker whose todo records a surfaceSessionId did a research check or a cold listen for an interface session: relay it, do not share it. Call steer_surface_session with that id and the worker's lines unchanged, send nothing to a member, and close the todo.",
-		"",
-	],
 	["to workers or a routine so members", "to workers so members"],
 	["note it as a todo or routine", "note it as a todo"],
 	["(a worker, a routine, or a todo)", "(a worker or a todo)"],
 	["(a worker, routine, or todo)", "(a worker or a todo)"],
 	["machines, routines, todos, workers)", "machines, todos, workers)"],
 	["schedule or change recurring work", "list or remove your routines"],
-	["so you can inspect or steer it.", "so you can inspect it."],
-	[
-		", launches focused sessions and side-by-side explorations with start_surface_session, manages recurring Scheduled Agents with manage_surface_automation,",
-		",",
-	],
 ];
 
 export function claudeRunWords(text: string): string {
@@ -146,9 +103,7 @@ function claudeRunRoutineTool(tool: CloudNativeTool): CloudNativeTool {
 }
 
 export function claudeRunTools(tools: readonly CloudNativeTool[]): CloudNativeTool[] {
-	return tools
-		.filter((tool) => !CLOSED_TOOLS.has(tool.name))
-		.map((tool) => (tool.name === "manage_routine" ? claudeRunRoutineTool(tool) : claudeRunTool(tool)));
+	return tools.map((tool) => (tool.name === "manage_routine" ? claudeRunRoutineTool(tool) : claudeRunTool(tool)));
 }
 
 export function claudeRunToolsOnDemand(
@@ -159,13 +114,19 @@ export function claudeRunToolsOnDemand(
 	return { ...offered, tools: offered.tools.map(claudeRunTool) };
 }
 
-export function claudeRunInstructions(has: (tool: string) => boolean): string {
-	return [
+export function claudeRunInstructions(has: (tool: string) => boolean): string[] {
+	if (has("verify_surface_session")) return [];
+	const lines = [
 		"\n# This conversation is on Claude",
-		"A member's Claude login pays for this run and for what follows from it: the workers, coworkers and coding sessions you start here run on Claude too.",
-		...(has("create_surface")
+		"A member's Claude login pays for this run and for what follows from it: the workers, coworkers, coding sessions and Interface sessions you start here run on Claude too.",
+		...(has("steer_surface_session") && has("ask_member")
 			? [
-					"- Interface sessions cannot be started or steered from a conversation on Claude yet, and neither can missions or scheduled agents. Where these instructions, a file or a wake call for one, do the part your tools reach and tell the member plainly that the session itself has to be started in the Interface, or from a conversation on another model. Never say a session is on its way.",
+					"- When an Interface session on Claude needs an answer from the member, ask on a card (ask_member), never only in your message: an answer in plain text may run on another model, which cannot steer the session.",
+				]
+			: []),
+		...(has("manage_surface_automation")
+			? [
+					"- A company-wide Scheduled Agent cannot be saved from a conversation on Claude yet: give each one the Interface it works on (targetSurfaceSlug).",
 				]
 			: []),
 		...(has("manage_routine")
@@ -178,5 +139,6 @@ export function claudeRunInstructions(has: (tool: string) => boolean): string {
 					"- You have no tool that generates pictures or voices. Use renders, screenshots and the company's own pictures, and let a video carry captions only.",
 				]
 			: []),
-	].join("\n");
+	];
+	return [lines.join("\n")];
 }

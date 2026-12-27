@@ -248,10 +248,10 @@ begin
 
 	perform pg_temp.base_assert(pg_temp.clp_state(format(
 		'select public.qorpera_native_surface_start_session(%L, %L, ''Build it'', p_parent_run_id => %L)', pg_temp.clp_company(),
-		extensions.gen_random_uuid(), v_run.id)) = '55000', '9: an Interface session from a Claude conversation is refused');
+		extensions.gen_random_uuid(), v_run.id)) = 'P0002', '9: a Claude conversation starts Interface sessions too, in an Interface that exists');
 	perform pg_temp.base_assert(pg_temp.clp_state(format(
 		'select public.qorpera_native_surface_start_session(%L, %L, ''Build it'', p_parent_run_id => %L)', pg_temp.clp_company(),
-		extensions.gen_random_uuid(), pg_temp.c4_alice() ->> 'runId')) <> '55000', '9: a GPT conversation is answered as before');
+		extensions.gen_random_uuid(), pg_temp.c4_alice() ->> 'runId')) = 'P0002', '9: a GPT conversation is answered as before');
 
 	begin
 		set local session_replication_role = replica;
