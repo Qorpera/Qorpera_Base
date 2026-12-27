@@ -499,26 +499,31 @@ describe("adding a key in Settings", () => {
 		expect(said()).toBe("Qorpera could not see whether the key was saved. Press Refresh before you try again.");
 	});
 
-	it("makes Claude the default for chats and coding only when the member ticks it, and keeps a Claude model they chose", async () => {
-		const f = await open([plan()], { defaults: { storedCodingModel: "claude-fable-5-2" } });
-		await openForm();
-		expect(form().textContent).toContain(
-			"New Claude work then uses the key instead of work@example.com. The key then pays for Fable 5.2 for coding, which you already chose.",
-		);
-		expect(box(1).checked).toBe(false);
-		box(0).click();
-		box(1).click();
-		await submit();
-		expect(f.vault.save.mock.calls[0]![0]).toMatchObject({ monthlyCapCents: null, use: true });
-		expect(f.defaults.set).toHaveBeenCalledTimes(1);
-		expect(f.defaults.set.mock.calls[0]![0]).toMatchObject({
-			conversationModel: "claude-opus-5-6",
-			expectedVersion: 4,
-		});
-		expect(f.defaults.set.mock.calls[0]![0]).not.toHaveProperty("codingModel");
-		expect(f.changed).toHaveBeenCalled();
-		expect(card(id(76)).querySelector(".badge")!.textContent).toBe("In use");
-	});
+	it.each(["claude-opus-5-5", "claude-opus-5-6"])(
+		"makes Claude (%s) the default for chats and coding only when the member ticks it, and keeps a Claude model they chose",
+		async (opus) => {
+			const f = await open([plan()], {
+				defaults: { storedCodingModel: "claude-fable-5-2", conversationModels: ["gpt-6.3-astra", opus] },
+			});
+			await openForm();
+			expect(form().textContent).toContain(
+				"New Claude work then uses the key instead of work@example.com. The key then pays for Fable 5.2 for coding, which you already chose.",
+			);
+			expect(box(1).checked).toBe(false);
+			box(0).click();
+			box(1).click();
+			await submit();
+			expect(f.vault.save.mock.calls[0]![0]).toMatchObject({ monthlyCapCents: null, use: true });
+			expect(f.defaults.set).toHaveBeenCalledTimes(1);
+			expect(f.defaults.set.mock.calls[0]![0]).toMatchObject({
+				conversationModel: opus,
+				expectedVersion: 4,
+			});
+			expect(f.defaults.set.mock.calls[0]![0]).not.toHaveProperty("codingModel");
+			expect(f.changed).toHaveBeenCalled();
+			expect(card(id(76)).querySelector(".badge")!.textContent).toBe("In use");
+		},
+	);
 
 	it("says so when the key is saved but the default models could not be changed", async () => {
 		const f = await open([], { defaults: { conversationModels: ["gpt-6.3-astra"] } });

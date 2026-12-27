@@ -692,7 +692,7 @@ export class ComposerModels {
 				? t("Your monthly Gemini spend cap was reached. Raise it in Settings or switch models.")
 				: "";
 		const claudeNote =
-			this.#observed?.claude && accepted.has("claude-opus-5-6")
+			this.#observed?.claude && this.#firstOf("anthropic", accepted)
 				? t("With Claude picked, everyone who writes here needs their own Claude account.")
 				: "";
 		const scope = [

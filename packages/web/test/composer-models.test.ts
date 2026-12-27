@@ -455,6 +455,30 @@ describe("composer model selector", () => {
 		);
 		expect(button(f.view.el, "Model: GPT-6.3 Astra, High effort, Fast")).toBeTruthy();
 	});
+	it.each([
+		["claude-opus-5-5", "Opus 5.5"],
+		["claude-opus-5-6", "Opus 5.6"],
+	])("offers the one Opus the cloud names, %s, and keeps a conversation already on it", async (modelId, name) => {
+		const f = await setup();
+		f.models.set(session.sessionId, {
+			sessionId: session.sessionId,
+			modelId,
+			reasoningEffort: "max",
+			models: [...GPT_OFFERED, "claude-fable-5-2", modelId],
+			version: 0,
+		});
+		const panel = await open(f.view);
+		expect(button(f.view.el, `Model: ${name}, Max effort`).textContent).toContain(`${name} · Max`);
+		expect(part(panel, "provider").getAttribute("aria-label")).toBe("Switch to GPT");
+		part(panel, "pick").click();
+		expect(listed(panel)).toEqual(["Fable 5.2", name]);
+		expect(choice(panel, name).getAttribute("aria-checked")).toBe("true");
+		choice(panel, "Fable 5.2").click();
+		await settle();
+		await choose(panel, name);
+		expect(f.set).toHaveBeenLastCalledWith(session.sessionId, { modelId }, 1, expect.any(AbortSignal));
+		expect(part(panel, "pick").textContent).toBe(name);
+	});
 	it("offers Extra high on GPT where the cloud names it, and steps Claude's Max down to it", async () => {
 		const f = await setup();
 		const gpt = ["low", "medium", "high", "xhigh"];

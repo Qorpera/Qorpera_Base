@@ -104,10 +104,12 @@ async function open(
 		logins?: WebClaudeLogin[];
 		keyClosed?: boolean;
 		write?: SessionInputWriter;
+		opus?: string;
 	} = {},
 ) {
 	const f = fixture();
-	const state = { claude: options.claude, logins: options.logins ?? [], modelId: "claude-opus-5-6", version: 0 };
+	const opus = options.opus ?? "claude-opus-5-6";
+	const state = { claude: options.claude, logins: options.logins ?? [], modelId: opus, version: 0 };
 	const write = vi.fn<SessionInputWriter>(options.write ?? (async () => ({ inputId: id(120) })));
 	const company = new CompanyController(f.api, profileA, userA.id, write);
 	const load = vi.spyOn(company, "loadConversation").mockResolvedValue();
@@ -117,7 +119,7 @@ async function open(
 		sessionId: session.sessionId,
 		modelId: state.modelId,
 		reasoningEffort: "high",
-		models: ["gpt-6.3-astra", "claude-opus-5-6"],
+		models: ["gpt-6.3-astra", opus],
 		...(state.claude ? { claude: state.claude } : {}),
 		version: state.version,
 	});
@@ -818,13 +820,16 @@ describe("the Login menu on Claude", () => {
 describe("the model menu", () => {
 	const provider = (f: Opened) => f.view.el.querySelector<HTMLButtonElement>(".composer-model-provider")!;
 
-	it("says Claude answers, and that everyone who writes there needs Claude", async () => {
-		const f = await open({ claude: READY });
-		expect(provider(f).title).toContain("Claude answers here, on your Claude plan.");
-		expect(f.view.el.querySelector(".composer-model-scope")!.textContent).toBe(
-			"With Claude picked, everyone who writes here needs their own Claude account.",
-		);
-	});
+	it.each(["claude-opus-5-5", "claude-opus-5-6"])(
+		"says Claude answers, and that everyone who writes there needs Claude, on %s",
+		async (opus) => {
+			const f = await open({ claude: READY, opus });
+			expect(provider(f).title).toContain("Claude answers here, on your Claude plan.");
+			expect(f.view.el.querySelector(".composer-model-scope")!.textContent).toBe(
+				"With Claude picked, everyone who writes here needs their own Claude account.",
+			);
+		},
+	);
 
 	it("says why Claude cannot be picked, and stays open for another choice", async () => {
 		const f = await open({ claude: { runs: false, state: "none" }, connections: chatgpt() });

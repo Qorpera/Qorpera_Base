@@ -502,6 +502,40 @@ describe("DefaultModelsView", () => {
 		controller.abort();
 	});
 
+	it.each([
+		["claude-opus-5-5", "Opus 5.5"],
+		["claude-opus-5-6", "Opus 5.6"],
+	])("shows a stored %s under a cloud that offers it, without asking to connect Claude", async (modelId, name) => {
+		const claude = [modelId, "claude-fable-5-2"];
+		const state = sampleDefaults({
+			conversationModel: modelId,
+			storedConversationModel: modelId,
+			conversationModels: ["gpt-6.3-astra", ...claude, "gemini-4-neon"],
+			codingModel: modelId,
+			storedCodingModel: modelId,
+			codingEffort: "max",
+			codingModels: [...claude, "gpt-6.3-astra"],
+		});
+		const read = vi.fn(async () => state);
+		const controller = new AbortController();
+		const view = new DefaultModelsView({ read, set: vi.fn() }, controller.signal);
+		document.body.append(view.el);
+		await settle();
+		for (const role of ["conversation-model", "coding-model"]) {
+			const select = view.el.querySelector<HTMLSelectElement>(`[data-role="${role}"]`)!;
+			expect(select.value).toBe(modelId);
+			expect(select.selectedOptions[0]?.textContent).toBe(name);
+			expect(select.selectedOptions[0]?.disabled).toBe(false);
+			expect([...select.options].filter((item) => item.textContent?.startsWith("Opus"))).toHaveLength(1);
+		}
+		expect(view.el.querySelector<HTMLSelectElement>('[data-role="coding-effort"]')!.value).toBe("max");
+		expect(view.el.textContent).not.toContain("Connect Claude or add a Gemini API key");
+		read.mockResolvedValue(sampleDefaults({ codingModel: "gpt-6.3-astra", codingModels: ["gpt-6.3-astra"] }));
+		await view.refresh();
+		expect(view.el.textContent).toContain("Connect Claude or add a Gemini API key");
+		controller.abort();
+	});
+
 	it("saves Claude as the conversation default and shows it chosen", async () => {
 		const conversationModels = ["gpt-6.3-astra", "claude-opus-5-6"];
 		const client: WebDefaultModels = {
