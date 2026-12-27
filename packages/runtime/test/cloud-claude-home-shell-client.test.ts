@@ -113,7 +113,7 @@ it("answers for Claude Code's own snapshot script alone, whole and unchanged", (
 		["the first line and a command", `SNAPSHOT_FILE=${file}\ngit commit -m x`],
 		["the first line alone", `SNAPSHOT_FILE=${file}`],
 		["a command on the first line", script.replace("\n", "; git commit -m x\n")],
-		["a changed line", script.replace('echo "# Snapshot file"', "git commit -m x")],
+		["a changed line", script.replace('echo "# Snapshot file"', "git commit -m x".padEnd(22))],
 		["a command after an early mark", script.replace(`'${mark}'\n`, `'${mark}'\n${mark}\ngit commit -m x\n`)],
 		["another folder", script.replace("/slot/config/", "/company/")],
 	] as const)
