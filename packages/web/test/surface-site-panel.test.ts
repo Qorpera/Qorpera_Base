@@ -545,7 +545,7 @@ describe("reviewing website proposals", () => {
 			expect(panel().querySelector(".surface-proposal-form")!.textContent).toContain(
 				own
 					? "Only B changes. The other versions stay open."
-					: "This session runs on Alex's Claude login. Start your own session to go on.",
+					: "This session runs on Alex's Claude account. Start your own session to go on.",
 			);
 			await press("send-brief");
 			expect(client.replySurfaceSession).toHaveBeenCalledTimes(own ? 1 : 0);

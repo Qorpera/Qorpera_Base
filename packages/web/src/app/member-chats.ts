@@ -1,4 +1,5 @@
-import { CloudRpcError } from "../cloud/client.ts";
+import { holdsClaudeKey } from "../cloud/claude-key-text.ts";
+import { CloudRpcError, claudeKeyInText } from "../cloud/client.ts";
 import {
 	MEMBER_CHAT_PAGE,
 	MEMBER_CHAT_READ_MAX,
@@ -357,6 +358,10 @@ export class MemberChats {
 		const store = this.thread(key);
 		if (body && new TextEncoder().encode(body).length > MEMBER_MESSAGE_MAX_BYTES) {
 			store.set({ notice: t("This message is too long to send. Send it in parts.") });
+			return false;
+		}
+		if (holdsClaudeKey(body)) {
+			store.set({ notice: claudeKeyInText() });
 			return false;
 		}
 		if (files.length) {

@@ -3,16 +3,23 @@ import type {
 	NativeMemberConnection,
 } from "@qorpera/cloud-client/cloud-native-subscription-control";
 import { withAbortScopes } from "../../cloud/abort-scope.ts";
-import { claudeRefusal } from "../../cloud/client.ts";
+import { claudeKeyRefusal, claudeRefusal } from "../../cloud/client.ts";
 import type {
 	WebClaudeLogin,
 	WebExecutionConnections,
 	WebMemberConnection,
 	WebNativeSubscription,
 } from "../../cloud/native-subscription.ts";
-import { CLAUDE_PAYER, claudeCanPay, type SessionClaude, sameSessionClaude } from "../../cloud/payer.ts";
+import {
+	CLAUDE_PAYER,
+	claudeCanPay,
+	claudeCostsMoney,
+	type SessionClaude,
+	sameSessionClaude,
+} from "../../cloud/payer.ts";
 import { type SessionPayer, selectSessionExecutionSponsor } from "../../cloud/session-input.ts";
 import { withReply } from "../../cloud/wall-reply.ts";
+import { claudeCosts, claudeHold, claudeName } from "../../ui/claude-words.ts";
 import { button, fmtTime, h, replace } from "../../ui/dom.ts";
 import { presentationLocale, t } from "../../ui/preferences.ts";
 import type { RunPayer } from "../../ui/run-failure.ts";
@@ -162,6 +169,8 @@ interface RenderSnapshot {
 	readonly claudeOut: { login: WebClaudeLogin; until: string; next: WebClaudeLogin } | undefined;
 	readonly claudeMoved: { loginId: string; account: string } | undefined;
 	readonly claudeSwitching: boolean;
+	readonly claudeAsk: WebClaudeLogin | undefined;
+	readonly claudeLogins: readonly WebClaudeLogin[] | undefined;
 	readonly claude: SessionClaude | undefined;
 	readonly refusalShown: boolean;
 	readonly modelReading: boolean;
@@ -248,6 +257,8 @@ export class SessionExecutionView {
 	#claudeOut: { login: WebClaudeLogin; until: string; next: WebClaudeLogin } | undefined;
 	#claudeMoved: { loginId: string; account: string } | undefined;
 	#claudeSwitching = false;
+	#claudeAsk: WebClaudeLogin | undefined;
+	readonly #claudeCostly = new Set<string>();
 	#claudeReadAt: number | undefined;
 	#claudeLogins: readonly WebClaudeLogin[] | undefined;
 	#claudeError: string | undefined;
@@ -502,7 +513,8 @@ export class SessionExecutionView {
 		await withAbortScopes([requestSignal, this.#lifetime.signal], async (signal) => {
 			let logins: readonly WebClaudeLogin[];
 			try {
-				logins = (await this.#native.listClaudeLogins!(signal)).logins;
+				const listed = await this.#native.listClaudeLogins!(signal);
+				logins = listed.logins.filter((login) => login.kind !== "api_key" || login.inUse || listed.keyOpen);
 			} catch {
 				return;
 			}
@@ -513,10 +525,13 @@ export class SessionExecutionView {
 			const usedUp = (login: WebClaudeLogin) =>
 				login.usedUpUntil !== undefined && Date.parse(login.usedUpUntil) > now;
 			const inUse = logins.find((login) => login.inUse);
-			const next =
+			const ready =
 				inUse && usedUp(inUse)
-					? logins.find((login) => login !== inUse && !usedUp(login) && !login.needsSignIn)
-					: undefined;
+					? logins.filter(
+							(login) => login !== inUse && !usedUp(login) && !login.needsSignIn && login.kind !== "other",
+						)
+					: [];
+			const next = ready.find((login) => login.kind === undefined) ?? ready[0];
 			this.#claudeOut = inUse?.usedUpUntil && next ? { login: inUse, until: inUse.usedUpUntil, next } : undefined;
 			if (this.#claudeMoved && (inUse?.loginId !== this.#claudeMoved.loginId || usedUp(inUse)))
 				this.#claudeMoved = undefined;
@@ -525,17 +540,28 @@ export class SessionExecutionView {
 		});
 	}
 
-	async #useClaude(next: WebClaudeLogin): Promise<void> {
+	#costs(login: WebClaudeLogin): boolean {
+		return login.kind !== undefined || this.#claudeCostly.has(login.loginId);
+	}
+
+	async #useClaude(next: WebClaudeLogin, agreed = false): Promise<void> {
 		if (!this.#native.useClaude || this.#claudeSwitching || this.#lifetime.signal.aborted) return;
+		if (this.#costs(next) && !agreed) {
+			this.#claudeAsk = next;
+			this.#render();
+			return;
+		}
+		this.#claudeAsk = undefined;
 		this.#claudeSwitching = true;
 		this.#claudeError = undefined;
 		this.#render();
 		if (this.onClaude) this.#changed();
 		try {
-			await this.#native.useClaude(next.loginId, this.#lifetime.signal);
+			if (agreed) await this.#native.useClaude(next.loginId, this.#lifetime.signal, true);
+			else await this.#native.useClaude(next.loginId, this.#lifetime.signal);
 			this.#claudeMoved = {
 				loginId: next.loginId,
-				account: next.providerAccountEmail ?? t("your other Claude login"),
+				account: claudeName(next) ?? next.providerAccountEmail ?? t("your other Claude login"),
 			};
 			this.#claudeOut = undefined;
 			this.#claudeLogins = this.#claudeLogins?.map((login) => ({
@@ -543,8 +569,11 @@ export class SessionExecutionView {
 				inUse: login.loginId === next.loginId,
 			}));
 			this.#model?.().recheck();
-		} catch {
-			this.#claudeError = t("The Claude login could not be switched. Try again.");
+		} catch (error) {
+			if (claudeCostsMoney(error)) {
+				this.#claudeCostly.add(next.loginId);
+				this.#claudeAsk = next;
+			} else this.#claudeError = t("The Claude login could not be switched. Try again.");
 		} finally {
 			this.#claudeSwitching = false;
 		}
@@ -554,6 +583,23 @@ export class SessionExecutionView {
 	}
 
 	#claudeCard(): HTMLElement | null {
+		const ask = this.#claudeAsk;
+		if (ask)
+			return usageCard(t("Use your API key for new Claude work?"), claudeCosts(), false, [
+				button(t("Use the key"), () => void this.#useClaude(ask, true), {
+					small: true,
+					primary: true,
+					disabled: this.#claudeSwitching,
+				}),
+				button(
+					t("Cancel"),
+					() => {
+						this.#claudeAsk = undefined;
+						this.#render();
+					},
+					{ small: true },
+				),
+			]);
 		if (this.#claudeMoved) {
 			const card = usageCard(
 				t("New Claude work now uses {account}", { account: this.#claudeMoved.account }),
@@ -566,16 +612,22 @@ export class SessionExecutionView {
 		}
 		const out = this.#claudeOut;
 		if (!out) return null;
-		const other = out.next.providerAccountEmail ?? t("your other Claude login");
+		const other = claudeName(out.next) ?? out.next.providerAccountEmail ?? t("your other Claude login");
+		const costs = this.#costs(out.next);
+		const held = out.login.kind === "api_key" ? claudeHold(out.login.hold?.reason, out.until) : undefined;
 		return usageCard(
-			t("Claude is out of usage until {time}", { time: fmtTime(out.until) }),
-			t("{account} is used up. Keep going with {other}", {
-				account: out.login.providerAccountEmail ?? t("Your Claude login"),
-				other,
-			}),
+			held?.title ?? t("Claude is out of usage until {time}", { time: fmtTime(out.until) }),
+			held
+				? `${held.detail} ${t("Or keep going with {other}.", { other })}`
+				: costs
+					? `${t("Keep going with your API key?")} ${claudeCosts()}`
+					: t("{account} is used up. Keep going with {other}", {
+							account: out.login.providerAccountEmail ?? t("Your Claude login"),
+							other,
+						}),
 			false,
 			[
-				button(t("Continue"), () => void this.#useClaude(out.next), {
+				button(t("Continue"), () => void this.#useClaude(out.next, costs), {
 					small: true,
 					primary: true,
 					disabled: this.#claudeSwitching,
@@ -834,12 +886,18 @@ export class SessionExecutionView {
 		const list = usable.length
 			? usable.map((login) => ({
 					connectionId: login.loginId,
-					account: login.providerAccountEmail ?? t("Your Claude login"),
+					account: claudeName(login) ?? login.providerAccountEmail ?? t("Your Claude login"),
 					current: login.inUse === true,
 				}))
 			: claude.state === "none"
 				? []
-				: [{ connectionId: CLAUDE_PAYER, account: claude.email ?? t("Your Claude login"), current: true }];
+				: [
+						{
+							connectionId: CLAUDE_PAYER,
+							account: claudeName(claude) ?? claude.email ?? t("Your Claude login"),
+							current: true,
+						},
+					];
 		this.#claudeLoginsCache = { logins, claude, locale, list };
 		return list;
 	}
@@ -1104,6 +1162,8 @@ export class SessionExecutionView {
 				claudeOut: undefined,
 				claudeMoved: undefined,
 				claudeSwitching: false,
+				claudeAsk: undefined,
+				claudeLogins: undefined,
 				claude: undefined,
 				refusalShown: false,
 				modelReading: false,
@@ -1121,7 +1181,7 @@ export class SessionExecutionView {
 		const hasRetry = Boolean(conversation.retrySend);
 		const sending = Boolean(conversation.sending);
 		const claude = conversation.claude?.runs ? conversation.claude : undefined;
-		const refusalShown = conversation.sendError === claudeRefusal();
+		const refusalShown = conversation.sendError === claudeRefusal() || conversation.sendError === claudeKeyRefusal();
 		const modelReading = !conversation.claude && this.#model?.().reading === true;
 		const error = this.error;
 		const locale = presentationLocale();
@@ -1147,6 +1207,8 @@ export class SessionExecutionView {
 			prev.claudeOut === this.#claudeOut &&
 			prev.claudeMoved === this.#claudeMoved &&
 			prev.claudeSwitching === this.#claudeSwitching &&
+			prev.claudeAsk === this.#claudeAsk &&
+			prev.claudeLogins === this.#claudeLogins &&
 			prev.claude === claude &&
 			prev.refusalShown === refusalShown &&
 			prev.modelReading === modelReading &&
@@ -1173,6 +1235,8 @@ export class SessionExecutionView {
 			claudeOut: this.#claudeOut,
 			claudeMoved: this.#claudeMoved,
 			claudeSwitching: this.#claudeSwitching,
+			claudeAsk: this.#claudeAsk,
+			claudeLogins: this.#claudeLogins,
 			claude,
 			refusalShown,
 			modelReading,
@@ -1228,23 +1292,37 @@ export class SessionExecutionView {
 	}
 
 	#claudeLine(claude: SessionClaude, refusalShown: boolean): HTMLElement | null {
+		if (this.#claudeAsk) return this.#claudeCard();
 		if (!claudeCanPay(claude)) {
-			if (refusalShown) return null;
+			const idle = this.#claudeLogins?.some((login) => login.kind === "api_key") && !this.#claudeInUse();
+			if (refusalShown && !idle) return null;
 			const reason =
 				claude.state === "none"
-					? claudeRefusal()
-					: claude.email
+					? idle
 						? t(
-								"Claude no longer accepts the sign-in for {email}. Sign in again in Settings → AI subscriptions, or choose another model for this conversation.",
-								{ email: claude.email },
+								"Your Claude API key is not in use. Press Use this in Settings → AI subscriptions, or choose another model for this conversation.",
 							)
-						: t(
-								"Claude no longer accepts your sign-in. Sign in again in Settings → AI subscriptions, or choose another model for this conversation.",
-							);
+						: claudeRefusal()
+					: claude.kind === "api_key"
+						? t(
+								"Your Claude API key no longer works. Add a new one in Settings → AI subscriptions, or choose another model for this conversation.",
+							)
+						: claude.email
+							? t(
+									"Claude no longer accepts the sign-in for {email}. Sign in again in Settings → AI subscriptions, or choose another model for this conversation.",
+									{ email: claude.email },
+								)
+							: t(
+									"Claude no longer accepts your sign-in. Sign in again in Settings → AI subscriptions, or choose another model for this conversation.",
+								);
 			return h("p", { class: "muted" }, reason);
 		}
 		const card = this.#claudeCard();
 		if (card || claude.state !== "used_up") return card;
+		if (claude.kind === "api_key") {
+			const held = claudeHold(claude.holdReason, claude.resetsAt);
+			return usageCard(held.title, held.detail, false, []);
+		}
 		return usageCard(
 			claude.resetsAt && Date.parse(claude.resetsAt) > Date.now()
 				? t("Claude is out of usage until {time}", { time: fmtTime(claude.resetsAt) })
@@ -1253,6 +1331,10 @@ export class SessionExecutionView {
 			false,
 			[],
 		);
+	}
+
+	#claudeInUse(): boolean {
+		return this.#claudeLogins?.some((login) => login.inUse) === true;
 	}
 
 	#choice(observed: NativeExecutionConnections, disabled: boolean): HTMLElement {
@@ -1395,6 +1477,15 @@ export class SessionExecutionView {
 		if (signIn) return signInAgain;
 		if (atLimit.length)
 			return t("Your model accounts have reached their usage limits. Sending resumes when an account resets.");
+		const key = this.#claudeLogins?.find((login) => login.kind === "api_key" && !login.needsSignIn);
+		if (key && !this.#claudeInUse())
+			return t(
+				"Your Claude API key is not in use. Press Use this in Settings → AI subscriptions, or connect ChatGPT there.",
+			);
+		if (key?.inUse)
+			return t(
+				"This conversation runs on ChatGPT. Choose Claude as its model to use your API key, or connect ChatGPT in Settings → AI subscriptions.",
+			);
 		return t("Connect a model account in Settings → AI subscriptions to send messages.");
 	}
 

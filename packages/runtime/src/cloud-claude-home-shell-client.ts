@@ -1,31 +1,16 @@
-// Claude Code's CLAUDE_CODE_SHELL_PREFIX inside the box (slice C2; P4's `home-shell.py`). Claude Code runs
-// `<prefix> '<the full shell invocation>'` for each Bash command. This sends the invocation, the working folder and the
-// variables named below to the run's host over the box's one shell socket, writes the home's output to its own
-// stdout and stderr, and exits with the home's exit code. When Claude Code stops the command it kills this process;
-// the socket drops and the host ends the command's process group on the home.
-//
-// Started as `rg` (`--rg`, the box's PATH has it first), it is the bridge Claude Code's Grep and Glob run ripgrep
-// through: the home's own `rg` with the same arguments, each one quoted, in the same folder, its output and exit code
-// passed back as they are. So a search is one command on the home's own disk, as a Bash command is, never a walk of
-// the mount.
-//
-// It holds nothing of the run: no descriptor beyond 0-2 reaches it (P4), and it reads no variable but the named ones.
-// Node built-ins only, so the box runs this one file as it is.
-
-import { readFileSync, readlinkSync, realpathSync, writeSync } from "node:fs";
+import { readFileSync, readlinkSync, realpathSync, writeFileSync, writeSync } from "node:fs";
 import { connect } from "node:net";
 import { constants } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { CLAUDE_HOME_ENVIRONMENT_MARK, cloudClaudeGitCommand, cloudClaudeQuoted } from "./cloud-claude-home-command.ts";
+import { cloudClaudeSnapshotFile } from "./cloud-claude-home-snapshot.ts";
 
 const SOCKET = "/run/qorpera-home/shell.sock";
 const MCP_SOCKET = "/run/qorpera-home/mcp.sock";
 export const CLAUDE_HOME_REVIEW_HOOK = "/opt/qorpera/review-hook";
 export const CLAUDE_HOME_MCP_CLIENT = "/opt/qorpera/mcp-client";
 
-export function isCloudClaudeMcpClientArg(arg: string | undefined): boolean {
-	return arg === "--mcp" || arg === CLAUDE_HOME_MCP_CLIENT;
-}
 const REQUEST_BYTES = 4 * 1024 * 1024 - 64 * 1024;
 const FORWARDED = [
 	"CLAUDECODE",
@@ -144,18 +129,60 @@ function runMcpBridge(): void {
 	socket.pipe(process.stdout);
 }
 
+export type CloudClaudeHomeAsk =
+	| { readonly kind: "tools" }
+	| { readonly kind: "hook" }
+	| { readonly kind: "nothing" }
+	| { readonly kind: "snapshot"; readonly file: string }
+	| { readonly kind: "command"; readonly cmd: string };
+
+export function cloudClaudeHomeAsk(
+	program: string,
+	args: readonly string[],
+	environment: ReadonlyMap<string, string> = new Map(),
+): CloudClaudeHomeAsk {
+	if (program === CLAUDE_HOME_MCP_CLIENT) return { kind: "tools" };
+	if (program === CLAUDE_HOME_REVIEW_HOOK) return { kind: "hook" };
+	const name = basename(program);
+	if (name === "rg") return { kind: "command", cmd: cloudClaudeRipgrepCommand(args) };
+	if (name === "git") {
+		// WHY: with these set Claude Code keeps a repository of its own; on the machine the same call would change the work's.
+		const own = ["GIT_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE"].some((entry) => environment.has(entry));
+		const cmd = own ? undefined : cloudClaudeGitCommand(args);
+		return cmd === undefined ? { kind: "nothing" } : { kind: "command", cmd };
+	}
+	const said = args.findIndex((arg) => /^-[a-z]*c[a-z]*$/.test(arg));
+	const cmd = said < 0 ? undefined : args.slice(said + 1).find((arg) => !arg.startsWith("-"));
+	if (cmd === undefined) return { kind: "command", cmd: `exec bash ${cloudClaudeQuoted(args)}` };
+	if (cmd === CLAUDE_HOME_REVIEW_HOOK) return { kind: "hook" };
+	if (cmd === "env") return { kind: "nothing" };
+	const snapshot = cloudClaudeSnapshotFile(cmd);
+	if (snapshot) return { kind: "snapshot", file: snapshot };
+	return { kind: "command", cmd };
+}
+
 function main(): void {
-	// WHY: Claude Code invokes stdio MCP servers through CLAUDE_CODE_SHELL_PREFIX, passing /opt/qorpera/mcp-client as argv[2].
-	if (isCloudClaudeMcpClientArg(process.argv[2])) {
+	const given = process.argv.slice(2);
+	const mark = given.lastIndexOf(CLAUDE_HOME_ENVIRONMENT_MARK);
+	const environment = new Map(
+		given.slice(mark + 1).map((entry) => {
+			const at = entry.indexOf("=");
+			return [entry.slice(0, at), entry.slice(at + 1)] as const;
+		}),
+	);
+	const [program = "", ...args] = given.slice(0, mark);
+	const ask = cloudClaudeHomeAsk(program, args, environment);
+	if (ask.kind === "tools") {
 		runMcpBridge();
 		return;
 	}
-	const hook = process.argv[2] === "--hook" || process.argv[2] === CLAUDE_HOME_REVIEW_HOOK;
-	const cmd = hook
-		? CLAUDE_HOME_REVIEW_HOOK
-		: process.argv[2] === "--rg"
-			? cloudClaudeRipgrepCommand(process.argv.slice(3))
-			: (process.argv[2] ?? "");
+	if (ask.kind === "nothing") process.exit(1);
+	if (ask.kind === "snapshot") {
+		writeFileSync(ask.file, "# The agent's machine has its own shell settings.\n", { mode: 0o600 });
+		process.exit(0);
+	}
+	const hook = ask.kind === "hook";
+	const cmd = ask.kind === "command" ? ask.cmd : CLAUDE_HOME_REVIEW_HOOK;
 	const input = hook ? hookInput() : undefined;
 	if (input === "") {
 		write(2, Buffer.from("REVIEW_UNAVAILABLE: The tool call was empty or too large to check.\n"));
@@ -163,7 +190,7 @@ function main(): void {
 	}
 	const env: Record<string, string> = {};
 	for (const name of FORWARDED) {
-		const text = process.env[name];
+		const text = environment.get(name);
 		if (text !== undefined) env[name] = text;
 	}
 	let cwd = "/company";
@@ -236,5 +263,4 @@ function main(): void {
 	socket.on("close", () => process.exit(failure));
 }
 
-// Run as the prefix (or as `rg`); imported, it only gives its two functions to the tests.
 if (process.argv[1] && realpathSync(resolve(process.argv[1])) === realpathSync(fileURLToPath(import.meta.url))) main();

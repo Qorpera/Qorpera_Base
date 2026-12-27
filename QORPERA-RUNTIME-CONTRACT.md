@@ -2759,6 +2759,84 @@ Migrations `20260930993000` and `20260930995000`. Off until a release declares
 8. **What others see.** Whose Claude login pays and whether it can pay now, never
    its email address.
 
+2026-12-26 amendment: a member's own Anthropic API key (founder, 26 December:
+"Let a member use their own Anthropic API key"). Migrations `20260930996000` and
+`20260930997000`. Off until a release declares `modelPolicy.claudeKeys` as
+`member` beside `claudeEngine`; without it no key is saved, chosen or opened, and
+work on a key stops as it does when Claude is switched off.
+
+1. **What it is.** A second kind of Claude login (`kind` is `plan` or
+   `api_key`). It pays only for its owner's own work, by the rules for their
+   Claude login above. A member has one key per vault. The plan sign-in list does
+   not apply to keys: owners, admins and contributors may use one, also when
+   another login pays for the run it helps. Who becomes a viewer or leaves can no
+   longer have it opened there, and a key ends with its owner's last company.
+2. **The key itself** goes once from the browser to the vault, which seals it.
+   It is never shown, logged or returned, and never passes the database in the
+   clear, an edge function, a chat, an agent or a company machine. The database
+   keeps the sealed key and its last four characters. Keys and Anthropic tokens
+   are cut out of what agents read.
+3. **No silent spending.** Only its owner's own act, with the cost said, puts work
+   on a key: saving it for use, "Use this", or signing out of a plan to it. A plan
+   that ends, a refusal or a sign-out never does; a member may have no login In
+   use. What exists keeps its own kind of login, whoever touches it: a change an
+   agent makes from the other kind is saved without moving an automation or
+   routine, and is refused for a mission, an Interface session, a coding session or
+   a helper. Trying a failed answer again stays on its kind too.
+   Work whose login has ended goes on only with a login of the same kind.
+   Otherwise it stops and its owner is told and chooses. An automation is on a key
+   only when its owner put it there: they made it themselves, switched it on, or
+   chose the login. Whatever else an automation or a routine starts on another
+   login never uses a key. One aimed at an Interface that a member accepts or
+   takes over, and any one an agent makes in a conversation on a key, arrives
+   switched off when a key would do its work. One for the whole company that an
+   agent makes there is on the key already and waits for its owner's switch. A colleague's switch or change puts
+   nothing on the owner's key.
+4. **What may pick a key.** A conversation on Claude. A new routine or automation
+   when Claude is the owner's model for conversations, never because nothing else
+   can pay. Helpers, coding and Interface work in a conversation another login
+   pays for only when the owner chose a Claude model for coding; an agent's own
+   wish for Claude Code is refused in words that name the setting. Interface work
+   uses a key only for a turn its owner asked for, in person, through their
+   automation on that key or in a conversation of theirs. It never uses the key of the member a
+   session or run merely falls to, nor does what that run starts. Overlapping
+   changes made on a key are combined only when someone presses; a look at them,
+   by anyone, starts nothing. Nothing that follows a file, an event, a human task,
+   code, an app or data uses a key, however many steps later.
+5. **It stays on Claude.** A helper on a key that has started never falls back to
+   ChatGPT; it waits.
+6. **Replacing** makes a new row. Work, In use, the monthly limit and the month's
+   spend move to it as they stand at that moment, whatever the page that asked
+   still shows; holds do not, and work that waited is released. A running box
+   keeps the old key: what it still spends counts on the new one, and a limit,
+   missing credit or refusal it meets never touches the new one. Work it did
+   inside another login's run then goes back to its queue and starts on the new
+   key. A key added after another was removed goes on with that one's month. A
+   removed key stops its boxes, and work that waited for it waits no longer: it
+   ends and says that the key is signed out.
+7. **Monthly limit.** The owner says an amount or "no limit" when saving and may
+   change it at any time. It is Qorpera's estimate and a soft stop; the firm limit
+   is the one they set at Anthropic. Every lane reports what each Claude Code
+   process has used so far. The database prices it, an unknown model at the
+   highest known price, and books the increase on the login the run opened, in
+   the month in UTC. Numbers never go down. At the limit the next report tells
+   every box to stop, until the 1st or until the owner raises the limit.
+8. **Three different stops.** A limit reached, missing credit and a dead key
+   are told apart. Anthropic's own limits, missing credit and a lasting refusal
+   for too many requests hold the key for a time. Work it pays for then waits
+   as for a used-up plan; work it does inside another login's run goes back to
+   its queue and never holds that login. A held key takes none of the member's
+   places for work at once. A run the key pays for waits as long as the key is
+   held when the run stops, never longer: a limit raised or a key replaced
+   while it still worked lets it go on after a minute. A stop nobody recorded
+   comes back at growing intervals. Its owner is told until Claude answers
+   again. A first refusal of the key makes new work wait for the vault's own
+   check. Only when the vault confirms it is the key erased, and after 7 days
+   the work waiting for it ends.
+9. **What others see.** Kind, last four characters and the reason for a hold go
+   to the owner only. Colleagues see what they see for a plan. Every answer about
+   a plan to the vault and to a run stays as it was.
+
 2026-10-01 amendment: a usage limit stops the run (founder decision, Sign in
 with ChatGPT choice 3). When the login paying for a run reaches its usage
 limit, that run fails and the member is told; it never moves to another login.

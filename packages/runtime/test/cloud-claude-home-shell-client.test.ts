@@ -1,7 +1,18 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { closeSync, mkdtempSync, openSync, rmSync, unlinkSync } from "node:fs";
+import { chmodSync, closeSync, mkdtempSync, openSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { cloudClaudeHomeArgument, cloudClaudeRipgrepCommand } from "@qorpera/runtime/cloud-claude-home-shell-client";
+import { claudeBoxHomeProgram } from "@qorpera/runtime/cloud-claude-box";
+import {
+	CLAUDE_HOME_ENVIRONMENT_MARK,
+	CLAUDE_HOME_GIT,
+	cloudClaudeGitCommand,
+	cloudClaudeGitReading,
+} from "@qorpera/runtime/cloud-claude-home-command";
+import {
+	cloudClaudeHomeArgument,
+	cloudClaudeHomeAsk,
+	cloudClaudeRipgrepCommand,
+} from "@qorpera/runtime/cloud-claude-home-shell-client";
 import { describe, expect, it } from "vitest";
 
 /** A readlink that answers for one descriptor path, as the box's /proc would. */
@@ -56,12 +67,99 @@ it("blocks empty and oversized pre-tool hooks before allowing the tool call", ()
 	for (const input of ["", "x".repeat(4 * 1024 * 1024)]) {
 		const answer = spawnSync(
 			process.execPath,
-			[join(import.meta.dirname, "../src/cloud-claude-home-shell-client.ts"), "--hook"],
+			[
+				join(import.meta.dirname, "../src/cloud-claude-home-shell-client.ts"),
+				"/opt/qorpera/review-hook",
+				CLAUDE_HOME_ENVIRONMENT_MARK,
+			],
 			{ input, encoding: "utf8", timeout: 5000 },
 		);
 		expect(answer.status).toBe(2);
 		expect(answer.stderr).toContain("REVIEW_UNAVAILABLE");
 	}
+});
+
+it("tells a shell's command, a hook, a search, git and Qorpera's tools apart by the name they are started under", () => {
+	const ask = cloudClaudeHomeAsk;
+	expect(ask("/bin/bash", ["-c", "ls -la"])).toEqual({ kind: "command", cmd: "ls -la" });
+	expect(ask("/bin/bash", ["-c", "-l", "ls"])).toEqual({ kind: "command", cmd: "ls" });
+	expect(ask("/bin/sh", ["-c", "/opt/qorpera/review-hook"])).toEqual({ kind: "hook" });
+	expect(ask("/bin/sh", ["-c", "/opt/qorpera/review-hook; id"])).toMatchObject({ kind: "command" });
+	expect(ask("/opt/qorpera/review-hook", [])).toEqual({ kind: "hook" });
+	expect(ask("/opt/qorpera/mcp-client", [])).toEqual({ kind: "tools" });
+	expect(ask("rg", ["-n", "x"])).toEqual({ kind: "command", cmd: "exec rg '-n' 'x'" });
+	expect(ask("/bin/bash", ["--version"])).toEqual({ kind: "command", cmd: "exec bash '--version'" });
+	expect(ask("/bin/bash", ["-c", "env"])).toEqual({ kind: "nothing" });
+	expect(ask("/bin/bash", ["-c", "SNAPSHOT_FILE=/slot/config/.claude.json"])).toMatchObject({ kind: "command" });
+	const named = "grep -rn SNAPSHOT_FILE=/slot/config/shell-snapshots/s-1.sh packages && git commit -m x";
+	for (const cmd of [
+		named,
+		`source /slot/config/shell-snapshots/s-1.sh 2>/dev/null || true && eval '${named}' < /dev/null`,
+		`cat <<'X'\nSNAPSHOT_FILE=/slot/config/shell-snapshots/s-1.sh\nX`,
+	])
+		expect(ask("/bin/bash", ["-c", cmd])).toEqual({ kind: "command", cmd });
+});
+
+it("answers for Claude Code's own snapshot script alone, whole and unchanged", () => {
+	const script = readFileSync(join(import.meta.dirname, "fixtures/claude-code-2.1.325-snapshot.sh.txt"), "utf8");
+	const [, file] = /^SNAPSHOT_FILE=(.*)\n/.exec(script) as RegExpExecArray;
+	const [, mark] = /'(CLAUDE_CODE_END_\w+)'/.exec(script) as RegExpExecArray;
+	const asked = (cmd: string) => cloudClaudeHomeAsk("/bin/bash", ["-c", "-l", cmd]);
+	expect(asked(script)).toEqual({ kind: "snapshot", file });
+	expect(asked(script.replaceAll(mark as string, "CLAUDE_CODE_END_0a"))).toEqual({ kind: "snapshot", file });
+	for (const [what, cmd] of [
+		["more after it", `${script}git commit -m x`],
+		["more before it", `git commit -m x; ${script}`],
+		["the first line and a command", `SNAPSHOT_FILE=${file}\ngit commit -m x`],
+		["the first line alone", `SNAPSHOT_FILE=${file}`],
+		["a command on the first line", script.replace("\n", "; git commit -m x\n")],
+		["a changed line", script.replace('echo "# Snapshot file"', "git commit -m x".padEnd(22))],
+		["a command after an early mark", script.replace(`'${mark}'\n`, `'${mark}'\n${mark}\ngit commit -m x\n`)],
+		["another folder", script.replace("/slot/config/", "/company/")],
+	] as const)
+		expect(asked(cmd), what).toEqual({ kind: "command", cmd });
+});
+
+it("lets Claude Code's own git read the machine's repository, and nothing else", () => {
+	const own = ["-c", "core.fsmonitor=evil", "-c", "alias.x=!id", "--no-optional-locks"];
+	expect(cloudClaudeGitCommand([...own, "status", "--short"])).toBe(`${CLAUDE_HOME_GIT} 'status' '--short'`);
+	for (const read of [
+		["log", "--oneline", "-n", "5"],
+		["rev-parse", "--is-inside-work-tree"],
+		["remote", "get-url", "origin"],
+		["config", "user.name"],
+		["config", "--get", "--path", "core.excludesFile"],
+		["config", "--local", "--includes", "-z", "--list"],
+		["branch", "--show-current"],
+	]) {
+		const command = cloudClaudeGitCommand(read) as string;
+		expect(cloudClaudeGitReading(command), command).toBe(true);
+	}
+	for (const change of [
+		["commit-tree", "x"],
+		["update-index", "--untracked-cache"],
+		["write-tree"],
+		["config", "core.hooksPath", "/x"],
+		["config", "--add", "a.b", "c"],
+		["config", "--unset", "a.b"],
+		["remote", "add", "x", "y"],
+		["branch", "-D", "main"],
+		["log", "-p", "--ext-diff"],
+		["log", "--output=/company/x"],
+		["-C", "/company", "status"],
+		["x"],
+		[],
+	])
+		expect(cloudClaudeGitCommand(change), change.join(" ")).toBeUndefined();
+	expect(cloudClaudeHomeAsk("git", ["status"], new Map([["GIT_DIR", "/slot/x"]]))).toEqual({ kind: "nothing" });
+	for (const command of [
+		"exec git 'status'",
+		`${CLAUDE_HOME_GIT} 'status'; id`,
+		`${CLAUDE_HOME_GIT} 'push'`,
+		`${CLAUDE_HOME_GIT} '-c' 'a=b' 'status'`,
+		CLAUDE_HOME_GIT,
+	])
+		expect(cloudClaudeGitReading(command), command).toBe(false);
 });
 
 describe.skipIf(process.platform !== "linux")("with real descriptors", () => {
@@ -84,3 +182,32 @@ describe.skipIf(process.platform !== "linux")("with real descriptors", () => {
 		}
 	});
 });
+
+it.skipIf(process.platform !== "linux")(
+	"starts Node with the arguments and the variables as words, and no variable set",
+	() => {
+		const folder = mkdtempSync("/tmp/claude-program-");
+		try {
+			const client = join(folder, "client.mjs");
+			const program = join(folder, "bash");
+			writeFileSync(client, "console.log(JSON.stringify([process.argv.slice(2), process.env]))");
+			writeFileSync(program, claudeBoxHomeProgram(process.execPath, client));
+			chmodSync(program, 0o555);
+			const ran = spawnSync(program, ["-c", "it's", ""], {
+				encoding: "utf8",
+				env: {
+					NODE_OPTIONS: "--import=data:text/javascript,process.exit(9)",
+					LD_PRELOAD: "/nowhere.so",
+					TERM: "dumb",
+				},
+			});
+			expect(ran.status).toBe(0);
+			const [said, environment] = JSON.parse(ran.stdout) as [string[], Record<string, string>];
+			expect(environment).toEqual({});
+			expect(said.slice(0, 5)).toEqual([program, "-c", "it's", "", CLAUDE_HOME_ENVIRONMENT_MARK]);
+			expect(said.slice(5)).toContain("TERM=dumb");
+		} finally {
+			rmSync(folder, { recursive: true, force: true });
+		}
+	},
+);

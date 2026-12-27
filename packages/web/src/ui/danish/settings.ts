@@ -867,4 +867,62 @@ export const SETTINGS: Record<string, string> = {
 	"Connect with API token": "Forbind med API-token",
 	"A scoped Cloudflare API token with Zone Read, DNS Edit and Cache Purge.":
 		"Et afgrænset Cloudflare API-token med Zone Read, DNS Edit og Cache Purge.",
+	"Monthly limit (USD)": "Månedlig grænse (USD)",
+	"Set a monthly limit from $1 to $100,000, or choose No limit.":
+		"Sæt en månedlig grænse fra 1 til 100.000 dollars, eller vælg Ingen grænse.",
+	"New Claude work then uses the key instead of {account}.":
+		"Så bruger nyt Claude-arbejde nøglen i stedet for {account}.",
+	"New Claude API key": "Ny Claude API-nøgle",
+	"Paste your key, sk-ant-api03-…": "Sæt din nøgle ind, sk-ant-api03-…",
+	"Use Claude for new chats and coding": "Brug Claude til nye chats og kodning",
+	"The key is not shown again.": "Nøglen bliver ikke vist igen.",
+	"Make a key at Anthropic": "Lav en nøgle hos Anthropic",
+	"The key then pays for {chats} in new chats and {coding} for coding, which you already chose.":
+		"Så betaler nøglen for {chats} i nye chats og {coding} til kodning, som du allerede har valgt.",
+	"The key then pays for {model} in new chats, which you already chose.":
+		"Så betaler nøglen for {model} i nye chats, som du allerede har valgt.",
+	"The key then pays for {model} for coding, which you already chose.":
+		"Så betaler nøglen for {model} til kodning, som du allerede har valgt.",
+	"Paste your key first.": "Sæt din nøgle ind først.",
+	"That is not an Anthropic API key. A key starts with sk-ant-api03-.":
+		"Det er ikke en Anthropic API-nøgle. En nøgle begynder med sk-ant-api03-.",
+	"That is another kind of Anthropic key. Make an ordinary API key and paste it here.":
+		"Det er en anden slags Anthropic-nøgle. Lav en almindelig API-nøgle, og sæt den ind her.",
+	"This key works in several workspaces. Make a key for one workspace and paste it here.":
+		"Nøglen gælder for flere workspaces. Lav en nøgle til ét workspace, og sæt den ind her.",
+	"This key can't use Claude Opus. Check at Anthropic what the key may use.":
+		"Nøglen kan ikke bruge Claude Opus. Tjek hos Anthropic, hvad nøglen må bruge.",
+	"Anthropic did not accept this key. Check it and paste it again.":
+		"Anthropic godtog ikke nøglen. Tjek den, og sæt den ind igen.",
+	"That is an API key, not the code from Claude. Add it with Add account, Claude API key.":
+		"Det er en API-nøgle, ikke koden fra Claude. Tilføj den med Tilføj konto, Claude API-nøgle.",
+	"That is an API key, not the code from Claude.": "Det er en API-nøgle, ikke koden fra Claude.",
+	"Qorpera could not see whether the key was saved. Press Refresh before you try again.":
+		"Qorpera kunne ikke se, om nøglen blev gemt. Tryk på Opdater, før du prøver igen.",
+	"The key could not be saved. Paste it and try again.": "Nøglen kunne ikke gemmes. Sæt den ind, og prøv igen.",
+	"The key is saved and in use. Choose Claude under Default models to use it for new chats and coding.":
+		"Nøglen er gemt og i brug. Vælg Claude under Standardmodeller for at bruge den til nye chats og kodning.",
+	"The key is saved.": "Nøglen er gemt.",
+	"The key is saved. Anthropic could not check it yet.": "Nøglen er gemt. Anthropic kunne ikke tjekke den endnu.",
+	"The monthly limit could not be saved. Try again.": "Den månedlige grænse kunne ikke gemmes. Prøv igen.",
+	"Change limit": "Skift grænse",
+	"{used} of {limit} this month (Qorpera's estimate)": "{used} af {limit} denne måned (Qorperas skøn)",
+	"{used} this month (Qorpera's estimate)": "{used} denne måned (Qorperas skøn)",
+	"This key no longer works. Replace it with a new one.": "Nøglen virker ikke længere. Udskift den med en ny.",
+	"Not in use.": "Ikke i brug.",
+	"Remove this key?": "Vil du fjerne nøglen?",
+	"New Claude work moves to {email}.": "Nyt Claude-arbejde flytter til {email}.",
+	"Pick the login new Claude work uses.": "Vælg det login, nyt Claude-arbejde skal bruge.",
+	"Chats, routines and waiting work on this key stop. Routines stay paused until you turn them on again.":
+		"Samtaler, rutiner og ventende arbejde på nøglen stopper. Rutinerne er på pause, til du slår dem til igen.",
+	"The key still exists at Anthropic. Delete it there too.": "Nøglen findes stadig hos Anthropic. Slet den også dér.",
+	"You can use your API key for new Claude work instead.":
+		"Du kan bruge din API-nøgle til nyt Claude-arbejde i stedet.",
+	"Sign out and use the key": "Log ud, og brug nøglen",
+	"Default for background workers, coding sessions, Studio, and Ops. A Claude model runs on your Claude API key.":
+		"Standard til baggrundsmedarbejdere, kodesessioner, Studio og Ops. En Claude-model kører på din Claude API-nøgle.",
+	"You already have a Claude API key, so this one was not saved. Use Replace key on it instead.":
+		"Du har allerede en Claude API-nøgle, så denne blev ikke gemt. Brug Udskift nøgle på den i stedet.",
+	"The key you were replacing is gone. Add the new one with Add account.":
+		"Den nøgle, du var ved at udskifte, er væk. Tilføj den nye med Tilføj konto.",
 };

@@ -3,6 +3,7 @@ import { withAbortScope, withAbortScopes } from "./abort-scope.ts";
 import { CloudBankSyncs, logBankSyncPass } from "./cloud-bank-sync.ts";
 import type { ChatGptPlanOAuth } from "./cloud-chatgpt-plan.ts";
 import { ChatGptPlanSignIns } from "./cloud-chatgpt-plan-sign-in.ts";
+import { type ClaudeKeyCheckAuthority, CloudClaudeKeyChecks, CloudClaudeKeyVault } from "./cloud-claude-key-vault.ts";
 import type { ClaudeLoginReads } from "./cloud-claude-login-reader.ts";
 import {
 	type ClaudeLoginChecker,
@@ -52,6 +53,7 @@ export interface CloudSecretBrokerCompanyScope {
 	readonly modelLoginSignIns: CloudModelLoginSignIns | undefined;
 	readonly modelLoginUsage: CloudModelLoginUsage;
 	readonly claudeLogins?: CloudClaudeLoginVault;
+	readonly claudeKeys?: CloudClaudeKeyVault;
 	readonly geminiKeys?: CloudGeminiKeyVault;
 }
 
@@ -105,7 +107,17 @@ type SharedVaultPrincipal = Pick<
 	Partial<Pick<PostgresCloudSecretBrokerPrincipal, "githubAutosyncDue">> &
 	Partial<Pick<PostgresCloudSecretBrokerPrincipal, "googleMailboxesDue">> &
 	Partial<AccountModelLoginAuthority> &
-	Partial<ClaudeLoginRenewalAuthority>;
+	Partial<ClaudeLoginRenewalAuthority> &
+	Partial<ClaudeKeyCheckAuthority>;
+
+function claudeKeyCheckAuthority(principal: SharedVaultPrincipal): ClaudeKeyCheckAuthority | undefined {
+	const { takeClaudeKeyCheck, finishClaudeKeyCheck } = principal;
+	if (!takeClaudeKeyCheck || !finishClaudeKeyCheck) return undefined;
+	return {
+		takeClaudeKeyCheck: (signal) => takeClaudeKeyCheck.call(principal, signal),
+		finishClaudeKeyCheck: (finish, signal) => finishClaudeKeyCheck.call(principal, finish, signal),
+	};
+}
 
 function claudeRenewalAuthority(principal: SharedVaultPrincipal): ClaudeLoginRenewalAuthority | undefined {
 	const { takeClaudeLoginRenewal, takeIdleClaudeLoginRenewal, commitClaudeLoginRenewal, releaseClaudeLoginRenewal } =
@@ -166,6 +178,7 @@ export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompan
 		| (ModelLoginSignInHelper & ModelLoginRenewer & Partial<ClaudeLoginChecker> & Partial<ClaudeLoginReads>)
 		| undefined;
 	readonly #claudeRenewer: CloudClaudeLoginRenewer | undefined;
+	readonly #claudeKeyChecks: CloudClaudeKeyChecks | undefined;
 	readonly #chatGptPlan: ChatGptPlanOAuth | undefined;
 	readonly #revoker: Pick<CloudConnectorTokenRevoker, "revoke">;
 	readonly #bank: Pick<EnableBankingClient, "balances" | "transactions"> | undefined;
@@ -182,6 +195,7 @@ export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompan
 	readonly #bankEveryMs: number;
 	readonly #digitalPostEveryMs: number;
 	readonly #gmailEveryMs: number;
+	readonly #claudeKeyEveryMs: number;
 	readonly #now: () => number;
 	readonly #served = new Map<string, Served>();
 	readonly #signingIn = new Map<string, number>();
@@ -227,6 +241,7 @@ export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompan
 		bankEveryMs?: number;
 		digitalPostEveryMs?: number;
 		gmailEveryMs?: number;
+		claudeKeyEveryMs?: number;
 		wake?: { subscribe(listener: () => void): () => void };
 		now?: () => number;
 	}) {
@@ -251,6 +266,7 @@ export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompan
 		this.#bankEveryMs = options.bankEveryMs ?? 60_000;
 		this.#digitalPostEveryMs = options.digitalPostEveryMs ?? 60_000;
 		this.#gmailEveryMs = options.gmailEveryMs ?? 60_000;
+		this.#claudeKeyEveryMs = options.claudeKeyEveryMs ?? 60_000;
 		this.#wake = options.wake;
 		this.#now = options.now ?? Date.now;
 		const account = this.#account;
@@ -265,6 +281,10 @@ export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompan
 						keyring: this.#keyring,
 					})
 				: undefined;
+		const keyChecks = claudeKeyCheckAuthority(options.principal);
+		this.#claudeKeyChecks = keyChecks
+			? new CloudClaudeKeyChecks({ authority: keyChecks, keyring: this.#keyring })
+			: undefined;
 		if (account && helper) {
 			const vault = new CloudModelLoginVault({ accountAuthority: account, keyring: this.#keyring, renewer: helper });
 			this.#accountUpkeep = new CloudModelLoginUpkeep({
@@ -477,6 +497,7 @@ export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompan
 					keyring: this.#keyring,
 					...(this.#claudeRenewer ? { renewer: this.#claudeRenewer } : {}),
 				}),
+				claudeKeys: new CloudClaudeKeyVault({ authority, keyring: this.#keyring }),
 				geminiKeys: new CloudGeminiKeyVault({ authority, keyring: this.#keyring }),
 			},
 			upkeep: new CloudModelLoginUpkeep({
@@ -540,6 +561,12 @@ export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompan
 			});
 		await this.#forEachBounded([...this.#served.values()], async (served) => {
 			if (this.#served.get(served.scope.companyId) === served) await served.upkeep.pass();
+		});
+	}
+
+	checkClaudeKeys(): Promise<void> {
+		return withAbortScope(this.#closing.signal, async (signal) => {
+			if (!this.#closed) await this.#claudeKeyChecks?.pass(signal);
 		});
 	}
 
@@ -711,6 +738,12 @@ export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompan
 			this.#verifyEveryMs,
 			2000 + Math.floor(Math.random() * this.#verifyEveryMs),
 		);
+		if (this.#claudeKeyChecks)
+			this.#loop(
+				() => this.checkClaudeKeys(),
+				this.#claudeKeyEveryMs,
+				10_000 + Math.floor(Math.random() * this.#claudeKeyEveryMs),
+			);
 		if (this.#principal.githubAutosyncDue)
 			this.#loop(
 				() => this.syncGitHubHooks(),

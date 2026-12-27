@@ -52,11 +52,19 @@ import {
 	type SurfaceUnseenNote,
 	type SurfaceWorkspace,
 } from "@qorpera/contracts";
+import { holdsClaudeKey } from "../cloud/claude-key-text.ts";
+import { claudeKeyInText } from "../cloud/client.ts";
 import { phrase, t } from "../ui/preferences.ts";
 import { type SurfaceFigureId, surfaceFigureIcon } from "../ui/surface-figure.ts";
 import { deepEqual } from "./deep-equal.ts";
 import { Store } from "./state.ts";
-import { automationClosedByClaude, chatGptCannotStart, claudeCannotStart, closedByClaude } from "./surface-claude.ts";
+import {
+	automationClosedByClaude,
+	automationOffForKey,
+	chatGptCannotStart,
+	claudeCannotStart,
+	closedByClaude,
+} from "./surface-claude.ts";
 import {
 	isAppWorkbenchSurface,
 	isDirectApplySurface,
@@ -410,6 +418,7 @@ export interface SurfacesState {
 	readonly sessionImages: Readonly<Record<string, SurfaceSessionImages>>;
 	readonly unseenNotes: Readonly<Record<string, SurfaceUnseenNote>>;
 	readonly reconciliationRequests: Readonly<Record<string, "pending" | "failed">>;
+	readonly codesOnKey: boolean;
 	readonly previewSyncing: Readonly<Record<string, true>>;
 	readonly selectedTrackId: Readonly<Record<string, string | null>>;
 	readonly sessionArtifacts: Readonly<Record<string, SurfaceSessionArtifact>>;
@@ -2002,6 +2011,8 @@ export interface QuietCall {
 	readonly quiet?: boolean;
 }
 
+export type AutomationLogin = "claude" | "claude_key" | "chatgpt";
+
 export interface SurfacesStoreOptions {
 	readonly companyId: string;
 	readonly companyName?: string;
@@ -2043,7 +2054,8 @@ export interface SurfacesStoreOptions {
 		signal: AbortSignal,
 	) => Promise<void>;
 	readonly deleteLegacyRoutine?: (routineId: string, clientRoutineId: string, signal: AbortSignal) => Promise<void>;
-	readonly canRunAutomationOn?: (claude: boolean, signal: AbortSignal) => Promise<boolean>;
+	readonly codesOnKey?: (signal: AbortSignal) => Promise<boolean>;
+	readonly automationLogins?: (signal: AbortSignal) => Promise<readonly AutomationLogin[]>;
 }
 
 interface LocalSandboxCacheEntry {
@@ -2185,6 +2197,7 @@ export class SurfacesStore {
 			sessionImages: {},
 			unseenNotes: {},
 			reconciliationRequests: {},
+			codesOnKey: false,
 			previewSyncing: {},
 			selectedTrackId: {},
 			sessionArtifacts: {},
@@ -3262,10 +3275,28 @@ export class SurfacesStore {
 						...(promptsUnchanged ? {} : { scheduledAgentPrompts: mergedPrompts }),
 					};
 				});
+				await this.#readCodesOnKey(signal);
 			}
 		} catch {
 			/* WHY: Automations are a quiet extra; a failed read must not block the surfaces themselves. */
 		}
+	}
+
+	async #readCodesOnKey(signal: AbortSignal): Promise<void> {
+		const { codesOnKey: read, userId } = this.#options;
+		if (!read || !this.state.automations.some((item) => automationOffForKey(item, userId))) return;
+		const codesOnKey = await read(signal).catch(() => this.state.codesOnKey);
+		if (!signal.aborted && codesOnKey !== this.state.codesOnKey) this.store.set({ codesOnKey });
+	}
+
+	async codesOnKeyNow(): Promise<boolean | undefined> {
+		const signal = this.#visitAbort.signal;
+		const read = this.#options.codesOnKey;
+		if (!read) return false;
+		const codesOnKey = await read(signal).catch(() => undefined);
+		if (signal.aborted) return undefined;
+		if (codesOnKey !== undefined && codesOnKey !== this.state.codesOnKey) this.store.set({ codesOnKey });
+		return codesOnKey;
 	}
 
 	async #loadMigration(client: SurfacesClient): Promise<void> {
@@ -4868,6 +4899,10 @@ export class SurfacesStore {
 	): Promise<SurfaceSession | undefined> {
 		const text = prompt.trim();
 		if (!text) return undefined;
+		if (holdsClaudeKey(text)) {
+			this.store.set({ error: claudeKeyInText() });
+			return undefined;
+		}
 		const length = surfaceMessageLength(text);
 		if (length.tooLong) {
 			this.store.set({ error: length.note });
@@ -5933,6 +5968,10 @@ export class SurfacesStore {
 	): Promise<boolean> {
 		const message = text.trim();
 		if (!message || this.state.busy[`reply:${sessionId}`]) return false;
+		if (holdsClaudeKey(message)) {
+			this.store.set({ error: claudeKeyInText() });
+			return false;
+		}
 		const length = surfaceMessageLength(message);
 		if (length.tooLong) {
 			this.store.set({ error: length.note });
@@ -7837,10 +7876,10 @@ export class SurfacesStore {
 		return this.#ownAutomation(automationId, (client) => client.answerAutomationOffer?.(offerId, yes));
 	}
 
-	async otherAutomationLogin(automation: SurfaceAutomationSummary): Promise<"claude" | "chatgpt" | undefined> {
-		const { canRunAutomationOn, client, userId } = this.#options;
+	async otherAutomationLogins(automation: SurfaceAutomationSummary): Promise<readonly AutomationLogin[]> {
+		const { automationLogins, client, userId } = this.#options;
 		if (
-			!canRunAutomationOn ||
+			!automationLogins ||
 			!client?.setAutomationLogin ||
 			this.isLocalInteractive ||
 			!automation.ownable ||
@@ -7848,15 +7887,17 @@ export class SurfacesStore {
 			!userId ||
 			automation.ownerUserId !== userId
 		)
-			return undefined;
-		const claude = surfaceClaude(automation) === undefined;
-		const able = await canRunAutomationOn(claude, this.#visitAbort.signal).catch(() => false);
-		return able ? (claude ? "claude" : "chatgpt") : undefined;
+			return [];
+		const claude = surfaceClaude(automation);
+		const logins = await automationLogins(this.#visitAbort.signal).catch(() => []);
+		if (!claude) return logins.filter((login) => login !== "chatgpt");
+		const same = claude.kind === "api_key" ? "claude_key" : "claude";
+		return logins.filter((login) => login === "chatgpt" || (claude.state === "ended" && login !== same));
 	}
 
-	async setAutomationLogin(automationId: string, login: "claude" | "chatgpt"): Promise<boolean> {
+	async setAutomationLogin(automationId: string, login: AutomationLogin): Promise<boolean> {
 		return this.#ownAutomation(automationId, (client) =>
-			client.setAutomationLogin?.(automationId, login === "claude").catch((error: unknown) => {
+			client.setAutomationLogin?.(automationId, login !== "chatgpt").catch((error: unknown) => {
 				throw login === "chatgpt" && error instanceof CloudSurfacesError && error.code === "22023"
 					? new Error(chatGptCannotStart())
 					: error;
@@ -7877,6 +7918,7 @@ export class SurfacesStore {
 		this.store.set((state) => ({
 			automations: state.automations.map((item) => (item.id === updated.id ? updated : item)),
 		}));
+		void this.#readCodesOnKey(this.#visitAbort.signal);
 		return true;
 	}
 

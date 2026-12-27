@@ -476,7 +476,8 @@ for part in "${CLAUDE_DIR}/claude:0:0:555" "${CLAUDE_DIR}/artifact.json:0:0:444"
 	/opt/qorpera-runner/qorpera-claude-box-stage.sh:0:0:555 /opt/qorpera-runner/qorpera-claude-home-shell.mjs:0:0:555 \
 	/opt/qorpera-runner/qorpera-native-isolation-child.mjs:0:0:555 \
 	"/opt/qorpera-runner/qorpera-claude-box-ns:0:$(getent group "${CLAUDE_BOX_GROUP}" | cut -d: -f3):750" \
-	/etc/apparmor.d/qorpera-claude-box-ns:0:0:644 /usr/bin/sshfs:0:0:755 /usr/bin/bwrap:0:0:755 /usr/bin/node:0:0:755; do
+	/etc/apparmor.d/qorpera-claude-box-ns:0:0:644 /usr/bin/sshfs:0:0:755 /usr/bin/bwrap:0:0:755 /usr/bin/node:0:0:755 \
+	/usr/bin/setpriv:0:0:755; do
 	path=${part%%:*}
 	# Each folder above the part is root's and no one else may write it (the runtime's rootOwnedFile, at start).
 	[[ ! -L ${path} && -f ${path} && $(stat -c "%u:%g:%a:%h" "${path}") == "${part#*:}:1" ]] || claude_box_refuse "${path}"
@@ -488,6 +489,10 @@ for part in "${CLAUDE_DIR}/claude:0:0:555" "${CLAUDE_DIR}/artifact.json:0:0:444"
 		folder=$(dirname "${folder}")
 	done
 done
+/usr/bin/setpriv --help | grep -q -- --seccomp-filter || claude_box_refuse "setpriv does not know --seccomp-filter"
+/usr/bin/mount --help | grep -q -- --namespace || claude_box_refuse "mount does not know --namespace"
+[[ -f /usr/lib/x86_64-linux-gnu/libc.so.6 && -f /usr/lib64/ld-linux-x86-64.so.2 ]] ||
+	claude_box_refuse "the image is not 64-bit x86"
 cmp -s /usr/bin/unshare /opt/qorpera-runner/qorpera-claude-box-ns || claude_box_refuse "the namespace helper is not util-linux unshare"
 CLAUDE_DIR=${CLAUDE_DIR} node -e '
 const { createHash } = require("node:crypto");

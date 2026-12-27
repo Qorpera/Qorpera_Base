@@ -346,82 +346,48 @@ export const SURFACES: Record<string, string> = {
 
 	"Your Claude login can't pay for this right now. Sign in to Claude in Settings → AI subscriptions, then try again.":
 		"Dit Claude-login kan ikke betale for det lige nu. Log ind på Claude under Indstillinger → AI-abonnementer, og prøv igen.",
-	"This session runs on {name}'s Claude login. Start your own session to go on.":
-		"Sessionen kører på {name}s Claude-login. Start din egen session for at gå videre.",
 	"Runs on your Claude login.": "Kører på dit Claude-login.",
-	"Runs on {name}'s Claude login.": "Kører på {name}s Claude-login.",
 	"Your Claude login is used up until {time}. Work here waits until then.":
 		"Dit Claude-login er brugt op indtil {time}. Arbejdet her venter så længe.",
-	"{name}'s Claude login is used up until {time}. Work here waits until then.":
-		"{name}s Claude-login er brugt op indtil {time}. Arbejdet her venter så længe.",
 	"Your Claude login is used up. Work here waits until it resets.":
 		"Dit Claude-login er brugt op. Arbejdet her venter, til det nulstilles.",
-	"{name}'s Claude login is used up. Work here waits until it resets.":
-		"{name}s Claude-login er brugt op. Arbejdet her venter, til det nulstilles.",
 	"Work here waits for you to sign in to Claude again in Settings → AI subscriptions.":
 		"Arbejdet her venter på, at du logger ind på Claude igen under Indstillinger → AI-abonnementer.",
-	"Work here waits for {name} to sign in to Claude again.":
-		"Arbejdet her venter på, at {name} logger ind på Claude igen.",
 	"Your Claude login is busy with other work. Work here starts when there is room.":
 		"Dit Claude-login har travlt med andet arbejde. Arbejdet her starter, når der er plads.",
-	"{name}'s Claude login is busy with other work. Work here starts when there is room.":
-		"{name}s Claude-login har travlt med andet arbejde. Arbejdet her starter, når der er plads.",
 	"Your Claude login is signed out, so work here has stopped. Sign in to Claude in Settings → AI subscriptions, then reply here to go on.":
 		"Dit Claude-login er logget ud, så arbejdet her er stoppet. Log ind på Claude under Indstillinger → AI-abonnementer, og svar så her for at gå videre.",
-	"{name}'s Claude login is signed out, so work here has stopped.":
-		"{name}s Claude-login er logget ud, så arbejdet her er stoppet.",
 	"Claude can't run work here right now.": "Claude kan ikke arbejde her lige nu.",
-	"The work on {name}'s Claude login stopped before it was done. Only {name} can go on here.":
-		"Arbejdet på {name}s Claude-login stoppede, før det var færdigt. Kun {name} kan gå videre her.",
 	"The work stopped because Claude needs you to sign in. Sign in to Claude in Settings → AI subscriptions, then reply here to go on.":
 		"Arbejdet stoppede, fordi du skal logge ind på Claude. Log ind på Claude under Indstillinger → AI-abonnementer, og svar så her for at gå videre.",
 	"The work on Claude stopped before it was done. Reply here to go on.":
 		"Arbejdet på Claude stoppede, før det var færdigt. Svar her for at gå videre.",
-	"The Claude login that pays for this session cannot pay right now. Its owner can sign in to Claude in Settings, then reply here to go on.":
-		"Det Claude-login, der betaler for sessionen, kan ikke betale lige nu. Ejeren kan logge ind på Claude under Indstillinger og så svare her for at gå videre.",
+	"The Claude account that pays for this session can't pay right now. Its owner can look at it in Settings, then reply here to go on.":
+		"Den Claude-konto, der betaler for sessionen, kan ikke betale lige nu. Ejeren kan se på den under Indstillinger og så svare her for at gå videre.",
 	"The next run waits until you sign in to Claude again": "Næste kørsel venter, til du logger ind på Claude igen",
-	"The next run waits until {name} signs in to Claude again":
-		"Næste kørsel venter, til {name} logger ind på Claude igen",
 	"Your Claude login is used up. The next run waits until {time}":
 		"Dit Claude-login er brugt op. Næste kørsel venter indtil {time}",
-	"{name}'s Claude login is used up. The next run waits until {time}":
-		"{name}s Claude-login er brugt op. Næste kørsel venter indtil {time}",
 	"The next run waits until your Claude login resets": "Næste kørsel venter, til dit Claude-login nulstilles",
-	"The next run waits until {name}'s Claude login resets": "Næste kørsel venter, til {name}s Claude-login nulstilles",
 	"Its Claude login no longer pays for it. Once you are signed in to Claude in Settings, it starts by itself at its next time":
 		"Dens Claude-login kan ikke længere betale for den. Når du er logget ind på Claude under Indstillinger, starter den selv næste gang",
-	"Its Claude login no longer pays for it. Once {name} is signed in to Claude in Settings, it starts by itself at its next time":
-		"Dens Claude-login kan ikke længere betale for den. Når {name} er logget ind på Claude under Indstillinger, starter den selv næste gang",
-	"Paused: it ran on the Claude login of someone who has left":
-		"På pause: den kørte på et Claude-login fra en, der ikke er her længere",
-	"This ran on the Claude login of someone who has left. Make a new one to go on.":
-		"Den kørte på et Claude-login fra en, der ikke er her længere. Lav en ny for at gå videre.",
-	"This session ran on the Claude login of someone who has left.":
-		"Sessionen kørte på et Claude-login fra en, der ikke er her længere.",
-	"This session ran on the Claude login of someone who has left. Start your own session to go on.":
-		"Sessionen kørte på et Claude-login fra en, der ikke er her længere. Start din egen session for at gå videre.",
-	"The work stopped before it was done. It ran on the Claude login of someone who has left. Start your own session to go on.":
-		"Arbejdet stoppede, før det var færdigt. Det kørte på et Claude-login fra en, der ikke er her længere. Start din egen session for at gå videre.",
 	"These changes overlap and are paid for by different accounts, so nothing combines them by itself. Combine them yourself to go on.":
 		"Ændringerne overlapper og betales af forskellige konti, så de bliver ikke lagt sammen af sig selv. Læg dem selv sammen for at gå videre.",
-	"The Claude plan that pays for this session reached its limit. The work goes on by itself when the limit resets.":
-		"Det Claude-abonnement, der betaler for sessionen, har nået sin grænse. Arbejdet fortsætter af sig selv, når grænsen nulstilles.",
-	"The Claude login that pays for this session needs a new sign-in. The work goes on by itself after that.":
-		"Der skal logges ind igen på det Claude-login, der betaler for sessionen. Derefter fortsætter arbejdet af sig selv.",
-	"Claude did not accept the login that pays for this session. The work tries again by itself in a few minutes.":
-		"Claude godtog ikke det login, der betaler for sessionen. Arbejdet prøver selv igen om få minutter.",
-	"These changes overlap, and the Claude login of the member who approved cannot pay for combining them right now. They can sign in to Claude in Settings, then approve again.":
-		"Ændringerne overlapper, og Claude-login'et hos den, der godkendte, kan ikke betale for at lægge dem sammen lige nu. Vedkommende kan logge ind på Claude under Indstillinger og så godkende igen.",
-	"The agent was not told about this, because the Claude login that pays for this session cannot pay right now: {text}":
-		"Agenten har ikke fået det at vide, fordi det Claude-login, der betaler for sessionen, ikke kan betale lige nu: {text}",
+	"The Claude account that pays for this session reached its limit. The work goes on by itself when there is room again.":
+		"Den Claude-konto, der betaler for sessionen, har nået sin grænse. Arbejdet fortsætter selv, når der er plads igen.",
+	"The Claude account that pays for this session needs its owner in Settings. The work goes on by itself after that.":
+		"Ejeren af den Claude-konto, der betaler for sessionen, skal se på den under Indstillinger. Derefter fortsætter arbejdet selv.",
+	"Claude did not accept the account that pays for this session. The work tries again by itself in a few minutes.":
+		"Claude godtog ikke den konto, der betaler for sessionen. Arbejdet prøver selv igen om få minutter.",
+	"These changes overlap, and the Claude account of the member who approved can't pay for combining them right now. They can look at it in Settings, then approve again.":
+		"Ændringerne overlapper, og Claude-kontoen hos den, der godkendte, kan ikke betale for at lægge dem sammen lige nu. Vedkommende kan se på den under Indstillinger og så godkende igen.",
+	"The agent was not told about this, because the Claude account that pays for this session can't pay right now: {text}":
+		"Agenten har ikke fået det at vide, fordi den Claude-konto, der betaler for sessionen, ikke kan betale lige nu: {text}",
 	"Paused: Claude can't run work here right now": "På pause: Claude kan ikke arbejde her lige nu",
 	"Your ChatGPT login can't pay for this right now. Look at it in Settings → AI subscriptions, then try again.":
 		"Dit ChatGPT-login kan ikke betale for det her lige nu. Se på det under Indstillinger → AI-abonnementer, og prøv så igen.",
 	"Run on my Claude login": "Kør på mit Claude-login",
 	"Run on my ChatGPT login": "Kør på mit ChatGPT-login",
 	"Runs on your ChatGPT login.": "Kører på dit ChatGPT-login.",
-	"This runs on {name}'s Claude login. Only {name} can change it or turn it on.":
-		"Den kører på {name}s Claude-login. Kun {name} kan ændre den eller slå den til.",
 	"Note to {names}": "Note til {names}",
 	"Teammates to write to": "Kolleger at skrive til",
 	"A teammate left you a note": "En kollega har skrevet en note til dig",
@@ -1395,4 +1361,60 @@ export const SURFACES: Record<string, string> = {
 	"Preview uses this folder. GitHub receives the full commit.":
 		"Forhåndsvisning bruger denne mappe. GitHub modtager hele committet.",
 	"Publishing settings could not be saved. Try again.": "Udgivelsesindstillingerne kunne ikke gemmes. Prøv igen.",
+	"Your Claude API key can't pay for this right now. Look at it in Settings → AI subscriptions, then try again.":
+		"Din Claude API-nøgle kan ikke betale for det her lige nu. Se på den under Indstillinger → AI-abonnementer, og prøv så igen.",
+	"This session ran on the Claude account of someone who has left. Start your own session to go on.":
+		"Sessionen kørte på en Claude-konto fra en, der ikke er her længere. Start din egen session for at gå videre.",
+	"This session runs on {name}'s Claude account. Start your own session to go on.":
+		"Sessionen kører på {name}s Claude-konto. Start din egen session for at gå videre.",
+	"Runs on your Claude API key.": "Kører på din Claude API-nøgle.",
+	"Your Claude API key is busy with other work. Work here starts when there is room.":
+		"Din Claude API-nøgle er optaget af andet arbejde. Arbejdet her starter, når der er plads.",
+	"Your Claude API key no longer pays for work here, so it has stopped. Add a key in Settings → AI subscriptions and press Use this, then reply here to go on.":
+		"Din Claude API-nøgle betaler ikke længere for arbejdet her, så det er stoppet. Tilføj en nøgle under Indstillinger → AI-abonnementer, tryk på Brug denne, og svar så her for at gå videre.",
+	"This session ran on the Claude account of someone who has left.":
+		"Sessionen kørte på en Claude-konto fra en, der ikke er her længere.",
+	"Runs on {name}'s Claude account.": "Kører på {name}s Claude-konto.",
+	"{name}'s Claude account can't pay until {time}. Work here waits until then.":
+		"{name}s Claude-konto kan først betale igen {time}. Arbejdet her venter til da.",
+	"{name}'s Claude account can't pay right now. Work here waits.":
+		"{name}s Claude-konto kan ikke betale lige nu. Arbejdet her venter.",
+	"Work here waits until {name}'s Claude account works again.":
+		"Arbejdet her venter, til {name}s Claude-konto virker igen.",
+	"{name}'s Claude account is busy with other work. Work here starts when there is room.":
+		"{name}s Claude-konto er optaget af andet arbejde. Arbejdet her starter, når der er plads.",
+	"{name}'s Claude account no longer pays for work here, so it has stopped.":
+		"{name}s Claude-konto betaler ikke længere for arbejdet her, så det er stoppet.",
+	"The work stopped before it was done. It ran on the Claude account of someone who has left. Start your own session to go on.":
+		"Arbejdet stoppede, før det var færdigt. Det kørte på en Claude-konto fra en, der ikke er her længere. Start din egen session for at gå videre.",
+	"The work on {name}'s Claude account stopped before it was done. Only {name} can go on here.":
+		"Arbejdet på {name}s Claude-konto stoppede, før det var færdigt. Kun {name} kan gå videre her.",
+	"The work stopped because your Claude API key no longer works. Add a key in Settings → AI subscriptions and press Use this, then reply here to go on.":
+		"Arbejdet stoppede, fordi din Claude API-nøgle ikke virker længere. Tilføj en nøgle under Indstillinger → AI-abonnementer, tryk på Brug denne, og svar så her for at gå videre.",
+	"The next run waits until {name}'s Claude account works again":
+		"Næste kørsel venter, til {name}s Claude-konto virker igen",
+	"{name}'s Claude account can't pay right now. The next run waits until {time}":
+		"{name}s Claude-konto kan ikke betale lige nu. Næste kørsel venter indtil {time}",
+	"The next run waits until {name}'s Claude account can pay again":
+		"Næste kørsel venter, til {name}s Claude-konto kan betale igen",
+	"Paused: it ran on the Claude account of someone who has left":
+		"På pause: den kørte på en Claude-konto fra en, der ikke er her længere",
+	"Your Claude API key no longer pays for it. Once a key is in use in Settings, it starts by itself at its next time":
+		"Din Claude API-nøgle betaler ikke længere for den. Når en nøgle er i brug under Indstillinger, starter den selv næste gang",
+	"{name}'s Claude account no longer pays for it. It starts by itself at its next time once {name} has fixed that":
+		"{name}s Claude-konto betaler ikke længere for den. Den starter selv næste gang, når {name} har ordnet det",
+	"This runs on {name}'s Claude account. Only {name} can change it or turn it on.":
+		"Den kører på {name}s Claude-konto. Kun {name} kan ændre den eller slå den til.",
+	"This ran on the Claude account of someone who has left. Make a new one to go on.":
+		"Den kørte på en Claude-konto fra en, der ikke er her længere. Lav en ny for at gå videre.",
+	"Run on my Claude API key": "Kør på min Claude API-nøgle",
+	"These changes overlap and were made on a member's own Claude account, so nothing combines them by itself. Combine them yourself to go on.":
+		"Ændringerne overlapper og er lavet på et medlems egen Claude-konto, så de bliver ikke lagt sammen af sig selv. Læg dem selv sammen for at gå videre.",
+	"These changes were made on a member's own Claude account. Combine them yourself to go on.":
+		"Ændringerne er lavet på et medlems egen Claude-konto. Læg dem selv sammen for at gå videre.",
+	"These changes are paid for by different accounts. Combine them yourself to go on.":
+		"Ændringerne betales af forskellige konti. Læg dem selv sammen for at gå videre.",
+	"Switched off. It runs on your API key if you turn it on":
+		"Slået fra. Den kører på din API-nøgle, hvis du slår den til",
+	"Turn on {title}? It runs on your Claude API key.": "Vil du slå {title} til? Den kører på din Claude API-nøgle.",
 };

@@ -4423,6 +4423,7 @@ describe("scheduled agent and working hub right-click menus", () => {
 			failLegacyRename?: boolean;
 			failLegacyDelete?: boolean;
 			withWorking?: boolean;
+			codesOnKey?: () => Promise<boolean>;
 		} = {},
 	) {
 		stubFigureMotion();
@@ -4533,7 +4534,11 @@ describe("scheduled agent and working hub right-click menus", () => {
 				discardSurfaceSession,
 				discardExploration,
 			}),
-			{ renameLegacyRoutine, deleteLegacyRoutine },
+			{
+				renameLegacyRoutine,
+				deleteLegacyRoutine,
+				...(options.codesOnKey ? { codesOnKey: options.codesOnKey, userId: userA.id } : {}),
+			},
 		);
 		await store.load();
 		if (options.withWorking) await store.openSurface(website.slug);
@@ -4576,6 +4581,111 @@ describe("scheduled agent and working hub right-click menus", () => {
 			},
 		};
 	}
+
+	it("says why an accepted agent is off when it would run on the owner's API key, and asks before it is turned on", async () => {
+		const codes = vi.fn(async () => true);
+		const ctx = await setupRail({ codesOnKey: codes });
+		try {
+			const row = () => ctx.container.querySelector<HTMLElement>(`[data-scheduled-agent="${PULSE_ID}"]`)!;
+			const show = async (more: object, codesOnKey = true) => {
+				ctx.store.store.set((state) => ({
+					codesOnKey,
+					automations: state.automations.map((item) =>
+						item.id === PULSE_ID
+							? {
+									...item,
+									enabled: false,
+									status: "paused" as const,
+									targetSurfaceSlug: "website",
+									ownerUserId: userA.id,
+									...more,
+								}
+							: item,
+					),
+				}));
+				await flush();
+			};
+			const WHY = "Switched off. It runs on your API key if you turn it on";
+			await show({});
+			expect(row().textContent).toContain(WHY);
+			const toggle = vi.spyOn(ctx.store, "toggleAutomation").mockResolvedValue(true);
+			const dialog = () => document.querySelector<HTMLElement>('[role="alertdialog"]');
+			const press = (label: string) =>
+				[...dialog()!.querySelectorAll("button")].find((item) => item.textContent === label)!.click();
+			row().querySelector<HTMLButtonElement>(".surface-switch")!.click();
+			await flush();
+			expect(dialog()!.textContent).toContain("Anthropic bills you for what Claude uses.");
+			press("Cancel");
+			await flush();
+			expect(toggle).not.toHaveBeenCalled();
+			row().querySelector<HTMLButtonElement>(".surface-switch")!.click();
+			await flush();
+			press("Turn on");
+			await flush();
+			expect(toggle).toHaveBeenCalledWith(PULSE_ID, true);
+
+			for (const [more, codesOnKey] of [
+				[{}, false],
+				[{ targetSurfaceSlug: null }, true],
+				[{ ownerUserId: id(98) }, true],
+				[{ enabled: true, status: "idle" as const }, true],
+			] as const) {
+				await show(more, codesOnKey);
+				expect(row().textContent).not.toContain(WHY);
+			}
+			toggle.mockClear();
+			await show({}, false);
+			codes.mockRejectedValueOnce(new Error("offline"));
+			row().querySelector<HTMLButtonElement>(".surface-switch")!.click();
+			await flush();
+			expect(toggle).not.toHaveBeenCalled();
+			row().querySelector<HTMLButtonElement>(".surface-switch")!.click();
+			await flush();
+			expect(dialog()!.textContent).toContain("Anthropic bills you for what Claude uses.");
+			press("Cancel");
+			await flush();
+			codes.mockResolvedValue(false);
+			row().querySelector<HTMLButtonElement>(".surface-switch")!.click();
+			await flush();
+			expect(dialog()).toBeNull();
+			expect(toggle).toHaveBeenCalledTimes(1);
+		} finally {
+			ctx.dispose();
+		}
+	});
+
+	it("asks with the cost before a company-wide agent made on the owner's API key is turned on", async () => {
+		const codesOnKey = vi.fn(async () => false);
+		const ctx = await setupRail({ codesOnKey });
+		try {
+			ctx.store.store.set((state) => ({
+				automations: state.automations.map((item) =>
+					item.id === PULSE_ID
+						? {
+								...item,
+								enabled: false,
+								status: "paused" as const,
+								claude: { own: true, state: "ok", kind: "api_key", resetsAt: null, ownerName: "Jonas" },
+							}
+						: item,
+				),
+			}));
+			await flush();
+			const row = ctx.container.querySelector<HTMLElement>(`[data-scheduled-agent="${PULSE_ID}"]`)!;
+			expect(row.textContent).toContain("Switched off. It runs on your API key if you turn it on");
+			const toggle = vi.spyOn(ctx.store, "toggleAutomation").mockResolvedValue(true);
+			row.querySelector<HTMLButtonElement>(".surface-switch")!.click();
+			await flush();
+			const dialog = document.querySelector<HTMLElement>('[role="alertdialog"]')!;
+			expect(dialog.textContent).toContain("Anthropic bills you for what Claude uses.");
+			expect([toggle, codesOnKey].map((call) => call.mock.calls.length)).toEqual([0, 0]);
+			[...dialog.querySelectorAll("button")].find((item) => item.textContent === "Turn on")!.click();
+			await flush();
+			expect(toggle).toHaveBeenCalledWith(PULSE_ID, true);
+		} finally {
+			ctx.dispose();
+		}
+	});
 
 	it("lets a teammate turn off a scheduled agent on someone else's Claude login, but not on again", async () => {
 		const ctx = await setupRail();

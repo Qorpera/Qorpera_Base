@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
 import { readFileSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -19,28 +19,35 @@ import {
 	CLAUDE_CODE_MINIMUM_VERSION,
 	CLAUDE_CODE_PIN,
 	CLAUDE_WARM_REVIEWER_CONCURRENCY,
+	type ClaudeBoxLogin,
 	ClaudeCodeReviewer,
 	claudeBoxArguments,
 	claudeBoxEnvironment,
 	claudeBoxInvocation,
+	claudeBoxLibraryPrograms,
 	claudeBoxMountOptions,
+	claudeBoxNoChildrenFilter,
+	claudeBoxNoMemoryFilesFilter,
 	claudeBoxSettings,
 	claudeBoxStartStage,
 	claudeBoxStdoutLines,
 	claudeReviewerArguments,
 	claudeReviewerInvocation,
-	claudeReviewerVerdict,
 	claudeWarmReviewerArguments,
 	claudeWarmReviewerInvocation,
+	rememberedOnceItWorks,
 	startClaudeCodeBox,
 	WarmClaudeReviewer,
 	WarmClaudeReviewerPool,
 } from "@qorpera/runtime/cloud-claude-box";
+
+import { claudeConversationInvocation } from "@qorpera/runtime/cloud-claude-conversation-box";
 import {
 	CLAUDE_SUBAGENT_GUARD_HOOK_SECONDS,
 	CLAUDE_SUBAGENT_TERMINAL_TOOL_BLOCKED,
 	cloudClaudeSubagentTerminalToolGuard,
 } from "@qorpera/runtime/cloud-claude-home-review";
+import { ClaudeKeyMeter, type ClaudeKeyReport } from "@qorpera/runtime/cloud-claude-key-use";
 import { expect, it, vi } from "vitest";
 
 const root = join(import.meta.dirname, "../../..");
@@ -51,6 +58,8 @@ const base = {
 	relayPath: `${scratch}/egress.sock`,
 	shellSocket: `${scratch}/shell.sock`,
 	owner: { uid: 997, gid: 996 },
+	nodeFolder: "/opt/qorpera/f00d",
+	libraryPrograms: ["/usr/lib/x86_64-linux-gnu/glib-2.0/gio-launch-desktop"],
 };
 
 /** The pairs of `--flag a b` in the box's part of the command. */
@@ -95,14 +104,21 @@ it("writes A5's settings: bypass, no sandbox, deny rules on the box's own folder
 	expect(JSON.parse(claudeBoxSettings())).toEqual({
 		permissions: {
 			defaultMode: "bypassPermissions",
-			deny: ["Read(//slot/**)", "Edit(//slot/**)", "Write(//slot/**)", "Read(//opt/claude/**)"],
+			deny: [
+				"Read(//slot/**)",
+				"Edit(//slot/**)",
+				"Write(//slot/**)",
+				"Read(//opt/claude/**)",
+				"Read(//opt/qorpera/**)",
+			],
 		},
 		sandbox: { enabled: false },
 		attribution: { commit: "", pr: "" },
 	});
 	// Claude Code applies Read rules to the paths a Bash command names: a rule on a path the home also has would
 	// refuse the agent's own commands there (P4 3.6).
-	for (const rule of CLAUDE_BOX_DENY) expect(rule).toMatch(/^(Read|Edit|Write)\(\/\/(slot|opt\/claude)\/\*\*\)$/);
+	for (const rule of CLAUDE_BOX_DENY)
+		expect(rule).toMatch(/^(Read|Edit|Write)\(\/\/(slot|opt\/claude|opt\/qorpera)\/\*\*\)$/);
 	expect(JSON.parse(claudeBoxSettings({ noDenyRules: true })).permissions.deny).toBeUndefined();
 });
 
@@ -196,7 +212,7 @@ it("hands a token in on descriptor 3 only, and keeps HOME and the config folder 
 	expect(token.CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined();
 	expect(token.HOME).toBe("/slot/home");
 	expect(token.CLAUDE_CONFIG_DIR).toBe("/slot/config");
-	expect(token.CLAUDE_CODE_SHELL_PREFIX).toBe("/opt/qorpera/home-shell");
+	expect(token).not.toHaveProperty("CLAUDE_CODE_SHELL_PREFIX");
 	// Grep and Glob run the home's ripgrep through the bridge first on PATH.
 	expect(token.USE_BUILTIN_RIPGREP).toBe("0");
 	expect(token.PATH).toBe("/opt/qorpera/bin:/usr/bin:/bin");
@@ -246,6 +262,8 @@ it("makes the mount in the run's own namespace and starts the box without a capa
 		`${scratch}/mnt`,
 		"/usr/bin/sshfs",
 		"passive,nosuid,nodev,noexec,follow_symlinks,uid=997,gid=996",
+		"/opt/qorpera-harnesses/native-claude/claude",
+		`${scratch}/no-memory-files.bpf`,
 		"--",
 	]);
 	const box = args.slice(split + 1);
@@ -264,7 +282,7 @@ it("makes the mount in the run's own namespace and starts the box without a capa
 	expect(readOnly).toContainEqual(["/opt/qorpera-harnesses/native-claude/claude", CLAUDE_BOX_PATHS.binary]);
 	expect(readOnly).toContainEqual([`${scratch}/settings.json`, CLAUDE_BOX_PATHS.settings]);
 	expect(readOnly).toContainEqual([`${scratch}/shell.sock`, CLAUDE_BOX_PATHS.shellSocket]);
-	expect(readOnly).toContainEqual([`${scratch}/rg`, "/opt/qorpera/bin/rg"]);
+	expect(readOnly).toContainEqual([`${scratch}/home-program`, "/opt/qorpera/bin/rg"]);
 	// The run host's own /etc never enters the box whole.
 	expect(readOnly.filter(([, inside]) => inside.startsWith("/etc")).map(([, inside]) => inside)).toEqual([
 		"/etc/ssl/certs",
@@ -272,15 +290,68 @@ it("makes the mount in the run's own namespace and starts the box without a capa
 		"/etc/passwd",
 		"/etc/group",
 	]);
+	expect(readOnly.filter(([, inside]) => inside.startsWith("/usr"))).toEqual([
+		["/usr/lib/x86_64-linux-gnu", "/usr/lib/x86_64-linux-gnu"],
+		["/usr/lib64", "/usr/lib64"],
+		...["bash", "sh", "git"].map((name) => [`${scratch}/home-program`, `/usr/bin/${name}`]),
+		["/dev/null", "/usr/lib/x86_64-linux-gnu/glib-2.0/gio-launch-desktop"],
+	]);
+	expect(box).toContain("--as-pid-1");
+	expect(box[box.indexOf("--seccomp") + 1]).toBe("7");
+	const lastMount = Math.max(...["--bind", "--ro-bind", "--dev", "--tmpfs"].map((flag) => box.lastIndexOf(flag)));
+	const closed = box.flatMap((word, index) => (word === "--remount-ro" && index > lastMount ? [box[index + 1]] : []));
+	expect(closed).toEqual(["/run", "/dev", "/"]);
+	expect(box.filter((_word, index) => box[index - 1] === "--tmpfs")).toEqual(["/run"]);
 	expect(box.slice(-17)).toEqual([
-		"/usr/bin/node",
+		"/opt/qorpera/f00d/node",
 		"/opt/qorpera/native-entry.mjs",
 		`${scratch}/egress.sock`,
 		"/opt/claude/claude",
 		...claudeBoxArguments(),
 	]);
 	const environment = pairs(box, "--setenv");
-	expect(Object.fromEntries(environment)).toEqual(claudeBoxEnvironment({ login: "token" }));
+	expect(Object.fromEntries(environment)).toEqual({
+		...claudeBoxEnvironment({ login: "token" }),
+		QORPERA_SEALED_PROGRAM: CLAUDE_BOX_PATHS.binary,
+	});
+});
+
+function hiddenBehindALaterMount(args: readonly string[], path: string): string[] {
+	const places = args.flatMap((word, index) => {
+		if (["--bind", "--ro-bind", "--ro-bind-try"].includes(word)) return [args[index + 2] as string];
+		return ["--tmpfs", "--dev", "--proc"].includes(word) ? [args[index + 1] as string] : [];
+	});
+	return places.slice(places.lastIndexOf(path) + 1).filter((place) => path.startsWith(`${place}/`));
+}
+
+it("reaches the sockets of a run in a slot's own folder: no later mount of a box covers them", () => {
+	const boxes = (root: string) => {
+		const relayPath = `${root}/egress.sock`;
+		const worker = { ...base, scratchRoot: root, relayPath, login: "key" as const };
+		return [
+			claudeBoxInvocation(worker).args,
+			claudeBoxInvocation({ ...worker, homeFolders: CLAUDE_BOX_CODING_FOLDERS, tmpDir: "/tmp/qc-1" }).args,
+			claudeConversationInvocation({
+				configuration: CLAUDE_BOX_CONFIGURATION,
+				scratchRoot: root,
+				relayPath,
+				mcpSocketPath: `${root}/mcp.sock`,
+				loginFolder: `${root}/../run/claude-login`,
+				model: "claude-opus-5-5",
+				effort: "high",
+			}),
+			claudeReviewerInvocation({
+				configuration: CLAUDE_BOX_CONFIGURATION,
+				root,
+				relayPath,
+				login: "key",
+				model: "haiku",
+			}),
+		].map((args) => hiddenBehindALaterMount(args, relayPath));
+	};
+	const slot = "/var/lib/qorpera-shared-execution/slots/127/host/qorpera-claude-box-XXXXXX";
+	expect(boxes(slot)).toEqual([[], [], [], []]);
+	expect(boxes("/tmp/qorpera-claude-box-XXXXXX").slice(0, 3)).toEqual([["/tmp"], ["/tmp"], ["/tmp"]]);
 });
 
 it("mounts a login folder as Claude Code's config folder and never a token's variable with it", () => {
@@ -302,8 +373,8 @@ it("asks the file tools' hook of the host before each change, only in a box whos
 	});
 	const plain = pairs(claudeBoxInvocation({ ...base, login: "token" }).args, "--ro-bind");
 	const reviewed = pairs(claudeBoxInvocation({ ...base, login: "token", reviewHook: true }).args, "--ro-bind");
-	expect(plain).not.toContainEqual([`${scratch}/review-hook`, CLAUDE_BOX_PATHS.reviewHook]);
-	expect(reviewed).toContainEqual([`${scratch}/review-hook`, CLAUDE_BOX_PATHS.reviewHook]);
+	expect(plain).not.toContainEqual([`${scratch}/home-program`, CLAUDE_BOX_PATHS.reviewHook]);
+	expect(reviewed).toContainEqual([`${scratch}/home-program`, CLAUDE_BOX_PATHS.reviewHook]);
 });
 
 it("reviews in a box of its own: no tools, no home, no shell, the run's own sign-in and model", () => {
@@ -322,22 +393,27 @@ it("reviews in a box of its own: no tools, no home, no shell, the run's own sign
 	const readOnly = pairs(args, "--ro-bind").map(([, inside]) => inside);
 	for (const inside of [
 		CLAUDE_BOX_PATHS.shellSocket,
-		CLAUDE_BOX_PATHS.shellPrefix,
+		CLAUDE_BOX_PATHS.homeClient,
 		"/opt/qorpera/bin/rg",
 		...CLAUDE_BOX_HOME_FOLDERS,
 	])
 		expect(readOnly).not.toContain(inside);
 	expect(args.slice(args.indexOf("--") + 1)).toEqual([
-		"/usr/bin/node",
+		"/opt/qorpera/node",
 		"/opt/qorpera/native-entry.mjs",
 		`${root}/egress.sock`,
+		"/opt/qorpera/setpriv",
+		"--seccomp-filter",
+		"/opt/qorpera/no-children.bpf",
+		"--",
 		"/opt/claude/claude",
 		...claudeReviewerArguments(CLAUDE_ACTION_REVIEW_MODEL),
 	]);
 	expect(claudeReviewerArguments("haiku")).toEqual([
 		"-p",
 		"--output-format",
-		"json",
+		"stream-json",
+		"--verbose",
 		"--max-turns",
 		"1",
 		"--tools",
@@ -370,16 +446,6 @@ it("reviews in a box of its own: no tools, no home, no shell, the run's own sign
 		});
 	expect(CLAUDE_ACTION_REVIEW_ANSWER).toContain('"guards"');
 	expect(CLOUD_ACTION_REVIEW_INSTRUCTIONS).toContain("qorpera.review_verdict");
-});
-
-it("reads the verdict from the reviewer's one result, and nothing else", () => {
-	const verdict = { decision: "allow", ruleIds: [], builtIn: "none", reason: "Fine.", proposedRule: "" };
-	const result = (text: string, error = false) =>
-		JSON.stringify({ type: "result", subtype: error ? "error_max_turns" : "success", is_error: error, result: text });
-	expect(claudeReviewerVerdict(`${result(`Here: ${JSON.stringify(verdict)}`)}\n`)).toEqual(verdict);
-	expect(() => claudeReviewerVerdict(result(JSON.stringify(verdict), true))).toThrow("no verdict");
-	expect(() => claudeReviewerVerdict(result("I cannot decide."))).toThrow("no verdict");
-	expect(() => claudeReviewerVerdict("")).toThrow();
 });
 
 it("reviews one at a time, and a closed reviewer starts none", async () => {
@@ -496,9 +562,13 @@ it("keeps a warm stream-json reviewer alive across allow verdicts, recycles on d
 		model: "haiku",
 	});
 	expect(inv.slice(inv.indexOf("--") + 1)).toEqual([
-		"/usr/bin/node",
+		"/opt/qorpera/node",
 		"/opt/qorpera/native-entry.mjs",
 		`${scratch}/egress.sock`,
+		"/opt/qorpera/setpriv",
+		"--seccomp-filter",
+		"/opt/qorpera/no-children.bpf",
+		"--",
 		"/opt/claude/claude",
 		...warmArgs,
 	]);
@@ -555,6 +625,7 @@ it("keeps a warm stream-json reviewer alive across allow verdicts, recycles on d
 						: msg.message.content.includes("ASK")
 							? "ask"
 							: "allow";
+					stdout.write(`${JSON.stringify({ type: "system", subtype: "init", apiKeySource: "none" })}\n`);
 					stdout.write(`${JSON.stringify({ type: "assistant", message: {} })}\n`);
 					stdout.write(
 						`${JSON.stringify({
@@ -573,6 +644,7 @@ it("keeps a warm stream-json reviewer alive across allow verdicts, recycles on d
 			});
 			stdin.on("end", () => {
 				if (isWarm) return;
+				stdout.write(`${JSON.stringify({ type: "system", subtype: "init", apiKeySource: "none" })}\n`);
 				stdout.end(
 					`${JSON.stringify({
 						type: "result",
@@ -593,7 +665,7 @@ it("keeps a warm stream-json reviewer alive across allow verdicts, recycles on d
 		});
 
 		const warm = new WarmClaudeReviewer({
-			configuration: CLAUDE_BOX_CONFIGURATION,
+			configuration: { ...CLAUDE_BOX_CONFIGURATION, node: process.execPath },
 			scratchRoot: temp,
 			relayPath: join(temp, "egress.sock"),
 			login: { folder: temp },
@@ -618,7 +690,7 @@ it("keeps a warm stream-json reviewer alive across allow verdicts, recycles on d
 		// WHY: If a warm process exits before emitting a result, it falls back once to single-shot cold review.
 		await warm.close();
 		const warmFallback = new WarmClaudeReviewer({
-			configuration: CLAUDE_BOX_CONFIGURATION,
+			configuration: { ...CLAUDE_BOX_CONFIGURATION, node: process.execPath },
 			scratchRoot: temp,
 			relayPath: join(temp, "egress.sock"),
 			login: { folder: temp },
@@ -668,7 +740,7 @@ it("supports custom homeFolders, cwd, and local MCP bridge config for coding ses
 	]);
 	const roBinds = pairs(box, "--ro-bind");
 	expect(roBinds).toContainEqual([`${scratch}/mcp.sock`, CLAUDE_BOX_PATHS.mcpSocket]);
-	expect(roBinds).toContainEqual([`${scratch}/mcp-client`, CLAUDE_BOX_PATHS.mcpClient]);
+	expect(roBinds).toContainEqual([`${scratch}/home-program`, CLAUDE_BOX_PATHS.mcpClient]);
 	expect(roBinds).toContainEqual([`${scratch}/mcp-config.json`, CLAUDE_BOX_PATHS.mcpConfig]);
 	expect(box.slice(box.indexOf("--chdir"), box.indexOf("--chdir") + 2)).toEqual([
 		"--chdir",
@@ -883,7 +955,7 @@ it("installs a PreToolUse subagent terminal-tool guard compatible with tmpDir an
 		tmpDir: "/tmp/qc-0123456789ab",
 		subagentGuardTools: guardTools,
 	});
-	expect(pairs(inv.args, "--ro-bind")).toContainEqual([`${scratch}/review-hook`, CLAUDE_BOX_PATHS.reviewHook]);
+	expect(pairs(inv.args, "--ro-bind")).toContainEqual([`${scratch}/home-program`, CLAUDE_BOX_PATHS.reviewHook]);
 	for (const bad of [["bad tool"], ["mcp__a", "mcp__a"], ["a|b"]]) {
 		expect(() => claudeBoxSettings(undefined, { subagentGuardTools: bad })).toThrow(
 			"Invalid Claude subagent guard tools",
@@ -962,4 +1034,220 @@ it("runs up to maxConcurrency reviews in parallel when configured and recycles w
 	});
 	await pool.close();
 	await expect(pool.review(input, new AbortController().signal)).rejects.toThrow("The reviewer is closed");
+});
+
+const filterAnswers = (filter: Buffer) => {
+	const steps = Array.from({ length: filter.length / 8 }, (_, index) => ({
+		code: filter.readUInt16LE(index * 8),
+		matched: filter.readUInt8(index * 8 + 2),
+		otherwise: filter.readUInt8(index * 8 + 3),
+		value: filter.readUInt32LE(index * 8 + 4),
+	}));
+	const asked = (call: number, flags = 0, architecture = 0xc000_003e): number => {
+		const words = new Map([
+			[0, call],
+			[4, architecture],
+			[16, flags],
+		]);
+		let held = 0;
+		for (let at = 0; ; at += 1) {
+			const step = steps[at]!;
+			if (step.code === 0x06) return step.value;
+			if (step.code === 0x20) held = words.get(step.value) ?? 0;
+			if (step.code === 0x54) held = (held & step.value) >>> 0;
+			if (step.code === 0x15) at += held === step.value ? step.matched : step.otherwise;
+			if (step.code === 0x35) at += held >= step.value ? step.matched : step.otherwise;
+		}
+	};
+	return asked;
+};
+
+it("lets no program of a worker's box make a file that lives in memory alone", () => {
+	const asked = filterAnswers(claudeBoxNoMemoryFilesFilter());
+	const unknown = 0x0005_0026;
+	for (const call of [319, 447, 0x4000_0000 + 319]) expect(asked(call)).toBe(unknown);
+	for (const call of [0, 56, 57, 59, 318, 320]) expect(asked(call)).toBe(0x7fff_0000);
+	expect(asked(319, 0, 0x4000_0003)).toBe(0x8000_0000);
+});
+
+it("finds the programs that lie among the libraries, and no library", async () => {
+	const folder = await mkdtemp(join(tmpdir(), "qorpera-libraries-"));
+	try {
+		await mkdir(join(folder, "glib-2.0"));
+		for (const [name, mode] of [
+			["libc.so.6", 0o755],
+			["libz.so", 0o755],
+			["glib-2.0/launch", 0o755],
+			["scanner", 0o755],
+			["notes.txt", 0o644],
+		] as const)
+			await writeFile(join(folder, name), "", { mode });
+		expect(await claudeBoxLibraryPrograms([folder])).toEqual([
+			join(folder, "glib-2.0/launch"),
+			join(folder, "scanner"),
+		]);
+	} finally {
+		await rm(folder, { recursive: true, force: true });
+	}
+});
+
+it("takes a folder that is not there as empty, and never one it cannot read", async () => {
+	const folder = await mkdtemp(join(tmpdir(), "qorpera-libraries-"));
+	try {
+		expect(await claudeBoxLibraryPrograms([join(folder, "none")])).toEqual([]);
+		await writeFile(join(folder, "file"), "");
+		await expect(claudeBoxLibraryPrograms([folder, join(folder, "file")])).rejects.toMatchObject({ code: "ENOTDIR" });
+	} finally {
+		await rm(folder, { recursive: true, force: true });
+	}
+});
+
+it("remembers a scan that worked, asks again after one that failed, and leaves no rejection unheard", async () => {
+	const unheard = vi.fn();
+	process.on("unhandledRejection", unheard);
+	try {
+		const find = vi
+			.fn<() => Promise<string[]>>()
+			.mockRejectedValueOnce(new Error("unreadable"))
+			.mockResolvedValue(["/usr/lib/x"]);
+		const programs = rememberedOnceItWorks(find);
+		void programs();
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		expect(unheard).not.toHaveBeenCalled();
+		expect(await programs()).toEqual(["/usr/lib/x"]);
+		expect(await programs()).toEqual(["/usr/lib/x"]);
+		expect(find).toHaveBeenCalledTimes(2);
+	} finally {
+		process.off("unhandledRejection", unheard);
+	}
+});
+
+it("lets Claude Code make threads and no process, in the kernel's own words", () => {
+	const asked = filterAnswers(claudeBoxNoChildrenFilter());
+	const allowed = 0x7fff_0000;
+	const refused = 0x0005_0001;
+	expect(asked(57)).toBe(refused);
+	expect(asked(58)).toBe(refused);
+	expect(asked(56, 0x11)).toBe(refused);
+	expect(asked(56, 0x4000_4111)).toBe(refused);
+	expect(asked(56, 0x003d_0f00)).toBe(allowed);
+	expect(asked(435)).toBe(0x0005_0026);
+	expect(asked(0x4000_0039)).toBe(refused);
+	expect(asked(59)).toBe(allowed);
+	expect(asked(0)).toBe(allowed);
+	expect(asked(0, 0, 0x4000_0003)).toBe(0x8000_0000);
+});
+
+it("stops a reviewer that started on another credential, and holds one whose payer is held", async () => {
+	const temp = await mkdtemp(join(tmpdir(), "qorpera-key-reviewer-"));
+	const key = ["sk-ant", "api03", "testtesttesttesttest"].join("-");
+	const reports: ClaudeKeyReport[] = [];
+	const given: string[] = [];
+	const reviewerOn = (login: ClaudeBoxLogin, apiKeySource: string, result: object, keyMeter?: ClaudeKeyMeter) => {
+		const spawnBox = vi.fn((_command: string, _args: readonly string[]) => {
+			const child = new EventEmitter() as EventEmitter & Record<string, unknown>;
+			const [stdin, stdout, stderr, third] = [1, 2, 3, 4].map(() => new PassThrough()) as [
+				PassThrough,
+				PassThrough,
+				PassThrough,
+				PassThrough,
+			];
+			third.setEncoding("utf8").on("data", (text: string) => given.push(text));
+			const end = () => {
+				child.exitCode = 0;
+				stdout.end();
+				child.emit("close", 0, null);
+				return true;
+			};
+			Object.assign(child, {
+				pid: 999_999,
+				exitCode: null,
+				signalCode: null,
+				stdio: [stdin, stdout, stderr, third],
+			});
+			child.kill = end;
+			stdin.once("data", () => {
+				stdout.write(`${JSON.stringify({ type: "system", subtype: "init", apiKeySource })}\n`);
+				stdout.write(
+					`${JSON.stringify({ type: "assistant", message: { id: "a", model: "claude-haiku-5-5", usage: { input_tokens: 5 } } })}\n`,
+				);
+				const now = Array.isArray(result) ? result[spawnBox.mock.calls.length - 1] : result;
+				stdout.write(`${JSON.stringify({ type: "result", ...now })}\n`);
+			});
+			return child as never;
+		});
+		const pool = new WarmClaudeReviewerPool({
+			configuration: { ...CLAUDE_BOX_CONFIGURATION, node: process.execPath },
+			scratchRoot: temp,
+			relayPath: join(temp, "egress.sock"),
+			login,
+			spawnBox: spawnBox as never,
+			...(keyMeter ? { keyMeter } : {}),
+		});
+		return { pool, spawnBox };
+	};
+	const input = { instructions: "i", prompt: "p", model: "haiku", effort: "low" as const };
+	const signal = AbortSignal.timeout(5_000);
+	const allow = { is_error: false, result: JSON.stringify({ decision: "allow" }), total_cost_usd: 0.001 };
+	const meter = (stop: boolean) =>
+		new ClaudeKeyMeter({
+			claudeLoginId: "22222222-2222-4222-8222-222222222222",
+			remainingMicrousd: 1_000_000,
+			send: async (report) => {
+				reports.push(report);
+				return {
+					schema: "qorpera.claude-key-use/v1",
+					stop,
+					reason: stop ? "credit" : null,
+					holdUntil: null,
+					remainingMicrousd: stop ? 0 : 5,
+				};
+			},
+		});
+	const journal = vi.spyOn(console, "error").mockImplementation(() => undefined);
+	try {
+		for (const [login, source] of [
+			[{ folder: temp }, "ANTHROPIC_API_KEY"],
+			[{ apiKey: key }, "none"],
+		] as const) {
+			const wrong = reviewerOn(login, source, allow, "apiKey" in login ? meter(false) : undefined);
+			await expect(wrong.pool.review(input, signal)).rejects.toThrow("another credential");
+			await wrong.pool.close();
+		}
+		expect(reports).toEqual([]);
+		const good = reviewerOn({ apiKey: key }, "ANTHROPIC_API_KEY", allow, meter(false));
+		expect(await good.pool.review(input, signal)).toEqual({ decision: "allow" });
+		expect(given.at(-1)).toBe(key);
+		expect(JSON.stringify(good.spawnBox.mock.calls)).not.toContain(key);
+		expect(reports.at(-1)).toMatchObject({ part: "review", costMicrousd: 1_000 });
+		await good.pool.close();
+		const overBudget = { is_error: true, subtype: "error_max_budget_usd" };
+		const late = reviewerOn({ apiKey: key }, "ANTHROPIC_API_KEY", [overBudget, allow], meter(false));
+		expect(await late.pool.review(input, signal)).toEqual({ decision: "allow" });
+		const budgets = late.spawnBox.mock.calls.map(([, args]) => args[args.indexOf("--max-budget-usd") + 1]);
+		expect(budgets).toEqual(["1.000000", "0.000005"]);
+		await late.pool.close();
+		const capped = reviewerOn({ apiKey: key }, "ANTHROPIC_API_KEY", overBudget, meter(true));
+		await expect(capped.pool.review(input, signal)).rejects.toMatchObject({
+			words: "The member's Anthropic account is out of credit",
+		});
+		expect(capped.spawnBox).toHaveBeenCalledTimes(1);
+		await capped.pool.close();
+		const broke = reviewerOn(
+			{ apiKey: key },
+			"ANTHROPIC_API_KEY",
+			{ is_error: true, api_error_status: 402 },
+			meter(true),
+		);
+		for (let time = 0; time < 2; time += 1)
+			await expect(broke.pool.review(input, signal)).rejects.toMatchObject({
+				words: "The member's Anthropic account is out of credit",
+			});
+		expect(broke.spawnBox).toHaveBeenCalledTimes(1);
+		expect(reports.at(-1)?.problem).toEqual({ kind: "credit", until: null });
+		await broke.pool.close();
+	} finally {
+		journal.mockRestore();
+		await rm(temp, { recursive: true, force: true });
+	}
 });

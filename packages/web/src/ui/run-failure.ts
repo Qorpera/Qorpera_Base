@@ -1,4 +1,6 @@
+import type { ClaudeKeyPayer } from "@qorpera/cloud-client/surfaces";
 import type { RunProvider } from "../cloud/types.ts";
+import { claudeHold, claudeHoldText } from "./claude-words.ts";
 import { button, fmtTime, h } from "./dom.ts";
 import { matchesKey } from "./keys.ts";
 import { phrase, t } from "./preferences.ts";
@@ -18,6 +20,8 @@ export type RunFailureKind =
 	| "gemini_key"
 	| "gemini_outage"
 	| "gemini_rejected"
+	| "claude_organisation"
+	| "claude_key_model"
 	| "connection"
 	| "login_unavailable"
 	| "credential"
@@ -62,6 +66,8 @@ export function classifyRunFailure(
 		(lastError ?? "").includes("[code=GEMINI_API:REQUEST_REJECTED]")
 	)
 		return "gemini_rejected";
+	if (/\[code=(?:CODING_)?CLAUDE_ORGANISATION_SETTINGS\]/.test(lastError ?? "")) return "claude_organisation";
+	if (/\[code=(?:CODING_)?CLAUDE_KEY_NO_ACCESS\]/.test(lastError ?? "")) return "claude_key_model";
 	// The agent's turn ended without its final send_message, so the member got no reply (10 November 2026). Nothing was
 	// refused: the runtime's own code says so, and older runs carry the stage's code with the category "unknown", which
 	// only that ending produces. A member's stop stays a stop; any other category at that stage reads as below.
@@ -123,7 +129,20 @@ export function classifyRunFailure(
 	return "other";
 }
 
+const CLAUDE_ORGANISATION = phrase(
+	"Your Anthropic organisation's settings do not allow Claude to work here. Ask its administrator, or use another key.",
+);
+const CLAUDE_ORGANISATION_FOR_OTHERS = phrase(
+	"The Anthropic organisation behind the account that pays does not allow Claude to work here. The member whose account it is can ask its administrator, or use another key.",
+);
+const CLAUDE_KEY_MODEL = phrase("This key can't use this model. Choose another model, or a key that can.");
+const CLAUDE_KEY_MODEL_FOR_OTHERS = phrase(
+	"The key that pays can't use this model. The member whose key it is can choose another model, or a key that can.",
+);
+
 const REASONS: Record<RunFailureKind, string> = {
+	claude_organisation: CLAUDE_ORGANISATION,
+	claude_key_model: CLAUDE_KEY_MODEL,
 	computer_hours: phrase("The company is out of computer hours. New work starts again once hours are added."),
 	// A usage limit stops the work: it never moves to another account (founder decision 2026-10-01).
 	usage_limit: phrase(
@@ -180,6 +199,8 @@ const REASONS: Record<RunFailureKind, string> = {
 /** The same, for a member whose own login did not pay for the run, or when the web cannot tell: the card is the agent's,
  * so every member reads it, and only the member whose login it is can check it. */
 const REASONS_FOR_OTHERS: Partial<Record<RunFailureKind, string>> = {
+	claude_organisation: CLAUDE_ORGANISATION_FOR_OTHERS,
+	claude_key_model: CLAUDE_KEY_MODEL_FOR_OTHERS,
 	sign_in_refused: phrase(
 		"ChatGPT no longer accepts the sign-in of the login that pays for this run, so the work stopped. The member whose login it is can sign in again in Settings → AI subscriptions.",
 	),
@@ -211,6 +232,34 @@ const CLAUDE_OUTAGE = phrase(
 );
 
 const CLAUDE_PASSED_BY = phrase("This waited for a new Claude sign-in. A newer message went on without it.");
+const CLAUDE_KEY_PASSED_BY = phrase("This waited for a working Claude API key. A newer message went on without it.");
+const CLAUDE_KEY_ENDED = phrase(
+	"The Claude API key that paid for this work is gone, so the work stopped. Add a key in Settings → AI subscriptions and press Use this, or choose another model for this conversation.",
+);
+const CLAUDE_KEY_REASONS: Partial<Record<RunFailureKind, string>> = {
+	rate_limited: phrase("Claude turned this run away because too many requests came at once. Your API key is fine."),
+	sign_in_refused: phrase(
+		"Claude no longer accepts your API key, so the work stopped. Add a new one in Settings → AI subscriptions.",
+	),
+	provider_refused: phrase(
+		"Claude refused or could not answer this run's request. Check at Anthropic what your API key may use, or choose another model for this conversation.",
+	),
+	login_unavailable: phrase(
+		"The run could not load your Claude API key. Check it in Settings → AI subscriptions, or choose another model for this conversation.",
+	),
+	credential: phrase(
+		"The run could not load your Claude API key. Check it in Settings → AI subscriptions, or choose another model for this conversation.",
+	),
+};
+const CLAUDE_KEY_NOT_ACCEPTED = phrase(
+	"Claude did not accept your API key. The work waits a few minutes and then tries again by itself.",
+);
+const CLAUDE_KEY_DEAD = phrase(
+	"Your Claude API key no longer works. The work waits until {time}. Add a new key in Settings → AI subscriptions, and it goes on.",
+);
+const CLAUDE_ACCOUNT_NOT_ACCEPTED = phrase(
+	"Claude did not accept the account that pays for this work. The work waits a few minutes and then tries again by itself.",
+);
 const ROUTINE_LOGIN_CHANGED = phrase(
 	"This waited for the login that paid for it. Another login pays for this work now, so this run ended and the next one starts on the new login.",
 );
@@ -219,7 +268,7 @@ const CLAUDE_LOGIN_ENDED = phrase(
 );
 
 const CLAUDE_LOGIN_ENDED_FOR_OTHERS = phrase(
-	"The Claude login that paid for this work is no longer signed in, so the work stopped. The member whose login it was can sign in again in Settings → AI subscriptions.",
+	"The Claude account that paid for this work no longer pays for it, so the work stopped. The member whose account it was can look at it in Settings → AI subscriptions.",
 );
 
 const CLAUDE_REASONS: Partial<Record<RunFailureKind, string>> = {
@@ -238,10 +287,10 @@ const CLAUDE_REASONS: Partial<Record<RunFailureKind, string>> = {
 
 const CLAUDE_REASONS_FOR_OTHERS: Partial<Record<RunFailureKind, string>> = {
 	sign_in_refused: phrase(
-		"Claude no longer accepts the sign-in of the login that pays for this run, so the work stopped. The member whose login it is can sign in again in Settings → AI subscriptions.",
+		"Claude no longer accepts the account that pays for this run, so the work stopped. The member whose account it is can look at it in Settings → AI subscriptions.",
 	),
 	provider_refused: phrase(
-		"Claude refused or could not answer this run's request. The member whose login pays for it can check that login in Settings → AI subscriptions.",
+		"Claude refused or could not answer this run's request. The member whose account pays for it can look at it in Settings → AI subscriptions.",
 	),
 	login_unavailable: REASONS_FOR_OTHERS.login_unavailable!,
 	credential: REASONS_FOR_OTHERS.login_unavailable!,
@@ -256,6 +305,7 @@ export function claudeLoginEnded(run: { readonly loginEnded?: boolean; readonly 
 export interface RunPayer {
 	own?: boolean;
 	provider?: RunProvider;
+	claudeKey?: ClaudeKeyPayer;
 	/** Said only for a usage limit, and only while it is ahead. */
 	resetsAt?: string;
 	/** The card offers the member whose own login paid their other logins that can pay now ("Continue with …"). */
@@ -298,12 +348,18 @@ export function runFailureReason(
 ): string {
 	const kind = classifyRunFailure(lastError, jobStatus, usageLimit, rateLimited, signInRefused);
 	const claude = payer.provider === "anthropic";
-	if ((lastError ?? "").includes("[code=CLAUDE_SIGN_IN_PASSED_BY]")) return t(CLAUDE_PASSED_BY);
+	const key = claude && payer.own === true ? payer.claudeKey : undefined;
+	if ((lastError ?? "").includes("[code=CLAUDE_SIGN_IN_PASSED_BY]"))
+		return t(key ? CLAUDE_KEY_PASSED_BY : CLAUDE_PASSED_BY);
 	if ((lastError ?? "").includes("[code=ROUTINE_LOGIN_CHANGED]")) return t(ROUTINE_LOGIN_CHANGED);
+	if (key && stopped.loginEnded) return t(CLAUDE_KEY_ENDED);
 	if (claude && stopped.loginEnded) return t(payer.own === true ? CLAUDE_LOGIN_ENDED : CLAUDE_LOGIN_ENDED_FOR_OTHERS);
 	if (claude && stopped.outage && !usageLimit && !rateLimited && !signInRefused) return t(CLAUDE_OUTAGE);
 	if (kind === "rate_limited" && ownMessage === true)
 		return t(claude ? CLAUDE_MESSAGE_RATE_LIMITED : MESSAGE_RATE_LIMITED);
+	if (key && kind === "usage_limit")
+		return `${claudeHold(key.holdReason, undefined).title} ${t("The work stopped. Look at your key in Settings → AI subscriptions, then start it again.")}`;
+	if (key && CLAUDE_KEY_REASONS[kind]) return t(CLAUDE_KEY_REASONS[kind]);
 	const resetsAt = payer.resetsAt;
 	const time = kind === "usage_limit" && resetsAt && Date.parse(resetsAt) > Date.now() ? fmtTime(resetsAt) : undefined;
 	// The work never moves by itself. The member whose own login paid may continue it with another login of theirs that
@@ -341,9 +397,14 @@ export function runWaitingReason(
 	needsSignIn?: boolean,
 ): string {
 	const claude = payer.provider === "anthropic";
+	const key = claude && payer.own === true ? payer.claudeKey : undefined;
+	if (key && needsSignIn === true) return t(CLAUDE_KEY_DEAD, { time: fmtTime(until) });
+	if (key && signInRefused === true) return t(CLAUDE_KEY_NOT_ACCEPTED);
+	if (key && rateLimited !== true) return claudeHoldText(key.holdReason, until);
 	if (claude && needsSignIn === true)
 		return t(payer.own === true ? CLAUDE_NEEDS_SIGN_IN : CLAUDE_NEEDS_SIGN_IN_FOR_OTHERS, { time: fmtTime(until) });
-	if (signInRefused === true) return t(claude ? CLAUDE_SIGN_IN_WAIT : SIGN_IN_WAIT);
+	if (signInRefused === true)
+		return t(claude ? (payer.own === true ? CLAUDE_SIGN_IN_WAIT : CLAUDE_ACCOUNT_NOT_ACCEPTED) : SIGN_IN_WAIT);
 	if (rateLimited === true) return t(claude ? CLAUDE_RATE_LIMIT_WAIT : RATE_LIMIT_WAIT);
 	const time = fmtTime(until);
 	if (payer.own === true && payer.continuable === true)
@@ -391,7 +452,7 @@ const CLAUDE_NEEDS_SIGN_IN = phrase(
 );
 
 const CLAUDE_NEEDS_SIGN_IN_FOR_OTHERS = phrase(
-	"Claude no longer accepts the login that pays for this work. The work waits until {time}. It goes on when the member whose login it is signs in again in Settings → AI subscriptions.",
+	"Claude no longer accepts the account that pays for this work. The work waits until {time}. It goes on when the member whose account it is fixes it in Settings → AI subscriptions.",
 );
 
 // The coding executor's own words for a turn that ended with no coding_finish or
@@ -401,6 +462,8 @@ const CODING_TURN_ENDED = "The coding turn ended without a submission.";
 const CODING_TURN_STOPPED = "The coding turn was stopped before it finished.";
 
 const CODING_REASONS: Record<RunFailureKind, string> = {
+	claude_organisation: CLAUDE_ORGANISATION,
+	claude_key_model: CLAUDE_KEY_MODEL,
 	no_submission: phrase(
 		"The session's last turn ended without saving its work or asking a question. The workspace is kept; a follow-up continues it.",
 	),
@@ -486,7 +549,15 @@ const CLAUDE_CODING_SIGNED_OUT = phrase(
 );
 
 const CLAUDE_CODING_SIGNED_OUT_FOR_OTHERS = phrase(
-	"Claude no longer accepts the sign-in of the login that pays for this session. The member whose login it is can sign in again in Settings → AI subscriptions. The workspace is kept; a follow-up continues it.",
+	"Claude no longer accepts the account that pays for this session. The member whose account it is can look at it in Settings → AI subscriptions. The workspace is kept; a follow-up continues it.",
+);
+
+const CLAUDE_CODING_KEY_DEAD = phrase(
+	"Claude no longer accepts your API key. Add a new one in Settings → AI subscriptions. The workspace is kept; a follow-up continues it.",
+);
+
+const CLAUDE_CODING_KEY_REFUSED = phrase(
+	"Claude refused or could not answer the session's request. Check at Anthropic what your API key may use. The workspace is kept; a follow-up continues it.",
 );
 
 const CLAUDE_CODING_RATE_LIMITED = phrase(
@@ -514,7 +585,7 @@ const CLAUDE_CODING_REFUSED = phrase(
 );
 
 const CLAUDE_CODING_REFUSED_FOR_OTHERS = phrase(
-	"Claude refused or could not answer the session's request. The member whose login pays for it can check that login in Settings → AI subscriptions. The workspace is kept; a follow-up continues it.",
+	"Claude refused or could not answer the session's request. The member whose account pays for it can look at it in Settings → AI subscriptions. The workspace is kept; a follow-up continues it.",
 );
 
 const CLAUDE_CODING_OUTAGE = phrase(
@@ -547,6 +618,10 @@ function codingClaudeReason(code: string | undefined, mine: boolean): string | u
 			return (mine ? undefined : CODING_REASONS_FOR_OTHERS.login_unavailable) ?? CODING_REASONS.login_unavailable;
 		case "CODING_CLAUDE_NOT_OPEN":
 			return mine ? CLAUDE_CODING_NOT_OPEN : CLAUDE_CODING_NOT_OPEN_FOR_OTHERS;
+		case "CODING_CLAUDE_ORGANISATION_SETTINGS":
+			return mine ? CLAUDE_ORGANISATION : CLAUDE_ORGANISATION_FOR_OTHERS;
+		case "CODING_CLAUDE_KEY_NO_ACCESS":
+			return mine ? CLAUDE_KEY_MODEL : CLAUDE_KEY_MODEL_FOR_OTHERS;
 		case "CODING_CLAUDE_OUTPUT_LIMIT":
 			return CLAUDE_CODING_OUTPUT_LIMIT;
 	}
@@ -621,6 +696,7 @@ export interface CodingUsageLimit {
 	/** The member reading it owns the session, so the plan (the login that pays) is theirs. */
 	mine?: boolean;
 	claude?: boolean;
+	claudeKey?: ClaudeKeyPayer;
 }
 
 /** Why a coding session's turn failed, in the member's words, and that its
@@ -633,6 +709,9 @@ export interface CodingUsageLimit {
  * and a landing refused for them only that the change was not saved. */
 export function codingFailureReason(reason: string | undefined, limit: CodingUsageLimit = {}, code?: string): string {
 	const mine = limit.mine === true;
+	const key = mine ? limit.claudeKey : undefined;
+	if (key && limit.usageLimit === true)
+		return `${claudeHoldText(key.holdReason, undefined)} ${t("The workspace is kept; a follow-up continues it.")}`;
 	if (limit.usageLimit === true)
 		return limit.paidByChatgptPlan === true && mine
 			? `${planUsageLimitReason()} ${t("The workspace is kept; a follow-up continues it.")}`
@@ -641,6 +720,8 @@ export function codingFailureReason(reason: string | undefined, limit: CodingUsa
 	const claudeCode =
 		codingClaudeReason(code, mine) ??
 		codingClaudeReason(reason?.match(/\[code=(CODING_CLAUDE_[A-Z_]{1,40})\]\s*$/)?.[1], mine);
+	if (key && claudeCode === CLAUDE_CODING_SIGNED_OUT) return t(CLAUDE_CODING_KEY_DEAD);
+	if (key && claudeCode === CLAUDE_CODING_REFUSED) return t(CLAUDE_CODING_KEY_REFUSED);
 	if (claudeCode) return t(claudeCode);
 	const checks =
 		codingChecksReason(code) ?? codingChecksReason(reason?.match(/\[code=(CODING_CHECKS_[A-Z_]{1,40})\]\s*$/)?.[1]);
@@ -657,6 +738,8 @@ export function codingFailureReason(reason: string | undefined, limit: CodingUsa
 		return t(CODING_REASONS.no_submission);
 	const classified = classifyRunFailure(reason, reason === CODING_TURN_STOPPED ? "cancelled" : "failed");
 	const kind = byCode && classified === "other" ? "bridge" : classified;
+	if (key && kind === "sign_in_refused") return t(CLAUDE_CODING_KEY_DEAD);
+	if (key && kind === "provider_refused") return t(CLAUDE_CODING_KEY_REFUSED);
 	return t(
 		(limit.claude ? codingClaudeKindReason(kind, mine) : undefined) ??
 			(mine ? undefined : CODING_REASONS_FOR_OTHERS[kind]) ??

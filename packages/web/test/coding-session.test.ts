@@ -542,6 +542,28 @@ describe("the element in the thread", () => {
 		return found;
 	};
 
+	it("tells the owner why a session on their API key waits, tells no one else, and takes no key as a message", async () => {
+		const claudeKey = { kind: "api_key", holdReason: "own_limit" } as const;
+		const queued = codingSession({ phase: "queued", harness: "claude-code", claudeKey });
+		const mine = mount(queued);
+		await settle();
+		expect(mine.element.el.querySelector(".coding-key-hold")?.textContent).toBe(
+			"You reached the limit you set at Anthropic. Work tries again by itself.",
+		);
+		const theirs = mount(queued, { viewer: "other" });
+		await settle();
+		expect(theirs.element.el.querySelector(".coding-key-hold")).toBeNull();
+		const asking = mount(codingSession({ phase: "awaiting_input" }));
+		await settle();
+		const input = asking.element.el.querySelector("textarea")!;
+		input.value = "sk-ant-api03-FixtureKeyNotReal0123456789";
+		input.dispatchEvent(new Event("input"));
+		input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+		await settle();
+		expect(asking.answer).not.toHaveBeenCalled();
+		expect(asking.element.el.textContent).toContain("so it was not sent");
+	});
+
 	it("shows the session's own steps and voice, the input and the status", async () => {
 		const events = [
 			event(1, "phase", { phase: "queued" }, "kernel"),

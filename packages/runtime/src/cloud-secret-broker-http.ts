@@ -6,6 +6,13 @@ import { isRecord, type JsonValue, UUID_ANY_CASE_PATTERN as UUID } from "@qorper
 import { withAbortScopes } from "./abort-scope.ts";
 import { CHATGPT_PLAN_CONFIRM_ROUTE_MS, ChatGptPlanSignInError } from "./cloud-chatgpt-plan-sign-in.ts";
 import {
+	CLAUDE_KEY_FOR_RUN_SCHEMA,
+	type ClaudeKeyForRun,
+	ClaudeKeyRefusedError,
+	type CloudClaudeKeyVault,
+	parseClaudeKeyForRun,
+} from "./cloud-claude-key-vault.ts";
+import {
 	type ClaudeLoginFileName,
 	type CloudClaudeLoginVault,
 	claudeLoginSealFiles,
@@ -453,6 +460,22 @@ function parseClaudeLoginSealRequest(value: unknown): {
 	};
 }
 
+function parseClaudeKeySaveRequest(
+	value: unknown,
+	ticketId: string,
+): { ticketId: string; capability: string; apiKey: string } {
+	const input = plainRecord(value, "Claude key save request");
+	exact(input, ["schema", "capability", "apiKey"], "Claude key save request");
+	if (
+		input.schema !== "qorpera.claude-key-save-request/v1" ||
+		typeof input.capability !== "string" ||
+		!/^[A-Za-z0-9_-]{32,256}$/.test(input.capability) ||
+		typeof input.apiKey !== "string"
+	)
+		throw new Error("Claude key save request is invalid");
+	return { ticketId: ticketId.toLowerCase(), capability: input.capability, apiKey: input.apiKey };
+}
+
 function parseGeminiKeySaveRequest(
 	value: unknown,
 	ticketId: string,
@@ -663,6 +686,7 @@ interface RequestScope {
 	readonly modelLoginSignIns: CloudModelLoginSignIns | undefined;
 	readonly modelLoginUsage: CloudModelLoginUsage | undefined;
 	readonly claudeLogins?: CloudClaudeLoginVault;
+	readonly claudeKeys?: CloudClaudeKeyVault;
 	readonly geminiKeys?: CloudGeminiKeyVault;
 }
 
@@ -1201,6 +1225,7 @@ export class HttpCloudSecretBrokerService {
 			const url = new URL(request.url ?? "/", "http://cloud-secret-broker.invalid");
 			const path = url.pathname;
 			const capture = /^\/v1\/captures\/([0-9a-f-]{36})$/i.exec(path);
+			const claudeKeySave = /^\/v1\/claude-keys\/([0-9a-f-]{36})$/i.exec(path);
 			const geminiKeySave = /^\/v1\/gemini-keys\/([0-9a-f-]{36})$/i.exec(path);
 			const geminiKeyCheck = /^\/v1\/gemini-keys\/([0-9a-f-]{36})\/check$/i.exec(path);
 			const emailDraft = /^\/v1\/email-drafts\/([0-9a-f-]{36})$/i.exec(path);
@@ -1213,6 +1238,7 @@ export class HttpCloudSecretBrokerService {
 			const accountRefresh = /^\/v1\/model-logins\/([0-9a-f-]{36})\/account-refresh$/i.exec(path);
 			const memberRoute = Boolean(
 				(capture && UUID.test(capture[1])) ||
+					(claudeKeySave && UUID.test(claudeKeySave[1])) ||
 					(geminiKeySave && UUID.test(geminiKeySave[1])) ||
 					(geminiKeyCheck && UUID.test(geminiKeyCheck[1])) ||
 					(emailDraft && UUID.test(emailDraft[1])) ||
@@ -1272,6 +1298,22 @@ export class HttpCloudSecretBrokerService {
 				const parsed = parseCapture(await readRequest(request), capture[1]);
 				const descriptor = await this.#scoped((signal) => scope.broker.capture(parsed, signal), 15_000);
 				response(reply, 200, descriptor as unknown as JsonValue, cors);
+				return;
+			}
+			if (claudeKeySave && UUID.test(claudeKeySave[1])) {
+				if (!scope.claudeKeys) {
+					response(reply, 404, { schema: "qorpera.cloud-secret-error/v1", error: "not_found" }, cors);
+					return;
+				}
+				const claudeKeys = scope.claudeKeys;
+				const parsed = parseClaudeKeySaveRequest(await readRequest(request), claudeKeySave[1]);
+				try {
+					const saved = await this.#scoped((signal) => claudeKeys.saveFromTicket(parsed, signal), 30_000);
+					response(reply, 200, { ...saved }, cors);
+				} catch (error) {
+					if (!(error instanceof ClaudeKeyRefusedError)) throw error;
+					response(reply, 422, { schema: "qorpera.claude-key-refused/v1", reason: error.reason }, cors);
+				}
 				return;
 			}
 			if (geminiKeySave && UUID.test(geminiKeySave[1])) {
@@ -1945,6 +1987,8 @@ export interface OpenedClaudeLogin {
 	readonly fileSha256: Readonly<Partial<Record<ClaudeLoginFileName, string>>>;
 }
 
+export type OpenedClaudeKey = Omit<ClaudeKeyForRun, "schema" | "state">;
+
 const MAX_CLAUDE_LOGIN_RESPONSE_BYTES = 64 * 1024;
 
 async function claudeLoginCall(
@@ -2020,6 +2064,22 @@ export async function openClaudeLoginForRun(
 	| { readonly refused: "SIGNED_OUT" | "NOT_OPEN" }
 	| { readonly current: true; readonly claudeLoginId: string; readonly version: number }
 > {
+	const opened = await openClaudeCredentialForRun(options, binding, signal, knownVersion);
+	if ("apiKey" in opened) throw new Error("Claude login is an API key, which this caller does not take");
+	return opened;
+}
+
+export async function openClaudeCredentialForRun(
+	options: ClaudeLoginRunClient,
+	binding: ModelLoginRunBinding,
+	signal: AbortSignal,
+	knownVersion?: number,
+): Promise<
+	| OpenedClaudeLogin
+	| OpenedClaudeKey
+	| { readonly refused: "SIGNED_OUT" | "NOT_OPEN" }
+	| { readonly current: true; readonly claudeLoginId: string; readonly version: number }
+> {
 	if (knownVersion !== undefined && (!Number.isSafeInteger(knownVersion) || knownVersion < 1))
 		throw new Error("Claude login version is invalid");
 	const answer = plainRecord(
@@ -2037,6 +2097,7 @@ export async function openClaudeLoginForRun(
 		),
 		"Claude login",
 	);
+	if (answer.schema === CLAUDE_KEY_FOR_RUN_SCHEMA) return parseClaudeKeyForRun(answer);
 	if (answer.schema !== "qorpera.claude-login-files-for-run/v1") throw new Error("Claude login is invalid");
 	if (answer.state === "refused") {
 		exact(answer, ["schema", "state", "reason"], "Claude login");

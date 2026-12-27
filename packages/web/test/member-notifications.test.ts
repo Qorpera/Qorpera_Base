@@ -303,6 +303,33 @@ describe("company notices member read", () => {
 		f.fetch.mockResolvedValueOnce(Response.json([waits({ routineId: id(71), claude: "off", title: 7 }, 100)]));
 		await expect(f.client.listNotifications()).rejects.toThrow("invalid response");
 	});
+	it("reads that a key waits, and which routine a key paid for", async () => {
+		const f = setup();
+		const held = (subject: Record<string, unknown>, n: number) => ({
+			...full,
+			notification_id: id(n),
+			kind: "claude_key_held",
+			subject: { loginId: id(74), keyHint: "…cdef", until: null, ...subject },
+		});
+		f.fetch.mockResolvedValueOnce(
+			Response.json([
+				held({ reason: "credit", until: timestamp }, 100),
+				held({ reason: "refused" }, 101),
+				held({ reason: "moon" }, 102),
+				{
+					...full,
+					notification_id: id(103),
+					kind: "routine_needs_model_account",
+					subject: { routineId: id(71), title: "Morning brief", claude: "sign_in", kind: "api_key" },
+				},
+			]),
+		);
+		expect((await f.client.listNotifications()).map((item) => item.subject)).toEqual([
+			{ schema: "claude-key-held", reason: "credit", keyHint: "…cdef", until: timestamp },
+			{ schema: "claude-key-held", reason: "refused", keyHint: "…cdef", until: null },
+			{ schema: "claude-routine-waits", claude: "sign_in", title: "Morning brief", automation: false, key: true },
+		]);
+	});
 	it("leaves out a notice of a kind or subject it does not know, and shows the others", async () => {
 		const f = setup();
 		f.fetch.mockResolvedValueOnce(

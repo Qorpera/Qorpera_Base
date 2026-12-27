@@ -80,13 +80,13 @@ begin
 	end loop;
 	foreach v_role in array array['anon', 'service_role', 'qorpera_secret_broker'] loop
 		if has_function_privilege(v_role, 'public.qorpera_list_claude_logins(uuid)', 'execute')
-			or has_function_privilege(v_role, 'public.qorpera_sign_out_claude_login(uuid)', 'execute') then
+			or has_function_privilege(v_role, 'public.qorpera_sign_out_claude_login(uuid,uuid,boolean,boolean)', 'execute') then
 			raise exception '% may list or sign out a member''s Claude login', v_role; end if;
 	end loop;
 	if not has_function_privilege('qorpera_secret_broker',
 			'public.qorpera_complete_claude_login_sign_in(uuid,text,uuid,text,uuid,text,text,text,text,text)', 'execute')
 		or not has_function_privilege('authenticated', 'public.qorpera_list_claude_logins(uuid)', 'execute')
-		or not has_function_privilege('authenticated', 'public.qorpera_sign_out_claude_login(uuid)', 'execute') then
+		or not has_function_privilege('authenticated', 'public.qorpera_sign_out_claude_login(uuid,uuid,boolean,boolean)', 'execute') then
 		raise exception 'the Claude grants are wrong'; end if;
 end $$;
 

@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { createServer } from "node:https";
 import { type AddressInfo, createConnection } from "node:net";
 import { join } from "node:path";
 import { CloudActionReviewChannel } from "../../../packages/runtime/src/cloud-action-review.ts";
+import { claudeBoxProblemHere } from "../../../packages/runtime/src/cloud-claude-box.ts";
 import { claudeRunInstructions, claudeRunTools } from "../../../packages/runtime/src/cloud-claude-run-offer.ts";
 import { runCloudClaudeToolSession } from "../../../packages/runtime/src/cloud-claude-tool-session.ts";
 import { nativeRuntimeFailureMetadata } from "../../../packages/runtime/src/cloud-native-failure.ts";
@@ -15,19 +16,9 @@ import {
 import type { CloudNativeToolBinding, CloudNativeToolIdentity } from "../../../packages/runtime/src/cloud-native-tool-authority.ts";
 import { cloudRoutineDecisionTool, cloudRoutineTools } from "../../../packages/runtime/src/cloud-routine-tools.ts";
 import { cloudRunResumeComposer } from "../../../packages/runtime/src/memory-tree/run-work.ts";
+import { type KeyProofReply, KEY_SCENARIOS, runKeyScenario } from "./key-proof.ts";
+import { configuration, P, runPlace } from "./proof-place.ts";
 
-const P = "/opt/qorpera-conv-proof";
-const B = "/var/lib/conv-proof";
-const configuration = {
-	binary: `${P}/claude`,
-	entryPoint: `${P}/src/cloud-native-isolation-child.ts`,
-	shellClient: `${P}/src/cloud-claude-home-shell-client.ts`,
-	stage: "/nonexistent",
-	namespaceHelper: "/nonexistent",
-	sshfs: "/nonexistent",
-	bwrap: "/usr/bin/bwrap",
-	node: process.execPath,
-};
 const CANARY = "CANARY-CREDENTIAL-0123456789";
 const EMAIL = "member-canary@example.test";
 
@@ -45,8 +36,9 @@ interface Seen {
 	body: Record<string, unknown>;
 	text: string;
 	token: boolean;
+	headers: Record<string, string | string[] | undefined>;
 }
-interface Reply {
+interface Reply extends KeyProofReply {
 	content?: Block[];
 	status?: number;
 	headers?: Record<string, string>;
@@ -64,8 +56,9 @@ const use = (id: string, name: string, input: unknown = {}): Block => ({
 	input,
 });
 
-async function standIn(script: (seen: Seen) => Reply) {
+async function standIn(script: (seen: Seen) => Reply, answers: Record<string, unknown> = {}) {
 	const seen: Seen[] = [];
+	const paths: string[] = [];
 	const server = createServer(
 		{ cert: readFileSync(`${P}/tls/server.pem`), key: readFileSync(`${P}/tls/server.key`) },
 		(request, reply) => {
@@ -74,6 +67,14 @@ async function standIn(script: (seen: Seen) => Reply) {
 				text += chunk;
 			});
 			request.on("end", async () => {
+				const signed = request.headers["x-api-key"] ? "key" : request.headers.authorization ? "token" : "none";
+				paths.push(`${request.method} ${request.headers.host}${request.url} ${signed}`);
+				const fixed = Object.entries(answers).find(([path]) => request.url?.startsWith(path));
+				if (fixed) {
+					reply.writeHead(200, { "content-type": "application/json", "request-id": "req_1" });
+					reply.end(JSON.stringify(fixed[1]));
+					return;
+				}
 				if (request.url?.startsWith("/api/claude_code/settings")) {
 					notes.settingsFetches = ((notes.settingsFetches as number) ?? 0) + 1;
 					reply.writeHead(200, { "content-type": "application/json", "request-id": "req_1" });
@@ -120,12 +121,17 @@ async function standIn(script: (seen: Seen) => Reply) {
 					body,
 					text,
 					token: String(request.headers.authorization).includes(CANARY),
+					headers: request.headers,
 				};
 				seen.push(entry);
 				const answer = script(entry);
 				if (answer.status) {
 					reply.writeHead(answer.status, { "content-type": "application/json", ...(answer.headers ?? {}) });
-					reply.end(JSON.stringify({ type: "error", error: { type: answer.error ?? "api_error", message: "no" } }));
+					reply.end(JSON.stringify({ type: "error", error: {
+						type: answer.error ?? "api_error",
+						message: answer.message ?? "no",
+						...(answer.details ? { details: answer.details } : {}),
+					}, request_id: "req_proof" }));
 					return;
 				}
 				reply.writeHead(200, { "content-type": "text/event-stream", ...(answer.headers ?? {}) });
@@ -140,7 +146,7 @@ async function standIn(script: (seen: Seen) => Reply) {
 						content: [],
 						stop_reason: null,
 						stop_sequence: null,
-						usage: { input_tokens: answer.inputTokens ?? 10, output_tokens: 1 },
+						usage: answer.startUsage ?? { input_tokens: answer.inputTokens ?? 10, output_tokens: 1 },
 					},
 				});
 				const blocks = answer.content ?? [];
@@ -172,7 +178,7 @@ async function standIn(script: (seen: Seen) => Reply) {
 						stop_sequence: null,
 						...(answer.stopReason === "refusal" ? { stop_details: { type: "refusal", category: "cyber", explanation: null } } : {}),
 					},
-					usage: { output_tokens: 5 },
+					usage: answer.endUsage ?? { output_tokens: 5 },
 				});
 				send("message_stop", {});
 				reply.end();
@@ -182,6 +188,7 @@ async function standIn(script: (seen: Seen) => Reply) {
 	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
 	return {
 		seen,
+		paths,
 		port: (server.address() as AddressInfo).port,
 		close: () => {
 			server.closeAllConnections();
@@ -513,14 +520,19 @@ const SCENARIOS: Record<string, Scenario> = {
 	long: {
 		tools: [
 			tool("read_file", async () => {
-				await new Promise((resolve) => setTimeout(resolve, 400_000));
+				await new Promise((resolve) => setTimeout(resolve, Number(process.env.LONG_WAIT_MS ?? 400_000)));
 				return { kind: "text", value: "after a long wait" };
 			}),
 			...standard().slice(1),
 		],
 		script: (seen) =>
 			conversation(seen) === 0 ? { content: [use("toolu_1", "read_file")] } : { content: [use("toolu_2", "report_work")] },
-		check: ({ seen }) => ({ requests: seen.length, shown: seen[1]?.text.includes("after a long wait") }),
+		check: ({ seen }) => ({
+			requests: seen.length,
+			shown: seen[1]?.text.includes("after a long wait"),
+			gapMs: Math.round((seen[1]?.at ?? 0) - (seen[0]?.at ?? 0)),
+			last: seen[1] ? lastUser(seen[1]).slice(0, 900) : null,
+		}),
 	},
 };
 
@@ -529,8 +541,7 @@ async function run(name: string): Promise<void> {
 	for (const key of Object.keys(notes)) delete notes[key];
 	executed.length = 0;
 	const stub = await standIn(scenario.script);
-	const root = join(mkdtempSync(join(B, "r-")), "run");
-	mkdirSync(root, { mode: 0o700 });
+	const { root } = runPlace("r-");
 	const views: Ran["views"] = [];
 	const companyId = scenario.identity?.companyId ?? randomUUID();
 	const runId = scenario.identity?.runId ?? randomUUID();
@@ -639,6 +650,12 @@ async function run(name: string): Promise<void> {
 }
 
 const wanted = process.argv.slice(3);
-for (const name of wanted.length ? wanted : Object.keys(SCENARIOS).filter((entry) => entry !== "long")) await run(name);
+if (wanted.includes("host")) {
+	console.log(`HOST ${JSON.stringify({ uid: process.getuid?.(), problem: await claudeBoxProblemHere() })}`);
+	process.exit(0);
+}
+for (const name of wanted.filter((entry) => entry in KEY_SCENARIOS)) await runKeyScenario(name, standIn);
+const plain = wanted.filter((entry) => !(entry in KEY_SCENARIOS));
+for (const name of wanted.length ? plain : Object.keys(SCENARIOS).filter((entry) => entry !== "long")) await run(name);
 console.log("PROOF-END");
 process.exit(0);

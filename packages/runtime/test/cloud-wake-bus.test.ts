@@ -785,6 +785,27 @@ describe("worker dispatch and completion envelopes", () => {
 				"Invalid worker dispatch wake",
 			);
 	});
+	it("admits Claude work that waited for a held key under its counted key, and no other work", () => {
+		const { identity, wake } = workerWakeFixture("worker-dispatch");
+		const key = `worker-dispatch:${wake.source.id}:1`;
+		const at = (occurrenceKey: string, harness?: string) =>
+			parseCloudWakeEnvelope(
+				{
+					...wake,
+					source: { ...wake.source, occurrenceKey },
+					payload: { ...wake.payload, ...(harness ? { harness } : {}) },
+				},
+				identity,
+			);
+		for (const count of [1, 9, 120])
+			expect(at(`${key}:held:${count}`, "claude-code").source.occurrenceKey).toBe(`${key}:held:${count}`);
+		expect(() => at(`${key}:held:1`)).toThrow("Invalid worker dispatch wake");
+		for (const wrong of [":held:0", ":held:01", ":held:-1", ":held:", ":held:1:held:2", ":held:1:codex", ":held:x"])
+			expect(() => at(`${key}${wrong}`, "claude-code")).toThrow("Invalid worker dispatch wake");
+		expect(() => at(`worker-dispatch:${wake.source.id}:2:held:1`, "claude-code")).toThrow(
+			"Invalid worker dispatch wake",
+		);
+	});
 	it("admits the member's Claude pick on a Claude Code worker's wake alone (20260930784000)", () => {
 		const { identity, wake } = workerWakeFixture("worker-dispatch");
 		const pick = { model: "claude-opus-5-5", effort: "max" };

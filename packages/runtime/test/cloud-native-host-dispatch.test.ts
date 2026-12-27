@@ -69,6 +69,7 @@ it("lists exactly the calls the host makes inside a job, with the long budget fo
 		...rowsOf(read("20260928429984_runtime_company_mail_attachments.sql")),
 		...rowsOf(read("20260928439965_runtime_company_account_tool.sql")),
 		...rowsOf(read("20260928439970_folder_run_view_open.sql")),
+		...rowsOf(read("20260930997000_claude_key_money.sql").replace("(name, scope)\nvalues", "(name, scope) values")),
 		...[
 			"_folder_state_worker_files.sql",
 			"_folder_coding_archive.sql",
@@ -152,7 +153,7 @@ it("lists exactly the calls the host makes inside a job, with the long budget fo
 			.filter(([, name, scope]) => scope !== "identity" && !removed.has(name))
 			.map(([, name]) => [name, long.has(name) ? "long" : "standard"]),
 	);
-	expect(rows).toHaveLength(192);
+	expect(rows).toHaveLength(194);
 	expect(rows.filter(([, name]) => name === "qorpera_native_surface_review_turn").map(([, , scope]) => scope)).toEqual(
 		["binding"],
 	);

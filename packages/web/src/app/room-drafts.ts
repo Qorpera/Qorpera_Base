@@ -1,4 +1,5 @@
 import type { CloudApi } from "../cloud/api.ts";
+import { holdsClaudeKey } from "../cloud/claude-key-text.ts";
 import { CloudRpcError } from "../cloud/client.ts";
 import { type MessageQuote, sameQuotes } from "../cloud/quotes.ts";
 import type { RealtimePhase } from "../cloud/realtime.ts";
@@ -25,7 +26,7 @@ function wellFormed(text: string): string {
 	return text.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "\uFFFD");
 }
 
-export type DraftStatus = "saved" | "retrying" | "too-long" | "quote-limit" | "refused" | "broken-quote";
+export type DraftStatus = "saved" | "retrying" | "too-long" | "quote-limit" | "refused" | "broken-quote" | "api-key";
 
 const givenUp = (status: DraftStatus) => status !== "saved" && status !== "retrying";
 
@@ -210,6 +211,10 @@ export class DraftSync {
 		}
 		if (this.#host.broken?.()) {
 			this.#setStatus("broken-quote");
+			return;
+		}
+		if (holdsClaudeKey([body, quotes])) {
+			this.#setStatus("api-key");
 			return;
 		}
 		if (new TextEncoder().encode(body).length > ROOM_DRAFT_BYTES) {

@@ -92,6 +92,14 @@ test("packages and pins the shared execution service", async () => {
 		]);
 		for (const line of ["NoNewPrivileges=yes", "CapabilityBoundingSet=", "AmbientCapabilities=", "ProtectSystem=strict"])
 			assert.ok(hostUnit.split("\n").includes(line), line);
+		assert.doesNotMatch(
+			hostUnit,
+			/^(?:MemoryDenyWriteExecute|SystemCallFilter|SystemCallArchitectures)=/m,
+			"Claude Code and Node compile as they run, and the box mounts, enters a namespace and sets a filter",
+		);
+		const serviceUnit = contents.get("qorpera-shared-execution.service").toString("utf-8");
+		if (/^MemoryDenyWriteExecute=yes$/m.test(serviceUnit))
+			assert.match(serviceUnit, /^ExecStart=\/usr\/bin\/node --jitless /m, "Node dies there when it compiles");
 		assert.doesNotMatch(runnerUnit, /\/dev\/fuse/);
 		assert.match(runnerUnit, /^User=qorpera-shared-runner-%i$/m);
 		assert.match(runnerUnit, /^BindsTo=qorpera-shared-run-host@%i\.service$/m);

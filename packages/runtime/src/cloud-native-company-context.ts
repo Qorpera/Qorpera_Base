@@ -1333,6 +1333,7 @@ export interface CloudNativeInstructionParts {
 	visionAgreed?: boolean;
 	readonly surfaceFirst?: boolean;
 	readonly claudeRuns?: boolean;
+	readonly claudePaidByKey?: boolean;
 }
 
 /** Compile host-owned law into the native instruction surface, in the order of RUNTIME-AGENT-MEMORY-TREE.md §6.1: first
@@ -1348,7 +1349,9 @@ export function compileCloudNativeCompanyInstructions(
 ): string {
 	const worker = wake?.source.kind === "worker-dispatch";
 	const situation = roleSituation(parts);
-	const words = parts?.claudeRuns ? claudeRunWords : (text: string): string => text;
+	const words = parts?.claudeRuns
+		? (text: string): string => claudeRunWords(text, parts.claudePaidByKey)
+		: (text: string): string => text;
 	return [
 		cloudNativeStableInstructions(context, parts, worker),
 		...wakeInstructions(
@@ -1357,7 +1360,9 @@ export function compileCloudNativeCompanyInstructions(
 			cloudOfferedTools(parts?.tools),
 			situation && context.agentKind === "cofounder" && !worker ? cloudCoFounderPlanningRun(situation) : undefined,
 		).map(words),
-		...(parts?.claudeRuns && !worker ? claudeRunInstructions(cloudOfferedTools(parts.tools)) : []),
+		...(parts?.claudeRuns && !worker
+			? claudeRunInstructions(cloudOfferedTools(parts.tools), parts.claudePaidByKey)
+			: []),
 		...(context.claude && !parts?.claudeRuns && !worker && cloudOfferedTools(parts?.tools)("manage_worker")
 			? [cloudClaudeChoiceInstructions(context.claude)]
 			: []),
@@ -1399,7 +1404,9 @@ export function cloudNativeStableInstructions(
 ): string {
 	const has = standing(cloudOfferedTools(parts?.tools));
 	const surfaceFirst = !worker && (parts?.surfaceFirst ?? isSurfaceFirstTools(has));
-	const words = parts?.claudeRuns ? claudeRunWords : (text: string): string => text;
+	const words = parts?.claudeRuns
+		? (text: string): string => claudeRunWords(text, parts.claudePaidByKey)
+		: (text: string): string => text;
 	const platform = [
 		...protocolFront(has, worker, surfaceFirst),
 		...(worker

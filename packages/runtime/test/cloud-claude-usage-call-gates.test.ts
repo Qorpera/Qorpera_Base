@@ -49,3 +49,25 @@ it("records a Claude Code run's usage through the path control and the native ho
 		},
 	]);
 });
+
+it("sends a key's use and its held work through the native host's entry point", async () => {
+	const names: unknown[] = [];
+	const dispatch = new NativeHostDispatch({
+		supabaseUrl: ORIGIN,
+		identity: { computeIdentityId: randomUUID(), credential: "I".repeat(43), publishableKey: PUBLISHABLE_KEY },
+		fetch: async (_input, init) => {
+			names.push((JSON.parse(String(init?.body)) as { p_name?: unknown }).p_name);
+			return Response.json({});
+		},
+	});
+	const { binding } = nativeToolAuthorityFixture();
+	dispatch.begin(binding.jobId, { leaseToken: LEASE_TOKEN, publishableKey: PUBLISHABLE_KEY });
+	const paths = new HttpCloudCompanyPathControl({
+		supabaseUrl: ORIGIN,
+		serviceRoleKey: PUBLISHABLE_KEY,
+		fetch: dispatch.fetch,
+	});
+	for (const name of ["qorpera_report_claude_key_use", "qorpera_requeue_claude_key_work"] as const)
+		await paths.call(name, { p_binding: binding }, AbortSignal.timeout(5_000));
+	expect(names).toEqual(["qorpera_report_claude_key_use", "qorpera_requeue_claude_key_work"]);
+});

@@ -24,9 +24,15 @@ import {
 	setCompanyStateSettings,
 	writeRoutineFile,
 } from "@qorpera/cloud-client/company-state-files";
-import { SURFACE_CLAUDE_STATES, type SurfaceClaude } from "@qorpera/cloud-client/surfaces";
+import {
+	type ClaudeKeyPayer,
+	claudeKeyPayer,
+	SURFACE_CLAUDE_STATES,
+	type SurfaceClaude,
+} from "@qorpera/cloud-client/surfaces";
 import { isRecord } from "@qorpera/contracts";
-import { type Cloud, CloudRpcError } from "./client.ts";
+import { addsClaudeKey } from "./claude-key-text.ts";
+import { ClaudeKeyInTextError, type Cloud, CloudRpcError, refuseClaudeKey } from "./client.ts";
 import {
 	deleteStateFile,
 	folderNames,
@@ -85,7 +91,7 @@ export interface RoutineClaude extends SurfaceClaude {
 	readonly email: string | null;
 }
 
-export interface MemberRoutineClaude {
+export interface MemberRoutineClaude extends ClaudeKeyPayer {
 	readonly available: boolean;
 	readonly first: boolean;
 	readonly state: SurfaceClaude["state"];
@@ -218,7 +224,9 @@ const claudeless = new WeakSet<Cloud>();
 const ROUTINE_STATUSES: ReadonlySet<string> = new Set(["active", "paused", "expired", "concluded", "retired"]);
 const ROUTINE_PAYER_WAITS: ReadonlySet<string> = new Set(["login", "usage_limit", "sign_in"]);
 
-function claudeLoginFields(v: Record<string, unknown>): Pick<RoutineClaude, "state" | "resetsAt" | "email"> {
+function claudeLoginFields(
+	v: Record<string, unknown>,
+): Pick<RoutineClaude, "state" | "resetsAt" | "email" | keyof ClaudeKeyPayer> {
 	const state = SURFACE_CLAUDE_STATES.find((item) => item === v.state);
 	const resetsAt = v.resetsAt ?? null;
 	const email = v.email ?? null;
@@ -228,7 +236,7 @@ function claudeLoginFields(v: Record<string, unknown>): Pick<RoutineClaude, "sta
 		!(email === null || (typeof email === "string" && email !== "" && email.length <= 320))
 	)
 		throw new Error("Invalid cloud response");
-	return { state, resetsAt, email };
+	return { state, resetsAt, email, ...claudeKeyPayer(v) };
 }
 
 function routineClaude(value: unknown): { claude?: RoutineClaude } {
@@ -237,7 +245,8 @@ function routineClaude(value: unknown): { claude?: RoutineClaude } {
 	const ownerName = v.ownerName ?? null;
 	if (typeof v.own !== "boolean" || !(ownerName === null || typeof ownerName === "string"))
 		throw new Error("Invalid cloud response");
-	return { claude: { own: v.own, ownerName: ownerName?.trim() || null, ...claudeLoginFields(v) } };
+	const fields = claudeLoginFields(v.own ? v : { ...v, kind: undefined });
+	return { claude: { own: v.own, ownerName: ownerName?.trim() || null, ...fields } };
 }
 
 export function parseMemberRoutineClaude(value: unknown): MemberRoutineClaude | null {
@@ -731,6 +740,7 @@ export function createWebRoutines(
 			conclusion: null,
 			instructions: fields.instructions,
 		});
+		refuseClaudeKey(text);
 		const tried = new Set<string>();
 		for (let attempt = 1; ; attempt++) {
 			const agent = (await from.stateFolders(signal)).agents.find(
@@ -795,6 +805,7 @@ export function createWebRoutines(
 		let known = base;
 		for (let attempt = 0; ; attempt++) {
 			const text = rewriteRoutine(known.text, known.file, editOf(draft, known.file));
+			if (addsClaudeKey(text, known.text)) throw new ClaudeKeyInTextError();
 			const file = routineOf(known.path, text);
 			if (JSON.stringify(file) === JSON.stringify(known.file)) return attempt ? "saved" : "unchanged";
 			await login();

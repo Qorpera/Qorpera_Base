@@ -1,3 +1,4 @@
+import { ClaudeKeyInTextError } from "../../cloud/client.ts";
 import { prepareWebCompanyAgentCreation } from "../../cloud/company-agents.ts";
 import { WebCompanyFolderRejectedError } from "../../cloud/company-folder-writes.ts";
 import type { HostedStaffAgent } from "../../cloud/types.ts";
@@ -646,15 +647,18 @@ export class NewConversationView {
 				}
 			} catch (error) {
 				if (!this.#lifetime.signal.aborted) {
-					const rejected = !this.#createdAgentId && error instanceof WebCompanyFolderRejectedError;
+					const key = !this.#createdAgentId && error instanceof ClaudeKeyInTextError;
+					const rejected = !this.#createdAgentId && (key || error instanceof WebCompanyFolderRejectedError);
 					if (rejected) this.#creation = undefined;
-					status.textContent = this.#createdAgentId
-						? t("The agent was created. Retry adding it once the agent list is available.")
-						: this.#creation
-							? t("Creation could not be confirmed. Retry to check the same agent.")
-							: rejected
-								? t("Agent creation was rejected. Your draft is still here and can be edited.")
-								: t("Agent details are too long or invalid. Shorten them and try again.");
+					status.textContent = key
+						? error.message
+						: this.#createdAgentId
+							? t("The agent was created. Retry adding it once the agent list is available.")
+							: this.#creation
+								? t("Creation could not be confirmed. Retry to check the same agent.")
+								: rejected
+									? t("Agent creation was rejected. Your draft is still here and can be edited.")
+									: t("Agent details are too long or invalid. Shorten them and try again.");
 					create.textContent = this.#createdAgentId
 						? t("Add created agent")
 						: this.#creation

@@ -7,7 +7,7 @@
 # with its mount unit (F3). Nothing in the pinned image is replaced.
 set -euo pipefail
 
-EXPECTED_SERVICE_SHA256="64898fa5fb891b17634048e20f49eb97c47a471e4a0b8265dca29599364f5d3c"
+EXPECTED_SERVICE_SHA256="710660411198fd5ffcc296ddfb637006bcbb73d2d25c1bd39e13d513f39da02f"
 EXPECTED_SERVICE_UNIT_SHA256="52d595b4e1c8ebe71b6ef81e6e1689532c9ac820fa3314268f221b25edf8bd8a"
 EXPECTED_HOST_UNIT_SHA256="c1f8b8e1a8ddf6a168618cf5db19e1aa33c484f135cc00ac0638ec16c5b5529c"
 EXPECTED_RUNNER_UNIT_SHA256="09070c9dd6d8f1a4c2dd5aab25f251e5e3da1735ce9dab50f6591d9b59becbfd"
@@ -148,6 +148,9 @@ if ! getent group qorpera-claude-box >/dev/null ||
 	! grep -Fxq "qorpera-claude-box-ns (unconfined)" /sys/kernel/security/apparmor/profiles 2>/dev/null; then
 	# Runs do not need it yet (no Claude Code run is dispatched); a box will not start until the image has its parts.
 	echo "Warning: this image has no Claude Code box (its group or its namespace helper's AppArmor profile is missing)."
+fi
+if ! /usr/bin/setpriv --help | grep -q -- --seccomp-filter || ! /usr/bin/mount --help | grep -q -- --namespace; then
+	echo "Warning: this host will offer no Claude runs (setpriv lacks --seccomp-filter or mount lacks --namespace)."
 fi
 
 /usr/bin/node --check "${INSTALL_ROOT}/qorpera-shared-execution-service.mjs"

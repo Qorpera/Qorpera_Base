@@ -8,6 +8,7 @@ import {
 	type WebNativeSubscription,
 } from "../../cloud/native-subscription.ts";
 import type { WebRoutine, WebRoutines } from "../../cloud/routines.ts";
+import { claudeHoldText, deadClaudeKey } from "../../ui/claude-words.ts";
 import { button, h } from "../../ui/dom.ts";
 import { matchesKey } from "../../ui/keys.ts";
 import { t } from "../../ui/preferences.ts";
@@ -68,6 +69,18 @@ function sentence(
 	switch (subject.schema) {
 		case "claude-routine-waits": {
 			const { title } = subject;
+			const key = subject.key === true;
+			if (key && subject.claude === "sign_in")
+				return t("{title} waits because your Claude API key no longer works. Add a new one in Settings.", {
+					title,
+				});
+			if (key && subject.over && subject.claude === "ended")
+				return t(
+					"The last run of {title} did not finish, because your Claude API key no longer pays for it here.",
+					{
+						title,
+					},
+				);
 			if (subject.claude === "sign_in") return t("{title} waits for you to sign in to Claude again.", { title });
 			if (subject.over)
 				return subject.claude === "off"
@@ -79,14 +92,24 @@ function sentence(
 				return subject.automation
 					? `${t("{title} is paused because Claude can't run work here right now.", { title })} ${t("It goes on by itself when Claude works here again.")}`
 					: `${t("{title} was paused because Claude could not run work here.", { title })}${canWrite ? ` ${t("Turn it on again once Claude works here.")}` : ""}`;
-			const stopped = t("{title} is paused because your Claude login no longer pays for it here.", { title });
+			const stopped = key
+				? t("{title} is paused because your Claude API key no longer pays for it here.", { title })
+				: t("{title} is paused because your Claude login no longer pays for it here.", { title });
 			if (!canWrite) return stopped;
+			if (key)
+				return `${stopped} ${
+					subject.automation
+						? t("It goes on by itself once a key is in use in Settings.")
+						: t("Add a key in Settings and press Use this, then turn it on again.")
+				}`;
 			return `${stopped} ${
 				subject.automation
 					? t("It goes on by itself once you are signed in to Claude in Settings.")
 					: t("Once you are signed in to Claude in Settings, turn it on again.")
 			}`;
 		}
+		case "claude-key-held":
+			return subject.reason === "refused" ? deadClaudeKey() : claudeHoldText(subject.reason, subject.until);
 		case "qorpera.member-notification.routine-payer-changed/v1": {
 			const agent = agentName?.(subject.staffAgentId) ?? t("An agent");
 			const member = (subject.changedByUserId && memberName?.(subject.changedByUserId)) || t("A member");
@@ -461,10 +484,9 @@ export class ExecutionNotices {
 			if (this.#acking) dismiss.setAttribute("aria-disabled", "true");
 			const signIn =
 				this.#openSubscriptions &&
-				item?.subject.schema === "claude-routine-waits" &&
-				item.subject.claude !== "off" &&
-				!item.subject.over &&
-				this.#canWrite()
+				this.#canWrite() &&
+				(item?.subject.schema === "claude-key-held" ||
+					(item?.subject.schema === "claude-routine-waits" && item.subject.claude !== "off" && !item.subject.over))
 					? button(t("Settings"), () => this.#openSubscriptions?.(), { small: true })
 					: null;
 			if (signIn) signIn.dataset.action = "open-subscriptions";

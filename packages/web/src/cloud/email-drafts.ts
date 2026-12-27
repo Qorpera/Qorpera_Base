@@ -1,6 +1,7 @@
 import { isRecord } from "@qorpera/contracts";
 import { withAbortScopes } from "./abort-scope.ts";
-import { type Cloud, CloudRpcError } from "./client.ts";
+import { holdsClaudeKey } from "./claude-key-text.ts";
+import { ClaudeKeyInTextError, type Cloud, CloudRpcError } from "./client.ts";
 import { UUID_PATTERN } from "./parse.ts";
 import { CLAUDE_PAYER, type PayerChoice, payerArgs } from "./payer.ts";
 
@@ -182,6 +183,10 @@ export class EmailDraftClient {
 			return state;
 		}
 		const pending = this.#restore(key);
+		if (pending && holdsClaudeKey(pending.content)) {
+			this.#remember(key);
+			return state;
+		}
 		if (pending && state.actionId && state.actionId !== pending.clientActionId) {
 			this.#remember(key);
 			return state;
@@ -196,6 +201,10 @@ export class EmailDraftClient {
 		sponsor?: PendingAction["sponsor"],
 	): Promise<EmailDraftState> {
 		this.#signal.throwIfAborted();
+		if (holdsClaudeKey(edited)) {
+			if (action !== "discard") throw new ClaudeKeyInTextError();
+			edited = { to: [], cc: [], subject: "", body: "" };
+		}
 		const key = this.#key(sessionId, interactionId);
 		const existing = this.#restore(key);
 		if (

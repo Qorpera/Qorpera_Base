@@ -1,5 +1,7 @@
 import { osPath, writeGroupFile } from "@qorpera/cloud-client/company-state-files";
 import { createAbortScope } from "../cloud/abort-scope.ts";
+import { holdsClaudeKey } from "../cloud/claude-key-text.ts";
+import { claudeKeyInText } from "../cloud/client.ts";
 import {
 	createStateFolder,
 	WebCompanyFolderRejectedError,
@@ -59,6 +61,7 @@ export function createConversationStarter(options: {
 			check();
 			if (!text.trim() || new TextEncoder().encode(text.trim()).length > 65536)
 				throw new Error(t("Enter a message of no more than 64 KiB."));
+			if (holdsClaudeKey(text)) throw new Error(claudeKeyInText());
 		} catch (error) {
 			scope.dispose();
 			throw error;

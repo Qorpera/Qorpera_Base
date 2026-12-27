@@ -2,6 +2,7 @@
  * a harness runs it. The thread renders each session from the kernel's own view
  * and event stream (qorpera_list_coding_sessions, qorpera_read_coding_session),
  * never from the agent's prose. Shapes follow qorpera.coding-session/v1. */
+import { type ClaudeKeyPayer, claudeKeyPayer } from "@qorpera/cloud-client/surfaces";
 import { CLOUD_CODING_HARNESSES } from "@qorpera/contracts";
 import { array, boundedInteger, cloudRecord, cloudUuid, jsonValue, nonEmptyString, oneOf, timestamp } from "./parse.ts";
 import type { JsonValue } from "./types.ts";
@@ -114,6 +115,7 @@ export interface CodingSession {
 	machineAsleep: boolean;
 	/** Whether the login the session pays with can pay for its next turn (absent before the cloud says). */
 	loginState?: CodingLoginState;
+	claudeKey?: ClaudeKeyPayer & { readonly until?: string };
 	/** The last turn's reason, while its report stands: a failed turn's code (login_removed, usage_limit, the
 	 * provider's code, ...), set by the cloud since 20260930551000. */
 	reason?: string;
@@ -260,6 +262,14 @@ export function parseCodingSession(value: unknown, askedAt = performance.now()):
 		session.loginState = item.loginState as CodingLoginState;
 	const reason = optionalString(item.reason, 200);
 	if (reason) session.reason = reason;
+	const key = claudeKeyPayer(item);
+	if (key.kind) {
+		const until = item.resetsAt ?? item.holdUntil;
+		session.claudeKey = {
+			...key,
+			...(typeof until === "string" && Number.isFinite(Date.parse(until)) ? { until } : {}),
+		};
+	}
 	return session;
 }
 

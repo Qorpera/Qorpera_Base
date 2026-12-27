@@ -45,6 +45,7 @@ import { AGENT_LOOK, type AgentLook, stateLine } from "../../ui/agent-activity.t
 import { AppGridDrag, orderApps } from "../../ui/app-grid-drag.ts";
 import { appLookPanel } from "../../ui/app-look-picker.ts";
 import { agentColor, agentFigure, colourNameHex, figureFor, playFigure, reviveFigures } from "../../ui/avatar.ts";
+import { claudeCosts } from "../../ui/claude-words.ts";
 import { companyDisplayName, companyInSentence } from "../../ui/company-name.ts";
 import { type MenuEntry, menuPoint, openContextMenu, openMenu, pressToOpenMenu } from "../../ui/context-menu.ts";
 import { waitForDeferredStyles } from "../../ui/deferred-styles.ts";
@@ -89,7 +90,7 @@ import { type CompanyInterface, companyInterfaces, hiddenInterfaces } from "../i
 import { type PersonWhere, personWhere } from "../person-place.ts";
 import { contactPlaces, MEMBERS_ZONE, type RailContact, railContacts, weave } from "../rail-contacts.ts";
 import { appHash, conceptsHash, type Route, siteHash, surfaceHash } from "../router.ts";
-import { automationClosedByClaude } from "../surface-claude.ts";
+import { automationClosedByClaude, automationOffForKey, automationOffOnKey } from "../surface-claude.ts";
 import { surfaceLookOf, surfaceSubtitleOf } from "../surface-kinds.ts";
 import {
 	activeTaskSessions,
@@ -2549,7 +2550,7 @@ function syncAgentsHub(company: CompanyController, input: AgentsHubInput): HTMLE
 		const busy = Boolean(
 			state.busy[`automation:${automation.id}`] || state.busy[`automation:delete:${automation.id}`],
 		);
-		const owned = automationOwnerView(automation, viewer, role, members);
+		const owned = automationOwnerView(automation, viewer, role, members, state.codesOnKey);
 		const when = targetTitle ? `${targetTitle} · ${automation.scheduleSummary}` : automation.scheduleSummary;
 		const line = owned.note ? `${owned.note} · ${when}` : when;
 		const offered = owned.offeredToYou;
@@ -2612,7 +2613,7 @@ function syncAgentsHub(company: CompanyController, input: AgentsHubInput): HTMLE
 				disabled: busy || closed,
 				onclick: (event: MouseEvent) => {
 					event.stopPropagation();
-					void store.toggleAutomation(automation.id, !automation.enabled);
+					void toggleAutomation(company, store, automation.id);
 				},
 			});
 			return {
@@ -2877,6 +2878,24 @@ async function deleteAutomation(company: CompanyController, automationId: string
 	} finally {
 		pending.delete(automationId);
 	}
+}
+
+async function toggleAutomation(company: CompanyController, store: SurfacesStore, automationId: string): Promise<void> {
+	const automation = store.state.automations.find((item) => item.id === automationId);
+	if (!automation) return;
+	const onKey = automationOffOnKey(automation, company.userId);
+	if (onKey || automationOffForKey(automation, company.userId)) {
+		company.reportRailError(undefined);
+		const costs = onKey || (await store.codesOnKeyNow());
+		if (company.signal.aborted) return;
+		if (costs === undefined) {
+			company.reportRailError(t("That didn't work. Try again."));
+			return;
+		}
+		const question = `${t("Turn on {title}? It runs on your Claude API key.", { title: automation.title })} ${claudeCosts()}`;
+		if (costs && !(await confirmDialog(question, t("Turn on"), false, undefined, company.signal))) return;
+	}
+	await store.toggleAutomation(automationId, !automation.enabled);
 }
 
 function automationMenu(company: CompanyController, automationId: string): MenuEntry[] {

@@ -4609,7 +4609,11 @@ export class ConversationView {
 			recovery.requestedByUserId === this.#company.userId.toLowerCase();
 		const paidByClaude = recovery?.provider === "anthropic";
 		const payer = paidByClaude
-			? { own: recovery.own === true, provider: recovery.provider }
+			? {
+					own: recovery.own === true,
+					provider: recovery.provider,
+					...(recovery.claudeKey ? { claudeKey: recovery.claudeKey } : {}),
+				}
 			: recovery
 				? this.#execution?.payer(recovery.sponsorBindingId)
 				: undefined;
@@ -4806,7 +4810,11 @@ export class ConversationView {
 		const agentName = this.#company.staffById(session?.staffAgentId ?? "")?.displayName ?? t("The agent");
 		const paidByClaude = paused.provider === "anthropic";
 		const payer = paidByClaude
-			? { own: paused.own === true, provider: paused.provider }
+			? {
+					own: paused.own === true,
+					provider: paused.provider,
+					...(paused.claudeKey ? { claudeKey: paused.claudeKey } : {}),
+				}
 			: this.#execution?.payer(paused.sponsorBindingId);
 		const canWrite = company.team?.capabilities.write === true && !company.accessLost && session?.status === "open";
 		// Only where the cloud can make the move (qorpera_move_paused_run): never a routine's run or one that no longer
