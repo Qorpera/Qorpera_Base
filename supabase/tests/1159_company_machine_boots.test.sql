@@ -6,6 +6,7 @@
 --    asked by the agent, not a restart.
 -- 2. The same boot marked again: no row.
 -- 3. A new boot while the last is still marked running (the guest restarted): a row marked restarted, with the old ask.
+-- 4. A stop, and a member's wake on the disk it kept: the stop clears running_at as before, and the wake's boot gets a row
 -- 5. A boot kept out (no boot id): no row.
 -- 6. At any machine's boot, rows over 30 days old go, of any machine, the oldest first and at most 50 a time.
 -- 7. A move to a new disk with no new start (a folder retirement): its boot answered no ask, so it is marked restarted,
@@ -154,11 +155,11 @@ select pg_temp.check(pg_temp.boots() = 3 and (select b.asked_at = m.wanted_at an
 select pg_temp.stop_and_wake();
 select pg_temp.check(pg_temp.running('11590000-0000-4000-8000-0000000000b3') ->> 'state' = 'running'
 		and (pg_temp.placement()).boot_id = '11590000-0000-4000-8000-0000000000b3' and (pg_temp.placement()).running_at is not null,
-	'a boot id the placement had before marks the machine running');
+	'after another stop and wake, the same boot id reported again marks the machine running');
 select pg_temp.check(pg_temp.boots() = 4 and (select count(*) = 2 and count(*) filter (where b.unpaused) = 1
 		and bool_and(b.unpaused = (b.asked_at = (pg_temp.machine()).wanted_at)) and not bool_or(b.restarted)
 	from public.qorpera_company_machine_boots b where b.boot_id = '11590000-0000-4000-8000-0000000000b3'),
-	'and has a row of its own, with the new ask, as a wake from a pause: ' || pg_temp.rows());
+	'and adds a second row for that boot, with the new ask, marked unpaused: ' || pg_temp.rows());
 
 -- 5. A boot kept out writes nothing.
 select pg_temp.check(pg_temp.running(null) ->> 'state' = 'kept' and pg_temp.boots() = 4, 'no boot id: kept, and no row');

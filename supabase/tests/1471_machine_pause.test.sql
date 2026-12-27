@@ -49,7 +49,7 @@ begin
 	perform pg_temp.base_assert(pg_temp.mp_listed() -> 'mayPause' = 'true' and pg_temp.mp_listed() -> 'reserved' = 'false'
 		and pg_temp.mp_listed() ->> 'asleepSince' is not null, 'asleep it may stay paused: ' || pg_temp.mp_listed()::text);
 end $$;
-create function pg_temp.mp_wake() returns void language plpgsql as $$
+create function pg_temp.mp_wake(p_boot uuid default '12760000-0000-4000-8000-0000000000b1') returns void language plpgsql as $$
 declare v jsonb;
 begin
 	update public.qorpera_company_machines set desired_state = 'running', desired_by = 'member', wanted_at = clock_timestamp(),
@@ -58,9 +58,9 @@ begin
 	perform pg_temp.k6_observe();
 	v := pg_temp.mp_custody('qorpera_authorize_executor_machine', ', ''run''');
 	perform pg_temp.base_assert(v ->> 'intent' = 'run', 'the executor gets its room back: ' || v::text);
-	v := pg_temp.k6_running('carol-desktop', '12760000-0000-4000-8000-0000000000b1');
+	v := pg_temp.k6_running('carol-desktop', p_boot);
 	perform pg_temp.base_assert(v ->> 'state' = 'running'
-		and (pg_temp.mp_placement()).boot_id = '12760000-0000-4000-8000-0000000000b1' and (pg_temp.mp_placement()).running_at is not null,
+		and (pg_temp.mp_placement()).boot_id = p_boot and (pg_temp.mp_placement()).running_at is not null,
 		'it runs again in the boot it had: ' || v::text);
 end $$;
 create function pg_temp.mp_view() returns uuid language sql as $$
@@ -242,6 +242,37 @@ begin
 		perform pg_temp.k6_running('carol-desktop', ('12760000-0000-4000-8000-0000000000b' || v_boot)::uuid);
 		perform pg_temp.base_assert(pg_temp.mp_listed() -> 'mayPause' = 'true', '6: a new boot does, and it may pause again');
 	end loop;
+end $$;
+
+do $$
+declare v jsonb; v_slept uuid := (pg_temp.mp_placement()).boot_id;
+begin
+	perform pg_temp.mp_sleep(false);
+	delete from public.qorpera_company_machine_boots;
+	perform pg_temp.mp_wake(v_slept);
+	perform pg_temp.base_assert(pg_temp.mp_boots() = '[{"boot":"b3","unpaused":true,"restarted":false,"by":"member"}]',
+		'6: paused so long that the rows of its boots are gone, its wake is still told from a boot: ' || pg_temp.mp_boots()::text);
+
+	perform pg_temp.mp_sleep(false);
+	delete from public.qorpera_company_machine_boots;
+	perform pg_temp.mp_member('start');
+	perform pg_temp.k6_observe();
+	perform pg_temp.base_assert(pg_temp.mp_listed() -> 'mayPause' = 'true', '6: the executor lists it as one it may un-pause');
+	v := pg_temp.mp_custody('qorpera_authorize_executor_machine', ', ''run''');
+	perform pg_temp.base_assert(v ->> 'intent' = 'run', '6: and starts to wake it: ' || v::text);
+	perform pg_temp.mp_member('stop');
+	perform pg_temp.mp_member('start');
+	v := pg_temp.k6_running('carol-desktop', v_slept);
+	perform pg_temp.base_assert(v ->> 'state' = 'kept' and v ->> 'reason' = 'MACHINE_BOOT_DUE',
+		'6: stopped and started meanwhile, it does not run in the boot it had, also when no row of that boot is left: ' || v::text);
+	perform public.qorpera_suspend_company_machine(p.id, p.owner, public.qorpera_company_machine_binding_text(p.binding), p.machine_id_sha256)
+	from pg_temp.mp_placement() p;
+	v := pg_temp.k6_running('carol-desktop', v_slept);
+	perform pg_temp.base_assert(v ->> 'reason' = 'MACHINE_BOOT_DUE', '6: nor after its stop is recorded once more: ' || v::text);
+	v := pg_temp.k6_running('carol-desktop', '12760000-0000-4000-8000-0000000000b4');
+	perform pg_temp.base_assert(v ->> 'state' = 'running' and (pg_temp.mp_placement()).slept_boot_id is null
+		and pg_temp.mp_boots() = '[{"boot":"b4","unpaused":false,"restarted":false,"by":"member"}]',
+		'6: a new boot runs, and is recorded as one: ' || pg_temp.mp_boots()::text);
 end $$;
 
 do $$

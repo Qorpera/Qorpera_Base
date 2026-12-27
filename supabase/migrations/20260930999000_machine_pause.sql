@@ -13,9 +13,11 @@ comment on table public.qorpera_company_machine_boots is
 	'One row for every time a company machine came up, with the ask it answered: a boot, or a wake from a pause in the boot it had before (unpaused).';
 comment on column public.qorpera_company_machine_boots.unpaused is
 	'The placement ran in this boot before: the machine slept paused in its node''s memory and this wake let it go on, without a boot.';
-alter table public.qorpera_company_machine_placements add column boot_due boolean not null default false;
+alter table public.qorpera_company_machine_placements add column boot_due boolean not null default false, add column slept_boot_id uuid;
 comment on column public.qorpera_company_machine_placements.boot_due is
 	'An agent or a member stopped the machine since this placement last booted, asleep or awake: its next start is a boot.';
+comment on column public.qorpera_company_machine_placements.slept_boot_id is
+	'The boot the machine last fell asleep in, until it runs again: a guest that reports it was paused, not booted.';
 
 create function pg_temp.machine_pause_patch(p_function regprocedure, p_pairs text[]) returns void language plpgsql as $$
 declare v_definition text := pg_get_functiondef(p_function); v_index integer;
@@ -63,23 +65,22 @@ select pg_temp.machine_pause_patch(
 select pg_temp.machine_pause_patch('public.qorpera_mark_company_machine_running(uuid,text,text,text,uuid)'::regprocedure, array[
 	$old$if v_placement.boot_id is distinct from p_boot_id then$old$,
 	$new$if v_placement.boot_id is distinct from p_boot_id and v_placement.boot_due
-		and exists (select 1 from public.qorpera_company_machine_boots before
-			where before.placement_id = v_placement.id and before.boot_id = p_boot_id) then
+		and v_placement.slept_boot_id = p_boot_id then
 		return jsonb_build_object('state','kept','reason','MACHINE_BOOT_DUE','machine',public.qorpera_company_machine_view(v_machine));
 	end if;
 	if v_placement.boot_id is distinct from p_boot_id then$new$,
 	$old$set running_at = clock_timestamp(), boot_id = p_boot_id where id = v_placement.id;$old$,
-	$new$set running_at = clock_timestamp(), boot_id = p_boot_id, boot_due = false where id = v_placement.id;$new$,
+	$new$set running_at = clock_timestamp(), boot_id = p_boot_id, boot_due = false, slept_boot_id = null where id = v_placement.id;$new$,
 	$old$asked_by, restarted)$old$, $new$asked_by, restarted, unpaused)$new$,
 	$old$where answered.machine_id = v_machine.id and answered.ready_at >= v_machine.wanted_at)$old$,
 	$new$where answered.machine_id = v_machine.id and answered.ready_at >= v_machine.wanted_at),
-			exists (select 1 from public.qorpera_company_machine_boots before
-				where before.placement_id = placement.id and before.boot_id = p_boot_id)$new$,
+			coalesce(v_placement.slept_boot_id = p_boot_id, false)$new$,
 	$old$on conflict (placement_id, boot_id) do nothing;$old$, $new$;$new$]);
 
 select pg_temp.machine_pause_patch('public.qorpera_suspend_company_machine(uuid,text,text,text)'::regprocedure, array[
 	$old$update public.qorpera_company_machine_placements set running_at = null, boot_id = null where id = v_placement.id returning * into v_placement;$old$,
-	$new$update public.qorpera_company_machine_placements set running_at = null, boot_id = null where id = v_placement.id returning * into v_placement;
+	$new$update public.qorpera_company_machine_placements set running_at = null, boot_id = null,
+		slept_boot_id = coalesce(boot_id, slept_boot_id) where id = v_placement.id returning * into v_placement;
 	update public.qorpera_company_home_sessions set closed_at = clock_timestamp(), close_reason = 'boot_ended'
 	where placement_id = v_placement.id and closed_at is null;$new$]);
 
