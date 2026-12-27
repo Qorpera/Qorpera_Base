@@ -1163,7 +1163,8 @@ Built switched off with plan logins. Show none of it while plan logins are switc
   (`{connection_id, shown_at}`), and "Not now" never brings the card back. 42501 for a connection that is not the
   caller's own active one in that company, 22023 "Not a ChatGPT plan login" for any other login.
 - `qorpera_list_cloud_routines`: each routine also has `pause_reason` (for example `needs_model_account`, a
-  routine that waits for a payer) and `runs_for_user_id` (the member its current version runs for: that
+  routine that waits for a payer, or `provider_refused`, one whose last runs the model provider refused: the member who pays also gets a
+  `routine_needs_model_account` notice with `refused: true` in its subject) and `runs_for_user_id` (the member its current version runs for: that
   version's creator). When its current version is a resume (20260928369985), `resume_reason` is
   `plan_turned_on`, `resumed_by_user_id` the member who turned on work while away and `resumed_at` when; all
   three are null for any other version, so a later save clears them. No new version is a resume since the legacy
@@ -1181,12 +1182,13 @@ Built switched off with plan logins. Show none of it while plan logins are switc
   `since` is then when the routine was made. `canPay` is whether the login can pay now; `waitsFor` says why not:
   `login` (the routine waits as `needs_model_account` until someone picks one), `usage_limit` (the routine keeps the
   login, and its runs stop until the limit resets) or `sign_in` (its member must sign in to it again in Settings);
-  null when `canPay`. Show "Paid by <member or the company> since <since>", with that reason, and when `canPay`
-  is false a "Choose a login" control: set picks one of the caller's own
-  logins (the caller becomes the routine's saver; any member who may write the routine's file) or, for an owner or
+  null when `canPay`. Show "Paid by <member or the company> since <since>", with that reason, and a "Choose a login"
+  control when `canPay` is false, or when the routine paused as `provider_refused`, whose login may still read as able
+  to pay: there a resume first offers the caller's other logins that can pay, the refused one last. Set picks one of
+  the caller's own logins (the caller becomes the routine's saver; any member who may write the routine's file) or, for an owner or
   admin, a company account (the saver stays), and answers the same shape. Set never consents a login: bind it for
   work while away first (the editor's consent-and-bind step), else it answers 22023.
-  A routine that waited runs again. Refusals: 42501 "Routine is unavailable" (not a member who may write the
+  A routine that waited, or that paused because its runs were refused (`provider_refused`), runs again. Refusals: 42501 "Routine is unavailable" (not a member who may write the
   routine's file, or a retired routine), 42501 "This login cannot pay for this routine" (another member's login, or
   a company account picked by a contributor), 22023 "This login cannot pay for this routine" (a login that cannot
   pay for work while its member is away now), 22023 "This login has reached its usage limit", 22023 "This login needs

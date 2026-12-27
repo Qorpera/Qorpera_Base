@@ -162,6 +162,8 @@ function pauseWords(reason: string | undefined, agentName: string): string | nul
 			return t("Paused: it could not start with the access it had");
 		case "needs_model_account":
 			return t("Paused: no model account pays for it");
+		case "provider_refused":
+			return t("Paused: ChatGPT refused its last runs");
 		case "agent_archived":
 			return t("Paused when its agent was archived");
 		default:
@@ -456,7 +458,8 @@ export class AgentRoutines {
 			this.#choosing &&
 			!this.#choosing.asked &&
 			!this.#held() &&
-			payers.get(this.#choosing.routineId)?.canPay !== false
+			payers.get(this.#choosing.routineId)?.canPay !== false &&
+			!this.#routines.some((item) => item.routineId === this.#choosing?.routineId && this.#refused(item))
 		) {
 			this.#choosing = undefined;
 			this.#navigate();
@@ -565,7 +568,7 @@ export class AgentRoutines {
 		// write chooses one of their own logins here.
 		const problem = ended ? null : this.#problem(routine, on);
 		const choosing = this.#mayChoose() && known && this.#choosing?.routineId === id ? this.#choosing : undefined;
-		const choice = problem !== null && !claude && this.#mayChoose() && known;
+		const choice = (problem !== null || this.#refused(routine)) && !claude && this.#mayChoose() && known;
 		const text = [
 			h("strong", null, routine.title),
 			h(
@@ -790,6 +793,17 @@ export class AgentRoutines {
 		const access = this.#access;
 		return access ? (access.canWrite ?? access.canManage)() : false;
 	}
+	#refused(routine: WebRoutine): boolean {
+		return (
+			routine.status === "paused" &&
+			routine.pauseReason === "provider_refused" &&
+			this.#payers.has(routine.routineId) &&
+			!this.#claudeOf(routine)
+		);
+	}
+	#otherLogin(routine: WebRoutine, login: RoutineLogin): boolean {
+		return login === CLAUDE_PAYER || login.connectionId !== this.#payers.get(routine.routineId)?.connectionId;
+	}
 	#paysItself(claude: RoutineClaude | undefined): boolean {
 		return claude?.own === true && this.#mayChoose();
 	}
@@ -896,6 +910,15 @@ export class AgentRoutines {
 			else void this.#openChoice(routine);
 			return;
 		}
+		const refused = enabled && this.#mayChoose() && this.#refused(routine);
+		if (
+			refused &&
+			this.#choosing?.routineId === id &&
+			this.#choosing.logins.some((item) => this.#otherLogin(routine, item))
+		) {
+			this.#focusChoice(id);
+			return;
+		}
 		const screen = this.#screen;
 		this.#busy = true;
 		this.#moving = id;
@@ -916,9 +939,16 @@ export class AgentRoutines {
 				payer = CLAUDE_PAYER;
 				failure = await this.#claudeStops(claude);
 				failed = failure !== "";
-			} else if (enabled && !(await this.#loadAccounts())) {
+			} else if (enabled && !(await this.#loadAccounts(refused && !listening))) {
 				failed = true;
 				failure = this.#message;
+			} else if (
+				refused &&
+				(this.#claude?.available ||
+					this.#accounts.some((item) => canPayForRoutine(item, listening) && this.#otherLogin(routine, item)))
+			) {
+				failed = true;
+				offer = true;
 			} else if (enabled) {
 				payer = this.#accounts.find((item) => canPayForRoutine(item, listening));
 				if (!payer) {
@@ -952,7 +982,7 @@ export class AgentRoutines {
 					this.#message = failure;
 					this.#list();
 				}
-				if (offer && !this.#signal.aborted && screen === this.#screen) await this.#openChoice(routine, true);
+				if (offer && !this.#signal.aborted && screen === this.#screen) await this.#openChoice(routine, !refused);
 			}
 		}
 	}
@@ -988,7 +1018,13 @@ export class AgentRoutines {
 		const stopped = routine.status === "paused" && routine.pauseReason === "needs_model_account";
 		const already = !stopped && claude?.own && claude.state === "ok" && sameClaude(claude, this.#claude);
 		const own: RoutineLogin[] = this.#claude?.available && !already ? [CLAUDE_PAYER] : [];
-		const logins = claude ? [...own, ...accounts] : [...accounts, ...own];
+		const all = claude ? [...own, ...accounts] : [...accounts, ...own];
+		const logins = this.#refused(routine)
+			? [
+					...all.filter((item) => this.#otherLogin(routine, item)),
+					...all.filter((item) => !this.#otherLogin(routine, item)),
+				]
+			: all;
 		this.#choosing = {
 			routineId: routine.routineId,
 			logins,
