@@ -212,7 +212,7 @@ export interface ClaudeWorkerResult {
 	readonly usage?: ClaudeWorkerTokenUsage;
 }
 
-function parseClaudeUsageObject(value: unknown): ClaudeWorkerTokenUsage | null {
+export function parseClaudeUsageObject(value: unknown): ClaudeWorkerTokenUsage | null {
 	if (!value || typeof value !== "object" || Array.isArray(value)) return null;
 	const rec = value as Record<string, unknown>;
 	const num = (v: unknown): number => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.round(v) : 0);
@@ -539,11 +539,18 @@ export class ClaudeWorkerLoginRefresher {
 	readonly #logins: ClaudeWorkerLogins;
 	readonly #folder: string;
 	readonly #loginId: string;
+	readonly #copied: (name: ClaudeLoginFileName, bytes: Buffer) => Buffer;
 	#version: number;
 	refreshed = 0;
 	ended = false;
 
-	constructor(logins: ClaudeWorkerLogins, folder: string, opened: ClaudeWorkerOpenedLogin) {
+	constructor(
+		logins: ClaudeWorkerLogins,
+		folder: string,
+		opened: ClaudeWorkerOpenedLogin,
+		copied: (name: ClaudeLoginFileName, bytes: Buffer) => Buffer = (_name, bytes) => bytes,
+	) {
+		this.#copied = copied;
 		this.#logins = logins;
 		this.#folder = folder;
 		this.#loginId = opened.claudeLoginId;
@@ -564,7 +571,7 @@ export class ClaudeWorkerLoginRefresher {
 			if (!credentials || next.claudeLoginId !== this.#loginId || next.version <= this.#version) return;
 			const staged = join(this.#folder, ".credentials.json.qorpera-next");
 			await rm(staged, { force: true });
-			await writeFile(staged, credentials, { mode: 0o600, flag: "wx" });
+			await writeFile(staged, this.#copied(".credentials.json", credentials), { mode: 0o600, flag: "wx" });
 			await rename(staged, join(this.#folder, ".credentials.json"));
 			this.#version = next.version;
 			this.refreshed++;

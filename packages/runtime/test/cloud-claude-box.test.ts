@@ -362,6 +362,12 @@ it("reviews in a box of its own: no tools, no home, no shell, the run's own sign
 	});
 	expect(pairs(token, "--bind")[0]).toEqual([`${root}/c`, "/slot/config"]);
 	expect(Object.fromEntries(pairs(token, "--setenv")).CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR).toBe("3");
+	for (const invoked of [args, token])
+		expect(Object.fromEntries(pairs(invoked, "--setenv"))).toMatchObject({
+			CLAUDE_CODE_DISABLE_ATTACHMENTS: "1",
+			CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1",
+			CLAUDE_CODE_DISABLE_ORG_MEMORY: "1",
+		});
 	expect(CLAUDE_ACTION_REVIEW_ANSWER).toContain('"guards"');
 	expect(CLOUD_ACTION_REVIEW_INSTRUCTIONS).toContain("qorpera.review_verdict");
 });

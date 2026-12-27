@@ -1,6 +1,8 @@
 import type { JsonValue } from "@qorpera/contracts";
 import { withAbortScopes } from "./abort-scope.ts";
 import { CloudActionReviewChannel, type CloudActionReviewer } from "./cloud-action-review.ts";
+import type { ClaudeLoginUsage } from "./cloud-claude-login-usage.ts";
+import { type CloudClaudeSessionHost, runCloudClaudeToolSession } from "./cloud-claude-tool-session.ts";
 import { type CloudCodexHome, type CloudCodexHomeReview, cloudHomeActionReview } from "./cloud-codex-home.ts";
 import {
 	type CloudChatGptPlanAuth,
@@ -48,6 +50,8 @@ import { type CloudRunLog, CloudRunLogGone } from "./cloud-run-log.ts";
 import { NATIVE_AUTHORITY_LEASE_SECONDS } from "./cloud-runner-broker.ts";
 import { type CloudRuntimeObservability, cloudRuntimeErrorCategory } from "./cloud-runtime-observability.ts";
 import type {
+	CloudRuntimeClaudeEffort,
+	CloudRuntimeClaudeModel,
 	CloudRuntimeGeminiEffort,
 	CloudRuntimeGeminiModel,
 	CloudRuntimeServiceTier,
@@ -184,6 +188,14 @@ export async function runCloudNativeRunToolSession(options: {
 	observability?: CloudRuntimeObservability;
 	/** Auto-review (v130): the review step for acting calls, given the reviewer this run's Codex session answers. */
 	actionReview?: (reviewer: CloudActionReviewer) => CloudNativeActionReview;
+	claude?: {
+		readonly host: CloudClaudeSessionHost;
+		readonly model: CloudRuntimeClaudeModel;
+		readonly effort: CloudRuntimeClaudeEffort;
+		readonly root: string;
+		readonly onUsage?: (usage: ClaudeLoginUsage) => void;
+		readonly onLimit?: (resetsAt: string) => void;
+	};
 	gemini?: {
 		readonly model: CloudRuntimeGeminiModel;
 		readonly effort: CloudRuntimeGeminiEffort;
@@ -390,7 +402,25 @@ export async function runCloudNativeRunToolSession(options: {
 						await options.closing?.(closeSignal);
 					}
 				: undefined;
-		if (options.gemini) {
+		if (options.claude) {
+			result = await runCloudClaudeToolSession({
+				...options.claude,
+				boundary,
+				prompt: options.prompt,
+				runtimeInstructions: options.runtimeInstructions,
+				...(options.composeContext ? { composeContext: options.composeContext } : {}),
+				...(options.opening ? { opening: options.opening } : {}),
+				...(options.turnCorrection ? { turnCorrection: options.turnCorrection } : {}),
+				...(closing ? { closing } : {}),
+				...(reviewer ? { reviewer } : {}),
+				beforeModelStart,
+				...(activeAdapters.fenceContextView ? { recordChecksAuthority: true } : {}),
+				recordContextView,
+				...(options.observability ? { observability: options.observability } : {}),
+				signal: run.signal,
+				...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+			});
+		} else if (options.gemini) {
 			result = await runCloudGeminiToolSession({
 				boundary,
 				model: options.gemini.model,

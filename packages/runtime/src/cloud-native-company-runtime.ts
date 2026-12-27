@@ -27,6 +27,7 @@ import {
 	type ClaudeCodeBoxOptions,
 	launchClaudeCodeBox,
 } from "./cloud-claude-box.ts";
+import type { LaunchClaudeConversationBox } from "./cloud-claude-conversation-box.ts";
 import type { CloudClaudeHomeChannel } from "./cloud-claude-home-shell.ts";
 import type { ClaudeLoginUsage } from "./cloud-claude-login-usage.ts";
 import type { CloudClaudePictures } from "./cloud-claude-picture-command.ts";
@@ -133,6 +134,7 @@ import { type CloudMachineCodingValues, cloudMachineTools } from "./cloud-machin
 import { cloudMemberOfferTools } from "./cloud-member-offer-tools.ts";
 import { cloudMemoryTools, composeCloudAgentMemory, unavailableCloudAgentMemory } from "./cloud-memory-tools.ts";
 import { cloudMissionBoardTools, cloudMissionTools } from "./cloud-mission-tools.ts";
+import type { ModelLoginRunBinding } from "./cloud-model-login-vault.ts";
 import type { CloudNativeCodingDriver } from "./cloud-native-coding-runtime.ts";
 import {
 	type CloudCompanyContextSource,
@@ -313,6 +315,19 @@ export interface CloudClaudeWorkerHost {
 	readonly configuration?: ClaudeBoxConfiguration;
 	readonly proof?: ClaudeCodeBoxOptions["proof"];
 	readonly pictures?: (identityRoot: string) => NonNullable<CloudClaudePictures["make"]>;
+	readonly launchConversation?: LaunchClaudeConversationBox;
+}
+
+function claudeLoginBinding(binding: CloudNativeToolBinding): ModelLoginRunBinding {
+	return {
+		leaseId: binding.leaseId,
+		runId: binding.runId,
+		jobId: binding.jobId,
+		runnerId: binding.runnerId,
+		assignmentId: binding.assignmentId,
+		credentialCapsuleId: binding.credentialCapsuleId,
+		computeIdentityId: binding.computeIdentityId,
+	};
 }
 
 type NativeCompanyControl = CloudNativeToolAuthorityReader &
@@ -838,7 +853,10 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			nativeHarness: request.authority.nativeHarness,
 			model: request.authority.model,
 		});
-		assertNativeEngine(binding.nativeHarness);
+		const isClaudeRun = binding.nativeHarness === "claude-code";
+		const claudeHost = this.#claudeWorker;
+		if (!claudeHost) assertNativeEngine(binding.nativeHarness);
+		let limitResetsAt: string | undefined;
 		const observability = new CloudRuntimeObservability({
 			assignmentId: binding.assignmentId,
 			publish: async (observations, requestSignal) =>
@@ -896,10 +914,13 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			const wake = parseCloudWakeEnvelope(await wakeRequest, context.identity);
 			telemetryReady = true;
 			observability.telemetry.update({
-				harness: isGeminiRun ? "gemini" : "codex",
+				harness: isGeminiRun ? "gemini" : isClaudeRun ? "claude-code" : "codex",
 				model: context.gemini?.model ?? binding.model,
 			});
+			if (isClaudeRun && (isGeminiRun || context.claude?.model !== binding.model))
+				throw new Error("The run's Claude choice is not the model its login pays for");
 			if (wake.kind === "agent" && wake.source.kind === "worker-dispatch" && wake.payload.species === "coding") {
+				assertNativeEngine(binding.nativeHarness);
 				if (!this.#coding)
 					throw new Error("Coding sessions run in the coding composition, which this node does not carry");
 				stage = "coding-session";
@@ -1046,6 +1067,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 				});
 			}
 			if (wake.kind === "agent" && wake.source.kind === "light-ask") {
+				assertNativeEngine(binding.nativeHarness);
 				stage = "native-tools";
 				composition.finish("succeeded", { outputBytes: 0 });
 				observability.telemetry.update({ runKind: "light-ask", harness: "codex", model: binding.model });
@@ -1058,6 +1080,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 				});
 			}
 			if (wake.kind === "agent" && wake.source.kind === "surface-session") {
+				assertNativeEngine(binding.nativeHarness);
 				stage = "native-tools";
 				composition.finish("succeeded", { outputBytes: 0 });
 				observability.telemetry.update({
@@ -1077,7 +1100,9 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			let reviewSettled = false;
 			const machinesRequest = reviewing ? Promise.resolve(false) : this.#queryMachinesAvailable(signal);
 			const homeRequest =
-				isGeminiRun || reviewing ? Promise.resolve(undefined) : this.#queryCompanyHome(binding, signal);
+				isGeminiRun || isClaudeRun || reviewing
+					? Promise.resolve(undefined)
+					: this.#queryCompanyHome(binding, signal);
 			const roomRequest = composeCloudRoomRequest(context, wake, this.#paths, binding, signal);
 			roomRequest.catch(() => undefined);
 			const continuationShown = composeCloudContinuation(context, this.#paths, binding, signal);
@@ -1273,7 +1298,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			prefetchedLog.catch(() => undefined);
 			const machinesAvailable = await machinesRequest;
 			let home: CloudCompanyHome | undefined;
-			if (!isGeminiRun) {
+			if (!isGeminiRun && !isClaudeRun) {
 				stage = "codex-home";
 				home = await homeRequest;
 			}
@@ -1333,6 +1358,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 						views,
 						tools: offeredTools,
 						visionAgreed: cloudVisionAgreed(vision),
+						...(isClaudeRun ? { claudeRuns: true } : {}),
 						...(this.#surfaceFirst ? { surfaceFirst: true } : {}),
 					};
 					const updates = offeredTools.has("record_reflection") ? platformUpdates?.context : undefined;
@@ -1489,24 +1515,49 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			};
 			let pictureLane: ResolvedRunPictureLane | undefined;
 			let runSubagentManager: CloudSubagentManager | undefined;
+			let endClaudeUsage: (() => Promise<void>) | undefined;
 			try {
 				stage = "native-tools";
 				let workerReported = false;
 				const geminiSession = await this.#createGeminiSessionOptions(binding, context.gemini, geminiKeyRequest);
 				const codex: CloudCodexSubagentChannel = {};
-				pictureLane = await this.#pictureLane({
-					binding,
-					identity: context.identity,
-					identityRoot,
-					preferredModel: context.imageModel,
-					usesPrimaryCodexSession: !isGeminiRun,
-					...(geminiSession ? { existingGeminiApiKey: geminiSession.apiKey } : {}),
-					geminiFallbackAllowed: isGeminiRun,
-					signal,
-				});
-				const pictures = pictureLane.channel;
+				pictureLane = isClaudeRun
+					? undefined
+					: await this.#pictureLane({
+							binding,
+							identity: context.identity,
+							identityRoot,
+							preferredModel: context.imageModel,
+							usesPrimaryCodexSession: !isGeminiRun,
+							...(geminiSession ? { existingGeminiApiKey: geminiSession.apiKey } : {}),
+							geminiFallbackAllowed: isGeminiRun,
+							signal,
+						});
+				const pictures = pictureLane?.channel;
 				const voice =
-					!isGeminiRun && !(await hasChatGptPlanDirectory(identityRoot)) ? new CloudVoiceChannel() : undefined;
+					!isGeminiRun && !isClaudeRun && !(await hasChatGptPlanDirectory(identityRoot))
+						? new CloudVoiceChannel()
+						: undefined;
+				const claudeUsage = isClaudeRun ? this.#claudeUsageRecorder(binding) : undefined;
+				const claudeSession =
+					isClaudeRun && claudeHost && context.claude
+						? {
+								host: {
+									logins: claudeWorkerLogins(claudeHost.logins, claudeLoginBinding(binding)),
+									...(claudeHost.configuration ? { configuration: claudeHost.configuration } : {}),
+									...(claudeHost.proof ? { proof: claudeHost.proof } : {}),
+									...(claudeHost.launchConversation ? { launch: claudeHost.launchConversation } : {}),
+								},
+								model: context.claude.model,
+								effort: context.claude.effort,
+								root: identityRoot,
+								onUsage: (usage: ClaudeLoginUsage) => claudeUsage?.record(usage),
+								onLimit: (resetsAt: string) => {
+									limitResetsAt = resetsAt;
+								},
+							}
+						: undefined;
+				endClaudeUsage = claudeUsage?.finish;
 				prefetchedRunAdopted = true;
 				const result = await runCloudNativeRunToolSession({
 					observability,
@@ -1514,13 +1565,17 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 					serviceTier,
 					controlPlane: this.#control,
 					prefetchedRun,
-					...(geminiSession ? { gemini: geminiSession } : { subagents: codex }),
+					...(claudeSession
+						? { claude: claudeSession }
+						: geminiSession
+							? { gemini: geminiSession }
+							: { subagents: codex }),
 					beginExecution: async (specification, requestSignal) => {
 						admitted = await this.#admitExecution(binding, context.identity, specification, requestSignal);
 					},
 					opening,
 					compactor,
-					...(pictures && pictureLane.attachToCodex ? { pictures } : {}),
+					...(pictures && pictureLane?.attachToCodex ? { pictures } : {}),
 					...(voice ? { voice } : {}),
 					turnCorrection: async () => {
 						if (reviewing)
@@ -1596,6 +1651,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 							},
 							reviewer,
 							...(isGeminiRun ? { reviewerModel: GEMINI_ACTION_REVIEW_MODEL } : {}),
+							...(isClaudeRun ? { reviewerModel: CLAUDE_ACTION_REVIEW_MODEL } : {}),
 							request: cloudActionReviewRequest(context, wake),
 							mandate: cloudActionReviewMandate(context, wake, vision && "text" in vision ? vision.text : null, {
 								surfaceFirst: this.#surfaceFirst,
@@ -2055,7 +2111,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 									}),
 								);
 							}
-							if (!reviewing && !work.isWorker) {
+							if (!reviewing && !work.isWorker && !isClaudeRun) {
 								const readOnlyNames = new Set([
 									"company_read",
 									"company_list",
@@ -2123,10 +2179,11 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 				});
 				observability.telemetry.update({ toolCalls: result.toolCalls, ttftMs: result.ttftMs ?? null });
 				if (reviewing && !reviewSettled) throw new Error("Independent review ended without a verdict");
-				if (result.usageSignal && !isGeminiRun) await this.#recordUsageSignalKind(binding, result.usageSignal);
+				if (result.usageSignal && !isGeminiRun)
+					await this.#recordUsageSignalKind(binding, result.usageSignal, limitResetsAt);
 				stage = "public-completion";
 				const delivery = await mouth.finish(wake.policy.final === "required");
-				if (!isGeminiRun)
+				if (!isGeminiRun && !isClaudeRun)
 					this.#rememberSpareEffort(identityRoot, {
 						reasoningEffort: context.identity.reasoningEffort,
 						serviceTier,
@@ -2136,6 +2193,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			} finally {
 				if (runSubagentManager) observability.telemetry.update(runSubagentManager.telemetry);
 				runSubagentManager?.dispose();
+				await endClaudeUsage?.();
 				await pictureLane?.close();
 				await mouth.close();
 			}
@@ -2153,7 +2211,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 					if (geminiError) await this.#recordGeminiKeyError(binding, geminiError);
 				}
 			} else {
-				await this.#recordUsageSignal(binding, error);
+				await this.#recordUsageSignal(binding, error, limitResetsAt);
 			}
 			throw tagNativeRuntimeFailure(error, stage, cloudRuntimeErrorCategory(error, signal));
 		} finally {
@@ -3272,6 +3330,38 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 		return { providerSessionId: lastProviderSessionId, delivery: { messageCount: 0, finalMessageId: null } };
 	}
 
+	#claudeUsageRecorder(binding: CloudNativeToolBinding) {
+		let at = 0;
+		let owed: ClaudeLoginUsage | undefined;
+		let recording: Promise<unknown> = Promise.resolve();
+		const send = (usage: ClaudeLoginUsage): void => {
+			at = Date.now();
+			owed = undefined;
+			recording = recording.then(() =>
+				withAbortScopes(
+					[],
+					(usageSignal) =>
+						this.#paths.call(
+							"qorpera_record_claude_run_usage",
+							{ p_binding: binding, p_usage: usage },
+							usageSignal,
+						),
+					CLOUD_CLAUDE_USAGE_MS,
+				).catch(() => undefined),
+			);
+		};
+		return {
+			record: (usage: ClaudeLoginUsage): void => {
+				owed = usage;
+				if (Date.now() - at >= CLOUD_CLAUDE_USAGE_EVERY_MS) send(usage);
+			},
+			finish: async (): Promise<void> => {
+				if (owed) send(owed);
+				await recording;
+			},
+		};
+	}
+
 	async #claudeCodeWorker(
 		identityRoot: string,
 		signal: AbortSignal,
@@ -3406,24 +3496,16 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 					...(host.pictures ? { given: host.pictures(identityRoot) } : {}),
 					...(geminiWorkerLane ? { gemini: geminiWorkerLane } : {}),
 					...(chatGptPlanWorkerLane ? { chatGptPlan: chatGptPlanWorkerLane } : {}),
-					lane: () => this.#claudePictureLane(identityRoot, binding, identity, runSignal),
+					lane: async () =>
+						binding.nativeHarness === "codex-cli"
+							? await this.#claudePictureLane(identityRoot, binding, identity, runSignal)
+							: undefined,
 					foreignOwner: (path, ownerSignal) =>
 						cloudPictureForeignOwner(folder, path, identity.staffAgentId, ownerSignal),
 				});
 				pictureLane = chosen.lane;
 				const pictures = chosen.pictures;
-				const usageMark: { at: number; owed: ClaudeLoginUsage | null } = { at: 0, owed: null };
-				const recordUsage = (usage: ClaudeLoginUsage) =>
-					withAbortScopes(
-						[],
-						(usageSignal) =>
-							this.#paths.call(
-								"qorpera_record_claude_run_usage",
-								{ p_binding: binding, p_usage: usage },
-								usageSignal,
-							),
-						CLOUD_CLAUDE_USAGE_MS,
-					).catch(() => undefined);
+				const claudeUsage = this.#claudeUsageRecorder(binding);
 				let outcome: ClaudeWorkerOutcome;
 				let workerTelemetry: ClaudeWorkerTelemetry | undefined;
 				const workerStartedAt = performance.now();
@@ -3436,15 +3518,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 						onTelemetry: (telemetry) => {
 							workerTelemetry = telemetry;
 						},
-						logins: claudeWorkerLogins(host.logins, {
-							leaseId: binding.leaseId,
-							runId: binding.runId,
-							jobId: binding.jobId,
-							runnerId: binding.runnerId,
-							assignmentId: binding.assignmentId,
-							credentialCapsuleId: binding.credentialCapsuleId,
-							computeIdentityId: binding.computeIdentityId,
-						}),
+						logins: claudeWorkerLogins(host.logins, claudeLoginBinding(binding)),
 						launch: (box) =>
 							launchClaudeCodeBox({
 								...box,
@@ -3473,13 +3547,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 								},
 							}),
 						root: identityRoot,
-						usage: (usage) => {
-							usageMark.owed = usage;
-							if (Date.now() - usageMark.at < CLOUD_CLAUDE_USAGE_EVERY_MS) return;
-							usageMark.at = Date.now();
-							usageMark.owed = null;
-							void recordUsage(usage);
-						},
+						usage: claudeUsage.record,
 						step: (step) => {
 							if (!log) return;
 							try {
@@ -3515,7 +3583,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 						},
 						signal: runSignal,
 					});
-				if (usageMark.owed) await recordUsage(usageMark.owed);
+				await claudeUsage.finish();
 				input.observability.telemetry.update({
 					harness: "claude-code",
 					model: workerTelemetry?.model ?? outcome.model ?? null,
@@ -3742,19 +3810,27 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 		}
 	}
 
-	async #recordUsageSignal(binding: CloudNativeToolBinding, error: unknown): Promise<void> {
+	async #recordUsageSignal(binding: CloudNativeToolBinding, error: unknown, resetsAt?: string): Promise<void> {
 		const kind = nativeProviderUsageSignal(error);
-		if (kind) await this.#recordUsageSignalKind(binding, kind);
+		if (kind) await this.#recordUsageSignalKind(binding, kind, resetsAt);
 	}
 
-	async #recordUsageSignalKind(binding: CloudNativeToolBinding, kind: NativeProviderUsageSignal): Promise<void> {
+	async #recordUsageSignalKind(
+		binding: CloudNativeToolBinding,
+		kind: NativeProviderUsageSignal,
+		resetsAt?: string,
+	): Promise<void> {
 		try {
 			await withAbortScopes(
 				[],
 				(recordSignal) =>
 					this.#paths.call(
 						"qorpera_record_provider_usage_signal",
-						{ p_binding: binding, p_signal_kind: kind },
+						{
+							p_binding: binding,
+							p_signal_kind: kind,
+							...(kind === "usage_limit" && resetsAt ? { p_resets_at: resetsAt } : {}),
+						},
 						recordSignal,
 						10_000,
 					),

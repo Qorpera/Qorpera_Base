@@ -92,12 +92,22 @@ function window(id: ClaudeUsageWindowId, label: string, used: number | undefined
 	return [{ id, label, usedPercent: used, ...(resetAt ? { resetAt } : {}) }];
 }
 
+export function claudePlanLimitReached(value: unknown): boolean {
+	const info = fields(value);
+	return (
+		info?.status === "rejected" &&
+		info.isUsingOverage !== true &&
+		info.overageStatus !== "allowed" &&
+		info.overageStatus !== "allowed_warning"
+	);
+}
+
 export function claudeUsageFromRateLimitInfo(value: unknown, now = new Date()): ClaudeLoginUsage | undefined {
 	const info = fields(value);
 	const week = fields(fields(info?.unifiedWindows)?.seven_day);
 	const read = window("seven_day", "Weekly", percent(week?.utilization, 100), week?.resetsAt);
 	if (!read.length) return undefined;
-	const limitResetAt = info?.status === "rejected" ? instant(info.resetsAt) : undefined;
+	const limitResetAt = claudePlanLimitReached(info) ? instant(info?.resetsAt) : undefined;
 	const limitType =
 		typeof info?.rateLimitType === "string" && /^[a-z0-9_]{1,40}$/.test(info.rateLimitType)
 			? info.rateLimitType
