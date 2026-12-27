@@ -148,7 +148,7 @@ begin
 		'the scheduled agent is switched off with it');
 	select * into strict v_notice from public.qorpera_member_notifications
 	where profile_id = v_company and kind = 'routine_needs_model_account' and dedupe_key = 'routine:' || v_routine::text;
-	perform pg_temp.rprr_assert(v_notice.user_id = v_anna and (v_notice.subject ->> 'refused')::boolean
+	perform pg_temp.rprr_assert(v_notice.user_id = v_anna and (v_notice.subject ->> 'refused')::boolean and v_notice.subject ->> 'refusal' = 'chatgpt'
 		and v_notice.subject ->> 'title' <> '' and v_notice.subject ? 'staffAgentId', 'the member who pays is told');
 
 	perform set_config('request.jwt.claims', jsonb_build_object('role', 'authenticated', 'sub', v_anna)::text, true);
