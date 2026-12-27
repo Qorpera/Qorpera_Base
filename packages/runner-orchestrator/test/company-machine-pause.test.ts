@@ -25,7 +25,7 @@ import {
 	PausedMachineMemory,
 	setGuestClock,
 } from "../src/company-machine-pause.ts";
-import type { DesktopStreamRelease } from "../src/company-machine-stream-process.ts";
+import type { DesktopStreamRelease } from "../src/company-machine-stream.ts";
 import type { FolderControl, FolderReads } from "../src/folder-control.ts";
 import type {
 	LxdExecPipeRequest,

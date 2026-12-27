@@ -15,7 +15,7 @@ comment on column public.qorpera_company_machine_boots.unpaused is
 	'The placement ran in this boot before: the machine slept paused in its node''s memory and this wake let it go on, without a boot.';
 alter table public.qorpera_company_machine_placements add column boot_due boolean not null default false;
 comment on column public.qorpera_company_machine_placements.boot_due is
-	'An agent or a member stopped the machine since this placement last booted, asleep or awake: it is powered off, and its next start is a boot.';
+	'An agent or a member stopped the machine since this placement last booted, asleep or awake: its next start is a boot.';
 
 create function pg_temp.machine_pause_patch(p_function regprocedure, p_pairs text[]) returns void language plpgsql as $$
 declare v_definition text := pg_get_functiondef(p_function); v_index integer;
