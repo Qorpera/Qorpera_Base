@@ -11,8 +11,8 @@ export interface RpcCatalogEntry {
 export const RPC_CATALOG_META = {
 	migrationCount: 1014,
 	lastMigration: "20260930997000_claude_key_money.sql",
-	migrationsSha256: "0ea41c18043bc9527546eea79c6e52036926bd45cdbf7f3a8cc35c90ba21c3ae",
-	rpcCount: 3322,
+	migrationsSha256: "814314d7b63b9e3435efea139d4516375b9a7cc37135a89c5551320d012b43bb",
+	rpcCount: 3323,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -365,6 +365,7 @@ export const RPC_CATALOG = {
 	qorpera_claude_key_month_end: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_claude_key_month_spend: { overloads: [{ r: ["p_key"], o: [] }], roles: [] },
 	qorpera_claude_key_pass: { overloads: [{ r: [], o: [] }], roles: [] },
+	qorpera_claude_key_pause_until: { overloads: [{ r: ["p_run_id","p_login_id","p_replaced","p_timed"], o: [] }], roles: [] },
 	qorpera_claude_key_prices: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_claude_key_remaining: { overloads: [{ r: ["p_login_id"], o: [] }], roles: [] },
 	qorpera_claude_key_replaced_in: { overloads: [{ r: ["p_run_id","p_lease_id","p_login_id"], o: [] }], roles: [] },
