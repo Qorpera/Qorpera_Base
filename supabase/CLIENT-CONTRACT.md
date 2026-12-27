@@ -1231,7 +1231,7 @@ Off until a release declares `claudeKeys` beside `claudeEngine`. A key is a Clau
   uses the key from now on; false saves it without that. When a key is replaced, neither counts: the new one takes the
   limit and In use of the old one as they are when the save completes.
   Refusals: 23505 (the caller has a key here, also one that no longer works: ask, then send `p_replace`), 55000 (not open
-  here), 42501 (not an editor). The key itself goes from the browser to `serviceOrigin` only, never to an RPC. After any
+  here, or `p_replace` with no key to replace: start over as a new key), 42501 (not an editor). The key itself goes from the browser to `serviceOrigin` only, never to an RPC. After any
   failed save read the list again before saying anything: the save may have gone through.
 - `qorpera_use_claude_login(p_login_id, p_costs_money default false)` and `qorpera_sign_out_claude_login(p_login_id,
   p_next_login_id default null, p_costs_money default false, p_none default false)`. Moving new Claude work to a key from a
@@ -1244,8 +1244,11 @@ Off until a release declares `claudeKeys` beside `claudeEngine`. A key is a Clau
   left out for a plan and for anyone but the owner. No new states: a held key is `used_up`, a dead one `sign_in`.
 - `qorpera_get_member_default_models`: without a stored coding model a member with a key In use has `codingModel`
   `gpt-6.3-astra`, which is what coding runs on; Claude stays in `codingModels`.
-- An automation aimed at an Interface that a member accepts while a key would do its coding arrives with `enabled: false`
-  and `status: 'paused'`. Say why, and let them switch it on.
+- An automation aimed at an Interface that a member accepts, or takes when nobody owns it, while a key would do its
+  coding arrives with `enabled: false` and `status: 'paused'`. So does each one an agent makes in a conversation on a key.
+  Say why, and let the owner switch it on: `qorpera_toggle_automation` by the owner then puts one aimed at an Interface on
+  the key, so show the cost first. One for the whole company goes there with `qorpera_set_automation_login`. Anybody
+  else's switch, and aiming one at an Interface later, leaves it off the key.
 - Overlapping changes made on a key are not combined by themselves. The repair answers `failed` with `errorDetail` "These
   changes were made on a member's own Claude account. Combine them yourself to go on.", and their sessions get the line
   "These changes overlap and were made on a member's own Claude account, so nothing combines them by itself. Combine them

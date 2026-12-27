@@ -200,6 +200,8 @@ begin
 	v_live := public.qorpera_member_live_claude_key(v_user, v_authority.principal_id);
 	if v_live is not null and not p_replace then
 		raise exception 'You already have a Claude API key here. Replace it instead.' using errcode = '23505'; end if;
+	if v_live is null and p_replace then
+		raise exception 'There is no Claude API key here to replace. Add one with its monthly limit.' using errcode = '55000'; end if;
 	delete from public.qorpera_claude_key_tickets where owner_user_id = v_user and expires_at < clock_timestamp() - interval '1 day';
 	update public.qorpera_claude_key_tickets set status = 'expired'
 	where owner_user_id = v_user and status = 'pending' and expires_at <= clock_timestamp();
@@ -524,8 +526,8 @@ begin
 		if v_run is null then return v_user; end if;
 		select wake.* into v_wake from public.qorpera_wake_occurrences as wake where wake.run_id = v_run;
 		if not found then return v_user; end if;
-		if v_wake.source_kind in ('company-file', 'event', 'human-task', 'code-change', 'app-unhealthy', 'data-change')
-			or public.qorpera_listener_source(v_wake.source_kind) then return null; end if;
+		if v_wake.wake_kind = 'routine' or v_wake.source_kind in ('company-file', 'event', 'human-task', 'code-change',
+			'app-unhealthy', 'data-change') or public.qorpera_listener_source(v_wake.source_kind) then return null; end if;
 		v_session := public.qorpera_run_surface_session(v_run);
 		if v_session.id is not null then
 			return case when public.qorpera_surface_turn_asked_by(v_session) = v_user then v_user end; end if;
@@ -538,6 +540,7 @@ returns uuid language plpgsql stable security definer set search_path = '' as $$
 begin
 	return case when p_session.turn_member_initiated is false then p_session.steered_for_user_id
 		when p_session.turn_member_initiated then public.qorpera_surface_turn_requester(p_session)
+		when p_session.origin_ref ? 'automationId' and p_session.claude_binding_id is null then null
 		when not coalesce((p_session.origin_ref ->> 'inPerson')::boolean, true) then null
 		when p_session.parent_run_id is null then public.qorpera_surface_turn_requester(p_session)
 		else public.qorpera_run_asked_by(p_session.parent_run_id) end;
@@ -616,6 +619,10 @@ select pg_temp.cok_replace('public.qorpera_answer_surface_automation_offer(uuid,
 	$old$	v_claude uuid;
 $old$, $new$	v_claude uuid; v_off boolean := false;
 $new$);
+select pg_temp.cok_replace('public.qorpera_offer_surface_automation(uuid,uuid)'::regprocedure,
+	$old$	v_claude uuid;
+$old$, $new$	v_claude uuid; v_off boolean := false;
+$new$);
 select pg_temp.cok_replace(picker.target::regprocedure, picker.old, picker.new) from (values
 	('public.qorpera_company_state_routine_rules(uuid,uuid,jsonb,text,jsonb,boolean)', $old$qorpera_routine_claude_unpaid('save again')$old$,
 		$new$qorpera_routine_claude_unpaid('save again', v_version.sponsor_binding_id)$new$),
@@ -683,11 +690,6 @@ $new$),
 	('public.qorpera_reply_surface_session(uuid,text,boolean,uuid,text)', $old$			v_session.worker_id is not null
 		) ->> 'status'$old$, $new$			v_session.worker_id is not null, true
 		) ->> 'status'$new$),
-	('public.qorpera_surface_automation_payer_problem(uuid,uuid,text)', $old$			p_owner_user_id,
-			false
-		);$old$, $new$			p_owner_user_id,
-			false, p_may_spend_key => true
-		);$new$),
 	('public.qorpera_surface_member_can_pay(public.qorpera_surfaces,uuid)', 'limit 1), p_user_id, true);',
 		'limit 1), p_user_id, true, p_may_spend_key => true);'),
 	('public.qorpera_member_interface_payer(uuid,uuid)', $old$login.in_use and login.status = 'needs_sign_in')$old$,
@@ -720,6 +722,44 @@ $new$),
 	('public.qorpera_answer_surface_automation_offer(uuid,boolean)', $old$				status = case
 $old$, $new$				enabled = enabled and not v_off, next_run_at = case when not v_off then next_run_at end,
 				status = case when v_off then 'paused'
+$new$),
+	('public.qorpera_offer_surface_automation(uuid,uuid)', $old$		if v_row.target_surface_slug is not null then
+$old$, $new$		v_off := v_row.target_surface_slug is not null and public.qorpera_member_codes_on_claude(v_actor)
+			and public.qorpera_member_claude_key_in_use(v_actor) is not null;
+		if v_row.target_surface_slug is not null and not v_off then
+$new$),
+	('public.qorpera_offer_surface_automation(uuid,uuid)', 'claude_effort = null, status = case
+', $new$claude_effort = null,
+			enabled = enabled and not v_off, next_run_at = case when not v_off then next_run_at end, status = case
+				when v_off then 'paused'
+$new$),
+	('public.qorpera_toggle_automation(uuid,boolean)', $old$		update public.qorpera_surface_automations
+		set
+$old$, $new$		if v_auto.claude_binding_id is null and coalesce(p_enabled, false) and v_auto.target_surface_slug is not null
+			and v_user = v_auto.owner_user_id and public.qorpera_member_codes_on_claude(v_user)
+			and public.qorpera_member_claude_key_in_use(v_user) is not null then
+			v_auto.claude_binding_id := public.qorpera_member_interface_payer(v_auto.profile_id, v_user);
+		end if;
+		update public.qorpera_surface_automations
+		set
+$new$),
+	('public.qorpera_update_surface_automation(uuid,text,text,text,text,boolean)',
+		$old$v_target is not null and v_user = v_row.owner_user_id then$old$,
+		$new$v_target is not null and v_user = v_row.owner_user_id
+		and public.qorpera_member_claude_key_in_use(v_user) is null then$new$),
+	('public.qorpera_native_surface_manage_automation(uuid,text,uuid,text,text,text,text,boolean,uuid)',
+		$old$	v_result := public.qorpera_service_manage_surface_automation($old$,
+		$new$	if p_enabled and not v_row.enabled and public.qorpera_binding_claude_key(v_row.claude_binding_id) is not null then
+		raise exception 'This automation runs on its owner''s own API key. Ask them to switch it on.' using errcode = '55000'; end if;
+	v_result := public.qorpera_service_manage_surface_automation($new$),
+	('public.qorpera_native_surface_manage_automation(uuid,text,uuid,text,text,text,text,boolean,uuid)', $old$	return v_result;
+$old$, $new$	if p_action = 'create' and public.qorpera_binding_claude_key((v_payer ->> 'binding')::uuid) is not null then
+		update public.qorpera_surface_automations set claude_binding_id = null, claude_model = null, claude_effort = null,
+			enabled = false, status = 'paused', next_run_at = null
+		where id = (v_result ->> 'id')::uuid and profile_id = p_profile_id;
+		v_result := v_result || '{"enabled":false,"status":"paused"}';
+	end if;
+	return v_result;
 $new$),
 	('public.qorpera_surface_repair_payer(uuid,uuid[],uuid,boolean)', $old$			return v_newest;
 $old$, $new$			if public.qorpera_binding_claude_key(v_newest) is not null then

@@ -2780,16 +2780,20 @@ work on a key stops as it does when Claude is switched off.
    on a key: saving it for use, "Use this", or signing out of a plan to it. A plan
    that ends, a refusal or a sign-out never does; a member may have no login In
    use. Work whose login has ended goes on only with a login of the same kind.
-   Otherwise it stops and its owner is told and chooses. An automation someone
-   hands over never lands on the new owner's key; one aimed at an Interface, whose
-   coding would run on that key, arrives switched off.
+   Otherwise it stops and its owner is told and chooses. An automation is on a key
+   only when its owner put it there: they made it themselves, switched it on, or
+   chose the login. Whatever else an automation or a routine starts on another
+   login never uses a key. One aimed at an Interface that a member accepts or
+   takes over, and any one an agent makes in a conversation on a key, arrives
+   switched off when a key would do its work. A colleague's switch or change puts
+   nothing on the owner's key.
 4. **What may pick a key.** A conversation on Claude. A new routine or automation
    when Claude is the owner's model for conversations, never because nothing else
    can pay. Helpers, coding and Interface work in a conversation another login
    pays for only when the owner chose a Claude model for coding; an agent's own
    wish for Claude Code is refused in words that name the setting. Interface work
    uses a key only for a turn its owner asked for, in person, through their
-   automation or through a run of theirs. It never uses the key of the member a
+   automation on that key or in a conversation of theirs. It never uses the key of the member a
    session or run merely falls to, nor does what that run starts. Overlapping
    changes made on a key are combined only when someone presses; a look at them,
    by anyone, starts nothing. Nothing that follows a file, an event, a human task,

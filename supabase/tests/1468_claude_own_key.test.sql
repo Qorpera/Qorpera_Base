@@ -214,6 +214,9 @@ begin
 	perform pg_temp.base_assert((pg_temp.key_login(v_key)).in_use and public.qorpera_claude_key_remaining(v_key) is null
 		and pg_temp.key_card(v_kim, v_key) -> 'monthlyCapCents' = 'null'::jsonb, '4: a key in use stays in use when it is replaced, with the limit as it is then');
 	perform pg_temp.cis_member(v_kim, format('select public.qorpera_sign_out_claude_login(%L)', v_key));
+	v_text := pg_temp.cis_error(format('select pg_temp.key_begin(%L, null, false, true)', v_kim));
+	perform pg_temp.base_assert(v_text like '55000 There is no Claude API key here to replace.%', 'L1: nothing to replace is no way to a key '
+		|| 'without a limit: ' || v_text);
 	v_next := pg_temp.key_save(v_kim, 5000, true);
 	perform pg_temp.base_assert((pg_temp.key_row(v_next)).month_spend_microusd = 7000000 and (pg_temp.key_login(v_key)).replaced_by is null,
 		'4: removing and adding a key does not start the month again');
@@ -699,6 +702,20 @@ create function pg_temp.key_look(p_user uuid, p_changes uuid[], p_press boolean)
 	select pg_temp.cis_member(p_user, format('select public.qorpera_ensure_surface_reconciliation(%L, %L::uuid[], array[''src/a.ts''], %L)',
 		pg_temp.cis('shop'), p_changes, p_press))
 $$;
+create function pg_temp.key_due(p_auto uuid) returns uuid language plpgsql as $$
+declare v_session uuid; v jsonb; v_login uuid;
+begin
+	update public.qorpera_surface_automations set next_run_at = clock_timestamp() - interval '1 minute' where id = p_auto;
+	perform pg_temp.cis_service('select public.qorpera_surface_claim_due_automations(16)');
+	select id into v_session from public.qorpera_surface_sessions where origin_ref ->> 'automationId' = p_auto::text
+	order by created_at desc limit 1;
+	perform pg_temp.base_assert(v_session is not null, 'its session is made: ' || to_jsonb(pg_temp.cis_automation(p_auto))::text);
+	v := pg_temp.cis_enqueue(v_session);
+	perform pg_temp.base_assert(v ->> 'status' = 'enqueued', 'and queued: ' || v::text);
+	v_login := (pg_temp.c4_worker((v ->> 'workerId')::uuid)).claude_login_id;
+	update public.qorpera_surface_sessions set state = 'discarded' where id = v_session;
+	return v_login;
+end $$;
 do $$
 declare v_owner constant uuid := pg_temp.clp_owner(); v_dana constant uuid := pg_temp.cis_dana(); v_key uuid; v jsonb; v_changes uuid[];
 	v_plan uuid[]; v_auto uuid; v_plain uuid; v_row public.qorpera_surface_automations; v_note text;
@@ -746,8 +763,9 @@ begin
 	v_plain := pg_temp.key_automation(v_dana, 'Wide');
 	foreach v_auto in array array[v_auto, v_plain] loop
 		perform pg_temp.cis_member(v_dana, format('select public.qorpera_offer_surface_automation(%L, %L)', v_auto, v_owner));
-		perform pg_temp.cis_member(v_owner, format('select public.qorpera_answer_surface_automation_offer(%L, true)',
+		v := pg_temp.cis_member(v_owner, format('select public.qorpera_answer_surface_automation_offer(%L, true)',
 			(select id from public.qorpera_surface_automation_offers where automation_id = v_auto and status = 'open')));
+		perform pg_temp.base_assert((v #>> '{automation,enabled}')::boolean = (v_auto = v_plain), 'K5: the answer says so: ' || v::text);
 		v_row := pg_temp.cis_automation(v_auto);
 		perform pg_temp.base_assert(v_row.owner_user_id = v_owner and v_row.claude_binding_id is null and v_row.enabled = (v_auto = v_plain)
 			and (v_row.next_run_at is null) = (v_auto <> v_plain) and (v_row.status = 'paused') = (v_auto <> v_plain),
@@ -757,8 +775,86 @@ begin
 	perform pg_temp.cis_service('select public.qorpera_surface_claim_due_automations(16)');
 	perform pg_temp.base_assert(not exists (select 1 from public.qorpera_surface_sessions where origin_ref ->> 'automationId' = v_auto::text),
 		'K5: so no run of it starts');
-	perform pg_temp.cis_member(v_owner, format('select public.qorpera_toggle_automation(%L, true)', v_auto));
-	perform pg_temp.base_assert((pg_temp.cis_automation(v_auto)).enabled and (pg_temp.cis_automation(v_auto)).next_run_at is not null,
-		'K5: until they switch it on');
+	perform pg_temp.cis_member(v_dana, format('select public.qorpera_toggle_automation(%L, true)', v_auto));
+	v_row := pg_temp.cis_automation(v_auto);
+	perform pg_temp.base_assert(v_row.enabled and v_row.claude_binding_id is null and pg_temp.key_due(v_auto) is null,
+		'L6: a colleague''s switch puts it on nobody''s key: ' || to_jsonb(v_row)::text);
+	perform pg_temp.cis_member(v_dana, format('select public.qorpera_update_surface_automation(%L, p_prompt => ''Something else'')', v_auto));
+	perform pg_temp.base_assert(pg_temp.key_due(v_auto) is null, 'L6: nor what they write in it');
+	perform pg_temp.cis_member(v_owner, format('select public.qorpera_toggle_automation(%L, false)', v_auto));
+	v := pg_temp.cis_member(v_owner, format('select public.qorpera_toggle_automation(%L, true)', v_auto));
+	perform pg_temp.base_assert((v ->> 'enabled')::boolean and v -> 'claude' @> '{"own":true,"state":"ok","kind":"api_key","keyHint":"…abcd"}',
+		'L6: the owner''s switch answers with what pays: ' || v::text);
+	v_row := pg_temp.cis_automation(v_auto);
+	perform pg_temp.base_assert(v_row.enabled and v_row.next_run_at is not null and public.qorpera_binding_claude_key(v_row.claude_binding_id) = v_key,
+		'L6: the owner''s own does: ' || to_jsonb(v_row)::text);
+	v_note := pg_temp.cis_member_error(v_dana, format('select public.qorpera_toggle_automation(%L, true)', v_auto))
+		|| pg_temp.cis_member_error(v_dana, format('select public.qorpera_update_surface_automation(%L, p_prompt => ''Mine'')', v_auto));
+	perform pg_temp.base_assert(v_note like '55000 This automation runs on%55000 This automation runs on%', 'L6: from then on only they change it: ' || v_note);
+	perform pg_temp.base_assert(pg_temp.key_due(v_auto) = v_key, 'L6: and it runs on the key');
+
+	v_auto := pg_temp.key_automation(v_owner, 'Aim later');
+	perform pg_temp.base_assert((pg_temp.cis_automation(v_auto)).claude_binding_id is null, 'L5: one for the company, on ChatGPT');
+	perform pg_temp.cis_member(v_owner, format('select public.qorpera_update_surface_automation(%L, p_target_surface_slug => ''shop'')', v_auto));
+	perform pg_temp.base_assert((pg_temp.cis_automation(v_auto)).target_surface_slug = 'shop' and (pg_temp.cis_automation(v_auto)).claude_binding_id is null,
+		'L5: aiming it at an Interface puts it on no key');
+	v_auto := (pg_temp.cis_member(v_owner, format('select public.qorpera_create_surface_automation(%L, ''Own'', ''Check it'',
+		p_target_surface_slug => ''shop'')', pg_temp.clp_company())) ->> 'id')::uuid;
+	perform pg_temp.base_assert(public.qorpera_binding_claude_key((pg_temp.cis_automation(v_auto)).claude_binding_id) = v_key,
+		'L5: one they make themselves, aimed at an Interface, is on it');
+
+	v_auto := (pg_temp.cis_member(v_dana, format('select public.qorpera_create_surface_automation(%L, ''Orphan'', ''Check it'',
+		p_target_surface_slug => ''shop'')', pg_temp.clp_company())) ->> 'id')::uuid;
+	update public.qorpera_profile_members set role = 'viewer' where user_id = v_dana and profile_id = pg_temp.clp_company();
+	v_row := pg_temp.cis_automation(v_auto);
+	perform pg_temp.base_assert(v_row.owner_user_id is null and v_row.enabled, 'L7: nobody owns it');
+	v := pg_temp.cis_member(v_owner, format('select public.qorpera_offer_surface_automation(%L, %L)', v_auto, v_owner));
+	perform pg_temp.base_assert((v ->> 'moved')::boolean and v #> '{automation,enabled}' = 'false'::jsonb, 'L7: the answer says it is off: ' || v::text);
+	v_row := pg_temp.cis_automation(v_auto);
+	perform pg_temp.base_assert(v_row.owner_user_id = v_owner and v_row.claude_binding_id is null and not v_row.enabled and v_row.status = 'paused'
+		and v_row.next_run_at is null, 'L7: who takes it gets it switched off: ' || to_jsonb(v_row)::text);
+end $$;
+
+do $$
+declare v_owner constant uuid := pg_temp.clp_owner(); v_key uuid; v_mate jsonb; v_talk jsonb; v jsonb; v_auto uuid; v_row public.qorpera_surface_automations;
+	v_run jsonb; v_text text;
+begin
+	select id into strict v_key from public.qorpera_claude_logins where owner_user_id = v_owner and kind = 'api_key';
+	v_mate := pg_temp.crt_post_company(pg_temp.cwf_member(), pg_temp.clp_bob(), 'A teammate asks');
+	v := pg_temp.cis_host(v_mate, 'qorpera_native_surface_manage_automation', '{"p_action":"create","p_title":"Hourly","p_prompt":"Check the shop",
+		"p_schedule_summary":"Every hour","p_target_surface_slug":"shop"}');
+	v_auto := (v ->> 'id')::uuid;
+	v_row := pg_temp.cis_automation(v_auto);
+	perform pg_temp.base_assert(v_row.owner_user_id = v_owner and v_row.enabled and v_row.claude_binding_id is null,
+		'L5: what a teammate''s agent schedules falls to the owner: ' || to_jsonb(v_row)::text);
+	perform pg_temp.base_assert(pg_temp.key_due(v_auto) is null, 'L5: and never runs on their key');
+	v := pg_temp.cis_host(v_mate, 'qorpera_native_surface_manage_automation', '{"p_action":"create","p_title":"Company-wide","p_prompt":"Look around",
+		"p_schedule_summary":"Every hour"}');
+	v_auto := (v ->> 'id')::uuid;
+	v := pg_temp.cis_service(format('select public.qorpera_surface_trigger_automation(%L)', v_auto));
+	perform pg_temp.base_assert(v ->> 'status' = 'started', 'L5: one for the company starts: ' || v::text);
+	v_run := pg_temp.cwf_go((select wake from public.qorpera_wake_occurrences as wake where wake.id = (v ->> 'wakeId')::uuid));
+	perform pg_temp.base_assert((pg_temp.cwf_run(v_run)).requested_by_user_id = v_owner and public.qorpera_run_asked_by((v_run ->> 'runId')::uuid) is null
+		and public.qorpera_coding_claude_key_problem(pg_temp.clp_company(), v_owner, (v_run ->> 'runId')::uuid) is not null,
+		'L5: its run is nobody''s own ask, so its coding is not the key''s');
+	v := pg_temp.key_agent_session(v_run, 'From the schedule');
+	perform pg_temp.base_assert(v ->> 'status' = 'enqueued' and v ->> 'login' is null, 'L5: nor a session it starts: ' || v::text);
+
+	perform pg_temp.crt_conversation(v_owner, 'claude-opus-5-5');
+	perform pg_temp.clp_pick(pg_temp.cwf_carol(), 'claude-opus-5-5');
+	v_talk := pg_temp.cis_post(v_owner, pg_temp.cwf_carol(), 'On my key');
+	perform pg_temp.base_assert(public.qorpera_binding_claude_key((pg_temp.cwf_run(v_talk)).sponsor_binding_id) = v_key, 'L5: a conversation on the key');
+	v := pg_temp.cis_host(v_talk, 'qorpera_native_surface_manage_automation', '{"p_action":"create","p_title":"By my agent","p_prompt":"Check the shop",
+		"p_schedule_summary":"Every hour","p_target_surface_slug":"shop"}');
+	v_row := pg_temp.cis_automation((v ->> 'id')::uuid);
+	perform pg_temp.base_assert(v_row.owner_user_id = v_owner and v_row.claude_binding_id is null and not v_row.enabled and v_row.next_run_at is null
+		and v @> '{"enabled":false,"status":"paused"}', 'L5: an agent there schedules nothing on it: the owner switches it on: ' || v::text);
+	perform pg_temp.cis_member(v_owner, format('select public.qorpera_toggle_automation(%L, true)', v_row.id));
+	perform pg_temp.base_assert(public.qorpera_binding_claude_key((pg_temp.cis_automation(v_row.id)).claude_binding_id) = v_key, 'L5: which puts it there');
+	perform pg_temp.cis_member(v_owner, format('select public.qorpera_toggle_automation(%L, false)', v_row.id));
+	v_text := pg_temp.cis_host_error(v_talk, 'qorpera_native_surface_manage_automation', jsonb_build_object('p_action', 'update',
+		'p_automation_id', v_row.id, 'p_enabled', true));
+	perform pg_temp.base_assert(v_text like '55000 This automation runs on its owner''s own API key.%' and not (pg_temp.cis_automation(v_row.id)).enabled,
+		'L5: nor does an agent switch it on again: ' || v_text);
 end $$;
 rollback;
