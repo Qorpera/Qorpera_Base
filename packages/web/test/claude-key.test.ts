@@ -642,16 +642,16 @@ describe("the key's card", () => {
 		expect(view.el.textContent).not.toMatch(/Sign in again|sign-in/);
 	});
 
-	it("replaces a working key and keeps its limit and its place", async () => {
+	it("replaces a working key with nothing but the new key in the form", async () => {
 		const f = await open([key({ inUse: true })]);
 		press(card(id(74)), "Replace key");
 		await settle();
-		expect(form().querySelector('input[type="number"]')).toBeNull();
+		expect([...form().querySelectorAll("input")].map((item) => item.type)).toEqual(["password"]);
 		await submit();
 		expect(f.vault.save.mock.calls[0]![0]).toEqual({
 			apiKey: KEY,
-			monthlyCapCents: 5000,
-			use: true,
+			monthlyCapCents: null,
+			use: false,
 			replace: true,
 		});
 		expect(f.defaults.set).not.toHaveBeenCalled();

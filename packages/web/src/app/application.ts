@@ -33,7 +33,7 @@ import { type CodeReleases, codeReleaseCalls } from "../cloud/releases.ts";
 import { canPayForRoutine, createWebRoutines, latestVersions } from "../cloud/routines.ts";
 import { createWebSessionAttachments } from "../cloud/session-attachments.ts";
 import { createWebSessionInputWriter } from "../cloud/session-input.ts";
-import { createWebSessionModel } from "../cloud/session-model.ts";
+import { createWebSessionModel, modelProvider } from "../cloud/session-model.ts";
 import { createWebSessionRunControl } from "../cloud/session-run-control.ts";
 import { type CompanySiteHostingState, createWebSiteHosting } from "../cloud/site-hosting.ts";
 import { type CompanySite, createWebSites } from "../cloud/sites.ts";
@@ -1704,6 +1704,20 @@ export function mountApplication(
 									).connections,
 							}),
 						),
+					codesOnKey: async (signal) => {
+						const current = () => {
+							signal.throwIfAborted();
+							if (disposed || company !== controller || auth.userId !== userId)
+								throw new Error(t("Company access changed."));
+						};
+						const { profileId } = controller.profile;
+						const native = createWebNativeSubscription(cloud, profileId, userId, signal, current);
+						const { logins } = await native.listClaudeLogins!(signal);
+						if (!logins.some((login) => login.inUse && login.kind === "api_key")) return false;
+						const model = (await createWebDefaultModels(cloud, profileId, userId, signal, current).read(signal))
+							.storedCodingModel;
+						return model !== null && modelProvider(model) === "anthropic";
+					},
 					automationLogins: async (signal) => {
 						const current = () => {
 							if (

@@ -1,6 +1,7 @@
 import type { composeStudioPreview } from "@qorpera/cloud-client/surface-studio-patches";
 import type { StudioPatchChange, StudioPatchOp } from "@qorpera/contracts";
 import { t } from "../../ui/preferences.ts";
+import { repairReason } from "../surface-claude.ts";
 import {
 	isOpenChange,
 	normalizeStudioPatchOps,
@@ -17,6 +18,7 @@ export interface StudioReconciliationStatus {
 	readonly reconcilingPreview: boolean;
 	readonly reconciliationFailed: boolean;
 	readonly retryTarget: PendingRetryTarget | null;
+	readonly reason?: string | undefined;
 }
 
 const normalizedOpsCache = new WeakMap<readonly StudioPatchOp[], Map<string, readonly StudioPatchOp[]>>();
@@ -129,6 +131,7 @@ export function resolveStudioReconciliation(
 				reconcilingPreview: false,
 				reconciliationFailed: true,
 				retryTarget: { changeIds: conflictIds, paths: conflictPaths },
+				reason: repairReason(existingRec?.errorDetail),
 			};
 		}
 		if (!existingRec && store.canEnsureReconciliation(surfaceId)) {
@@ -150,6 +153,7 @@ export function resolveStudioReconciliation(
 				reconcilingPreview: false,
 				reconciliationFailed: true,
 				retryTarget: { changeIds: lineageTarget.changeIds, paths: lineageTarget.conflictPaths },
+				reason: repairReason(existingRec?.errorDetail),
 			};
 		}
 		if (!existingRec && reqState === undefined) {

@@ -909,7 +909,7 @@ export class ConnectionsView {
 		this.#keyForm?.dispose();
 		this.#keyForm = undefined;
 	}
-	#openKeyForm(replacing?: WebClaudeLogin): void {
+	#openKeyForm(replacing = false): void {
 		const key = this.#key;
 		if (!key || this.#lifetime.signal.aborted) return;
 		this.#closeKeyForm();
@@ -917,9 +917,7 @@ export class ConnectionsView {
 		this.#outcome = undefined;
 		const inUse = this.#claude?.logins.find((login) => login.inUse && login.kind === undefined);
 		const form = new ClaudeKeyForm({
-			...(replacing
-				? { replacing: { monthlyCapCents: replacing.monthlyCapCents ?? null, inUse: replacing.inUse === true } }
-				: {}),
+			replacing,
 			...(inUse ? { insteadOf: inUse.providerAccountEmail ?? t("Your Claude login") } : {}),
 			defaults: key.defaults,
 			signal: this.#lifetime.signal,
@@ -1449,7 +1447,7 @@ export class ConnectionsView {
 						)
 					: null,
 				this.#key && this.#claude?.keyOpen
-					? act(t("Replace key"), "claude-replace", () => this.#openKeyForm(login))
+					? act(t("Replace key"), "claude-replace", () => this.#openKeyForm(true))
 					: null,
 				act(
 					t("Remove key"),

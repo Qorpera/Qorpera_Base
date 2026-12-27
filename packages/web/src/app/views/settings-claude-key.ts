@@ -95,7 +95,7 @@ export async function useClaudeByDefault(models: WebDefaultModels, signal: Abort
 }
 
 export interface ClaudeKeyFormOptions {
-	readonly replacing?: { readonly monthlyCapCents: number | null; readonly inUse: boolean };
+	readonly replacing?: boolean;
 	readonly insteadOf?: string;
 	readonly defaults?: WebDefaultModels;
 	readonly signal: AbortSignal;
@@ -214,7 +214,7 @@ export class ClaudeKeyForm {
 		if (this.#busy || this.#options.signal.aborted) return;
 		const { replacing } = this.#options;
 		const apiKey = this.#key.value.trim();
-		const monthlyCapCents = replacing ? replacing.monthlyCapCents : this.#limit.value;
+		const monthlyCapCents = replacing ? null : this.#limit.value;
 		if (!apiKey) {
 			this.#status.textContent = t("Paste your key first.");
 			this.#key.focus();
@@ -229,8 +229,8 @@ export class ClaudeKeyForm {
 		const problem = await this.#options.save({
 			apiKey,
 			monthlyCapCents,
-			use: replacing ? replacing.inUse : this.#use.checked,
-			replace: replacing !== undefined,
+			use: !replacing && this.#use.checked,
+			replace: replacing === true,
 		});
 		if (this.#options.signal.aborted || problem === undefined) return;
 		this.#hold(false);

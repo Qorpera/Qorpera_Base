@@ -1397,7 +1397,7 @@ export class SurfaceStudioView {
 			params;
 		const { specs, docs, htmlPages, svgs, legacyModel } = parsed;
 
-		const { reconcilingPreview, reconciliationFailed, retryTarget } = resolveStudioReconciliation(
+		const { reconcilingPreview, reconciliationFailed, retryTarget, reason } = resolveStudioReconciliation(
 			this.#options.store,
 			surface.id,
 			composition,
@@ -1436,7 +1436,7 @@ export class SurfaceStudioView {
 				h(
 					"div",
 					{ class: "studio-reconcile-retry", role: "status" },
-					h("span", null, t("Couldn't update preview")),
+					h("span", null, reason ?? t("Couldn't update preview")),
 					h(
 						"button",
 						{

@@ -14,6 +14,7 @@ import {
 	claudeCannotStart,
 	claudeLine,
 	closedByClaude,
+	repairReason,
 	routineClaudeNote,
 } from "../src/app/surface-claude.ts";
 import type { AutomationLogin, SurfacesStore } from "../src/app/surfaces-store.ts";
@@ -436,6 +437,17 @@ describe("the lines the cloud writes into a session on Claude", () => {
 				"Claude did not accept the login that pays for this session. The work tries again by itself in a few minutes.",
 			),
 		).toContain("prøver selv igen");
+		expect(
+			await shown(
+				"These changes overlap and were made on a member's own Claude account, so nothing combines them by itself. Combine them yourself to go on.",
+			),
+		).toBe(
+			"Ændringerne overlapper og er lavet på et medlems egen Claude-konto, så de bliver ikke lagt sammen af sig selv. Læg dem selv sammen for at gå videre.",
+		);
+		expect(
+			repairReason("These changes were made on a member's own Claude account. Combine them yourself to go on."),
+		).toBe("Ændringerne er lavet på et medlems egen Claude-konto. Læg dem selv sammen for at gå videre.");
+		expect(repairReason("Some machine text")).toBeUndefined();
 		expect(await shown("Another line")).toBe("Another line");
 	});
 
@@ -698,6 +710,26 @@ describe("a scheduled agent on a Claude login", () => {
 			await settle();
 			expect(set).toHaveBeenCalledWith(free.id, false);
 			expect(choice(f.el).textContent).toBe("Runs on your ChatGPT login.");
+		});
+
+		it("asks whether coding runs on the key only when an automation it owns is off", async () => {
+			const off = { ...base, status: "paused" } as SurfaceAutomationSummary;
+			for (const [automation, asked] of [
+				[off, 1],
+				[{ ...off, ownerUserId: id(2) }, 0],
+				[{ ...off, enabled: true, status: "idle" }, 0],
+			] as const) {
+				const codesOnKey = vi.fn(async () => true);
+				const store = storeWith(fakeClient({ listAutomations: vi.fn(async () => [automation]) }), {
+					codesOnKey,
+					userId: id(1),
+				});
+				cleanups.push(() => store.dispose());
+				await store.load();
+				await settle();
+				expect(codesOnKey).toHaveBeenCalledTimes(asked);
+				expect(store.state.codesOnKey).toBe(asked === 1);
+			}
 		});
 
 		it("names the API key and its cost, and never moves a plan's automation to it by itself", async () => {

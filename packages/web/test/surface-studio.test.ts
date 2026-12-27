@@ -473,7 +473,24 @@ describe("SurfaceStudioView", () => {
 		view.update();
 		const retryBar = view.el.querySelector(".studio-reconcile-retry")!;
 		expect(retryBar.textContent).toContain("Couldn't update preview");
-		retryBar.querySelector<HTMLButtonElement>('[data-act="studio-retry-preview"]')!.click();
+		const REASON = "These changes were made on a member's own Claude account. Combine them yourself to go on.";
+		const failed = store.state.workspaces[BRAND_ID]!;
+		const withDetail = (errorDetail: string) =>
+			store.store.set({
+				workspaces: {
+					...store.state.workspaces,
+					[BRAND_ID]: {
+						...failed,
+						reconciliations: failed.reconciliations!.map((item) => ({ ...item, errorDetail })),
+					},
+				},
+			});
+		withDetail(REASON);
+		view.update();
+		expect(view.el.querySelector(".studio-reconcile-retry span")!.textContent).toBe(REASON);
+		withDetail("Couldn't update preview");
+		view.update();
+		view.el.querySelector<HTMLButtonElement>('[data-act="studio-retry-preview"]')!.click();
 		await new Promise((resolve) => setTimeout(resolve, 0));
 		expect(ensureSurfaceReconciliation).toHaveBeenLastCalledWith(
 			BRAND_ID,

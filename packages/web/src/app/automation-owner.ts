@@ -2,7 +2,7 @@ import { surfaceClaude } from "@qorpera/cloud-client/surfaces";
 import type { SurfaceAutomationSummary } from "@qorpera/contracts";
 import type { HostedProfileMember, HostedProfileRole } from "../cloud/types.ts";
 import { t } from "../ui/preferences.ts";
-import { automationClaudeNote } from "./surface-claude.ts";
+import { automationClaudeNote, automationOffForKey } from "./surface-claude.ts";
 
 export interface AutomationPerson {
 	readonly userId: string;
@@ -41,6 +41,7 @@ export function automationOwnerView(
 	viewer: string,
 	role: HostedProfileRole | undefined,
 	members: readonly HostedProfileMember[],
+	codesOnKey = false,
 ): AutomationOwnerView {
 	if (!automation.ownable || members.length === 0)
 		return { face: undefined, offeredToYou: undefined, note: undefined, mayTake: false };
@@ -62,7 +63,9 @@ export function automationOwnerView(
 					? automationClaudeNote(automation)
 					: automation.status === "needs_attention"
 						? t("Paused: no model account pays for it")
-						: undefined;
+						: codesOnKey && automationOffForKey(automation, viewer)
+							? t("Switched off. It runs on your API key if you turn it on")
+							: undefined;
 	return {
 		face: owner ?? "nobody",
 		offeredToYou: undefined,

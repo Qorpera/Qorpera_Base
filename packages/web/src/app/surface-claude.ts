@@ -19,6 +19,12 @@ const SESSION_LINES = new Map<string, string>([
 		),
 	],
 	[
+		"These changes overlap and were made on a member's own Claude account, so nothing combines them by itself. Combine them yourself to go on.",
+		phrase(
+			"These changes overlap and were made on a member's own Claude account, so nothing combines them by itself. Combine them yourself to go on.",
+		),
+	],
+	[
 		"The Claude plan that pays for this session reached its limit. The work goes on by itself when the limit resets.",
 		phrase(
 			"The Claude account that pays for this session reached its limit. The work goes on by itself when there is room again.",
@@ -43,6 +49,18 @@ const SESSION_LINES = new Map<string, string>([
 		),
 	],
 ]);
+
+const REPAIR_LINES = new Map<string, string>(
+	[
+		phrase("These changes were made on a member's own Claude account. Combine them yourself to go on."),
+		phrase("These changes are paid for by different accounts. Combine them yourself to go on."),
+	].map((line) => [line, line]),
+);
+
+export function repairReason(detail: string | null | undefined): string | undefined {
+	const shown = REPAIR_LINES.get(detail?.trim() ?? "");
+	return shown && t(shown);
+}
 
 const AGENT_NOT_TOLD_START =
 	"The agent was not told about this, because the Claude login that pays for this session cannot pay right now: ";
@@ -184,6 +202,18 @@ function nextRunWaits(claude: SurfaceClaude): string | undefined {
 		default:
 			return undefined;
 	}
+}
+
+export function automationOffForKey(automation: SurfaceAutomationSummary, viewer: string | undefined): boolean {
+	return (
+		automation.ownable &&
+		viewer !== undefined &&
+		automation.ownerUserId === viewer &&
+		automation.targetSurfaceSlug !== null &&
+		!automation.enabled &&
+		automation.status === "paused" &&
+		surfaceClaude(automation) === undefined
+	);
 }
 
 export function automationClaudeNote(automation: SurfaceAutomationSummary): string | undefined {

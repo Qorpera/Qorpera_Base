@@ -4577,6 +4577,67 @@ describe("scheduled agent and working hub right-click menus", () => {
 		};
 	}
 
+	it("says why an accepted agent is off when it would run on the owner's API key, and asks before it is turned on", async () => {
+		const ctx = await setupRail();
+		try {
+			const row = () => ctx.container.querySelector<HTMLElement>(`[data-scheduled-agent="${PULSE_ID}"]`)!;
+			const show = async (more: object, codesOnKey = true) => {
+				ctx.store.store.set((state) => ({
+					codesOnKey,
+					automations: state.automations.map((item) =>
+						item.id === PULSE_ID
+							? {
+									...item,
+									enabled: false,
+									status: "paused" as const,
+									targetSurfaceSlug: "website",
+									ownerUserId: userA.id,
+									...more,
+								}
+							: item,
+					),
+				}));
+				await flush();
+			};
+			const WHY = "Switched off. It runs on your API key if you turn it on";
+			await show({});
+			expect(row().textContent).toContain(WHY);
+			const toggle = vi.spyOn(ctx.store, "toggleAutomation").mockResolvedValue(true);
+			const dialog = () => document.querySelector<HTMLElement>('[role="alertdialog"]');
+			const press = (label: string) =>
+				[...dialog()!.querySelectorAll("button")].find((item) => item.textContent === label)!.click();
+			row().querySelector<HTMLButtonElement>(".surface-switch")!.click();
+			await flush();
+			expect(dialog()!.textContent).toContain("Anthropic bills you for what Claude uses.");
+			press("Cancel");
+			await flush();
+			expect(toggle).not.toHaveBeenCalled();
+			row().querySelector<HTMLButtonElement>(".surface-switch")!.click();
+			await flush();
+			press("Turn on");
+			await flush();
+			expect(toggle).toHaveBeenCalledWith(PULSE_ID, true);
+
+			for (const [more, codesOnKey] of [
+				[{}, false],
+				[{ targetSurfaceSlug: null }, true],
+				[{ ownerUserId: id(98) }, true],
+				[{ enabled: true, status: "idle" as const }, true],
+			] as const) {
+				await show(more, codesOnKey);
+				expect(row().textContent).not.toContain(WHY);
+			}
+			toggle.mockClear();
+			await show({}, false);
+			row().querySelector<HTMLButtonElement>(".surface-switch")!.click();
+			await flush();
+			expect(dialog()).toBeNull();
+			expect(toggle).toHaveBeenCalledTimes(1);
+		} finally {
+			ctx.dispose();
+		}
+	});
+
 	it("lets a teammate turn off a scheduled agent on someone else's Claude login, but not on again", async () => {
 		const ctx = await setupRail();
 		try {

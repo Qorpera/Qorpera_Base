@@ -1408,4 +1408,13 @@ export const SURFACES: Record<string, string> = {
 	"This ran on the Claude account of someone who has left. Make a new one to go on.":
 		"Den kørte på en Claude-konto fra en, der ikke er her længere. Lav en ny for at gå videre.",
 	"Run on my Claude API key": "Kør på min Claude API-nøgle",
+	"These changes overlap and were made on a member's own Claude account, so nothing combines them by itself. Combine them yourself to go on.":
+		"Ændringerne overlapper og er lavet på et medlems egen Claude-konto, så de bliver ikke lagt sammen af sig selv. Læg dem selv sammen for at gå videre.",
+	"These changes were made on a member's own Claude account. Combine them yourself to go on.":
+		"Ændringerne er lavet på et medlems egen Claude-konto. Læg dem selv sammen for at gå videre.",
+	"These changes are paid for by different accounts. Combine them yourself to go on.":
+		"Ændringerne betales af forskellige konti. Læg dem selv sammen for at gå videre.",
+	"Switched off. It runs on your API key if you turn it on":
+		"Slået fra. Den kører på din API-nøgle, hvis du slår den til",
+	"Turn on {title}? It runs on your Claude API key.": "Vil du slå {title} til? Den kører på din Claude API-nøgle.",
 };

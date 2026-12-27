@@ -58,7 +58,13 @@ import { phrase, t } from "../ui/preferences.ts";
 import { type SurfaceFigureId, surfaceFigureIcon } from "../ui/surface-figure.ts";
 import { deepEqual } from "./deep-equal.ts";
 import { Store } from "./state.ts";
-import { automationClosedByClaude, chatGptCannotStart, claudeCannotStart, closedByClaude } from "./surface-claude.ts";
+import {
+	automationClosedByClaude,
+	automationOffForKey,
+	chatGptCannotStart,
+	claudeCannotStart,
+	closedByClaude,
+} from "./surface-claude.ts";
 import {
 	isAppWorkbenchSurface,
 	isDirectApplySurface,
@@ -412,6 +418,7 @@ export interface SurfacesState {
 	readonly sessionImages: Readonly<Record<string, SurfaceSessionImages>>;
 	readonly unseenNotes: Readonly<Record<string, SurfaceUnseenNote>>;
 	readonly reconciliationRequests: Readonly<Record<string, "pending" | "failed">>;
+	readonly codesOnKey: boolean;
 	readonly previewSyncing: Readonly<Record<string, true>>;
 	readonly selectedTrackId: Readonly<Record<string, string | null>>;
 	readonly sessionArtifacts: Readonly<Record<string, SurfaceSessionArtifact>>;
@@ -2047,6 +2054,7 @@ export interface SurfacesStoreOptions {
 		signal: AbortSignal,
 	) => Promise<void>;
 	readonly deleteLegacyRoutine?: (routineId: string, clientRoutineId: string, signal: AbortSignal) => Promise<void>;
+	readonly codesOnKey?: (signal: AbortSignal) => Promise<boolean>;
 	readonly automationLogins?: (signal: AbortSignal) => Promise<readonly AutomationLogin[]>;
 }
 
@@ -2189,6 +2197,7 @@ export class SurfacesStore {
 			sessionImages: {},
 			unseenNotes: {},
 			reconciliationRequests: {},
+			codesOnKey: false,
 			previewSyncing: {},
 			selectedTrackId: {},
 			sessionArtifacts: {},
@@ -3266,10 +3275,18 @@ export class SurfacesStore {
 						...(promptsUnchanged ? {} : { scheduledAgentPrompts: mergedPrompts }),
 					};
 				});
+				await this.#readCodesOnKey(signal);
 			}
 		} catch {
 			/* WHY: Automations are a quiet extra; a failed read must not block the surfaces themselves. */
 		}
+	}
+
+	async #readCodesOnKey(signal: AbortSignal): Promise<void> {
+		const { codesOnKey: read, userId } = this.#options;
+		if (!read || !this.state.automations.some((item) => automationOffForKey(item, userId))) return;
+		const codesOnKey = await read(signal).catch(() => this.state.codesOnKey);
+		if (!signal.aborted && codesOnKey !== this.state.codesOnKey) this.store.set({ codesOnKey });
 	}
 
 	async #loadMigration(client: SurfacesClient): Promise<void> {
@@ -7891,6 +7908,7 @@ export class SurfacesStore {
 		this.store.set((state) => ({
 			automations: state.automations.map((item) => (item.id === updated.id ? updated : item)),
 		}));
+		void this.#readCodesOnKey(this.#visitAbort.signal);
 		return true;
 	}
 

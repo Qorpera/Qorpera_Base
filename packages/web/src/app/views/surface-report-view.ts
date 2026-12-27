@@ -785,7 +785,7 @@ export class SurfaceReportView {
 		this.#shownActiveSlug = this.#activeSlug;
 		const activeItem = items.find((item) => item.slug === this.#activeSlug) ?? items[0];
 
-		const { reconcilingPreview, reconciliationFailed, retryTarget } = resolveStudioReconciliation(
+		const { reconcilingPreview, reconciliationFailed, retryTarget, reason } = resolveStudioReconciliation(
 			this.#options.store,
 			surface.id,
 			composition,
@@ -852,7 +852,7 @@ export class SurfaceReportView {
 				h(
 					"div",
 					{ class: "studio-reconcile-retry", role: "status" },
-					h("span", null, t("Couldn't update preview")),
+					h("span", null, reason ?? t("Couldn't update preview")),
 					h(
 						"button",
 						{
