@@ -51,7 +51,9 @@ begin
 	perform public.qorpera_reconcile_runner_orchestrator('92400000-0000-4000-8000-000000000092');
 end $$;
 create function pg_temp.kmo_past(p_login uuid) returns void language sql as $$
-	update public.qorpera_claude_keys set hold_until = clock_timestamp() - interval '1 second' where login_id = p_login and hold_until is not null
+	update public.qorpera_claude_keys set hold_until = clock_timestamp() - interval '1 second',
+		notice_until = least(notice_until, clock_timestamp() - interval '1 second')
+	where login_id = p_login and hold_until is not null
 $$;
 create function pg_temp.kmo_month_end() returns text language sql as $$
 	select to_char(date_trunc('month', timezone('UTC', now())) + interval '1 month', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
@@ -231,6 +233,7 @@ begin
 	v_count := pg_temp.kmo_spend(v_key);
 	perform pg_temp.key_spent(v_key, v_count, to_char(timezone('UTC', now()) - interval '1 month', 'YYYY-MM'));
 	perform pg_temp.base_assert(pg_temp.kmo_state(v_runs[3]) = 'ok' and pg_temp.kmo_spend(v_key) = 0, '10: a new month starts at nothing');
+	update public.qorpera_claude_keys set notice_until = clock_timestamp() - interval '1 second' where login_id = v_key;
 	perform pg_temp.kmo_sweep();
 	perform pg_temp.base_assert((pg_temp.key_row(v_key)).notice_reason is null, '14: and the reason goes by its date');
 	v := pg_temp.kmo_report(v_runs[3], v_key, '14690000-0000-4000-8000-0000000000a1', pg_temp.kmo_used('claude-opus-5-5', '{"input":100000}'));
@@ -350,6 +353,64 @@ begin
 	return public.qorpera_native_host_call((p_run ->> 'jobId')::uuid, p_token, p_name, p_args)::text;
 exception when others then return sqlstate;
 end $$;
+savepoint kmo_many;
+do $$
+declare v_users uuid[] := array(select extensions.gen_random_uuid() from generate_series(1, 9)); v_user uuid; v_keys uuid[]; v_key uuid; v_lowest uuid[];
+	v_rest uuid[]; v_count integer; v_step integer; v_run jsonb; v_check jsonb; v jsonb;
+begin
+	perform pg_temp.cwf_end(pg_temp.cis('one')::jsonb);
+	insert into auth.users(id, email, raw_user_meta_data) select id, id || '@example.test', '{"display_name":"Many"}' from unnest(v_users) as id;
+	insert into public.qorpera_profile_members(profile_id, user_id, email, display_name, role)
+	select pg_temp.clp_company(), id, id || '@example.test', 'Many', 'contributor' from unnest(v_users) as id;
+	foreach v_user in array v_users loop
+		v_key := pg_temp.key_save(v_user, 100, true);
+		perform pg_temp.cis_default(v_user, 'claude-opus-5-5');
+		perform pg_temp.crt_payer(v_user);
+	end loop;
+	v_keys := array(select key.login_id from public.qorpera_claude_keys as key join public.qorpera_claude_logins as login on login.id = key.login_id
+		where login.owner_user_id = any(v_users) order by key.login_id);
+	v_lowest := v_keys[1:3]; v_rest := v_keys[4:9];
+	foreach v_key in array v_lowest loop
+		v_user := (pg_temp.key_login(v_key)).owner_user_id;
+		v_run := pg_temp.cis_post(v_user, pg_temp.cwf_alice(), 'Go');
+		perform pg_temp.kmo_open(v_run);
+		if v_key = v_lowest[1] then
+			perform pg_temp.kmo_trouble(v_run, v_key, 'refused');
+			perform pg_temp.kmo_finish(pg_temp.kmo_take(), 'refused');
+		else
+			perform pg_temp.kmo_trouble(v_run, v_key, 'credit');
+			update public.qorpera_claude_keys set hold_until = clock_timestamp() - interval '1 second', notice_until = clock_timestamp() - interval '1 second'
+			where login_id = v_key;
+		end if;
+		perform pg_temp.c4_end_job((v_run ->> 'runId')::uuid, 'cancelled')
+		from public.qorpera_runner_jobs where id = (v_run ->> 'jobId')::uuid and status = 'leased';
+	end loop;
+	perform pg_temp.base_claims('service_role');
+	foreach v_key in array v_rest loop
+		perform pg_temp.key_spent(v_key, 1000000);
+	end loop;
+	v_count := public.qorpera_claude_key_pass(100);
+	perform pg_temp.base_assert(v_count = 8 and public.qorpera_claude_key_pass(100) = 0, '26: each is told once, and then left alone: ' || v_count);
+	foreach v_key in array v_rest loop
+		perform pg_temp.base_assert(pg_temp.kmo_notice(v_key) #>> '{0,reason}' = 'cap', '26: at their limit');
+		perform pg_temp.key_spent(v_key, 1000000, to_char(timezone('UTC', now()) - interval '1 month', 'YYYY-MM'));
+		update public.qorpera_claude_keys set notice_until = clock_timestamp() - interval '1 second' where login_id = v_key;
+	end loop;
+	for v_step in 1..3 loop
+		v_count := public.qorpera_claude_key_pass(2);
+		perform pg_temp.base_assert(v_count = 2, '26: two at a time: ' || v_count);
+	end loop;
+	perform pg_temp.base_assert(public.qorpera_claude_key_pass(2) = 0 and not exists (select 1 from unnest(v_rest) as id
+		where pg_temp.kmo_notice(id) <> '[]'::jsonb or (pg_temp.key_row(id)).notice_reason is not null),
+		'26: a new month reaches every key, whatever dead or troubled keys come first');
+	perform pg_temp.base_assert(pg_temp.kmo_notice(v_lowest[1]) #>> '{0,reason}' = 'refused' and pg_temp.kmo_notice(v_lowest[2]) #>> '{0,reason}' = 'credit',
+		'26: and those stay told');
+	delete from public.qorpera_member_notifications where kind = 'claude_key_held' and user_id = (pg_temp.key_login(v_lowest[2])).owner_user_id;
+	perform pg_temp.base_assert(public.qorpera_claude_key_pass(2) = 1 and public.qorpera_claude_key_pass(2) = 0, '26: a company that was not told yet is');
+	perform pg_temp.key_save((pg_temp.key_login(v_lowest[3])).owner_user_id, 100, true, true);
+	perform pg_temp.base_assert(public.qorpera_claude_key_pass(2) = 1 and pg_temp.kmo_notice(v_lowest[3]) = '[]'::jsonb, '26: a replaced key''s notice goes');
+end $$;
+rollback to savepoint kmo_many;
 savepoint kmo_dead;
 do $$
 declare v_key uuid := pg_temp.cis('key')::uuid; v_run jsonb := pg_temp.cis('one')::jsonb; v jsonb; v_text text; v_process uuid := extensions.gen_random_uuid();

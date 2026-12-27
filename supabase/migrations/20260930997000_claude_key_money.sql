@@ -4,6 +4,7 @@ alter table public.qorpera_claude_keys
 	add column trouble text check (trouble in ('credit', 'own_limit')),
 	add column notice_reason text,
 	add column notice_since timestamptz,
+	add column notice_until timestamptz,
 	add column check_token uuid,
 	add column check_until timestamptz,
 	add column check_rest_until timestamptz;
@@ -176,6 +177,17 @@ alter table public.qorpera_member_notifications add constraint qorpera_member_no
 	'claude_key_held', 'gemini_cap_reached', 'good_will_card_failed', 'interface_supervision_ended', 'provider_usage_limit',
 	'routine_needs_model_account', 'routine_payer_changed', 'routine_suspended', 'run_no_progress', 'sponsor_handoff'));
 
+create function public.qorpera_claude_key_told_by_work(p_login_id uuid, p_user_id uuid)
+returns boolean language sql stable security definer set search_path = '' as $$
+	select exists (select 1 from public.qorpera_member_notifications as told
+		left join public.qorpera_cloud_routines as routine on routine.id = (told.subject ->> 'routineId')::uuid
+		left join public.qorpera_cloud_routine_versions as version on version.routine_id = routine.id
+			and version.version = routine.current_version
+		left join public.qorpera_surface_automations as automation on automation.id = (told.subject ->> 'automationId')::uuid
+		where told.user_id = p_user_id and told.kind = 'routine_needs_model_account' and told.acknowledged_at is null
+			and told.subject ? 'claude' and told.subject ->> 'claude' = 'sign_in' and p_login_id
+				= public.qorpera_binding_claude_login(coalesce(version.sponsor_binding_id, automation.claude_binding_id)))
+$$;
 create function public.qorpera_tell_claude_key_owner(p_login_id uuid)
 returns void language plpgsql security definer set search_path = '' as $$
 declare v_key public.qorpera_claude_keys%rowtype; v_login public.qorpera_claude_logins%rowtype; v_hold jsonb; v_reason text; v_until text;
@@ -185,26 +197,19 @@ begin
 	select * into v_login from public.qorpera_claude_logins where id = p_login_id;
 	if v_key.login_id is null then return; end if;
 	if v_login.status = 'needs_sign_in' then
-		v_reason := case when not exists (select 1 from public.qorpera_member_notifications as told
-			left join public.qorpera_cloud_routines as routine on routine.id = (told.subject ->> 'routineId')::uuid
-			left join public.qorpera_cloud_routine_versions as version on version.routine_id = routine.id
-				and version.version = routine.current_version
-			left join public.qorpera_surface_automations as automation on automation.id = (told.subject ->> 'automationId')::uuid
-			where told.user_id = v_login.owner_user_id and told.kind = 'routine_needs_model_account' and told.acknowledged_at is null
-				and told.subject ? 'claude' and told.subject ->> 'claude' = 'sign_in' and p_login_id
-					= public.qorpera_binding_claude_login(coalesce(version.sponsor_binding_id, automation.claude_binding_id))) then 'refused' end;
+		v_reason := case when public.qorpera_claude_key_told_by_work(p_login_id, v_login.owner_user_id) then 'work' else 'refused' end;
 	elsif v_login.status = 'active' then
 		v_hold := public.qorpera_claude_key_hold(p_login_id);
 		v_reason := case when v_hold ->> 'reason' = 'busy' then coalesce(v_key.trouble, 'busy')
 			else coalesce(v_hold ->> 'reason', v_key.trouble) end;
 		v_until := v_hold ->> 'until';
 	end if;
-	if v_reason is distinct from v_key.notice_reason then
-		update public.qorpera_claude_keys set notice_reason = v_reason,
-			notice_since = case when v_reason is not null then clock_timestamp() end
+	if (v_reason, v_until::timestamptz) is distinct from (v_key.notice_reason, v_key.notice_until) then
+		update public.qorpera_claude_keys set notice_reason = v_reason, notice_until = v_until::timestamptz, notice_since = case
+			when v_reason is not distinct from notice_reason then notice_since when v_reason is not null then clock_timestamp() end
 		where login_id = p_login_id returning * into v_key;
 	end if;
-	if v_reason is null then
+	if v_reason is null or v_reason = 'work' then
 		update public.qorpera_member_notifications set acknowledged_at = clock_timestamp()
 		where user_id = v_login.owner_user_id and kind = 'claude_key_held' and dedupe_key = v_dedupe and acknowledged_at is null;
 		return;
@@ -225,15 +230,37 @@ begin
 		then notice.created_at else clock_timestamp() end
 	where notice.subject is distinct from excluded.subject;
 end $$;
-create function public.qorpera_claude_key_pass()
-returns void language plpgsql security definer set search_path = '' as $$
-declare v_login uuid;
+create function public.qorpera_claude_key_untold(p_key public.qorpera_claude_keys)
+returns boolean language sql stable security definer set search_path = '' as $$
+	select case login.status
+		when 'needs_sign_in' then p_key.notice_reason is distinct from
+			case when public.qorpera_claude_key_told_by_work(login.id, login.owner_user_id) then 'work' else 'refused' end
+		when 'active' then coalesce(p_key.notice_until <= clock_timestamp(), false)
+			or (p_key.notice_reason is null and public.qorpera_claude_key_capped(p_key))
+		else p_key.notice_reason is not null end
+		or (login.status <> 'revoked' and p_key.notice_reason <> 'work' and exists (
+			select 1 from public.qorpera_claude_login_links as link
+			join public.qorpera_profile_members as member on member.profile_id = link.profile_id
+				and member.user_id = login.owner_user_id and member.role in ('owner', 'admin', 'contributor')
+			where link.login_id = login.id and link.owner_user_id = login.owner_user_id
+				and not exists (select 1 from public.qorpera_member_notifications as told where told.profile_id = link.profile_id
+					and told.user_id = login.owner_user_id and told.kind = 'claude_key_held'
+					and told.dedupe_key = 'claude-key:' || login.id::text and (told.acknowledged_at is null
+						or (told.subject ->> 'reason' = p_key.notice_reason and told.acknowledged_at >= p_key.notice_since)))))
+	from public.qorpera_claude_logins as login where login.id = p_key.login_id
+$$;
+create function public.qorpera_claude_key_pass(p_limit integer default 200)
+returns integer language plpgsql security definer set search_path = '' as $$
+declare v_login uuid; v_count integer := 0;
 begin
 	for v_login in select key.login_id from public.qorpera_claude_keys as key
-		where key.notice_reason is not null or key.month_spend_microusd >= key.monthly_cap_cents * 10000
-		order by key.login_id limit 200 for update skip locked loop
+		where (key.notice_reason is not null or key.month_spend_microusd >= key.monthly_cap_cents * 10000)
+			and public.qorpera_claude_key_untold(key)
+		order by key.login_id limit p_limit for update skip locked loop
 		perform public.qorpera_tell_claude_key_owner(v_login);
+		v_count := v_count + 1;
 	end loop;
+	return v_count;
 end $$;
 select pg_temp.ckm_replace('public.qorpera_reconcile_runner_orchestrator(uuid)'::regprocedure, $old$	return v_result;
 $old$, $new$	begin
@@ -703,6 +730,7 @@ begin
 		and fn.proname in ('qorpera_claude_key_prices', 'qorpera_claude_key_cost', 'qorpera_claude_key_totals',
 			'qorpera_claude_key_report_valid', 'qorpera_claude_key_month_end', 'qorpera_claude_key_capped',
 			'qorpera_claude_key_held_until', 'qorpera_claude_key_waits', 'qorpera_tell_claude_key_owner', 'qorpera_claude_key_pass',
+			'qorpera_claude_key_told_by_work', 'qorpera_claude_key_untold',
 			'qorpera_note_claude_key_opened', 'qorpera_report_claude_key_use', 'qorpera_claude_key_held_suffix',
 			'qorpera_requeue_claude_key_work', 'qorpera_claude_key_replaced_in', 'qorpera_claude_key_pause_until',
 			'qorpera_owned_claude_key', 'qorpera_set_claude_key_cap', 'qorpera_retry_claude_key',
