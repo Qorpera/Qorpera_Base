@@ -165,6 +165,8 @@ async function reasonOf(work: Promise<unknown>): Promise<string> {
 	return (error as ClaudeKeyRefusedError).reason;
 }
 
+const NO_DATA_KEPT = "In order to access this model, your organization or workspace must have data retention enabled.";
+
 describe("the shape of a Claude API key", () => {
 	it("takes a developer key and names what it refuses", () => {
 		expect(claudeKeyShapeRefusal(KEY)).toBeNull();
@@ -209,7 +211,7 @@ describe("the one free call to Anthropic", () => {
 			headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "x-api-key": KEY },
 		});
 		expect(JSON.parse(String(init?.body))).toEqual({
-			model: "claude-opus-5-5",
+			model: "claude-opus-5-6",
 			messages: [{ role: "user", content: "Hello" }],
 		});
 	});
@@ -227,7 +229,8 @@ describe("the one free call to Anthropic", () => {
 			true,
 		],
 		[403, error("permission_error", "no permission"), "no_model", true],
-		[404, error("not_found_error", "model: claude-opus-5-5"), "no_model", true],
+		[400, error("invalid_request_error", NO_DATA_KEPT), "model_not_allowed", true],
+		[404, error("not_found_error", "model: claude-opus-5-6"), "no_model", true],
 		[400, error("invalid_request_error", "You have reached your specified API usage limits."), "unclear", false],
 		[402, error("billing_error", "credit"), "unclear", false],
 		[429, error("rate_limit_error", "slow down"), "unclear", false],
@@ -312,7 +315,7 @@ describe("saving a key", () => {
 		expect(probe).not.toHaveBeenCalled();
 	});
 
-	it.each(["not_accepted", "needs_workspace", "no_model"] as const)(
+	it.each(["not_accepted", "needs_workspace", "no_model", "model_not_allowed"] as const)(
 		"saves nothing when the call says %s",
 		async (probe) => {
 			captureOutput();
@@ -626,7 +629,7 @@ describe("the vault's routes", () => {
 
 	it("names each refusal with 422 and nothing of the key, and a malformed key needs no ticket", async () => {
 		captureOutput();
-		let reason: "not_accepted" | "needs_workspace" | "no_model" = "not_accepted";
+		let reason: "not_accepted" | "needs_workspace" | "no_model" | "model_not_allowed" = "not_accepted";
 		const f = await served(async () => ({ probe: reason, confirmed: true }));
 		try {
 			const answer = async (body: unknown, options: Parameters<typeof f.post>[1] = {}) => {
@@ -634,7 +637,7 @@ describe("the vault's routes", () => {
 				return `${reply.status} ${await reply.text()}`;
 			};
 			const refused = (name: string) => `422 {"schema":"qorpera.claude-key-refused/v1","reason":"${name}"}`;
-			for (reason of ["not_accepted", "needs_workspace", "no_model"] as const)
+			for (reason of ["not_accepted", "needs_workspace", "no_model", "model_not_allowed"] as const)
 				expect(await answer(f.request)).toBe(refused(reason));
 			const ticket = randomUUID();
 			expect(await answer({ ...f.request, apiKey: "not-a-key" }, { ticket })).toBe(refused("not_a_key"));
@@ -757,6 +760,7 @@ describe("checking a refused key", () => {
 		["not_accepted", false, "unknown"],
 		["needs_workspace", true, "unknown"],
 		["no_model", true, "unknown"],
+		["model_not_allowed", true, "unknown"],
 		["unclear", false, "unknown"],
 	] as const)("takes %s (confirmed %s) as %s", async (probe, confirmed, outcome) => {
 		const f = waiting(async (apiKey) => {

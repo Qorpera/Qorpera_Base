@@ -6,6 +6,7 @@ export const CLAUDE_KEY_SOURCE = "ANTHROPIC_API_KEY";
 export const CLAUDE_HELPER_SOURCE = "apiKeyHelper";
 export const CLAUDE_KEY_MAX_RETRIES = 2;
 export const CLAUDE_ORGANISATION_WORDS = "Your Anthropic organisation's settings do not allow this.";
+export const CLAUDE_MODEL_NOT_ALLOWED_WORDS = "The member's Claude organisation does not allow this model";
 
 const REPORT_MS = 10_000;
 const UNANSWERED_STOPS = 2;
@@ -19,6 +20,8 @@ const HOLDS: readonly string[] = ["cap", "credit", "own_limit", "anthropic_cap",
 const OWN_LIMIT = /you have reached your specified [a-z ]{0,40}usage limits/i;
 const OWN_LIMIT_UNTIL = /regain access on (\d{4}-\d{2}-\d{2}) at (\d{2}:\d{2}) UTC/i;
 const NO_CREDIT = /credit balance is too low/i;
+const NEEDS_DATA_RETENTION = /your organization or workspace must have data retention enabled/i;
+const MODEL_NOT_THERE = /there's an issue with the selected model/i;
 
 type Fields = Record<string, unknown>;
 
@@ -36,8 +39,21 @@ export interface ClaudeKeyProblem {
 	readonly until: string | null;
 }
 
+export function claudeNeedsDataRetention(status: number | null, text: string): boolean {
+	return status === 400 && NEEDS_DATA_RETENTION.test(text);
+}
+
+export function claudeModelRefused(event: Record<string, unknown>): boolean {
+	const status = typeof event.api_error_status === "number" ? event.api_error_status : null;
+	const text = typeof event.result === "string" ? event.result : "";
+	if (status === 403) return event.api_error_type === "permission_error" && /\bmodel\b/i.test(text);
+	return claudeNeedsDataRetention(status, text) || (status === 404 && MODEL_NOT_THERE.test(text));
+}
+
 export type ClaudeKeyFailure =
-	| { readonly kind: "refused" | "credit" | "anthropic_cap" | "brief" | "no_access" | "outage" }
+	| {
+			readonly kind: "refused" | "credit" | "anthropic_cap" | "brief" | "no_access" | "model_not_allowed" | "outage";
+	  }
 	| { readonly kind: "budget" }
 	| { readonly kind: "own_limit"; readonly until: string | null };
 
@@ -56,6 +72,7 @@ export function claudeKeyFailure(event: Record<string, unknown>, words = ""): Cl
 	}
 	if (status === 429)
 		return { kind: event.api_error_code === "enforced_spend_limit_reached" ? "anthropic_cap" : "brief" };
+	if (claudeNeedsDataRetention(status, text)) return { kind: "model_not_allowed" };
 	if (status === 403 || status === 404) return { kind: "no_access" };
 	if (status !== null && status >= 500) return { kind: "outage" };
 	return null;
@@ -88,13 +105,14 @@ export function claudeKeyEnd(meter: ClaudeKeyMeter, failure: ClaudeKeyFailure | 
 			brief: "rate_limited",
 			outage: "provider_outage",
 			no_access: null,
+			model_not_allowed: null,
 		};
 		return {
 			reason: failure.kind,
 			words: claudeKeyFailureWords(failure),
 			signal: signals[failure.kind],
 			holdUntil: stop?.holdUntil ?? (failure.kind === "own_limit" ? failure.until : null),
-			held: failure.kind !== "no_access" && failure.kind !== "outage",
+			held: !["no_access", "model_not_allowed", "outage"].includes(failure.kind),
 		};
 	}
 	if (!stop) return null;
@@ -117,7 +135,9 @@ export function claudeKeyStopSignal(stop: ClaudeKeyStop): NativeRuntimeUsageSign
 	return stop.reason === "unanswered" || stop.reason === "not_open" ? null : "sign_in_refused";
 }
 
-export function claudeKeyStopWords(reason: ClaudeKeyStop["reason"] | "no_access" | "outage"): string {
+export function claudeKeyStopWords(
+	reason: ClaudeKeyStop["reason"] | "no_access" | "model_not_allowed" | "outage",
+): string {
 	switch (reason) {
 		case "cap":
 			return "The member's monthly limit for their Claude API key is reached";
@@ -138,6 +158,8 @@ export function claudeKeyStopWords(reason: ClaudeKeyStop["reason"] | "no_access"
 			return "What this work costs could not be recorded, so it was stopped";
 		case "no_access":
 			return "The member's Claude API key cannot use this model";
+		case "model_not_allowed":
+			return CLAUDE_MODEL_NOT_ALLOWED_WORDS;
 		case "outage":
 			return "Claude is unavailable";
 	}
@@ -183,6 +205,16 @@ export function claudeSaidLength(content: unknown): number {
 		const said = block.text ?? block.thinking ?? (block.input === undefined ? "" : JSON.stringify(block.input));
 		return sum + (typeof said === "string" ? said.length : 0);
 	}, 0);
+}
+
+export function claudeSaidInDelta(value: unknown): number {
+	const delta = fields(value);
+	const text = [delta.text, delta.thinking, delta.partial_json].reduce<number>(
+		(sum, said) => sum + (typeof said === "string" ? said.length : 0),
+		0,
+	);
+	// WHY: a model whose thinking does not stream says only how many tokens it has thought so far.
+	return text + count(delta.estimated_tokens) * CHARS_PER_TOKEN;
 }
 
 export type ClaudeKeyPart = "turn" | "review" | "work";

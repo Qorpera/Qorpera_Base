@@ -11563,7 +11563,7 @@ describe("coding machine load reporting and horizontal overflow (step 5k)", () =
 		const surfaceFolderClaim: CodingSessionClaim = {
 			...f.claim,
 			harness: "claude-code",
-			model: "claude-opus-5-5",
+			model: "claude-opus-5-6",
 			workspaceKind: "surface_folder",
 			repository: null,
 			surfaceSession: {

@@ -852,14 +852,14 @@ identity is live, `COMPUTE_IDENTITY_OCCUPIED`).
   1. Apply migration `20260930564000` (with the release). Until step 7 nobody can begin a Claude sign-in: the
      allow-list is empty and the web offers no Claude button.
   2. On both vault hosts, the pinned Claude Code binary, the same build the Claude Code box runs
-     (`deploy/first-node/native-claude/linux-x64-artifact.json`): `@anthropic-ai/claude-code-linux-x64@2.1.325` (npm
-     integrity `sha512-BqZzMvP/zgLLL34S+7OzbG+cyoFp7gwWHU5koVwsyMlTAz+0zZAmbY+UkzvtN2RXxp6AcMenbYIjQJxoXfUY3w==`),
-     its `package/claude` (365,842,960 bytes, sha256
-     `0dc4f4a9a165fc60746d7ae8489712e5fc352f1e7ad4eb22e7141bd0812eb0cf`) installed root-owned 0555 as
+     (`deploy/first-node/native-claude/linux-x64-artifact.json`): `@anthropic-ai/claude-code-linux-x64@2.1.358` (npm
+     integrity `sha512-hJzq7K+oWwLZAe6VlpCAvk2WE3ZQKybzSveBE3a+9VD5ICQHkoc+J5wu1aiabJuTafMImHES9i9CQYI6LfF1KA==`),
+     its `package/claude` (326,460,080 bytes, sha256
+     `b4867406bbf4053e627d466a46dde08b509962e4f0cd240deefc08ed440617d5`) installed root-owned 0555 as
      `/opt/qorpera-model-login-helper/claude`.
   3. On both vault hosts, the release's vault and helper build (`npm run pack:model-login-helper`, and the shared
      vault's broker build); the helper's `config.json` gains `"claudePath": "/opt/qorpera-model-login-helper/claude"`
-     and `"claudeSha256": "0dc4f4a9a165fc60746d7ae8489712e5fc352f1e7ad4eb22e7141bd0812eb0cf"` (both or neither). Restart the helper, then the broker, and look for
+     and `"claudeSha256": "b4867406bbf4053e627d466a46dde08b509962e4f0cd240deefc08ed440617d5"` (both or neither). Restart the helper, then the broker, and look for
      `Model login helper: Claude sign-ins on (pinned Claude Code).` A helper restart ends every sign-in in flight,
      Codex ones too: do it when no member is signing in, or tell them to sign in again.
   4. Node 1's mux (and node 2's standby copy): the path map `$qorpera_model_login_broker` keeps every route it has
@@ -881,13 +881,13 @@ identity is live, `COMPUTE_IDENTITY_OCCUPIED`).
   3. Stop the helper. Install the new binary root-owned 0555 as `claude.new` and `mv` it over `claude`; set
      `claudeSha256` to the artifact's sha256; start the helper (it refuses a binary whose sha256 is not its config's)
      and look for the line of step 3. Codex renewals on that host wait while it is stopped.
-  4. On the FIRST host moved, one real Claude sign-in by the founder before the second host is moved: the 2.1.325
+  4. On the FIRST host moved, one real Claude sign-in by the founder before the second host is moved: the 2.1.358
      probe ran without a network, so the code exchange through the sign-in's egress list is proven only by that.
   5. Way back on a host: stop the helper, `mv` `claude.2.1.231` back over `claude`, set `claudeSha256` back to the
      value written down in 2, start the helper.
 
   Kept Claude logins are files Claude Code reads, so they stay. What the sign-in reads from Claude Code is the same on
-  2.1.325: `claude auth login --claudeai` prints Anthropic's link on claude.com (the code redirect on
+  2.1.358: `claude auth login --claudeai` prints Anthropic's link on claude.com (the code redirect on
   platform.claude.com) and asks for the code on its input, and `claude auth status` answers JSON with `email`. Its JSON
   now holds more keys, among them `configDirectory` and `loginExpiresAt`, so the login's `provider_account_reference`
   (the sha256 of that output) differs between two sign-ins of one account; nothing reads it for a Claude login.
@@ -1040,9 +1040,9 @@ A member may keep their own Anthropic API key beside their Claude plan logins. I
 - **Saving.** The web client takes a ticket (`qorpera_begin_claude_key_save`) and posts the key once to
   `POST /v1/claude-keys/<ticketId>?company=<profileId>` on the vault, so the key never passes through Supabase or an
   edge function. The vault checks the shape first (only `sk-ant-api03-`), then the ticket, then makes one free
-  `count_tokens` call to `api.anthropic.com` (Opus 5.5, 8 s at most), then seals and saves. A refusal answers 422 with a
-  fixed reason: `not_a_key`, `wrong_kind` (an admin key or a login token), `not_accepted` (401), `needs_workspace` or
-  `no_model` (403, 404). Any other answer, or none, saves the key with `checked: false`. If the database's answer is
+  `count_tokens` call to `api.anthropic.com` (Opus 5.6, 8 s at most), then seals and saves. A refusal answers 422 with a
+  fixed reason: `not_a_key`, `wrong_kind` (an admin key or a login token), `not_accepted` (401), `needs_workspace`,
+  `no_model` (403, 404) or `model_not_allowed` (400: the organisation keeps no data, which Opus 5.6 needs). Any other answer, or none, saves the key with `checked: false`. If the database's answer is
   lost, the vault repeats the save with the same envelope, three attempts in all. Anthropic's own words are never
   logged or passed on.
 - **Opening.** A run opens a key through `/v1/claude-logins/open`, as it opens a plan login, and gets an answer of its

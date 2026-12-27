@@ -60,7 +60,7 @@ function after<T>(ms: number, value: T): Promise<T> {
 
 it("reads a run a Claude login pays for, and only a provider with its own program", () => {
 	const { binding, authority } = nativeToolAuthorityFixture();
-	const claude = { provider: "anthropic", nativeHarness: "claude-code", model: "claude-opus-5-5" } as const;
+	const claude = { provider: "anthropic", nativeHarness: "claude-code", model: "claude-opus-5-6" } as const;
 	const paid = parseCloudNativeToolBinding({ ...binding, ...claude });
 	expect(paid).toMatchObject(claude);
 	const answered = { ...authority, identity: { ...authority.identity, ...claude } };

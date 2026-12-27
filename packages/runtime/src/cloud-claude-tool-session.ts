@@ -15,6 +15,7 @@ import {
 	CLAUDE_HELPER_SOURCE,
 	CLAUDE_KEY_GO_ON,
 	CLAUDE_KEY_SOURCE,
+	CLAUDE_MODEL_NOT_ALLOWED_WORDS,
 	CLAUDE_ORGANISATION_WORDS,
 	type ClaudeKeyEnd,
 	type ClaudeKeyFailure,
@@ -23,6 +24,8 @@ import {
 	type ClaudeKeyReporter,
 	claudeKeyEnd,
 	claudeKeyFailure,
+	claudeModelRefused,
+	claudeSaidInDelta,
 } from "./cloud-claude-key-use.ts";
 import {
 	type ClaudeLoginUsage,
@@ -56,6 +59,7 @@ import { createGeminiCompositionTracker } from "./cloud-gemini-tool-session.ts";
 import { CLOUD_NATIVE_CONTEXT_COMPOSITION_SCHEMA } from "./cloud-native-context-composition.ts";
 import {
 	CLAUDE_KEY_NO_ACCESS_CODE,
+	CLAUDE_MODEL_NOT_ALLOWED_CODE,
 	CLAUDE_ORGANISATION_SETTINGS_CODE,
 	type NativeRuntimeUsageSignal,
 	nameNativeRuntimeFailure,
@@ -167,7 +171,17 @@ class ClaudeSessionFailure extends Error {
 function keyFailure(end: ClaudeKeyEnd): ClaudeSessionFailure {
 	const category = end.reason === "not_open" ? "authority_unavailable" : "provider_failed";
 	const failure = new ClaudeSessionFailure(end.words, category, end.signal);
-	return end.reason === "no_access" ? nameNativeRuntimeFailure(failure, CLAUDE_KEY_NO_ACCESS_CODE) : failure;
+	if (end.reason === "no_access") return nameNativeRuntimeFailure(failure, CLAUDE_KEY_NO_ACCESS_CODE);
+	return end.reason === "model_not_allowed"
+		? nameNativeRuntimeFailure(failure, CLAUDE_MODEL_NOT_ALLOWED_CODE)
+		: failure;
+}
+
+function modelNotAllowed(): ClaudeSessionFailure {
+	return nameNativeRuntimeFailure(
+		new ClaudeSessionFailure(CLAUDE_MODEL_NOT_ALLOWED_WORDS, "provider_failed"),
+		CLAUDE_MODEL_NOT_ALLOWED_CODE,
+	);
 }
 
 type RoundEnd = "completed" | "answered" | "goes-on";
@@ -441,11 +455,12 @@ class ClaudeConversationTurn implements CloudClaudeMcpTurn {
 			servers.length !== 1 ||
 			servers[0]?.name !== CLOUD_CLAUDE_MCP_SERVER_NAME ||
 			servers[0]?.status !== "connected" ||
-			event.model !== this.#options.model ||
 			event.apiKeySource !== source ||
 			typeof event.session_id !== "string"
 		)
 			throw new ClaudeSessionFailure("Claude Code did not start as Qorpera runs it", "unavailable_tool");
+		// WHY: Claude Code starts on another model when the account's organisation does not allow the one it was given.
+		if (event.model !== this.#options.model) throw modelNotAllowed();
 		this.sessionId = event.session_id;
 		this.#started = true;
 	}
@@ -494,9 +509,7 @@ class ClaudeConversationTurn implements CloudClaudeMcpTurn {
 			return;
 		}
 		if (event.type === "content_block_delta") {
-			const said = fields(event.delta);
-			for (const text of [said.text, said.thinking, said.partial_json])
-				if (typeof text === "string") this.#key?.use.said(message.id, text.length);
+			this.#key?.use.said(message.id, claudeSaidInDelta(event.delta));
 			return;
 		}
 		if (event.type === "message_delta") {
@@ -608,6 +621,7 @@ class ClaudeConversationTurn implements CloudClaudeMcpTurn {
 			throw new ClaudeSessionFailure("The Claude plan's limit is reached", "provider_failed", "usage_limit");
 		if (status === 429)
 			throw new ClaudeSessionFailure("Claude refused the request for now", "provider_failed", "rate_limited");
+		if (claudeModelRefused(event)) throw modelNotAllowed();
 		if (status === 401 || status === 403)
 			throw new ClaudeSessionFailure("Claude refused the sign-in", "provider_failed", "sign_in_refused");
 		if (status !== null && status >= 500)

@@ -1627,17 +1627,17 @@ it("carries the run's service tier outside the shared tool identity", () => {
 
 it("carries the member's Claude pick, and tells the agent to hand real work to Claude Code on it (20260930784000)", () => {
 	const f = nativeCompanyContextFixture();
-	const claude = { model: "claude-opus-5-5", effort: "xhigh" } as const;
+	const claude = { model: "claude-opus-5-6", effort: "xhigh" } as const;
 	const context = parseCloudNativeCompanyContext({ ...f.context, claude }, f.binding);
 	expect(context.claude).toEqual(claude);
 	expect(Object.hasOwn(context.identity, "claude")).toBe(false);
 	expect(Object.hasOwn(parseCloudNativeCompanyContext(f.context, f.binding), "claude")).toBe(false);
 	for (const bad of [
 		null,
-		"claude-opus-5-5",
-		{ model: "claude-opus-5-5" },
+		"claude-opus-5-6",
+		{ model: "claude-opus-5-6" },
 		{ model: "gpt-6.1-sol", effort: "high" },
-		{ model: "claude-opus-5-5", effort: "ultra" },
+		{ model: "claude-opus-5-6", effort: "ultra" },
 		{ ...claude, extra: 1 },
 	])
 		expect(() => parseCloudNativeCompanyContext({ ...f.context, claude: bad }, f.binding)).toThrow(
@@ -1648,7 +1648,7 @@ it("carries the member's Claude pick, and tells the agent to hand real work to C
 	expect(section).toBe(
 		[
 			"\n# Claude for this conversation",
-			"The member picked Claude for this conversation: Opus 5.5, extra high effort. Treat that pick as asking for Claude Code: hand real work (building, writing, research — anything beyond a quick reply) to a Claude Code worker (manage_worker with harness claude-code and access write, which runs on their pick).",
+			"The member picked Claude for this conversation: Opus 5.6, extra high effort. Treat that pick as asking for Claude Code: hand real work (building, writing, research — anything beyond a quick reply) to a Claude Code worker (manage_worker with harness claude-code and access write, which runs on their pick).",
 			"Handle the front work yourself: answer light messages and questions, set up machines, hire agents, raise cards when needed, and present what the worker delivered.",
 		].join("\n"),
 	);

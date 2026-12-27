@@ -16,6 +16,7 @@ import {
 	CLAUDE_WORKER_CATALOG,
 	CLAUDE_WORKER_SYSTEM_NOTE,
 	CLAUDE_WORKER_WORDS,
+	type ClaudeWorkerBrief,
 	type ClaudeWorkerLogins,
 	type ClaudeWorkerOpenedLogin,
 	ClaudeWorkerStream,
@@ -195,20 +196,20 @@ describe("what Claude Code is told", () => {
 		for (const tool of CLAUDE_WORKER_CATALOG.tools)
 			expect(tool.inputSchema).toEqual({ type: "object", additionalProperties: false });
 		expect(claudeWorkerSessionId({ model: "claude-sonnet-5-5", sessionId: "abc-1" })).toBe(
-			"claude-code/2.1.325/claude-sonnet-5-5/abc-1",
+			"claude-code/2.1.358/claude-sonnet-5-5/abc-1",
 		);
-		expect(claudeWorkerSessionId({})).toBe("claude-code/2.1.325/none/none");
+		expect(claudeWorkerSessionId({})).toBe("claude-code/2.1.358/none/none");
 	});
 });
 
 // A made-up stream, as Claude Code 2.1.325 writes it with --output-format stream-json --verbose.
-const init = (tools: readonly string[] = CLAUDE_BOX_TOOLS) =>
+const init = (tools: readonly string[] = CLAUDE_BOX_TOOLS, model = "claude-sonnet-5-5") =>
 	JSON.stringify({
 		type: "system",
 		subtype: "init",
 		apiKeySource: "none",
 		session_id: "s-1",
-		model: "claude-sonnet-5-5",
+		model,
 		tools,
 	});
 const use = (id: string, name: string, input: unknown) =>
@@ -513,8 +514,8 @@ describe("a Claude Code worker's run", () => {
 
 	it("starts Claude Code on the member's pick when the worker carries one, and on its own default when not", async () => {
 		const launched: { model?: string; effort?: string }[] = [];
-		for (const claude of [{ model: "claude-opus-5-5", effort: "max" } as const, undefined]) {
-			const box = standInBox(OK);
+		for (const claude of [{ model: "claude-opus-5-6", effort: "max" } as const, undefined]) {
+			const box = standInBox([init(undefined, claude?.model), ...OK.slice(1)]);
 			const runRoot = await root();
 			const outcome = await runClaudeWorker({
 				brief: { ...brief, ...(claude ? { claude } : {}) },
@@ -531,7 +532,7 @@ describe("a Claude Code worker's run", () => {
 			await rm(runRoot, { recursive: true });
 		}
 		expect(launched).toEqual([
-			{ model: "claude-opus-5-5", effort: "max" },
+			{ model: "claude-opus-5-6", effort: "max" },
 			{ model: undefined, effort: undefined },
 		]);
 	});
@@ -943,11 +944,11 @@ const SIGNED_OUT_LINES = [
 	}),
 ];
 
-async function runWith(lines: string[], logins: ClaudeWorkerLogins = vault().logins) {
+async function runWith(lines: string[], logins: ClaudeWorkerLogins = vault().logins, given: ClaudeWorkerBrief = brief) {
 	const runRoot = await root();
 	try {
 		return await runClaudeWorker({
-			brief,
+			brief: given,
 			member: "Ada",
 			logins,
 			launch: standInBox(lines).launch,
@@ -958,6 +959,51 @@ async function runWith(lines: string[], logins: ClaudeWorkerLogins = vault().log
 		await rm(runRoot, { recursive: true, force: true });
 	}
 }
+
+const REFUSED_403 = "API Error: 403 model: claude-opus-5-6 is not enabled for your organization";
+
+describe("a model the account's organisation does not allow", () => {
+	it.each([
+		["starts on another model", [init(undefined, "claude-sonnet-5-6"), use("t1", "Bash", { command: "x" })]],
+		[
+			"is told no data is kept",
+			[
+				init(undefined, "claude-opus-5-6"),
+				JSON.stringify({
+					type: "result",
+					subtype: "success",
+					is_error: true,
+					api_error_status: 400,
+					result:
+						"API Error: 400 In order to access this model, your organization or workspace must have data retention enabled.",
+				}),
+			],
+		],
+		[
+			"is refused the model as if it were the sign-in",
+			[
+				init(undefined, "claude-opus-5-6"),
+				said(REFUSED_403, "authentication_failed"),
+				JSON.stringify({
+					type: "result",
+					subtype: "success",
+					is_error: true,
+					api_error_status: 403,
+					api_error_type: "permission_error",
+					result: REFUSED_403,
+				}),
+			],
+		],
+	])("ends the work as that when Claude Code %s", async (_what, lines) => {
+		const claude = { model: "claude-opus-5-6", effort: "high" } as const;
+		expect(await runWith(lines, undefined, { ...brief, claude })).toMatchObject({
+			outcome: "blocked",
+			claudeSide: "model_not_allowed",
+			needs: "The member's Claude organisation does not allow this model.",
+			steps: 0,
+		});
+	});
+});
 
 describe("review round 1 of #1835", () => {
 	it("F1: a successful run whose words speak of rate limits, resets and logins is succeeded, with its own report", async () => {
@@ -974,7 +1020,7 @@ describe("review round 1 of #1835", () => {
 		expect(outcome).toMatchObject({ outcome: "succeeded", summary: report });
 	});
 
-	it("F1: Claude Code's own marks for a plan's limit and an ended sign-in, as 2.1.325 writes them, give their words", async () => {
+	it("F1: Claude Code's own marks for a plan's limit and an ended sign-in, as it writes them, give their words", async () => {
 		expect(await runWith(LIMIT_LINES)).toMatchObject({
 			outcome: "blocked",
 			needs: `Ada's Claude plan has reached its limit. Claude Code said: "You've hit your 5-hour limit · resets 9:42am (UTC)". Nothing was changed after that point.`,
@@ -1242,7 +1288,7 @@ describe("the box's scratch root on a run host", () => {
 			needs: CLAUDE_WORKER_WORDS.boxFailed,
 			boxFailure: "box-unknown:EINVAL",
 		});
-		expect(claudeWorkerSessionId(outcome)).toBe("claude-code/2.1.325/none/none/box-unknown:EINVAL");
+		expect(claudeWorkerSessionId(outcome)).toBe("claude-code/2.1.358/none/none/box-unknown:EINVAL");
 		expect(JSON.stringify(outcome)).not.toContain(CANARY);
 		expect(JSON.stringify(outcome)).not.toContain(runRoot);
 		expect(await readdir(host)).toEqual(["run"]);
@@ -1354,7 +1400,7 @@ describe("the box's scratch root on a run host", () => {
 				subtype: "init",
 				apiKeySource: "none",
 				session_id: "s-mcp-ok",
-				model: "claude-opus-5-5",
+				model: "claude-opus-5-6",
 				tools: [...CLAUDE_BOX_TOOLS, ...declared],
 			}),
 		);
@@ -1368,7 +1414,7 @@ describe("the box's scratch root on a run host", () => {
 				subtype: "init",
 				apiKeySource: "none",
 				session_id: "s-mcp-bad",
-				model: "claude-opus-5-5",
+				model: "claude-opus-5-6",
 				tools: [...CLAUDE_BOX_TOOLS, "mcp__qorpera__coding_finish", "mcp__evil__shell"],
 			}),
 		);
@@ -1381,7 +1427,7 @@ describe("the box's scratch root on a run host", () => {
 				subtype: "init",
 				apiKeySource: "none",
 				session_id: "s-mcp-dup",
-				model: "claude-opus-5-5",
+				model: "claude-opus-5-6",
 				tools: [...CLAUDE_BOX_TOOLS, "mcp__qorpera__coding_finish", "mcp__qorpera__coding_finish"],
 			}),
 		);
@@ -1394,7 +1440,7 @@ describe("the box's scratch root on a run host", () => {
 				subtype: "init",
 				apiKeySource: "none",
 				session_id: "s-mcp-extra",
-				model: "claude-opus-5-5",
+				model: "claude-opus-5-6",
 				tools: [...CLAUDE_BOX_TOOLS, "WebFetch", "mcp__qorpera__coding_finish"],
 			}),
 		);
@@ -1407,7 +1453,7 @@ describe("the box's scratch root on a run host", () => {
 				subtype: "init",
 				apiKeySource: "none",
 				session_id: "s-mcp-no-toolsearch",
-				model: "claude-opus-5-5",
+				model: "claude-opus-5-6",
 				tools: [...CLAUDE_BOX_TOOLS.filter((tool) => tool !== "ToolSearch"), ...declared],
 			}),
 		);
@@ -1421,7 +1467,7 @@ describe("the box's scratch root on a run host", () => {
 				subtype: "init",
 				apiKeySource: "none",
 				session_id: "s-mcp-none",
-				model: "claude-opus-5-5",
+				model: "claude-opus-5-6",
 				tools: CLAUDE_BOX_TOOLS.filter((tool) => tool !== "ToolSearch"),
 			}),
 		);
@@ -1434,7 +1480,7 @@ describe("the box's scratch root on a run host", () => {
 				subtype: "init",
 				apiKeySource: "none",
 				session_id: "s-mcp-missing-bash",
-				model: "claude-opus-5-5",
+				model: "claude-opus-5-6",
 				tools: [...CLAUDE_BOX_TOOLS.filter((tool) => tool !== "Bash"), ...declared],
 			}),
 		);
@@ -1458,13 +1504,13 @@ describe("a worker on an API key", () => {
 			type: "system",
 			subtype: "init",
 			session_id: "s-1",
-			model: "claude-opus-5-5",
+			model: "claude-opus-5-6",
 			tools,
 			apiKeySource,
 		});
 	const response = (id: string) =>
 		[
-			{ type: "message_start", message: { id, model: "claude-opus-5-5", usage: { input_tokens: 10 } } },
+			{ type: "message_start", message: { id, model: "claude-opus-5-6", usage: { input_tokens: 10 } } },
 			{ type: "message_delta", usage: { output_tokens: 5 } },
 			{ type: "message_stop" },
 		].map((event) => JSON.stringify({ type: "stream_event", parent_tool_use_id: null, event }));
@@ -1614,7 +1660,7 @@ describe("a worker on an API key", () => {
 			answer: (report) => (report.models.some(({ model }) => /[<>]/.test(model)) ? {} : GO_ON),
 		});
 		expect(ran.reports.flatMap((report) => report.models.map(({ model }) => model))).not.toContain("<synthetic>");
-		expect(ran.reports.at(-1)?.models).toMatchObject([{ model: "claude-opus-5-5", input: 10, output: 5 }]);
+		expect(ran.reports.at(-1)?.models).toMatchObject([{ model: "claude-opus-5-6", input: 10, output: 5 }]);
 		expect(ran.reports.map((report) => report.problem)).toEqual([null]);
 		expect(ran.outcome.summary).toContain("strange");
 	});
@@ -1665,7 +1711,7 @@ describe("a worker on an API key", () => {
 					mcp_servers: [{ name: "qorpera", status }],
 				}),
 			);
-			return stream.startedAs("plan", ["mcp__qorpera__coding_finish"]);
+			return stream.startedAs("plan", undefined, ["mcp__qorpera__coding_finish"]);
 		};
 		expect(begun("connected")).toBe("organisation");
 		expect(begun("failed")).toBe("wrong");

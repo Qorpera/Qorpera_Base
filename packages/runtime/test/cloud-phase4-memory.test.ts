@@ -166,7 +166,7 @@ describe("Phase 4 institutional memory, lesson distiller, and swarm diagnostics 
 				{
 					runId,
 					harness: "claude-code",
-					model: "claude-opus-5-5",
+					model: "claude-opus-5-6",
 					runKind: "coding",
 					outcome: "succeeded",
 					durationMs: 18400,

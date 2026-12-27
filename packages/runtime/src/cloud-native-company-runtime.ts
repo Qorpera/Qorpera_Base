@@ -42,6 +42,7 @@ import { claudeRunToolsOnDemand } from "./cloud-claude-run-offer.ts";
 import {
 	CLAUDE_WORKER_CATALOG,
 	CLAUDE_WORKER_SYSTEM_NOTE,
+	type ClaudeWorkerClaudeSide,
 	type ClaudeWorkerOutcome,
 	type ClaudeWorkerTelemetry,
 	claudeKeyPauses,
@@ -156,7 +157,13 @@ import {
 	cloudNativeContextWithPromptCacheKey,
 	cloudNativePromptCacheKey,
 } from "./cloud-native-context-composition.ts";
-import { assertNativeEngine, type NativeRuntimeFailureStage, tagNativeRuntimeFailure } from "./cloud-native-failure.ts";
+import {
+	assertNativeEngine,
+	CLAUDE_MODEL_NOT_ALLOWED_CODE,
+	type NativeRuntimeFailureStage,
+	nameNativeRuntimeFailure,
+	tagNativeRuntimeFailure,
+} from "./cloud-native-failure.ts";
 import type { NativeIsolationConfiguration } from "./cloud-native-isolation.ts";
 import {
 	type NativeCloudExecutionDriver,
@@ -208,7 +215,7 @@ import {
 import { CloudRunResumeRpc } from "./cloud-run-resume.ts";
 import { recordCloudRunTelemetrySummary } from "./cloud-run-telemetry.ts";
 import { NATIVE_AUTHORITY_LEASE_SECONDS } from "./cloud-runner-broker.ts";
-import { assertCloudRuntimeBundle } from "./cloud-runtime-bundle.ts";
+import { assertCloudRuntimeBundle, assertRunOfCloudRuntimeBundle } from "./cloud-runtime-bundle.ts";
 import {
 	assertCloudRuntimeObservationBatchReceipt,
 	CloudRuntimeObservability,
@@ -908,7 +915,11 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 				CLOUD_PAIRED_REQUEST_TIMEOUT_MS,
 			);
 			wakeRequest.catch(() => undefined);
-			const context = parseCloudNativeCompanyContext(await contextRequest, binding);
+			const described = await contextRequest;
+			stage = "bundle-compatibility";
+			assertRunOfCloudRuntimeBundle(described);
+			stage = "company-context";
+			const context = parseCloudNativeCompanyContext(described, binding);
 			isGeminiRun = context.gemini !== undefined;
 			const agentFolders = cloudAgentFolderPlace(context);
 			stage = "bundle-compatibility";
@@ -3668,6 +3679,11 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 					stepHighlights: workerTelemetry?.stepHighlights ?? [],
 				});
 				runSignal.throwIfAborted();
+				if (outcome.claudeSide === "model_not_allowed")
+					throw nameNativeRuntimeFailure(
+						tagNativeRuntimeFailure(new Error(outcome.summary), "claude-worker", "provider_failed"),
+						CLAUDE_MODEL_NOT_ALLOWED_CODE,
+					);
 				const keySignal = binding.nativeHarness === "claude-code" ? claudeKeyPauses(outcome) : null;
 				if (outcome.key && keySignal) {
 					if (keySignal === "usage_limit" && outcome.key.holdUntil) input.onClaudeLimit(outcome.key.holdUntil);
@@ -3838,7 +3854,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 
 	async #claudeWorkerFellBack(
 		binding: CloudNativeToolBinding,
-		reason: Exclude<NonNullable<ClaudeWorkerOutcome["claudeSide"]>, "key">,
+		reason: Exclude<ClaudeWorkerClaudeSide, "key" | "model_not_allowed">,
 		changed: readonly string[],
 		signal: AbortSignal,
 	): Promise<boolean> {

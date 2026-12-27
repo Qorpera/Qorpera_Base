@@ -102,7 +102,7 @@ async function session(input: {
 			},
 		},
 		boundary,
-		model: "claude-opus-5-5",
+		model: "claude-opus-5-6",
 		effort: "high",
 		root,
 		prompt: "Hello",
@@ -128,6 +128,9 @@ async function session(input: {
 	};
 }
 
+const NO_DATA_KEPT =
+	"API Error: 400 In order to access this model, your organization or workspace must have data retention enabled.";
+
 describe("runCloudClaudeToolSession", () => {
 	it("runs a turn: every result is recorded before Claude Code gets it", async () => {
 		const ran = await session({
@@ -140,8 +143,8 @@ describe("runCloudClaudeToolSession", () => {
 		});
 		expect(ran.error).toBeUndefined();
 		expect(ran.result).toMatchObject({
-			providerSessionId: "claude-code:2.1.325:11111111-1111-4111-8111-111111111111",
-			codexVersion: "2.1.325",
+			providerSessionId: "claude-code:2.1.358:11111111-1111-4111-8111-111111111111",
+			codexVersion: "2.1.358",
 			toolCalls: 2,
 			fencedRequests: 3,
 		});
@@ -194,7 +197,6 @@ describe("runCloudClaudeToolSession", () => {
 			"a tool too many",
 			{ tools: ["Read", "mcp__qorpera__read_file", "mcp__qorpera__report_work", "mcp__qorpera__send_message"] },
 		],
-		["another model", { model: "claude-haiku-5-5" }],
 		["an API key", { apiKeySource: "ANTHROPIC_API_KEY" }],
 		[
 			"another server",
@@ -678,7 +680,7 @@ describe("a turn paid by an API key", () => {
 		expect(ran.reports.at(-1)).toMatchObject({
 			claudeLoginId: "22222222-2222-4222-8222-222222222222",
 			part: "turn",
-			models: [{ model: "claude-opus-5-5", input: 200, output: 14 }],
+			models: [{ model: "claude-opus-5-6", input: 200, output: 14 }],
 			problem: null,
 		});
 		expect(new Set(ran.reports.map((report) => report.processId)).size).toBe(1);
@@ -695,6 +697,29 @@ describe("a turn paid by an API key", () => {
 		};
 		const ran = key ? await keyed({ script }) : await session({ script });
 		expect(String(ran.error)).toContain("did not start as Qorpera runs it");
+		expect(ran.claude.results).toEqual([]);
+	});
+
+	it.each<[string, boolean, FakeClaudeEvent, FakeClaudeEvent]>([
+		["starts on another model", false, { model: "claude-sonnet-5-6" }, {}],
+		["starts a key on another model", true, { model: "claude-opus-5-5" }, {}],
+		["is told no data is kept", false, {}, { api_error_status: 400, result: NO_DATA_KEPT }],
+		["is told no data is kept, on a key", true, {}, { api_error_status: 400, result: NO_DATA_KEPT }],
+		[
+			"is refused the model",
+			false,
+			{},
+			{ api_error_status: 403, api_error_type: "permission_error", result: "API Error: 403 model: claude-opus-5-6" },
+		],
+	])("says the organisation does not allow the model when Claude Code %s", async (_what, key, started, refused) => {
+		const script: FakeClaudeScript = async (claude) => {
+			await claude.init({ ...(key ? { apiKeySource: "ANTHROPIC_API_KEY" } : {}), ...started });
+			if (Object.keys(started).length > 0) await claude.answer("", [{ id: "toolu_1", name: "read_file" }]);
+			claude.result({ is_error: true, ...refused });
+		};
+		const ran = key ? await keyed({ script }) : await session({ script });
+		expect(nativeProviderFailureCode(ran.error)).toBe("CLAUDE_MODEL_NOT_ALLOWED");
+		expect(nativeRuntimeFailureMetadata(ran.error)).toMatchObject({ usageSignal: null });
 		expect(ran.claude.results).toEqual([]);
 	});
 
@@ -787,8 +812,8 @@ describe("a turn paid by an API key", () => {
 				}
 				const spentBy = (total: number) => ({
 					total_cost_usd: total,
-					modelUsage: { "claude-opus-5-5": { inputTokens: total * 100 } },
-					model_usage_since_last_result: { "claude-opus-5-5": { inputTokens: 100, costUSD: 1 } },
+					modelUsage: { "claude-opus-5-6": { inputTokens: total * 100 } },
+					model_usage_since_last_result: { "claude-opus-5-6": { inputTokens: 100, costUSD: 1 } },
 				});
 				if (message === 1) {
 					await claude.init();

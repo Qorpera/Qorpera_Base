@@ -57,7 +57,7 @@ export function isCloudRuntimeRoutineEffort(value: unknown): value is CloudRunti
 
 export const CLOUD_RUNTIME_CLAUDE_MODELS = Object.freeze({
 	"claude-fable-5-2": "Fable 5.2",
-	"claude-opus-5-5": "Opus 5.5",
+	"claude-opus-5-6": "Opus 5.6",
 } as const);
 
 export type CloudRuntimeClaudeModel = keyof typeof CLOUD_RUNTIME_CLAUDE_MODELS;

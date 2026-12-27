@@ -820,7 +820,7 @@ describe("shared execution provider backend", () => {
 	it("admits a run a Claude login pays for", async () => {
 		const f = await fixture();
 		const sponsor = { ...work().sponsor, provider: "anthropic", nativeHarness: "claude-code" };
-		const modelPolicy = { ...work().modelPolicy, provider: "anthropic", model: "claude-opus-5-5" };
+		const modelPolicy = { ...work().modelPolicy, provider: "anthropic", model: "claude-opus-5-6" };
 		await f.backend.acquire(runId, work({ sponsor, modelPolicy }), new AbortController().signal);
 		expect(await liveJournalNames(f)).toHaveLength(1);
 	});
@@ -829,7 +829,7 @@ describe("shared execution provider backend", () => {
 		const f = await fixture({ claudeRuns: false });
 		const signal = new AbortController().signal;
 		const sponsor = { ...work().sponsor, provider: "anthropic", nativeHarness: "claude-code" };
-		const modelPolicy = { ...work().modelPolicy, provider: "anthropic", model: "claude-opus-5-5" };
+		const modelPolicy = { ...work().modelPolicy, provider: "anthropic", model: "claude-opus-5-6" };
 		const refused = await f.backend.acquire(runId, work({ sponsor, modelPolicy }), signal).catch((value) => value);
 		expect(refused).toMatchObject({ state: "deferred", reason: "NODE_NOT_PREFERRED" });
 		expect(f.provisioned).toBe(0);

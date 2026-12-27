@@ -12,7 +12,7 @@ import {
 	type CloudAgentSendReceipt,
 } from "@qorpera/runtime/cloud-agent-mouth";
 import { CLAUDE_BOX_TOOLS, type ClaudeCodeBox, type ClaudeCodeBoxOptions } from "@qorpera/runtime/cloud-claude-box";
-import { CLAUDE_WORKER_CATALOG } from "@qorpera/runtime/cloud-claude-worker";
+import { CLAUDE_WORKER_CATALOG, runClaudeWorker } from "@qorpera/runtime/cloud-claude-worker";
 import { HttpCloudCompanyPathControl } from "@qorpera/runtime/cloud-company-path-control";
 import type { CloudCompanyPathControl, CloudCompanyPathRpc } from "@qorpera/runtime/cloud-company-path-gateway";
 import type {
@@ -67,6 +67,11 @@ import { COMPACT_EFFORT, COMPACT_MODEL } from "@qorpera/runtime/memory-tree/comp
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "vitest";
 import { FakeClaude, type FakeClaudeScript, fakeClaudeBox } from "./fixtures/fake-claude-code.ts";
 import { nativeCompanyContextFixture } from "./fixtures/native-company-context-fixture.ts";
+
+vi.mock("../src/cloud-claude-worker.ts", async (load) => {
+	const real = await load<typeof import("../src/cloud-claude-worker.ts")>();
+	return { ...real, runClaudeWorker: vi.fn(real.runClaudeWorker) };
+});
 
 const subagentTools = ["subagent_spawn", "subagent_wait", "subagent_status", "subagent_cancel"];
 const rpcFixture = fileURLToPath(new URL("./fixtures/codex-boundary-rpc-fixture.cjs", import.meta.url));
@@ -1712,7 +1717,7 @@ it("hands a defaulted worker's run on a node without Claude Code back to Codex, 
 	);
 	const result = await f.runtime.execute(f.request, f.identityRoot, new AbortController().signal);
 	expect(result).toMatchObject({
-		providerSessionId: "claude-code/2.1.325/none/none/not-carried",
+		providerSessionId: "claude-code/2.1.358/none/none/not-carried",
 		delivery: { messageCount: 0, finalMessageId: null },
 	});
 	const calls = f.pathCall.mock.calls.map(([method]) => method);
@@ -1956,6 +1961,59 @@ it.each([
 		else expect(answer).toMatchObject({ delivery: { messageCount: 0, finalMessageId: null } });
 	},
 );
+
+it("ends a Claude Code worker's run as a model its organisation does not allow, with no fallback and no signal", async () => {
+	const f = await fixture(
+		"company-claude-worker",
+		false,
+		undefined,
+		false,
+		false,
+		10_000,
+		false,
+		{},
+		{
+			homeChannel: () => ({ open: vi.fn() }) as never,
+			claudeWorker: {
+				logins: {
+					origin: "https://vault.example",
+					runtimeToken: "t".repeat(43),
+					companyId: randomUUID(),
+					holder: () => "holder",
+					fetch: vi.fn(async () => new Response(null, { status: 500 })),
+				},
+			},
+		},
+	);
+	const original = f.pathCall.getMockImplementation()!;
+	f.pathCall.mockImplementation(async (method, args, signal) => {
+		if (method === "qorpera_company_home_available")
+			return {
+				schema: "qorpera.company-home/v1",
+				available: true,
+				machine: "home-a",
+				machineId: "33333333-3333-4333-8333-333333333333",
+			};
+		if (method === "qorpera_claude_worker_run_facts")
+			return { schema: "qorpera.claude-worker-run-facts/v1", member: "Ada", outputs: [] };
+		return original(method, args, signal);
+	});
+	vi.mocked(runClaudeWorker).mockResolvedValueOnce({
+		outcome: "blocked",
+		summary: "The member's Claude organisation does not allow this model.",
+		steps: 0,
+		claudeSide: "model_not_allowed",
+	});
+	const error = await f.runtime
+		.execute(f.request, f.identityRoot, new AbortController().signal)
+		.catch((thrown: unknown) => thrown);
+	expect(nativeProviderFailureCode(error)).toBe("CLAUDE_MODEL_NOT_ALLOWED");
+	expect(nativeRuntimeFailureMetadata(error)).toMatchObject({ stage: "claude-worker", usageSignal: null });
+	const calls = f.pathCall.mock.calls.map(([method]) => String(method));
+	expect(calls).not.toContain("qorpera_claude_worker_fall_back");
+	expect(calls).not.toContain("qorpera_record_provider_usage_signal");
+	expect(calls.some((method) => method.startsWith("qorpera_folder_worker_commit"))).toBe(false);
+});
 
 // Every database call the Claude Code worker's run makes through the runtime's path control is one a real host can make:
 // in HttpCloudCompanyPathControl's list and in the native host dispatch's (NATIVE_HOST_CALLS). The suite's stand-in path
@@ -3965,12 +4023,12 @@ describe("Gemini 4 Neon conversation runs", () => {
 					}
 				: {}),
 		});
-		const paid = { provider: "anthropic", nativeHarness: "claude-code", model: "claude-opus-5-5" } as const;
+		const paid = { provider: "anthropic", nativeHarness: "claude-code", model: "claude-opus-5-6" } as const;
 		Object.assign(f.request.authority, paid);
 		Object.assign(f.binding, paid);
 		Object.assign(f.context.identity, paid);
 		Object.assign(f.authority.identity, paid);
-		f.context.claude = { model: "claude-opus-5-5", effort: "high" };
+		f.context.claude = { model: "claude-opus-5-6", effort: "high" };
 		const original = f.pathCall.getMockImplementation()!;
 		f.pathCall.mockImplementation(async (method, args, signal) =>
 			method === "qorpera_record_claude_run_usage" || method === "qorpera_record_provider_usage_signal"
@@ -4006,10 +4064,10 @@ describe("Gemini 4 Neon conversation runs", () => {
 			{ home: true },
 		);
 		const result = await f.runtime.execute(f.request, f.identityRoot, new AbortController().signal);
-		expect(result.providerSessionId).toMatch(/^claude-code:2\.1\.325:/);
+		expect(result.providerSessionId).toMatch(/^claude-code:2\.1\.358:/);
 		expect(result.delivery.messageCount).toBe(1);
 		const [claude] = f.boxes;
-		expect(claude?.options).toMatchObject({ model: "claude-opus-5-5", effort: "high" });
+		expect(claude?.options).toMatchObject({ model: "claude-opus-5-6", effort: "high" });
 		expect(claude?.options.system).not.toContain("# Claude for this conversation");
 		const offered = (claude?.offered ?? []).map((entry) => `${entry.name} ${entry.description}`).join(" ");
 		expect(offered).toContain("send_message");
@@ -4018,6 +4076,23 @@ describe("Gemini 4 Neon conversation runs", () => {
 		expect(rpcCalls(f, "qorpera_company_home_available")).toHaveLength(0);
 		expect(rpcCalls(f, "qorpera_record_provider_usage_signal")).toHaveLength(0);
 		await expect(readFile(f.evidence, "utf8")).rejects.toThrow();
+	});
+
+	it.each([
+		["another release's bundle", "e".repeat(64), "bundle-compatibility"],
+		["this bundle", undefined, "company-context"],
+	])("runs no turn on a model that is gone, and names %s first", async (_what, sha256, stage) => {
+		const f = await claudeFixture(async () => undefined);
+		Object.assign(f.context, { claude: { model: "claude-opus-5-5", effort: "high" } });
+		if (sha256) Object.assign(f.context.identity, { runtimeBundleSha256: sha256 });
+		const error = await f.runtime
+			.execute(f.request, f.identityRoot, new AbortController().signal)
+			.catch((thrown: unknown) => thrown);
+		expect(nativeRuntimeFailureMetadata(error)).toMatchObject({ stage });
+		expect(nativeProviderFailureCode(error)).toMatch(
+			sha256 ? /^NATIVE_BUNDLE_COMPATIBILITY:/ : /^NATIVE_COMPANY_CONTEXT:/,
+		);
+		expect(f.boxes).toEqual([]);
 	});
 
 	it("records a Claude plan's limit with its reset on the run's own login", async () => {
@@ -4112,7 +4187,7 @@ describe("Gemini 4 Neon conversation runs", () => {
 		);
 		expect(execute).toHaveBeenCalledTimes(1);
 		const context = execute.mock.calls[0]?.[3] as Record<string, unknown>;
-		expect(context.claude).toEqual({ model: "claude-opus-5-5", effort: "high" });
+		expect(context.claude).toEqual({ model: "claude-opus-5-6", effort: "high" });
 		for (const absent of ["pictures", "voice", "gemini", "inboxMail"]) expect(context).not.toHaveProperty(absent);
 		expect(rpcCalls(f, "qorpera_record_provider_usage_signal").map(([, args]) => args)).toMatchObject([
 			{ p_signal_kind: "usage_limit", p_resets_at: resetsAt },
@@ -4778,7 +4853,7 @@ describe("Gemini 4 Neon conversation runs", () => {
 			turnId: randomUUID(),
 			vmId: randomUUID(),
 			harness: "claude-code",
-			claude: { model: "claude-opus-5-5", effort: "high" },
+			claude: { model: "claude-opus-5-6", effort: "high" },
 			workspaceKind: surface.workspaceKind,
 			surfaceSessionId: ids.sessionId,
 			repository,
@@ -4798,7 +4873,7 @@ describe("Gemini 4 Neon conversation runs", () => {
 						parentRunId: null,
 						species: "coding",
 						harness: "claude-code",
-						claude: { model: "claude-opus-5-5", effort: "high" },
+						claude: { model: "claude-opus-5-6", effort: "high" },
 						surfaceSession: {
 							sessionId: ids.sessionId,
 							surfaceId: ids.surfaceId,
@@ -4863,7 +4938,7 @@ describe("Gemini 4 Neon conversation runs", () => {
 			expect(turn.result?.providerSessionId).toContain("claude-code/");
 			const [box] = turn.boxes;
 			expect(turn.boxes).toHaveLength(1);
-			expect(box?.options).toMatchObject({ model: "claude-opus-5-5", effort: "high", noAccountMemory: true });
+			expect(box?.options).toMatchObject({ model: "claude-opus-5-6", effort: "high", noAccountMemory: true });
 			const offered = box?.claude.offered.map((tool) => tool.name) ?? [];
 			expect(offered).toEqual(expect.arrayContaining([...turn.surface.tools, "coding_finish", "coding_ask"]));
 			for (const absent of ["make_picture", "narrate_explainer", "subagent_spawn"])

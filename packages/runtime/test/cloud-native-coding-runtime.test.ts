@@ -3008,10 +3008,10 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 		try {
 			const f = fixture();
 			f.coding.harness = "claude-code";
-			f.coding.model = "claude-opus-5-5";
-			(f.coding as Record<string, unknown>).claude = { model: "claude-opus-5-5", effort: "high" };
+			f.coding.model = "claude-opus-5-6";
+			(f.coding as Record<string, unknown>).claude = { model: "claude-opus-5-6", effort: "high" };
 			(f.turn.wake.payload as Record<string, unknown>).harness = "claude-code";
-			(f.turn.wake.payload as Record<string, unknown>).claude = { model: "claude-opus-5-5", effort: "high" };
+			(f.turn.wake.payload as Record<string, unknown>).claude = { model: "claude-opus-5-6", effort: "high" };
 			(f.turn.wake.payload as Record<string, unknown>).coding = { harness: "claude-code" };
 			const recordChange = vi.fn().mockResolvedValue({ changeId: randomUUID(), seq: 1, openChangeCount: 1 });
 			f.turn.surfaceSession = {
@@ -3050,7 +3050,7 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 			const launch = vi.fn(async (options) => {
 				expect(options.homeFolders).toEqual(CLAUDE_BOX_CODING_FOLDERS);
 				expect(options.cwd).toBe(`/company/code/qorpera/test/worktrees/${f.scope.workerId}`);
-				expect(options.model).toBe("claude-opus-5-5");
+				expect(options.model).toBe("claude-opus-5-6");
 				expect(options.effort).toBe("high");
 				expect(options.mcp?.serverName).toBe("qorpera");
 				expect(options.tmpDir).toMatch(/^\/tmp\/qc-[0-9a-f]{12}$/);
@@ -3074,7 +3074,7 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 							subtype: "init",
 							apiKeySource: "none",
 							session_id: "claude-sess-1",
-							model: "claude-opus-5-5",
+							model: "claude-opus-5-6",
 							tools: [
 								...CLAUDE_BOX_TOOLS,
 								"mcp__qorpera__coding_record_change",
@@ -3159,7 +3159,7 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 			const out = await runtime.execute(f.request, identityRoot, f.context.signal, f.turn);
 			expect(runCloudNativeRunToolSession).not.toHaveBeenCalled();
 			expect(out.providerSessionId).toContain("claude-code/");
-			expect(out.providerSessionId).toContain("claude-opus-5-5");
+			expect(out.providerSessionId).toContain("claude-opus-5-6");
 			expect(recordChange).toHaveBeenCalledTimes(1);
 			expect(recordUsage).toHaveBeenCalledTimes(1);
 			expect(f.coding.submission).toMatchObject({ kind: "finish", headSha: "b".repeat(40), state: "submitted" });
@@ -3191,8 +3191,8 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 		const makeClaudeFixture = (logins: ClaudeWorkerLogins, lines: readonly string[] = []) => {
 			const f = fixture();
 			f.coding.harness = "claude-code";
-			f.coding.model = "claude-opus-5-5";
-			(f.coding as Record<string, unknown>).claude = { model: "claude-opus-5-5", effort: "high" };
+			f.coding.model = "claude-opus-5-6";
+			(f.coding as Record<string, unknown>).claude = { model: "claude-opus-5-6", effort: "high" };
 			(f.turn.wake.payload as Record<string, unknown>).harness = "claude-code";
 			(f.turn.wake.payload as Record<string, unknown>).coding = { harness: "claude-code" };
 			const close = vi.fn().mockResolvedValue(undefined);
@@ -3252,7 +3252,7 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 					subtype: "init",
 					apiKeySource: "none",
 					session_id: "s-lim",
-					model: "claude-opus-5-5",
+					model: "claude-opus-5-6",
 					tools: [...CLAUDE_BOX_TOOLS, "mcp__qorpera__coding_finish", "mcp__qorpera__coding_ask"],
 				}),
 				JSON.stringify({
@@ -3275,7 +3275,7 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 					subtype: "init",
 					apiKeySource: "none",
 					session_id: "s-bad",
-					model: "claude-opus-5-5",
+					model: "claude-opus-5-6",
 					tools: [...CLAUDE_BOX_TOOLS, "mcp__evil__exec"],
 				}),
 			]);
@@ -3288,7 +3288,7 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 					subtype: "init",
 					apiKeySource: "none",
 					session_id: "s-none",
-					model: "claude-opus-5-5",
+					model: "claude-opus-5-6",
 					tools: [...CLAUDE_BOX_TOOLS, "mcp__qorpera__coding_finish", "mcp__qorpera__coding_ask"],
 				}),
 				JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "Forgot to submit." }),
@@ -3323,7 +3323,7 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 		subtype: "init",
 		apiKeySource: "none",
 		session_id: "s-paid",
-		model: "claude-opus-5-5",
+		model: "claude-opus-5-6",
 		tools: [...CLAUDE_BOX_TOOLS, "mcp__qorpera__coding_finish", "mcp__qorpera__coding_ask"],
 	};
 	const RESETS_AT = Math.floor(Date.now() / 1000) + 3600;
@@ -3334,6 +3334,12 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 		is_error: true,
 		api_error_status: status,
 	});
+
+	const NO_DATA_KEPT = {
+		...refusedWith(400),
+		result:
+			"API Error: 400 In order to access this model, your organization or workspace must have data retention enabled.",
+	};
 
 	async function claudeTurn(input: {
 		paid: boolean;
@@ -3352,10 +3358,10 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 		Object.assign(f.coding, { claude: { model: "claude-fable-5-2", effort: "low" } });
 		Object.assign(f.turn.wake.payload, { harness: "claude-code", coding: { harness: "claude-code" } });
 		if (input.paid) {
-			const paid = { provider: "anthropic", nativeHarness: "claude-code", model: "claude-opus-5-5" } as const;
+			const paid = { provider: "anthropic", nativeHarness: "claude-code", model: "claude-opus-5-6" } as const;
 			Object.assign(f.binding, paid);
 			Object.assign(f.authority.identity, paid);
-			f.turn.claude = { model: "claude-opus-5-5", effort: "high" };
+			f.turn.claude = { model: "claude-opus-5-6", effort: "high" };
 		}
 		const limits: string[] = [];
 		f.turn.onClaudeLimit = (resetsAt) => limits.push(resetsAt);
@@ -3371,7 +3377,10 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 			});
 			return {
 				lines: (async function* () {
-					for (const event of events) yield JSON.stringify(event);
+					for (const event of events)
+						yield JSON.stringify(
+							"model" in event && event.model === CLAUDE_INIT.model ? { ...event, model: options.model } : event,
+						);
 					if (input.wait) await closing;
 				})(),
 				exited: Promise.resolve(1),
@@ -3444,6 +3453,23 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 			0,
 		],
 		["a refused sign-in", [CLAUDE_INIT, refusedWith(401)], "CODING_CLAUDE_SIGNED_OUT", "sign_in_refused", 0],
+		["another model", [{ ...CLAUDE_INIT, model: "claude-sonnet-5-6" }], "CODING_CLAUDE_MODEL_NOT_ALLOWED", null, 0],
+		["no data kept", [CLAUDE_INIT, NO_DATA_KEPT], "CODING_CLAUDE_MODEL_NOT_ALLOWED", null, 0],
+		[
+			"a refused model",
+			[
+				CLAUDE_INIT,
+				{ type: "assistant", error: "authentication_failed", message: { content: [] } },
+				{
+					...refusedWith(403),
+					api_error_type: "permission_error",
+					result: "API Error: 403 model: claude-opus-5-6",
+				},
+			],
+			"CODING_CLAUDE_MODEL_NOT_ALLOWED",
+			null,
+			0,
+		],
 		["an outage", [CLAUDE_INIT, refusedWith(529)], "CODING_CLAUDE_UNAVAILABLE", "provider_outage", 0],
 		[
 			"a limit it got past",
@@ -3494,11 +3520,23 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 		{
 			type: "stream_event",
 			parent_tool_use_id: null,
-			event: { type: "message_start", message: { id, model: "claude-opus-5-5", usage: { input_tokens: 100 } } },
+			event: { type: "message_start", message: { id, model: "claude-opus-5-6", usage: { input_tokens: 100 } } },
 		},
 		{ type: "stream_event", parent_tool_use_id: null, event: { type: "message_delta", usage: { output_tokens: 7 } } },
 		{ type: "stream_event", parent_tool_use_id: null, event: { type: "message_stop" } },
 	];
+
+	it("names a model the key's organisation does not allow, with no hold on the key", async () => {
+		for (const events of [
+			[KEY_INIT, NO_DATA_KEPT],
+			[{ ...KEY_INIT, model: "claude-opus-5-5" }, ...answered("a")],
+		]) {
+			const ran = await claudeTurn({ paid: true, open: keyed(), events });
+			expect(nativeProviderFailureCode(ran.error)).toBe("CODING_CLAUDE_MODEL_NOT_ALLOWED");
+			expect(nativeRuntimeFailureMetadata(ran.error)?.usageSignal).toBeNull();
+			expect(ran.reports.flatMap((report) => report.problem ?? [])).toEqual([]);
+		}
+	});
 
 	it("hands coding a key and its own folder, writes no login, and stops on another credential", async () => {
 		const ran = await claudeTurn({ paid: true, open: keyed(), events: [KEY_INIT, refusedWith(403)] });
@@ -3613,8 +3651,8 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 			is_error: false,
 			result: "",
 			total_cost_usd: cost,
-			modelUsage: { "claude-opus-5-5": { inputTokens: 100 * (cost / own), outputTokens: 7 * (cost / own) } },
-			model_usage_since_last_result: { "claude-opus-5-5": { inputTokens: 100, outputTokens: 7, costUSD: own } },
+			modelUsage: { "claude-opus-5-6": { inputTokens: 100 * (cost / own), outputTokens: 7 * (cost / own) } },
+			model_usage_since_last_result: { "claude-opus-5-6": { inputTokens: 100, outputTokens: 7, costUSD: own } },
 		});
 		const ran = await claudeTurn({
 			paid: true,
@@ -3649,7 +3687,7 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 	it("runs the paid model and keeps the account's email and memory out of a turn a Claude login pays for", async () => {
 		const paid = await claudeTurn({ paid: true, events: [CLAUDE_INIT, refusedWith(429)] });
 		expect(paid.launch.mock.calls[0]?.[0]).toMatchObject({
-			model: "claude-opus-5-5",
+			model: "claude-opus-5-6",
 			effort: "high",
 			noAccountMemory: true,
 		});
@@ -3696,7 +3734,7 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 
 	it("refuses a Codex coding turn on a Claude login before it reads the turn", async () => {
 		const f = fixture();
-		const paid = { provider: "anthropic", nativeHarness: "claude-code", model: "claude-opus-5-5" } as const;
+		const paid = { provider: "anthropic", nativeHarness: "claude-code", model: "claude-opus-5-6" } as const;
 		Object.assign(f.binding, paid);
 		Object.assign(f.authority.identity, paid);
 		await expect(f.runtime.execute(f.request, "/nowhere", f.context.signal, f.turn)).rejects.toThrow(
@@ -3713,8 +3751,8 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 		try {
 			const f = fixture();
 			f.coding.harness = "claude-code";
-			f.coding.model = "claude-opus-5-5";
-			(f.coding as Record<string, unknown>).claude = { model: "claude-opus-5-5", effort: "high" };
+			f.coding.model = "claude-opus-5-6";
+			(f.coding as Record<string, unknown>).claude = { model: "claude-opus-5-6", effort: "high" };
 			(f.turn.wake.payload as Record<string, unknown>).harness = "claude-code";
 			(f.turn.wake.payload as Record<string, unknown>).coding = { harness: "claude-code" };
 			const logins: ClaudeWorkerLogins = {
@@ -3746,7 +3784,7 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 							subtype: "init",
 							apiKeySource: "none",
 							session_id: "claude-stop-1",
-							model: "claude-opus-5-5",
+							model: "claude-opus-5-6",
 							tools: [...CLAUDE_BOX_TOOLS, "mcp__qorpera__coding_finish", "mcp__qorpera__coding_ask"],
 						});
 						const sock = connect(socketPath);
@@ -3832,8 +3870,8 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 		try {
 			const f = fixture();
 			f.coding.harness = "claude-code";
-			f.coding.model = "claude-opus-5-5";
-			Object.assign(f.coding, { claude: { model: "claude-opus-5-5", effort: "high" } });
+			f.coding.model = "claude-opus-5-6";
+			Object.assign(f.coding, { claude: { model: "claude-opus-5-6", effort: "high" } });
 			Object.assign(f.turn.wake.payload, { harness: "claude-code", coding: { harness: "claude-code" } });
 			const reports: ClaudeKeyReport[] = [];
 			const machineClosed = vi.fn(async () => undefined);
@@ -3919,8 +3957,8 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 		try {
 			const f = fixture();
 			f.coding.harness = "claude-code";
-			f.coding.model = "claude-opus-5-5";
-			(f.coding as Record<string, unknown>).claude = { model: "claude-opus-5-5", effort: "high" };
+			f.coding.model = "claude-opus-5-6";
+			(f.coding as Record<string, unknown>).claude = { model: "claude-opus-5-6", effort: "high" };
 			(f.turn.wake.payload as Record<string, unknown>).harness = "claude-code";
 			(f.turn.wake.payload as Record<string, unknown>).coding = { harness: "claude-code" };
 			const logins: ClaudeWorkerLogins = {
@@ -3962,7 +4000,7 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 							subtype: "init",
 							apiKeySource: "none",
 							session_id: "claude-rec-1",
-							model: "claude-opus-5-5",
+							model: "claude-opus-5-6",
 							tools: [...CLAUDE_BOX_TOOLS, "mcp__qorpera__coding_finish", "mcp__qorpera__coding_ask"],
 						});
 						if (currentAttempt === 0) {
@@ -4045,8 +4083,8 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 
 			const fFail = fixture();
 			fFail.coding.harness = "claude-code";
-			fFail.coding.model = "claude-opus-5-5";
-			(fFail.coding as Record<string, unknown>).claude = { model: "claude-opus-5-5", effort: "high" };
+			fFail.coding.model = "claude-opus-5-6";
+			(fFail.coding as Record<string, unknown>).claude = { model: "claude-opus-5-6", effort: "high" };
 			(fFail.turn.wake.payload as Record<string, unknown>).harness = "claude-code";
 			(fFail.turn.wake.payload as Record<string, unknown>).coding = { harness: "claude-code" };
 			let failAttempt = 0;
@@ -4060,7 +4098,7 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 							subtype: "init",
 							apiKeySource: "none",
 							session_id: "claude-rec-fail",
-							model: "claude-opus-5-5",
+							model: "claude-opus-5-6",
 							tools: [...CLAUDE_BOX_TOOLS, "mcp__qorpera__coding_finish", "mcp__qorpera__coding_ask"],
 						});
 						yield JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "No submit." });
@@ -4114,8 +4152,8 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 		const prepClaude = () => {
 			const f = fixture();
 			f.coding.harness = "claude-code";
-			f.coding.model = "claude-opus-5-5";
-			(f.coding as Record<string, unknown>).claude = { model: "claude-opus-5-5", effort: "high" };
+			f.coding.model = "claude-opus-5-6";
+			(f.coding as Record<string, unknown>).claude = { model: "claude-opus-5-6", effort: "high" };
 			(f.turn.wake.payload as Record<string, unknown>).harness = "claude-code";
 			(f.turn.wake.payload as Record<string, unknown>).coding = { harness: "claude-code" };
 			return f;
@@ -4230,7 +4268,7 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 								subtype: "init",
 								apiKeySource: "none",
 								session_id: "claude-hang",
-								model: "claude-opus-5-5",
+								model: "claude-opus-5-6",
 								tools: [...CLAUDE_BOX_TOOLS, "mcp__qorpera__coding_finish", "mcp__qorpera__coding_ask"],
 							});
 							await stopped;
@@ -4345,13 +4383,13 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 			const f = fixture();
 			const surfaceSessionId = randomUUID();
 			f.coding.harness = "claude-code";
-			f.coding.model = "claude-opus-5-5";
+			f.coding.model = "claude-opus-5-6";
 			f.coding.repository = null as unknown as typeof f.coding.repository;
 			(f.coding as Record<string, unknown>).workspaceKind = "surface_folder";
 			(f.coding as Record<string, unknown>).surfaceSessionId = surfaceSessionId;
-			(f.coding as Record<string, unknown>).claude = { model: "claude-opus-5-5", effort: "high" };
+			(f.coding as Record<string, unknown>).claude = { model: "claude-opus-5-6", effort: "high" };
 			(f.turn.wake.payload as Record<string, unknown>).harness = "claude-code";
-			(f.turn.wake.payload as Record<string, unknown>).claude = { model: "claude-opus-5-5", effort: "high" };
+			(f.turn.wake.payload as Record<string, unknown>).claude = { model: "claude-opus-5-6", effort: "high" };
 			(f.turn.wake.payload as Record<string, unknown>).coding = {
 				harness: "claude-code",
 				workspaceKind: "surface_folder",
@@ -4407,7 +4445,7 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 							subtype: "init",
 							apiKeySource: "none",
 							session_id: "claude-studio-1",
-							model: "claude-opus-5-5",
+							model: "claude-opus-5-6",
 							tools: [
 								...CLAUDE_BOX_TOOLS,
 								"mcp__qorpera__stage_surface_patch",
