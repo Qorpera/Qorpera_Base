@@ -609,6 +609,150 @@ begin
 		'14: a fault in a key''s notice does not stop the pass');
 end $$;
 rollback to savepoint kmo_dead;
+create function pg_temp.kmo_stop(p_run jsonb, p_signal text, p_until timestamptz default null) returns numeric language plpgsql as $$
+declare v_job public.qorpera_runner_jobs;
+begin
+	p_run := p_run || (select jsonb_build_object('provider', run.model_provider, 'model', run.model_id) from pg_temp.cwf_run(p_run) as run);
+	perform pg_temp.kmo_begin(p_run);
+	perform public.qorpera_record_provider_usage_signal(p_run, p_signal, p_until);
+	perform public.qorpera_fail_runner_job((p_run ->> 'runnerId')::uuid, repeat('2', 64), (p_run ->> 'jobId')::uuid,
+		repeat('3', 64), 'Native provider bridge request failed (422) [code=NATIVE_CLAUDE_ENGINE:PROVIDER_FAILED]', false);
+	select * into v_job from public.qorpera_runner_jobs where id = (p_run ->> 'jobId')::uuid;
+	return case when v_job.status = 'queued' then round(extract(epoch from v_job.dispatch_deferred_until - now()) / 60) end;
+end $$;
+create function pg_temp.kmo_again(p_run jsonb) returns jsonb language plpgsql as $$
+begin
+	update public.qorpera_runner_jobs set dispatch_deferred_until = null, queued_at = clock_timestamp() - interval '1 second'
+	where id = (p_run ->> 'jobId')::uuid;
+	return pg_temp.base_start((p_run ->> 'runId')::uuid) || jsonb_build_object('nativeHarness', p_run ->> 'nativeHarness');
+end $$;
+create function pg_temp.kmo_kind(p_run jsonb) returns text language sql as $$
+	select coalesce(payload ->> 'pausedFor', 'usage_limit') from public.qorpera_execution_run_events
+	where run_id = (p_run ->> 'runId')::uuid and event_type = 'run_paused' order by id desc limit 1
+$$;
+create function pg_temp.kmo_effect(p_run jsonb) returns void language plpgsql as $$
+begin
+	perform pg_temp.base_claims('service_role');
+	perform public.qorpera_folder_send_coworker_message(p_run, pg_temp.clp_bob(), 'kmo-effect', 'One effect.', true);
+	perform pg_temp.base_assert(public.qorpera_run_had_effect((p_run ->> 'runId')::uuid), 'the run has done something');
+end $$;
+savepoint kmo_pauses;
+do $$
+declare v_kim constant uuid := pg_temp.key_kim(); v_key uuid := pg_temp.cis('key')::uuid; v_first jsonb := pg_temp.cis('one')::jsonb; v_run jsonb; v jsonb;
+	v_new uuid; v_wait numeric; v_way text; v_month timestamptz := pg_temp.kmo_month_end()::timestamptz; v_step integer; v_case record;
+begin
+	perform pg_temp.kmo_open(v_first);
+	foreach v_way in array array['raised', 'tried again', 'still held', 'held for longer'] loop
+		begin
+			if v_way = 'tried again' then
+				v := pg_temp.kmo_trouble(v_first, v_key, 'credit');
+				perform pg_temp.cis_member(v_kim, format('select public.qorpera_retry_claude_key(%L)', v_key));
+			else
+				perform pg_temp.key_spent(v_key, 50000000);
+				v := pg_temp.kmo_report(v_first, v_key, extensions.gen_random_uuid());
+				if v_way = 'raised' then perform pg_temp.kmo_cap(v_kim, v_key, 10000); end if;
+			end if;
+			v_wait := pg_temp.kmo_stop(v_first, 'usage_limit', case v_way when 'held for longer' then now() + interval '2 hours' else (v ->> 'holdUntil')::timestamptz end);
+			perform pg_temp.base_assert(case when v_way in ('raised', 'tried again') then v_wait <= 2
+				else abs(v_wait - extract(epoch from v_month - now()) / 60) < 2 end, '21: ' || v_way || ' while a tool ran, it waits ' || v_wait || ' minutes');
+			raise exception 'kmo-undo';
+		exception when raise_exception then if sqlerrm <> 'kmo-undo' then raise; end if;
+		end;
+	end loop;
+
+	begin
+		v_run := v_first;
+		for v_case in select * from (values (1, 1), (2, 10), (3, 60), (4, 360), (5, 360)) as listed(step, minutes) loop
+			v_wait := pg_temp.kmo_stop(v_run, 'usage_limit', v_month);
+			perform pg_temp.base_assert(v_wait = v_case.minutes, '21: a limit nobody recorded does not come back every minute: ' || v_case.step || ' waits ' || v_wait);
+			v_run := pg_temp.kmo_again(v_run);
+			perform pg_temp.kmo_open(v_run);
+		end loop;
+		raise exception 'kmo-undo';
+	exception when raise_exception then if sqlerrm <> 'kmo-undo' then raise; end if;
+	end;
+	begin
+		v_wait := pg_temp.kmo_stop(v_first, 'usage_limit');
+		perform pg_temp.base_assert(v_wait = 360, '21: nor one that names no time: ' || v_wait);
+		raise exception 'kmo-undo';
+	exception when raise_exception then if sqlerrm <> 'kmo-undo' then raise; end if;
+	end;
+
+	foreach v_way in array array['credit', 'own_limit', 'refused', 'held'] loop
+		begin
+			perform pg_temp.kmo_effect(v_first);
+			v_new := pg_temp.key_save(v_kim, 5000, true, true);
+			perform pg_temp.kmo_trouble(v_first, v_key, case v_way when 'held' then 'credit' else v_way end, case when v_way = 'own_limit' then now() + interval '20 days' end);
+			if v_way = 'held' then perform pg_temp.key_spent(v_new, 50000000); end if;
+			v_wait := pg_temp.kmo_stop(v_first, case v_way when 'refused' then 'sign_in_refused' else 'usage_limit' end,
+				case when v_way = 'own_limit' then now() + interval '20 days' end);
+			if v_way = 'held' then
+				perform pg_temp.base_assert(abs(v_wait - extract(epoch from v_month - now()) / 60) < 2, '22: the new key''s own hold counts: ' || v_wait);
+			else
+				perform pg_temp.base_assert(v_wait <= 2 and pg_temp.kmo_kind(v_first) = case v_way when 'refused' then 'sign_in_refused' else 'usage_limit' end,
+					'22: what a replaced key met holds its run a minute, ' || v_way || ': ' || coalesce(v_wait::text, 'ended'));
+				v_run := pg_temp.kmo_again(v_first);
+				perform pg_temp.base_assert(pg_temp.kmo_open(v_run) ->> 'claudeLoginId' = v_new::text, '22: and it goes on with the new one');
+				if v_way = 'refused' then
+					perform pg_temp.kmo_trouble(v_run, v_new, 'refused');
+					perform pg_temp.base_assert(pg_temp.kmo_stop(v_run, 'sign_in_refused') is null, '22: which ends it when it is refused itself, as before');
+				end if;
+			end if;
+			raise exception 'kmo-undo';
+		exception when raise_exception then if sqlerrm <> 'kmo-undo' then raise; end if;
+		end;
+	end loop;
+	perform pg_temp.kmo_effect(v_first);
+	perform pg_temp.base_assert(pg_temp.kmo_stop(v_first, 'sign_in_refused') is null, '22: so does one that was not replaced');
+end $$;
+rollback to savepoint kmo_pauses;
+do $$
+declare v_owner uuid := pg_temp.clp_owner(); v_run jsonb; v_way text; v_wait numeric;
+begin
+	perform pg_temp.cwf_end(pg_temp.cis('one')::jsonb);
+	perform pg_temp.cwf_use(pg_temp.cwf_one());
+	foreach v_way in array array['gpt-6.2-sol', 'claude-opus-5-5'] loop
+		begin
+			perform pg_temp.cis_default(v_owner, v_way);
+			v_run := pg_temp.cis_post(v_owner, pg_temp.cwf_carol(), 'Go');
+			perform pg_temp.base_assert(((pg_temp.cwf_run(v_run)).model_provider = 'anthropic') = (v_way like 'claude%'), '23: on ' || v_way);
+			begin
+				v_wait := pg_temp.kmo_stop(v_run, 'usage_limit', now() + interval '3 days');
+				perform pg_temp.base_assert(v_wait = 4320, '23: a limit''s own time holds as ever: ' || v_wait);
+				raise exception 'kmo-again';
+			exception when raise_exception then if sqlerrm <> 'kmo-again' then raise; end if;
+			end;
+			v_wait := pg_temp.kmo_stop(v_run, 'usage_limit');
+			perform pg_temp.base_assert(v_wait = 360, '23: and without one, six hours: ' || v_wait);
+			raise exception 'kmo-undo';
+		exception when raise_exception then if sqlerrm <> 'kmo-undo' then raise; end if;
+		end;
+	end loop;
+end $$;
+rollback to savepoint kmo_pauses;
+do $$
+declare v_owner uuid := pg_temp.clp_owner(); v_key uuid; v_talk jsonb; v_home uuid; v_run jsonb;
+	v_before integer; v_at timestamptz;
+begin
+	perform pg_temp.cwf_end(pg_temp.cis('one')::jsonb);
+	perform pg_temp.cis_default(v_owner, 'claude-opus-5-5');
+	v_key := pg_temp.key_save(v_owner, 5000, true);
+	v_talk := pg_temp.cis_post(v_owner, pg_temp.cwf_alice(), 'Go');
+	v_home := (pg_temp.key_helper(v_talk, 'helper-on-key', 'in-house', 'claude-code') ->> 'id')::uuid;
+	perform pg_temp.cwf_end(v_talk);
+	v_before := public.qorpera_claude_worker_active_count(v_owner);
+	perform pg_temp.base_assert(pg_temp.kmo_drain() = 1, '24: a helper the key pays for');
+	v_run := pg_temp.cwf_go(pg_temp.cwf_worker_wake(v_home));
+	perform pg_temp.kmo_open(v_run);
+	v_at := (pg_temp.kmo_trouble(v_run, v_key, 'credit') ->> 'holdUntil')::timestamptz;
+	perform pg_temp.base_assert(public.qorpera_claude_worker_active_count(v_owner) = v_before + 1, '24: at work it holds a place');
+	perform pg_temp.kmo_pause(v_run, v_at);
+	perform pg_temp.base_assert(public.qorpera_claude_worker_active_count(v_owner) = v_before, '24: held, it holds none: '
+		|| public.qorpera_claude_worker_active_count(v_owner));
+	perform pg_temp.cis_member(v_owner, format('select public.qorpera_retry_claude_key(%L)', v_key));
+	perform pg_temp.base_assert(public.qorpera_claude_worker_active_count(v_owner) = v_before + 1, '24: let go, it holds it again');
+end $$;
+rollback to savepoint kmo_pauses;
 create function pg_temp.kmo_held(p_run jsonb, p_login uuid, p_cents bigint) returns void language plpgsql as $$
 declare v jsonb;
 begin
