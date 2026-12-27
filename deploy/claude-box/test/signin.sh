@@ -1,11 +1,4 @@
 #!/bin/bash
-# C2i proof: the members' Claude sign-in on Claude Code 2.1.325 (the image's one pin) and on 2.1.231 (the old harness
-# pin, for comparison), with NO real sign-in: signin.ts drives the official `claude auth login --claudeai` with the
-# helper's own code (without the isolation here: the test VM's node is not the /usr/bin/node it needs; image.sh signin
-# runs it in the isolation on the image), as `nobody` in the login helper unit's hardening
-# (deploy/cloud-secret-broker/qorpera-model-login-helper.service, read by unit-props.py); a made-up code goes in and
-# Anthropic refuses it. As root on the test VM through run-on-node --sudo (with install: esbuild and the packager).
-# Usage: signin.sh [VERSION...]   (default: 2.1.231 2.1.325)
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/../../.." && pwd)
@@ -13,11 +6,11 @@ L=/home/tester/lanes/agent-box-C2i
 P=/opt/qorpera-c2i-proof
 B=/var/lib/c2i-proof
 VERSIONS=("$@")
-((${#VERSIONS[@]})) || VERSIONS=(2.1.231 2.1.325)
+. "$HERE/pin.sh"
+((${#VERSIONS[@]})) || VERSIONS=(2.1.231 "$CLAUDE_VERSION")
 say() { echo "$(date -u +%H:%M:%S) $*"; }
 
 install -d -m 0755 $L $L/cc $P
-pin_sha=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["artifact"]["sha256"])' "$REPO/deploy/first-node/native-claude/linux-x64-artifact.json")
 for v in "${VERSIONS[@]}"; do
 	if [[ ! -x $L/cc/$v/package/claude ]]; then
 		rm -rf "$L/cc/$v"; install -d -m 0755 "$L/cc/$v"
@@ -25,7 +18,7 @@ for v in "${VERSIONS[@]}"; do
 	fi
 	install -d -m 0755 "$P/claude-$v"
 	install -m 0555 "$L/cc/$v/package/claude" "$P/claude-$v/claude"
-	say "Claude Code $v: sha256 $(sha256sum "$P/claude-$v/claude" | cut -c1-16) $(stat -c %s "$P/claude-$v/claude") B$([[ $(sha256sum "$P/claude-$v/claude" | cut -d' ' -f1) == "$pin_sha" ]] && echo ', the pin of deploy/first-node/native-claude/linux-x64-artifact.json')"
+	say "Claude Code $v: sha256 $(sha256sum "$P/claude-$v/claude" | cut -c1-16) $(stat -c %s "$P/claude-$v/claude") B$(claude_is_pinned "$P/claude-$v/claude" && echo ', the pin of deploy/first-node/native-claude/linux-x64-artifact.json')"
 done
 npx esbuild "$HERE/signin.ts" --bundle --platform=node --format=esm --target=node22 --log-level=warning \
 	--alias:@qorpera/contracts=./packages/contracts/src/index.ts \

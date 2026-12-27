@@ -60,6 +60,12 @@ export const AGENTS: Record<string, string> = {
 	"Paused: it could not start with the access it had": "På pause: den kunne ikke starte med den adgang, den havde",
 	"Paused: no model account pays for it": "På pause: ingen modelkonto betaler for den",
 	"Paused: ChatGPT refused its last runs": "På pause: ChatGPT afviste de seneste kørsler",
+	"Paused: the Claude organisation does not allow its model": "På pause: Claude-organisationen tillader ikke modellen",
+	"Paused: the Claude API key can't use its model": "På pause: Claude API-nøglen kan ikke bruge modellen",
+	"Paused: the Claude organisation's settings do not allow it":
+		"På pause: Claude-organisationens indstillinger tillader det ikke",
+	"Paused: the account that pays refused its last runs":
+		"På pause: den konto, der betaler, afviste de seneste kørsler",
 	"Paused when its agent was archived": "Sat på pause, da dens agent blev arkiveret",
 	"{every} between {start} and {end}, {days} ({zone})": "{every} mellem {start} og {end}, {days} ({zone})",
 	"{every} between {start} and {end} ({zone})": "{every} mellem {start} og {end} ({zone})",

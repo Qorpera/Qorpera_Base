@@ -145,7 +145,7 @@ it("fails a Claude sign-in whose code Claude Code refused, and one the helper ca
 	const signIn = binding();
 	const target = { signInId: signIn.signInId, companyId: signIn.companyId };
 	await service.beginSignIn(signIn, signal());
-	expect(await service.submitCode({ ...target, code: "not-the-code-at-all" }, signal())).toEqual({
+	expect(await service.submitCode({ ...target, code: "not-the-code#at-all" }, signal())).toEqual({
 		status: "failed",
 		reason: "sign_in_not_completed",
 	});
@@ -358,8 +358,12 @@ it("refuses a wrong Claude code, a code for a Codex sign-in, and a request whose
 	const { service } = await claudeSignIns();
 	const signIns = new CloudModelLoginSignIns({ authority: w.authority, keyring: w.keyring, helper: service });
 	while ((await signIns.signIn(w.request, signal())).status === "preparing");
-	await expect(signIns.submitClaudeCode(w.code("x"), signal())).rejects.toBeInstanceOf(ClaudeCodeRefused);
-	await expect(signIns.submitClaudeCode(w.code("not-the-code-at-all"), signal())).rejects.toBeInstanceOf(
+	for (const unfinished of ["x", "anthropic-code-1234", "anthropic-code-1234#", "#state-5678", "a-code#b#c"])
+		await expect(signIns.submitClaudeCode(w.code(unfinished), signal())).rejects.toBeInstanceOf(ClaudeCodeRefused);
+	expect(await service.readSignIn({ signInId: w.loginId, companyId: w.companyId }, signal())).toMatchObject({
+		status: "awaiting_member",
+	});
+	await expect(signIns.submitClaudeCode(w.code("not-the-code#at-all"), signal())).rejects.toBeInstanceOf(
 		ClaudeCodeRefused,
 	);
 	expect(w.completions).toHaveLength(0);

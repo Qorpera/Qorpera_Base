@@ -391,11 +391,11 @@ describe("the kernel's shapes", () => {
 		const withoutRepo = parseCodingSession({
 			...wire,
 			harness: "claude-code",
-			model: "claude-opus-5-5",
+			model: "claude-opus-5-6",
 			repository: null,
 		});
 		expect(withoutRepo.harness).toBe("claude-code");
-		expect(withoutRepo.model).toBe("claude-opus-5-5");
+		expect(withoutRepo.model).toBe("claude-opus-5-6");
 		expect(withoutRepo.repository).toBeUndefined();
 	});
 
@@ -590,14 +590,20 @@ describe("the element in the thread", () => {
 		const opus = mount(
 			codingSession({
 				harness: "claude-code",
-				model: "claude-opus-5-5",
+				model: "claude-opus-5-6",
 				repository: undefined,
 			}),
 			{ events },
 		);
 		await settle();
-		expect(opus.element.el.querySelector(".coding-meta")?.textContent).toBe("Opus 5.5");
+		expect(opus.element.el.querySelector(".coding-meta")?.textContent).toBe("Opus 5.6");
 		expect(opus.element.el.querySelector(".coding-meta .coding-mono")).toBeNull();
+		const earlier = mount(
+			codingSession({ harness: "claude-code", model: "claude-opus-5-5", repository: undefined }),
+			{ events },
+		);
+		await settle();
+		expect(earlier.element.el.querySelector(".coding-meta")?.textContent).toBe("Opus 5.5");
 		const fable = mount(
 			codingSession({
 				harness: "claude-code",
@@ -1428,7 +1434,7 @@ describe("the element in the thread", () => {
 		]);
 
 		const claudeFailed = mount(
-			codingSession({ harness: "claude-code", model: "claude-opus-5-5", phase: "failed", workerState: "failed" }),
+			codingSession({ harness: "claude-code", model: "claude-opus-5-6", phase: "failed", workerState: "failed" }),
 			{
 				events: [
 					event(1, "failed", { code: "CODING_CLAUDE_SIGNED_OUT", summary: "Signed out" }, "executor"),

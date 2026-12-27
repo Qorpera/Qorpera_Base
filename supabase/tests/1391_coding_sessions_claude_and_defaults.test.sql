@@ -1,5 +1,16 @@
 -- @fixture 856_folder_company_creation.test.sql until "-- 4. No usable login"
 
+-- WHY: the newest activation among the migrations is of a runtime that knows Opus 5.5; what is tested here runs on the next.
+with made as (
+	insert into public.qorpera_runtime_bundles(bundle_key, version, manifest, sha256)
+	select next.bundle_key, next.version, next.manifest, encode(extensions.digest(convert_to(next.manifest::text, 'utf8'), 'sha256'), 'hex')
+	from (select bundle.bundle_key, (select max(version) + 1 from public.qorpera_runtime_bundles) as version,
+			jsonb_set(bundle.manifest, '{modelPolicy,claudeOpus}', '"claude-opus-5-6"') as manifest
+		from public.qorpera_active_runtime_bundle as active join public.qorpera_runtime_bundles as bundle on bundle.id = active.runtime_bundle_id
+		where active.singleton) as next
+	returning id, sha256)
+update public.qorpera_active_runtime_bundle set runtime_bundle_id = made.id, runtime_bundle_sha256 = made.sha256 from made where singleton;
+
 create function pg_temp.ccd_assert(p_condition boolean, p_message text)
 returns void language plpgsql as $$
 begin
@@ -243,7 +254,7 @@ begin
 	);
 
 	insert into public.qorpera_member_default_models(user_id, coding_model, coding_effort)
-	values (v_owner, 'claude-opus-5-5', 'high')
+	values (v_owner, 'claude-opus-5-6', 'high')
 	on conflict (user_id) do update set coding_model = excluded.coding_model, coding_effort = excluded.coding_effort;
 	v_sponsor := public.qorpera_surface_resolve_coding_sponsor(v_company_a, v_env_a, v_owner, true, null, false);
 	perform pg_temp.ccd_assert(
@@ -311,12 +322,12 @@ begin
 	perform pg_temp.ccd_assert(
 		v_sponsor ->> 'status' = 'ok'
 			and v_sponsor ->> 'harness' = 'claude-code'
-			and v_sponsor ->> 'claudeModel' = 'claude-opus-5-5',
+			and v_sponsor ->> 'claudeModel' = 'claude-opus-5-6',
 		'with Claude coding bundle active, implicit member with Claude login resolves to claude-code: ' || v_sponsor::text
 	);
 
 	insert into public.qorpera_member_default_models(user_id, coding_model, coding_effort)
-	values (v_owner, 'claude-opus-5-5', 'high')
+	values (v_owner, 'claude-opus-5-6', 'high')
 	on conflict (user_id) do update set coding_model = excluded.coding_model, coding_effort = excluded.coding_effort;
 
 	perform set_config(
@@ -400,10 +411,10 @@ begin
 	perform pg_temp.ccd_assert(
 		v_worker_1.harness = 'claude-code'
 			and v_worker_1.claude_login_id = v_claude_login_1
-			and v_worker_1.claude_model = 'claude-opus-5-5'
+			and v_worker_1.claude_model = 'claude-opus-5-6'
 			and v_worker_1.claude_effort = 'high'
 			and v_cs_1.harness = 'claude-code'
-			and v_cs_1.model = 'claude-opus-5-5',
+			and v_cs_1.model = 'claude-opus-5-6',
 		'Claude default model and login pinned on coding worker and session: ' || to_jsonb(v_worker_1)::text
 	);
 	perform pg_temp.ccd_assert(
@@ -431,8 +442,8 @@ begin
 		v_coding_claim_1 is not null
 			and (v_coding_claim_1 ->> 'workerId')::uuid = v_worker_1.id
 			and v_coding_claim_1 ->> 'harness' = 'claude-code'
-			and v_coding_claim_1 ->> 'model' = 'claude-opus-5-5'
-			and v_coding_claim_1 -> 'claude' = jsonb_build_object('model', 'claude-opus-5-5', 'effort', 'high'),
+			and v_coding_claim_1 ->> 'model' = 'claude-opus-5-6'
+			and v_coding_claim_1 -> 'claude' = jsonb_build_object('model', 'claude-opus-5-6', 'effort', 'high'),
 		'claim JSON exposes claude choice: ' || coalesce(v_coding_claim_1::text, 'null')
 	);
 	perform pg_temp.ccd_assert(
@@ -477,7 +488,7 @@ begin
 	select * into strict v_wake_1 from public.qorpera_wake_occurrences where id = (v_begin_1 ->> 'occurrenceId')::uuid;
 	perform pg_temp.ccd_assert(
 		v_wake_1.payload ->> 'harness' = 'claude-code'
-			and v_wake_1.payload -> 'claude' = jsonb_build_object('model', 'claude-opus-5-5', 'effort', 'high')
+			and v_wake_1.payload -> 'claude' = jsonb_build_object('model', 'claude-opus-5-6', 'effort', 'high')
 			and v_wake_1.payload #>> '{coding,harness}' = 'claude-code',
 		'Claude coding wake carries harness and claude choice: ' || v_wake_1.payload::text
 	);
@@ -529,8 +540,8 @@ begin
 
 	perform pg_temp.ccd_assert(
 		v_auth_1 #>> '{coding,harness}' = 'claude-code'
-			and v_auth_1 #>> '{coding,model}' = 'claude-opus-5-5'
-			and v_auth_1 #> '{coding,claude}' = jsonb_build_object('model', 'claude-opus-5-5', 'effort', 'high'),
+			and v_auth_1 #>> '{coding,model}' = 'claude-opus-5-6'
+			and v_auth_1 #> '{coding,claude}' = jsonb_build_object('model', 'claude-opus-5-6', 'effort', 'high'),
 		'authorize_coding_turn exposes claude model and effort: ' || v_auth_1::text
 	);
 	perform pg_temp.ccd_assert(v_usage_res ->> 'recorded' = 'true', 'Claude coding run records usage');

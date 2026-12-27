@@ -1,6 +1,6 @@
 #!/bin/bash
 set -euo pipefail
-D=$1
+D=$1 PIN=$2
 say() { echo "$(date -u +%H:%M:%S) $*"; }
 say "host: $(. /etc/os-release; echo $PRETTY_NAME) $(uname -r); node $(/usr/bin/node --version) $(stat -c %U:%G /usr/bin/node); bwrap $(/usr/bin/bwrap --version) $(stat -c %U:%G /usr/bin/bwrap); script $(stat -c '%U:%G %a' /usr/bin/script); stty $(stat -c '%U:%G %a' /usr/bin/stty)"
 say "restrict_unprivileged_userns=$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo -)"
@@ -16,7 +16,7 @@ install -o root -g root -m 0644 $D/pkg/qorpera-model-login-helper.service /etc/s
 cmp $D/pkg/qorpera-model-login-helper.service $D/unit-from-branch.service && say "unit = the branch's deploy/cloud-secret-broker/qorpera-model-login-helper.service"
 codex_sha=$(sha256sum /opt/qorpera-model-login-helper/codex | cut -d' ' -f1)
 claude_sha=$(sha256sum /opt/qorpera-model-login-helper/claude | cut -d' ' -f1)
-say "claude sha256 $claude_sha (pin 0dc4f4a9a165fc60746d7ae8489712e5fc352f1e7ad4eb22e7141bd0812eb0cf) $(/opt/qorpera-model-login-helper/claude --version 2>/dev/null </dev/null || true)"
+say "claude sha256 $claude_sha (pin $PIN) $(/opt/qorpera-model-login-helper/claude --version 2>/dev/null </dev/null || true)"
 cat >/etc/qorpera-model-login-helper/config.json <<EOF
 {"schema": "qorpera.model-login-helper/v1", "socketPath": "/run/qorpera-model-login-helper/helper.sock", "codexPath": "/opt/qorpera-model-login-helper/codex", "codexSha256": "$codex_sha", "temporaryRoot": "/run/qorpera-model-login-helper", "isolationEntryPoint": "/opt/qorpera-model-login-helper/qorpera-native-isolation-child.mjs", "claudePath": "/opt/qorpera-model-login-helper/claude", "claudeSha256": "$claude_sha"}
 EOF

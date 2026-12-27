@@ -808,7 +808,7 @@ describe("worker dispatch and completion envelopes", () => {
 	});
 	it("admits the member's Claude pick on a Claude Code worker's wake alone (20260930784000)", () => {
 		const { identity, wake } = workerWakeFixture("worker-dispatch");
-		const pick = { model: "claude-opus-5-5", effort: "max" };
+		const pick = { model: "claude-opus-5-6", effort: "max" };
 		const claude = { ...wake, payload: { ...wake.payload, harness: "claude-code", claude: pick } };
 		expect(parseCloudWakeEnvelope(claude, identity).payload.claude).toEqual(pick);
 		expect(() => parseCloudWakeEnvelope({ ...wake, payload: { ...wake.payload, claude: pick } }, identity)).toThrow(
@@ -816,7 +816,7 @@ describe("worker dispatch and completion envelopes", () => {
 		);
 		for (const bad of [
 			null,
-			"claude-opus-5-5",
+			"claude-opus-5-6",
 			{ model: "claude-sonnet-5-5", effort: "high" },
 			{ model: "gpt-6.1-sol", effort: "high" },
 			{ model: "claude-fable-5-2", effort: "ultra" },
@@ -830,7 +830,7 @@ describe("worker dispatch and completion envelopes", () => {
 	it("admits a Claude Code coding wake when top-level harness and coding scope agree, and rejects mismatches", () => {
 		const { identity, wake } = workerWakeFixture("worker-dispatch");
 		const workerId = wake.source.id;
-		const pick = { model: "claude-opus-5-5", effort: "high" };
+		const pick = { model: "claude-opus-5-6", effort: "high" };
 		const codingScope = {
 			harness: "claude-code",
 			repository: { host: "qorpera", owner: "company", name: "app", baseBranch: "main" },

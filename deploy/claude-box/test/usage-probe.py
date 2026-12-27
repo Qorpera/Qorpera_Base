@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Claude login usage and resets, step 2: what the pinned, unmodified Claude Code 2.1.325 says and does for a plan's
+"""Claude login usage and resets, step 2: what the pinned, unmodified Claude Code says and does for a plan's
 usage and its limit resets, read against usage-stub.py behind usage-proxy.py (api.anthropic.com only, as the vault
 helper's egress for these reads). No real sign-in: every token is a made-up canary. Claude Code runs as nobody, its
 config folder a private copy. As root (usage-probe.sh makes the binary, the CA and the folder).
@@ -68,7 +68,8 @@ def creds(minutes_left):
     ref = "sk-ant-ort01-C2CAN" + "ARY-V1R-" + os.urandom(8).hex()
     return json.dumps({"claudeAiOauth": {"accessToken": tok, "refreshToken": ref,
                                          "expiresAt": int((time.time() + minutes_left * 60) * 1000),
-                                         "scopes": ["user:inference", "user:profile", "user:sessions:claude_code"],
+                                         "scopes": ["user:inference", "user:profile", "user:sessions:claude_code",
+                                                    "user:mcp_servers", "user:file_upload", "user:plugins"],
                                          "subscriptionType": "max", "rateLimitTier": "default_claude_max_20x"}})
 
 
@@ -372,7 +373,9 @@ def reader_pass(name, scen, mode, kind=""):
         left = os.listdir(root)
         report(name, {"rc": r.returncode, "secs": round(time.time() - t0, 1),
                       "result": json.loads(line[len("READER-RESULT "):]) if line else None,
-                      "stderr": r.stderr[-1500:], "leftInRoot": left, **p.logs()})
+                      "stderr": r.stderr[-1500:], "leftInRoot": left,
+                      "accountSkillsOrPlugins": [q["path"] for q in p.logs()["requests"] if re.search(r"skills|plugins", q.get("path", ""))],
+                      **p.logs()})
     finally:
         p.close()
 

@@ -313,6 +313,50 @@ describe("company notices", () => {
 		);
 	});
 
+	it("says why the account that pays refused a routine's runs, by the cause the cloud names", async () => {
+		const notice = (refusal?: string): MemberNotification => ({
+			...item(79),
+			kind: "routine_needs_model_account",
+			subject: {
+				schema: "routine-needs-model-account",
+				staffAgentId: id(60),
+				routineId: id(61),
+				title: "Morning brief",
+				refused: true,
+				...(refusal ? { refusal } : {}),
+			},
+		});
+		const said = async (refusal?: string) => {
+			const f = setup([notice(refusal)]);
+			await settle();
+			const text = f.view.el.querySelector("p")?.textContent ?? "";
+			f.view.dispose();
+			return text;
+		};
+		expect(await said("chatgpt")).toBe(await said());
+		const causes = {
+			model_not_allowed:
+				"Morning brief is paused because your Claude organisation does not allow its model. Ask the organisation's admin to allow it, then turn the routine on again.",
+			key_no_access:
+				"Morning brief is paused because your Claude API key can't use its model. Check at Anthropic what the key may use, then turn the routine on again.",
+			organisation_settings:
+				"Morning brief is paused because your Claude organisation's settings do not allow Claude to work here. Ask the organisation's admin, then turn the routine on again.",
+			something_new:
+				"Morning brief is paused because the account that pays refused its last runs. Check it in Settings → AI subscriptions, then turn the routine on again.",
+		};
+		for (const [refusal, words] of Object.entries(causes))
+			expect(await said(refusal)).toBe(
+				`${words} If you have another login, you can choose it in the agent's Routines instead.`,
+			);
+		setLanguagePreference("da");
+		expect(await said("model_not_allowed")).toBe(
+			"Morning brief er sat på pause, fordi din Claude-organisation ikke tillader modellen. Bed organisationens administrator om at tillade den, og slå så rutinen til igen. Har du et andet login, kan du i stedet vælge det under agentens rutiner.",
+		);
+		for (const refusal of Object.keys(causes)) expect(await said(refusal)).not.toContain("ChatGPT");
+		expect(untranslated()).toEqual([]);
+		setLanguagePreference("en");
+	});
+
 	it("silences operational run_no_progress and machine-capacity notices", async () => {
 		const stalled: MemberNotification = {
 			...item(78),

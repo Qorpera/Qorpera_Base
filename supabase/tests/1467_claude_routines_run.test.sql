@@ -645,7 +645,7 @@ declare v_dana constant uuid := pg_temp.cis_dana(); v_owner uuid := pg_temp.clp_
 begin
 	v_run := pg_temp.cis_post(v_dana, pg_temp.cwf_alice(), 'Automate it');
 	set local session_replication_role = replica;
-	update public.qorpera_execution_runs set model_id = 'claude-opus-5-5', claude_model = 'claude-opus-5-5', claude_effort = 'max'
+	update public.qorpera_execution_runs set model_id = 'claude-opus-5-6', claude_model = 'claude-opus-5-6', claude_effort = 'max'
 	where id = (v_run ->> 'runId')::uuid;
 	set local session_replication_role = origin;
 	v_id := (pg_temp.cis_host(v_run, 'qorpera_native_surface_manage_automation', jsonb_build_object('p_action', 'create', 'p_title', 'Wide',
@@ -655,7 +655,7 @@ begin
 	perform pg_temp.base_assert(v_row.owner_user_id = v_dana and pg_temp.cis_paid(v_row.claude_binding_id) and v_row.target_surface_slug is null,
 		'19: a run on Claude saves one on its own login');
 	perform pg_temp.crr_expect(v_id, 'started');
-	perform pg_temp.base_assert(pg_temp.cwf_on_claude(pg_temp.cwf_go(pg_temp.crr_waiting(v_id)), 'claude-opus-5-5', 'max', pg_temp.cis('login')::uuid),
+	perform pg_temp.base_assert(pg_temp.cwf_on_claude(pg_temp.cwf_go(pg_temp.crr_waiting(v_id)), 'claude-opus-5-6', 'max', pg_temp.cis('login')::uuid),
 		'19: which runs on that run''s model and effort');
 end $$;
 rollback to savepoint crr_clock;
@@ -716,7 +716,7 @@ begin
 		and (v ->> 'waiting')::integer = 1 and v::text not like '%example.test%', '22: the company reads why: ' || v::text);
 	begin
 		update public.qorpera_wake_occurrences set status = 'cancelled', finished_at = clock_timestamp() where status = 'queued';
-		perform pg_temp.crt_conversation(v_owner, 'claude-opus-5-5');
+		perform pg_temp.crt_conversation(v_owner, 'claude-opus-5-6');
 		v_id := pg_temp.crt_new(pg_temp.crt_member(v_owner), 'both');
 		perform pg_temp.crr_full(v_owner);
 		perform pg_temp.crr_slots(v_id, '{queued}', '22: one of a member with both');
@@ -848,7 +848,7 @@ rollback to savepoint crr_clock;
 do $$
 declare v_dana constant uuid := pg_temp.cis_dana(); v_owner uuid := pg_temp.clp_owner(); v_id uuid; v_auto public.qorpera_surface_automations;
 begin
-	perform pg_temp.crt_conversation(v_owner, 'claude-opus-5-5');
+	perform pg_temp.crt_conversation(v_owner, 'claude-opus-5-6');
 	v_id := (pg_temp.cis_member(v_dana, format('select public.qorpera_create_surface_automation(%L, ''Wide'', ''Check it'', ''Every day · 09:00'')',
 		pg_temp.clp_company())) ->> 'id')::uuid;
 	update public.qorpera_profile_members set role = 'viewer' where profile_id = pg_temp.clp_company() and user_id = v_dana;

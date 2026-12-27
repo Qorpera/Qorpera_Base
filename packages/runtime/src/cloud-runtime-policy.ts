@@ -37,6 +37,7 @@ export const CLOUD_RUNTIME_MODEL_POLICY = Object.freeze({
 	claudeChoice: "thread",
 	threadEfforts: CLOUD_RUNTIME_THREAD_EFFORTS,
 	geminiChoice: "thread",
+	claudeOpus: "claude-opus-5-6",
 } as const);
 
 export const CLOUD_RUNTIME_SERVICE_TIERS = Object.freeze(["fast", "standard"] as const);
@@ -57,7 +58,7 @@ export function isCloudRuntimeRoutineEffort(value: unknown): value is CloudRunti
 
 export const CLOUD_RUNTIME_CLAUDE_MODELS = Object.freeze({
 	"claude-fable-5-2": "Fable 5.2",
-	"claude-opus-5-5": "Opus 5.5",
+	"claude-opus-5-6": "Opus 5.6",
 } as const);
 
 export type CloudRuntimeClaudeModel = keyof typeof CLOUD_RUNTIME_CLAUDE_MODELS;

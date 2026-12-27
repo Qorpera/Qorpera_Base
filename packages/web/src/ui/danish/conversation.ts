@@ -551,8 +551,18 @@ export const CONVERSATION: Record<string, string> = {
 		"Dit login {account} har nået sin forbrugsgrænse, og det arbejde, det betalte for, er stoppet. Det fortsætter ikke af sig selv.",
 	"Your login reached its usage limit, and the work it paid for stopped. It does not go on by itself.":
 		"Dit login har nået sin forbrugsgrænse, og det arbejde, det betalte for, er stoppet. Det fortsætter ikke af sig selv.",
-	"{title} is paused because ChatGPT refused its last runs. Your ChatGPT subscription may have ended. Check the login in Settings → AI subscriptions, then turn it on again. If you have another login, you can choose it in the agent's Routines instead.":
-		"{title} er sat på pause, fordi ChatGPT afviste de seneste kørsler. Dit ChatGPT-abonnement kan være udløbet. Tjek loginnet under Indstillinger → AI-abonnementer, og slå rutinen til igen. Har du et andet login, kan du i stedet vælge det under agentens rutiner.",
+	"If you have another login, you can choose it in the agent's Routines instead.":
+		"Har du et andet login, kan du i stedet vælge det under agentens rutiner.",
+	"{title} is paused because your Claude organisation does not allow its model. Ask the organisation's admin to allow it, then turn the routine on again.":
+		"{title} er sat på pause, fordi din Claude-organisation ikke tillader modellen. Bed organisationens administrator om at tillade den, og slå så rutinen til igen.",
+	"{title} is paused because your Claude API key can't use its model. Check at Anthropic what the key may use, then turn the routine on again.":
+		"{title} er sat på pause, fordi din Claude API-nøgle ikke kan bruge modellen. Tjek hos Anthropic, hvad nøglen må bruge, og slå så rutinen til igen.",
+	"{title} is paused because your Claude organisation's settings do not allow Claude to work here. Ask the organisation's admin, then turn the routine on again.":
+		"{title} er sat på pause, fordi indstillingerne i din Claude-organisation ikke tillader, at Claude arbejder her. Spørg organisationens administrator, og slå så rutinen til igen.",
+	"{title} is paused because the account that pays refused its last runs. Check it in Settings → AI subscriptions, then turn the routine on again.":
+		"{title} er sat på pause, fordi den konto, der betaler, afviste de seneste kørsler. Tjek den under Indstillinger → AI-abonnementer, og slå så rutinen til igen.",
+	"{title} is paused because ChatGPT refused its last runs. Your ChatGPT subscription may have ended. Check the login in Settings → AI subscriptions, then turn it on again.":
+		"{title} er sat på pause, fordi ChatGPT afviste de seneste kørsler. Dit ChatGPT-abonnement kan være udløbet. Tjek loginnet under Indstillinger → AI-abonnementer, og slå rutinen til igen.",
 	"Use {account}": "Brug {account}",
 	"Use {account} for all {count} chats waiting on this login":
 		"Brug {account} til alle {count} chats, der venter på dette login",
@@ -1075,6 +1085,12 @@ export const CONVERSATION: Record<string, string> = {
 		"Indstillingerne i din Anthropic-organisation tillader ikke, at Claude arbejder her. Spørg organisationens administrator, eller brug en anden nøgle.",
 	"The Anthropic organisation behind the account that pays does not allow Claude to work here. The member whose account it is can ask its administrator, or use another key.":
 		"Den Anthropic-organisation, der står bag den konto, der betaler, tillader ikke, at Claude arbejder her. Det medlem, der ejer kontoen, kan spørge organisationens administrator eller bruge en anden nøgle.",
+	"Your Claude organisation does not allow this model. Opus 5.6 and Fable 5.2 normally need 30-day data retention, and on an Enterprise plan an admin must turn on Opus 5.6. Ask the organisation's admin.":
+		"Din Claude-organisation tillader ikke denne model. Opus 5.6 og Fable 5.2 kræver normalt, at data gemmes i 30 dage, og på en Enterprise-plan skal en administrator slå Opus 5.6 til. Spørg organisationens administrator.",
+	"The Claude organisation behind the account that pays does not allow this model. The member whose account it is can ask the organisation's admin to allow it.":
+		"Den Claude-organisation, der står bag den konto, der betaler, tillader ikke denne model. Det medlem, der ejer kontoen, kan bede organisationens administrator om at tillade den.",
+	"Claude's safety rules stopped this request. The files are kept. Word the task differently, or choose another model.":
+		"Claudes sikkerhedsregler stoppede denne opgave. Filerne er gemt. Formulér opgaven anderledes, eller vælg en anden model.",
 	"This key can't use this model. Choose another model, or a key that can.":
 		"Nøglen kan ikke bruge denne model. Vælg en anden model eller en nøgle, der kan.",
 	"The key that pays can't use this model. The member whose key it is can choose another model, or a key that can.":

@@ -81,11 +81,11 @@ begin
 	v_result := pg_temp.gx_get(v_bob);
 	perform pg_temp.base_assert(pg_temp.gx_efforts(v_result, 'gpt-6.3-astra') = 'low,medium,high'
 		and pg_temp.gx_efforts(v_result, 'gpt-6.2-sol') = 'low,medium,high'
-		and pg_temp.gx_efforts(v_result, 'claude-opus-5-5') = 'low,medium,high,xhigh,max'
+		and pg_temp.gx_efforts(v_result, 'claude-opus-5-6') = 'low,medium,high,xhigh,max'
 		and pg_temp.gx_efforts(v_result, 'claude-fable-5-2') = 'low,medium,high,xhigh,max'
 		and (select count(*) from jsonb_object_keys(v_result -> 'efforts')) = 4,
 		'1: without threadEfforts, GPT is offered low to high: ' || v_result::text);
-	v_result := pg_temp.gx_set(v_bob, 'claude-opus-5-5', 'xhigh');
+	v_result := pg_temp.gx_set(v_bob, 'claude-opus-5-6', 'xhigh');
 	perform pg_temp.base_assert(v_result ->> 'reasoning_effort' = 'xhigh', '1: Claude keeps extra high: ' || v_result::text);
 	v_result := pg_temp.gx_set(v_bob, 'gpt-6.2-sol');
 	perform pg_temp.base_assert(pg_temp.gx_refused(v_result) = '22023',
@@ -112,7 +112,7 @@ begin
 	v_result := pg_temp.gx_get(v_bob);
 	perform pg_temp.base_assert(pg_temp.gx_efforts(v_result, 'gpt-6.3-astra') = 'low,medium,high,xhigh'
 		and pg_temp.gx_efforts(v_result, 'gpt-6.2-sol') = 'low,medium,high,xhigh'
-		and pg_temp.gx_efforts(v_result, 'claude-opus-5-5') = 'low,medium,high,xhigh,max',
+		and pg_temp.gx_efforts(v_result, 'claude-opus-5-6') = 'low,medium,high,xhigh,max',
 		'2: with threadEfforts, GPT is offered extra high: ' || v_result::text);
 	v_result := pg_temp.gx_set(v_bob, null, 'xhigh');
 	perform pg_temp.base_assert(pg_temp.gx_refused(v_result) = '22023',
@@ -126,8 +126,8 @@ begin
 		'2: GPT-6.2 Sol keeps extra high: ' || v_result::text);
 	v_result := pg_temp.gx_set(v_bob, null, 'max');
 	perform pg_temp.base_assert(pg_temp.gx_refused(v_result) = '22023', '2: max stays Claude only: ' || v_result::text);
-	v_result := pg_temp.gx_set(v_bob, 'claude-opus-5-5', 'max');
-	perform pg_temp.base_assert(v_result ->> 'reasoning_effort' = 'max', '2: Opus 5.5 at max: ' || v_result::text);
+	v_result := pg_temp.gx_set(v_bob, 'claude-opus-5-6', 'max');
+	perform pg_temp.base_assert(v_result ->> 'reasoning_effort' = 'max', '2: Opus 5.6 at max: ' || v_result::text);
 	v_result := pg_temp.gx_set(v_bob, 'gpt-6.3-astra');
 	perform pg_temp.base_assert(pg_temp.gx_refused(v_result) = '22023', '2: GPT with max kept is refused: ' || v_result::text);
 	v_result := pg_temp.gx_set(v_bob, 'gpt-6.3-astra', 'xhigh');
@@ -176,9 +176,9 @@ savepoint gx_claude;
 do $$
 declare v_run public.qorpera_execution_runs; v_carol uuid := '92400000-0000-4000-8000-000000000032';
 begin
-	perform pg_temp.gx_set(v_carol, 'claude-opus-5-5', 'xhigh');
+	perform pg_temp.gx_set(v_carol, 'claude-opus-5-6', 'xhigh');
 	v_run := pg_temp.gx_turn(v_carol, 'Build the onboarding PDF.');
-	perform pg_temp.base_assert(v_run.reasoning_effort = 'low' and v_run.claude_model = 'claude-opus-5-5'
+	perform pg_temp.base_assert(v_run.reasoning_effort = 'low' and v_run.claude_model = 'claude-opus-5-6'
 		and v_run.claude_effort = 'xhigh', '3: a Claude pick at extra high still leaves the front at its default: '
 		|| to_jsonb(v_run)::text);
 end $$;

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { parseRecord, parseUuid, SHA256_HEX_PATTERN } from "@qorpera/contracts";
 import { withAbortScopes } from "./abort-scope.ts";
+import { claudeModelRefusedBy } from "./cloud-claude-key-use.ts";
 import type { CloudSecretKeyring } from "./cloud-secret-crypto.ts";
 import { cloudVaultDatabaseBusy, cloudVaultFailureClass } from "./cloud-vault-database-failure.ts";
 
@@ -12,7 +13,7 @@ const CLAUDE_KEY_HINT = /^…[A-Za-z0-9_-]{4}$/;
 const SEALED_VERSION = 1;
 const CHECK_URL = "https://api.anthropic.com/v1/messages/count_tokens";
 const CHECK_BODY = JSON.stringify({
-	model: "claude-opus-5-5",
+	model: "claude-opus-5-6",
 	messages: [{ role: "user", content: "Hello" }],
 });
 const CHECK_DEADLINE_MS = 8_000;
@@ -26,8 +27,9 @@ const CHECKS_PER_PASS = 8;
 export const CLAUDE_API_KEY_FIELD = "anthropic_api_key";
 export const CLAUDE_KEY_FOR_RUN_SCHEMA = "qorpera.claude-key-for-run/v1";
 
-export type ClaudeKeyRefusal = "not_a_key" | "wrong_kind" | "not_accepted" | "needs_workspace" | "no_model";
-export type ClaudeKeyProbe = "accepted" | "not_accepted" | "needs_workspace" | "no_model" | "unclear";
+type ClaudeKeyTurnedAway = "not_accepted" | "needs_workspace" | "no_model" | "model_not_allowed";
+export type ClaudeKeyRefusal = "not_a_key" | "wrong_kind" | ClaudeKeyTurnedAway;
+export type ClaudeKeyProbe = "accepted" | ClaudeKeyTurnedAway | "unclear";
 export type ClaudeKeyCheckOutcome = "ok" | "refused" | "unknown";
 
 export class ClaudeKeyRefusedError extends Error {
@@ -172,6 +174,8 @@ export async function probeClaudeApiKey(
 				if (reply.status === 401) return { probe: "not_accepted", confirmed: type === "authentication_error" };
 				if (reply.status === 400 && WORKSPACE_NEEDED.test(message))
 					return { probe: "needs_workspace", confirmed: true };
+				if (claudeModelRefusedBy(reply.status, type, message))
+					return { probe: "model_not_allowed", confirmed: true };
 				if (reply.status === 403 || reply.status === 404) return { probe: "no_model", confirmed: true };
 				return { probe: "unclear", confirmed: false };
 			},

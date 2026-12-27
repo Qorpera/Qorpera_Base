@@ -575,11 +575,12 @@ it("tells the model what a conflict, a refusal, a waiting change and a routine t
 	let states: Map<string, unknown> | undefined;
 	let runId = "";
 	let pauseReason = "needs_model_account";
+	let refusal: string | null | undefined;
 	const w = await fixture(
 		{ folders: [ROUTINES] },
 		{
 			hook: (path) => {
-				if (path.endsWith("/inbox.md")) states?.set("inbox", { status: "paused", pauseReason });
+				if (path.endsWith("/inbox.md")) states?.set("inbox", { status: "paused", pauseReason, refusal });
 				return null;
 			},
 			login: () => ({ schema: "qorpera.routine-login/v1", runId, login: null }),
@@ -600,6 +601,28 @@ it("tells the model what a conflict, a refusal, a waiting change and a routine t
 	);
 	expect(refusedRuns.next).toContain("ChatGPT refused its last runs");
 	expect(refusedRuns.next).toContain("A member with another login can also choose that one for it in your Routines.");
+	for (const [index, [cause, words]] of (
+		[
+			[null, "ChatGPT refused its last runs"],
+			["chatgpt", "ChatGPT refused its last runs"],
+			["model_not_allowed", "does not allow its model: tell the member to ask the organisation's admin"],
+			["key_no_access", "the Claude API key that pays can't use its model"],
+			["organisation_settings", "the settings of the Claude organisation"],
+			["something_new", "the account that pays refused its last runs"],
+		] as const
+	).entries()) {
+		refusal = cause;
+		const told = parse(
+			(
+				await w
+					.routines()
+					.change({ ...UPSERT, operationKey: `inbox-cause-${index}`, title: `Inbox ${index}` }, w.call())
+			).content,
+		);
+		expect(told.next).toContain(words);
+		expect(told.next).toContain("A member with another login can also choose that one for it in your Routines.");
+		expect(told.routine.refusal).toBe(cause ?? undefined);
+	}
 	// A read-back that fails never fails the saved change.
 	const x = await fixture({ folders: [ROUTINES] });
 	vi.spyOn(x.folder, "agentRoutines").mockRejectedValueOnce(new Error("index unavailable"));

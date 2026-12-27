@@ -253,8 +253,8 @@ cleanup)
 		lxc delete --force $H </dev/null 2>/dev/null && echo "deleted $H"
 		lxc list -f csv -c n </dev/null | grep -x $H || echo "$H gone"
 	done
-	rm -rf /opt/qorpera-c2-proof /var/lib/c2-proof /run/c2-gw /var/lib/c2i-gw /opt/qorpera-c2i-proof /var/lib/c2i-proof /opt/qorpera-conv-proof $L /home/tester/lanes/agent-box-C2
-	ls -d /opt/qorpera-c2-proof /var/lib/c2-proof /run/c2-gw /var/lib/c2i-gw /opt/qorpera-c2i-proof /var/lib/c2i-proof $L /home/tester/lanes/agent-box-C2 2>&1 | sed 's/^/left: /'
+	rm -rf /opt/qorpera-c2-proof /var/lib/c2-proof /run/c2-gw /var/lib/c2i-gw /opt/qorpera-c2i-proof /var/lib/c2i-proof /opt/qorpera-conv-proof /var/tmp/conv-proof-parts $L /home/tester/lanes/agent-box-C2
+	ls -d /opt/qorpera-c2-proof /var/lib/c2-proof /run/c2-gw /var/lib/c2i-gw /opt/qorpera-c2i-proof /var/lib/c2i-proof /opt/qorpera-conv-proof /var/tmp/conv-proof-parts $L /home/tester/lanes/agent-box-C2 2>&1 | sed 's/^/left: /'
 	;;
 *)
 	echo "unknown step $STEP"

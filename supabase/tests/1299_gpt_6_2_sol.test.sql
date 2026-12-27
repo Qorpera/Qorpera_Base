@@ -104,9 +104,9 @@ declare v_result jsonb; v_bob uuid := '92400000-0000-4000-8000-000000000031';
 	v_carol uuid := '92400000-0000-4000-8000-000000000032';
 begin
 	v_result := pg_temp.sx_get(v_bob);
-	perform pg_temp.base_assert(pg_temp.sx_list(v_result, 'models') = 'gpt-6.3-astra,gpt-6.2-sol,claude-fable-5-2,claude-opus-5-5'
+	perform pg_temp.base_assert(pg_temp.sx_list(v_result, 'models') = 'gpt-6.3-astra,gpt-6.2-sol,claude-fable-5-2,claude-opus-5-6'
 		and pg_temp.sx_list(v_result, 'gpt-6.2-sol') = 'low,medium,high,xhigh'
-		and pg_temp.sx_list(v_result, 'claude-opus-5-5') = 'low,medium,high,xhigh,max'
+		and pg_temp.sx_list(v_result, 'claude-opus-5-6') = 'low,medium,high,xhigh,max'
 		and not (v_result -> 'efforts') ? 'gpt-6.1-sol',
 		'2: a member who may pick Claude gets GPT-6.3 Astra, GPT-6.2 Sol and Claude; GPT-6.2 Sol takes extra high: '
 		|| v_result::text);
@@ -124,7 +124,7 @@ begin
 	perform pg_temp.base_assert(pg_temp.sx_refused(v_result) = '22023', '2: the old Astra is refused: ' || v_result::text);
 	v_result := pg_temp.sx_set(v_bob, 'gpt-6.2-astra');
 	perform pg_temp.base_assert(pg_temp.sx_refused(v_result) = '22023', '2: GPT-6.2 Astra is not offered: ' || v_result::text);
-	v_result := pg_temp.sx_set(v_bob, 'claude-opus-5-5', 'max');
+	v_result := pg_temp.sx_set(v_bob, 'claude-opus-5-6', 'max');
 	v_result := pg_temp.sx_set(v_bob, 'gpt-6.2-sol', 'xhigh');
 	perform pg_temp.base_assert(v_result ->> 'model_id' = 'gpt-6.2-sol' and v_result ->> 'reasoning_effort' = 'xhigh',
 		'2: Claude at max back to GPT-6.2 Sol steps down to extra high: ' || v_result::text);
@@ -202,7 +202,7 @@ begin
 	where model_id = 'gpt-6.1-sol';
 	alter table public.qorpera_session_models
 		add constraint qorpera_session_models_model_id_check check (model_id in ('gpt-6-astra','gpt-6.2-sol','gpt-6-sol',
-			'gpt-6-luna','claude-fable-5-2','claude-opus-5-5'));
+			'gpt-6-luna','claude-fable-5-2','claude-opus-5-6'));
 	update public.qorpera_profile_staff s
 	set model_id = 'gpt-6.2-sol'
 	from public.qorpera_folder_entries e

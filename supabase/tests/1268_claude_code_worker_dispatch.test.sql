@@ -193,6 +193,17 @@ select pg_temp.base_commit(pg_temp.base_owner(), 'c4-todos', jsonb_build_array(
 insert into public.qorpera_execution_host_principals(host_id, provider_adapter, orchestrator_id, credential_sha256)
 values ('base-shared-host', 'process', '92400000-0000-4000-8000-000000000092', repeat('e', 64));
 
+-- WHY: the newest activation among the migrations is of a runtime that knows Opus 5.5; what is tested here runs on the next.
+with made as (
+	insert into public.qorpera_runtime_bundles(bundle_key, version, manifest, sha256)
+	select next.bundle_key, next.version, next.manifest, encode(extensions.digest(convert_to(next.manifest::text, 'utf8'), 'sha256'), 'hex')
+	from (select bundle.bundle_key, (select max(version) + 1 from public.qorpera_runtime_bundles) as version,
+			jsonb_set(bundle.manifest, '{modelPolicy,claudeOpus}', '"claude-opus-5-6"') as manifest
+		from public.qorpera_active_runtime_bundle as active join public.qorpera_runtime_bundles as bundle on bundle.id = active.runtime_bundle_id
+		where active.singleton) as next
+	returning id, sha256)
+update public.qorpera_active_runtime_bundle set runtime_bundle_id = made.id, runtime_bundle_sha256 = made.sha256 from made where singleton;
+
 -- The checks start here: a test that runs after this file's fixture part stops at this line.
 
 -- 1. The brief ---------------------------------------------------------------------------------------------------------

@@ -472,7 +472,7 @@ declare v_binding jsonb := pg_temp.lim('bob')::jsonb; v_alice jsonb; v_child uui
 begin
 	perform pg_temp.c4_end_job(pg_temp.lim_run(pg_temp.lim('plain')::jsonb), 'cancelled');
 	perform pg_temp.c4_end_job((pg_temp.c4_alice() ->> 'runId')::uuid, 'cancelled');
-	perform pg_temp.clp_pick('92400000-0000-4000-8000-000000000030', 'claude-opus-5-5');
+	perform pg_temp.clp_pick('92400000-0000-4000-8000-000000000030', 'claude-opus-5-6');
 	perform pg_temp.base_assert(pg_temp.clp_post('92400000-0000-4000-8000-000000000030', 'Make the PDF') = 'ok', '5: a post to Alice');
 	perform public.qorpera_folder_send_coworker_message(v_binding, pg_temp.lim_carol(), 'lim-paused', 'Please read the note.', true);
 	perform pg_temp.base_materialize();
@@ -663,7 +663,7 @@ do $$
 declare v_run uuid := pg_temp.lim_run(pg_temp.lim('bob')::jsonb);
 begin
 	insert into public.qorpera_claude_member_parallel_caps(member_user_id, cap) values (pg_temp.clp_owner(), 1);
-	perform pg_temp.clp_pick(pg_temp.lim_dave(), 'claude-opus-5-5');
+	perform pg_temp.clp_pick(pg_temp.lim_dave(), 'claude-opus-5-6');
 	perform pg_temp.clp_post(pg_temp.lim_dave(), 'Takes the slot');
 	perform pg_temp.base_materialize();
 	perform pg_temp.base_assert(pg_temp.clp_post(pg_temp.clp_bob(), 'On the other account') = 'ok', '6: a post on another Claude login');
@@ -707,7 +707,7 @@ begin
 		and public.qorpera_claude_run_holds(pg_temp.clp_owner(), pg_temp.lim_one()) >= 2,
 		'6: work that waits for a sign-in takes none of the member''s slots');
 	insert into public.qorpera_claude_member_parallel_caps(member_user_id, cap) values (pg_temp.clp_owner(), 1);
-	perform pg_temp.clp_pick(pg_temp.lim_dave(), 'claude-opus-5-5');
+	perform pg_temp.clp_pick(pg_temp.lim_dave(), 'claude-opus-5-6');
 	perform pg_temp.base_assert(pg_temp.clp_post(pg_temp.lim_dave(), 'On the other account') = 'ok', '6: a post on it');
 	perform pg_temp.base_materialize();
 	v_wake := pg_temp.clp_newest(pg_temp.lim_dave());
@@ -995,7 +995,7 @@ begin
 	perform pg_temp.c4_results(v_binding, 'lim-gpt-report', v_folder);
 	perform pg_temp.c4_end_job(pg_temp.lim_run(v_binding), 'completed');
 	perform pg_temp.c4_end_job(pg_temp.lim_run(v_gpt), 'failed');
-	perform pg_temp.clp_pick(v_alice, 'claude-opus-5-5');
+	perform pg_temp.clp_pick(v_alice, 'claude-opus-5-6');
 	perform pg_temp.base_assert(pg_temp.clp_post(v_alice, 'On Claude') = 'ok', '11: then a post on Claude');
 	perform pg_temp.base_materialize();
 	v_binding := pg_temp.lim_start((pg_temp.clp_run((pg_temp.clp_newest(v_alice)).id)).id);
@@ -1012,7 +1012,7 @@ declare v_plain uuid := pg_temp.lim_run(pg_temp.lim('plain')::jsonb); v_binding 
 	v_gpt uuid := (current_setting('qorpera_test.base_sponsor')::jsonb ->> 'binding_id')::uuid;
 begin
 	perform pg_temp.c4_end_job(v_plain, 'failed');
-	perform pg_temp.clp_pick(pg_temp.lim_carol(), 'claude-opus-5-5');
+	perform pg_temp.clp_pick(pg_temp.lim_carol(), 'claude-opus-5-6');
 	perform pg_temp.clp_post(pg_temp.lim_carol(), 'On Claude');
 	perform pg_temp.base_materialize();
 	v_binding := pg_temp.lim_start((pg_temp.clp_run((pg_temp.clp_newest(pg_temp.lim_carol())).id)).id);
@@ -1028,7 +1028,7 @@ do $$
 declare v_request public.qorpera_session_turn_requests; v_run uuid; v jsonb;
 begin
 	perform pg_temp.c4_end_job(pg_temp.lim_run(pg_temp.lim('plain')::jsonb), 'cancelled');
-	perform pg_temp.clp_pick(pg_temp.lim_carol(), 'claude-opus-5-5');
+	perform pg_temp.clp_pick(pg_temp.lim_carol(), 'claude-opus-5-6');
 	v := pg_temp.lim_as(pg_temp.clp_owner(), format('select public.qorpera_start_agent_first_run(
 		''92400000-0000-4000-8000-000000000020'', %L)', pg_temp.lim_carol()));
 	select * into strict v_request from public.qorpera_session_turn_requests where id = (v ->> 'turnRequestId')::uuid;

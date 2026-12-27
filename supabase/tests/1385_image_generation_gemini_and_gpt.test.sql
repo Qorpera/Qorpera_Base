@@ -20,7 +20,7 @@ begin
 	join public.qorpera_runtime_bundles b on b.id = a.runtime_bundle_id where a.singleton;
 	-- WHY: Keep section 10 on the wake-based studio picture lane tested here while v284+ is active.
 	v_manifest := jsonb_set(
-		jsonb_set(v_active.manifest, '{modelPolicy,geminiChoice}', '"thread"'),
+		jsonb_set(v_active.manifest #- '{modelPolicy,claudeOpus}', '{modelPolicy,geminiChoice}', '"thread"'),
 		'{modelPolicy,claudeChoice}', '"thread"'
 	) #- '{implementation,packages/runtime/src/cloud-surface-coding-tools.ts}';
 	if p_with_image_bundle then

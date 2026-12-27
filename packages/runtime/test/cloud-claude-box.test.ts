@@ -13,6 +13,7 @@ import {
 	CLAUDE_BOX_DENY,
 	CLAUDE_BOX_HOME_FOLDERS,
 	CLAUDE_BOX_PATHS,
+	CLAUDE_BOX_SUBAGENTS,
 	CLAUDE_BOX_SYSTEM_NOTE_MAX_BYTES,
 	CLAUDE_BOX_TOOLS,
 	CLAUDE_BOX_TOOLS_KEPT_OUT,
@@ -40,7 +41,6 @@ import {
 	WarmClaudeReviewer,
 	WarmClaudeReviewerPool,
 } from "@qorpera/runtime/cloud-claude-box";
-
 import { claudeConversationInvocation } from "@qorpera/runtime/cloud-claude-conversation-box";
 import {
 	CLAUDE_SUBAGENT_GUARD_HOOK_SECONDS,
@@ -48,6 +48,7 @@ import {
 	cloudClaudeSubagentTerminalToolGuard,
 } from "@qorpera/runtime/cloud-claude-home-review";
 import { ClaudeKeyMeter, type ClaudeKeyReport } from "@qorpera/runtime/cloud-claude-key-use";
+import { NATIVE_CLAUDE_CODE_CONNECTIONS } from "@qorpera/runtime/cloud-native-egress";
 import { expect, it, vi } from "vitest";
 
 const root = join(import.meta.dirname, "../../..");
@@ -76,7 +77,7 @@ function versionAtLeast(version: string, minimum: string): boolean {
 	return true;
 }
 
-it("pins the Claude Code the artifact names, never older than 2.1.311", () => {
+it("pins the Claude Code the artifact names, never older than the first that knows Opus 5.6", () => {
 	const artifact = JSON.parse(
 		readFileSync(join(root, "deploy/first-node/native-claude/linux-x64-artifact.json"), "utf8"),
 	) as {
@@ -96,7 +97,7 @@ it("pins the Claude Code the artifact names, never older than 2.1.311", () => {
 		modified: false,
 	});
 	expect(artifact.minimumVersion).toBe(CLAUDE_CODE_MINIMUM_VERSION);
-	expect(CLAUDE_CODE_MINIMUM_VERSION).toBe("2.1.311");
+	expect(CLAUDE_CODE_MINIMUM_VERSION).toBe("2.1.354");
 	expect(versionAtLeast(CLAUDE_CODE_PIN.version, CLAUDE_CODE_MINIMUM_VERSION)).toBe(true);
 });
 
@@ -141,7 +142,7 @@ it("starts Claude Code in print mode with settings from the box alone", () => {
 	expect(claudeBoxArguments({ tools: ["Bash", "Read"] }).slice(-2)).toEqual(["--tools", "Bash,Read"]);
 	for (const tools of [[], ["Bash", "Bash"], ["Bash", "WebFetch"], ["Workflow"], ["SendMessage"], ["default"]])
 		expect(() => claudeBoxArguments({ tools: tools as never })).toThrow("Invalid Claude tools");
-	expect(claudeBoxArguments({ model: "claude-opus-5-5" }).slice(-2)).toEqual(["--model", "claude-opus-5-5"]);
+	expect(claudeBoxArguments({ model: "claude-opus-5-6" }).slice(-2)).toEqual(["--model", "claude-opus-5-6"]);
 	expect(() => claudeBoxArguments({ model: "x --settings /tmp/evil" })).toThrow("Invalid Claude model");
 	expect(claudeBoxArguments({ model: "claude-fable-5-2", effort: "xhigh" }).slice(-4)).toEqual([
 		"--model",
@@ -156,7 +157,7 @@ it("starts Claude Code in print mode with settings from the box alone", () => {
 	expect(claudeBoxArguments()).not.toContain("--effort");
 });
 
-it("offers every built-in tool of Claude Code 2.1.325's print mode but the ten that reach past the box or the run", () => {
+it("offers every built-in tool of the pinned Claude Code's print mode but the ten that reach past the box or the run", () => {
 	const printMode = [
 		"Task",
 		"Bash",
@@ -217,6 +218,10 @@ it("hands a token in on descriptor 3 only, and keeps HOME and the config folder 
 	expect(token.USE_BUILTIN_RIPGREP).toBe("0");
 	expect(token.PATH).toBe("/opt/qorpera/bin:/usr/bin:/bin");
 	expect(token.NODE_EXTRA_CA_CERTS).toBeUndefined();
+	expect(token.CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS).toBe("20");
+	expect(CLAUDE_BOX_SUBAGENTS + 1 + CLAUDE_WARM_REVIEWER_CONCURRENCY).toBeLessThan(NATIVE_CLAUDE_CODE_CONNECTIONS);
+	expect(token.CLAUDE_CODE_NO_MODEL_FALLBACK).toBe("1");
+	expect(token.CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK).toBe("1");
 	const folder = claudeBoxEnvironment({ login: "folder" });
 	expect(folder.CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR).toBeUndefined();
 	for (const environment of [token, folder])
@@ -238,8 +243,8 @@ it("mounts the home with links resolved there, nothing on it runnable, every fil
 
 it("starts Claude Code in the box on the model and effort it is given", () => {
 	expect(
-		claudeBoxInvocation({ ...base, login: "token", model: "claude-opus-5-5", effort: "max" }).args.slice(-4),
-	).toEqual(["--model", "claude-opus-5-5", "--effort", "max"]);
+		claudeBoxInvocation({ ...base, login: "token", model: "claude-opus-5-6", effort: "max" }).args.slice(-4),
+	).toEqual(["--model", "claude-opus-5-6", "--effort", "max"]);
 	expect(claudeBoxInvocation({ ...base, login: "token" }).args).not.toContain("--effort");
 });
 
@@ -337,7 +342,7 @@ it("reaches the sockets of a run in a slot's own folder: no later mount of a box
 				relayPath,
 				mcpSocketPath: `${root}/mcp.sock`,
 				loginFolder: `${root}/../run/claude-login`,
-				model: "claude-opus-5-5",
+				model: "claude-opus-5-6",
 				effort: "high",
 			}),
 			claudeReviewerInvocation({
@@ -725,7 +730,7 @@ it("supports custom homeFolders, cwd, and local MCP bridge config for coding ses
 		homeFolders: CLAUDE_BOX_CODING_FOLDERS,
 		cwd: "/company/code/app/web/worktrees/w1",
 		mcp: { socketPath: `${scratch}/mcp.sock`, serverName: "qorpera" },
-		model: "claude-opus-5-5",
+		model: "claude-opus-5-6",
 		effort: "high",
 		systemNote: true,
 	});

@@ -128,7 +128,14 @@ describe("saving a Claude API key", () => {
 	});
 
 	it("reads why the vault refused, and never repeats the key in an error", async () => {
-		for (const reason of ["not_a_key", "wrong_kind", "not_accepted", "needs_workspace", "no_model"]) {
+		for (const reason of [
+			"not_a_key",
+			"wrong_kind",
+			"not_accepted",
+			"needs_workspace",
+			"no_model",
+			"model_not_allowed",
+		]) {
 			const f = client(() => Response.json({ schema: "qorpera.claude-key-refused/v1", reason }, { status: 422 }));
 			await expect(f.key.save(input)).rejects.toMatchObject({ reason });
 		}
@@ -250,8 +257,8 @@ const models = (more: Partial<MemberDefaultModels> = {}): MemberDefaultModels =>
 		codingEffort: "high",
 		storedConversationModel: null,
 		storedCodingModel: null,
-		conversationModels: ["gpt-6.3-astra", "claude-opus-5-5"],
-		codingModels: ["gpt-6.3-astra", "claude-opus-5-5"],
+		conversationModels: ["gpt-6.3-astra", "claude-opus-5-6"],
+		codingModels: ["gpt-6.3-astra", "claude-opus-5-6"],
 		conversationEfforts: {},
 		codingEfforts: {},
 		version: 4,
@@ -424,12 +431,20 @@ describe("adding a key in Settings", () => {
 		await openForm();
 		box(0).click();
 		const words = new Set<string>();
-		for (const reason of ["not_a_key", "wrong_kind", "not_accepted", "needs_workspace", "no_model"] as const) {
+		for (const reason of [
+			"not_a_key",
+			"wrong_kind",
+			"not_accepted",
+			"needs_workspace",
+			"no_model",
+			"model_not_allowed",
+		] as const) {
 			f.vault.save.mockRejectedValueOnce(new ClaudeKeyRefusedError(reason));
 			await submit();
 			words.add(said()!);
 		}
-		expect(words.size).toBe(5);
+		expect(words.size).toBe(6);
+		expect(said()).toContain("Your Claude organisation does not allow Opus 5.6");
 	});
 
 	it("never takes a key saved elsewhere as proof that this one was saved", async () => {
@@ -484,26 +499,31 @@ describe("adding a key in Settings", () => {
 		expect(said()).toBe("Qorpera could not see whether the key was saved. Press Refresh before you try again.");
 	});
 
-	it("makes Claude the default for chats and coding only when the member ticks it, and keeps a Claude model they chose", async () => {
-		const f = await open([plan()], { defaults: { storedCodingModel: "claude-fable-5-2" } });
-		await openForm();
-		expect(form().textContent).toContain(
-			"New Claude work then uses the key instead of work@example.com. The key then pays for Fable 5.2 for coding, which you already chose.",
-		);
-		expect(box(1).checked).toBe(false);
-		box(0).click();
-		box(1).click();
-		await submit();
-		expect(f.vault.save.mock.calls[0]![0]).toMatchObject({ monthlyCapCents: null, use: true });
-		expect(f.defaults.set).toHaveBeenCalledTimes(1);
-		expect(f.defaults.set.mock.calls[0]![0]).toMatchObject({
-			conversationModel: "claude-opus-5-5",
-			expectedVersion: 4,
-		});
-		expect(f.defaults.set.mock.calls[0]![0]).not.toHaveProperty("codingModel");
-		expect(f.changed).toHaveBeenCalled();
-		expect(card(id(76)).querySelector(".badge")!.textContent).toBe("In use");
-	});
+	it.each(["claude-opus-5-5", "claude-opus-5-6"])(
+		"makes Claude (%s) the default for chats and coding only when the member ticks it, and keeps a Claude model they chose",
+		async (opus) => {
+			const f = await open([plan()], {
+				defaults: { storedCodingModel: "claude-fable-5-2", conversationModels: ["gpt-6.3-astra", opus] },
+			});
+			await openForm();
+			expect(form().textContent).toContain(
+				"New Claude work then uses the key instead of work@example.com. The key then pays for Fable 5.2 for coding, which you already chose.",
+			);
+			expect(box(1).checked).toBe(false);
+			box(0).click();
+			box(1).click();
+			await submit();
+			expect(f.vault.save.mock.calls[0]![0]).toMatchObject({ monthlyCapCents: null, use: true });
+			expect(f.defaults.set).toHaveBeenCalledTimes(1);
+			expect(f.defaults.set.mock.calls[0]![0]).toMatchObject({
+				conversationModel: opus,
+				expectedVersion: 4,
+			});
+			expect(f.defaults.set.mock.calls[0]![0]).not.toHaveProperty("codingModel");
+			expect(f.changed).toHaveBeenCalled();
+			expect(card(id(76)).querySelector(".badge")!.textContent).toBe("In use");
+		},
+	);
 
 	it("says so when the key is saved but the default models could not be changed", async () => {
 		const f = await open([], { defaults: { conversationModels: ["gpt-6.3-astra"] } });

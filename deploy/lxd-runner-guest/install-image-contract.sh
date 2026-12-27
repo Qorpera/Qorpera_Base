@@ -288,10 +288,6 @@ if [[ ${codex_version} != *"0.147.0"* ]]; then
 	exit 1
 fi
 
-# One Claude Code on the image: the unmodified build native-claude/artifact.json pins (never older than 2.1.311),
-# fetched by its npm integrity, checked by size and sha-256, root's and read-only. The Claude Code box runs it
-# (CLAUDE_BOX_CONFIGURATION.binary in packages/runtime/src/cloud-claude-box.ts); /usr/local/bin/claude, which the
-# node's own Claude sign-in path names (QORPERA_CLAUDE_PATH), is a link to the same file.
 CLAUDE_DIR=/opt/qorpera-harnesses/native-claude
 install -d -o root -g root -m 0755 "${CLAUDE_DIR}"
 claude_fetch=$(mktemp -d /root/qorpera-native-claude.XXXXXX)
@@ -310,7 +306,7 @@ const version = (text) => (/^\d+\.\d+\.\d+$/.test(text ?? "") ? text.split(".").
 const compare = (a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
 const current = version(pin.source?.version);
 const minimum = version(pin.minimumVersion);
-if (pin.schema !== "qorpera.native-claude-artifact/v1" || !current || !minimum || compare(minimum, [2, 1, 311]) < 0 ||
+if (pin.schema !== "qorpera.native-claude-artifact/v1" || !current || !minimum || compare(minimum, [2, 1, 354]) < 0 ||
     compare(current, minimum) < 0 || pin.source.package !== "@anthropic-ai/claude-code-linux-x64" ||
     pin.source.tarball !== `https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-${pin.source.version}.tgz` ||
     !/^sha512-[A-Za-z0-9+/]{86}==$/.test(pin.source.integrity) || !Number.isSafeInteger(pin.source.tarballBytes) ||

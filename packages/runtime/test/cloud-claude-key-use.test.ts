@@ -4,6 +4,8 @@ import {
 	claudeKeyEnd,
 	claudeKeyFailure,
 	claudeKeyWorkWaits,
+	claudeModelRefused,
+	claudeSaidInDelta,
 	withoutClaudeKeys,
 } from "@qorpera/runtime/cloud-claude-key-use";
 import { describe, expect, it, vi } from "vitest";
@@ -36,13 +38,90 @@ function meter(
 	return { made, reports };
 }
 
+const NO_DATA_KEPT =
+	"API Error: 400 In order to access this model, your organization or workspace must have data retention enabled.";
 const failed = (fields: object) => claudeKeyFailure({ type: "result", is_error: true, subtype: "success", ...fields });
+
+describe("a model the account's organisation does not allow", () => {
+	it.each([
+		["an organisation that keeps no data", 400, "invalid_request_error", NO_DATA_KEPT, true],
+		["a refusal of the model", 403, "permission_error", "API Error: 403 model: claude-opus-5-6 is not enabled", true],
+		[
+			"a model that is not there for the account",
+			404,
+			"not_found_error",
+			"There's an issue with the selected model (claude-opus-5-6). It may not exist or you may not have access to it.",
+			true,
+		],
+		["another refusal", 403, "permission_error", "API Error: 403 This account may not use this resource", false],
+		["something else that is not there", 404, "not_found_error", "API Error: 404 no such file", false],
+		["another bad request", 400, "invalid_request_error", "API Error: 400 messages.0: wrong", false],
+		["the same words with no refusal", 500, "api_error", NO_DATA_KEPT, false],
+	])("tells %s", (_what, api_error_status, api_error_type, result, refused) => {
+		expect(claudeModelRefused({ api_error_status, api_error_type, result })).toBe(refused);
+	});
+
+	it("holds no key and gives no signal", () => {
+		const end = claudeKeyEnd(meter().made, { kind: "model_not_allowed" });
+		expect(end).toMatchObject({ reason: "model_not_allowed", signal: null, holdUntil: null, held: false });
+		expect(end?.words).toBe("The member's Claude organisation does not allow this model");
+	});
+});
+
+it("counts what a model has thought when its thinking does not stream", async () => {
+	const { made, reports } = meter();
+	const use = made.process("turn");
+	use.began("a", "claude-opus-5-6", { input_tokens: 10 });
+	for (const delta of [
+		{ type: "thinking_delta", thinking: "", estimated_tokens: 400 },
+		{ type: "thinking_delta", thinking: "", estimated_tokens: null },
+		{ type: "thinking_delta", thinking: "", estimated_tokens: 200 },
+		{ type: "text_delta", text: "abc" },
+	])
+		use.said("a", claudeSaidInDelta(delta));
+	await use.finish();
+	expect(reports.at(-1)?.models).toMatchObject([{ model: "claude-opus-5-6", input: 10, output: 601 }]);
+});
+
+it("counts what a subagent's request grew to, and books only the final count once it is known", async () => {
+	const { made, reports } = meter();
+	const use = made.process("work");
+	use.began("sub", "claude-opus-5-6", { input_tokens: 100, cache_read_input_tokens: 50, output_tokens: 1 });
+	use.grewTo("sub", 1_655);
+	use.grewTo("sub", 900);
+	use.grewTo("sub", undefined);
+	use.grewTo("another", 9_999);
+	await use.report();
+	expect(reports.at(-1)?.models).toMatchObject([{ input: 100, cacheRead: 50, output: 1_505 }]);
+	use.settle({
+		total_cost_usd: 0.03,
+		modelUsage: { "claude-opus-5-6": { inputTokens: 100, cacheReadInputTokens: 50, outputTokens: 1_400 } },
+	});
+	await use.finish();
+	expect(reports.at(-1)?.models).toMatchObject([{ input: 100, cacheRead: 50, output: 1_400 }]);
+});
 
 describe("what an answer from Anthropic means for a key", () => {
 	it.each([
 		["a refused key", { api_error_status: 401, api_error_type: "authentication_error" }, { kind: "refused" }],
 		["no access", { api_error_status: 403, error: "authentication_failed" }, { kind: "no_access" }],
-		["an unknown model", { api_error_status: 404 }, { kind: "no_access" }],
+		["nothing there", { api_error_status: 404 }, { kind: "no_access" }],
+		[
+			"a refused model",
+			{ api_error_status: 403, api_error_type: "permission_error", result: "API Error: 403 model: claude-opus-5-6" },
+			{ kind: "model_not_allowed" },
+		],
+		[
+			"a model that is not there for it",
+			{
+				api_error_status: 404,
+				api_error_type: "not_found_error",
+				result: "There's an issue with the selected model (claude-opus-5-6).",
+			},
+			{ kind: "model_not_allowed" },
+		],
+		["no data kept", { api_error_status: 400, result: NO_DATA_KEPT }, { kind: "model_not_allowed" }],
+		["another bad request", { api_error_status: 400, result: "API Error: 400 messages.0: wrong" }, null],
 		["no credit by status", { api_error_status: 402, api_error_type: "billing_error" }, { kind: "credit" }],
 		["no credit by text", { api_error_status: 400, result: "Credit balance is too low" }, { kind: "credit" }],
 		[
@@ -83,7 +162,7 @@ describe("the meter of a key", () => {
 	it("reports rising totals per process and model, and Haiku's long prompts apart", async () => {
 		const { made, reports } = meter();
 		const one = made.process("work");
-		one.began("a", "claude-opus-5-5", {
+		one.began("a", "claude-opus-5-6", {
 			input_tokens: 100,
 			cache_read_input_tokens: 1000,
 			cache_creation_input_tokens: 30,
@@ -98,7 +177,7 @@ describe("the meter of a key", () => {
 		one.ended("c", { output_tokens: 6 });
 		await one.report();
 		const two = made.process("work");
-		two.began("a", "claude-opus-5-5", { input_tokens: 7 });
+		two.began("a", "claude-opus-5-6", { input_tokens: 7 });
 		two.ended("a", { output_tokens: 1 });
 		await two.report();
 		expect(reports[0]).toEqual({
@@ -109,7 +188,7 @@ describe("the meter of a key", () => {
 			costMicrousd: null,
 			models: [
 				{
-					model: "claude-opus-5-5",
+					model: "claude-opus-5-6",
 					input: 100,
 					cacheRead: 1000,
 					write5m: 10,
@@ -130,7 +209,7 @@ describe("the meter of a key", () => {
 			reports[1]?.models.map((use) => [use.model, use.input, use.output, use.longInput, use.longOutput]),
 		).toEqual([
 			["claude-haiku-5-5", 100_000, 6, 100_001, 5],
-			["claude-opus-5-5", 100, 57, 0, 0],
+			["claude-opus-5-6", 100, 57, 0, 0],
 		]);
 		expect(reports[2]?.processId).not.toBe(reports[0]?.processId);
 		expect(reports[2]?.models.map((use) => use.input)).toEqual([7]);
@@ -139,14 +218,14 @@ describe("the meter of a key", () => {
 	it("guesses the output of an answer without counts from its text, and corrects it upward at the end", async () => {
 		const { made, reports } = meter();
 		const use = made.process("work");
-		use.began("sub", "claude-opus-5-5", { input_tokens: 10, output_tokens: 1 });
+		use.began("sub", "claude-opus-5-6", { input_tokens: 10, output_tokens: 1 });
 		use.said("sub", 100);
 		await use.report();
 		expect(reports[0]?.models[0]?.output).toBe(34);
 		use.settle({
 			total_cost_usd: 0.0123456,
 			modelUsage: {
-				"claude-opus-5-5": {
+				"claude-opus-5-6": {
 					inputTokens: 10,
 					outputTokens: 606,
 					cacheCreationInputTokens: 9,
@@ -156,7 +235,7 @@ describe("the meter of a key", () => {
 		});
 		await use.report();
 		expect(reports[1]).toMatchObject({ costMicrousd: 12_346, models: [{ output: 606, write5m: 9, searches: 2 }] });
-		use.settle({ total_cost_usd: 0.001, modelUsage: { "claude-opus-5-5": { outputTokens: 5 } } });
+		use.settle({ total_cost_usd: 0.001, modelUsage: { "claude-opus-5-6": { outputTokens: 5 } } });
 		await use.report();
 		expect(reports).toHaveLength(2);
 	});
@@ -167,9 +246,9 @@ describe("the meter of a key", () => {
 		use.settle(
 			{
 				total_cost_usd: 2,
-				modelUsage: { "claude-opus-5-5": { inputTokens: 400_000, outputTokens: 20_000 } },
+				modelUsage: { "claude-opus-5-6": { inputTokens: 400_000, outputTokens: 20_000 } },
 				model_usage_since_last_result: {
-					"claude-opus-5-5": { inputTokens: 200_000, outputTokens: 10_000, costUSD: 1 },
+					"claude-opus-5-6": { inputTokens: 200_000, outputTokens: 10_000, costUSD: 1 },
 				},
 			},
 			true,
@@ -260,7 +339,7 @@ describe("the meter of a key", () => {
 	it("takes the start budget for the limit only when the database says so", async () => {
 		const room = meter(() => ({ ...GO_ON, remainingMicrousd: 50_000_000 }), 2_000_000);
 		const use = room.made.process("work");
-		use.began("a", "claude-opus-5-5", { input_tokens: 5 });
+		use.began("a", "claude-opus-5-6", { input_tokens: 5 });
 		await use.finish();
 		expect(await use.goesOnAfterBudget()).toBe(true);
 		expect(claudeKeyEnd(room.made, { kind: "budget" })).toBeNull();
@@ -268,13 +347,13 @@ describe("the meter of a key", () => {
 
 		const capped = meter(() => CAP, 2_000_000);
 		const last = capped.made.process("work");
-		last.began("a", "claude-opus-5-5", { input_tokens: 5 });
+		last.began("a", "claude-opus-5-6", { input_tokens: 5 });
 		expect(await last.goesOnAfterBudget()).toBe(false);
 		expect(claudeKeyEnd(capped.made, { kind: "budget" })).toMatchObject({ reason: "cap", holdUntil: UNTIL });
 
 		const silent = meter(() => "", 2_000_000);
 		const alone = silent.made.process("work");
-		alone.began("a", "claude-opus-5-5", { input_tokens: 5 });
+		alone.began("a", "claude-opus-5-6", { input_tokens: 5 });
 		expect(await alone.goesOnAfterBudget()).toBe(false);
 		expect(claudeKeyEnd(silent.made, { kind: "budget" })?.reason).toBe("unanswered");
 
@@ -287,13 +366,13 @@ describe("the meter of a key", () => {
 		const { made, reports } = meter();
 		const use = made.process("work");
 		use.began("a", "<synthetic>", {});
-		use.began("b", "claude-opus-5-5", { input_tokens: 5 });
+		use.began("b", "claude-opus-5-6", { input_tokens: 5 });
 		use.settle({
 			total_cost_usd: 1,
-			modelUsage: { "<synthetic>": { inputTokens: 0 }, "claude-opus-5-5": { inputTokens: 5 } },
+			modelUsage: { "<synthetic>": { inputTokens: 0 }, "claude-opus-5-6": { inputTokens: 5 } },
 		});
 		await use.finish();
-		expect(reports).toMatchObject([{ costMicrousd: 1_000_000, models: [{ model: "claude-opus-5-5" }] }]);
+		expect(reports).toMatchObject([{ costMicrousd: 1_000_000, models: [{ model: "claude-opus-5-6" }] }]);
 	});
 
 	it("adds up a resumed process's own answers over more than one end", async () => {
@@ -301,8 +380,8 @@ describe("the meter of a key", () => {
 		const use = made.process("turn");
 		const ended = (total: number) => ({
 			total_cost_usd: total,
-			modelUsage: { "claude-opus-5-5": { inputTokens: total * 100, outputTokens: total * 10 } },
-			model_usage_since_last_result: { "claude-opus-5-5": { inputTokens: 100, outputTokens: 10, costUSD: 1 } },
+			modelUsage: { "claude-opus-5-6": { inputTokens: total * 100, outputTokens: total * 10 } },
+			model_usage_since_last_result: { "claude-opus-5-6": { inputTokens: 100, outputTokens: 10, costUSD: 1 } },
 		});
 		use.settle(ended(3), true);
 		use.settle(ended(4), true);
@@ -321,7 +400,7 @@ describe("the meter of a key", () => {
 		await use.report();
 		use.failed({ kind: "brief" }, true);
 		await use.report();
-		for (const kind of ["no_access", "outage", "budget"] as const) use.failed({ kind }, true);
+		for (const kind of ["no_access", "model_not_allowed", "outage", "budget"] as const) use.failed({ kind }, true);
 		await use.report();
 		expect(reports.slice(1).map((report) => report.problem)).toEqual([{ kind: "busy", until: null }]);
 	});

@@ -142,7 +142,11 @@ export function tagNativeRuntimeFailure(
 
 export const CLAUDE_ORGANISATION_SETTINGS_CODE = "CLAUDE_ORGANISATION_SETTINGS";
 export const CLAUDE_KEY_NO_ACCESS_CODE = "CLAUDE_KEY_NO_ACCESS";
-export type NativeRuntimeFailureCode = typeof CLAUDE_ORGANISATION_SETTINGS_CODE | typeof CLAUDE_KEY_NO_ACCESS_CODE;
+export const CLAUDE_MODEL_NOT_ALLOWED_CODE = "CLAUDE_MODEL_NOT_ALLOWED";
+export type NativeRuntimeFailureCode =
+	| typeof CLAUDE_ORGANISATION_SETTINGS_CODE
+	| typeof CLAUDE_KEY_NO_ACCESS_CODE
+	| typeof CLAUDE_MODEL_NOT_ALLOWED_CODE;
 
 const named = new WeakMap<Error, NativeRuntimeFailureCode>();
 export function nameNativeRuntimeFailure<T extends Error>(error: T, code: NativeRuntimeFailureCode): T {

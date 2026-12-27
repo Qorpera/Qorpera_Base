@@ -49,6 +49,7 @@ const isRoutine = (path: string) =>
 export interface FolderWriterRoutineState {
 	readonly status: "paused" | "expired";
 	readonly pauseReason: string | null;
+	readonly refusal?: string | null;
 }
 
 /** A save the fake hook decides other than "saved": a structured file's rule, as F2's hooks word it. */
@@ -611,6 +612,7 @@ export async function folderWriterFixture(
 							version: 1,
 							status: state?.status ?? routine.status,
 							pauseReason: state ? state.pauseReason : routine.status === "paused" ? "agent" : null,
+							...(state?.refusal === undefined ? {} : { refusal: state.refusal }),
 							title: routine.title,
 							trigger: { id: "file", kind: "schedule" },
 							effort: routine.effort,

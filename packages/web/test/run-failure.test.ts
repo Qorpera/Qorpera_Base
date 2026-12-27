@@ -895,6 +895,11 @@ describe("a Claude run an organisation's settings or a key's reach stopped", () 
 			"This key can't use this model. Choose another model, or a key that can.",
 			"The key that pays can't use this model. The member whose key it is can choose another model, or a key that can.",
 		],
+		[
+			"CLAUDE_MODEL_NOT_ALLOWED",
+			"Your Claude organisation does not allow this model. Opus 5.6 and Fable 5.2 normally need 30-day data retention, and on an Enterprise plan an admin must turn on Opus 5.6. Ask the organisation's admin.",
+			"The Claude organisation behind the account that pays does not allow this model. The member whose account it is can ask the organisation's admin to allow it.",
+		],
 	])("says %s in a conversation and in a coding session", (code, mine, theirs) => {
 		const error = BRIDGE(code);
 		expect(runFailureReason(error, "failed", false, own)).toBe(mine);
@@ -958,6 +963,15 @@ describe("Claude Code coding session failures", () => {
 			"The session's output grew too large for one turn. The workspace is kept; a follow-up continues it.",
 		);
 		expect(codingFailureReason(`${WORDS} [code=CODING_CLAUDE_OUTPUT_LIMIT]`, { mine: true })).toBe(outputLimit);
+
+		for (const mine of [true, false])
+			for (const [words, code] of [
+				[WORDS, "CODING_CLAUDE_DECLINED"],
+				[`${WORDS} [code=CODING_CLAUDE_DECLINED]`, undefined],
+			] as const)
+				expect(codingFailureReason(words, { mine, claude: true }, code)).toBe(
+					"Claude's safety rules stopped this request. The files are kept. Word the task differently, or choose another model.",
+				);
 
 		const internalCodes = [
 			"CODING_CLAUDE_TOOLS_WRONG",
