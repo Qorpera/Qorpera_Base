@@ -288,17 +288,17 @@ begin
 		is distinct from v_ticket.replaces_login_id then
 		raise exception 'Your Claude API key changed meanwhile. Start again.' using errcode = '55000'; end if;
 	select login.* into v_old from public.qorpera_claude_logins as login where login.id = v_ticket.replaces_login_id;
-	select key.* into v_last from public.qorpera_claude_keys as key where key.login_id = (select login.id
+	select key.* into v_last from public.qorpera_claude_keys as key where key.login_id = coalesce(v_old.id, (select login.id
 		from public.qorpera_claude_logins as login where login.owner_user_id = v_ticket.owner_user_id
 			and login.principal_id = v_ticket.principal_id and login.kind = 'api_key'
-		order by login.created_at desc, login.id limit 1)
+		order by login.created_at desc, login.id limit 1))
 	for update;
 	insert into public.qorpera_claude_logins(id, owner_user_id, principal_id, client_connection_id, key_id, encrypted_envelope,
 		envelope_sha256, kind, created_at)
 	values (v_ticket.claude_login_id, v_ticket.owner_user_id, v_ticket.principal_id, extensions.gen_random_uuid(), p_key_id,
 		v_envelope, p_envelope_sha256, 'api_key', clock_timestamp());
 	insert into public.qorpera_claude_keys(login_id, key_hint, monthly_cap_cents, spend_month, month_spend_microusd, checked_at)
-	values (v_ticket.claude_login_id, p_key_hint, v_ticket.monthly_cap_cents,
+	values (v_ticket.claude_login_id, p_key_hint, case when v_old.id is null then v_ticket.monthly_cap_cents else v_last.monthly_cap_cents end,
 		coalesce(v_last.spend_month, to_char(timezone('UTC', clock_timestamp()), 'YYYY-MM')),
 		coalesce(v_last.month_spend_microusd, 0), case when p_checked then clock_timestamp() end);
 	if v_old.id is not null then
@@ -307,7 +307,7 @@ begin
 			encrypted_envelope = null, envelope_sha256 = null
 		where id = v_old.id;
 	end if;
-	if v_ticket.use_now or coalesce(v_old.in_use, false) then
+	if (case when v_old.id is null then v_ticket.use_now else v_old.in_use end) then
 		update public.qorpera_claude_logins set in_use = false where owner_user_id = v_ticket.owner_user_id and in_use;
 		update public.qorpera_claude_logins set in_use = true where id = v_ticket.claude_login_id;
 	end if;
@@ -500,52 +500,75 @@ returns jsonb language sql stable security definer set search_path = '' as $$
 $$;
 
 alter table public.qorpera_surface_sessions
-	add column steered_by_run_id uuid references public.qorpera_execution_runs(id) on delete set null;
-create index qorpera_surface_sessions_steered_by_run on public.qorpera_surface_sessions(steered_by_run_id)
-	where steered_by_run_id is not null;
+	add column steered_for_user_id uuid references auth.users(id) on delete set null;
+create index qorpera_surface_sessions_steered_for on public.qorpera_surface_sessions(steered_for_user_id)
+	where steered_for_user_id is not null;
 
-create function public.qorpera_surface_turn_run(p_session public.qorpera_surface_sessions)
-returns uuid language sql immutable set search_path = '' as $$
-	select case when p_session.turn_member_initiated is false then p_session.steered_by_run_id
-		when p_session.turn_member_initiated then null else p_session.parent_run_id end
+create function public.qorpera_run_surface_session(p_run_id uuid)
+returns public.qorpera_surface_sessions language sql stable security definer set search_path = '' as $$
+	select session.* from public.qorpera_wake_occurrences as wake
+	join public.qorpera_surface_sessions as session on session.id = case wake.source_kind
+		when 'surface-session' then wake.source_id
+		when 'surface-escalation' then (select escalation.session_id from public.qorpera_surface_escalations as escalation
+			where escalation.id = wake.source_id)
+		when 'worker-dispatch' then (select worker.surface_session_id from public.qorpera_runtime_workers as worker
+			where worker.id = wake.source_id) end
+	where wake.run_id = p_run_id
 $$;
-create function public.qorpera_run_may_spend_claude_key(p_run_id uuid)
-returns boolean language plpgsql stable security definer set search_path = '' as $$
-declare v_run uuid := p_run_id; v_wake public.qorpera_wake_occurrences%rowtype; v_next uuid;
+create function public.qorpera_run_asked_by(p_run_id uuid)
+returns uuid language plpgsql stable security definer set search_path = '' as $$
+declare v_run uuid := p_run_id; v_user uuid; v_wake public.qorpera_wake_occurrences%rowtype; v_session public.qorpera_surface_sessions;
 begin
+	select run.requested_by_user_id into v_user from public.qorpera_execution_runs as run where run.id = p_run_id;
 	for v_depth in 1 .. 64 loop
-		if v_run is null then return true; end if;
+		if v_run is null then return v_user; end if;
 		select wake.* into v_wake from public.qorpera_wake_occurrences as wake where wake.run_id = v_run;
-		if not found then return true; end if;
+		if not found then return v_user; end if;
 		if v_wake.source_kind in ('company-file', 'event', 'human-task', 'code-change', 'app-unhealthy', 'data-change')
-			or public.qorpera_listener_source(v_wake.source_kind) then return false; end if;
-		v_next := coalesce(v_wake.parent_run_id,
-			(select public.qorpera_surface_turn_run(session) from public.qorpera_surface_escalations as escalation
-				join public.qorpera_surface_sessions as session on session.id = escalation.session_id
-				where escalation.wake_id = v_wake.id limit 1),
-			(select public.qorpera_surface_turn_run(session) from public.qorpera_surface_sessions as session
-				where session.id = (public.qorpera_run_worker(v_run)).surface_session_id));
-		v_run := v_next;
+			or public.qorpera_listener_source(v_wake.source_kind) then return null; end if;
+		v_session := public.qorpera_run_surface_session(v_run);
+		if v_session.id is not null then
+			return case when public.qorpera_surface_turn_asked_by(v_session) = v_user then v_user end; end if;
+		v_run := v_wake.parent_run_id;
 	end loop;
-	return false;
+	return null;
 end $$;
+create function public.qorpera_surface_turn_asked_by(p_session public.qorpera_surface_sessions)
+returns uuid language plpgsql stable security definer set search_path = '' as $$
+begin
+	return case when p_session.turn_member_initiated is false then p_session.steered_for_user_id
+		when p_session.turn_member_initiated then public.qorpera_surface_turn_requester(p_session)
+		when not coalesce((p_session.origin_ref ->> 'inPerson')::boolean, true) then null
+		when p_session.parent_run_id is null then public.qorpera_surface_turn_requester(p_session)
+		else public.qorpera_run_asked_by(p_session.parent_run_id) end;
+end $$;
+create function public.qorpera_surface_steer_asked_by(p_session public.qorpera_surface_sessions, p_run_id uuid)
+returns uuid language sql stable security definer set search_path = '' as $$
+	select case when (public.qorpera_run_surface_session(p_run_id)).id = p_session.id
+		then public.qorpera_surface_turn_asked_by(p_session) else public.qorpera_run_asked_by(p_run_id) end
+$$;
 create function public.qorpera_surface_may_spend_claude_key(p_session public.qorpera_surface_sessions, p_user_id uuid)
 returns boolean language sql stable security definer set search_path = '' as $$
-	select coalesce(case when public.qorpera_surface_turn_member_initiated(p_session)
-			then public.qorpera_surface_turn_requester(p_session) = p_user_id
-		else (public.qorpera_surface_turn_requester(p_session) = p_user_id
-				and coalesce((p_session.origin_ref ->> 'inPerson')::boolean, true)
-			or exists (select 1 from public.qorpera_execution_runs as run
-				where run.id = public.qorpera_surface_turn_run(p_session) and run.requested_by_user_id = p_user_id))
-			and public.qorpera_run_may_spend_claude_key(public.qorpera_surface_turn_run(p_session)) end, false)
+	select coalesce(public.qorpera_surface_turn_asked_by(p_session) = p_user_id, false)
+$$;
+create function public.qorpera_surface_repair_needs_key(p_change_ids uuid[])
+returns boolean language sql stable security definer set search_path = '' as $$
+	select coalesce(count(*) > 0 and count(distinct public.qorpera_claude_binding_owner(session.claude_binding_id)) = 1
+		and bool_and(session.claude_binding_id is not null)
+		and public.qorpera_binding_claude_key((array_agg(session.claude_binding_id order by change.created_at desc, change.seq desc))[1])
+			is not null, false)
+	from public.qorpera_surface_changes as change
+	join public.qorpera_surface_sessions as session on session.id = change.session_id
+	where change.id = any(p_change_ids)
 $$;
 create function public.qorpera_coding_claude_key_problem(p_profile_id uuid, p_owner_user_id uuid, p_run_id uuid)
 returns text language sql stable security definer set search_path = '' as $$
 	select case when not public.qorpera_member_codes_on_claude(p_owner_user_id) then format('Claude Code would run on %1$s''s own '
 			|| 'Anthropic API key, which bills them. It does that only when %1$s has chosen Claude for Coding & working in Settings, '
 			|| 'Default models: ask them, or go on without Claude Code.', named.name)
-		when not public.qorpera_run_may_spend_claude_key(p_run_id) then format('This work was started by a file, an event or '
-			|| 'another change, and %s''s own Anthropic API key pays only for what they start: go on without Claude Code.', named.name) end
+		when p_run_id is not null and public.qorpera_run_asked_by(p_run_id) is distinct from p_owner_user_id then format('This work did '
+			|| 'not start with something %1$s asked for, and %1$s''s own Anthropic API key pays only for that: go on without Claude Code.',
+			named.name) end
 	from (select public.qorpera_claude_worker_member_name(p_profile_id, p_owner_user_id) as name) as named
 	where public.qorpera_member_claude_key_in_use(p_owner_user_id) is not null
 $$;
@@ -556,7 +579,7 @@ begin
 	select fn.oid into strict v_target from pg_proc as fn where fn.pronamespace = 'public'::regnamespace
 		and fn.proname = 'qorpera_native_surface_steer_session';
 	execute replace(pg_get_functiondef(v_target), 'turn_member_initiated = false,',
-		'turn_member_initiated = false, steered_by_run_id = p_run_id,');
+		'turn_member_initiated = false, steered_for_user_id = public.qorpera_surface_steer_asked_by(v_session, p_run_id),');
 end $$;
 
 create function pg_temp.cok_arguments(p_target regprocedure, p_old text, p_new text)
@@ -589,6 +612,10 @@ $$;
 
 select pg_temp.cok_replace('public.qorpera_claude_worker_member_problem(uuid,uuid)'::regprocedure,
 	'v_member uuid; v_name text;', 'v_member uuid; v_name text; v_key public.qorpera_claude_logins%rowtype;');
+select pg_temp.cok_replace('public.qorpera_answer_surface_automation_offer(uuid,boolean)'::regprocedure,
+	$old$	v_claude uuid;
+$old$, $new$	v_claude uuid; v_off boolean := false;
+$new$);
 select pg_temp.cok_replace(picker.target::regprocedure, picker.old, picker.new) from (values
 	('public.qorpera_company_state_routine_rules(uuid,uuid,jsonb,text,jsonb,boolean)', $old$qorpera_routine_claude_unpaid('save again')$old$,
 		$new$qorpera_routine_claude_unpaid('save again', v_version.sponsor_binding_id)$new$),
@@ -685,9 +712,33 @@ $new$),
 				perform public.qorpera_refuse_claude_unavailable(); end if;
 			v_payer := public.qorpera_member_claude_selection($new$),
 	('public.qorpera_answer_surface_automation_offer(uuid,boolean)', $old$			if v_row.target_surface_slug is not null then$old$,
-		$new$			if public.qorpera_member_claude_key_in_use(v_offer.to_user_id) is not null then
+		$new$			v_off := v_row.target_surface_slug is not null and public.qorpera_member_codes_on_claude(v_offer.to_user_id)
+				and public.qorpera_member_claude_key_in_use(v_offer.to_user_id) is not null;
+			if public.qorpera_member_claude_key_in_use(v_offer.to_user_id) is not null then
 				v_claude := null;
 			elsif v_row.target_surface_slug is not null then$new$),
+	('public.qorpera_answer_surface_automation_offer(uuid,boolean)', $old$				status = case
+$old$, $new$				enabled = enabled and not v_off, next_run_at = case when not v_off then next_run_at end,
+				status = case when v_off then 'paused'
+$new$),
+	('public.qorpera_surface_repair_payer(uuid,uuid[],uuid,boolean)', $old$			return v_newest;
+$old$, $new$			if public.qorpera_binding_claude_key(v_newest) is not null then
+				raise exception 'These changes were made on a member''s own Claude account. Combine them yourself to go on.'
+					using errcode = 'QSR01'; end if;
+			return v_newest;
+$new$),
+	('public.qorpera_surface_note_unpaid_repair(uuid[])', $old$	v_note constant text := 'These changes overlap and are paid for by different accounts, so nothing combines them by itself. '
+		|| 'Combine them yourself to go on.';$old$, $new$	v_note constant text := case when public.qorpera_surface_repair_needs_key(p_change_ids)
+		then 'These changes overlap and were made on a member''s own Claude account, so nothing combines them by itself. '
+		else 'These changes overlap and are paid for by different accounts, so nothing combines them by itself. ' end
+		|| 'Combine them yourself to go on.';$new$),
+	('public.qorpera_surface_hold_unpaid_repair(uuid,uuid[],text[])',
+		$old$		'These changes are paid for by different accounts. Combine them yourself to go on.')$old$,
+		$new$		case when public.qorpera_surface_repair_needs_key(p_change_ids)
+			then 'These changes were made on a member''s own Claude account. Combine them yourself to go on.'
+			else 'These changes are paid for by different accounts. Combine them yourself to go on.' end)$new$),
+	('public.qorpera_get_member_default_models(uuid)', $old$		when v_claude then 'claude-opus-5-5'$old$,
+		$new$		when v_claude and public.qorpera_member_claude_key_in_use(v_user) is null then 'claude-opus-5-5'$new$),
 	('public.qorpera_complete_claude_login_sign_in(uuid,text,uuid,text,uuid,text,text,text,text,text)',
 		$old$		where held.owner_user_id = v_identity.owner_user_id and held.status <> 'revoked'
 			and held.principal_id$old$, $new$		where held.owner_user_id = v_identity.owner_user_id and held.status <> 'revoked' and held.kind = 'plan'
@@ -785,8 +836,11 @@ begin
 		'public.qorpera_member_codes_on_claude(uuid)',
 		'public.qorpera_claude_same_kind(uuid,uuid)',
 		'public.qorpera_claude_key_told(uuid)',
-		'public.qorpera_surface_turn_run(public.qorpera_surface_sessions)',
-		'public.qorpera_run_may_spend_claude_key(uuid)',
+		'public.qorpera_run_surface_session(uuid)',
+		'public.qorpera_run_asked_by(uuid)',
+		'public.qorpera_surface_turn_asked_by(public.qorpera_surface_sessions)',
+		'public.qorpera_surface_steer_asked_by(public.qorpera_surface_sessions,uuid)',
+		'public.qorpera_surface_repair_needs_key(uuid[])',
 		'public.qorpera_surface_may_spend_claude_key(public.qorpera_surface_sessions,uuid)',
 		'public.qorpera_coding_claude_key_problem(uuid,uuid,uuid)',
 		'public.qorpera_claude_key_month_spend(public.qorpera_claude_keys)',

@@ -2781,7 +2781,8 @@ work on a key stops as it does when Claude is switched off.
    that ends, a refusal or a sign-out never does; a member may have no login In
    use. Work whose login has ended goes on only with a login of the same kind.
    Otherwise it stops and its owner is told and chooses. An automation someone
-   hands over never lands on the new owner's key.
+   hands over never lands on the new owner's key; one aimed at an Interface, whose
+   coding would run on that key, arrives switched off.
 4. **What may pick a key.** A conversation on Claude. A new routine or automation
    when Claude is the owner's model for conversations, never because nothing else
    can pay. Helpers, coding and Interface work in a conversation another login
@@ -2789,12 +2790,15 @@ work on a key stops as it does when Claude is switched off.
    wish for Claude Code is refused in words that name the setting. Interface work
    uses a key only for a turn its owner asked for, in person, through their
    automation or through a run of theirs. It never uses the key of the member a
-   session merely falls to. Nothing that follows a file, an event, a human task,
+   session or run merely falls to, nor does what that run starts. Overlapping
+   changes made on a key are combined only when someone presses; a look at them,
+   by anyone, starts nothing. Nothing that follows a file, an event, a human task,
    code, an app or data uses a key, however many steps later.
 5. **It stays on Claude.** A helper on a key that has started never falls back to
    ChatGPT; it waits.
-6. **Replacing** makes a new row. Work, In use and the month's spend move to it,
-   holds do not, and work that waited is released. A running box keeps the old
+6. **Replacing** makes a new row. Work, In use, the monthly limit and the month's
+   spend move to it as they stand at that moment, whatever the page that asked
+   still shows; holds do not, and work that waited is released. A running box keeps the old
    key: what it still spends counts on the new one, and a limit, missing credit
    or refusal it meets never touches the new one. A key added after another was
    removed goes on with that one's month. A removed key stops its boxes.

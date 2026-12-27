@@ -1228,7 +1228,8 @@ Off until a release declares `claudeKeys` beside `claudeEngine`. A key is a Clau
 - `qorpera_begin_claude_key_save(p_profile_id, p_monthly_cap_cents, p_no_limit, p_use, p_replace default false)` answers
   `{schema: 'qorpera.claude-key-ticket/v1', ticketId, capability, serviceOrigin, profileId, expiresAt}`, good for ten
   minutes. Say a limit (100 to 10000000 cents) or `p_no_limit`, never both or neither (22023). `p_use`: new Claude work
-  uses the key from now on; false saves it without that. Replacing the key In use keeps the new one In use either way.
+  uses the key from now on; false saves it without that. When a key is replaced, neither counts: the new one takes the
+  limit and In use of the old one as they are when the save completes.
   Refusals: 23505 (the caller has a key here, also one that no longer works: ask, then send `p_replace`), 55000 (not open
   here), 42501 (not an editor). The key itself goes from the browser to `serviceOrigin` only, never to an RPC. After any
   failed save read the list again before saying anything: the save may have gone through.
@@ -1241,6 +1242,14 @@ Off until a release declares `claudeKeys` beside `claudeEngine`. A key is a Clau
   described: `claude` of the session model, Interface sessions, automations and routines, `qorpera_member_routine_payer`,
   run recovery and a paused run. A coding session a key works for adds them at its top level, with `holdUntil`. They are
   left out for a plan and for anyone but the owner. No new states: a held key is `used_up`, a dead one `sign_in`.
+- `qorpera_get_member_default_models`: without a stored coding model a member with a key In use has `codingModel`
+  `gpt-6.3-astra`, which is what coding runs on; Claude stays in `codingModels`.
+- An automation aimed at an Interface that a member accepts while a key would do its coding arrives with `enabled: false`
+  and `status: 'paused'`. Say why, and let them switch it on.
+- Overlapping changes made on a key are not combined by themselves. The repair answers `failed` with `errorDetail` "These
+  changes were made on a member's own Claude account. Combine them yourself to go on.", and their sessions get the line
+  "These changes overlap and were made on a member's own Claude account, so nothing combines them by itself. Combine them
+  yourself to go on." A press (`p_retry`) by an editor combines them on the presser's own login.
 - A key works in a conversation another login pays for only when the member chose a Claude model for coding. Say so where
   that model is chosen.
 - `qorpera_set_claude_key_cap(p_login_id, p_monthly_cap_cents, p_no_limit)` (20260930997000) sets the owner's monthly

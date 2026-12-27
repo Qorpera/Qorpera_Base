@@ -202,14 +202,17 @@ begin
 	v_done := pg_temp.key_begin(v_kim, 9000, true, true);
 	v_next := (pg_temp.key_complete(v_done, 'sealed-3') ->> 'loginId')::uuid;
 	perform pg_temp.base_assert((pg_temp.key_login(v_key)).status = 'revoked' and (pg_temp.key_login(v_key)).encrypted_envelope is null
-		and (pg_temp.key_login(v_key)).replaced_by = v_next and (pg_temp.key_login(v_next)).in_use
-		and (pg_temp.key_row(v_next)).monthly_cap_cents = 9000 and (pg_temp.key_row(v_next)).month_spend_microusd = 7000000
-		and (pg_temp.key_row(v_next)).hold_until is null, '4: replaced, with the month and without the hold');
+		and (pg_temp.key_login(v_key)).replaced_by = v_next and not (pg_temp.key_login(v_next)).in_use
+		and (pg_temp.key_row(v_next)).monthly_cap_cents = 5000 and (pg_temp.key_row(v_next)).month_spend_microusd = 7000000
+		and (pg_temp.key_row(v_next)).hold_until is null, '4: replaced, with the month and the limit and without the hold, and an old page neither raises the one nor takes it into use');
 	perform pg_temp.base_assert(pg_temp.key_complete(v, 'sealed-4') ->> 'error' = '55000', '4: another tab''s ticket replaces nothing it did not name');
-	perform pg_temp.base_assert(public.qorpera_claude_key_remaining(v_next) = 83000000, '15: what is left');
-	v_key := pg_temp.key_save(v_kim, null, false, true);
+	perform pg_temp.base_assert(public.qorpera_claude_key_remaining(v_next) = 43000000, '15: what is left');
+	perform pg_temp.cis_member(v_kim, format('select public.qorpera_use_claude_login(%L, true)', v_next));
+	v := pg_temp.key_begin(v_kim, 5000, false, true);
+	perform pg_temp.cis_member(v_kim, format('select public.qorpera_set_claude_key_cap(%L, null, true)', v_next));
+	v_key := (pg_temp.key_complete(v, 'sealed-5') ->> 'loginId')::uuid;
 	perform pg_temp.base_assert((pg_temp.key_login(v_key)).in_use and public.qorpera_claude_key_remaining(v_key) is null
-		and pg_temp.key_card(v_kim, v_key) -> 'monthlyCapCents' = 'null'::jsonb, '4: a key in use stays in use when it is replaced, without a limit');
+		and pg_temp.key_card(v_kim, v_key) -> 'monthlyCapCents' = 'null'::jsonb, '4: a key in use stays in use when it is replaced, with the limit as it is then');
 	perform pg_temp.cis_member(v_kim, format('select public.qorpera_sign_out_claude_login(%L)', v_key));
 	v_next := pg_temp.key_save(v_kim, 5000, true);
 	perform pg_temp.base_assert((pg_temp.key_row(v_next)).month_spend_microusd = 7000000 and (pg_temp.key_login(v_key)).replaced_by is null,
@@ -426,9 +429,9 @@ begin
 	foreach v_kind in array array['company-file', 'event', 'human-task', 'code-change', 'app-unhealthy', 'data-change'] loop
 		begin
 			perform pg_temp.key_listens(v_gpt, v_kind);
-			perform pg_temp.base_assert(not public.qorpera_run_may_spend_claude_key((v_gpt ->> 'runId')::uuid), '6: a listener: ' || v_kind);
+			perform pg_temp.base_assert(public.qorpera_run_asked_by((v_gpt ->> 'runId')::uuid) is null, '6: a listener: ' || v_kind);
 			v_text := public.qorpera_claude_worker_member_problem(pg_temp.clp_company(), (v_gpt ->> 'runId')::uuid);
-			perform pg_temp.base_assert(v_text like '%started by a file, an event or another change%', '6: its helper is not the key''s: ' || v_text);
+			perform pg_temp.base_assert(v_text like '%did not start with something%', '6: its helper is not the key''s: ' || v_text);
 			perform pg_temp.base_assert(not public.qorpera_surface_may_spend_claude_key(v_row, v_owner),
 				'6: nor is its Interface work: ' || v_kind);
 			raise exception 'key-undo';
@@ -446,7 +449,7 @@ begin
 		v := pg_temp.key_helper(v_gpt, 'listener-helper');
 		perform pg_temp.base_assert(v ->> 'id' is not null and v ->> 'claude_login_id' is null, '6: a listener''s helper stays on ChatGPT: ' || v::text);
 		v := pg_temp.key_helper(v_gpt, 'listener-coding', 'coding', 'claude-code');
-		perform pg_temp.base_assert(v ->> 'id' is null and v ->> 'problem' like '%started by a file, an event%', '6: its coding: ' || v::text);
+		perform pg_temp.base_assert(v ->> 'id' is null and v ->> 'problem' like '%did not start with something%', '6: its coding: ' || v::text);
 		v := pg_temp.key_helper(v_gpt, 'listener-codex', 'coding', 'codex');
 		perform pg_temp.base_assert(v ->> 'id' is not null and v ->> 'claude_login_id' is null, '6: goes to Codex: ' || v::text);
 		v := pg_temp.key_agent_session(v_gpt, 'By listener');
@@ -469,7 +472,7 @@ begin
 	perform pg_temp.cis_service(format('select public.qorpera_native_surface_steer_session(%L, %L, ''Also this'', p_run_id => %L)',
 		pg_temp.clp_company(), v_session, v_mate ->> 'runId'));
 	v_row := pg_temp.cis_session(v_session);
-	perform pg_temp.base_assert(v_row.steered_by_run_id = (v_mate ->> 'runId')::uuid
+	perform pg_temp.base_assert(v_row.steered_for_user_id is distinct from v_owner
 		and not public.qorpera_surface_may_spend_claude_key(v_row, v_owner), '6: a turn a teammate''s agent asks for is not the owner''s');
 	perform pg_temp.cis_service(format('select public.qorpera_native_surface_steer_session(%L, %L, ''And this'', p_run_id => %L)',
 		pg_temp.clp_company(), v_session, v_gpt ->> 'runId'));
@@ -603,5 +606,159 @@ begin
 	perform public.qorpera_close_claude_notices();
 	perform pg_temp.base_assert((select acknowledged_at is not null from public.qorpera_member_notifications where id = (v ->> 'id')::uuid),
 		'2: until the switch is on again');
+end $$;
+rollback to savepoint key_first;
+
+create function pg_temp.key_change(p_session uuid, p_title text, p_head text) returns uuid language sql as $$
+	select pg_temp.cis_change(p_session, p_title, p_head, 'src/a.ts', true)
+$$;
+create function pg_temp.key_look(p_user uuid, p_changes uuid[], p_press boolean) returns jsonb language sql as $$
+	select pg_temp.cis_member(p_user, format('select public.qorpera_ensure_surface_reconciliation(%L, %L::uuid[], array[''src/a.ts''], %L)',
+		pg_temp.cis('shop'), p_changes, p_press))
+$$;
+create function pg_temp.key_escalation(p_session uuid) returns jsonb language plpgsql as $$
+begin
+	perform public.qorpera_surface_emit_cofounder_escalation(p_session, 'needs_input', 'Which colour?');
+	return pg_temp.cwf_go(pg_temp.cis_escalation(p_session));
+end $$;
+do $$
+declare v_owner constant uuid := pg_temp.clp_owner(); v_key uuid; v_mate jsonb; v_own jsonb; v jsonb; v_theirs uuid; v_mine uuid; v_changes uuid[];
+	v_repair public.qorpera_surface_sessions; v_text text; v_worker public.qorpera_runtime_workers; v_wake jsonb;
+begin
+	perform pg_temp.key_switch(true, true);
+	delete from public.qorpera_member_default_models where user_id = v_owner;
+	v_key := pg_temp.key_save(v_owner, 5000, true);
+	perform pg_temp.key_coding(v_owner, 'claude-opus-5-5');
+	v_mate := pg_temp.crt_post_company(pg_temp.cwf_member(), pg_temp.clp_bob(), 'A teammate asks');
+	v := pg_temp.key_agent_session(v_mate, 'Theirs');
+	v_theirs := (v ->> 'session')::uuid;
+	v_changes := array[pg_temp.key_change(v_theirs, 'One', '2'), pg_temp.key_change(v_theirs, 'Two', '3')];
+
+	begin
+		perform public.qorpera_surface_enqueue_silent_reconciliation(pg_temp.cis('shop')::uuid, v_changes, array['src/a.ts'], null, true, false, false);
+		select * into strict v_repair from public.qorpera_surface_sessions where is_internal;
+		perform pg_temp.base_assert(v_repair.created_by_user_id = v_owner and v_repair.turn_requested_by_user_id = v_owner
+			and v_repair.claude_binding_id is null and public.qorpera_surface_turn_member_initiated(v_repair),
+			'K4: a repair nobody asked for falls to the owner: ' || to_jsonb(v_repair)::text);
+		v := pg_temp.cis_enqueue(v_repair.id);
+		v_worker := pg_temp.c4_worker((v ->> 'workerId')::uuid);
+		perform pg_temp.base_assert(v ->> 'status' = 'enqueued' and v_worker.owner_user_id = v_owner and v_worker.claude_login_id is null,
+			'K4: and their key does not do it: ' || to_jsonb(v_worker)::text);
+		raise exception 'key-undo';
+	exception when raise_exception then if sqlerrm <> 'key-undo' then raise; end if;
+	end;
+	begin
+		perform pg_temp.key_look(v_owner, v_changes, false);
+		select * into strict v_repair from public.qorpera_surface_sessions where is_internal;
+		v := pg_temp.cis_enqueue(v_repair.id);
+		perform pg_temp.base_assert(v ->> 'status' = 'enqueued' and (pg_temp.c4_worker((v ->> 'workerId')::uuid)).claude_login_id is null,
+			'K4: nor when they only open the preview: ' || v::text);
+		raise exception 'key-undo';
+	exception when raise_exception then if sqlerrm <> 'key-undo' then raise; end if;
+	end;
+	begin
+		perform pg_temp.key_look(v_owner, v_changes, true);
+		select * into strict v_repair from public.qorpera_surface_sessions where is_internal;
+		perform pg_temp.base_assert(public.qorpera_binding_claude_key(v_repair.claude_binding_id) = v_key, 'K4: a press of theirs is theirs: '
+			|| to_jsonb(v_repair)::text);
+		raise exception 'key-undo';
+	exception when raise_exception then if sqlerrm <> 'key-undo' then raise; end if;
+	end;
+
+	begin
+		v_wake := pg_temp.key_escalation(v_theirs);
+		perform pg_temp.base_assert((pg_temp.cwf_run(v_wake)).requested_by_user_id = v_owner
+			and public.qorpera_run_asked_by((v_wake ->> 'runId')::uuid) is null, 'K4: the Co-Founder''s look at a teammate''s session falls to '
+			|| 'the owner, who did not ask: ' || to_jsonb(pg_temp.cwf_run(v_wake))::text);
+		v_text := public.qorpera_claude_worker_member_problem(pg_temp.clp_company(), (v_wake ->> 'runId')::uuid);
+		perform pg_temp.base_assert(v_text like '%did not start with something%', 'K4: so its helpers are not the key''s: ' || coalesce(v_text, 'none'));
+		v := pg_temp.key_agent_session(v_wake, 'From the look');
+		perform pg_temp.base_assert(v ->> 'status' = 'enqueued' and v ->> 'login' is null, 'K4: nor a session it starts: ' || v::text);
+		perform pg_temp.cis_service(format('select public.qorpera_native_surface_steer_session(%L, %L, ''Blue'', p_run_id => %L)',
+			pg_temp.clp_company(), v_theirs, v_wake ->> 'runId'));
+		perform pg_temp.base_assert(not public.qorpera_surface_may_spend_claude_key(pg_temp.cis_session(v_theirs), v_owner),
+			'K4: nor the turn it asks that session for');
+		raise exception 'key-undo';
+	exception when raise_exception then if sqlerrm <> 'key-undo' then raise; end if;
+	end;
+	v_own := pg_temp.crt_post_gpt(v_owner, pg_temp.cwf_alice(), 'On ChatGPT');
+	v_mine := (pg_temp.key_agent_session(v_own, 'Mine') ->> 'session')::uuid;
+	v_wake := pg_temp.key_escalation(v_mine);
+	perform pg_temp.base_assert(public.qorpera_run_asked_by((v_wake ->> 'runId')::uuid) = v_owner, 'K4: a look at the owner''s own is theirs');
+	perform pg_temp.cis_service(format('select public.qorpera_native_surface_steer_session(%L, %L, ''Blue'', p_run_id => %L)',
+		pg_temp.clp_company(), v_mine, v_wake ->> 'runId'));
+	perform pg_temp.base_assert(public.qorpera_surface_may_spend_claude_key(pg_temp.cis_session(v_mine), v_owner)
+		and public.qorpera_run_asked_by((v_wake ->> 'runId')::uuid) = v_owner, 'K4: and so is the turn it asks it for');
+end $$;
+rollback to savepoint key_first;
+
+create function pg_temp.key_change(p_session uuid, p_title text, p_head text) returns uuid language sql as $$
+	select pg_temp.cis_change(p_session, p_title, p_head, 'src/a.ts', true)
+$$;
+create function pg_temp.key_look(p_user uuid, p_changes uuid[], p_press boolean) returns jsonb language sql as $$
+	select pg_temp.cis_member(p_user, format('select public.qorpera_ensure_surface_reconciliation(%L, %L::uuid[], array[''src/a.ts''], %L)',
+		pg_temp.cis('shop'), p_changes, p_press))
+$$;
+do $$
+declare v_owner constant uuid := pg_temp.clp_owner(); v_dana constant uuid := pg_temp.cis_dana(); v_key uuid; v jsonb; v_changes uuid[];
+	v_plan uuid[]; v_auto uuid; v_plain uuid; v_row public.qorpera_surface_automations; v_note text;
+begin
+	perform pg_temp.key_switch(true, true);
+	delete from public.qorpera_member_default_models where user_id = v_owner;
+	v_key := pg_temp.key_save(v_owner, 5000, true);
+
+	v := pg_temp.cis_member(v_owner, format('select public.qorpera_get_member_default_models(%L)', pg_temp.clp_company()));
+	perform pg_temp.base_assert(v ->> 'codingModel' = 'gpt-6.3-astra' and v -> 'storedCodingModel' = 'null'::jsonb
+		and v -> 'codingModels' ? 'claude-opus-5-5', 'K21: with a key and no choice, coding shows what it runs on, and Claude can be chosen: ' || v::text);
+	v := pg_temp.cis_member(v_dana, format('select public.qorpera_get_member_default_models(%L)', pg_temp.clp_company()));
+	perform pg_temp.base_assert(v ->> 'codingModel' = 'claude-opus-5-5' and v -> 'storedCodingModel' = 'null'::jsonb, 'K21: a plan as before: ' || v::text);
+	perform pg_temp.key_coding(v_owner, 'claude-fable-5-2');
+	v := pg_temp.cis_member(v_owner, format('select public.qorpera_get_member_default_models(%L)', pg_temp.clp_company()));
+	perform pg_temp.base_assert(v ->> 'codingModel' = 'claude-fable-5-2', 'K21: a choice is shown');
+
+	v_changes := array[pg_temp.key_change(pg_temp.cis_start(v_owner, 'One'), 'One', '2'), pg_temp.key_change(pg_temp.cis_start(v_owner, 'Two'), 'Two', '3')];
+	perform pg_temp.base_assert((select count(*) = 2 and bool_and(public.qorpera_binding_claude_key(session.claude_binding_id) = v_key)
+		from public.qorpera_surface_changes as change join public.qorpera_surface_sessions as session on session.id = change.session_id
+		where change.id = any(v_changes)), 'K6: two changes on the key');
+	v := pg_temp.key_look(v_dana, v_changes, false);
+	perform pg_temp.base_assert(v ->> 'status' = 'failed' and v ->> 'errorDetail' = 'These changes were made on a member''s own Claude account. '
+		|| 'Combine them yourself to go on.' and not exists (select 1 from public.qorpera_surface_sessions where is_internal),
+		'K6: a colleague''s look starts no work on it: ' || v::text);
+	select body into v_note from public.qorpera_surface_session_messages where author_kind = 'system' and session_id in
+		(select session_id from public.qorpera_surface_changes where id = any(v_changes)) order by created_at desc, id desc limit 1;
+	perform pg_temp.base_assert(v_note like 'These changes overlap and were made on a member''s own Claude account%', 'K6: and says so: ' || v_note);
+	perform pg_temp.base_assert(pg_temp.clp_state(format('select public.qorpera_surface_enqueue_silent_reconciliation(%L, %L::uuid[],
+		array[''src/a.ts''], null, false, true, false)', pg_temp.cis('shop'), v_changes)) = 'QSR01', 'K6: nor does the platform by itself');
+	begin
+		perform pg_temp.key_look(v_owner, v_changes, true);
+		perform pg_temp.base_assert((select public.qorpera_binding_claude_key(claude_binding_id) = v_key from public.qorpera_surface_sessions
+			where is_internal), 'K6: the owner''s press does');
+		raise exception 'key-undo';
+	exception when raise_exception then if sqlerrm <> 'key-undo' then raise; end if;
+	end;
+	v_plan := array[pg_temp.key_change(pg_temp.cis_start(v_dana, 'Three'), 'Three', '4'), pg_temp.key_change(pg_temp.cis_start(v_dana, 'Four'), 'Four', '5')];
+	perform pg_temp.key_look(v_owner, v_plan, false);
+	perform pg_temp.base_assert((select pg_temp.cis_paid(claude_binding_id) from public.qorpera_surface_sessions where is_internal),
+		'K6: changes on a plan are combined as before');
+
+	v_auto := (pg_temp.cis_member(v_dana, format('select public.qorpera_create_surface_automation(%L, ''Aimed'', ''Check it'',
+		p_target_surface_slug => ''shop'')', pg_temp.clp_company())) ->> 'id')::uuid;
+	v_plain := pg_temp.key_automation(v_dana, 'Wide');
+	foreach v_auto in array array[v_auto, v_plain] loop
+		perform pg_temp.cis_member(v_dana, format('select public.qorpera_offer_surface_automation(%L, %L)', v_auto, v_owner));
+		perform pg_temp.cis_member(v_owner, format('select public.qorpera_answer_surface_automation_offer(%L, true)',
+			(select id from public.qorpera_surface_automation_offers where automation_id = v_auto and status = 'open')));
+		v_row := pg_temp.cis_automation(v_auto);
+		perform pg_temp.base_assert(v_row.owner_user_id = v_owner and v_row.claude_binding_id is null and v_row.enabled = (v_auto = v_plain)
+			and (v_row.next_run_at is null) = (v_auto <> v_plain) and (v_row.status = 'paused') = (v_auto <> v_plain),
+			'K5: one aimed at an Interface arrives switched off for who codes on a key: ' || to_jsonb(v_row)::text);
+	end loop;
+	select id into strict v_auto from public.qorpera_surface_automations where title = 'Aimed';
+	perform pg_temp.cis_service('select public.qorpera_surface_claim_due_automations(16)');
+	perform pg_temp.base_assert(not exists (select 1 from public.qorpera_surface_sessions where origin_ref ->> 'automationId' = v_auto::text),
+		'K5: so no run of it starts');
+	perform pg_temp.cis_member(v_owner, format('select public.qorpera_toggle_automation(%L, true)', v_auto));
+	perform pg_temp.base_assert((pg_temp.cis_automation(v_auto)).enabled and (pg_temp.cis_automation(v_auto)).next_run_at is not null,
+		'K5: until they switch it on');
 end $$;
 rollback;
