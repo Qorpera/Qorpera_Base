@@ -26,7 +26,7 @@
     "wakeAndSilence": "3589ce166571cc951183a24ba670eab2cc07fb0de5abe83205d4b610a2541989",
     "contextComposer": "cfd244f318dfde83d3c8945d02292d175a2be73c2864976bce959148ee298df3",
     "providerBootstrap": "1bbc309f3296374cfbc03228942abd39972dfc2cd18a8fabddbd6648860d94d1",
-    "authorization": "92fda34baaac76dad4c68b7a7276e241bbdb66e8f5b1c9e5e90bffe27cf31084",
+    "authorization": "7dfc4b8f2e68cc269bc171c9bf2bad918399eddc22610c852b22a9277deb6cb3",
     "inboundSafety": "0844621c8903913889561f94a82801382356e3f0585a9d803ca05ff10abfa127",
     "outboundSafety": "ad734caa80dec1d81e5e57ecdd45745e7728121ff95a9f4b07c77b93c868b1b9",
     "interactionSurfaces": "23dad026be94582f5444592f79332fea346ba1ea2f5e0717ea8d10d1b73c82c1",
@@ -137,7 +137,7 @@
     "packages/contracts/src/index.ts": "4f7392a9a30f2345d573d5c4e52d19833111ac94c7ac82907da71cb5a5b6c435",
     "packages/contracts/src/missions.ts": "2095358d237c2971fd1d68c436fbd7c4aa30c26e4bb052afdb9cdcfd2f1641a0",
     "packages/contracts/src/phone-calls.ts": "eb28a81163c4c984b310d2d4f22fabfa685693a5080d7e5d1ab1794064e45878",
-    "packages/contracts/src/rpc-catalog.generated.ts": "75ee5c948372e903a02d1f776eca3893b85f1e7b232dbd14a8fb95ddf6e81a78",
+    "packages/contracts/src/rpc-catalog.generated.ts": "adeb225f11da98de790cda16dbf1385096bb10b48960214cd41ddf28d5520154",
     "packages/contracts/src/schema.ts": "e1dd6106e9995485c76a0c9e64ae09a6d1ff8a9704b8cac932c841921b7797fe",
     "packages/contracts/src/surface-chart.ts": "baa2265690a4d5ac4f3b65f6b3b978d7a023d073ce0234baeb88dc81d7cd1b87",
     "packages/contracts/src/surface-colors.ts": "c37717b77a34d3b55986acc35ea791762ee21ea7ace7f9659804e183a92707cd",
@@ -591,6 +591,6 @@
     "scripts/package-lxd-runner-guest.mjs": "01d0d2caac97931560437b47291f01ac8423f6edc9a1863075c239c2c702483e",
     "scripts/package-service.mjs": "7918b02ddbabd49b47775518703f0520382572117b27659e399730deeefbe8f8",
     "scripts/runtime-assets-plugin.mjs": "a96ee312ac8a0527dfabef8de39f8b4ab99d20a26f1a9c1beaf519e2fe0ca710",
-    "supabase/migrations": "92fda34baaac76dad4c68b7a7276e241bbdb66e8f5b1c9e5e90bffe27cf31084"
+    "supabase/migrations": "7dfc4b8f2e68cc269bc171c9bf2bad918399eddc22610c852b22a9277deb6cb3"
   }
 }
