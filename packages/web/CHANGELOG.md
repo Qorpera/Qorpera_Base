@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- A routine that paused because ChatGPT refused its runs says so in the company's notices and on the agent's routines (`app/views/execution-notices.ts`, `app/views/agent-routines.ts`, `cloud/member-notifications.ts`, `ui/danish/conversation.ts`, migration `20260930987000`), in English and Danish.
 - A run or coding session that ChatGPT refused says that the ChatGPT subscription behind it may have ended (`ui/run-failure.ts`, `ui/danish/conversation.ts`, `ui/danish/agents.ts`), in English and Danish.
 - Live now opens the public address inside Website. Preview starts from a private build of the connected repository and adds just the selected edits. If the site blocks embedding, a separate copy can show its last reported production deployment. Website also uses the site’s own favicon, shorter change titles and an animated panel. Earlier edits can be reviewed and undone at publish time.
 - The model menu and default model settings offer GPT-6.3 Astra first among GPT models. GPT-6.2 Sol remains selectable.

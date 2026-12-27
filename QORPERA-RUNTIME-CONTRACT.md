@@ -2831,7 +2831,9 @@ Routines follow the same rule (migration 20260930095000):
   account), also when that payer cannot pay right now. One it may no longer use
   (revoked, or without consent) leaves the routine paused (needs a model
   account); one at its usage limit, or needing a new sign-in, stops its runs
-  until it can pay again. Either way the routine says why. It never moves to the
+  until it can pay again; one whose runs the model provider refuses three times in
+  a row over at least a day pauses too (`provider_refused`, 2026-12-26). Either way
+  the routine says why. It never moves to the
   member's other login or to a company account on its own.
 - The pick is explicit and outside the routine's file: a member picks one of
   their own logins for it (and becomes its saver), an owner or admin picks a
