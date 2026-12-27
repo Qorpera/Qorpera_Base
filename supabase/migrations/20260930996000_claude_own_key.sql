@@ -493,6 +493,11 @@ returns boolean language sql stable security definer set search_path = '' as $$
 			and former.id = public.qorpera_binding_claude_login(p_binding_id)
 		where chosen.owner_user_id = p_user_id and chosen.in_use and chosen.status <> 'revoked')
 $$;
+create function public.qorpera_claude_kinds_differ(p_login_id uuid, p_other_login_id uuid)
+returns boolean language sql stable security definer set search_path = '' as $$
+	select exists (select 1 from public.qorpera_claude_logins as login join public.qorpera_claude_logins as other
+		on other.id = p_other_login_id and other.kind <> login.kind where login.id = p_login_id)
+$$;
 create function public.qorpera_claude_key_told(p_login_id uuid)
 returns jsonb language sql stable security definer set search_path = '' as $$
 	select coalesce((select jsonb_build_object('kind', 'api_key', 'keyHint', key.key_hint,
@@ -752,10 +757,68 @@ $new$),
 		$new$	if p_enabled and not v_row.enabled and public.qorpera_binding_claude_key(v_row.claude_binding_id) is not null then
 		raise exception 'This automation runs on its owner''s own API key. Ask them to switch it on.' using errcode = '55000'; end if;
 	v_result := public.qorpera_service_manage_surface_automation($new$),
+	('public.qorpera_native_surface_manage_automation(uuid,text,uuid,text,text,text,text,boolean,uuid)',
+		$old$	if v_payer is not null and (p_action = 'create' or v_row.id is not null) then$old$,
+		$new$	if v_payer is not null and (p_action = 'create' or v_row.id is not null) and not public.qorpera_claude_kinds_differ(
+		public.qorpera_binding_claude_login(v_row.claude_binding_id), public.qorpera_binding_claude_login((v_payer ->> 'binding')::uuid)) then$new$),
+	('public.qorpera_interface_mission_payer_matches(uuid,uuid,jsonb)',
+		$old$		or public.qorpera_claude_binding_owner(v_binding) is distinct from (p_payer ->> 'owner')::uuid then$old$,
+		$new$		or public.qorpera_claude_binding_owner(v_binding) is distinct from (p_payer ->> 'owner')::uuid
+		or public.qorpera_claude_kinds_differ(public.qorpera_binding_claude_login(v_binding),
+			public.qorpera_binding_claude_login((p_payer ->> 'binding')::uuid)) then$new$),
+	('public.qorpera_surface_steer_payer(uuid,uuid,uuid)', $old$	if v_binding is null then
+		raise$old$, $new$	if v_binding is null or public.qorpera_claude_kinds_differ(public.qorpera_binding_claude_login(v_binding),
+		public.qorpera_binding_claude_login((v_payer ->> 'binding')::uuid)) then
+		raise$new$),
+	('public.qorpera_company_state_worker_rules(uuid,uuid,jsonb,uuid,text,jsonb,jsonb)', $old$			and (public.qorpera_binding_claude_login(v_run.sponsor_binding_id) is null)
+				<> (public.qorpera_binding_claude_login(v_worker.owner_sponsor_binding_id) is null) then$old$,
+		$new$			and ((public.qorpera_binding_claude_login(v_run.sponsor_binding_id) is null)
+				<> (public.qorpera_binding_claude_login(v_worker.owner_sponsor_binding_id) is null)
+				or v_worker.harness = 'claude-code' and public.qorpera_claude_kinds_differ(public.qorpera_claude_worker_login_now(v_worker),
+					coalesce(public.qorpera_binding_claude_login(v_run.sponsor_binding_id),
+						public.qorpera_coding_claude_login(p_profile_id, v_worker.owner_user_id)))) then$new$),
+	('public.qorpera_company_state_worker_rules(uuid,uuid,jsonb,uuid,text,jsonb,jsonb)',
+		$old$		elsif v_action in ('dispatch','followup')
+			and (case when v_action = 'dispatch' then v_species else v_worker.species end) is distinct from 'coding'
+$old$, $new$		elsif v_action = 'followup' and v_worker.species = 'in-house' and v_worker.harness = 'claude-code'
+			and v_worker.requested_by_user_id is not distinct from (p_actor ->> 'requesterUserId')::uuid
+			and public.qorpera_claude_kinds_differ(public.qorpera_claude_login_now(v_worker.claude_login_id),
+				coalesce(public.qorpera_binding_claude_login(v_run.sponsor_binding_id), (select login.id
+					from public.qorpera_claude_logins as login where login.owner_user_id = v_worker.requested_by_user_id
+						and login.in_use and login.status <> 'revoked'))) then
+			v_problem := 'This worker runs on another Claude account than this work would: dispatch a new worker for it';
+		elsif v_action in ('dispatch','followup')
+			and (case when v_action = 'dispatch' then v_species else v_worker.species end) is distinct from 'coding'
+$new$),
+	('public.qorpera_surface_enqueue_session_run(uuid,uuid)', $old$		elsif v_coding_session.worker_id is not null and v_coding_session.harness <> 'claude-code' then$old$,
+		$new$			if v_worker.harness = 'claude-code' and v_coding_sponsor ->> 'status' = 'ok' and exists (select 1
+				from public.qorpera_claude_logins as former where former.id = public.qorpera_claude_worker_login_now(v_worker)
+					and former.owner_user_id = v_requester and public.qorpera_claude_kinds_differ(former.id,
+						(v_coding_sponsor ->> 'claudeLoginId')::uuid)) then
+				select v_coding_sponsor || case when former.status = 'active' and public.qorpera_claude_login_open_here(former.id,
+						v_session.profile_id) and (former.kind = 'plan' or public.qorpera_surface_may_spend_claude_key(v_session, v_requester))
+					then jsonb_build_object('claudeLoginId', former.id) else '{"status":"no_sponsor"}'::jsonb end
+				into v_coding_sponsor
+				from public.qorpera_claude_logins as former where former.id = public.qorpera_claude_worker_login_now(v_worker);
+			end if;
+		elsif v_coding_session.worker_id is not null and v_coding_session.harness <> 'claude-code' then$new$),
+	('public.qorpera_retry_room_delivery('||(select split_part(fn.oid::regprocedure::text, '(', 2) from pg_proc as fn
+			where fn.pronamespace = 'public'::regnamespace and fn.proname = 'qorpera_retry_room_delivery'),
+		$old$		public.qorpera_input_card_run(v_wake.source_id)) as payer;
+$old$, $new$		public.qorpera_input_card_run(v_wake.source_id)) as payer;
+	if public.qorpera_claude_kinds_differ(public.qorpera_binding_claude_login(v_wake.sponsor_binding_id),
+		public.qorpera_binding_claude_login(p_sponsor_binding_id)) then
+		select payer.binding_id, payer.version into p_sponsor_binding_id, p_sponsor_version
+		from public.qorpera_claude_coding_payer(v_run.profile_id, v_user, v_wake.sponsor_binding_id) as payer;
+		if p_sponsor_binding_id is null then perform public.qorpera_refuse_claude_unavailable(); end if;
+	end if;
+$new$),
 	('public.qorpera_native_surface_manage_automation(uuid,text,uuid,text,text,text,text,boolean,uuid)', $old$	return v_result;
 $old$, $new$	if p_action = 'create' and public.qorpera_binding_claude_key((v_payer ->> 'binding')::uuid) is not null then
-		update public.qorpera_surface_automations set claude_binding_id = null, claude_model = null, claude_effort = null,
-			enabled = false, status = 'paused', next_run_at = null
+		update public.qorpera_surface_automations set enabled = false, status = 'paused', next_run_at = null,
+			claude_binding_id = case when target_surface_slug is null then claude_binding_id end,
+			claude_model = case when target_surface_slug is null then claude_model end,
+			claude_effort = case when target_surface_slug is null then claude_effort end
 		where id = (v_result ->> 'id')::uuid and profile_id = p_profile_id;
 		v_result := v_result || '{"enabled":false,"status":"paused"}';
 	end if;
@@ -875,6 +938,7 @@ begin
 		'public.qorpera_member_claude_key_in_use(uuid)',
 		'public.qorpera_member_codes_on_claude(uuid)',
 		'public.qorpera_claude_same_kind(uuid,uuid)',
+		'public.qorpera_claude_kinds_differ(uuid,uuid)',
 		'public.qorpera_claude_key_told(uuid)',
 		'public.qorpera_run_surface_session(uuid)',
 		'public.qorpera_run_asked_by(uuid)',
