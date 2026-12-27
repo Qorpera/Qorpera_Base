@@ -141,8 +141,9 @@ begin
 	perform pg_temp.base_assert(v_result ->> 'model_id' = 'gpt-6-luna' and v_result ->> 'reasoning_effort' = 'xhigh',
 		'2: an earlier GPT model takes extra high too (Codex lists it): ' || v_result::text);
 	delete from public.qorpera_session_models where session_id = pg_temp.gx_session(v_carol);
-	perform pg_temp.base_error(format('insert into public.qorpera_session_models(session_id, reasoning_effort, version,'
-		' updated_by_user_id) values (%L, %L, 1, %L)', pg_temp.gx_session(v_carol), 'xhigh', pg_temp.gx_owner()), '23514');
+	v_result := pg_temp.gx_set(v_carol, null, 'xhigh');
+	perform pg_temp.base_assert(pg_temp.gx_refused(v_result) = '22023',
+		'2: extra high without a model is refused: ' || v_result::text);
 	insert into public.qorpera_session_models(session_id, model_id, reasoning_effort, version, updated_by_user_id)
 	values (pg_temp.gx_session(v_carol), 'gpt-6.2-sol', 'xhigh', 1, pg_temp.gx_owner());
 end $$;

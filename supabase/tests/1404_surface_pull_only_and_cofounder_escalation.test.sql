@@ -88,9 +88,9 @@ begin
 		'qorpera_surface_escalations is private to security definer functions'
 	);
 	perform pg_temp.spe_assert(
-		has_function_privilege('service_role', 'public.qorpera_native_surface_steer_session(uuid,uuid,text,text,uuid,text)', 'EXECUTE')
-		and not has_function_privilege('authenticated', 'public.qorpera_native_surface_steer_session(uuid,uuid,text,text,uuid,text)', 'EXECUTE')
-		and not has_function_privilege('anon', 'public.qorpera_native_surface_steer_session(uuid,uuid,text,text,uuid,text)', 'EXECUTE'),
+		has_function_privilege('service_role', 'public.qorpera_native_surface_steer_session(uuid,uuid,text,text,uuid,text,uuid)', 'EXECUTE')
+		and not has_function_privilege('authenticated', 'public.qorpera_native_surface_steer_session(uuid,uuid,text,text,uuid,text,uuid)', 'EXECUTE')
+		and not has_function_privilege('anon', 'public.qorpera_native_surface_steer_session(uuid,uuid,text,text,uuid,text,uuid)', 'EXECUTE'),
 		'qorpera_native_surface_steer_session is service_role only'
 	);
 	perform pg_temp.spe_assert(

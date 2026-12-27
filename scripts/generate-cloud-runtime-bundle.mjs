@@ -161,7 +161,7 @@ const activationRequires = Object.freeze([
 	[
 		"20260930981000_swarm_phase1_closed_loop_and_telemetry",
 		"#2602 leased verification, steering and run telemetry",
-		"to_regclass('public.qorpera_run_telemetry_summary') is not null and to_regprocedure('public.qorpera_native_surface_review_turn(jsonb,uuid,text,text)') is not null and exists (select 1 from public.qorpera_native_host_calls where name='qorpera_native_surface_review_turn' and scope='binding') and to_regprocedure('public.qorpera_reply_surface_session_with_images(uuid,text,boolean,uuid,jsonb,uuid,text)') is not null and strpos(coalesce(pg_get_functiondef(to_regprocedure('public.qorpera_native_surface_steer_session(uuid,uuid,text,text,uuid,text)')), ''), 'v_session.closed_for_repository_switch') > 0",
+		"to_regclass('public.qorpera_run_telemetry_summary') is not null and to_regprocedure('public.qorpera_native_surface_review_turn(jsonb,uuid,text,text)') is not null and exists (select 1 from public.qorpera_native_host_calls where name='qorpera_native_surface_review_turn' and scope='binding') and to_regprocedure('public.qorpera_reply_surface_session_with_images(uuid,text,boolean,uuid,jsonb,uuid,text)') is not null and strpos(coalesce(pg_get_functiondef(to_regprocedure('public.qorpera_native_surface_steer_session(uuid,uuid,text,text,uuid,text,uuid)')), ''), 'v_session.closed_for_repository_switch') > 0",
 	],
 	[
 		"20260930982000_swarm_phase2_subagents_and_claimed_paths",

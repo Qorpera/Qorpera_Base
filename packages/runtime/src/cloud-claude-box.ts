@@ -269,6 +269,7 @@ export function claudeBoxEnvironment(options: {
 	mcp?: boolean;
 	tmpDir?: string;
 	ownContextOnly?: true;
+	noAccountMemory?: true;
 	maxRetries?: number;
 }): Record<string, string> {
 	if (options.tmpDir !== undefined) assertClaudeTmpDir(options.tmpDir);
@@ -297,9 +298,9 @@ export function claudeBoxEnvironment(options: {
 			? {
 					CLAUDE_CODE_DISABLE_ATTACHMENTS: "1",
 					CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1",
-					CLAUDE_CODE_DISABLE_ORG_MEMORY: "1",
 				}
 			: {}),
+		...(options.ownContextOnly || options.noAccountMemory ? { CLAUDE_CODE_DISABLE_ORG_MEMORY: "1" } : {}),
 		...(options.maxRetries !== undefined ? { CLAUDE_CODE_MAX_RETRIES: String(options.maxRetries) } : {}),
 		...(options.login === "token" ? { CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR: "3" } : {}),
 		...(options.extraCa ? { NODE_EXTRA_CA_CERTS: CLAUDE_BOX_PATHS.extraCa } : {}),
@@ -451,6 +452,7 @@ export function claudeBoxInvocation(options: {
 	cwd?: string;
 	mcp?: { readonly socketPath: string; readonly serverName?: string };
 	tmpDir?: string;
+	noAccountMemory?: true;
 	resumeSessionId?: string;
 }): { command: string; args: string[] } {
 	const c = options.configuration;
@@ -526,6 +528,7 @@ export function claudeBoxInvocation(options: {
 			extraCa: Boolean(options.extraCa),
 			mcp: options.mcp !== undefined,
 			...(options.tmpDir !== undefined ? { tmpDir: options.tmpDir } : {}),
+			...(options.noAccountMemory ? { noAccountMemory: true as const } : {}),
 		}),
 	))
 		box.push("--setenv", name, value);
@@ -1389,6 +1392,7 @@ export interface ClaudeCodeBoxOptions {
 	mcp?: { readonly socketPath: string; readonly serverName?: string };
 	subagentGuardTools?: readonly string[];
 	tmpDir?: string;
+	noAccountMemory?: true;
 	resumeSessionId?: string;
 	signal: AbortSignal;
 	review?: {
@@ -1706,6 +1710,7 @@ async function startBox(
 			...(options.cwd ? { cwd: options.cwd } : {}),
 			...(options.mcp ? { mcp: options.mcp } : {}),
 			...(options.tmpDir !== undefined ? { tmpDir: options.tmpDir } : {}),
+			...(options.noAccountMemory ? { noAccountMemory: true as const } : {}),
 			...(options.resumeSessionId !== undefined ? { resumeSessionId: options.resumeSessionId } : {}),
 		});
 		const child = spawnBox(invocation.command, invocation.args, {

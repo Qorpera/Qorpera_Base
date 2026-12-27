@@ -466,6 +466,7 @@ export function cloudMissionTools(options: CloudMissionToolsOptions): CloudNativ
 						p_goal: parsed.goal!,
 						p_owner_agent_id: options.agentId,
 						p_tasks: parsed.tasks ?? [],
+						p_run_id: options.binding.runId,
 					},
 					context.signal,
 				);
@@ -479,6 +480,7 @@ export function cloudMissionTools(options: CloudMissionToolsOptions): CloudNativ
 						p_profile_id: options.companyId,
 						p_mission_id: parsed.missionId!,
 						p_tasks: parsed.tasks!,
+						p_run_id: options.binding.runId,
 					},
 					context.signal,
 				);
@@ -613,6 +615,7 @@ export function cloudMissionTools(options: CloudMissionToolsOptions): CloudNativ
 					p_callback_agent_id: options.agentId,
 					p_claimed_paths: parsed.claimedPaths ?? [],
 					p_review_policy: parsed.reviewPolicy ?? "checks_only",
+					p_run_id: options.binding.runId,
 				},
 				context.signal,
 			);

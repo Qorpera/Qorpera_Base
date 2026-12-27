@@ -13,6 +13,7 @@ import {
 	type OpenDraft,
 } from "../cloud/open-decisions.ts";
 import type { OpenQuestion } from "../cloud/open-questions.ts";
+import { claudeCanPay } from "../cloud/payer.ts";
 import type { ActionReviewAnswer } from "../cloud/review-rules.ts";
 import { selectSessionExecutionSponsor } from "../cloud/session-input.ts";
 import type { JsonValue } from "../cloud/types.ts";
@@ -48,6 +49,7 @@ export interface OpenQuestionsState {
 	readonly read: boolean;
 	readonly unavailable: boolean;
 	readonly hasLogin?: boolean;
+	readonly threadAnswers?: Readonly<Record<string, boolean>>;
 	readonly canChooseMailAddress?: boolean;
 }
 
@@ -62,7 +64,10 @@ function unsettled(editor: EmailDraftEditor): boolean {
 	);
 }
 
-export type QuestionAccounts = Pick<WebNativeSubscription, "listConnections" | "selectSessionAccount">;
+export type QuestionAccounts = Pick<
+	WebNativeSubscription,
+	"listConnections" | "selectSessionAccount" | "sessionClaude"
+>;
 
 const HINT_MS = 4_000;
 const HEARTBEAT_MS = 30_000;
@@ -83,6 +88,8 @@ export class OpenQuestions {
 	#applied = 0;
 	#loginReading = false;
 	#loginReadAt: number | undefined;
+	#threadsReadAt: number | undefined;
+	#claudeOffered = false;
 	readonly #onTheirWay = new Set<string>();
 	readonly #drafts = new Map<string, OpenDraft>();
 	readonly #myVotes = new Map<
@@ -160,8 +167,6 @@ export class OpenQuestions {
 					const decisions = listed
 						.filter((decision) => !this.#answered.has(decision.interactionId))
 						.map((decision) => this.#withMyVote(decision));
-					if (decisions.some((decision) => decision.kind === "question" && decision.votes !== undefined))
-						void this.readLogin();
 					for (const decision of decisions)
 						if (decision.kind === "draft" && !decision.othersAnswer)
 							this.#drafts.set(decision.interactionId, decision);
@@ -175,6 +180,8 @@ export class OpenQuestions {
 							read: true,
 						});
 					}
+					if (decisions.some((decision) => decision.kind === "question" && decision.votes !== undefined))
+						void this.readLogin();
 					this.#count();
 				},
 				(error: unknown) => {
@@ -264,27 +271,60 @@ export class OpenQuestions {
 	async readLogin(): Promise<void> {
 		const wait = this.store.get().hasLogin === true ? LOGIN_AGAIN_MS : LOGIN_MISSING_AGAIN_MS;
 		if (this.#loginReading || !this.#accounts.listConnections) return;
-		if (this.#loginReadAt !== undefined && Date.now() - this.#loginReadAt < wait) return;
+		const due = this.#loginReadAt === undefined || Date.now() - this.#loginReadAt >= wait;
+		const threadsDue = this.#claudeOffered && Date.now() - (this.#threadsReadAt ?? 0) >= LOGIN_MISSING_AGAIN_MS;
+		if (!due && !threadsDue) return;
 		this.#loginReading = true;
 		try {
-			const observed = await this.#accounts.listConnections(this.#company.signal);
-			const userId = this.#company.userId;
-			this.store.set({
-				hasLogin: observed.connections.some((connection) => {
-					try {
-						selectSessionExecutionSponsor(observed, connection.connectionId, userId);
-						return true;
-					} catch {
-						return false;
-					}
-				}),
-			});
-			this.#loginReadAt = Date.now();
+			const hasLogin = due ? await this.#readHasLogin() : this.store.get().hasLogin === true;
+			const threadAnswers = await this.#readThreadAnswers(hasLogin);
+			const now = this.store.get();
+			if (now.hasLogin !== hasLogin || !deepEqual(now.threadAnswers, threadAnswers))
+				this.store.set({ hasLogin, threadAnswers });
+			if (due) this.#loginReadAt = Date.now();
 		} catch {
 			this.#loginReadAt = undefined;
 		} finally {
 			this.#loginReading = false;
 		}
+	}
+
+	async #readHasLogin(): Promise<boolean> {
+		const observed = await this.#accounts.listConnections(this.#company.signal);
+		return observed.connections.some((connection) => {
+			try {
+				selectSessionExecutionSponsor(observed, connection.connectionId, this.#company.userId);
+				return true;
+			} catch {
+				return false;
+			}
+		});
+	}
+
+	async #readThreadAnswers(hasLogin: boolean): Promise<Readonly<Record<string, boolean>>> {
+		if (!this.#accounts.sessionClaude) return {};
+		const threads = new Set(
+			this.store
+				.get()
+				.decisions.filter((decision) => decision.kind === "question")
+				.map((decision) => decision.sessionId),
+		);
+		const answers: Record<string, boolean> = {};
+		for (const sessionId of threads) {
+			try {
+				const claude = await this.#accounts.sessionClaude(sessionId, this.#company.signal);
+				this.#claudeOffered = claude !== undefined;
+				if (!claude) break;
+				answers[sessionId] = claudeCanPay(claude) || (hasLogin && !claude.runs);
+			} catch {}
+		}
+		this.#threadsReadAt = Date.now();
+		return answers;
+	}
+
+	canAnswer(sessionId: string): boolean | undefined {
+		const { hasLogin, threadAnswers } = this.store.get();
+		return hasLogin === undefined ? undefined : (threadAnswers?.[sessionId] ?? hasLogin);
 	}
 
 	get viewerId(): string {

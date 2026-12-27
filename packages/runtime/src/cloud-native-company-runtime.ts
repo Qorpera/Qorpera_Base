@@ -37,6 +37,7 @@ import {
 	cloudClaudePictureLaneFor,
 	cloudClaudePictureSessionStart,
 } from "./cloud-claude-picture-lane.ts";
+import { claudeRunToolsOnDemand } from "./cloud-claude-run-offer.ts";
 import {
 	CLAUDE_WORKER_CATALOG,
 	CLAUDE_WORKER_SYSTEM_NOTE,
@@ -920,7 +921,8 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			if (isClaudeRun && (isGeminiRun || context.claude?.model !== binding.model))
 				throw new Error("The run's Claude choice is not the model its login pays for");
 			if (wake.kind === "agent" && wake.source.kind === "worker-dispatch" && wake.payload.species === "coding") {
-				assertNativeEngine(binding.nativeHarness);
+				const codingScope = wake.payload.coding as { readonly harness?: unknown } | undefined;
+				if (codingScope?.harness !== "claude-code") assertNativeEngine(binding.nativeHarness);
 				if (!this.#coding)
 					throw new Error("Coding sessions run in the coding composition, which this node does not carry");
 				stage = "coding-session";
@@ -939,7 +941,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 					});
 					return folder;
 				};
-				const usesPrimaryCodexCoding = !isGeminiRun && wake.payload.harness !== "claude-code";
+				const usesPrimaryCodexCoding = !isGeminiRun && !isClaudeRun && wake.payload.harness !== "claude-code";
 				const codingStudioVoice =
 					usesPrimaryCodexCoding && !(await hasChatGptPlanDirectory(identityRoot))
 						? new CloudVoiceChannel()
@@ -1020,6 +1022,14 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 						...(surfaceSession ? { surfaceSession } : {}),
 						pathControl: this.#paths,
 						...(codingGeminiSession ? { gemini: codingGeminiSession } : {}),
+						...(isClaudeRun
+							? {
+									claude: context.claude,
+									onClaudeLimit: (resetsAt: string) => {
+										limitResetsAt = resetsAt;
+									},
+								}
+							: {}),
 						...(attachCodingVoice ? { voice: attachCodingVoice } : {}),
 						...(codingPictureLane?.channel
 							? {
@@ -1655,6 +1665,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 							request: cloudActionReviewRequest(context, wake),
 							mandate: cloudActionReviewMandate(context, wake, vision && "text" in vision ? vision.text : null, {
 								surfaceFirst: this.#surfaceFirst,
+								claudeRuns: isClaudeRun,
 							}),
 							holdMs: ["human", "room", "first-run"].includes(wake.kind) ? CLOUD_ACTION_REVIEW_HOLD_MS : 0,
 							connectorEffects,
@@ -1695,10 +1706,11 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 							const surfaceFilePolicy: SurfaceFilePolicy | undefined =
 								this.#surfaceFirst && identity.audienceKind === "company"
 									? work.isWorker
-										? { mode: "worker" }
+										? { mode: "worker", ...(isClaudeRun ? { claudeRuns: true } : {}) }
 										: {
 												mode: "cofounder",
 												allowExplicitMemberDoc: memberExplicitlyRequestedDocument(context, wake),
+												...(isClaudeRun ? { claudeRuns: true } : {}),
 											}
 									: undefined;
 							const runTools: CloudNativeTool[] = [
@@ -1923,6 +1935,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 													})),
 											...cloudWorkerTools(binding, identity, wake, {
 												machines: Boolean(this.#machines) && machinesAvailable,
+												claudeRuns: isClaudeRun,
 												folderTodos: new CloudFolderTodos({
 													folder: folder.client,
 													operations,
@@ -2147,7 +2160,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 								});
 								runTools.push(...createCloudSubagentTools(runSubagentManager, { allowEditor: false }));
 							}
-							const offered = cloudToolsOnDemand(
+							const offered = (isClaudeRun ? claudeRunToolsOnDemand : cloudToolsOnDemand)(
 								runTools,
 								work.isWorker ? "worker" : context.agentKind === "cofounder" ? "cofounder" : "employee",
 							);

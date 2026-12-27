@@ -314,22 +314,24 @@ export class DefaultModelsView {
 		const state = this.#state;
 		if (!state) return;
 
-		const convModels = state.conversationModels.filter((id) => modelProvider(id) !== "anthropic");
+		const convModels = state.conversationModels;
 		const convUnavailable =
 			state.storedConversationModel !== null && !convModels.includes(state.storedConversationModel);
 		const codingUnavailable =
 			state.storedCodingModel !== null && !state.codingModels.includes(state.storedCodingModel);
 		const shownConvModel = convUnavailable
 			? state.storedConversationModel!
-			: modelProvider(state.conversationModel) === "anthropic"
-				? (convModels[0] ?? DEFAULT_GPT_MODEL)
-				: state.conversationModel;
+			: convModels.includes(state.conversationModel)
+				? state.conversationModel
+				: (convModels[0] ?? DEFAULT_GPT_MODEL);
 		const shownCodingModel = codingUnavailable ? state.storedCodingModel! : state.codingModel;
 
 		const convEfforts = defaultModelEfforts(
 			state,
 			"conversation",
-			modelProvider(shownConvModel) === "anthropic" ? (convModels[0] ?? DEFAULT_GPT_MODEL) : shownConvModel,
+			convUnavailable && modelProvider(shownConvModel) === "anthropic"
+				? (convModels[0] ?? DEFAULT_GPT_MODEL)
+				: shownConvModel,
 		);
 		const codingEfforts = defaultModelEfforts(state, "coding", shownCodingModel);
 

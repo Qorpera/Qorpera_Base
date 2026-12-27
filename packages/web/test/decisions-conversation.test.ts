@@ -84,6 +84,7 @@ function setup(cofounder: boolean, missions?: MissionsStore) {
 			unsettledDrafts: () => [],
 			conversationState: (sessionId: string) => company.conversations.get(sessionId)?.get(),
 			mayVote: () => true,
+			canAnswer: () => store.get().hasLogin,
 			viewerId: userA.id,
 			loadDraft: async () => ({
 				from: "jonas@mywave.test",

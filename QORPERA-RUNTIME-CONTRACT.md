@@ -2538,7 +2538,8 @@ plane may move the bindings that pay with their old login to their new one,
 as a new version of each binding with the same owner and kind; routine wakes
 and coding turns then take the binding's newest same-owner version that can
 pay, so a routine or coding session keeps working after the member's old
-ChatGPT login is switched off. Claude logins are never moved.
+ChatGPT login is switched off. Claude logins are never moved, except to a new
+sign-in of the same account (26 December, what follows, item 8).
 
 2026-12-26 amendment: a Claude login pays for its owner's conversations
 (founder, 26 December: "Let a Claude login pay for agent work"). This replaces
@@ -2557,13 +2558,11 @@ ChatGPT login is switched off. Claude logins are never moved.
    its model. Work and waiting work never move on or off a Claude login. A
    hand-off to an agent that works for another member stays the starter's.
 4. **What it does not pay for yet.** Routines, scheduled agents, light asks,
-   coding sessions, Interface sessions, proposal reviews, and work an event or
-   a file change starts. A run on a Claude login that saves, changes or moves a
-   routine, or asks for a coding session (a follow-up to one too) or an
-   Interface session, is refused; no other account pays instead. A human task
-   such a run made stays unpaid until a member chooses to pay for it. An
-   Interface session that exists already keeps its own payer rule (2026-11-23
-   amendment).
+   Interface sessions, proposal reviews, and work an event or a file change
+   starts. A run on a Claude login that saves, changes or moves a routine, or
+   starts or continues an Interface session, a mission or an Interface
+   automation, is refused; no other account pays instead. A human task such a
+   run made stays unpaid until a member chooses to pay for it.
 5. **Whose it is.** Only the login's owner, in a company where they are an
    owner, admin or contributor, on the Claude sign-in list, served by the vault
    that keeps the login. This holds at the run's start and at every tool call.
@@ -2571,7 +2570,8 @@ ChatGPT login is switched off. Claude logins are never moved.
    Signing out ends the runs it pays for. Leaving the company does too.
 6. **Slots.** A run holds one of its owner's Claude slots from when it is made
    until it ends, beside their workers and coding sessions. A quarter of the
-   slots, at most four, are kept for conversations.
+   slots, at most four, are kept for conversations. Work that waits for a new
+   sign-in holds none, and may go past the cap for a while when it comes back.
 7. **Off by default.** It is open only while the active release's model policy
    declares `claudeEngine: "conversation"`. No release does. The engine is the
    next amendment's. A conversation that ran on Claude stays refused
@@ -2612,9 +2612,57 @@ Migration `20260930989000`. Off until a release declares `claudeEngine`.
    names, and the run pauses until then. A full plan that the account's
    extra usage still answers for is not a limit. A refused sign-in, a rate limit and an
    outage are recorded as on any login. The plan's meter follows the run.
-9. **What it does not run.** Coding sessions, light asks and Interface sessions
-   are refused (`NATIVE_CLAUDE_ENGINE`). A Claude turn has no pictures, voice,
-   narration, web search or helper agents yet.
+9. **What it does not run.** Light asks, Interface sessions and coding with a
+   harness other than `claude-code` are refused (`NATIVE_CLAUDE_ENGINE`). A
+   Claude turn has no pictures, voice, narration, web search or helper agents
+   yet.
+
+2026-12-26 amendment: what follows from a conversation on Claude. Migrations
+`20260930990000` and `20260930991000`. Off until a release declares
+`claudeEngine`.
+
+1. **Which conversations.** A conversation is on Claude for a member when its
+   model is a Claude model, or when it has no model and that member's default
+   for conversations is one. A card that a run on the member's own Claude login
+   raised is answered on Claude in any thread. A stored Claude default counts
+   while the switch is off too: the message is refused (`QRC04`).
+2. **Who may pick it.** A member whose Claude login In use can pay in this
+   company. No agent machine is needed. The In use login is the member's choice
+   for all their new Claude work, in every company.
+3. **Helpers run in the closed box.** A worker without a harness runs as the
+   conversation does, on the same login and model, and wakes no machine. A brief
+   that names `claude-code` still runs on the agent's machine.
+4. **An agent hired from a conversation on Claude** starts on that login and
+   model. A stored Claude default starts one only when the member hired it in
+   person. A hire by any other run, a routine's too, stays off Claude.
+5. **Coding.** A coding session asked for from a conversation on Claude runs on
+   Claude Code and is paid by the login that pays for the conversation, on the
+   member's coding default when that is a Claude model. Codex and Gemini are
+   refused there. A follow-up between a conversation on Claude and a session
+   ChatGPT pays for is refused both ways. Between two Claude logins of one
+   member the session goes on with the conversation's. The record per result of
+   the amendment before this one covers conversation turns, not coding turns. In
+   a coding turn an organisation's own Claude instructions still load, because
+   the repository's do so the same way.
+6. **Limits.** Work on a Claude login waits at a rate limit or a refused sign-in,
+   follow-up work included, before it has had any effect (an exception to the
+   2026-11-17 amendment). A newer usage reading with room ends a limit early. A
+   reading never makes one.
+7. **Trying again.** A failed run goes on with its own Claude login while that
+   can pay, otherwise with the one the member has In use, and is refused
+   (`QRC04`) without one.
+8. **Signing in again.** A login Claude refuses twice needs a new sign-in. It
+   keeps no secret, pays for nothing and passes no tool call. Its waiting work
+   stays for 7 days and then ends with that reason. A sign-in by the same member
+   to the same account (same email and vault) takes over its connections, its
+   waiting work and its limits. A run at work never gets the new sign-in's
+   files. A sign-in to another account becomes the one In use and moves no work.
+   Waiting work holds its conversation as a paused run does. It gives way only to
+   what a member does there in person on another login: then it ends, saying that
+   a newer message went on without it.
+   While no release declares the switch, the member's other login takes over In
+   use at once, as before.
+   The member's own sign-out ends the work at once.
 
 2026-10-01 amendment: a usage limit stops the run (founder decision, Sign in
 with ChatGPT choice 3). When the login paying for a run reaches its usage

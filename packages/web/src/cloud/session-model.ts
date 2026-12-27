@@ -1,5 +1,6 @@
 import { type Cloud, CloudRpcError } from "./client.ts";
 import { UUID_PATTERN } from "./parse.ts";
+import { parseSessionClaude, type SessionClaude } from "./payer.ts";
 import { parseScopedCloudOrigin, postScopedCloudRpc } from "./scoped-rpc.ts";
 
 export const SESSION_PROVIDERS = ["openai", "anthropic", "google"] as const;
@@ -71,6 +72,7 @@ export interface SessionModel {
 	models?: readonly string[];
 	efforts?: Readonly<Record<string, readonly string[]>>;
 	geminiCapReached?: boolean;
+	claude?: SessionClaude;
 	version: number;
 }
 
@@ -156,13 +158,16 @@ export function createWebSessionModel(
 			checkCurrent: () => current(sessionId),
 			authErrorMessage: "Sign in again to select a conversation model.",
 			onStatus: async (response, readError) => {
+				const failure = await readError();
 				if (response.status === 401 || response.status === 403)
 					throw new CloudRpcError(
 						method,
-						{ code: "42501", message: "You do not have permission to select this conversation's model." },
+						{
+							code: failure.code === "QRC02" ? "QRC02" : "42501",
+							message: "You do not have permission to select this conversation's model.",
+						},
 						response.status,
 					);
-				const failure = await readError();
 				throw new CloudRpcError(
 					method,
 					{
@@ -184,6 +189,7 @@ export function createWebSessionModel(
 		const efforts = result.efforts;
 		const geminiCapReached = result.gemini_cap_reached;
 		const model = result.model_id;
+		const claude = parseSessionClaude(result.claude);
 		if (
 			result.session_id !== sessionId ||
 			(model !== null &&
@@ -250,6 +256,7 @@ export function createWebSessionModel(
 					}
 				: {}),
 			...(geminiCapReached === true ? { geminiCapReached: true } : {}),
+			...(claude ? { claude } : {}),
 			version: result.version,
 		};
 	};

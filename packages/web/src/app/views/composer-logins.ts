@@ -6,6 +6,7 @@ interface LoginRenderSnapshot {
 	readonly logins: readonly SessionLogin[];
 	readonly disabled: boolean;
 	readonly group: boolean;
+	readonly onClaude: boolean;
 	readonly status: string;
 	readonly locale: string;
 }
@@ -52,6 +53,7 @@ export class ComposerLogins {
 
 	update(group: boolean, locked: boolean): void {
 		const logins = this.#execution.logins;
+		const onClaude = this.#execution.onClaude;
 		const disabled = locked || this.#execution.locked;
 		const status = this.#execution.error ?? "";
 		const locale = presentationLocale();
@@ -62,23 +64,26 @@ export class ComposerLogins {
 			prev.logins === logins &&
 			prev.disabled === disabled &&
 			prev.group === group &&
+			prev.onClaude === onClaude &&
 			prev.status === status &&
 			prev.locale === locale
 		)
 			return;
-		this.#lastRender = { logins, disabled, group, status, locale };
+		this.#lastRender = { logins, disabled, group, onClaude, status, locale };
 		const focused = this.el.contains(document.activeElement) ? document.activeElement : null;
 		const current = logins.find((login) => login.current);
-		this.button.hidden = logins.length < 2;
+		this.button.hidden = logins.length < (onClaude ? 1 : 2);
 		this.button.disabled = disabled;
 		this.#label.textContent = current?.account ?? "";
 		this.button.setAttribute(
 			"aria-label",
 			current ? t("Login: {account}", { account: current.account }) : t("Login"),
 		);
-		const scope = group
-			? t("Pays for your messages in this group chat. Applies from your next message.")
-			: t("Pays for your messages in this conversation. Applies from your next message.");
+		const scope = onClaude
+			? t("Pays for all your new Claude work, in every conversation and company.")
+			: group
+				? t("Pays for your messages in this group chat. Applies from your next message.")
+				: t("Pays for your messages in this conversation. Applies from your next message.");
 		if (this.#scope.textContent !== scope) this.#scope.textContent = scope;
 		if (this.#status.textContent !== status) this.#status.textContent = status;
 		for (const [connectionId, choice] of this.#choices)

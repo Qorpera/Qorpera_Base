@@ -1,3 +1,4 @@
+import type { RunProvider } from "../cloud/types.ts";
 import { button, fmtTime, h } from "./dom.ts";
 import { matchesKey } from "./keys.ts";
 import { phrase, t } from "./preferences.ts";
@@ -87,7 +88,9 @@ export function classifyRunFailure(
 	// the login paying for the run first. The same category at an earlier step (initialize, configuration, skills,
 	// thread or turn start) is the pinned Codex refusing one of the run's requests on the host, which never reached
 	// ChatGPT: Qorpera's side, as before.
-	const providerFailed = / \[code=NATIVE_CODEX_TURN_COMPLETION:PROVIDER_FAILED\]/.test(lastError ?? "");
+	const providerFailed = / \[code=(?:NATIVE_CODEX_TURN_COMPLETION|NATIVE_CLAUDE_ENGINE):PROVIDER_FAILED\]/.test(
+		lastError ?? "",
+	);
 	// The category "transport_unavailable": a connection dropped or could not be made while a step worked (to ChatGPT,
 	// or a cloud call of the run), whichever side it was. It is usually brief, so the run is worth trying again.
 	const connectionLost = / \[code=[A-Z0-9_]{1,42}:TRANSPORT_UNAVAILABLE\]/.test(lastError ?? "");
@@ -203,10 +206,53 @@ const REASONS_FOR_OTHERS: Partial<Record<RunFailureKind, string>> = {
 	),
 };
 
+const CLAUDE_OUTAGE = phrase(
+	"Claude had too much to do or a server error while this run was working. This is usually brief, and the login is fine.",
+);
+
+const CLAUDE_PASSED_BY = phrase("This waited for a new Claude sign-in. A newer message went on without it.");
+const CLAUDE_LOGIN_ENDED = phrase(
+	"The Claude login that paid for this work is no longer signed in, so the work stopped. Sign in to Claude in Settings → AI subscriptions, or choose another model for this conversation.",
+);
+
+const CLAUDE_LOGIN_ENDED_FOR_OTHERS = phrase(
+	"The Claude login that paid for this work is no longer signed in, so the work stopped. The member whose login it was can sign in again in Settings → AI subscriptions.",
+);
+
+const CLAUDE_REASONS: Partial<Record<RunFailureKind, string>> = {
+	rate_limited: phrase("Claude turned this run away because too many requests came at once. The login is fine."),
+	sign_in_refused: phrase(
+		"Claude no longer accepts this login's sign-in, so the work stopped. Sign in again in Settings → AI subscriptions.",
+	),
+	provider_refused: phrase(
+		"Claude refused or could not answer this run's request. Check the login that pays for it in Settings → AI subscriptions, or choose another model for this conversation.",
+	),
+	login_unavailable: phrase(
+		"The run could not load the Claude login that pays for it. Check that login in Settings → AI subscriptions, or choose another model for this conversation.",
+	),
+	credential: phrase("Your Claude login needs to be connected again in Settings → AI subscriptions."),
+};
+
+const CLAUDE_REASONS_FOR_OTHERS: Partial<Record<RunFailureKind, string>> = {
+	sign_in_refused: phrase(
+		"Claude no longer accepts the sign-in of the login that pays for this run, so the work stopped. The member whose login it is can sign in again in Settings → AI subscriptions.",
+	),
+	provider_refused: phrase(
+		"Claude refused or could not answer this run's request. The member whose login pays for it can check that login in Settings → AI subscriptions.",
+	),
+	login_unavailable: REASONS_FOR_OTHERS.login_unavailable!,
+	credential: REASONS_FOR_OTHERS.login_unavailable!,
+};
+
+export function claudeLoginEnded(run: { readonly loginEnded?: boolean; readonly lastError?: string }): boolean {
+	return run.loginEnded === true || /provider connection was revoked/i.test(run.lastError ?? "");
+}
+
 /** What the web knows of the login that paid for a failed run (SessionExecutionView.payer): whether it is the reading
  * member's own, and when its usage limit resets. */
 export interface RunPayer {
 	own?: boolean;
+	provider?: RunProvider;
 	/** Said only for a usage limit, and only while it is ahead. */
 	resetsAt?: string;
 	/** The card offers the member whose own login paid their other logins that can pay now ("Continue with …"). */
@@ -245,9 +291,15 @@ export function runFailureReason(
 	rateLimited?: boolean,
 	ownMessage?: boolean,
 	signInRefused?: boolean,
+	stopped: { readonly outage?: boolean; readonly loginEnded?: boolean } = {},
 ): string {
 	const kind = classifyRunFailure(lastError, jobStatus, usageLimit, rateLimited, signInRefused);
-	if (kind === "rate_limited" && ownMessage === true) return t(MESSAGE_RATE_LIMITED);
+	const claude = payer.provider === "anthropic";
+	if ((lastError ?? "").includes("[code=CLAUDE_SIGN_IN_PASSED_BY]")) return t(CLAUDE_PASSED_BY);
+	if (claude && stopped.loginEnded) return t(payer.own === true ? CLAUDE_LOGIN_ENDED : CLAUDE_LOGIN_ENDED_FOR_OTHERS);
+	if (claude && stopped.outage && !usageLimit && !rateLimited && !signInRefused) return t(CLAUDE_OUTAGE);
+	if (kind === "rate_limited" && ownMessage === true)
+		return t(claude ? CLAUDE_MESSAGE_RATE_LIMITED : MESSAGE_RATE_LIMITED);
 	const resetsAt = payer.resetsAt;
 	const time = kind === "usage_limit" && resetsAt && Date.parse(resetsAt) > Date.now() ? fmtTime(resetsAt) : undefined;
 	// The work never moves by itself. The member whose own login paid may continue it with another login of theirs that
@@ -271,7 +323,10 @@ export function runFailureReason(
 			"The model account paying for this work reached its usage limit, so the work stopped. It does not move to another account. It can run again when the limit resets ({time}).",
 			{ time },
 		);
-	return t((payer.own === true ? undefined : REASONS_FOR_OTHERS[kind]) ?? REASONS[kind]);
+	const claudeReason = claude
+		? ((payer.own === true ? undefined : CLAUDE_REASONS_FOR_OTHERS[kind]) ?? CLAUDE_REASONS[kind])
+		: undefined;
+	return t(claudeReason ?? (payer.own === true ? undefined : REASONS_FOR_OTHERS[kind]) ?? REASONS[kind]);
 }
 
 export function runWaitingReason(
@@ -279,9 +334,13 @@ export function runWaitingReason(
 	payer: RunPayer = {},
 	rateLimited?: boolean,
 	signInRefused?: boolean,
+	needsSignIn?: boolean,
 ): string {
-	if (signInRefused === true) return t(SIGN_IN_WAIT);
-	if (rateLimited === true) return t(RATE_LIMIT_WAIT);
+	const claude = payer.provider === "anthropic";
+	if (claude && needsSignIn === true)
+		return t(payer.own === true ? CLAUDE_NEEDS_SIGN_IN : CLAUDE_NEEDS_SIGN_IN_FOR_OTHERS, { time: fmtTime(until) });
+	if (signInRefused === true) return t(claude ? CLAUDE_SIGN_IN_WAIT : SIGN_IN_WAIT);
+	if (rateLimited === true) return t(claude ? CLAUDE_RATE_LIMIT_WAIT : RATE_LIMIT_WAIT);
 	const time = fmtTime(until);
 	if (payer.own === true && payer.continuable === true)
 		return t(
@@ -309,6 +368,26 @@ const RATE_LIMIT_WAIT = phrase(
 
 const SIGN_IN_WAIT = phrase(
 	"ChatGPT did not accept this login's sign-in. Qorpera is renewing it, and the work tries again by itself in a few minutes.",
+);
+
+const CLAUDE_MESSAGE_RATE_LIMITED = phrase(
+	"Your message didn't go through: Claude got too many requests at once. The login is fine.",
+);
+
+const CLAUDE_RATE_LIMIT_WAIT = phrase(
+	"Claude is busy with too many requests at once. This work waits a few minutes and then tries again by itself. The login is fine.",
+);
+
+const CLAUDE_SIGN_IN_WAIT = phrase(
+	"Claude did not accept this login's sign-in. The work waits a few minutes and then tries again by itself.",
+);
+
+const CLAUDE_NEEDS_SIGN_IN = phrase(
+	"Claude no longer accepts the login that pays for this work. The work waits until {time}. Sign in again with the same account in Settings → AI subscriptions, and it goes on.",
+);
+
+const CLAUDE_NEEDS_SIGN_IN_FOR_OTHERS = phrase(
+	"Claude no longer accepts the login that pays for this work. The work waits until {time}. It goes on when the member whose login it is signs in again in Settings → AI subscriptions.",
 );
 
 // The coding executor's own words for a turn that ended with no coding_finish or
@@ -422,12 +501,44 @@ const CLAUDE_CODING_OUTPUT_LIMIT = phrase(
 	"The session's output grew too large for one turn. The workspace is kept; a follow-up continues it.",
 );
 
+const CLAUDE_CODING_BUSY = phrase(
+	"Claude turned the session's request away because too many requests came at once. The login is fine. The workspace is kept; a follow-up continues it.",
+);
+
+const CLAUDE_CODING_REFUSED = phrase(
+	"Claude refused or could not answer the session's request. Check the login that pays for it in Settings → AI subscriptions. The workspace is kept; a follow-up continues it.",
+);
+
+const CLAUDE_CODING_REFUSED_FOR_OTHERS = phrase(
+	"Claude refused or could not answer the session's request. The member whose login pays for it can check that login in Settings → AI subscriptions. The workspace is kept; a follow-up continues it.",
+);
+
+const CLAUDE_CODING_OUTAGE = phrase(
+	"Claude had too much to do or a server error while the session worked. This is usually brief, and the login is fine. The workspace is kept; a follow-up continues it.",
+);
+
+function codingClaudeKindReason(kind: RunFailureKind, mine: boolean): string | undefined {
+	switch (kind) {
+		case "rate_limited":
+			return CLAUDE_CODING_BUSY;
+		case "sign_in_refused":
+			return mine ? CLAUDE_CODING_SIGNED_OUT : CLAUDE_CODING_SIGNED_OUT_FOR_OTHERS;
+		case "provider_refused":
+			return mine ? CLAUDE_CODING_REFUSED : CLAUDE_CODING_REFUSED_FOR_OTHERS;
+	}
+	return undefined;
+}
+
 function codingClaudeReason(code: string | undefined, mine: boolean): string | undefined {
 	switch (code) {
 		case "CODING_CLAUDE_SIGNED_OUT":
 			return mine ? CLAUDE_CODING_SIGNED_OUT : CLAUDE_CODING_SIGNED_OUT_FOR_OTHERS;
 		case "CODING_CLAUDE_RATE_LIMITED":
 			return CLAUDE_CODING_RATE_LIMITED;
+		case "CODING_CLAUDE_BUSY":
+			return CLAUDE_CODING_BUSY;
+		case "CODING_CLAUDE_UNAVAILABLE":
+			return CLAUDE_CODING_OUTAGE;
 		case "CODING_CLAUDE_LOGIN_UNAVAILABLE":
 			return (mine ? undefined : CODING_REASONS_FOR_OTHERS.login_unavailable) ?? CODING_REASONS.login_unavailable;
 		case "CODING_CLAUDE_NOT_OPEN":
@@ -505,6 +616,7 @@ export interface CodingUsageLimit {
 	paidByChatgptPlan?: boolean;
 	/** The member reading it owns the session, so the plan (the login that pays) is theirs. */
 	mine?: boolean;
+	claude?: boolean;
 }
 
 /** Why a coding session's turn failed, in the member's words, and that its
@@ -521,7 +633,7 @@ export function codingFailureReason(reason: string | undefined, limit: CodingUsa
 		return limit.paidByChatgptPlan === true && mine
 			? `${planUsageLimitReason()} ${t("The workspace is kept; a follow-up continues it.")}`
 			: t(CODING_REASONS.usage_limit);
-	if (code === "provider_outage") return t(CODING_PROVIDER_OUTAGE);
+	if (code === "provider_outage") return t(limit.claude ? CLAUDE_CODING_OUTAGE : CODING_PROVIDER_OUTAGE);
 	const claudeCode =
 		codingClaudeReason(code, mine) ??
 		codingClaudeReason(reason?.match(/\[code=(CODING_CLAUDE_[A-Z_]{1,40})\]\s*$/)?.[1], mine);
@@ -541,7 +653,11 @@ export function codingFailureReason(reason: string | undefined, limit: CodingUsa
 		return t(CODING_REASONS.no_submission);
 	const classified = classifyRunFailure(reason, reason === CODING_TURN_STOPPED ? "cancelled" : "failed");
 	const kind = byCode && classified === "other" ? "bridge" : classified;
-	return t((mine ? undefined : CODING_REASONS_FOR_OTHERS[kind]) ?? CODING_REASONS[kind]);
+	return t(
+		(limit.claude ? codingClaudeKindReason(kind, mine) : undefined) ??
+			(mine ? undefined : CODING_REASONS_FOR_OTHERS[kind]) ??
+			CODING_REASONS[kind],
+	);
 }
 
 /** Whether the run was interrupted rather than refused: Qorpera lost contact with
@@ -560,7 +676,9 @@ export function runFailureInterrupted(
 	usageLimit?: boolean,
 	rateLimited?: boolean,
 	signInRefused?: boolean,
+	claudeStopped?: boolean,
 ): boolean {
+	if (claudeStopped === true && !usageLimit && !signInRefused) return true;
 	const kind = classifyRunFailure(lastError, jobStatus, usageLimit, rateLimited, signInRefused);
 	return (
 		kind === "lost" ||

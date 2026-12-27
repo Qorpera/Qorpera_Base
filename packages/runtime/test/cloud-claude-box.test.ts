@@ -764,6 +764,14 @@ it.skipIf(process.platform !== "linux")(
 	},
 );
 
+it("keeps an account's own memory out while a repository's CLAUDE.md files still load", () => {
+	const environment = claudeBoxEnvironment({ login: "folder", noAccountMemory: true });
+	expect(environment.CLAUDE_CODE_DISABLE_ORG_MEMORY).toBe("1");
+	expect(environment).not.toHaveProperty("CLAUDE_CODE_DISABLE_CLAUDE_MDS");
+	expect(environment).not.toHaveProperty("CLAUDE_CODE_DISABLE_ATTACHMENTS");
+	expect(claudeBoxEnvironment({ login: "folder" })).not.toHaveProperty("CLAUDE_CODE_DISABLE_ORG_MEMORY");
+});
+
 it("sets CLAUDE_CODE_TMPDIR when tmpDir is provided and rejects unsafe tmpDir paths", () => {
 	expect(claudeBoxEnvironment({ login: "folder" }).CLAUDE_CODE_TMPDIR).toBeUndefined();
 	expect(claudeBoxEnvironment({ login: "folder", tmpDir: "/tmp/qc-0123456789ab" }).CLAUDE_CODE_TMPDIR).toBe(
@@ -773,8 +781,10 @@ it("sets CLAUDE_CODE_TMPDIR when tmpDir is provided and rejects unsafe tmpDir pa
 		...base,
 		login: { folder: `${scratch}/login` },
 		tmpDir: "/tmp/qc-0123456789ab",
+		noAccountMemory: true,
 	});
 	expect(pairs(inv.args, "--setenv")).toContainEqual(["CLAUDE_CODE_TMPDIR", "/tmp/qc-0123456789ab"]);
+	expect(pairs(inv.args, "--setenv")).toContainEqual(["CLAUDE_CODE_DISABLE_ORG_MEMORY", "1"]);
 	for (const bad of [
 		"",
 		"/tmp",

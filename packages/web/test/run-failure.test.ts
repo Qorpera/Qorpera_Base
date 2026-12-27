@@ -899,6 +899,10 @@ describe("Claude Code coding session failures", () => {
 			"The Claude account paying for this session reached its usage limit. The workspace is kept; try a follow-up once the limit resets.",
 		);
 		expect(codingFailureReason(`${WORDS} [code=CODING_CLAUDE_RATE_LIMITED]`, { mine: true })).toBe(rateLimited);
+		expect(codingFailureReason(WORDS, { mine: true }, "CODING_CLAUDE_BUSY")).toContain("The login is fine.");
+		expect(codingFailureReason(WORDS, { mine: true }, "CODING_CLAUDE_UNAVAILABLE")).toContain(
+			"This is usually brief",
+		);
 
 		const loginUnavailableMine = codingFailureReason(WORDS, { mine: true }, "CODING_CLAUDE_LOGIN_UNAVAILABLE");
 		expect(loginUnavailableMine).toBe(
