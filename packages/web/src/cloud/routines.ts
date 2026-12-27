@@ -24,6 +24,7 @@ import {
 	setCompanyStateSettings,
 	writeRoutineFile,
 } from "@qorpera/cloud-client/company-state-files";
+import { SURFACE_CLAUDE_STATES, type SurfaceClaude } from "@qorpera/cloud-client/surfaces";
 import { isRecord } from "@qorpera/contracts";
 import { type Cloud, CloudRpcError } from "./client.ts";
 import {
@@ -40,6 +41,7 @@ import {
 } from "./company-folder-writes.ts";
 import { planLogin, type WebMemberConnection } from "./native-subscription.ts";
 import { UUID_PATTERN } from "./parse.ts";
+import { CLAUDE_PAYER, claudeRefused } from "./payer.ts";
 import type { HostedProfile } from "./types.ts";
 
 /*
@@ -76,7 +78,22 @@ export interface WebRoutineDraft {
 	effort: CompanyStateEffort;
 	/** The routine's file as the editor opened it; none for a new routine. */
 	opened?: WebRoutineFile;
+	recordLogin?: boolean;
 }
+
+export interface RoutineClaude extends SurfaceClaude {
+	readonly email: string | null;
+}
+
+export interface MemberRoutineClaude {
+	readonly available: boolean;
+	readonly first: boolean;
+	readonly state: SurfaceClaude["state"];
+	readonly email: string | null;
+	readonly resetsAt: string | null;
+}
+
+export type RoutineLogin = WebMemberConnection | typeof CLAUDE_PAYER;
 
 /** A routine's file as one read found it: what the editor shows, and the version an edit of it names. */
 export interface WebRoutineFile {
@@ -100,6 +117,7 @@ export type WebRoutine = CloudRoutine & {
 	resumeReason?: string;
 	resumedAt?: string;
 	resumedByUserId?: string;
+	claude?: RoutineClaude;
 };
 
 /** Who pays for a routine, as `qorpera_get_routine_payer` and `qorpera_set_routine_login` answer (migration
@@ -129,14 +147,11 @@ export interface WebRoutinePayer {
 	/** Who changed it, and whether by a save or a pick; both null until a change is recorded. */
 	readonly changedByUserId: string | null;
 	readonly changeReason: "save" | "pick" | null;
+	readonly claude?: RoutineClaude;
 }
 
-/** Why the cloud refused a login for a routine: `unavailable` (the member may not change the routine, or it is
- * retired), `not_yours` (another member's login, or a company account picked by a contributor), `cannot_pay` (the
- * login cannot pay for work while its member is away now), `usage_limit` (it reached its usage limit), `sign_in` (its
- * member must sign in to it again), `plan_listener` (a ChatGPT plan for a file-change or webhook routine), `stopped`
- * (the company is stopped or being deleted). */
 export type WebRoutineLoginRefusal =
+	| "claude"
 	| "stopped"
 	| "unavailable"
 	| "not_yours"
@@ -163,24 +178,18 @@ export interface WebRoutines {
 	 * changes nothing: nothing is written, since an unchanged save would resume a routine the platform paused. A save
 	 * whose resent request was saved is "saved". A `WebRoutineChangedError` ends the save id; for a new routine it means
 	 * a resent request made the routine and someone changed it before the draft's change since was written over it. */
-	save(
-		draft: WebRoutineDraft,
-		account: WebMemberConnection | undefined,
-		saveId: string,
-	): Promise<"saved" | "unchanged">;
+	save(draft: WebRoutineDraft, account: RoutineLogin | undefined, saveId: string): Promise<"saved" | "unchanged">;
 	/** Pauses or resumes, changing nothing else. A resume is paid by `account`; a pause needs no login. */
 	setEnabled(
 		routine: CloudRoutine,
-		account: WebMemberConnection | undefined,
+		account: RoutineLogin | undefined,
 		enabled: boolean,
 		saveId: string,
 	): Promise<void>;
 	/** Who pays for a routine now. Null on a cloud without the payer calls, which is then not asked again. */
 	payer(routineId: string): Promise<WebRoutinePayer | null>;
-	/** Runs a routine on one of the member's own logins, which makes them its saver: the login's consent and binding
-	 * first, as a save's, then the pick. A routine that waited for a login runs again. The same null as `payer`; a
-	 * refusal is a `WebRoutineLoginRefusedError`. */
-	setLogin(routineId: string, account: WebMemberConnection): Promise<WebRoutinePayer | null>;
+	claude(): Promise<MemberRoutineClaude | null>;
+	setLogin(routineId: string, account: RoutineLogin): Promise<WebRoutinePayer | null>;
 	rename(routineId: string, clientRoutineId: string, title: string, options: WebRoutineRenameOptions): Promise<void>;
 	delete(routineId: string, clientRoutineId: string): Promise<void>;
 }
@@ -205,8 +214,41 @@ export class WebRoutineLoginRefusedError extends Error {
 
 /** Clouds without the payer calls (before 20260930095000): asked no more while the page lives. */
 const payerless = new WeakSet<Cloud>();
+const claudeless = new WeakSet<Cloud>();
 const ROUTINE_STATUSES: ReadonlySet<string> = new Set(["active", "paused", "expired", "concluded", "retired"]);
 const ROUTINE_PAYER_WAITS: ReadonlySet<string> = new Set(["login", "usage_limit", "sign_in"]);
+
+function claudeLoginFields(v: Record<string, unknown>): Pick<RoutineClaude, "state" | "resetsAt" | "email"> {
+	const state = SURFACE_CLAUDE_STATES.find((item) => item === v.state);
+	const resetsAt = v.resetsAt ?? null;
+	const email = v.email ?? null;
+	if (
+		!state ||
+		!(resetsAt === null || (typeof resetsAt === "string" && Number.isFinite(Date.parse(resetsAt)))) ||
+		!(email === null || (typeof email === "string" && email !== "" && email.length <= 320))
+	)
+		throw new Error("Invalid cloud response");
+	return { state, resetsAt, email };
+}
+
+function routineClaude(value: unknown): { claude?: RoutineClaude } {
+	if (value === undefined || value === null) return {};
+	const v = routineRecord(value);
+	const ownerName = v.ownerName ?? null;
+	if (typeof v.own !== "boolean" || !(ownerName === null || typeof ownerName === "string"))
+		throw new Error("Invalid cloud response");
+	return { claude: { own: v.own, ownerName: ownerName?.trim() || null, ...claudeLoginFields(v) } };
+}
+
+export function parseMemberRoutineClaude(value: unknown): MemberRoutineClaude | null {
+	const v = routineRecord(value);
+	if (v.schema !== "qorpera.member-routine-payer/v1") throw new Error("Invalid cloud response");
+	if (v.claude === null) return null;
+	const claude = routineRecord(v.claude);
+	const { available, first } = claude;
+	if (typeof available !== "boolean" || typeof first !== "boolean") throw new Error("Invalid cloud response");
+	return { available, first, ...claudeLoginFields(claude) };
+}
 
 /** A `qorpera.routine-payer/v1` answer for `routineId`. Anything else is not read: a payer that names no member
  * for a member's login, or one for a company account, is as wrong as a missing field. */
@@ -256,6 +298,7 @@ export function parseRoutinePayer(value: unknown, routineId: string): WebRoutine
 		since,
 		changedByUserId: v.changedByUserId as string | null,
 		changeReason: v.changeReason as WebRoutinePayer["changeReason"],
+		...routineClaude(v.claude),
 	};
 }
 
@@ -268,6 +311,7 @@ function waitsFor(value: unknown): WebRoutinePayer["waitsFor"] {
 /** The refusals `qorpera_set_routine_login` names, by code and message; anything else is no refusal of the login. */
 function loginRefusal(error: unknown): WebRoutineLoginRefusal | undefined {
 	if (!(error instanceof CloudRpcError)) return undefined;
+	if (claudeRefused(error)) return "claude";
 	if (error.code === "55000") return error.message === "Company execution is paused" ? "stopped" : undefined;
 	if (error.code === "22023")
 		switch (error.message) {
@@ -293,13 +337,10 @@ function loginRefusal(error: unknown): WebRoutineLoginRefusal | undefined {
 	}
 }
 
-/** A Claude login is for coding only: it never pays for an agent's routines. */
 export function claudeLogin(account: WebMemberConnection): boolean {
 	return account.provider === "anthropic" || account.nativeHarness === "claude-code";
 }
 
-/** Whether an account can pay for a routine's runs: never a Claude login, and a ChatGPT plan only once its member
- * turned on work while away, and never for a routine that starts on a file change or a webhook. */
 export function canPayForRoutine(account: WebMemberConnection, listening = false): boolean {
 	return !claudeLogin(account) && (!planLogin(account) || (account.allowAutonomous === true && !listening));
 }
@@ -441,6 +482,7 @@ interface PendingSave {
 interface SaveState {
 	base: RoutineBase | null;
 	pending: PendingSave | null;
+	recorded?: boolean;
 }
 
 /** A draft as a save compares it. The trigger's id is the editor's own: the file never stores it. */
@@ -483,7 +525,7 @@ export function createWebRoutines(
 	/** Today's idempotent consent and binding, so the account has a binding in this company that pays for unattended
 	 * work. A ChatGPT plan is never consented here: its member turns on work while away in Settings. */
 	const sponsor = async (account: WebMemberConnection) => {
-		if (claudeLogin(account)) throw new Error("A Claude login can't pay for routines.");
+		if (claudeLogin(account)) throw new Error("A Claude login needs no consent for routines.");
 		if (account.connectionStatus !== "active" || account.authorizationState !== "active")
 			throw new Error("This model account needs to be signed in again.");
 		let version: number;
@@ -521,12 +563,36 @@ export function createWebRoutines(
 		if (typeof bound.binding_id !== "string" || !Number.isSafeInteger(bound.version))
 			throw new Error("Invalid cloud response");
 	};
+	const claude = async (): Promise<MemberRoutineClaude | null> => {
+		if (claudeless.has(cloud)) return null;
+		try {
+			return parseMemberRoutineClaude(
+				await rpc("qorpera_member_routine_payer", { p_profile_id: profile.profileId }),
+			);
+		} catch (error) {
+			if (!(error instanceof CloudRpcError && error.missing)) throw error;
+			claudeless.add(cloud);
+			return null;
+		}
+	};
 	/** The login a save needs, once per call, and only once it is known to write. */
-	const payer = (account: WebMemberConnection | undefined) => {
+	const payer = (account: RoutineLogin | undefined, draft: WebRoutineDraft, state: SaveState) => {
+		const pay = async (login: RoutineLogin) => {
+			const onClaude = login === CLAUDE_PAYER;
+			if (!draft.opened && (draft.recordLogin || onClaude) && state.recorded !== onClaude) {
+				await rpc("qorpera_choose_routine_payer", {
+					p_profile_id: profile.profileId,
+					p_routine_id: draft.clientRoutineId,
+					p_claude: onClaude,
+				});
+				state.recorded = onClaude;
+			}
+			if (!onClaude) await sponsor(login);
+		};
 		let paid: Promise<void> | undefined;
 		return async () => {
 			if (!account) throw new WebRoutineNoPayerError("Choose a model account that can pay for this routine.");
-			paid ??= sponsor(account);
+			paid ??= pay(account);
 			await paid;
 		};
 	};
@@ -563,6 +629,7 @@ export function createWebRoutines(
 				UUID_PATTERN.test(resumedBy)
 					? { resumeReason: resumed, resumedAt, resumedByUserId: resumedBy }
 					: {}),
+				...routineClaude(row?.claude),
 			};
 		});
 	};
@@ -769,15 +836,22 @@ export function createWebRoutines(
 			const state = saves.get(saveId) ?? { base: draft.opened ?? null, pending: null };
 			saves.set(saveId, state);
 			try {
-				const login = payer(account);
+				const login = payer(account, draft, state);
 				// A change set whose answer never came goes again first, as it was: a replay when it was saved.
 				const lost = state.pending;
+				const sentOn = state.recorded;
+				const otherLogin = lost !== null && sentOn !== undefined && sentOn !== (account === CLAUDE_PAYER);
 				let replayed = false;
 				if (lost) {
-					await login();
+					// WHY: the lost request may have made the routine, and then its login can no longer be recorded. The
+					// replay still tells whether it did.
+					await login().catch((error: unknown) => {
+						if (!otherLogin || claudeRefused(error) || !(error instanceof CloudRpcError)) throw error;
+					});
 					const results = await send(from, state, lost);
 					const write = results.at(-1)!;
 					if (write.outcome === "saved") {
+						if (otherLogin) throw new WebRoutineChangedError("This routine was made on the login chosen first.");
 						if (lost.draft === drafted(draft)) {
 							saves.delete(saveId);
 							return "saved";
@@ -830,9 +904,11 @@ export function createWebRoutines(
 			const path = await routinePath(from, routine.routineId);
 			if (enabled) {
 				if (!account) throw new WebRoutineNoPayerError("Choose a model account that can pay for this routine.");
-				if (planLogin(account) && routine.triggers.some((item) => item.kind === "listener"))
-					throw new Error(LISTENER_ON_PLAN);
-				await sponsor(account);
+				if (account !== CLAUDE_PAYER) {
+					if (planLogin(account) && routine.triggers.some((item) => item.kind === "listener"))
+						throw new Error(LISTENER_ON_PLAN);
+					await sponsor(account);
+				}
 			}
 			let tries = 0;
 			await rewriteStateFile(
@@ -867,16 +943,19 @@ export function createWebRoutines(
 				check,
 			);
 		},
+		claude,
 		payer: (routineId) => payerCall("qorpera_get_routine_payer", { p_routine_id: routineId }, routineId),
 		async setLogin(routineId, account) {
 			if (payerless.has(cloud)) return null;
 			// The pick consents to nothing: it takes a login only with a binding that pays for work while its member is
 			// away. So the login gets a save's consent and binding first (a ChatGPT plan only once its member turned
 			// that on, and then without asking again).
-			await sponsor(account);
+			if (account !== CLAUDE_PAYER) await sponsor(account);
 			return payerCall(
 				"qorpera_set_routine_login",
-				{ p_routine_id: routineId, p_connection_id: account.connectionId },
+				account === CLAUDE_PAYER
+					? { p_routine_id: routineId, p_claude: true }
+					: { p_routine_id: routineId, p_connection_id: account.connectionId },
 				routineId,
 			);
 		},
@@ -944,6 +1023,10 @@ export function createWebRoutines(
 					},
 					beforeWrite: async (file) => {
 						if (file.kind !== "routine" || !currentPayer || currentPayer.payer !== "member") return;
+						if (currentPayer.claude) {
+							await claude();
+							return;
+						}
 						const listening =
 							file.trigger.when !== "every" &&
 							file.trigger.when !== "weekly" &&

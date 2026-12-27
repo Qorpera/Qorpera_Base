@@ -1198,6 +1198,25 @@ Built switched off with plan logins. Show none of it while plan logins are switc
   `routineId, routineVersion, staffAgentId, payer ('member'|'company'), payerUserId, changedByUserId (null when no
   member made the change), reason ('save'|'pick'), at`): the member whose login paid for a routine before someone else's save or pick moved
   it. Show "<agent>'s routine no longer runs on your login" with who moved it.
+- A routine on a Claude login (20260930993000; off until a release declares `claudeEngine`).
+  - `qorpera_get_routine_payer`, `qorpera_set_routine_login` and each routine of `qorpera_list_cloud_routines` then
+    carry `claude: {own, state, resetsAt, ownerName}`, with `email` only when `own`. `state` is `ok`, `used_up`,
+    `sign_in`, `ended` or `off` (accept `slots` too). The key is left out for a routine on any other login. `waitsFor`
+    follows it: `used_up` gives `usage_limit`, `sign_in` gives `sign_in`, `ended` and `off` give `login`.
+  - `qorpera_member_routine_payer(p_profile_id)` answers `{schema: 'qorpera.member-routine-payer/v1', claude: null |
+    {available, first, state, email, resetsAt}}` about the caller's own login in use. `claude` is null while the switch
+    is off or there is no such login. `available`: it can pay now. `first`: a new routine on a clock goes to it unless
+    the member chooses otherwise. It readies the login for the company, so call it before showing the choice and
+    before a resume.
+  - `qorpera_choose_routine_payer(p_profile_id, p_routine_id, p_claude)` records the caller's choice for a new routine
+    before its first save; `p_routine_id` is the id written in the routine's file. It answers as the call above. The
+    choice is used once and forgotten after a day. Refusals: `QRC04` (the caller has no Claude login in use that is
+    signed in and usable here), 22023 (the routine exists), 42501 (not an editor). At a usage limit the choice is
+    taken and the first run waits for the reset.
+  - `qorpera_set_routine_login(p_routine_id, p_claude => true)` moves a routine to the caller's Claude login in use;
+    leave `p_connection_id` out. Refusals beside those above: `QRC04`, 42501 "A Claude login cannot pay for a listener".
+    A Claude login is never named by its connection (22023).
+  - A save by anyone but the login's owner may only pause, end or remove the routine; the refusal says so.
 
 ### The company folder for members (20260928469250_folder_core_member_reads)
 
@@ -1469,6 +1488,30 @@ that names them is void.
   (`yes`, they own it) or no (`no`); its owner or the member who offered may take it back (`yes` false, `withdrawn`).
   A yes after its owner changed, or to a member who is now a viewer, is `void`. An offer already answered answers its
   status. Anyone else is 42501.
+- `qorpera_set_automation_login(p_automation_id, p_claude)` (20260930995000; off until a release declares
+  `claudeEngine`): the owner of an automation without an Interface puts it on their Claude login in use (true) or back
+  on their ChatGPT login (false). It answers the automation itself, as the summaries above, with `claude: {own, state,
+  resetsAt, ownerName}` while it is on a Claude login; `state` is `ok`, `used_up`, `sign_in`, `slots`, `ended` or `off`.
+  A run that waits on the login it leaves, also midway, gives way to the next one; a run at work goes on, and gives way
+  too when it then stops at that login's limit. One that
+  ends midway has `[code=ROUTINE_LOGIN_CHANGED]` in its `last_error`. The same holds when a routine's login is picked. Refusals: 42501 (not its owner), `QRC04`
+  (Claude cannot pay), 22023 (it has an Interface, or no ChatGPT login of theirs can pay).
+- A new automation without an Interface goes to its maker's Claude login by the rule for a new routine. Taking its
+  Interface away keeps it on Claude. A yes to an offer moves one on Claude without an Interface to the new owner's
+  Claude login when it can pay; otherwise it leaves Claude and runs on the login that pays for their other work, or needs
+  attention when they have none. Taking one that nobody owns is the new owner's own first act: it runs on the login that
+  pays for their other work, whatever paid before, and `qorpera_set_automation_login` then puts it on their Claude login.
+- Notice `routine_needs_model_account` tells the owner of a routine or an automation on a Claude login why it does not
+  run: subject `{routineId?, automationId?, staffAgentId?, title, claude: "sign_in" | "ended" | "off", over?: true}`.
+  With `sign_in` its run waits for a new sign-in; with `ended` or `off` it stopped. `over: true` means the routine had
+  already ended and its last run did not finish, so there is nothing to turn on again. One notice is open for each; it
+  changes when `claude` or `over` does. With `sign_in` it stays as long as the login that pays still needs that sign-in,
+  whatever is saved, paused or switched on meanwhile, and closes once it does not. When that login ended, the next look
+  at an active routine changes the notice to `ended`; an active automation keeps it until its owner has a Claude login in
+  use that can pay, or until its next due time. The others close when the routine or
+  automation runs, is switched on, changed or moved, and, with `off`, for an automation once Claude works again. Each
+  closes when the routine or automation is deleted, concluded or ends.
+  Without `claude` the notice is as before.
 
 ### Member chats (20260930715000_member_messages)
 

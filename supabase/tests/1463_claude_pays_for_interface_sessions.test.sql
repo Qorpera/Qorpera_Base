@@ -1593,7 +1593,7 @@ begin
 	v_wide := (pg_temp.cis_member(v_dana, format(v_call, pg_temp.clp_company(), 'Wide', null)) ->> 'id')::uuid;
 	perform pg_temp.base_assert(pg_temp.cis_paid((pg_temp.cis_automation(v_mine)).claude_binding_id)
 		and (pg_temp.cis_automation(v_mine)).owner_user_id = v_dana and (pg_temp.cis_automation(v_plain)).claude_binding_id is null
-		and (pg_temp.cis_automation(v_wide)).claude_binding_id is null, '16: saved in person by the same rule');
+		and pg_temp.cis_paid((pg_temp.cis_automation(v_wide)).claude_binding_id), '16: saved in person by the same rule');
 	foreach v_call in array array['select public.qorpera_update_surface_automation(%L, p_prompt => ''Spend more'')',
 		'select public.qorpera_update_surface_automation(%L, p_schedule_summary => ''Every hour'')',
 		'select public.qorpera_update_surface_automation(%L, p_target_surface_slug => ''portal'')',
@@ -1611,7 +1611,7 @@ begin
 	v_paid := pg_temp.cis_post(v_dana, pg_temp.cwf_alice(), 'Look at the automations');
 	v_gpt := pg_temp.cis_post(v_owner, pg_temp.cwf_carol(), 'You too');
 	v_text := pg_temp.cis_host_error(v_paid, 'qorpera_native_surface_manage_automation', '{"p_action":"create","p_title":"All","p_prompt":"All"}');
-	perform pg_temp.base_assert(v_text = '55000 A company-wide automation cannot be saved from a conversation on Claude yet', '16: ' || v_text);
+	perform pg_temp.base_assert(v_text = 'ok', '16: a company-wide automation too: ' || v_text);
 	v := jsonb_build_object('p_action', 'update', 'p_automation_id', v_plain, 'p_prompt', 'More');
 	perform pg_temp.base_assert(pg_temp.cis_host_error(v_paid, 'qorpera_native_surface_manage_automation', v) like '55000 This automation%'
 		and pg_temp.cis_host_error(v_gpt, 'qorpera_native_surface_manage_automation', v) = 'ok'

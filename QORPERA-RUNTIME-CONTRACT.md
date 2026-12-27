@@ -2557,10 +2557,9 @@ sign-in of the same account (26 December, what follows, item 8).
    machine events and check-ins stay on the login their parent run used, and on
    its model. Work and waiting work never move on or off a Claude login. A
    hand-off to an agent that works for another member stays the starter's.
-4. **What it does not pay for yet.** Routines, scheduled agents, light asks,
-   company-wide automations, proposal reviews, and work an event or a file
-   change starts. A run on a Claude login that saves, changes or moves a routine
-   or a company-wide automation is refused; no other account pays instead. A
+4. **What it does not pay for yet.** Light asks, proposal reviews, and work an
+   event, a file change, a code change, a data change or an unhealthy app starts.
+   Routines and company-wide automations follow the amendment on them below. A
    human task such a run made stays unpaid until a member chooses to pay for it.
 5. **Whose it is.** Only the login's owner, in a company where they are an
    owner, admin or contributor, on the Claude sign-in list, served by the vault
@@ -2633,8 +2632,9 @@ Migration `20260930989000`. Off until a release declares `claudeEngine`.
    conversation does, on the same login and model, and wakes no machine. A brief
    that names `claude-code` still runs on the agent's machine.
 4. **An agent hired from a conversation on Claude** starts on that login and
-   model. A stored Claude default starts one only when the member hired it in
-   person. A hire by any other run, a routine's too, stays off Claude.
+   model. So does one hired by a routine's run that the login pays for. A stored
+   Claude default starts one only when the member hired it in person. A hire by
+   any other run stays off Claude.
 5. **Coding.** A coding session asked for from a conversation on Claude runs on
    Claude Code and is paid by the login that pays for the conversation, on the
    member's coding default when that is a Claude model. Codex and Gemini are
@@ -2699,6 +2699,65 @@ them"). Migration `20260930992000`. Off until a release declares `claudeEngine`.
    five times within half an hour before that counts as a failure.
    When the login has ended the work stops and says so, and the owner's reply
    goes on with the login they have In use, or is refused (`QRC04`).
+
+2026-12-26 amendment: routines and company-wide automations on a Claude login
+(founder, 26 December: "Open routines and company-wide automations to Claude").
+Migrations `20260930993000` and `20260930995000`. Off until a release declares
+`claudeEngine`.
+
+1. **Who puts it there.** A Claude login pays for a routine only when its owner
+   saved it in person, or an agent saved it in a run that login paid for. A new
+   routine a member saves on a clock goes to their Claude login when they chose
+   that for it, when Claude is their model for conversations, or when no other
+   login of theirs can pay. Otherwise the rules above choose, and never Claude.
+   When Claude is meant but the member has no Claude login that is signed in and
+   usable here, the save is refused. At a usage limit it is accepted, and the
+   first run waits for the reset.
+2. **It never moves by itself.** An edit, a hand-over to another agent, a resume
+   or a teammate's act never moves it to ChatGPT or a company account. Only a
+   person's own pick of a login does. That pick is recorded, and the member who
+   paid before is told. When its login has ended, its owner's own resume or
+   change takes the Claude login they have In use.
+3. **Who changes it.** Its owner, in person or in a conversation on their Claude
+   login. Anyone else may pause, end or remove it, or pick their own login for
+   it. A routine someone else brings back stays paused. A run on Claude may only
+   pause, end or remove a routine that another login pays for. When a login is
+   picked while the routine's own run works, that run may still set the next time.
+   A file written on a machine where another member's agent has worked, or while
+   another run's work was going on, never makes or changes a routine on a Claude
+   login; it may still pause or end one.
+4. **What starts it.** The clock, or a time the agent chose, also with "after" a
+   todo or human task. Never a file, an event, code, an app or data. Only work
+   its owner or their agents did on a todo brings a chosen time forward.
+5. **Its runs** are the owner's. They use the owner's Claude model for
+   conversations, else Opus 5.5, at the routine's effort. An automation keeps the
+   model and effort of the run that made it. What the run starts follows the
+   rules for a conversation on Claude: helpers, coworkers, coding, Interface
+   sessions, hires and Claude Code workers.
+6. **When it cannot pay.** At a limit, without a free slot or without a sign-in
+   its run waits, and at most one new run is queued. A run that paused midway may
+   have that one behind it. When a check before the run changes, the run queued on
+   the old check gives way to one with the news and does not count as one of the
+   routine's runs. When another login is chosen to pay, or an automation is handed
+   over, a run that waits midway on the login it leaves ends and says so, and does
+   not count as one of the routine's runs. A run at work goes on, and ends the
+   same way if it then has to wait on that login; only the last run of a routine
+   that has ended waits it out. This holds when either login is a Claude login.
+   When the login has ended, or the switch goes off, the routine pauses and its
+   owner is told. Nobody else's login takes over.
+7. **Company-wide automations** store the payer as an automation aimed at an
+   Interface does, and its rules hold. Clearing or changing the target keeps it.
+   The Co-Founder Pulse stays where it is until its owner puts it on Claude. The
+   owner may move an automation without an Interface to their Claude login and
+   back to their ChatGPT login. Handed over, one on Claude without an Interface
+   goes to the new owner's Claude login when it can pay, else to the login that
+   pays for their other work. Taking over one that nobody owns is the new owner's
+   own first act: the login that pays for their other work pays, and they may then
+   put it on their Claude login. When its login has ended it goes on with the
+   Claude login its owner has In use; without one it stops and its owner is told.
+   No routine file may carry an automation's id.
+8. **What others see.** Whose Claude login pays and whether it can pay now, never
+   its email address.
 
 2026-10-01 amendment: a usage limit stops the run (founder decision, Sign in
 with ChatGPT choice 3). When the login paying for a run reaches its usage
@@ -5476,7 +5535,8 @@ Formats, limits and the build order: `deploy/first-node/RUNTIME-INTERFACES.md`.
       - a ChatGPT plan pays only for work its own member starts, and no other member's activity triggers calls on it
         (2026-10-01 amendment), so it never pays for work alone. On a plan login, supervision brings the cards and
         the personal rules; the payment follows today's rule;
-      - a Claude login never pays for work alone (2026-12-26 amendment);
+      - a Claude login pays for work alone only for routines and automations its owner put on it, or an agent did in a
+        run that login paid for (2026-12-26 amendment on routines);
       - work stops at a usage limit.
 
       Where the supervisor's login may not pay, today's rule applies. A member's own messages still run on that

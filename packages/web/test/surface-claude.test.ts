@@ -510,10 +510,10 @@ describe("a scheduled agent on a Claude login", () => {
 
 	it("says how it starts again after a sign-out, and who has to sign in", () => {
 		expect(note(running({ state: "ended" }))).toBe(
-			"Its Claude login is signed out. Once you are signed in to Claude in Settings, it starts by itself at its next time",
+			"Its Claude login no longer pays for it. Once you are signed in to Claude in Settings, it starts by itself at its next time",
 		);
 		expect(note(running({ own: false, state: "ended" }))).toBe(
-			"Its Claude login is signed out. Once Sofie is signed in to Claude in Settings, it starts by itself at its next time",
+			"Its Claude login no longer pays for it. Once Sofie is signed in to Claude in Settings, it starts by itself at its next time",
 		);
 		expect(note(running({ state: "off" }))).toBe("Paused: Claude can't run work here right now");
 	});
@@ -586,6 +586,115 @@ describe("a scheduled agent on a Claude login", () => {
 		store.store.set({ automations: [on({})] });
 		expect(await store.toggleAutomation(base.id, true)).toBe(false);
 		expect(store.state.error).toBe(REFUSED);
+	});
+
+	describe("the login of an automation without an Interface", () => {
+		const free = { ...base, targetSurfaceSlug: null, outputMode: "decision_card" } as SurfaceAutomationSummary;
+		const freeOn = (more: Partial<SurfaceClaude>) => ({ ...free, claude: claude(more) }) as SurfaceAutomationSummary;
+		const choice = (el: HTMLElement) => el.querySelector<HTMLElement>(".surface-schedule-login")!;
+		async function open(automation: SurfaceAutomationSummary, able = true, userId = id(1), set = vi.fn()) {
+			const canRunAutomationOn = vi.fn(async (_claude: boolean) => able);
+			const store = storeWith(
+				fakeClient({ listAutomations: vi.fn(async () => [automation]), setAutomationLogin: set }),
+				{ canRunAutomationOn, userId },
+			);
+			cleanups.push(() => store.dispose());
+			await store.load();
+			await settle();
+			const opened = sheet(store, automation);
+			await settle();
+			return { ...opened, store, canRunAutomationOn, set };
+		}
+
+		it("lets its owner move it to Claude with one press, and says so", async () => {
+			const set = vi.fn(async () => freeOn({}));
+			const f = await open(free, true, id(1), set);
+			expect(f.canRunAutomationOn.mock.calls.map(([on]) => on)).toEqual([true]);
+			const button = choice(f.el).querySelector("button")!;
+			expect([choice(f.el).hidden, button.textContent]).toEqual([false, "Run on my Claude login"]);
+			button.click();
+			await settle();
+			expect(set).toHaveBeenCalledWith(free.id, true);
+			expect(choice(f.el).textContent).toBe("Runs on your Claude login.");
+			expect(surfaceClaude(f.store.state.automations[0]!)?.own).toBe(true);
+		});
+
+		it("shows the choice to a member who just took over an automation nobody owned", async () => {
+			const nobody = { ...free, ownerUserId: null };
+			const offerAutomation = vi.fn(async () => ({ ...free, ownerUserId: id(2) }));
+			const store = storeWith(
+				fakeClient({
+					listAutomations: vi.fn(async () => [nobody]),
+					offerAutomation,
+					setAutomationLogin: vi.fn(async () => ({ ...freeOn({}), ownerUserId: id(2) })),
+				}),
+				{ canRunAutomationOn: vi.fn(async () => true), userId: id(2) },
+			);
+			cleanups.push(() => store.dispose());
+			await store.load();
+			await settle();
+			const before = sheet(store, nobody);
+			await settle();
+			expect(choice(before.el).hidden).toBe(true);
+			document.body.replaceChildren();
+			expect(await store.offerAutomation(free.id, id(2))).toBe(true);
+			const taken = sheet(store, nobody);
+			await settle();
+			expect(choice(taken.el).textContent).toBe("Run on my Claude login");
+			choice(taken.el).querySelector("button")!.click();
+			await settle();
+			document.body.replaceChildren();
+			const again = sheet(store, nobody);
+			await settle();
+			expect(choice(again.el).textContent).toBe("Run on my ChatGPT login");
+		});
+
+		it("keeps the way back to ChatGPT, also when Claude is signed out", async () => {
+			const set = vi.fn(async () => free);
+			const f = await open(freeOn({ state: "ended" }), true, id(1), set);
+			expect(f.canRunAutomationOn.mock.calls.map(([on]) => on)).toEqual([false]);
+			const button = choice(f.el).querySelector("button")!;
+			expect(button.textContent).toBe("Run on my ChatGPT login");
+			button.click();
+			await settle();
+			expect(set).toHaveBeenCalledWith(free.id, false);
+			expect(choice(f.el).textContent).toBe("Runs on your ChatGPT login.");
+		});
+
+		it("offers nothing without such a login, with an Interface, or to anyone but its owner", async () => {
+			for (const [automation, able, userId] of [
+				[free, false, id(1)],
+				[freeOn({}), false, id(1)],
+				[base, true, id(1)],
+				[on({}), true, id(1)],
+				[free, true, id(2)],
+				[freeOn({ own: false }), true, id(2)],
+			] as const) {
+				const f = await open(automation, able, userId);
+				expect(choice(f.el).hidden).toBe(true);
+				expect(f.el.textContent).not.toContain("Run on my");
+				document.body.replaceChildren();
+			}
+		});
+
+		it("says in plain words when the login cannot pay, and keeps the choice", async () => {
+			for (const [automation, code, said] of [
+				[free, "QRC04", REFUSED],
+				[
+					freeOn({}),
+					"22023",
+					"Your ChatGPT login can't pay for this right now. Look at it in Settings → AI subscriptions, then try again.",
+				],
+			] as const) {
+				const set = vi.fn(() => Promise.reject(new CloudSurfacesError("Words of the server", code)));
+				const f = await open(automation, true, id(1), set);
+				const button = choice(f.el).querySelector("button")!;
+				button.click();
+				await settle();
+				expect([f.status(), button.disabled]).toEqual([said, false]);
+				document.body.replaceChildren();
+			}
+		});
 	});
 
 	it("lets a teammate turn it off but not on, and change nothing in it", async () => {

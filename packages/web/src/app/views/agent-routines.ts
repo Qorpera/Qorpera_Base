@@ -12,10 +12,14 @@ import {
 } from "@qorpera/cloud-client/cloud-routines";
 import { WebCompanyFolderRejectedError, withProblems } from "../../cloud/company-folder-writes.ts";
 import { planLogin, type WebMemberConnection } from "../../cloud/native-subscription.ts";
+import { CLAUDE_PAYER, claudeRefused } from "../../cloud/payer.ts";
 import {
 	canPayForRoutine,
 	claudeLogin,
 	latestVersions,
+	type MemberRoutineClaude,
+	type RoutineClaude,
+	type RoutineLogin,
 	type WebRoutine,
 	WebRoutineChangedError,
 	WebRoutineEndedError,
@@ -40,6 +44,7 @@ import {
 	timeZoneOption,
 } from "../../ui/preferences.ts";
 import type { CompanyController } from "../company.ts";
+import { claudeCannotStart, resetTime, routineClaudeNote, routineClosedByClaude } from "../surface-claude.ts";
 import type { WorkspaceActions } from "../workspace-actions.ts";
 import { type HooksClient, HooksView } from "./settings-hooks.ts";
 
@@ -129,6 +134,14 @@ function accountLabels(accounts: readonly WebMemberConnection[]): string[] {
 	});
 }
 
+const claudeLabel = (email: string | null | undefined): string => (email ? `Claude · ${email}` : "Claude");
+const loginId = (login: RoutineLogin): string => (login === CLAUDE_PAYER ? CLAUDE_PAYER : login.connectionId);
+
+function loginLabels(logins: readonly RoutineLogin[], email: string | null | undefined): string[] {
+	const accounts = accountLabels(logins.filter((item) => item !== CLAUDE_PAYER));
+	return logins.map((item) => (item === CLAUDE_PAYER ? claudeLabel(email) : accounts.shift()!));
+}
+
 /** Why a paused routine waits, in plain words, or null when the cloud gave no reason this page knows. The reasons are
  * the routine index's (`pause_reason`): a member or its agent paused it, it could not start with the access it had, no
  * model account pays for it, or its agent was archived (F2's P15, which pauses an archived agent's routines; the pause
@@ -155,6 +168,8 @@ function pauseWords(reason: string | undefined, agentName: string): string | nul
 /** Why a login was refused for a routine, in plain words (20260930095000). */
 function refusalWords(reason: WebRoutineLoginRefusal): string {
 	switch (reason) {
+		case "claude":
+			return claudeCannotStart();
 		case "stopped":
 			return t("The company is stopped, so its routines can't change now.");
 		case "cannot_pay":
@@ -290,13 +305,12 @@ const REPLIES: readonly [CloudRoutineReplyPolicy, string][] = [
 	["silent", phrase("Never")],
 ];
 
-/** "Choose a login" while it is open: the member's own logins that can pay for the routine, the one chosen, and what
- * the control says (what to do when none can, or why a choice was refused). */
 interface Choice {
 	routineId: string;
-	logins: WebMemberConnection[];
+	logins: RoutineLogin[];
 	chosen: string;
 	note: string;
+	asked: boolean;
 }
 
 /** An agent's Routines page, over its conversation: standing work the cloud starts on a schedule. Each routine is a
@@ -314,6 +328,7 @@ export class AgentRoutines {
 	/** The routines whose file this member finds: only those have a switch and open in the composer. */
 	#files: ReadonlySet<string> = new Set();
 	#accounts: WebMemberConnection[] = [];
+	#claude: MemberRoutineClaude | null = null;
 	/** Who pays for each listed routine, read after each list read (20260930095000). A routine whose read failed, or
 	 * a cloud without the read, has none, and its row says nothing of it. */
 	#payers: ReadonlyMap<string, WebRoutinePayer> = new Map();
@@ -433,7 +448,12 @@ export class AgentRoutines {
 		this.#payers = payers;
 		// A routine whose login pays again needs no choice; not while a change or the composer holds the page (a choice
 		// being used ends with its own answer).
-		if (this.#choosing && !this.#held() && payers.get(this.#choosing.routineId)?.canPay !== false) {
+		if (
+			this.#choosing &&
+			!this.#choosing.asked &&
+			!this.#held() &&
+			payers.get(this.#choosing.routineId)?.canPay !== false
+		) {
 			this.#choosing = undefined;
 			this.#navigate();
 		}
@@ -531,17 +551,17 @@ export class AgentRoutines {
 		// A routine is its file: one this member does not find (out of their reach, from before the files, or a cloud
 		// that does not list them yet) cannot be changed from here.
 		const known = this.#files.has(id);
+		const claude = this.#claudeOf(routine);
 		// An ended routine is read-only: a member save keeps its end (its expiry or run limit), so neither the composer
 		// nor a resume could start it again. Its agent can. Any other routine opens in the composer: one whose triggers it
 		// does not make keeps how it runs.
-		const editable = manage && known && !ended;
+		const editable = manage && known && !ended && claude?.own !== false;
 		const on = this.#runsNow(routine);
 		// A routine whose login cannot pay waits for one (20260930095000): the line says so, and a member who may
 		// write chooses one of their own logins here.
-		const paid = this.#payers.get(id);
-		const problem = paid && !paid.canPay && !ended ? this.#waitWords(paid) : null;
-		const choosing = this.#choosing?.routineId === id ? this.#choosing : undefined;
-		const choice = problem !== null && this.#mayChoose() && known;
+		const problem = ended ? null : this.#problem(routine, on);
+		const choosing = this.#mayChoose() && known && this.#choosing?.routineId === id ? this.#choosing : undefined;
+		const choice = problem !== null && !claude && this.#mayChoose() && known;
 		const text = [
 			h("strong", null, routine.title),
 			h(
@@ -585,8 +605,18 @@ export class AgentRoutines {
 				? textButton(t("Choose a login"), () => void this.#openChoice(routine), "routine-choose", this.#busy)
 				: null,
 			lever,
-			choice && choosing ? this.#loginChoice(routine, choosing) : null,
+			choosing ? this.#loginChoice(routine, choosing) : null,
 		);
+	}
+	#claudeOf(routine: WebRoutine): RoutineClaude | undefined {
+		const paid = this.#payers.get(routine.routineId);
+		return paid ? paid.claude : routine.claude;
+	}
+	#problem(routine: WebRoutine, on: boolean): string | null {
+		const claude = this.#claudeOf(routine);
+		if (claude) return routineClaudeNote(claude, on, this.#mayChoose()) ?? null;
+		const paid = this.#payers.get(routine.routineId);
+		return paid && !paid.canPay ? this.#waitWords(paid) : null;
 	}
 	/** A routine's line: when it runs and when next, or that it is paused and why, or that it ended. */
 	#line(routine: WebRoutine, on: boolean): string {
@@ -602,6 +632,7 @@ export class AgentRoutines {
 		if (routine.status === "concluded") return [t("Done"), routine.conclusion].filter(Boolean).join(" · ");
 		if (routine.status === "expired") return t("Ended");
 		if (on) return null;
+		if (routine.pauseReason === "needs_model_account" && this.#claudeOf(routine)) return t("Paused");
 		// Paused as the member sees it: the reason belongs to the read that said paused.
 		return (
 			(routine.status === "paused" ? pauseWords(routine.pauseReason, this.#agent().displayName) : null) ??
@@ -640,8 +671,8 @@ export class AgentRoutines {
 		const picker = h(
 			"select",
 			{ "aria-label": t("Login"), disabled: this.#busy },
-			...accountLabels(choosing.logins).map((label, index) =>
-				h("option", { value: choosing.logins[index]!.connectionId }, label),
+			...loginLabels(choosing.logins, this.#claude?.email).map((label, index) =>
+				h("option", { value: loginId(choosing.logins[index]!) }, label),
 			),
 		) as HTMLSelectElement;
 		picker.value = choosing.chosen;
@@ -667,7 +698,7 @@ export class AgentRoutines {
 	}
 	/** A switch as the routine stands, or where the member moved it. While one
 	 * switch moves, or the composer opens, the others wait. */
-	#setLever(lever: HTMLElement, routine: CloudRoutine, manage: boolean): void {
+	#setLever(lever: HTMLElement, routine: WebRoutine, manage: boolean): void {
 		const id = routine.routineId;
 		const on = this.#runsNow(routine);
 		// A routine never runs under an archived agent: turned on, it is paused again at once.
@@ -676,6 +707,9 @@ export class AgentRoutines {
 		// again. One whose file this member doesn't find can't be changed from here either.
 		const ended = routine.status === "expired" || routine.status === "concluded";
 		const known = this.#files.has(id);
+		const claude = this.#claudeOf(routine);
+		const closed = claude && !on ? routineClosedByClaude(claude) : undefined;
+		const may = manage || this.#paysItself(claude);
 		lever.setAttribute("aria-checked", String(on && !ended));
 		lever.title = ended
 			? routine.status === "concluded"
@@ -683,16 +717,13 @@ export class AgentRoutines {
 				: t("This routine has ended")
 			: !known
 				? t("This routine can't be changed from here")
-				: !manage
+				: !may
 					? t("Only owners and admins can pause or resume routines.")
-					: archived && !on
-						? t("Reactivate the agent first")
-						: on
-							? t("Pause routine")
-							: t("Resume routine");
+					: (closed ??
+						(archived && !on ? t("Reactivate the agent first") : on ? t("Pause routine") : t("Resume routine")));
 		if (this.#moving === id) lever.setAttribute("aria-busy", "true");
 		else lever.removeAttribute("aria-busy");
-		const locked = ended || !known || !manage || (archived && !on);
+		const locked = ended || !known || !may || closed !== undefined || (archived && !on);
 		lever.classList.toggle("is-locked", locked);
 		if (locked || (this.#held() && this.#moving !== id)) lever.setAttribute("aria-disabled", "true");
 		else lever.removeAttribute("aria-disabled");
@@ -747,6 +778,9 @@ export class AgentRoutines {
 		const access = this.#access;
 		return access ? (access.canWrite ?? access.canManage)() : false;
 	}
+	#paysItself(claude: RoutineClaude | undefined): boolean {
+		return claude?.own === true && this.#mayChoose();
+	}
 	#rowFor(id: string): HTMLElement | undefined {
 		return [...this.el.querySelectorAll<HTMLElement>(".routine-row")].find((item) => item.dataset.routineId === id);
 	}
@@ -774,13 +808,14 @@ export class AgentRoutines {
 			(item) => controlLabel(item) === label,
 		);
 	}
-	async #loadAccounts(): Promise<boolean> {
+	async #loadAccounts(claude = false): Promise<boolean> {
 		try {
-			const result = await this.#access!.accounts(this.#signal);
+			const [result, own] = await Promise.all([
+				this.#access!.accounts(this.#signal),
+				claude ? this.#access!.routines.claude() : null,
+			]);
 			if (this.#signal.aborted) return false;
-			// A Claude login never pays for a routine. An account switched on for work while away comes first, as the
-			// one a routine runs on; a ChatGPT plan its member has not turned on comes last: a routine cannot run on it
-			// (Codex accounts keep their order).
+			this.#claude = own;
 			const accounts = latestVersions(
 				result.connections.filter(
 					(item) =>
@@ -802,12 +837,19 @@ export class AgentRoutines {
 			return false;
 		}
 	}
-	async #toggle(routine: CloudRoutine): Promise<void> {
+	async #claudeStops(claude: RoutineClaude): Promise<string> {
+		const now = await this.#access!.routines.claude();
+		if (now?.available || now?.state === "used_up") return "";
+		if (claude.state !== "ended" && claude.state !== "off") return "";
+		return claude.state === "off" ? t("Claude can't run work here right now.") : claudeCannotStart();
+	}
+	async #toggle(routine: WebRoutine): Promise<void> {
 		// Not while the composer opens over the list either: a change then would draw the list over it.
 		if (
 			this.#busy ||
 			this.#editing ||
-			!this.#access?.canManage() ||
+			!this.#access ||
+			!(this.#access.canManage() || this.#paysItself(this.#claudeOf(routine))) ||
 			!this.#files.has(routine.routineId) ||
 			routine.status === "expired" ||
 			routine.status === "concluded" ||
@@ -823,7 +865,15 @@ export class AgentRoutines {
 		// "Choose a login" under its row instead. Without that read, the switch resumes as before, and so it does for a
 		// login that is only at its usage limit or needs a new sign-in: the routine runs on it once it can pay again.
 		const paid = this.#payers.get(id);
-		if (enabled && paid?.canPay === false && paid.waitsFor !== "usage_limit" && paid.waitsFor !== "sign_in") {
+		const claude = this.#claudeOf(routine);
+		if (enabled && claude?.own === false) return;
+		if (
+			enabled &&
+			!claude &&
+			paid?.canPay === false &&
+			paid.waitsFor !== "usage_limit" &&
+			paid.waitsFor !== "sign_in"
+		) {
 			if (this.#choosing?.routineId === id) this.#focusChoice(id);
 			else void this.#openChoice(routine);
 			return;
@@ -838,19 +888,26 @@ export class AgentRoutines {
 		this.#setControls();
 		let failed = false;
 		let failure = "";
+		let offer = false;
 		const listening = routine.triggers.some((item) => item.kind === "listener");
 		try {
 			// A pause needs no login. A resume runs on the first account that can pay: a ChatGPT plan only once its
 			// member turned on work while away, and never for a file-change or webhook routine.
-			let payer: WebMemberConnection | undefined;
-			if (enabled && !(await this.#loadAccounts())) {
+			let payer: RoutineLogin | undefined;
+			if (enabled && claude) {
+				payer = CLAUDE_PAYER;
+				failure = await this.#claudeStops(claude);
+				failed = failure !== "";
+			} else if (enabled && !(await this.#loadAccounts())) {
 				failed = true;
 				failure = this.#message;
 			} else if (enabled) {
 				payer = this.#accounts.find((item) => canPayForRoutine(item, listening));
 				if (!payer) {
 					failed = true;
-					failure = this.#noLogin(listening);
+					const own = listening ? null : await this.#access.routines.claude();
+					offer = own?.available === true;
+					if (!offer) failure = this.#noLogin(listening, own);
 				}
 			}
 			if (!failed) await this.#access.routines.setEnabled(routine, payer, enabled, crypto.randomUUID());
@@ -877,30 +934,30 @@ export class AgentRoutines {
 					this.#message = failure;
 					this.#list();
 				}
+				if (offer && !this.#signal.aborted && screen === this.#screen) await this.#openChoice(routine, true);
 			}
 		}
 	}
 	/** What to do when none of the member's accounts can pay for a routine (`listening`: one that starts on a file
 	 * change or a webhook). */
-	#noLogin(listening: boolean): string {
+	#noLogin(listening: boolean, claude: MemberRoutineClaude | null): string {
 		return !this.#accounts.length
-			? t(
-					"Connect a model account in Settings first; a routine runs on the account of the member who last saved it.",
-				)
+			? (this.#onlyClaude(claude) ??
+					t(
+						"Connect a model account in Settings first; a routine runs on the account of the member who last saved it.",
+					))
 			: listening
 				? t("A ChatGPT plan can't pay for routines that start on a file change or a webhook.")
 				: t("Turn on “Work while you're away” for this ChatGPT plan in Settings first.");
 	}
-	/** Opens "Choose a login" on the member's own logins that can pay for the routine: never a Claude login, and a
-	 * ChatGPT plan only once its member turned on work while away, and never for a file-change or webhook routine. The
-	 * web lists no company accounts, so a routine is moved to one elsewhere. */
-	async #openChoice(routine: CloudRoutine): Promise<void> {
+	async #openChoice(routine: WebRoutine, asked = false): Promise<void> {
 		if (this.#held() || !this.#mayChoose()) return;
 		const screen = this.#screen;
 		// The read holds the page as a switch's change does: no composer opens over the list meanwhile.
 		this.#busy = true;
 		this.#setControls();
-		const loaded = await this.#loadAccounts();
+		const listening = routine.triggers.some((item) => item.kind === "listener");
+		const loaded = await this.#loadAccounts(!listening);
 		this.#busy = false;
 		if (this.#signal.aborted || screen !== this.#screen || this.#editing) return;
 		if (!loaded) {
@@ -908,13 +965,18 @@ export class AgentRoutines {
 			this.#setControls();
 			return;
 		}
-		const listening = routine.triggers.some((item) => item.kind === "listener");
-		const logins = this.#accounts.filter((item) => canPayForRoutine(item, listening));
+		const accounts = this.#accounts.filter((item) => canPayForRoutine(item, listening));
+		const claude = this.#claudeOf(routine);
+		const stopped = routine.status === "paused" && routine.pauseReason === "needs_model_account";
+		const already = !stopped && claude?.own && claude.state === "ok" && claude.email === this.#claude?.email;
+		const own: RoutineLogin[] = this.#claude?.available && !already ? [CLAUDE_PAYER] : [];
+		const logins = claude ? [...own, ...accounts] : [...accounts, ...own];
 		this.#choosing = {
 			routineId: routine.routineId,
 			logins,
-			chosen: logins[0]?.connectionId ?? "",
-			note: logins.length ? "" : this.#noLogin(listening),
+			chosen: logins[0] ? loginId(logins[0]) : "",
+			note: logins.length ? "" : this.#noLogin(listening, this.#claude),
+			asked,
 		};
 		this.#navigate();
 		this.#list();
@@ -943,7 +1005,7 @@ export class AgentRoutines {
 		const choosing = this.#choosing;
 		if (this.#held() || !access || !this.#mayChoose() || !choosing || choosing.routineId !== routine.routineId)
 			return;
-		const account = choosing.logins.find((item) => item.connectionId === choosing.chosen);
+		const account = choosing.logins.find((item) => loginId(item) === choosing.chosen);
 		if (!account) return;
 		let screen = this.#screen;
 		this.#busy = true;
@@ -1011,6 +1073,31 @@ export class AgentRoutines {
 		const reply = REPLIES.find(([value]) => value === (routine.triggers[0]?.replyPolicy ?? "required"))?.[1];
 		const paid = this.#payers.get(routine.routineId);
 		const ended = routine.status === "expired" || routine.status === "concluded";
+		const claude = this.#claudeOf(routine);
+		const problem = ended ? null : this.#problem(routine, this.#runsNow(routine));
+		const whose = !claude
+			? paid && this.#paidBy(paid)
+			: claude.own
+				? claudeLabel(claude.email)
+				: claude.ownerName === null
+					? t("The Claude login of someone who has left")
+					: t("{name}'s Claude login", { name: claude.ownerName });
+		const theirs =
+			claude && !claude.own && claude.ownerName !== null && !ended && this.#access?.canManage()
+				? t("Only {name} can change it or turn it on. You can pause it.", { name: claude.ownerName })
+				: null;
+		const other =
+			claude && (claude.own || !editable) && !ended && this.#mayChoose() && this.#files.has(routine.routineId)
+				? textButton(
+						claude.own ? t("Use another login") : t("Use my own login"),
+						() => {
+							if (this.#busy || screen !== this.#screen) return;
+							this.#editing = false;
+							void this.#openChoice(routine, true);
+						},
+						"routine-change",
+					)
+				: null;
 		replace(
 			this.el,
 			h(
@@ -1028,13 +1115,13 @@ export class AgentRoutines {
 						state ? h("p", { class: "routine-hint" }, state) : null,
 					),
 					reply ? field(t("Reply"), h("span", { class: "routine-account" }, t(reply))) : null,
-					paid?.payer
+					claude || paid?.payer
 						? field(
 								t("Runs on"),
-								h("span", { class: "routine-account" }, this.#paidBy(paid)),
-								!paid.canPay && !ended
-									? h("p", { class: "routine-hint is-problem" }, this.#waitWords(paid))
-									: null,
+								h("span", { class: "routine-account" }, whose),
+								problem ? h("p", { class: "routine-hint is-problem" }, problem) : null,
+								theirs ? h("p", { class: "routine-hint" }, theirs) : null,
+								other,
 							)
 						: null,
 				),
@@ -1042,11 +1129,34 @@ export class AgentRoutines {
 		);
 		back.focus();
 	}
+	#claudeHint(onClaude: RoutineClaude | undefined): string {
+		if (onClaude) {
+			const note = routineClaudeNote(onClaude, true, true);
+			if (note) return note;
+		} else if (!this.#claude?.available) {
+			if (this.#claude?.state !== "used_up") return claudeCannotStart();
+			const time = resetTime(this.#claude);
+			return time
+				? t("Your Claude login is used up until {time}. Runs wait until then.", { time })
+				: t("Your Claude login is used up. Runs wait until it resets.");
+		}
+		return t("It runs on your Claude login, also while you're away.");
+	}
+	#onlyClaude(claude: MemberRoutineClaude | null): string | undefined {
+		if (!claude || claude.available || this.#accounts.length) return undefined;
+		if (claude.state !== "used_up") return claudeCannotStart();
+		const time = resetTime(claude);
+		return time
+			? t("Your Claude login is used up until {time}. Try again then.", { time })
+			: t("Your Claude login is used up. Try again when it resets.");
+	}
 	/** Opens the composer on a new routine, or on a routine's file as it is now: the read whose version a save names.
 	 * `notice` stands on its status line, such as why the form opened again. */
-	async #edit(routine: CloudRoutine | undefined, notice = ""): Promise<void> {
+	async #edit(routine: WebRoutine | undefined, notice = ""): Promise<void> {
 		const access = this.#access;
 		if (this.#held() || !access?.canManage()) return;
+		let onClaude = routine && this.#claudeOf(routine);
+		if (onClaude?.own === false) return;
 		if (routine && !this.#files.has(routine.routineId)) return;
 		// The composer owns the screen from here: the list stays while the file and the logins are read, its controls
 		// waiting (the chooser's Cancel too), and nothing draws it over the composer.
@@ -1076,7 +1186,8 @@ export class AgentRoutines {
 			}
 			if (this.#signal.aborted || screen !== this.#screen) return;
 		}
-		const loaded = await this.#loadAccounts();
+		const listening = keep?.kind === "listener";
+		const loaded = await this.#loadAccounts(!listening);
 		if (this.#signal.aborted || screen !== this.#screen) return;
 		// The list says why the logins could not be read (#loadAccounts), its controls free again.
 		if (!loaded) {
@@ -1088,8 +1199,6 @@ export class AgentRoutines {
 		let made = opened?.trigger;
 		if (keep) made = undefined;
 		const first = made;
-		// A routine that starts on a webhook runs on no ChatGPT plan.
-		const listening = keep?.kind === "listener";
 		const shape: Shape = (first && shapeOf(first)) ?? "weekly";
 		let kind = shape;
 		// A member's new routine runs at low effort, like a conversation; an edit keeps
@@ -1236,26 +1345,40 @@ export class AgentRoutines {
 		);
 		// Who pays: the routine runs on the member's own account that works while they're away. Only when none is
 		// switched on does the member choose one here, which saving switches on.
-		const own = this.#accounts.find((item) => canPayForRoutine(item, listening) && item.allowAutonomous === true);
-		const choices = own ? [] : this.#accounts.filter((item) => canPayForRoutine(item, listening));
-		const labels = accountLabels(choices);
+		const accounts = this.#accounts.filter((item) => canPayForRoutine(item, listening));
+		const claude = this.#claude;
+		const paysNow = claude && routine ? this.#payers.get(routine.routineId)?.connectionId : undefined;
+		const own =
+			accounts.find((item) => item.connectionId === paysNow) ??
+			accounts.find((item) => item.allowAutonomous === true);
+		const withClaude = Boolean(onClaude || claude?.available || (!routine && claude?.first));
+		const choices: RoutineLogin[] = withClaude ? [CLAUDE_PAYER, ...(own ? [own] : accounts)] : own ? [] : accounts;
+		const start = onClaude || (!routine && claude?.first) ? CLAUDE_PAYER : (own ?? accounts[0]);
+		const labels = loginLabels(choices, onClaude ? onClaude.email : claude?.email);
+		const unchosen = withClaude && !start;
 		const picker = h(
 			"select",
-			{ class: "routine-account-picker", "aria-label": t("Model account"), hidden: true },
-			...labels.map((label, index) => h("option", { value: choices[index]!.connectionId }, label)),
+			{ class: "routine-account-picker", "aria-label": t("Model account"), hidden: !unchosen },
+			unchosen ? h("option", { value: "" }, t("Choose a login")) : null,
+			...labels.map((label, index) => h("option", { value: loginId(choices[index]!) }, label)),
 		) as HTMLSelectElement;
-		const payer = () => own ?? choices.find((item) => item.connectionId === picker.value);
+		if (withClaude) picker.value = start ? loginId(start) : "";
+		const payer = (): RoutineLogin | undefined =>
+			withClaude || !own ? choices.find((item) => loginId(item) === picker.value) : own;
 		// Nothing here can pay: connect an account, or turn on a ChatGPT plan (the only kind left once Claude is not).
 		const noPayer = () =>
-			!this.#accounts.length
-				? t("Connect a model account in Settings first.")
-				: listening
-					? t("A ChatGPT plan can't pay for routines that start on a file change or a webhook.")
-					: t("Turn on “Work while you're away” for this ChatGPT plan in Settings first.");
-		const shown = h("span", { class: "routine-account" }, labels[0] ?? "");
+			withClaude
+				? t("Choose a login")
+				: !this.#accounts.length
+					? (this.#onlyClaude(claude) ?? t("Connect a model account in Settings first."))
+					: listening
+						? t("A ChatGPT plan can't pay for routines that start on a file change or a webhook.")
+						: t("Turn on “Work while you're away” for this ChatGPT plan in Settings first.");
+		const chosenLabel = () => picker.selectedOptions[0]?.textContent ?? "";
+		const shown = h("span", { class: "routine-account" }, chosenLabel());
 		const accountLine = h(
 			"div",
-			{ class: "routine-account-line" },
+			{ class: "routine-account-line", hidden: unchosen },
 			shown,
 			// Change reveals the picker in the line's place.
 			choices.length > 1
@@ -1270,31 +1393,40 @@ export class AgentRoutines {
 					)
 				: null,
 		);
-		picker.onchange = () => {
-			shown.textContent = labels[picker.selectedIndex] ?? "";
+		const loginHint = h("p", { class: "routine-hint" });
+		const showLogin = () => {
+			shown.textContent = chosenLabel();
+			const login = payer();
+			loginHint.textContent = login === CLAUDE_PAYER ? this.#claudeHint(onClaude) : "";
+			loginHint.hidden = !loginHint.textContent;
 		};
-		const payment: Child[] = own
-			? [
-					h("span", { class: "routine-account" }, accountLabel(own)),
-					h(
-						"p",
-						{ class: "routine-hint" },
-						t("This routine runs on your own account that works while you're away."),
-					),
-				]
-			: choices.length
-				? [accountLine, picker]
-				: [
+		picker.onchange = showLogin;
+		showLogin();
+		const payment: Child[] = withClaude
+			? [accountLine, picker, loginHint]
+			: own
+				? [
+						h("span", { class: "routine-account" }, accountLabel(own)),
 						h(
 							"p",
 							{ class: "routine-hint" },
-							this.#accounts.length
-								? noPayer()
-								: t(
-										"Connect a model account in Settings → AI subscriptions first. A routine runs on a member's own account.",
-									),
+							t("This routine runs on your own account that works while you're away."),
 						),
-					];
+					]
+				: choices.length
+					? [accountLine, picker]
+					: [
+							h(
+								"p",
+								{ class: "routine-hint" },
+								this.#accounts.length
+									? noPayer()
+									: (this.#onlyClaude(claude) ??
+											t(
+												"Connect a model account in Settings → AI subscriptions first. A routine runs on a member's own account.",
+											)),
+							),
+						];
 		const intervalFields = h("div", { class: "routine-every" }, t("Every"), every, unit);
 		const weeklyFields = h(
 			"div",
@@ -1399,6 +1531,7 @@ export class AgentRoutines {
 			if (!this.#busy && screen === this.#screen) this.#toList();
 		};
 		const cancel = textButton(t("Cancel"), leave, "routine-cancel");
+		let moved = false;
 		const submit = async () => {
 			if (this.#busy || screen !== this.#screen || !access.canManage()) return;
 			let built: CloudRoutineTrigger;
@@ -1426,6 +1559,21 @@ export class AgentRoutines {
 			status.textContent = t("Saving…");
 			let after: "reopen" | "made" | "gone" | undefined;
 			try {
+				if (routine && withClaude && account) {
+					if ((account === CLAUDE_PAYER) !== Boolean(onClaude)) {
+						const paid = await access.routines.setLogin(routine.routineId, account);
+						if (this.#signal.aborted || screen !== this.#screen) return;
+						onClaude = paid?.claude;
+						moved = true;
+					} else if (onClaude) {
+						const stopped = await this.#claudeStops(onClaude);
+						if (this.#signal.aborted || screen !== this.#screen) return;
+						if (stopped) {
+							status.textContent = stopped;
+							return;
+						}
+					}
+				}
 				const saved = await access.routines.save(
 					{
 						clientRoutineId,
@@ -1434,7 +1582,7 @@ export class AgentRoutines {
 						prompt: prompt.value.trim(),
 						trigger: built,
 						effort,
-						...(opened ? { opened } : {}),
+						...(opened ? { opened } : claude ? { recordLogin: true } : {}),
 					},
 					account,
 					saveId,
@@ -1442,7 +1590,7 @@ export class AgentRoutines {
 				if (this.#signal.aborted || screen !== this.#screen) return;
 				// Nothing is written: an unchanged save would resume a routine the platform paused, which only the
 				// switch does.
-				if (saved === "unchanged") {
+				if (saved === "unchanged" && !moved) {
 					status.textContent = t("Nothing changed.");
 					return;
 				}
@@ -1458,13 +1606,16 @@ export class AgentRoutines {
 				if (error instanceof WebRoutineChangedError) after = routine ? "reopen" : "made";
 				else if (error instanceof WebRoutineGoneError && routine) after = "gone";
 				else
-					status.textContent =
-						error instanceof WebRoutineNoPayerError
-							? noPayer()
-							: error instanceof WebCompanyFolderRejectedError
-								? // Nothing was written; the file's or the hook's problems say why, in English.
-									withProblems(t("The routine could not be saved."), error.problems)
-								: t("The routine could not be saved. Your draft is still here.");
+					status.textContent = claudeRefused(error)
+						? claudeCannotStart()
+						: error instanceof WebRoutineLoginRefusedError
+							? refusalWords(error.reason)
+							: error instanceof WebRoutineNoPayerError
+								? noPayer()
+								: error instanceof WebCompanyFolderRejectedError
+									? // Nothing was written; the file's or the hook's problems say why, in English.
+										withProblems(t("The routine could not be saved."), error.problems)
+									: t("The routine could not be saved. Your draft is still here.");
 			} finally {
 				this.#busy = false;
 				// A form whose new routine was made stays shut until it opens on that routine: its save id is done, and a

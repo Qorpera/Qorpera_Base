@@ -388,10 +388,10 @@ export const SURFACES: Record<string, string> = {
 		"{name}s Claude-login er brugt op. Næste kørsel venter indtil {time}",
 	"The next run waits until your Claude login resets": "Næste kørsel venter, til dit Claude-login nulstilles",
 	"The next run waits until {name}'s Claude login resets": "Næste kørsel venter, til {name}s Claude-login nulstilles",
-	"Its Claude login is signed out. Once you are signed in to Claude in Settings, it starts by itself at its next time":
-		"Dens Claude-login er logget ud. Når du er logget ind på Claude under Indstillinger, starter den selv næste gang",
-	"Its Claude login is signed out. Once {name} is signed in to Claude in Settings, it starts by itself at its next time":
-		"Dens Claude-login er logget ud. Når {name} er logget ind på Claude under Indstillinger, starter den selv næste gang",
+	"Its Claude login no longer pays for it. Once you are signed in to Claude in Settings, it starts by itself at its next time":
+		"Dens Claude-login kan ikke længere betale for den. Når du er logget ind på Claude under Indstillinger, starter den selv næste gang",
+	"Its Claude login no longer pays for it. Once {name} is signed in to Claude in Settings, it starts by itself at its next time":
+		"Dens Claude-login kan ikke længere betale for den. Når {name} er logget ind på Claude under Indstillinger, starter den selv næste gang",
 	"Paused: it ran on the Claude login of someone who has left":
 		"På pause: den kørte på et Claude-login fra en, der ikke er her længere",
 	"This ran on the Claude login of someone who has left. Make a new one to go on.":
@@ -415,6 +415,11 @@ export const SURFACES: Record<string, string> = {
 	"The agent was not told about this, because the Claude login that pays for this session cannot pay right now: {text}":
 		"Agenten har ikke fået det at vide, fordi det Claude-login, der betaler for sessionen, ikke kan betale lige nu: {text}",
 	"Paused: Claude can't run work here right now": "På pause: Claude kan ikke arbejde her lige nu",
+	"Your ChatGPT login can't pay for this right now. Look at it in Settings → AI subscriptions, then try again.":
+		"Dit ChatGPT-login kan ikke betale for det her lige nu. Se på det under Indstillinger → AI-abonnementer, og prøv så igen.",
+	"Run on my Claude login": "Kør på mit Claude-login",
+	"Run on my ChatGPT login": "Kør på mit ChatGPT-login",
+	"Runs on your ChatGPT login.": "Kører på dit ChatGPT-login.",
 	"This runs on {name}'s Claude login. Only {name} can change it or turn it on.":
 		"Den kører på {name}s Claude-login. Kun {name} kan ændre den eller slå den til.",
 	"Note to {names}": "Note til {names}",

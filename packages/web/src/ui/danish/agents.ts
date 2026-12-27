@@ -130,6 +130,28 @@ export const AGENTS: Record<string, string> = {
 		"Slå først “Arbejd, mens du er væk” til for ChatGPT-abonnementet i Indstillinger.",
 	"This routine runs on your own account that works while you're away.":
 		"Rutinen kører på din egen konto, der arbejder, mens du er væk.",
+	"It runs on your Claude login, also while you're away.": "Den kører på dit Claude-login, også mens du er væk.",
+	"Your Claude login is used up until {time}. Runs wait until then.":
+		"Dit Claude-login er brugt op indtil {time}. Kørslerne venter til da.",
+	"Your Claude login is used up. Runs wait until it resets.":
+		"Dit Claude-login er brugt op. Kørslerne venter, til det nulstilles.",
+	"Your Claude login is used up until {time}. Try again then.":
+		"Dit Claude-login er brugt op indtil {time}. Prøv igen til den tid.",
+	"Your Claude login is used up. Try again when it resets.":
+		"Dit Claude-login er brugt op. Prøv igen, når det er nulstillet.",
+	"{name}'s Claude login": "{name}s Claude-login",
+	"The Claude login of someone who has left": "Et Claude-login fra en, der ikke er her længere",
+	"Only {name} can change it or turn it on. You can pause it.":
+		"Kun {name} kan ændre den eller slå den til. Du kan sætte den på pause.",
+	"Use my own login": "Brug mit eget login",
+	"Use another login": "Brug et andet login",
+	"Paused: your Claude login no longer pays for it here. Once you are signed in to Claude in Settings, turn it on again":
+		"På pause: dit Claude-login kan ikke længere betale for den. Slå den til igen, når du er logget ind på Claude under Indstillinger",
+	"Paused: your Claude login no longer pays for it here": "På pause: dit Claude-login kan ikke længere betale for den",
+	"Paused: {name}'s Claude login no longer pays for it here":
+		"På pause: {name}s Claude-login kan ikke længere betale for den",
+	"This ran on the Claude login of someone who has left. Open it to use your own login.":
+		"Den kørte på et Claude-login fra en, der ikke er her længere. Åbn den for at bruge dit eget login.",
 	"The routine could not be saved. Your draft is still here.": "Rutinen kunne ikke gemmes. Din kladde er her stadig.",
 	"The routine could not be saved.": "Rutinen kunne ikke gemmes.",
 	"Nothing changed.": "Intet er ændret.",

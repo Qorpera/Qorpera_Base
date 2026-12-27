@@ -6,6 +6,7 @@ import { ExecutionNotices } from "../src/app/views/execution-notices.ts";
 import type { MemberNotification, WebMemberNotifications } from "../src/cloud/member-notifications.ts";
 import { PlanSwitchBusyError, type WebMemberConnection } from "../src/cloud/native-subscription.ts";
 import type { WebRoutine } from "../src/cloud/routines.ts";
+import { setLanguagePreference, untranslated } from "../src/ui/preferences.ts";
 import { deferred, fixture, id, profileA, profileB, settle, timestamp, userB } from "./fixtures.ts";
 import "./register-lazy.ts";
 
@@ -590,6 +591,116 @@ it("keeps billing notices out of chat, badges the Account menu, and shows them i
 	expect(root.querySelector(".account-health-dot")).toBeNull();
 });
 
+describe("work that waits for the member's Claude login", () => {
+	const claudeNotice = (claude: "sign_in" | "ended" | "off", automation = false): MemberNotification => ({
+		...item(),
+		kind: "routine_needs_model_account",
+		subject: { schema: "claude-routine-waits", claude, title: "Morning brief", automation },
+	});
+	afterEach(() => setLanguagePreference("system"));
+	function show(notice: MemberNotification, canWrite = true) {
+		const client = {
+			listNotifications: vi.fn(async () => [notice]),
+			acknowledgeNotification: vi.fn(async () => ({ ...notice, acknowledgedAt: timestamp })),
+		};
+		const open = vi.fn();
+		const none = undefined;
+		const signal = new AbortController().signal;
+		const view = new ExecutionNotices(client, signal, none, none, none, none, none, open, () => canWrite);
+		document.body.append(view.el);
+		cleanup.push(() => view.dispose());
+		return { client, open, view };
+	}
+	it("says in one sentence what waits and what to do, with a way to Settings", async () => {
+		for (const [notice, said] of [
+			[claudeNotice("sign_in"), "Morning brief waits for you to sign in to Claude again."],
+			[
+				claudeNotice("ended"),
+				"Morning brief is paused because your Claude login no longer pays for it here. Once you are signed in to Claude in Settings, turn it on again.",
+			],
+			[
+				claudeNotice("ended", true),
+				"Morning brief is paused because your Claude login no longer pays for it here. It goes on by itself once you are signed in to Claude in Settings.",
+			],
+		] as const) {
+			const f = show(notice);
+			await settle();
+			expect(f.view.el.querySelector("p")?.textContent).toBe(said);
+			expect(f.view.count).toBe(1);
+			action("open-subscriptions").click();
+			expect(f.open).toHaveBeenCalledTimes(1);
+			expect(f.client.acknowledgeNotification).not.toHaveBeenCalled();
+			f.view.dispose();
+		}
+	});
+	it("says that an automation goes on by itself once Claude is switched on again", async () => {
+		const f = show(claudeNotice("off", true));
+		await settle();
+		expect(f.view.el.querySelector("p")?.textContent).toBe(
+			"Morning brief is paused because Claude can't run work here right now. It goes on by itself when Claude works here again.",
+		);
+	});
+	it("asks nothing of a member who may only view the company", async () => {
+		for (const [state, said] of [
+			["ended", "Morning brief is paused because your Claude login no longer pays for it here."],
+			["off", "Morning brief was paused because Claude could not run work here."],
+		] as const) {
+			const f = show(claudeNotice(state), false);
+			await settle();
+			expect(f.view.el.querySelector("p")?.textContent).toBe(said);
+			expect(action("open-subscriptions")).toBeNull();
+			f.view.dispose();
+		}
+	});
+	it("says that the last run of a routine that is over did not finish, and asks for nothing", async () => {
+		const over = (claude: "ended" | "off"): MemberNotification => ({
+			...claudeNotice(claude),
+			subject: { schema: "claude-routine-waits", claude, title: "Morning brief", automation: false, over: true },
+		});
+		for (const [language, state, said] of [
+			[
+				"en",
+				"ended",
+				"The last run of Morning brief did not finish, because your Claude login no longer pays for it here.",
+			],
+			["en", "off", "The last run of Morning brief did not finish, because Claude could not run work here."],
+			[
+				"da",
+				"ended",
+				"Den sidste kørsel af Morning brief blev ikke færdig, fordi dit Claude-login ikke længere kan betale for den.",
+			],
+			["da", "off", "Den sidste kørsel af Morning brief blev ikke færdig, fordi Claude ikke kunne arbejde her."],
+		] as const) {
+			setLanguagePreference(language);
+			const f = show(over(state));
+			await settle();
+			expect(f.view.el.querySelector("p")?.textContent).toBe(said);
+			expect(action("open-subscriptions")).toBeNull();
+			f.view.dispose();
+		}
+	});
+	it("offers no sign-in while Claude is switched off, and has Danish for each sentence", async () => {
+		const off = show(claudeNotice("off"));
+		await settle();
+		expect(off.view.el.querySelector("p")?.textContent).toBe(
+			"Morning brief was paused because Claude could not run work here. Turn it on again once Claude works here.",
+		);
+		expect(action("open-subscriptions")).toBeNull();
+		off.view.dispose();
+		setLanguagePreference("da");
+		for (const state of ["sign_in", "ended", "off"] as const)
+			for (const automation of [false, true]) {
+				const f = show(claudeNotice(state, automation));
+				await settle();
+				expect(f.view.el.querySelector("p")?.textContent).toMatch(
+					/^Morning brief (venter på|er sat på pause|blev sat på pause)/,
+				);
+				f.view.dispose();
+			}
+		expect(untranslated()).toEqual([]);
+	});
+});
+
 describe("a ChatGPT plan's first-routine card (shown only to a member with a plan login, while plans are on)", () => {
 	const member = id(99);
 	const waitingNotice = (n = 77): MemberNotification => ({
@@ -703,6 +814,13 @@ describe("a ChatGPT plan's first-routine card (shown only to a member with a pla
 		const f = setup([waitingNotice()]);
 		await settle();
 		expect(f.view.el.hidden).toBe(true);
+	});
+	it("never comes for a routine on a Claude login", async () => {
+		const claude = { own: true, state: "ended", resetsAt: null, ownerName: "Me", email: null };
+		const f = planSetup({ routines: [routine({ claude })] });
+		await settle();
+		expect(f.view.el.hidden).toBe(true);
+		expect(f.offer.native.recordRoutineOffer).not.toHaveBeenCalled();
 	});
 	it("does not come back once shown, once the plan is on, or for a routine it cannot start", async () => {
 		for (const options of [

@@ -77,6 +77,8 @@ begin
 			'public.qorpera_surface_changes_release_files_trigger()'::regprocedure,
 			-- WHY: AFTER DELETE trigger removes the companion qorpera_folder_roots row when a folder clock is deleted directly (20260930963000); never refuses a delete.
 			'public.qorpera_folder_clocks_delete_root()'::regprocedure,
+			-- WHY: AFTER DELETE trigger closes the open notice of a deleted automation on Claude (20260930995000); never refuses a delete.
+			'public.qorpera_surface_automation_claude_notice_done()'::regprocedure,
 			'public.qorpera_capture_purged_member_chat_images()'::regprocedure);
 	if v_unexpected is not null then
 		raise exception 'Delete triggers the company purge does not know: %', v_unexpected;

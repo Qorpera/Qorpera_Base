@@ -1589,7 +1589,7 @@ describe("routines (thin writers W4c)", () => {
 
 	it("pages the run's own routines from the routine index, closed", async () => {
 		const routines = [
-			routine("b", { instructionsTruncated: true }),
+			routine("b", { instructionsTruncated: true, claude: { own: true, state: "used_up" } }),
 			routine("a", { status: "paused", pauseReason: "member" }),
 		];
 		const answers: unknown[] = [];
@@ -1607,7 +1607,9 @@ describe("routines (thin writers W4c)", () => {
 				path: item.path,
 				folderVersion: item.folderVersion,
 				file: item.file,
-				...(item.routineKey === "b" ? { instructionsTruncated: true } : {}),
+				...(item.routineKey === "b"
+					? { instructionsTruncated: true, claude: { own: true, state: "used_up" } }
+					: {}),
 				cursor: item.cursor,
 			})),
 			moreRoutines: 3,
@@ -1630,6 +1632,10 @@ describe("routines (thin writers W4c)", () => {
 			[{}, page([routine("a", { status: "waiting" })])],
 			[{}, page([routine("a", { instructionsTruncated: false })])],
 			[{}, page([routine("a", { owner: "x" })])],
+			[{}, page([routine("a", { claude: null })])],
+			[{}, page([routine("a", { claude: { own: true, state: "busy" } })])],
+			[{}, page([routine("a", { claude: { own: "yes", state: "ok" } })])],
+			[{}, page([routine("a", { claude: { own: true, state: "ok", ownerName: "Ada" } })])],
 			[{}, page([routine("a", { cursor: randomUUID() })])],
 			[{}, page([routine("a", { file: [] })])],
 			[{}, page([routine("a", { occurrences: -1 })])],

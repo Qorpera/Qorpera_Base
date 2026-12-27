@@ -1400,7 +1400,6 @@ export function cloudNativeStableInstructions(
 	const has = standing(cloudOfferedTools(parts?.tools));
 	const surfaceFirst = !worker && (parts?.surfaceFirst ?? isSurfaceFirstTools(has));
 	const words = parts?.claudeRuns ? claudeRunWords : (text: string): string => text;
-	const standingWork: CloudOfferedTool = (tool) => !(parts?.claudeRuns && tool === "manage_routine") && has(tool);
 	const platform = [
 		...protocolFront(has, worker, surfaceFirst),
 		...(worker
@@ -1409,7 +1408,7 @@ export function cloudNativeStableInstructions(
 					`\n${cloudRuntimeHireBehavior(context.agentKind, roleSituation(parts))}`,
 					...protocolMiddle(has, surfaceFirst),
 				]),
-		...situationSections(standingWork, worker, !worker && needsBankSetup(context)),
+		...situationSections(has, worker, !worker && needsBankSetup(context)),
 		...protocolGuard(has, worker, surfaceFirst),
 	].join("\n");
 	return [

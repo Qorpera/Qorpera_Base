@@ -452,6 +452,22 @@ describe("cloud-client surface automation owners", () => {
 		});
 	});
 
+	it("moves an automation to the owner's Claude login or back, and reads who pays", async () => {
+		const claude = { own: true, state: "ok", resetsAt: null, ownerName: "Jonas" };
+		const { rpc, client } = fixture({ ...automation, claude });
+		expect(surfaceClaude(await client.setAutomationLogin(automationId, true))).toEqual(claude);
+		expect(rpc).toHaveBeenCalledWith("qorpera_set_automation_login", {
+			p_automation_id: automationId,
+			p_claude: true,
+		});
+		const back = fixture(automation);
+		expect(surfaceClaude(await back.client.setAutomationLogin(automationId, false))).toBeUndefined();
+		expect(back.rpc).toHaveBeenCalledWith("qorpera_set_automation_login", {
+			p_automation_id: automationId,
+			p_claude: false,
+		});
+	});
+
 	it("refuses an answer without the automation, an unknown offer status or a missing owner flag", async () => {
 		await expect(fixture({ moved: true }).client.offerAutomation(automationId, sofie)).rejects.toThrow();
 		await expect(

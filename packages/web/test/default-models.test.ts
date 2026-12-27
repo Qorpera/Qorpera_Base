@@ -336,7 +336,7 @@ describe("DefaultModelsView", () => {
 		expect(view.el.textContent).toContain("Conversational");
 		expect(view.el.textContent).toContain("Coding & working");
 		expect(view.el.textContent).toContain(
-			"Default for background workers, coding sessions, Studio, and Ops. With a Claude model, the Interface sessions you start run on your Claude login. Routines keep using your ChatGPT login.",
+			"Default for background workers, coding sessions, Studio, and Ops. With a Claude model, the Interface sessions you start run on your Claude login. Each routine shows the login it runs on.",
 		);
 		expect(view.el.textContent).toContain("Voice");
 		expect(view.el.textContent).toContain("Image generation");

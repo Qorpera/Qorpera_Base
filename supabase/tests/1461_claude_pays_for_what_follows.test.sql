@@ -389,8 +389,8 @@ begin
 		'qorpera_native_spawn_cross_surface_session(%1$L, extensions.gen_random_uuid(), ''shop'', ''Build it'', p_run_id => %2$L)',
 		'qorpera_native_surface_steer_session(%1$L, extensions.gen_random_uuid(), ''Go on'', p_run_id => %2$L)'] loop
 		v_state := pg_temp.clp_state('select public.' || format(v_call, v_company, v_run, v_automation));
-		perform pg_temp.base_assert(v_state = case when v_call like '%mission_create%' then 'ok' when v_call like '%manage_automation%'
-			then '55000' else 'P0002' end, '4: from a Claude conversation all but a company-wide automation, or another payer''s, is open: '
+		perform pg_temp.base_assert(v_state = case when v_call like '%mission_create%' or v_call like '%''create'', null%' then 'ok'
+			when v_call like '%manage_automation%' then '55000' else 'P0002' end, '4: from a Claude conversation all but another payer''s automation is open: '
 			|| v_call || ' ' || v_state);
 		perform pg_temp.base_assert(pg_temp.clp_state('select public.' || format(v_call, v_company, null, v_automation)) = '42501'
 			and pg_temp.clp_state('select public.' || format(v_call, v_company, extensions.gen_random_uuid(), v_automation)) = '42501'
@@ -424,7 +424,8 @@ begin
 	perform pg_temp.base_assert((select count(*) from public.qorpera_missions) = v_missions + 2
 		and (select count(*) from public.qorpera_missions where claude_binding_id is not null) = 1
 		and (select count(*) from public.qorpera_surface_sessions) = v_sessions
-		and (select count(*) from public.qorpera_surface_automations) = v_automations,
+		and (select count(*) from public.qorpera_surface_automations) = v_automations + 1
+		and (select count(*) from public.qorpera_surface_automations where claude_binding_id is not null) = 1,
 		'4: only what each conversation may ask for is there');
 end $$;
 
@@ -891,6 +892,9 @@ begin
 	perform pg_temp.base_assert((select hired_by_member from public.qorpera_agent_first_runs where staff_agent_id = v_emil)
 		and not (select hired_by_member from public.qorpera_agent_first_runs where staff_agent_id = v_dora), '12: who hired is kept');
 
+	perform pg_temp.base_claims('authenticated', pg_temp.clp_owner());
+	perform public.qorpera_choose_routine_payer(pg_temp.clp_company(), v_routine, false);
+	perform pg_temp.base_claims('service_role');
 	perform pg_temp.base_commit(pg_temp.base_owner(), 'cwf-routine', jsonb_build_array(pg_temp.base_write('QorperaOS/agents/bob/routines/hiring.md', 'routine',
 		E'---\ntitle: Hiring\n---\n', jsonb_build_object('kind', 'routine', 'id', v_routine, 'title', 'Hiring', 'status', 'active',
 			'trigger', '{"when":"every","minutes":5,"starts":null}'::jsonb, 'timezone', null, 'ends', null, 'runs', null, 'quiet', null,
@@ -1084,9 +1088,8 @@ begin
 		v_state := pg_temp.cwf_host(v_talk, v_name, v_arguments);
 		perform pg_temp.base_assert(v_state in ('ok', 'P0002'), '15: a host that names no run is served for a GPT run: ' || v_name || ' ' || v_state);
 		v_state := pg_temp.cwf_host(v_paid, v_name, v_arguments);
-		perform pg_temp.base_assert(v_state = case v_name when 'qorpera_native_mission_create' then 'ok'
-			when 'qorpera_native_surface_manage_automation' then '55000' else 'P0002' end, '15: and for one on Claude, which may not save a '
-			|| 'company-wide automation: ' || v_name || ' ' || v_state);
+		perform pg_temp.base_assert(v_state = case when v_name in ('qorpera_native_mission_create', 'qorpera_native_surface_manage_automation')
+			then 'ok' else 'P0002' end, '15: and for one on Claude: ' || v_name || ' ' || v_state);
 		v_state := pg_temp.cwf_host(v_paid, v_name, v_arguments || jsonb_build_object('p_run_id', v_talk ->> 'runId'));
 		perform pg_temp.base_assert(v_state = '42501' and pg_temp.cwf_host(v_paid, v_name, v_arguments || '{"p_run_id":null}') = '42501',
 			'15: which cannot name another: ' || v_name || ' ' || v_state);

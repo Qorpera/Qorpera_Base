@@ -1861,7 +1861,7 @@ describe("Claude sign-in (coding only, offered while the member may sign in with
 		expect(link.textContent).toBe("Open Claude sign-in");
 		expect(link.href).toBe("https://claude.com/cai/oauth/authorize?code=true&state=fixture");
 		expect(status(CLAUDE)).toBe("Sign in on Claude's page, then paste the code it shows you here.");
-		expect(card(CLAUDE).textContent).toContain("Claude chats and Claude Code work. Never routines.");
+		expect(card(CLAUDE).textContent).toContain("Claude chats, Claude Code work and the routines you put on it.");
 		// Nothing is sent without a code.
 		paste("   ");
 		await settle();
@@ -1881,7 +1881,9 @@ describe("Claude sign-in (coding only, offered while the member may sign in with
 		expect(view.el.textContent).toContain("Claude is connected. New Claude work in all your companies uses it.");
 		const saved = claudeLoginCard()!;
 		expect(saved.textContent).toContain("member@example.com");
-		expect(saved.textContent).toContain("Claude chats and Claude Code work, in all your companies. Never routines.");
+		expect(saved.textContent).toContain(
+			"Claude chats, Claude Code work and the routines you put on it, in all your companies.",
+		);
 		expect(saved.querySelector(".badge")).toBeNull();
 		expect(saved.textContent).not.toContain("Use this");
 		// No sponsor is made for it: it is no provider connection.
@@ -2426,7 +2428,7 @@ describe("several Claude logins, one In use", () => {
 		expect(cards[0]!.querySelector("strong")!.textContent).toBe("Claude In use");
 		expect(cards[0]!.querySelector(".badge.badge-ok")!.textContent).toBe("In use");
 		expect(cards[0]!.textContent).toContain(
-			"Claude chats and Claude Code work, in all your companies. Never routines.",
+			"Claude chats, Claude Code work and the routines you put on it, in all your companies.",
 		);
 		expect(buttons(cards[0]!)).toEqual(["Sign out"]);
 		expect(cards[1]!.querySelector(".badge")).toBeNull();
@@ -2480,7 +2482,7 @@ describe("several Claude logins, one In use", () => {
 		const strip = claudeLoginCard(id(70))!.querySelector<HTMLElement>(".connection-resets.is-ready")!;
 		expect(strip.querySelector("strong")!.textContent).toBe("Sign out of this Claude login?");
 		expect(strip.querySelector("small")!.textContent).toBe(
-			"New Claude work moves to home@example.com. Chats and waiting work on this login stop. Claude Code work already running may finish first.",
+			"New Claude work moves to home@example.com. Chats, routines and waiting work on this login stop. Routines stay paused until you turn them on again. Claude Code work already running may finish first.",
 		);
 		expect(buttons(strip)).toEqual(["Sign out", "Cancel"]);
 		press(strip, "Cancel");
@@ -2493,7 +2495,7 @@ describe("several Claude logins, one In use", () => {
 		expect(client.signOutClaude).toHaveBeenCalledWith(id(70), expect.any(AbortSignal), id(72));
 		expect(claudeLoginCard(id(70))).toBeNull();
 		expect(claudeLoginCard(id(72))!.querySelector(".badge")).toBeNull();
-		expect(claudeLoginCard(id(72))!.textContent).toContain("Claude chats and Claude Code work");
+		expect(claudeLoginCard(id(72))!.textContent).toContain("Claude chats, Claude Code work");
 	});
 
 	it("offers one Use button per other login with three, and signs out a login not in use at once", async () => {
@@ -2511,7 +2513,7 @@ describe("several Claude logins, one In use", () => {
 		await settle();
 		const strip = claudeLoginCard(id(70))!.querySelector<HTMLElement>(".connection-resets")!;
 		expect(strip.querySelector("small")!.textContent).toBe(
-			"Pick the login new Claude work uses. Chats and waiting work on this login stop. Claude Code work already running may finish first.",
+			"Pick the login new Claude work uses. Chats, routines and waiting work on this login stop. Routines stay paused until you turn them on again. Claude Code work already running may finish first.",
 		);
 		expect(buttons(strip)).toEqual(["Use home@example.com", "Use spare@example.com", "Cancel"]);
 	});
@@ -2523,7 +2525,7 @@ describe("several Claude logins, one In use", () => {
 		expect(client.signOutClaude).not.toHaveBeenCalled();
 		const strip = claudeLoginCard(id(70))!.querySelector<HTMLElement>(".connection-resets.is-ready")!;
 		expect(strip.querySelector("small")!.textContent).toBe(
-			"Chats and waiting work on this login stop. Claude Code work already running may finish first.",
+			"Chats, routines and waiting work on this login stop. Routines stay paused until you turn them on again. Claude Code work already running may finish first.",
 		);
 		expect(buttons(strip)).toEqual(["Sign out", "Cancel"]);
 		press(strip, "Sign out");

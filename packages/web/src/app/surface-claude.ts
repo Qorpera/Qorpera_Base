@@ -41,12 +41,18 @@ const AGENT_NOT_TOLD = phrase(
 );
 const AGENT_NOT_TOLD_START = AGENT_NOT_TOLD.slice(0, -"{text}".length);
 
-const resetTime = (claude: SurfaceClaude): string | undefined =>
+export const resetTime = (claude: Pick<SurfaceClaude, "resetsAt">): string | undefined =>
 	claude.resetsAt && Date.parse(claude.resetsAt) > Date.now() ? fmtTime(claude.resetsAt) : undefined;
 
 export function claudeCannotStart(): string {
 	return t(
 		"Your Claude login can't pay for this right now. Sign in to Claude in Settings → AI subscriptions, then try again.",
+	);
+}
+
+export function chatGptCannotStart(): string {
+	return t(
+		"Your ChatGPT login can't pay for this right now. Look at it in Settings → AI subscriptions, then try again.",
 	);
 }
 
@@ -122,12 +128,9 @@ export function claudeLine(session: SurfaceSession): string | undefined {
 	return claudeFailure(session) ?? payerLine(claude);
 }
 
-export function automationClaudeNote(automation: SurfaceAutomationSummary): string | undefined {
-	const claude = surfaceClaude(automation);
-	if (!claude || !automation.enabled) return undefined;
-	const { own, state, ownerName } = claude;
-	if (!own && ownerName === null) return t("Paused: it ran on the Claude login of someone who has left");
-	const name = ownerName ?? "";
+function nextRunWaits(claude: SurfaceClaude): string | undefined {
+	const { own, state } = claude;
+	const name = claude.ownerName ?? "";
 	const time = resetTime(claude);
 	switch (state) {
 		case "sign_in":
@@ -142,20 +145,56 @@ export function automationClaudeNote(automation: SurfaceAutomationSummary): stri
 			return own
 				? t("The next run waits until your Claude login resets")
 				: t("The next run waits until {name}'s Claude login resets", { name });
+		default:
+			return undefined;
+	}
+}
+
+export function automationClaudeNote(automation: SurfaceAutomationSummary): string | undefined {
+	const claude = surfaceClaude(automation);
+	if (!claude || !automation.enabled) return undefined;
+	const { own, ownerName } = claude;
+	if (!own && ownerName === null) return t("Paused: it ran on the Claude login of someone who has left");
+	switch (claude.state) {
 		case "ended":
 			return own
 				? t(
-						"Its Claude login is signed out. Once you are signed in to Claude in Settings, it starts by itself at its next time",
+						"Its Claude login no longer pays for it. Once you are signed in to Claude in Settings, it starts by itself at its next time",
 					)
 				: t(
-						"Its Claude login is signed out. Once {name} is signed in to Claude in Settings, it starts by itself at its next time",
-						{ name },
+						"Its Claude login no longer pays for it. Once {name} is signed in to Claude in Settings, it starts by itself at its next time",
+						{ name: ownerName ?? "" },
 					);
 		case "off":
 			return t("Paused: Claude can't run work here right now");
 		default:
-			return undefined;
+			return nextRunWaits(claude);
 	}
+}
+
+export function routineClaudeNote(claude: SurfaceClaude, running: boolean, canWrite: boolean): string | undefined {
+	const { own, ownerName } = claude;
+	if (!own && ownerName === null) return t("Paused: it ran on the Claude login of someone who has left");
+	switch (claude.state) {
+		case "ended":
+			if (!own) return t("Paused: {name}'s Claude login no longer pays for it here", { name: ownerName ?? "" });
+			return canWrite
+				? t(
+						"Paused: your Claude login no longer pays for it here. Once you are signed in to Claude in Settings, turn it on again",
+					)
+				: t("Paused: your Claude login no longer pays for it here");
+		case "off":
+			return t("Paused: Claude can't run work here right now");
+		default:
+			return running ? nextRunWaits(claude) : undefined;
+	}
+}
+
+export function routineClosedByClaude(claude: SurfaceClaude): string | undefined {
+	if (claude.own) return undefined;
+	return claude.ownerName === null
+		? t("This ran on the Claude login of someone who has left. Open it to use your own login.")
+		: t("This runs on {name}'s Claude login. Only {name} can change it or turn it on.", { name: claude.ownerName });
 }
 
 export function automationClosedByClaude(automation: SurfaceAutomationSummary): string | undefined {

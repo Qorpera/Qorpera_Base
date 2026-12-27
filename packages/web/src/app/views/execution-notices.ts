@@ -30,6 +30,7 @@ const waitsForPlan = (routine: WebRoutine, memberId: string) =>
 	routine.status === "paused" &&
 	routine.pauseReason === "needs_model_account" &&
 	routine.runsForUserId === memberId &&
+	!routine.claude &&
 	!routine.triggers.some((trigger) => trigger.kind === "listener");
 type Waiting = MemberNotification & {
 	subject: { schema: "routine-needs-model-account"; routineId: string; title: string };
@@ -61,9 +62,31 @@ function sentence(
 	item: MemberNotification,
 	agentName?: (staffAgentId: string) => string | undefined,
 	memberName?: (userId: string) => string | undefined,
+	canWrite = true,
 ): string | undefined {
 	const subject = item.subject;
 	switch (subject.schema) {
+		case "claude-routine-waits": {
+			const { title } = subject;
+			if (subject.claude === "sign_in") return t("{title} waits for you to sign in to Claude again.", { title });
+			if (subject.over)
+				return subject.claude === "off"
+					? t("The last run of {title} did not finish, because Claude could not run work here.", { title })
+					: t("The last run of {title} did not finish, because your Claude login no longer pays for it here.", {
+							title,
+						});
+			if (subject.claude === "off")
+				return subject.automation
+					? `${t("{title} is paused because Claude can't run work here right now.", { title })} ${t("It goes on by itself when Claude works here again.")}`
+					: `${t("{title} was paused because Claude could not run work here.", { title })}${canWrite ? ` ${t("Turn it on again once Claude works here.")}` : ""}`;
+			const stopped = t("{title} is paused because your Claude login no longer pays for it here.", { title });
+			if (!canWrite) return stopped;
+			return `${stopped} ${
+				subject.automation
+					? t("It goes on by itself once you are signed in to Claude in Settings.")
+					: t("Once you are signed in to Claude in Settings, turn it on again.")
+			}`;
+		}
 		case "qorpera.member-notification.routine-payer-changed/v1": {
 			const agent = agentName?.(subject.staffAgentId) ?? t("An agent");
 			const member = (subject.changedByUserId && memberName?.(subject.changedByUserId)) || t("A member");
@@ -161,6 +184,8 @@ export class ExecutionNotices {
 	readonly #agentName: ((staffAgentId: string) => string | undefined) | undefined;
 	readonly #memberName: ((userId: string) => string | undefined) | undefined;
 	readonly #onCountChange: ((count: number) => void) | undefined;
+	readonly #openSubscriptions: (() => void) | undefined;
+	readonly #canWrite: () => boolean;
 	#lastCount = 0;
 	#items: readonly MemberNotification[] = [];
 	#offer: Offer | undefined;
@@ -185,6 +210,8 @@ export class ExecutionNotices {
 		agentName?: (staffAgentId: string) => string | undefined,
 		memberName?: (userId: string) => string | undefined,
 		onCountChange?: (count: number) => void,
+		openSubscriptions?: () => void,
+		canWrite: () => boolean = () => true,
 	) {
 		this.#client = client;
 		this.#restoreFocus = restoreFocus;
@@ -192,6 +219,8 @@ export class ExecutionNotices {
 		this.#agentName = agentName;
 		this.#memberName = memberName;
 		this.#onCountChange = onCountChange;
+		this.#openSubscriptions = openSubscriptions;
+		this.#canWrite = canWrite;
 		if (signal.aborted) {
 			this.dispose();
 			return;
@@ -416,7 +445,7 @@ export class ExecutionNotices {
 			return;
 		}
 		const item = this.#items.find((entry) => !this.#hidden.has(entry.notificationId));
-		const text = item && sentence(item, this.#agentName, this.#memberName);
+		const text = item && sentence(item, this.#agentName, this.#memberName, this.#canWrite());
 		const key = JSON.stringify([item?.notificationId, text, this.#acking]);
 		if (key === this.#drawn) {
 			this.#notifyCount();
@@ -430,6 +459,15 @@ export class ExecutionNotices {
 			});
 			dismiss.dataset.action = "dismiss-notification";
 			if (this.#acking) dismiss.setAttribute("aria-disabled", "true");
+			const signIn =
+				this.#openSubscriptions &&
+				item?.subject.schema === "claude-routine-waits" &&
+				item.subject.claude !== "off" &&
+				!item.subject.over &&
+				this.#canWrite()
+					? button(t("Settings"), () => this.#openSubscriptions?.(), { small: true })
+					: null;
+			if (signIn) signIn.dataset.action = "open-subscriptions";
 			this.el.replaceChildren(
 				h(
 					"div",
@@ -457,6 +495,7 @@ export class ExecutionNotices {
 								t("Open the invoice"),
 							)
 						: null,
+					signIn,
 					dismiss,
 				),
 			);

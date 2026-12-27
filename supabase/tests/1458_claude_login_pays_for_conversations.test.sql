@@ -163,8 +163,9 @@ begin
 		'update public.qorpera_execution_runs set sponsor_binding_id = %L where id = %L',
 		current_setting('qorpera_test.base_sponsor')::jsonb ->> 'binding_id', v_run.id)) = '42501',
 		'4: nor does a run');
-	perform pg_temp.base_assert(not exists (select 1 from public.qorpera_company_state_routine_payer(pg_temp.clp_company(),
-		pg_temp.clp_owner(), v_parent.sponsor_binding_id)), '4: a routine finds no payer rather than another account');
+	perform pg_temp.base_assert((select array_agg(payer.binding_id) = array[v_parent.sponsor_binding_id]
+		from public.qorpera_company_state_routine_payer(pg_temp.clp_company(), pg_temp.clp_owner(), v_parent.sponsor_binding_id) as payer),
+		'4: a routine follows that login, never another account');
 	perform pg_temp.base_assert(pg_temp.clp_state(format('select public.qorpera_coding_owner_payer(%L, %L, ''codex'', %L)',
 		pg_temp.clp_company(), pg_temp.clp_owner(), v_parent.sponsor_binding_id)) = '55000', '4: coding on Codex is refused, not paid by ChatGPT');
 	perform pg_temp.base_assert(not exists (select 1 from public.qorpera_starter_sponsor(pg_temp.clp_company(), pg_temp.clp_owner(),
@@ -234,6 +235,7 @@ declare v_binding jsonb := current_setting('qorpera_test.clp_binding')::jsonb; v
 	v_wake public.qorpera_wake_occurrences; v_gpt uuid := (current_setting('qorpera_test.base_sponsor')::jsonb ->> 'binding_id')::uuid;
 	v_worker uuid := extensions.gen_random_uuid(); v_commit uuid := extensions.gen_random_uuid(); v_task uuid := extensions.gen_random_uuid();
 	v_environment constant uuid := '92400000-0000-4000-8000-000000000020'; v jsonb; v_id uuid;
+	v_routine jsonb;
 begin
 	select * into v_run from public.qorpera_execution_runs where id = (v_binding ->> 'runId')::uuid;
 	perform pg_temp.base_assert(pg_temp.clp_state(format('insert into public.qorpera_execution_sponsor_versions(binding_id, version,
@@ -369,25 +371,35 @@ begin
 
 	v := jsonb_build_object('kind', 'staff_agent', 'staffAgentId', pg_temp.clp_bob(), 'requesterUserId', pg_temp.clp_owner(),
 		'audience', jsonb_build_object('kind', 'company'), 'sessionKind', 'in_house', 'runId', v_run.id);
-	perform pg_temp.base_assert(position('conversation on Claude' in public.qorpera_company_state_routine_rules(v_environment,
-		pg_temp.clp_company(), v, 'qorperaos/agents/bob/routines/daily.md', '{"id":"14580000-0000-4000-8000-0000000000f1"}', true)
-		#>> '{problems,0,message}') > 0, '9: a routine is refused, a new one or a change to one another account pays for');
-	perform pg_temp.base_assert(coalesce(position('conversation on Claude' in public.qorpera_company_state_routine_rules(v_environment,
-		pg_temp.clp_company(), v || jsonb_build_object('runId', pg_temp.c4_alice() ->> 'runId'),
-		'qorperaos/agents/bob/routines/daily.md', '{"id":"14580000-0000-4000-8000-0000000000f1"}', true)
-		#>> '{problems,0,message}'), 0) = 0, '9: but not from a conversation on GPT');
+	v_routine := '{"kind":"routine","id":"14580000-0000-4000-8000-0000000000f1","title":"Daily","status":"active","timezone":null,
+		"trigger":{"when":"every","minutes":60,"starts":null},"ends":null,"runs":null,"quiet":null,"effort":"medium","reply":"optional",
+		"conclusion":null,"instructions":"Look."}';
+	perform pg_temp.base_assert(public.qorpera_company_state_routine_rules(v_environment, pg_temp.clp_company(), v,
+		'qorperaos/agents/bob/routines/daily.md', v_routine, true) is null, '9: a new routine on a clock is saved from there');
+	perform pg_temp.base_assert(position('a Claude login pays only for work its member starts' in public.qorpera_company_state_routine_rules(
+		v_environment, pg_temp.clp_company(), v, 'qorperaos/agents/bob/routines/daily.md', v_routine
+			|| '{"trigger":{"when":"file-change","watch":"docs","match":"subtree"}}', true) #>> '{problems,0,message}') > 0, '9: a listener is not');
+	perform pg_temp.base_assert(public.qorpera_company_state_routine_rules(v_environment, pg_temp.clp_company(),
+		v || jsonb_build_object('runId', pg_temp.c4_alice() ->> 'runId'), 'qorperaos/agents/bob/routines/daily.md', v_routine, true) is null,
+		'9: nor is anything in the way from a conversation on GPT');
 
 	begin
 		set local session_replication_role = replica;
 		insert into public.qorpera_cloud_routines(profile_id, environment_id, client_routine_id, created_by_user_id, origin,
 			owner_staff_agent_id, routine_key, folder_environment_id, folder_path, folder_path_version, folder_commit_id)
 		values (pg_temp.clp_company(), v_environment, extensions.gen_random_uuid(), pg_temp.clp_owner(), 'agent', pg_temp.clp_bob(), 'daily',
-			v_environment, 'QorperaOS/agents/bob/routines/daily.md', extensions.gen_random_uuid(), extensions.gen_random_uuid());
+			v_environment, 'QorperaOS/agents/bob/routines/daily.md', extensions.gen_random_uuid(), extensions.gen_random_uuid())
+		returning id into v_id;
+		update public.qorpera_cloud_routines set current_version = 1 where id = v_id;
+		insert into public.qorpera_cloud_routine_versions(routine_id, version, client_version_id, profile_id, environment_id, staff_agent_id,
+			title, prompt, triggers, effort, sponsor_binding_id, sponsor_version, content_sha256, created_by_user_id)
+		values (v_id, 1, extensions.gen_random_uuid(), pg_temp.clp_company(), v_environment, pg_temp.clp_bob(), 'Daily', 'Look.',
+			'[{"id":"file","kind":"schedule"}]', 'medium', v_gpt, 1, repeat('a', 64), pg_temp.clp_owner());
 		set local session_replication_role = origin;
-		perform pg_temp.base_assert(position('moved from a conversation on Claude' in public.qorpera_folder_structured_decide(v_environment,
+		perform pg_temp.base_assert(position('not paid by the Claude login this conversation runs on' in public.qorpera_folder_structured_decide(v_environment,
 			v, extensions.gen_random_uuid(), 1, '{"op":"move","from":"QorperaOS/agents/bob/routines/daily.md",
 				"to":"QorperaOS/agents/carol/routines/daily.md"}', 'QorperaOS/agents/bob/routines/daily.md',
-			'QorperaOS/agents/carol/routines/daily.md') #>> '{problems,0,message}') > 0, '9: nor is one handed to another agent');
+			'QorperaOS/agents/carol/routines/daily.md') #>> '{problems,0,message}') > 0, '9: nor is one another account pays for handed to another agent');
 		raise exception 'clp-undo';
 	exception when raise_exception then if sqlerrm <> 'clp-undo' then raise; end if;
 	end;

@@ -30,7 +30,7 @@ import { createWebMissions } from "../cloud/missions.ts";
 import { createWebNativeSubscription } from "../cloud/native-subscription.ts";
 import { UUID_PATTERN } from "../cloud/parse.ts";
 import { type CodeReleases, codeReleaseCalls } from "../cloud/releases.ts";
-import { createWebRoutines } from "../cloud/routines.ts";
+import { canPayForRoutine, createWebRoutines, latestVersions } from "../cloud/routines.ts";
 import { createWebSessionAttachments } from "../cloud/session-attachments.ts";
 import { createWebSessionInputWriter } from "../cloud/session-input.ts";
 import { createWebSessionModel } from "../cloud/session-model.ts";
@@ -1704,6 +1704,39 @@ export function mountApplication(
 									).connections,
 							}),
 						),
+					canRunAutomationOn: async (claude, signal) => {
+						const current = () => {
+							if (
+								disposed ||
+								company !== controller ||
+								auth.userId !== userId ||
+								controller.store.get().accessLost
+							)
+								throw new Error(t("Company access changed."));
+						};
+						if (claude)
+							return (
+								(
+									await createWebRoutines(cloud, controller.profile, signal, current, () => {
+										throw new Error(t("Company access changed."));
+									}).claude()
+								)?.available === true
+							);
+						const listed = await createWebNativeSubscription(
+							cloud,
+							controller.profile.profileId,
+							controller.userId,
+							signal,
+							current,
+						).listConnections();
+						return latestVersions(listed.connections).some(
+							(item) =>
+								item.connectionStatus === "active" &&
+								item.authorizationState === "active" &&
+								item.allowAutonomous === true &&
+								canPayForRoutine(item),
+						);
+					},
 					deleteLegacyRoutine: (routineId, clientRoutineId, signal) =>
 						withLegacyRoutine(signal, (routines) => routines.delete(routineId, clientRoutineId)),
 					uploadImage: async (surfaceId, clientInputId, file, signal) => {
@@ -2732,6 +2765,8 @@ export function mountApplication(
 					shownAccountAlerts = count;
 					render();
 				},
+				() => openSettings("ai-subscriptions"),
+				() => controller.store.get().team?.capabilities.write === true,
 			);
 			notices = createdNotices;
 			executionNotices.append(createdNotices.el);

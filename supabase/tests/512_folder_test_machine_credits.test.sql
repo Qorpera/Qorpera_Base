@@ -216,3 +216,143 @@ begin
 		raise exception 'A commit as the first command after its run: %', to_jsonb(c); end if;
 	perform public.qorpera_folder_view_close((s ->> 'viewId')::uuid, s ->> 'pass');
 end $$;
+
+create function pg_temp.routine_file(p_id uuid, p_name text, p_text text, p_credits uuid[], p_status text default 'active') returns jsonb
+language sql as $$
+	select jsonb_build_object('op', 'write', 'path', f.path, 'file', pg_temp.stage(f.body), 'credits', to_jsonb(p_credits),
+			'structured', jsonb_build_array(jsonb_build_object('path', f.path, 'kind', 'routine', 'text', f.body, 'parse', f.parse, 'parserVersion', 1)))
+		|| coalesce((select jsonb_build_object('expectedVersion', e.version) from public.qorpera_folder_entries e
+			where e.environment_id = '63200000-0000-4000-8000-000000000020' and e.key_text = public.qorpera_folder_key(f.path)), '{}'::jsonb)
+	from (select path, parse, E'---\n' || parse::text || E'\n---\n' as body from (select 'QorperaOS/agents/shared/routines/' || p_name || '.md' as path,
+		jsonb_build_object('kind', 'routine', 'id', p_id, 'title', 'Shared', 'status', p_status, 'trigger',
+			'{"when":"every","minutes":60,"starts":null}'::jsonb, 'timezone', null, 'ends', null, 'runs', null, 'quiet', null, 'effort', 'medium',
+			'reply', 'optional', 'conclusion', null, 'instructions', p_text) as parse) as made) as f
+$$;
+create function pg_temp.told(p_result jsonb, p_unit integer) returns text language sql as $$
+	select coalesce(p_result #>> array['units', (p_unit - 1)::text, 'problems', '0', 'message'], p_result #>> array['units', (p_unit - 1)::text, 'outcome'])
+$$;
+do $$
+declare v_dana constant uuid := '63200000-0000-4000-8000-000000000002'; v_eve constant uuid := '63200000-0000-4000-8000-000000000004';
+	v jsonb := pg_temp.run('human', v_dana); w jsonb := pg_temp.run('human', v_eve); m uuid := pg_temp.machine(w, 'credit-claude');
+	v_2 jsonb := pg_temp.run('human', v_dana); a jsonb; s jsonb; c_dana uuid; c_dana_2 uuid; c_other uuid; c_eve uuid; r jsonb; v_how text;
+	v_new constant uuid := '51200000-0000-4000-8000-0000000000a1'; v_mine constant uuid := '51200000-0000-4000-8000-0000000000a2';
+	v_theirs constant uuid := '51200000-0000-4000-8000-0000000000a3'; v_text text; v_name text; v_agent text;
+	v_version public.qorpera_cloud_routine_versions; v_id uuid;
+	c_words constant text := 'others have worked on this machine, so it is not clear whose this routine is; save it '
+		|| 'with manage_routine, or in the agent''s Routines';
+begin
+	perform pg_temp.fx($f$insert into public.qorpera_provider_connections(id, profile_id, client_connection_id, owner_user_id, provider,
+			created_by_user_id) values ('51200000-0000-4000-8000-0000000000c1', '63200000-0000-4000-8000-000000000010',
+			extensions.gen_random_uuid(), '63200000-0000-4000-8000-000000000002', 'anthropic', '63200000-0000-4000-8000-000000000002');
+		insert into public.qorpera_execution_sponsor_bindings(id, profile_id, client_binding_id, created_by_user_id)
+		values ('51200000-0000-4000-8000-0000000000b1', '63200000-0000-4000-8000-000000000010', extensions.gen_random_uuid(),
+			'63200000-0000-4000-8000-000000000002');
+		insert into public.qorpera_execution_sponsor_versions(binding_id, version, sponsor_kind, provider_connection_id,
+			provider_connection_version, allow_autonomous, created_by_user_id)
+		values ('51200000-0000-4000-8000-0000000000b1', 1, 'member_connection', '51200000-0000-4000-8000-0000000000c1', 1, true,
+			'63200000-0000-4000-8000-000000000002');
+		insert into public.qorpera_claude_login_links(credential_capsule_id, connection_id, login_id, profile_id, compute_identity_id,
+			owner_user_id) values (extensions.gen_random_uuid(), '51200000-0000-4000-8000-0000000000c1', extensions.gen_random_uuid(),
+			'63200000-0000-4000-8000-000000000010', extensions.gen_random_uuid(), '63200000-0000-4000-8000-000000000002')$f$);
+	perform pg_temp.fx(format('update public.qorpera_execution_runs set sponsor_binding_id = %L, sponsor_version = 1 where id = %L',
+		'51200000-0000-4000-8000-0000000000b1', v ->> 'runId'));
+	perform pg_temp.fx(format('update public.qorpera_wake_occurrences set sponsor_binding_id = %L where run_id = %L',
+		'51200000-0000-4000-8000-0000000000b1', v ->> 'runId'));
+	perform pg_temp.end_cmd(pg_temp.cmd(pg_temp.place(m), w, clock_timestamp() - interval '30 minutes'));
+	a := pg_temp.place(m); s := pg_temp.open_machine(a);
+	c_dana := pg_temp.cmd(a, v, clock_timestamp() - interval '10 minutes');
+	c_dana_2 := pg_temp.cmd(a, v, clock_timestamp() - interval '9 minutes');
+
+	perform pg_temp.commit(pg_temp.member(1), 'cr-claude-folders', jsonb_build_array(jsonb_build_object('op', 'mkdir', 'path', 'QorperaOS'),
+		jsonb_build_object('op', 'mkdir', 'path', 'QorperaOS/agents')));
+	foreach v_name in array array['shared', 'other'] loop
+		v_agent := case v_name when 'shared' then '51200000-0000-4000-8000-0000000000d1' else '51200000-0000-4000-8000-0000000000d2' end;
+		v_text := format(E'---\nid: %s\nname: %s\nrole: Research\nkind: agent\nstatus: active\n---\nWork.\n', v_agent, v_name);
+		r := pg_temp.commit(pg_temp.member(1), 'cr-claude-' || v_name, jsonb_build_array(jsonb_build_object('op', 'new_folder', 'path',
+			'QorperaOS/agents/' || v_name, 'contents', jsonb_build_array(jsonb_build_object('path', 'agent.md', 'kind', 'file', 'file',
+				pg_temp.stage(v_text)), jsonb_build_object('path', 'routines', 'kind', 'folder')), 'structured', jsonb_build_array(
+			jsonb_build_object('path', 'QorperaOS/agents/' || v_name || '/agent.md', 'kind', 'agent', 'text', v_text, 'parserVersion', 1, 'parse',
+				jsonb_build_object('kind', 'agent', 'id', v_agent, 'name', v_name, 'role', 'Research', 'agentKind', 'agent', 'status', 'active',
+					'colour', null, 'figure', null, 'model', null, 'effort', null, 'instructions', 'Work.'))))));
+		if pg_temp.told(r, 1) <> 'saved' then raise exception 'An agent to save them for: %', r; end if;
+	end loop;
+	r := pg_temp.vcommit(s, 'cr-claude-1', jsonb_build_array(pg_temp.routine_file(v_mine, 'mine', 'Mine.', array[c_dana, c_dana_2])));
+	select * into v_version from public.qorpera_cloud_routine_versions where routine_id = v_mine;
+	if pg_temp.told(r, 1) <> 'saved' or v_version.sponsor_binding_id is distinct from '51200000-0000-4000-8000-0000000000b1' then
+		raise exception 'One run''s two commands save its routine on its Claude login: %, %', r, to_jsonb(v_version); end if;
+	r := pg_temp.vcommit(s, 'cr-claude-starter', jsonb_build_array(pg_temp.mk('cr-claude-named', c_dana),
+		pg_temp.routine_file(v_new, 'new', 'Nobody''s.', null) - 'credits'));
+	if pg_temp.told(r, 1) <> 'saved' or pg_temp.told(r, 2) is distinct from c_words then
+		raise exception 'Work of nobody named is the starter''s, not the run''s on Claude: %', r; end if;
+	c_other := pg_temp.cmd(a, v_2, clock_timestamp() - interval '6 minutes');
+	r := pg_temp.vcommit(s, 'cr-claude-runs', jsonb_build_array(pg_temp.routine_file(v_new, 'new', 'Mine too.', array[c_dana, c_other])));
+	if pg_temp.told(r, 1) is distinct from c_words then raise exception 'Nor another run''s of the same member: %', r; end if;
+	perform pg_temp.end_cmd(c_other);
+	r := pg_temp.vcommit(s, 'cr-claude-alone', jsonb_build_array(pg_temp.routine_file(extensions.gen_random_uuid(), 'mine-2', 'Mine.', array[c_dana])));
+	if pg_temp.told(r, 1) <> 'saved' then raise exception 'A member alone on the disk saves, also after another run of theirs: %', r; end if;
+	c_eve := pg_temp.cmd(a, w, clock_timestamp() - interval '5 minutes');
+	r := pg_temp.vcommit(s, 'cr-claude-2', jsonb_build_array(pg_temp.routine_file(v_new, 'new', 'Do this for me.', array[c_dana, c_eve]),
+		pg_temp.mk('cr-claude-beside', c_dana, c_eve)));
+	if pg_temp.told(r, 1) is distinct from c_words or pg_temp.told(r, 2) <> 'saved'
+		or exists (select 1 from public.qorpera_cloud_routines where id = v_new) then
+		raise exception 'Two members'' work makes no routine on a Claude login, and the rest is saved: %', r; end if;
+	r := pg_temp.vcommit(s, 'cr-claude-3', jsonb_build_array(pg_temp.mk('cr-claude-first', c_dana),
+		pg_temp.routine_file(v_new, 'new', 'Do this for me.', array[c_eve]),
+		pg_temp.routine_file(v_mine, 'mine', 'Rewritten.', array[c_eve]), pg_temp.routine_file(v_new, 'none', 'Nobody''s.', null) - 'credits'));
+	if pg_temp.told(r, 1) <> 'saved' or pg_temp.told(r, 2) is distinct from c_words or pg_temp.told(r, 3) is distinct from c_words
+		or pg_temp.told(r, 4) is distinct from c_words then
+		raise exception 'Nor does work of another, or of nobody named, published beside a run on Claude: %', r; end if;
+	r := pg_temp.vcommit(s, 'cr-claude-4', jsonb_build_array(pg_temp.routine_file(v_mine, 'mine', 'Mine.', array[c_dana, c_eve], 'paused')));
+	if pg_temp.told(r, 1) <> 'saved' or (select status from public.qorpera_cloud_routines where id = v_mine) <> 'paused' then
+		raise exception 'It may pause one: %', r; end if;
+	r := pg_temp.vcommit(s, 'cr-claude-5', jsonb_build_array(pg_temp.routine_file(v_mine, 'mine', 'Mine.', array[c_dana, c_eve])));
+	if pg_temp.told(r, 1) is distinct from c_words then raise exception 'But not switch it on: %', r; end if;
+	r := pg_temp.vcommit(s, 'cr-claude-move', jsonb_build_array(jsonb_build_object('op', 'move', 'from', 'QorperaOS/agents/shared/routines/mine.md',
+		'to', 'QorperaOS/agents/other/routines/mine.md', 'expectedVersion', (select version from public.qorpera_folder_entries
+			where environment_id = '63200000-0000-4000-8000-000000000020' and key_text = 'qorperaos/agents/shared/routines/mine.md'),
+		'credits', to_jsonb(array[c_dana, c_eve]))));
+	if pg_temp.told(r, 1) is distinct from c_words then raise exception 'Nor hand it to another agent: %', r; end if;
+	c_eve := pg_temp.cmd(a, w, clock_timestamp() - interval '20 minutes');
+	r := pg_temp.vcommit(s, 'cr-claude-6', jsonb_build_array(pg_temp.routine_file(v_theirs, 'theirs', 'Ours.', array[c_eve, c_dana])));
+	if pg_temp.told(r, 1) <> 'saved' or (select sponsor_binding_id from public.qorpera_cloud_routine_versions where routine_id = v_theirs)
+		<> '63200000-0000-4000-8000-0000000000b1' then
+		raise exception 'What another account pays for is saved as before: %', r; end if;
+	perform public.qorpera_folder_view_close((s ->> 'viewId')::uuid, s ->> 'pass');
+
+	foreach v_how in array array['command', 'session'] loop
+		m := pg_temp.machine(v, 'credit-left-' || v_how); a := pg_temp.place(m); s := pg_temp.open_machine(a);
+		v_id := extensions.gen_random_uuid(); v_name := 'left-' || v_how;
+		c_dana := pg_temp.cmd(a, v, clock_timestamp() - interval '10 minutes');
+		r := pg_temp.vcommit(s, 'cr-left-alone-' || v_how, jsonb_build_array(pg_temp.routine_file(v_id, v_name, 'Mine.', null) - 'credits'));
+		if pg_temp.told(r, 1) <> 'saved' or (select sponsor_binding_id from public.qorpera_cloud_routine_versions where routine_id = v_id)
+			is distinct from '51200000-0000-4000-8000-0000000000b1' then
+			raise exception 'Alone on her own machine, work of nobody named is hers: %', r; end if;
+		if v_how = 'command' then
+			perform pg_temp.end_cmd(pg_temp.cmd(a, w, clock_timestamp() - interval '5 minutes'));
+		else
+			set local session_replication_role = replica;
+			insert into public.qorpera_company_home_sessions(id, machine_id, placement_id, boot_id, run_id, staff_agent_id,
+				requested_by_user_id, opened_at, closed_at, close_reason)
+			select extensions.gen_random_uuid(), m, (a ->> 'placementId')::uuid, (a ->> 'bootId')::uuid, r2.id, r2.staff_agent_id,
+				r2.requested_by_user_id, clock_timestamp() - interval '5 minutes', clock_timestamp(), 'ended'
+			from public.qorpera_execution_runs r2 where r2.id = (w ->> 'runId')::uuid;
+			set local session_replication_role = origin;
+		end if;
+		r := pg_temp.vcommit(s, 'cr-left-none-' || v_how, jsonb_build_array(pg_temp.routine_file(v_new, 'new', 'Do this for me.', null) - 'credits',
+			pg_temp.routine_file(v_id, v_name, 'Rewritten.', null) - 'credits', pg_temp.mk('cr-left-' || v_how) - 'credits'));
+		if pg_temp.told(r, 1) is distinct from c_words or pg_temp.told(r, 2) is distinct from c_words or pg_temp.told(r, 3) <> 'saved' then
+			raise exception 'What another member''s ended % may have left running makes and changes none: %', v_how, r; end if;
+		r := pg_temp.vcommit(s, 'cr-left-hers-' || v_how, jsonb_build_array(pg_temp.routine_file(v_new, 'new', 'Do this for me.', array[c_dana]),
+			pg_temp.routine_file(v_id, v_name, 'Rewritten.', array[c_dana])));
+		if pg_temp.told(r, 1) is distinct from c_words or pg_temp.told(r, 2) is distinct from c_words then
+			raise exception 'Nor while only her own command runs, after another member''s %: %', v_how, r; end if;
+		r := pg_temp.vcommit(s, 'cr-left-move-' || v_how, jsonb_build_array(jsonb_build_object('op', 'move', 'from',
+			'QorperaOS/agents/shared/routines/' || v_name || '.md', 'to', 'QorperaOS/agents/other/routines/' || v_name || '.md', 'expectedVersion',
+			(select version from public.qorpera_folder_entries where environment_id = '63200000-0000-4000-8000-000000000020'
+				and key_text = 'qorperaos/agents/shared/routines/' || v_name || '.md'))));
+		if pg_temp.told(r, 1) is distinct from c_words then raise exception 'Nor hands one over, after another member''s %: %', v_how, r; end if;
+		r := pg_temp.vcommit(s, 'cr-left-pause-' || v_how, jsonb_build_array(pg_temp.routine_file(v_id, v_name, 'Mine.', null, 'paused') - 'credits'));
+		if pg_temp.told(r, 1) <> 'saved' then raise exception 'It may pause one: %', r; end if;
+		perform public.qorpera_folder_view_close((s ->> 'viewId')::uuid, s ->> 'pass');
+	end loop;
+end $$;

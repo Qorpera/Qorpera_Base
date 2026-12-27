@@ -93,9 +93,9 @@ describe("the list of platform updates", () => {
 
 	it("tells the Co-Founder who answers a conversation on Claude", () => {
 		const said = (id: string) => PLATFORM_UPDATES.find((entry) => entry.id === id)?.text ?? "";
-		expect(said("claude-answers-conversations")).toContain("is now answered by Claude");
-		expect(said("claude-answers-conversations")).toContain("it never moves to another login");
-		expect(said("claude-answers-conversations")).toContain("Interface sessions stay on that login");
+		expect(said("claude-answers-conversations")).toContain("is answered by Claude");
+		expect(said("claude-answers-conversations")).toContain("Nothing moves to another login by itself");
+		expect(said("claude-answers-conversations")).toContain("Scheduled Agents and the routines you save there");
 		expect(said("claude-in-conversations")).toContain(
 			"Where their Claude login pays for conversations, Claude answers there itself",
 		);
