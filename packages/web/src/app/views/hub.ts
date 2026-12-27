@@ -1,5 +1,6 @@
 import type { CloudApi } from "../../cloud/api.ts";
-import { CloudRpcError, connectionLost, describeError } from "../../cloud/client.ts";
+import { holdsClaudeKey } from "../../cloud/claude-key-text.ts";
+import { CloudRpcError, claudeKeyInText, connectionLost, describeError } from "../../cloud/client.ts";
 import {
 	CompanyFoundingApi,
 	FOUNDING_NAME_MAX_CHARACTERS,
@@ -421,6 +422,10 @@ export class HubController {
 	async createCompany(name: string, options: CreationOptions = {}): Promise<boolean> {
 		if (this.#disposed || this.store.get().creating) return false;
 		const trimmed = name.trim();
+		if (holdsClaudeKey([trimmed, options])) {
+			this.store.set({ error: claudeKeyInText() });
+			return false;
+		}
 		if (this.#creation && this.#creation.name !== trimmed) {
 			this.store.set({ error: t("Resume the pending company creation before starting another.") });
 			return false;

@@ -180,6 +180,10 @@ export class ClaudeKeyForm {
 		if (!options.replacing) void this.#nameDefaults(instead);
 	}
 
+	get replacing(): boolean {
+		return this.#options.replacing === true && !this.#busy;
+	}
+
 	focus(): void {
 		this.#key.focus();
 	}

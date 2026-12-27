@@ -3289,6 +3289,16 @@ export class SurfacesStore {
 		if (!signal.aborted && codesOnKey !== this.state.codesOnKey) this.store.set({ codesOnKey });
 	}
 
+	async codesOnKeyNow(): Promise<boolean | undefined> {
+		const signal = this.#visitAbort.signal;
+		const read = this.#options.codesOnKey;
+		if (!read) return false;
+		const codesOnKey = await read(signal).catch(() => undefined);
+		if (signal.aborted) return undefined;
+		if (codesOnKey !== undefined && codesOnKey !== this.state.codesOnKey) this.store.set({ codesOnKey });
+		return codesOnKey;
+	}
+
 	async #loadMigration(client: SurfacesClient): Promise<void> {
 		if (this.#suspended) return;
 		const signal = this.#visitAbort.signal;

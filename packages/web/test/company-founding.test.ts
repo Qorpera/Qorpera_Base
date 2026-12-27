@@ -874,6 +874,19 @@ describe("hub with founding tables", () => {
 		hub.dispose();
 	});
 
+	it("keeps nothing of an idea with an API key in it, and starts once the key is taken out", async () => {
+		const { api, cloud } = fixture();
+		const hub = new HubController(api, me);
+		await hub.refresh();
+		sessionStorage.clear();
+		expect(await hub.startFromIdea("A shop that uses sk-ant-api03-FixtureKeyNotReal0123456789", "start")).toBe(false);
+		expect(hub.store.get()).toMatchObject({ error: expect.stringContaining("so it was not sent") });
+		expect(hub.store.get().creationRetry).toBeUndefined();
+		expect(sessionStorage.length).toBe(0);
+		expect(cloud.rpc).not.toHaveBeenCalledWith("qorpera_open_company_founding", expect.anything());
+		hub.dispose();
+	});
+
 	it('drops a creation the old "create at once" form left, so it never blocks a table', () => {
 		const { api } = fixture();
 		const key = `qorpera-web-creation/v1/${api.cloud.config.projectUrl}/${me}`;

@@ -732,6 +732,71 @@ describe("a scheduled agent on a Claude login", () => {
 			}
 		});
 
+		it("knows why one just taken over or accepted arrives switched off", async () => {
+			const nobody = {
+				...base,
+				ownerUserId: null,
+				enabled: true,
+				status: "needs_attention",
+			} as SurfaceAutomationSummary;
+			const arrived = {
+				...nobody,
+				ownerUserId: id(1),
+				enabled: false,
+				status: "paused",
+			} as SurfaceAutomationSummary;
+			const codesOnKey = vi.fn(async () => true);
+			const store = storeWith(
+				fakeClient({
+					listAutomations: vi.fn(async () => [nobody]),
+					offerAutomation: vi.fn(async () => arrived),
+				}),
+				{ codesOnKey, userId: id(1) },
+			);
+			cleanups.push(() => store.dispose());
+			await store.load();
+			expect(codesOnKey).not.toHaveBeenCalled();
+			await store.offerAutomation(base.id, id(1));
+			await settle();
+			const view = automationOwnerView(store.state.automations[0]!, id(1), "owner", members, store.state.codesOnKey);
+			expect(view.note).toBe("Switched off. It runs on your API key if you turn it on");
+			const theirs = automationOwnerView(arrived, id(2), "contributor", members, true);
+			expect(theirs.note).toBeUndefined();
+		});
+
+		it("says in the sheet when an Interface puts it on the owner's API key", async () => {
+			const COST = "Anthropic bills you for what Claude uses.";
+			const off = { ...base, status: "paused" } as SurfaceAutomationSummary;
+			const cases: readonly (readonly [SurfaceAutomationSummary | undefined, boolean, string, string])[] = [
+				[undefined, true, "", ""],
+				[undefined, true, "website", `Runs on your Claude API key. ${COST}`],
+				[undefined, false, "website", ""],
+				[free, true, "website", `Runs on your Claude API key. ${COST}`],
+				[off, true, "website", `Switched off. It runs on your API key if you turn it on. ${COST}`],
+				[{ ...off, enabled: true, status: "idle" }, true, "website", ""],
+				[{ ...off, ownerUserId: id(2) }, true, "website", ""],
+				[on({ kind: "api_key" }), true, "website", ""],
+			];
+			for (const [automation, codes, target, said] of cases) {
+				const store = storeWith(
+					fakeClient({
+						listSurfaces: vi.fn(async () => [summary({ slug: "website" })]),
+						listAutomations: vi.fn(async () => (automation ? [automation] : [])),
+					}),
+					{ codesOnKey: async () => codes, userId: id(1) },
+				);
+				cleanups.push(() => store.dispose());
+				await store.load();
+				const f = sheet(store, automation);
+				const select = f.el.querySelector<HTMLSelectElement>(".surface-schedule-select")!;
+				select.value = target;
+				select.dispatchEvent(new Event("change"));
+				await settle();
+				expect(f.el.querySelector(".surface-schedule-key")!.textContent).toBe(said);
+				document.body.replaceChildren();
+			}
+		});
+
 		it("names the API key and its cost, and never moves a plan's automation to it by itself", async () => {
 			const cost = "Anthropic bills you for what Claude uses.";
 			const set = vi.fn(async () => freeOn({ kind: "api_key" }));

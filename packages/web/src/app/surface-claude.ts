@@ -211,7 +211,6 @@ export function automationOffForKey(automation: SurfaceAutomationSummary, viewer
 		automation.ownerUserId === viewer &&
 		automation.targetSurfaceSlug !== null &&
 		!automation.enabled &&
-		automation.status === "paused" &&
 		surfaceClaude(automation) === undefined
 	);
 }

@@ -1,3 +1,4 @@
+import { holdsClaudeKey } from "../../cloud/claude-key-text.ts";
 import { FOUNDING_NAME_MAX_CHARACTERS } from "../../cloud/company-founding.ts";
 import type { HostedFriend } from "../../cloud/types.ts";
 import { companyInSentence, UNNAMED_COMPANY } from "../../ui/company-name.ts";
@@ -49,7 +50,8 @@ const WEBSITE_IDEA_KEY = "qorpera:website-idea";
 
 /** Keeps what a qorpera.com link carried until the box takes it (a sign-in may come first). */
 export function keepWebsiteIdea(handoff: WebsiteHandoff): void {
-	const idea = handoff.idea?.trim().slice(0, IDEA_MAX_CHARACTERS);
+	const text = handoff.idea?.trim().slice(0, IDEA_MAX_CHARACTERS);
+	const idea = holdsClaudeKey(text) ? undefined : text;
 	const kind = KINDS.find((each) => each.id === handoff.kind)?.id;
 	if (!idea && !kind) return;
 	try {
