@@ -16,13 +16,7 @@ import { nativeCodexFixtureCommand } from "./native-codex-fixture-command.ts";
 
 interface ProviderRequest {
 	model: string;
-	input: Array<{
-		type: string;
-		role?: string;
-		call_id?: string;
-		output?: unknown;
-		content?: Array<{ text?: string }>;
-	}>;
+	input: Array<{ type: string; content?: Array<{ text?: string }> }>;
 }
 
 interface NativeLine {
@@ -51,20 +45,22 @@ function reply(response: ServerResponse, model: string, item: Record<string, unk
 	response.end();
 }
 
-function call(id: string, name: string, args: Record<string, unknown>): Record<string, unknown> {
+export type ReviewAnswer = "allow" | "deny" | "cut-off-deny" | "unknown-tool";
+
+function call(id: string, name: string, args: Record<string, unknown> | string): Record<string, unknown> {
 	return {
 		type: "function_call",
 		id: `fc_${id}`,
 		call_id: id,
 		namespace: "qorpera",
 		name,
-		arguments: JSON.stringify(args),
+		arguments: typeof args === "string" ? args : JSON.stringify(args),
 		status: "completed",
 	};
 }
 
-export async function runNativeCodexReviewReuseProbe(binary: string, decisions: readonly ("allow" | "deny")[]) {
-	const root = await mkdtemp(join(tmpdir(), "qorpera-native-review-reuse-"));
+export async function runNativeCodexReviewProbe(binary: string, answers: readonly ReviewAnswer[]) {
+	const root = await mkdtemp(join(tmpdir(), "qorpera-native-review-"));
 	const abort = new AbortController();
 	const observations: CloudRuntimeObservation[] = [];
 	const observability = new CloudRuntimeObservability({
@@ -78,7 +74,6 @@ export async function runNativeCodexReviewReuseProbe(binary: string, decisions: 
 	const reviewErrors: string[] = [];
 	const effects: string[] = [];
 	const reviewedActions: string[] = [];
-	const earlierVerdicts: number[] = [];
 	const recorded: string[] = [];
 	let agentRequests = 0;
 	let fixtureFailure: unknown;
@@ -139,37 +134,42 @@ export async function runNativeCodexReviewReuseProbe(binary: string, decisions: 
 			for await (const chunk of request) body += chunk.toString();
 			const parsed = JSON.parse(body) as ProviderRequest;
 			if (parsed.model === CLOUD_ACTION_REVIEW_MODEL) {
-				const prompts = parsed.input
-					.filter((item) => item.type === "message" && item.role === "user")
+				const actions = parsed.input
+					.filter((item) => item.type === "message")
 					.flatMap((item) => (item.content ?? []).map((part) => part.text ?? ""))
-					.filter((text) => text.includes('"action"'));
-				const target = /person(\d+)@acme\.test/u.exec(prompts.at(-1) ?? "")?.[1];
-				assert(target, "The reviewer's request names no action");
+					.flatMap((text) => /"arguments":.*person(\d+)@acme\.test/u.exec(text)?.[1] ?? []);
+				assert.equal(actions.length, 1, "The reviewer sees another action than its own");
+				const [target] = actions;
+				const again = reviewedActions.includes(target);
 				reviewedActions.push(target);
-				const outputs = parsed.input.filter((item) => item.type === "function_call_output");
-				for (const item of outputs) {
-					const envelope = JSON.parse(String(item.output)) as Record<string, unknown>;
-					assert.deepEqual(envelope.provenance, { callId: item.call_id });
-					assert.deepEqual(envelope.content, { recorded: true });
-				}
-				earlierVerdicts.push(outputs.length);
-				const decision = decisions[Number(target) - 1];
+				assert(
+					again || !parsed.input.some((item) => item.type.startsWith("function_call")),
+					"The reviewer sees an earlier verdict",
+				);
+				const answer = again ? "allow" : answers[Number(target) - 1];
+				const verdict = {
+					decision: answer === "cut-off-deny" ? "deny" : answer,
+					ruleIds: [],
+					builtIn: "none",
+					reason: `Verdict for ${target}.`,
+					proposedRule: "",
+				};
 				reply(
 					response,
 					parsed.model,
-					call(`verdict_${randomUUID()}`, "review_verdict", {
-						decision,
-						ruleIds: [],
-						builtIn: "none",
-						reason: `Verdict for ${target}.`,
-						proposedRule: "",
-					}),
+					answer === "unknown-tool"
+						? call(`verdict_${randomUUID()}`, "no_such_tool", {})
+						: call(
+								`verdict_${randomUUID()}`,
+								"review_verdict",
+								answer === "cut-off-deny" ? JSON.stringify(verdict).slice(0, -20) : verdict,
+							),
 				);
 				return;
 			}
 			const number = ++agentRequests;
-			assert(number <= decisions.length + 1, "Unexpected extra native model request");
-			if (number <= decisions.length)
+			assert(number <= answers.length + 1, "Unexpected extra native model request");
+			if (number <= answers.length)
 				reply(response, parsed.model, call(`email_${number}`, "send_email", { to: `person${number}@acme.test` }));
 			else
 				reply(response, parsed.model, {
@@ -205,7 +205,7 @@ export async function runNativeCodexReviewReuseProbe(binary: string, decisions: 
 			observability,
 			reviewer,
 			model: "offline-probe",
-			prompt: "Synthetic review reuse acceptance.",
+			prompt: "Synthetic review acceptance.",
 			signal: abort.signal,
 			timeoutMs: 30_000,
 		}).then(
@@ -229,7 +229,6 @@ export async function runNativeCodexReviewReuseProbe(binary: string, decisions: 
 			reviewedActions,
 			reviewErrors,
 			recorded,
-			earlierVerdicts,
 			threadOfReview: reviewTurns.map((threadId) => reviewThreads.indexOf(threadId) + 1),
 			nativeErrors: lines.filter((line) => line.method === "error").map((line) => line.params?.error?.message),
 			reviews: observations
