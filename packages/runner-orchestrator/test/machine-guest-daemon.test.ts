@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { PassThrough } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { describe, expect, it } from "vitest";
@@ -6,7 +7,7 @@ import {
 	MachineGuestDaemonPool,
 	MachineGuestDaemonRefusal,
 } from "../src/machine-guest-daemon.ts";
-import { GuestDaemonClient } from "./helpers/guest-daemon-client.ts";
+import { GuestDaemonClient, type GuestDaemonFrame } from "./helpers/guest-daemon-client.ts";
 
 describe("MachineGuestDaemonPool", () => {
 	it("multiplexes concurrent requests, emits events, recovers on close, and beats cold spawn >=10x", async () => {
@@ -283,6 +284,33 @@ describe("MachineGuestDaemonPool", () => {
 		await expect.poll(() => client.open).toEqual([2]);
 		await pool.closeAll();
 		expect(client.open).toEqual([]);
+	});
+
+	it("gives up a session of another boot than the caller expects, once its other calls are done", async () => {
+		const [before, now] = [randomUUID(), randomUUID()];
+		const fake = {
+			schema: MACHINE_GUEST_DAEMON_SCHEMA,
+			ready: { bootId: before },
+			reply: async (frame: GuestDaemonFrame, session: number) => {
+				if (frame.op === "read") await delay(100);
+				return { result: { op: frame.op, session } };
+			},
+		};
+		const client = new GuestDaemonClient(fake);
+		const pool = new MachineGuestDaemonPool({ client, helperPath: "/opt/helper.mjs" });
+		const signal = new AbortController().signal;
+		await pool.request("machines", "vm", { op: "ping" }, signal);
+		fake.ready = { bootId: now };
+		const read = pool.request("machines", "vm", { op: "read" }, signal);
+		await expect(
+			pool.request("machines", "vm", { op: "start", args: ["one"], expectedBootId: now }, signal),
+		).rejects.toThrow("MACHINE_GUEST_BOOT_CHANGED");
+		await expect(
+			pool.request("machines", "vm", { op: "start", args: ["one"], expectedBootId: now }, signal),
+		).resolves.toEqual({ op: "start", session: 2 });
+		await expect(read).resolves.toEqual({ op: "read", session: 1 });
+		await expect.poll(() => client.open).toEqual([2]);
+		await pool.closeAll();
 	});
 
 	it("closes only once the guest is done with what it was asked, also when the caller is gone", async () => {

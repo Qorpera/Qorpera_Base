@@ -216,6 +216,7 @@ export class GuestDaemonSession {
 		}
 		if (!this.usable) throw this.#error("CLOSED");
 		if (expectedBootId !== undefined && this.#bootId !== expectedBootId) {
+			void this.retire();
 			throw new MachineGuestDaemonRefusal("MACHINE_GUEST_BOOT_CHANGED");
 		}
 		const id = randomUUID();
