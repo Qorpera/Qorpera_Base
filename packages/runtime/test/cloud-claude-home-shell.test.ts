@@ -605,7 +605,7 @@ it("finds a picture's place when the machine says closed before exited", async (
 		const chunk = Buffer.from(`- ${argv[4]}`).toString("base64");
 		send({ method: "process/output", params: { processId, seq: 1, stream: "stdout", chunk } });
 		send({ method: "process/closed", params: { processId, seq: 3 } });
-		send({ method: "process/exited", params: { processId, seq: 2, exitCode: 0 } });
+		setTimeout(() => send({ method: "process/exited", params: { processId, seq: 2, exitCode: 0 } }), 20);
 	});
 	const { shell } = await shellWith(home.channel, { pictures: { make: async () => ({ png: PNG }) } });
 	const made = await command(shell.socketPath, { ...TRUE, cmd: asClaudeCode("picture /company/a.png red") });
