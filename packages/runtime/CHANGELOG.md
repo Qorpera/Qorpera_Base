@@ -1,7 +1,7 @@
 # Changelog
 
 ## [Unreleased]
-- Every action review runs on a reviewer thread of its own again (`cloud-codex-tool-session.ts`): the second review on a reused thread always failed, because Codex ends a turn whose earlier tool outputs come back without the result envelope, so about half of the reviewed actions were refused and asked again. A verdict counts only from the review's own turn, and a failed review's `action_review` span names the error category (`cloud-action-review.ts`).
+- On Codex, every action review runs on a reviewer thread of its own again (`cloud-codex-tool-session.ts`): the second review on a reused thread always failed, because Codex ends a turn whose earlier tool outputs come back without the result envelope, so about half of the reviewed actions were refused and asked again. A verdict counts only when it is the whole answer to the review's one model request; a review whose model would be asked again is refused. A failed review's `action_review` span names the error category (`cloud-action-review.ts`). The Claude reviewer still judges up to 16 allowed actions in one conversation.
 - A coding turn that Claude's safety rules stop ends with its own code, `CODING_CLAUDE_DECLINED`, instead of an unnamed failure (`cloud-native-coding-runtime.ts`).
 - For a routine paused as `provider_refused`, `manage_routine` shows the agent why the account that pays refused it and, after a change, says what to tell the member (`cloud-folder-client-indexes.ts`, `cloud-folder-routines.ts`, field `refusal`).
 - Agents are told that Opus 5.6 replaces Opus 5.5, and what to say when a member's Claude organisation does not allow it (`cloud-platform-updates.ts`, update `claude-opus-5-6`).

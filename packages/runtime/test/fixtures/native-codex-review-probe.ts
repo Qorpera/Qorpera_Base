@@ -28,12 +28,24 @@ function event(response: ServerResponse, value: Record<string, unknown>): void {
 	response.write(`event: ${value.type}\ndata: ${JSON.stringify(value)}\n\n`);
 }
 
-function reply(response: ServerResponse, model: string, item: Record<string, unknown>): void {
+function begin(response: ServerResponse, model: string): Record<string, unknown> {
 	const base = { id: `resp_${randomUUID()}`, object: "response", model, created_at: 1 };
 	response.writeHead(200, { "content-type": "text/event-stream" });
 	event(response, { type: "response.created", response: { ...base, status: "in_progress", output: [] } });
-	event(response, { type: "response.output_item.added", output_index: 0, item: { ...item, status: "in_progress" } });
-	event(response, { type: "response.output_item.done", output_index: 0, item });
+	return base;
+}
+
+function reply(
+	response: ServerResponse,
+	model: string,
+	output: readonly Record<string, unknown>[],
+	ending: Record<string, unknown> = {},
+): void {
+	const base = begin(response, model);
+	for (const [output_index, item] of output.entries()) {
+		event(response, { type: "response.output_item.added", output_index, item: { ...item, status: "in_progress" } });
+		event(response, { type: "response.output_item.done", output_index, item });
+	}
 	const usage = {
 		input_tokens: 40,
 		input_tokens_details: { cached_tokens: 0 },
@@ -41,11 +53,62 @@ function reply(response: ServerResponse, model: string, item: Record<string, unk
 		output_tokens_details: { reasoning_tokens: 0 },
 		total_tokens: 45,
 	};
-	event(response, { type: "response.completed", response: { ...base, status: "completed", output: [item], usage } });
+	event(response, {
+		type: "response.completed",
+		response: { ...base, status: "completed", output, usage, ...ending },
+	});
 	response.end();
 }
 
-export type ReviewAnswer = "allow" | "deny" | "cut-off-deny" | "unknown-tool";
+function breakOff(
+	response: ServerResponse,
+	model: string,
+	item: Record<string, unknown>,
+	ending: "filtered-deny" | "failed-deny" | "dropped-deny",
+): void {
+	const base = begin(response, model);
+	const at = { item_id: item.id, output_index: 0 };
+	event(response, {
+		type: "response.output_item.added",
+		output_index: 0,
+		item: { ...item, arguments: "", status: "in_progress" },
+	});
+	event(response, { type: "response.function_call_arguments.delta", ...at, delta: item.arguments });
+	event(response, { type: "response.function_call_arguments.done", ...at, arguments: item.arguments });
+	if (ending === "dropped-deny") {
+		setTimeout(() => response.destroy(), 50);
+		return;
+	}
+	const how =
+		ending === "filtered-deny"
+			? { status: "incomplete", incomplete_details: { reason: "content_filter" } }
+			: { status: "failed", error: { code: "server_error", message: "Synthetic." } };
+	event(response, { type: `response.${how.status}`, response: { ...base, ...how, output: [] } });
+	response.end();
+}
+
+function message(text: string): Record<string, unknown> {
+	return {
+		type: "message",
+		id: `msg_${randomUUID()}`,
+		role: "assistant",
+		status: "completed",
+		content: [{ type: "output_text", text, annotations: [] }],
+	};
+}
+
+export type ReviewAnswer =
+	| "allow"
+	| "deny"
+	| "cut-off-deny"
+	| "unknown-tool"
+	| "text-goes-on"
+	| "filtered-deny"
+	| "failed-deny"
+	| "dropped-deny"
+	| "cut-off-deny-and-allow"
+	| "allow-and-deny"
+	| "turned-away";
 
 function call(id: string, name: string, args: Record<string, unknown> | string): Record<string, unknown> {
 	return {
@@ -147,38 +210,42 @@ export async function runNativeCodexReviewProbe(binary: string, answers: readonl
 					"The reviewer sees an earlier verdict",
 				);
 				const answer = again ? "allow" : answers[Number(target) - 1];
-				const verdict = {
-					decision: answer === "cut-off-deny" ? "deny" : answer,
-					ruleIds: [],
-					builtIn: "none",
-					reason: `Verdict for ${target}.`,
-					proposedRule: "",
+				const verdict = (decision: "allow" | "deny", cutOff = false) => {
+					const text = JSON.stringify({
+						decision,
+						ruleIds: [],
+						builtIn: "none",
+						reason: `Verdict for ${target}.`,
+						proposedRule: "",
+					});
+					return call(`verdict_${randomUUID()}`, "review_verdict", cutOff ? text.slice(0, -20) : text);
 				};
-				reply(
-					response,
-					parsed.model,
-					answer === "unknown-tool"
-						? call(`verdict_${randomUUID()}`, "no_such_tool", {})
-						: call(
-								`verdict_${randomUUID()}`,
-								"review_verdict",
-								answer === "cut-off-deny" ? JSON.stringify(verdict).slice(0, -20) : verdict,
-							),
-				);
-				return;
+				switch (answer) {
+					case "allow":
+					case "deny":
+						return reply(response, parsed.model, [verdict(answer)]);
+					case "cut-off-deny":
+						return reply(response, parsed.model, [verdict("deny", true)]);
+					case "cut-off-deny-and-allow":
+						return reply(response, parsed.model, [verdict("deny", true), verdict("allow")]);
+					case "allow-and-deny":
+						return reply(response, parsed.model, [verdict("allow"), verdict("deny")]);
+					case "unknown-tool":
+						return reply(response, parsed.model, [call(`verdict_${randomUUID()}`, "no_such_tool", {})]);
+					case "text-goes-on":
+						return reply(response, parsed.model, [message("I would deny this.")], { end_turn: false });
+					case "turned-away":
+						response.writeHead(503).end();
+						return;
+					default:
+						return breakOff(response, parsed.model, verdict("deny"), answer);
+				}
 			}
 			const number = ++agentRequests;
 			assert(number <= answers.length + 1, "Unexpected extra native model request");
 			if (number <= answers.length)
-				reply(response, parsed.model, call(`email_${number}`, "send_email", { to: `person${number}@acme.test` }));
-			else
-				reply(response, parsed.model, {
-					type: "message",
-					id: "msg_done",
-					role: "assistant",
-					status: "completed",
-					content: [{ type: "output_text", text: "Done.", annotations: [] }],
-				});
+				reply(response, parsed.model, [call(`email_${number}`, "send_email", { to: `person${number}@acme.test` })]);
+			else reply(response, parsed.model, [message("Done.")]);
 		})().catch((error: unknown) => {
 			fixtureFailure = error;
 			abort.abort();
@@ -230,7 +297,9 @@ export async function runNativeCodexReviewProbe(binary: string, answers: readonl
 			reviewErrors,
 			recorded,
 			threadOfReview: reviewTurns.map((threadId) => reviewThreads.indexOf(threadId) + 1),
-			nativeErrors: lines.filter((line) => line.method === "error").map((line) => line.params?.error?.message),
+			agentErrors: lines
+				.filter((line) => line.method === "error" && line.params?.threadId === agentThread)
+				.map((line) => line.params?.error?.message),
 			reviews: observations
 				.filter((row) => row.operation === "action_review" && row.phase === "finish")
 				.map((row) => [row.status, row.errorCategory]),

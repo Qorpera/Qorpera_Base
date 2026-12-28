@@ -14,7 +14,7 @@ describe.skipIf(!binary)("action reviews on the native artifact (requires QORPER
 			reviewErrors: [],
 			recorded: answers.map((answer, index) => `${answer} Verdict for ${index + 1}.`),
 			threadOfReview: [1, 2, 3, 4, 5, 6],
-			nativeErrors: [],
+			agentErrors: [],
 			reviews: answers.map(() => ["succeeded", null]),
 		});
 	}, 40_000);
@@ -27,13 +27,46 @@ describe.skipIf(!binary)("action reviews on the native artifact (requires QORPER
 			failure: null,
 			effects: ["person2@acme.test", "person5@acme.test"],
 			reviewedActions: ["1", "2", "3", "4", "5"],
-			reviewErrors: [1, 3, 4].map(() => "Error: Native review answer was not a verdict"),
+			reviewErrors: [1, 3, 4].map(() => "Error: Native review answer was not one verdict"),
 			recorded: ["allow Verdict for 2.", "allow Verdict for 5."],
 			threadOfReview: [1, 2, 3, 4, 5],
 			reviews: ["failed", "succeeded", "failed", "failed", "succeeded"].map((status) => [
 				status,
 				status === "failed" ? "invalid_response" : null,
 			]),
+		});
+	}, 40_000);
+
+	it("refuses an answer that broke off, went on or held two verdicts, and never asks for another", async () => {
+		if (!binary) throw new Error("Missing pinned downstream native artifact");
+		const unanswered = ["text-goes-on", "filtered-deny", "failed-deny", "dropped-deny"] as const;
+		const twofold = ["cut-off-deny-and-allow", "allow-and-deny"] as const;
+		expect(await runNativeCodexReviewProbe(binary, [...unanswered, ...twofold, "allow"])).toMatchObject({
+			failure: null,
+			effects: ["person7@acme.test"],
+			reviewedActions: ["1", "2", "3", "4", "5", "6", "7"],
+			reviewErrors: [
+				...unanswered.map(() => "Error: Native review was not answered in one request"),
+				...twofold.map(() => "Error: Native review answer was not one verdict"),
+			],
+			recorded: ["allow Verdict for 7."],
+			agentErrors: [],
+			reviews: [
+				...unanswered.map(() => ["failed", "provider_failed"]),
+				...twofold.map(() => ["failed", "invalid_response"]),
+				["succeeded", null],
+			],
+		});
+	}, 40_000);
+
+	it("still judges an action whose request the provider turned away before any answer", async () => {
+		if (!binary) throw new Error("Missing pinned downstream native artifact");
+		expect(await runNativeCodexReviewProbe(binary, ["turned-away"])).toMatchObject({
+			failure: null,
+			effects: ["person1@acme.test"],
+			reviewedActions: ["1", "1"],
+			reviewErrors: [],
+			recorded: ["allow Verdict for 1."],
 		});
 	}, 40_000);
 });

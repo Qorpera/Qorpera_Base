@@ -1915,15 +1915,13 @@ it("reviews an acting call in a second thread of the same app-server before runn
 		request: "Email Bob.",
 		action: { tool: "send_email", target: "bob@acme.test" },
 	});
-	// The verdict is acknowledged, the reviewer's turn is stopped, and its closing
-	// request releases only that acknowledgement, never an agent tool result.
 	expect(recorded.verdictReply.result).toEqual({
 		contentItems: [{ type: "inputText", text: '{"recorded":true}' }],
 		success: true,
 	});
-	expect(recorded.interrupt).toEqual({ threadId: "thread_review", turnId: "turn_review" });
 	expect(recorded.closingFence.outputs).toEqual([
 		{ kind: "function_call_output", callId: "verdict_1", output: '{"recorded":true}' },
+		{ kind: "function_call_output", callId: recorded.closingFence.requestId, output: '{"recorded":false}' },
 	]);
 	expect(recorded.prewarm).toMatchObject({ threadId: "thread_review", outputs: [] });
 	// Only the agent's own requests are recorded as its context.
@@ -3224,7 +3222,7 @@ describe("side-thread turn/start cancellation", () => {
 				JSON.parse(await readFile(started.evidence, "utf8")) as {
 					turns: Array<{ threadId: string; turnId: string }>;
 					replies: Record<string, unknown>;
-					garbledFence?: { outputs: Array<{ output: string }> };
+					secondFence?: { requestId: string; outputs: Array<{ callId: string; output: string }> };
 				},
 		};
 	}
@@ -3248,11 +3246,35 @@ describe("side-thread turn/start cancellation", () => {
 			for (const prompt of ["GARBLED one", "Two"]) answers.push(await review(prompt));
 		});
 		await result;
-		expect(answers).toEqual(["invalid_response: Native review answer was not a verdict", "allow"]);
-		expect(await recorded()).toMatchObject({
-			replies: { verdict_request_1: -32601, verdict_request_2: "recorded" },
-			garbledFence: { outputs: [{ output: '{"recorded":false}' }] },
+		expect(answers).toEqual(["invalid_response: Native review answer was not one verdict", "allow"]);
+		const { replies, secondFence } = await recorded();
+		expect(replies).toEqual({ verdict_request_1: -32601, verdict_request_2: "recorded" });
+		expect(secondFence?.outputs.map(({ callId }) => callId)).toEqual(["garbled_1", secondFence?.requestId]);
+	});
+
+	it("ends a review whose model would be asked again, and takes no later allow", async () => {
+		const answers: string[] = [];
+		const { result, recorded } = reviewsInOneCall(async (review) => {
+			for (const prompt of ["ASKED_AGAIN one", "Two"]) answers.push(await review(prompt));
 		});
+		await result;
+		expect(answers).toEqual(["provider_failed: Native review was not answered in one request", "allow"]);
+		const { replies, secondFence } = await recorded();
+		expect(replies).toEqual({ verdict_request_1: -32601, verdict_request_2: "recorded" });
+		expect(secondFence?.outputs.map(({ callId }) => callId)).toEqual([secondFence?.requestId]);
+	});
+
+	it("refuses a verdict that is not the whole answer, and never as a busy provider to ask again", async () => {
+		const answers: string[] = [];
+		const { result } = reviewsInOneCall(async (review) => {
+			for (const prompt of ["TWO_ANSWERS one", "UNFINISHED two", "Three"]) answers.push(await review(prompt));
+		});
+		await result;
+		expect(answers).toEqual([
+			"invalid_response: Native review answer was not one verdict",
+			expect.stringMatching(/: Native review ended without a verdict$/),
+			"allow",
+		]);
 	});
 
 	it("takes a verdict only from the review's own turn", async () => {

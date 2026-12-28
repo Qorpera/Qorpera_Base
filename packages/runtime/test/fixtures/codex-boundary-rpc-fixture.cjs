@@ -231,6 +231,8 @@ const reviewTurnId = "turn_review";
 const reviewThreadIds = [];
 let reviewTurnCount = 0;
 const reviewMany = mode === "review-many";
+const reviewPrompts = [];
+const garbledOutput = { kind: "function_call_output", callId: "garbled_1", output: "failed to parse function arguments" };
 const reviewVerdict = (id, threadId, turnId, decision) => write({ id, method: "item/tool/call", params: {
 	threadId, turnId, callId: id === "verdict_request" ? "verdict_1" : id, namespace: "qorpera", tool: "review_verdict",
 	arguments: { decision, ruleIds: [], builtIn: decision === "deny" ? "not_requested" : "none", reason: decision === "deny" ? "Denied." : "Fine.", proposedRule: "" },
@@ -484,6 +486,7 @@ async function handle(message) {
 		reviewEvidence.reviewerTurn = message.params;
 		reviewEvidence.turns.push({ threadId: activeThreadId, turnId: activeTurnId });
 		const promptText = String(message.params.input?.[0]?.text ?? "");
+		reviewPrompts.push(promptText);
 		if (promptText.includes("OTHER_TURN")) reviewVerdict("verdict_other_turn", activeThreadId, "turn_of_another_review", "allow");
 		if (mode === "review-turn-start-stalled") {
 			writeFileSync(`${evidencePath}.review-turn-start`, "");
@@ -501,7 +504,8 @@ async function handle(message) {
 			return;
 		}
 		if (promptText.includes("GARBLED"))
-			reviewEvidence.garbledFence = await fence([{ kind: "function_call_output", callId: "garbled_1", output: "failed to parse function arguments" }], { threadId: activeThreadId, turnId: activeTurnId });
+			reviewEvidence.secondFence = await fence([garbledOutput], { threadId: activeThreadId, turnId: activeTurnId });
+		if (promptText.includes("ASKED_AGAIN")) reviewEvidence.secondFence = await fence([], { threadId: activeThreadId, turnId: activeTurnId });
 		if (mode === "review-no-verdict") {
 			write({ method: "turn/completed", params: { threadId: activeThreadId, turn: { id: activeTurnId, status: "completed", error: null } } });
 			return;
@@ -1113,12 +1117,22 @@ async function handle(message) {
 		write({ method: "turn/completed", params: { threadId: message.params.threadId, turn: { id: message.params.turnId ?? reviewTurnId, status: "interrupted", error: null } } });
 	} else if (reviewMany && String(message.id).startsWith("verdict_")) {
 		reviewEvidence.replies[message.id] = message.error?.code ?? "recorded";
+		if (message.error) return;
+		const number = message.id.split("_").at(-1);
+		const at = { threadId: `thread_review_${number}`, turnId: `turn_review_${number}` };
+		const prompt = reviewPrompts[number - 1];
+		if (prompt.includes("UNFINISHED")) {
+			const error = { message: "Rate limit", codexErrorInfo: "rateLimitExceeded" };
+			write({ method: "turn/completed", params: { threadId: at.threadId, turn: { id: at.turnId, status: "failed", error } } });
+			return;
+		}
+		const verdictOutput = { kind: "function_call_output", callId: message.id, output: message.result.contentItems[0].text };
+		await fence(prompt.includes("TWO_ANSWERS") ? [garbledOutput, verdictOutput] : [verdictOutput], at);
 	} else if (message.id === "reviewer_wrong_tool") {
 		reviewEvidence.wrongTool = message;
 		write({ method: "turn/completed", params: { threadId: reviewThreadId, turn: { id: reviewTurnId, status: "completed", error: null } } });
 	} else if (message.id === "verdict_request") {
 		reviewEvidence.verdictReply = message;
-		// A closing request of the reviewer can still arrive before the interrupt lands.
 		reviewClosingFence = fence([{ kind: "function_call_output", callId: "verdict_1", output: message.result.contentItems[0].text }], { threadId: reviewThreadId, turnId: reviewTurnId });
 		reviewEvidence.closingFence = await reviewClosingFence;
 	} else if (message.id === "review_tool") {

@@ -147,10 +147,6 @@ function addBounded<T>(set: Set<T>, value: T, limit = TRACKED_REQUESTS): void {
 	while (set.size > limit) set.delete(set.values().next().value as T);
 }
 
-function setBounded<K, V>(map: Map<K, V>, key: K, value: V, limit = TRACKED_REQUESTS): void {
-	map.set(key, value);
-	while (map.size > limit) map.delete(map.keys().next().value as K);
-}
 const MAX_PROMPT_BYTES = 1024 * 1024;
 const MAX_RUNTIME_INSTRUCTIONS_BYTES = 256 * 1024;
 const MAX_TURN_CORRECTION_BYTES = 4 * 1024;
@@ -211,9 +207,9 @@ type ModelRequestIdentity = Pick<CloudNativeFenceRequest, "threadId" | "turnId" 
 
 interface ReviewThread {
 	turnId?: string;
-	verdictReceived: boolean;
+	asked?: true;
+	verdict?: { readonly callId: string; readonly value: unknown };
 	busy?: true;
-	readonly issued: Map<string, string>;
 	resolve(value: unknown): void;
 	reject(error: Error): void;
 }
@@ -753,7 +749,7 @@ class CodexBoundaryRpc {
 	#fencedPrefixTailId?: string;
 	#turnEndFenced = false;
 	readonly #reviews = new Map<string, ReviewThread>();
-	readonly #endedReviews = new Map<string, ReadonlyMap<string, string>>();
+	readonly #endedReviews = new Set<string>();
 	#reviewQueue: Promise<void> = Promise.resolve();
 	readonly #subagents = new Map<string, SubagentThread>();
 	readonly #endedSubagents = new Set<string>();
@@ -1276,18 +1272,33 @@ class CodexBoundaryRpc {
 		if (!review || request.turnId === null || (review.turnId !== undefined && review.turnId !== request.turnId))
 			throw new Error("Native review binding failed");
 		review.turnId = request.turnId;
-		if (request.outputs.length > 0 && !review.verdictReceived)
-			review.reject(new CloudRuntimeDiagnosticError("invalid_response", "Native review answer was not a verdict"));
 	}
 
 	releaseReviewOutputs(request: CloudNativeFenceRequest): CloudNativeFencedResult[] {
-		const issued = this.#reviews.get(request.threadId)?.issued ?? this.#endedReviews.get(request.threadId);
-		// WHY: Codex ends the turn on an output without the tool-result envelope, so a review's model is not asked again.
-		return request.outputs.map((output) => ({
-			kind: output.kind,
-			callId: output.callId,
-			output: issued?.get(output.callId) ?? REVIEW_UNAVAILABLE_OUTPUT,
+		const review = this.#reviews.get(request.threadId);
+		const outputs: CloudNativeFencedResult[] = request.outputs.map(({ kind, callId }) => ({
+			kind,
+			callId,
+			output: callId === review?.verdict?.callId ? REVIEW_RECORDED_OUTPUT : REVIEW_UNAVAILABLE_OUTPUT,
 		}));
+		if (request.purpose === "prewarm") return outputs;
+		if (review && !review.asked && outputs.length === 0) {
+			review.asked = true;
+			return outputs;
+		}
+		if (review?.verdict && outputs.length === 1 && outputs[0].callId === review.verdict.callId)
+			review.resolve(review.verdict.value);
+		else
+			review?.reject(
+				outputs.length > 0
+					? new CloudRuntimeDiagnosticError("invalid_response", "Native review answer was not one verdict")
+					: new CloudRuntimeDiagnosticError("provider_failed", "Native review was not answered in one request"),
+			);
+		// WHY: Codex ends the turn when the host returns an output it never sent, so no review's model is asked twice.
+		return [
+			...outputs,
+			{ kind: "function_call_output", callId: request.requestId, output: REVIEW_UNAVAILABLE_OUTPUT },
+		];
 	}
 
 	#assertCompactRequest(request: ModelRequestIdentity): void {
@@ -1370,7 +1381,7 @@ class CodexBoundaryRpc {
 			threadId = await untilAborted(started, signal);
 		} catch (error) {
 			void started.then(
-				(id) => setBounded(this.#endedReviews, id, new Map()),
+				(id) => addBounded(this.#endedReviews, id),
 				() => undefined,
 			);
 			throw error;
@@ -1383,8 +1394,6 @@ class CodexBoundaryRpc {
 		});
 		void verdict.catch(() => undefined);
 		const review: ReviewThread = {
-			verdictReceived: false,
-			issued: new Map(),
 			resolve: resolveVerdict,
 			reject: (error) => {
 				rejectVerdict(error);
@@ -1440,10 +1449,7 @@ class CodexBoundaryRpc {
 	}
 
 	#endReview(threadId: string): void {
-		const review = this.#reviews.get(threadId);
-		if (!review) return;
-		this.#reviews.delete(threadId);
-		setBounded(this.#endedReviews, threadId, review.issued);
+		if (this.#reviews.delete(threadId)) addBounded(this.#endedReviews, threadId);
 	}
 
 	#reviewMessage(message: Record<string, unknown>): boolean {
@@ -1463,7 +1469,7 @@ class CodexBoundaryRpc {
 			if (
 				message.method !== "item/tool/call" ||
 				!review ||
-				review.verdictReceived ||
+				review.verdict ||
 				params!.namespace !== "qorpera" ||
 				params!.tool !== CLOUD_ACTION_REVIEW_TOOL ||
 				review.turnId === undefined ||
@@ -1475,15 +1481,11 @@ class CodexBoundaryRpc {
 				});
 				return true;
 			}
-			const callId = identifier(params!.callId);
-			review.verdictReceived = true;
-			review.issued.set(callId, REVIEW_RECORDED_OUTPUT);
+			review.verdict = { callId: identifier(params!.callId), value: params!.arguments };
 			this.#write({
 				id: message.id,
 				result: { contentItems: [{ type: "inputText", text: REVIEW_RECORDED_OUTPUT }], success: true },
 			});
-			review.resolve(params!.arguments);
-			void this.request("turn/interrupt", { threadId, turnId: review.turnId }).catch(() => undefined);
 			return true;
 		}
 		if (message.method === "thread/tokenUsage/updated") {
@@ -1509,24 +1511,20 @@ class CodexBoundaryRpc {
 		} else if (message.method === "error" && review && params?.willRetry === false) {
 			if (providerBusy(params.error)) review.busy = true;
 		} else if (message.method === "turn/completed" && review) {
-			if (!review.verdictReceived) {
-				const error =
-					params?.turn && typeof params.turn === "object"
-						? (params.turn as Record<string, unknown>).error
-						: undefined;
-				review.reject(
-					review.busy || providerBusy(error)
-						? new CloudActionReviewBusy()
-						: new CloudRuntimeDiagnosticError(
-								error && typeof error === "object"
-									? (nativeErrorCategory((error as Record<string, unknown>).codexErrorInfo) ??
-											"provider_failed")
-									: "invalid_response",
-								"Native review ended without a verdict",
-							),
-				);
-			}
-			this.#endReview(threadId);
+			const error =
+				params?.turn && typeof params.turn === "object"
+					? (params.turn as Record<string, unknown>).error
+					: undefined;
+			review.reject(
+				!review.verdict && (review.busy || providerBusy(error))
+					? new CloudActionReviewBusy()
+					: new CloudRuntimeDiagnosticError(
+							error && typeof error === "object"
+								? (nativeErrorCategory((error as Record<string, unknown>).codexErrorInfo) ?? "provider_failed")
+								: "invalid_response",
+							"Native review ended without a verdict",
+						),
+			);
 		}
 		return true;
 	}
