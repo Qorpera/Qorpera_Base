@@ -74,6 +74,7 @@ const COMMAND_ENV = Object.freeze({
 const TERMINAL = new Set(["succeeded", "failed", "cancelled", "lost"]);
 const PROC_CONCURRENCY = 24;
 const LAUNCH_GRACE_MS = 60_000;
+const ENDS_READ_AT_START = 4096;
 const REPLY_PRUNE_INTERVAL_MS = 60_000;
 const REPLY_MAX_AGE_MS = 300_000;
 
@@ -2219,7 +2220,7 @@ export async function runMachineGuestDaemon(
 	const ws = new Map<string, Set<() => void>>();
 	const wd = new Set<string>();
 	let off = await lstat(roots(p).relaysEnded).then(
-		(s) => s.size,
+		(s) => Math.max(0, s.size - ENDS_READ_AT_START),
 		() => 0,
 	);
 	let fsw: FSWatcher | undefined;
@@ -2275,6 +2276,7 @@ export async function runMachineGuestDaemon(
 			if (nl < 0) return;
 			const done = raw.slice(0, nl + 1);
 			off += Buffer.byteLength(done);
+			const units: string[] = [];
 			for (const l of done.split("\n")) {
 				const [lb, cid] = l.split(" ");
 				if (!cid || !UUID.test(cid) || (boot && lb !== boot)) continue;
@@ -2284,9 +2286,10 @@ export async function runMachineGuestDaemon(
 					for (const fn of s) fn();
 				}
 				if (wd.delete(cid)) void checkEnd(cid, 4);
-				if (hasCmdExec(p) && existsSync(commandPaths(p, cid).completion))
-					void ctl(p, ["stop", commandPaths(p, cid).unit]).catch(() => undefined);
+				const { completion, unit } = commandPaths(p, cid);
+				if (existsSync(completion)) units.push(unit);
 			}
+			if (units.length) void ctl(p, ["stop", ...units]).catch(() => undefined);
 		} finally {
 			rd = false;
 			if (again) void readEnded();

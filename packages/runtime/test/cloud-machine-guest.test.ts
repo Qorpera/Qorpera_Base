@@ -1851,4 +1851,38 @@ describe("managed app supervision, rolling NDJSON logs, and crash summaries", ()
 		}
 		await expect(run).resolves.toBe(0);
 	});
+
+	it("stops the units of the latest commands that ended while no daemon listened, in one call", async () => {
+		const m = await machine();
+		await prepareMachineGuest(m.machineId, 1, m.ports);
+		await refreshMachineLease(900_000, m.ports);
+		const bootId = await m.ports.bootId!();
+		const ended = Array.from({ length: 60 }, () => randomUUID());
+		const unfinished = randomUUID();
+		const commands = join(m.root, "var", "commands");
+		for (const id of [...ended, unfinished]) await mkdir(join(commands, id));
+		for (const id of ended)
+			await writeFile(
+				join(commands, id, "completion.json"),
+				JSON.stringify({ schema: "qorpera.machine-command-completion/v1", state: "succeeded", exitCode: 0 }),
+			);
+		const lines = [...ended, unfinished].map((id) => `${bootId} ${id} 1234\n`);
+		await writeFile(join(m.root, "run", "relays-ended.log"), lines.join(""));
+		const stdin = new PassThrough();
+		const stdout = new PassThrough();
+		let said = "";
+		stdout.on("data", (chunk: Buffer) => {
+			said += chunk.toString("utf8");
+		});
+		const run = runMachineGuestDaemon(stdin, stdout, m.ports);
+		const id = await m.request("sleep 1");
+		stdin.write(`${JSON.stringify({ id, op: "start", args: [id] })}\n`);
+		const stops = () => m.system.mock.calls.filter(([, args]) => args[0] === "stop").map(([, args]) => args.slice(1));
+		await vi.waitFor(() => expect(stops()).toHaveLength(1));
+		await vi.waitFor(() => expect(said).toContain('"reply"'));
+		stdin.end();
+		await expect(run).resolves.toBe(0);
+		const read = Math.floor(4096 / lines[0]!.length);
+		expect(stops()).toEqual([ended.slice(1 - read).map((name) => `qorpera-machine-command-${name}.service`)]);
+	});
 });
