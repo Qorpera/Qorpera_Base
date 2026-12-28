@@ -115,6 +115,7 @@ interface Intent {
 	schema: "qorpera.machine-command-intent/v1";
 	request: CloudMachineCommandRequest;
 	bootId: string;
+	startedAtMonoMs?: number;
 }
 
 interface Completion {
@@ -380,13 +381,14 @@ async function readIntent(ports: MachineGuestPorts, commandId: string): Promise<
 		| undefined;
 	if (!value) return undefined;
 	if (
-		Object.keys(value).sort().join() !== "bootId,request,schema" ||
+		!/^bootId,request,schema(,startedAtMonoMs)?$/.test(Object.keys(value).sort().join()) ||
 		value.schema !== "qorpera.machine-command-intent/v1"
 	)
 		throw new Error("MACHINE_GUEST_INTENT_INVALID");
 	const request = parseCloudMachineCommandRequest(value.request);
 	if (request.commandId !== commandId) throw new Error("MACHINE_GUEST_INTENT_INVALID");
-	return { schema: "qorpera.machine-command-intent/v1", request, bootId: guestUuid(value.bootId) };
+	guestUuid(value.bootId);
+	return { ...(value as unknown as Intent), request };
 }
 
 async function readCompletion(ports: MachineGuestPorts, commandId: string): Promise<Completion | undefined> {
@@ -447,7 +449,12 @@ async function observe(
 				const late = await readCompletion(ports, commandId);
 				if (late) return { state: late.state, exitCode: late.exitCode };
 				if (cancelled && launched) state = "cancelled";
-				else if (!launched && Date.now() - (await lstat(paths.intent)).mtimeMs > LAUNCH_GRACE_MS) state = "lost";
+				else if (
+					!launched &&
+					intent.startedAtMonoMs !== undefined &&
+					(await (ports.nowMs ?? uptimeMs)()) - intent.startedAtMonoMs > LAUNCH_GRACE_MS
+				)
+					state = "lost";
 			}
 		} catch {
 			state = "unconfirmed";
@@ -521,7 +528,12 @@ export async function startMachineCommand(
 	}
 	if (!(await leaseLive(ports))) throw new Error("MACHINE_GUEST_LEASE_UNAVAILABLE");
 	await mkdir(paths.directory, { mode: 0o755 });
-	await retain(paths.intent, { schema: "qorpera.machine-command-intent/v1", request, bootId: guest.bootId });
+	await retain(paths.intent, {
+		schema: "qorpera.machine-command-intent/v1",
+		request,
+		bootId: guest.bootId,
+		startedAtMonoMs: await (ports.nowMs ?? uptimeMs)(),
+	});
 	const log = await open(
 		paths.log,
 		constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
@@ -2192,10 +2204,10 @@ export async function runMachineGuestDaemon(
 	const boot = await (p.bootId ?? currentBoot)().catch(() => undefined);
 	const sl = p.sleep ?? ((ms: number) => new Promise<void>((d) => setTimeout(d, ms)));
 	const send = (f: Record<string, unknown>) => {
-		if (!output.destroyed && !output.writableEnded) output.write(`${JSON.stringify(f)}\n`);
+		if (!output.destroyed && !output.writableEnded)
+			output.write(`${JSON.stringify({ schema: MACHINE_GUEST_DAEMON_SCHEMA, ...f })}\n`);
 	};
 	send({
-		schema: MACHINE_GUEST_DAEMON_SCHEMA,
 		type: "ready",
 		...(boot ? { bootId: boot } : {}),
 		...(hasCmdExec(p) ? { screenDaemon: true } : {}),
@@ -2213,11 +2225,11 @@ export async function runMachineGuestDaemon(
 	let fsw: FSWatcher | undefined;
 	let tm: NodeJS.Timeout | undefined;
 	let rd = false;
+	let again = false;
 	let closed = false;
 
 	const emitEnd = (commandId: string, state: string, exitCode: number | null) =>
 		send({
-			schema: MACHINE_GUEST_DAEMON_SCHEMA,
 			type: "event",
 			event: "command-ended",
 			commandId,
@@ -2241,6 +2253,7 @@ export async function runMachineGuestDaemon(
 	};
 
 	const readEnded = async (): Promise<void> => {
+		again = rd;
 		if (rd || closed) return;
 		rd = true;
 		try {
@@ -2276,6 +2289,7 @@ export async function runMachineGuestDaemon(
 			}
 		} finally {
 			rd = false;
+			if (again) void readEnded();
 		}
 	};
 
@@ -2381,9 +2395,9 @@ export async function runMachineGuestDaemon(
 							dm,
 							typeof j.expectedBootId === "string" ? j.expectedBootId : undefined,
 						);
-						send({ schema: MACHINE_GUEST_DAEMON_SCHEMA, type: "reply", id, result });
+						send({ type: "reply", id, result });
 					} catch (e) {
-						send({ schema: MACHINE_GUEST_DAEMON_SCHEMA, type: "reply", id, error: codingErrorCode(e) });
+						send({ type: "reply", id, error: codingErrorCode(e) });
 					}
 				})();
 				inf.add(w);
