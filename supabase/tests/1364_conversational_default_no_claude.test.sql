@@ -9,7 +9,7 @@ begin
 	v_manifest := jsonb_set(
 		jsonb_set(v_active.manifest, '{modelPolicy,geminiChoice}', '"thread"'),
 		'{modelPolicy,claudeChoice}', '"thread"'
-	);
+	) #- '{modelPolicy,claudeEngine}';
 	insert into public.qorpera_runtime_bundles(bundle_key, version, manifest, sha256)
 	select v_active.bundle_key, max(version) + 1, v_manifest,
 		encode(extensions.digest(convert_to(v_manifest::text, 'utf8'), 'sha256'), 'hex')

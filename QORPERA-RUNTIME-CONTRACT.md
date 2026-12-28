@@ -2603,8 +2603,8 @@ sign-in of the same account (26 December, what follows, item 8).
    slots, at most four, are kept for conversations. Work that waits for a new
    sign-in holds none, and may go past the cap for a while when it comes back.
 7. **Off by default.** It is open only while the active release's model policy
-   declares `claudeEngine: "conversation"`. No release does. The engine is the
-   next amendment's. A conversation that ran on Claude stays refused
+   declares `claudeEngine: "conversation"`. Release v312 is the first that does,
+   for the members on the sign-in list. The engine is the next amendment's. A conversation that ran on Claude stays refused
    when a later release takes the declaration away, until its member picks
    another model. Runs already at work finish.
 
@@ -4682,7 +4682,12 @@ which makes nodes symmetric for every member. Design:
    rule does not apply to it, and any orchestrator may claim it. An identity
    counts as in the vault only while every active login of it is a vault
    login. The machine that runs it mounts no identity volume and holds no
-   login key.
+   login key. A linked Claude login (`claude-login/<id>`) is a vault login: in
+   no state does it send the member's other runs to a node. Alone it puts the
+   identity in the vault while the login's status is active, also when the
+   member is off the sign-in list or no release declares `claudeEngine`; that a
+   run may use the login is checked apart. One that needs a new sign-in or is
+   signed out is not enough alone. Migration `20261001000000`.
 6. **Who a login serves.** A member's login powers only work that member
    started or owns. The vault enforces this when handing out a login once the
    "who pays" work has landed (follow-up work paid by the member who started

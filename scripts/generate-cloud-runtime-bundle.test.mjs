@@ -75,6 +75,7 @@ test("pins every packaged entrypoint and detects code, generated-output and arti
 			threadEfforts: ["xhigh"],
 			geminiChoice: "thread",
 			claudeOpus: "claude-opus-5-6",
+			claudeEngine: "conversation",
 		});
 		assert.deepEqual(Object.keys(CLOUD_RUNTIME_CLAUDE_MODELS).filter((model) => model.startsWith("claude-opus-")), [initial.manifest.modelPolicy.claudeOpus]);
 		for (const path of Object.values(CLOUD_RUNTIME_ENTRY_POINTS)) assert.match(initial.manifest.implementation[path], /^[0-9a-f]{64}$/);

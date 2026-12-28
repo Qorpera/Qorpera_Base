@@ -1,5 +1,11 @@
 -- @fixture 856_folder_company_creation.test.sql until "-- 4. No usable login"
 
+create function pg_temp.sp3_asking_run(p_company uuid) returns uuid language sql stable security definer as $$
+	select id from public.qorpera_execution_runs where profile_id = p_company order by created_at, id limit 1
+$$;
+select pg_temp.as_service() \g /dev/null
+select set_config('qorpera.folder_wake_admission', '', true) \g /dev/null
+select public.qorpera_folder_materialize_company((current_setting('qorpera_test.claim')::jsonb ->> 'profileId')::uuid, 16) \g /dev/null
 create function pg_temp.sp3_assert(p_condition boolean, p_message text)
 returns void language plpgsql as $$
 begin
@@ -73,7 +79,7 @@ begin
 			jsonb_build_array(
 				jsonb_build_object('taskKey', 'a', 'title', 'A', 'prompt', 'Do A', 'surfaceSlug', 'backend-api', 'dependsOn', jsonb_build_array('b')),
 				jsonb_build_object('taskKey', 'b', 'title', 'B', 'prompt', 'Do B', 'surfaceSlug', 'customer-web', 'dependsOn', jsonb_build_array('a'))
-			)
+			), p_run_id => pg_temp.sp3_asking_run(v_company)
 		);
 	exception when others then
 		v_errcode := sqlstate;
@@ -112,7 +118,7 @@ begin
 				'dependsOn', jsonb_build_array('api'),
 				'reviewPolicy', 'none'
 			)
-		)
+		), p_run_id => pg_temp.sp3_asking_run(v_company)
 	);
 	v_mission_id := (v_mission ->> 'id')::uuid;
 	perform pg_temp.sp3_assert(
@@ -168,7 +174,7 @@ begin
 		'agent receipts omit large shared notes and mission lists do not inline entire DAGs');
 
 	v_cross := public.qorpera_native_spawn_cross_surface_session(
-		v_company, v_api_surface, 'customer-web', 'Sync brand theme', 'Brand sync', v_mission_id, null, array['src/theme.css'], 'none'
+		v_company, v_api_surface, 'customer-web', 'Sync brand theme', 'Brand sync', v_mission_id, null, array['src/theme.css'], 'none', p_run_id => pg_temp.sp3_asking_run(v_company)
 	);
 	perform pg_temp.sp3_assert(
 		(v_cross ->> 'sessionId') is not null
@@ -509,7 +515,7 @@ begin
 		null,
 		jsonb_build_array(
 			jsonb_build_object('taskKey', 't1', 'title', 'Task 1', 'prompt', 'Work', 'surfaceSlug', 'backend-api')
-		)
+		), p_run_id => pg_temp.sp3_asking_run(v_company)
 	);
 	reset role;
 

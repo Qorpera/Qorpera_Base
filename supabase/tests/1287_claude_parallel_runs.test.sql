@@ -1,5 +1,15 @@
 -- @fixture 1268_claude_code_worker_dispatch.test.sql until "-- The checks start here"
 
+with made as (
+	insert into public.qorpera_runtime_bundles(bundle_key, version, manifest, sha256)
+	select next.bundle_key, next.version, next.manifest, encode(extensions.digest(convert_to(next.manifest::text, 'utf8'), 'sha256'), 'hex')
+	from (select bundle.bundle_key, (select max(version) + 1 from public.qorpera_runtime_bundles) as version,
+			bundle.manifest #- '{modelPolicy,claudeEngine}' || '{"fixture1287":true}' as manifest
+		from public.qorpera_active_runtime_bundle as active join public.qorpera_runtime_bundles as bundle on bundle.id = active.runtime_bundle_id
+		where active.singleton) as next
+	returning id, sha256)
+update public.qorpera_active_runtime_bundle set runtime_bundle_id = made.id, runtime_bundle_sha256 = made.sha256 from made where singleton;
+
 insert into public.qorpera_claude_sign_in_members(user_id) values (pg_temp.c4_owner_id());
 select pg_temp.c4_login('12870000-0000-4000-8000-0000000000c1', pg_temp.c4_owner_id(), 'canary-1287-v1') \g /dev/null
 
