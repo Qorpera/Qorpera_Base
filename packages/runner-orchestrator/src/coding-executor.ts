@@ -1039,7 +1039,9 @@ export class CloudCodingExecutor {
 				): Promise<boolean> => {
 					active.throwIfAborted();
 					const words =
-						outcome !== "failed" && this.#host.shellRefused?.(claimed) ? `${SHELL_REFUSED}\n\n${summary}` : summary;
+						outcome !== "failed" && this.#host.shellRefused?.(claimed)
+							? `${SHELL_REFUSED}\n\n${summary}`
+							: summary;
 					const report = {
 						...args,
 						p_outcome: outcome,
