@@ -1,5 +1,5 @@
 import { readFileSync, readlinkSync, realpathSync, writeFileSync, writeSync } from "node:fs";
-import { connect } from "node:net";
+import { connect, type Socket } from "node:net";
 import { constants } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -22,9 +22,12 @@ const MCP_SOCKET = "/run/qorpera-home/mcp.sock";
 export const CLAUDE_HOME_REVIEW_HOOK = "/opt/qorpera/review-hook";
 export const CLAUDE_HOME_MCP_CLIENT = "/opt/qorpera/mcp-client";
 
-const EXIT_UNKNOWN =
-	"HOME_LOST: the connection to this agent's machine ended before the command's exit code came. Part of it may have happened.\n";
-const HOOK_UNANSWERED = "REVIEW_UNAVAILABLE: The safety review gave no answer, so the tool call did not happen.\n";
+const SHELL_LOST =
+	"HOME_LOST: the connection to this agent's machine ended before the command's exit code came. Part of it may have happened.";
+const ANSWER_TOO_LONG =
+	"HOME_OUTPUT_LIMIT: one piece of the command's output was too long to pass on, so its exit code is not known. Part of it may have happened.";
+const HOOK_UNANSWERED = "REVIEW_UNAVAILABLE: The safety review gave no answer, so the tool call did not happen.";
+const ANSWER_LINE_CHARS = 16 * 1024 * 1024;
 const REQUEST_BYTES = 4 * 1024 * 1024 - 64 * 1024;
 const FORWARDED = [
 	"CLAUDECODE",
@@ -176,6 +179,56 @@ export function cloudClaudeHomeAsk(
 	return { kind: "command", ...call };
 }
 
+export function cloudClaudeReadShellAnswer(
+	socket: Socket,
+	hook: boolean,
+	say: (fd: number, bytes: Buffer) => void,
+	exit: (code: number) => void,
+): void {
+	let rest: string[] = [];
+	let held = 0;
+	let ended = false;
+	const end = (code: number, words?: string): void => {
+		if (ended) return;
+		ended = true;
+		if (words !== undefined) say(2, Buffer.from(`${words}\n`));
+		socket.destroy();
+		exit(code);
+	};
+	const fail = (words: string): void => end(hook ? 2 : 255, words);
+	const read = (line: string): void => {
+		let message: { o?: string; e?: string; x?: number };
+		try {
+			message = JSON.parse(line) as typeof message;
+		} catch {
+			return;
+		}
+		if (typeof message.o === "string") say(1, Buffer.from(message.o, "base64"));
+		else if (typeof message.e === "string") say(2, Buffer.from(message.e, "base64"));
+		else if (typeof message.x === "number") end(hook && message.x !== 0 ? 2 : message.x);
+	};
+	socket.on("error", () => fail("HOME_UNAVAILABLE: this agent's machine could not be reached."));
+	socket.on("close", () => fail(hook ? HOOK_UNANSWERED : SHELL_LOST));
+	socket.setEncoding("utf8");
+	socket.on("data", (chunk: string) => {
+		const pieces = chunk.split("\n");
+		for (const [index, piece] of pieces.entries()) {
+			if (ended) return;
+			held += piece.length;
+			if (held > ANSWER_LINE_CHARS) {
+				fail(hook ? HOOK_UNANSWERED : ANSWER_TOO_LONG);
+				return;
+			}
+			rest.push(piece);
+			if (index === pieces.length - 1) return;
+			const line = rest.join("");
+			rest = [];
+			held = 0;
+			read(line);
+		}
+	});
+}
+
 function main(): void {
 	const given = process.argv.slice(2);
 	const mark = given.lastIndexOf(CLAUDE_HOME_ENVIRONMENT_MARK);
@@ -222,18 +275,7 @@ function main(): void {
 	for (const signal of ["SIGTERM", "SIGINT", "SIGHUP", "SIGPIPE"] as const)
 		process.on(signal, () => process.exit(128 + constants.signals[signal]));
 	const socket = connect(SOCKET);
-	const maxLineChars = 16 * 1024 * 1024;
-	let parts: string[] = [];
-	let partLen = 0;
-	const failure = hook ? 2 : 255;
-	const unanswered = (): never => {
-		write(2, Buffer.from(hook ? HOOK_UNANSWERED : EXIT_UNKNOWN));
-		process.exit(failure);
-	};
-	socket.on("error", () => {
-		write(2, Buffer.from("HOME_UNAVAILABLE: this agent's machine could not be reached.\n"));
-		process.exit(failure);
-	});
+	cloudClaudeReadShellAnswer(socket, hook, write, (code) => process.exit(code));
 	socket.on("connect", () =>
 		socket.write(
 			cloudClaudeShellRequestLine({
@@ -245,40 +287,6 @@ function main(): void {
 			}),
 		),
 	);
-	socket.setEncoding("utf8");
-	socket.on("data", (chunk: string) => {
-		let start = 0;
-		let end = chunk.indexOf("\n", start);
-		while (end >= 0) {
-			const tail = chunk.slice(start, end);
-			if (partLen + tail.length > maxLineChars) unanswered();
-			const line = parts.length === 0 ? tail : `${parts.join("")}${tail}`;
-			parts = [];
-			partLen = 0;
-			start = end + 1;
-			end = chunk.indexOf("\n", start);
-			let message: { o?: string; e?: string; x?: number };
-			try {
-				message = JSON.parse(line) as typeof message;
-			} catch {
-				continue;
-			}
-			if (typeof message.o === "string") write(1, Buffer.from(message.o, "base64"));
-			else if (typeof message.e === "string") write(2, Buffer.from(message.e, "base64"));
-			else if (typeof message.x === "number") {
-				if (hook) process.exit(message.x === 0 ? 0 : 2);
-				if (Number.isInteger(message.x) && message.x >= 0 && message.x < 256) process.exit(message.x);
-				unanswered();
-			}
-		}
-		if (start < chunk.length) {
-			const tail = start === 0 ? chunk : chunk.slice(start);
-			partLen += tail.length;
-			if (partLen > maxLineChars) unanswered();
-			parts.push(tail);
-		}
-	});
-	socket.on("close", unanswered);
 }
 
 if (process.argv[1] && realpathSync(resolve(process.argv[1])) === realpathSync(fileURLToPath(import.meta.url))) main();

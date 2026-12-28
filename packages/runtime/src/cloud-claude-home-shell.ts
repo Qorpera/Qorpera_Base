@@ -23,10 +23,12 @@ import { chmod, rm } from "node:fs/promises";
 import { createServer, type Server, type Socket } from "node:net";
 import { isAbsolute, join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import {
 	type CloudClaudeBashCall,
 	cloudClaudeBashArguments,
 	cloudClaudeBashCall,
+	cloudClaudeReadBashCall,
 } from "./cloud-claude-home-command.ts";
 import {
 	CLAUDE_REVIEW_FAILED,
@@ -141,6 +143,8 @@ export function parseCloudClaudeShellRequest(line: string):
 	const options = wordsOf(record.options);
 	const args = wordsOf(record.args);
 	if (!options || !args) return undefined;
+	const call = cloudClaudeBashCall(record.cmd, options, args);
+	if (!isDeepStrictEqual(cloudClaudeReadBashCall(cloudClaudeBashArguments(call)), call)) return undefined;
 	if (record.hook !== undefined && typeof record.hook !== "string") return undefined;
 	if (record.real !== undefined && (typeof record.real !== "string" || !isAbsolute(record.real))) return undefined;
 	const env: Record<string, string> = {};
@@ -157,7 +161,7 @@ export function parseCloudClaudeShellRequest(line: string):
 		else dropped.push(name.slice(0, 64));
 	}
 	return {
-		...cloudClaudeBashCall(record.cmd, options, args),
+		...call,
 		cwd: record.cwd,
 		env,
 		dropped,

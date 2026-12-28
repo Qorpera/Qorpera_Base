@@ -1,5 +1,7 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { chmodSync, closeSync, mkdtempSync, openSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { connect, createServer } from "node:net";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { claudeBoxHomeProgram } from "@qorpera/runtime/cloud-claude-box";
 import {
@@ -13,6 +15,7 @@ import {
 import {
 	cloudClaudeHomeArgument,
 	cloudClaudeHomeAsk,
+	cloudClaudeReadShellAnswer,
 	cloudClaudeRipgrepCommand,
 } from "@qorpera/runtime/cloud-claude-home-shell-client";
 import { describe, expect, it } from "vitest";
@@ -143,6 +146,52 @@ it("runs on the machine what bash itself would run from the same arguments", () 
 	for (const none of [["-c"], ["file.sh"], ["--nonsense", "-c", "ls"], []])
 		expect(cloudClaudeReadBashCall(none)).toBeUndefined();
 	expect(cloudClaudeBashArguments({ cmd: "-x" })).toEqual(["-c", "--", "-x"]);
+});
+
+it("ends as the machine's answer says, and in words when no exit code came", async () => {
+	const line = (record: Record<string, unknown>) => `${JSON.stringify(record)}\n`;
+	const o = Buffer.from("out").toString("base64");
+	const answered = async (sent: readonly string[], hook = false) => {
+		const folder = mkdtempSync(join(tmpdir(), "claude-answer-"));
+		const path = join(folder, "s.sock");
+		const server = createServer((socket) => {
+			socket.on("error", () => undefined);
+			for (const piece of sent) socket.write(piece);
+			socket.end();
+		});
+		await new Promise<void>((resolve) => server.listen(path, resolve));
+		try {
+			const said = ["", "", ""];
+			const code = await new Promise<number>((resolve) =>
+				cloudClaudeReadShellAnswer(
+					connect(path),
+					hook,
+					(fd, bytes) => {
+						said[fd] += bytes.toString();
+					},
+					resolve,
+				),
+			);
+			return { code, out: said[1], err: said[2] };
+		} finally {
+			server.close();
+			rmSync(folder, { recursive: true, force: true });
+		}
+	};
+	const whole = line({ o }) + line({ e: o }) + line({ x: 7 });
+	expect(await answered([whole.slice(0, 5), whole.slice(5)])).toEqual({ code: 7, out: "out", err: "out" });
+	expect(await answered([line({ o })])).toMatchObject({
+		code: 255,
+		out: "out",
+		err: expect.stringMatching(/^HOME_LOST: /),
+	});
+	expect(await answered(["x".repeat(16 * 1024 * 1024 + 1)])).toMatchObject({
+		code: 255,
+		err: expect.stringMatching(/^HOME_OUTPUT_LIMIT: /),
+	});
+	expect(await answered([line({ x: 0 })], true)).toEqual({ code: 0, out: "", err: "" });
+	expect(await answered([line({ x: 126 })], true)).toMatchObject({ code: 2 });
+	expect(await answered([], true)).toMatchObject({ code: 2, err: expect.stringMatching(/^REVIEW_UNAVAILABLE: /) });
 });
 
 it("answers for Claude Code's own snapshot script alone, whole and unchanged", () => {

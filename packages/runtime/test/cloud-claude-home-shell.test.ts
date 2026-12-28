@@ -509,7 +509,13 @@ it("starts a command handed over as bash's argument with every argument, and onl
 	expect(summaries).toEqual(["pkill -f server", "touch /company/repo/x; pgrep -f no-such-7799; echo code=$?"]);
 	const start = home.sent.find((message) => message.method === "process/start") as { params: { argv: string[] } };
 	expect(start.params.argv).toEqual(["/bin/bash", ...HANDED_OVER]);
-	for (const bad of [{ args: "x" }, { args: [1] }, { options: ["a\0b"] }])
+	for (const bad of [
+		{ args: "x" },
+		{ args: [1] },
+		{ options: ["a\0b"] },
+		{ options: ["--"] },
+		{ options: ["-c", "x"] },
+	])
 		expect((await command(shell.socketPath, { cmd: "true", cwd: "/company", env: {}, ...bad })).code).toBe(126);
 	await shell.close();
 });
