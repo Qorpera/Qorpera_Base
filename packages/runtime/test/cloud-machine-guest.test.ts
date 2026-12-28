@@ -1665,6 +1665,24 @@ describe("managed app supervision, rolling NDJSON logs, and crash summaries", ()
 		expect(m.system.mock.calls.filter(([executable]) => executable === "/usr/bin/systemd-run")).toEqual([]);
 	});
 
+	it("answers with the completion when the unit is stopped while systemd is asked about it", async () => {
+		const m = await machine();
+		await prepareMachineGuest(m.machineId, 1, m.ports);
+		await refreshMachineLease(900_000, m.ports);
+		const commandId = await m.request("echo hi");
+		await startMachineCommand(commandId, m.ports);
+		const ask = m.system.getMockImplementation()!;
+		m.system.mockImplementationOnce(async (executable, args) => {
+			await writeFile(
+				join(m.root, "var", "commands", commandId, "completion.json"),
+				JSON.stringify({ schema: "qorpera.machine-command-completion/v1", state: "failed", exitCode: 7 }),
+			);
+			m.units.delete(`qorpera-machine-command-${commandId}.service`);
+			return ask(executable, args);
+		});
+		expect(await readMachineCommand(commandId, {}, m.ports)).toMatchObject({ state: "failed", exitCode: 7 });
+	});
+
 	it("does not head-of-line block ping behind start waitMs and emits command-ended from relays-ended.log", async () => {
 		const m = await machine();
 		await prepareMachineGuest(m.machineId, 1, m.ports);

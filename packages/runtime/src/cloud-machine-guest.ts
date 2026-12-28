@@ -442,14 +442,12 @@ async function observe(
 					if (state === "cancelled") exitCode = null;
 					else if (state === "failed" && (exitCode === null || exitCode < 1 || exitCode > 255)) exitCode = 1;
 				}
-			} else if (fields.LoadState === "not-found" && cancelled && launched) {
-				state = "cancelled";
-			} else if (
-				fields.LoadState === "not-found" &&
-				!launched &&
-				Date.now() - (await lstat(paths.intent)).mtimeMs > LAUNCH_GRACE_MS
-			) {
-				state = "lost";
+			} else if (fields.LoadState === "not-found") {
+				// WHY: The daemon stops a unit once its completion is on disk, which may be after the read above.
+				const late = await readCompletion(ports, commandId);
+				if (late) return { state: late.state, exitCode: late.exitCode };
+				if (cancelled && launched) state = "cancelled";
+				else if (!launched && Date.now() - (await lstat(paths.intent)).mtimeMs > LAUNCH_GRACE_MS) state = "lost";
 			}
 		} catch {
 			state = "unconfirmed";

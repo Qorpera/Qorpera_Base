@@ -4164,7 +4164,7 @@ export class LxdCompanyMachineHost {
 			let value: Record<string, unknown> | undefined;
 			if (this.#daemon.supported) {
 				try {
-					const daemonResult = await this.#daemon.request(
+					let daemonResult = await this.#daemon.request(
 						machine.project,
 						name,
 						{
@@ -4176,6 +4176,14 @@ export class LxdCompanyMachineHost {
 						},
 						signal,
 					);
+					// WHY: Images up to 12 Dec 2026 say unconfirmed when the command ends while its start looks at the unit.
+					if (isRecord(daemonResult) && daemonResult.state === "unconfirmed")
+						daemonResult = await this.#daemon.request(
+							machine.project,
+							name,
+							{ op: "read", args: [commandId] },
+							signal,
+						);
 					if (isRecord(daemonResult)) value = daemonResult;
 				} catch (error) {
 					if (signal.aborted) throw error;
