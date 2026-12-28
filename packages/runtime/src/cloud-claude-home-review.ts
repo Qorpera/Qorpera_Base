@@ -41,8 +41,11 @@ export const CLAUDE_REVIEW_FAILED =
 	"REVIEW_UNAVAILABLE: The safety review of this action could not run, so it did not happen. You may try the identical action once more; if it fails again, say so in your report.";
 
 export const CLAUDE_HANDED_OVER = `__CLAUDE_CC_COMMAND_TEXT="$1" \\builtin exec "$0" -c '\\eval "\\builtin unset -v __CLAUDE_CC_COMMAND_TEXT; \${__CLAUDE_CC_COMMAND_TEXT?}"'`;
-const SNAPSHOT = /^source \/slot\/config\/shell-snapshots\/snapshot-bash-[a-z0-9]{1,64}\.sh /;
-const CWD_FILE = / < \/dev\/null && pwd -P >\| \/tmp\/claude-[0-9a-f]{1,16}-cwd$/;
+// WHY: Claude Code 2.1.358 starts with the BASH_VERSINFO check when an old bash would read the command differently, and
+// ends without `< /dev/null` when the command has a `<` anywhere, even in quotes.
+const SNAPSHOT =
+	/^(\{ case "\$\{BASH_VERSINFO-\}" in '2'\|'3'(?:\|'4')?\) \\builtin printf '%s\\n' '__CLAUDE_CODE_DID_NOT_RUN_BASH_TOO_OLD='"\$\{BASH_VERSION-\}" >&2; \\builtin exit 126; \\exit 126;; esac; \} && )?source \/slot\/config\/shell-snapshots\/snapshot-bash-[a-z0-9]{1,64}\.sh /;
+const CWD_FILE = /( < \/dev\/null)? && pwd -P >\| \/tmp\/claude-[0-9a-f]{1,16}-cwd$/;
 const BARE = /^[A-Za-z0-9_/.,:@%+=-]$/;
 const RIPGREP_ARGUMENT = /^'((?:[^']|'\\'')*)'(?: |$)/;
 const CALL_ID = /^[A-Za-z0-9_:.-]{1,160}$/;
@@ -87,9 +90,7 @@ export function cloudClaudeShellWord(text: string): string | undefined {
 }
 
 export function cloudClaudeInvocationCommand(invocation: string): { command: string; shape: string } {
-	const shape = invocation
-		.replace(SNAPSHOT, "source <snapshot> ")
-		.replace(CWD_FILE, " < /dev/null && pwd -P >| <cwd>");
+	const shape = invocation.replace(SNAPSHOT, "$1source <snapshot> ").replace(CWD_FILE, "$1 && pwd -P >| <cwd>");
 	const tail = CWD_FILE.exec(invocation);
 	if (!tail) return { command: invocation, shape };
 	const body = invocation.slice(0, tail.index);

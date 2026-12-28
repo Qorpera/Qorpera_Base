@@ -144,6 +144,62 @@ it("shows the reviewer the command Claude Code hands over as bash's own argument
 	}
 });
 
+const REAL_CALLS = JSON.parse(
+	readFileSync(join(import.meta.dirname, "fixtures/claude-code-2.1.358-shell-calls.json"), "utf8"),
+) as { name: string; command: string; calls: string[][] }[];
+const realCall = (name: string, run = 0) => {
+	const argv = REAL_CALLS.find((call) => call.name === name)?.calls[run] as string[];
+	const asked = cloudClaudeHomeAsk("/bin/bash", argv.slice(1));
+	if (asked.kind !== "command") throw new Error("not a command");
+	return asked;
+};
+
+it.each(REAL_CALLS)("shows the reviewer Claude Code's $name command alone, approved once for good", (real) => {
+	const [first, again] = [0, 1].map((run) => {
+		const call = realCall(real.name, run);
+		expect(cloudClaudeCallCommand(call).command).toBe(real.command);
+		return cloudClaudeShellAction(MACHINE, { ...call, cwd: "/company" }, `c${run}`);
+	});
+	expect(first?.summary).toBe(real.command);
+	expect(again?.argumentSha256).toBe(first?.argumentSha256);
+});
+
+it("keeps what Claude Code puts before and after a command in the shape an approval holds for", () => {
+	const shape = (cmd: string) => cloudClaudeInvocationCommand(cmd).shape;
+	const { cmd } = realCall("backtick");
+	const start = cmd.slice(0, cmd.indexOf("source /slot/"));
+	expect(start).toMatch(/^\{ case .* esac; \} && $/);
+	expect(shape(cmd).startsWith(`${start}source <snapshot> `)).toBe(true);
+	expect(shape(cmd).endsWith(" < /dev/null && pwd -P >| <cwd>")).toBe(true);
+	const continued = realCall("continued").cmd;
+	expect(shape(continued).startsWith(start.replace("'2'|'3'", "'2'|'3'|'4'"))).toBe(true);
+	expect(shape(continued).endsWith("' && pwd -P >| <cwd>")).toBe(true);
+	const shapes = [cmd, cmd.slice(start.length), cmd.replace(" < /dev/null && pwd", " && pwd")].map(shape);
+	expect(new Set(shapes).size).toBe(3);
+});
+
+it("shows the reviewer the whole of a script that is not exactly Claude Code's", () => {
+	const { cmd } = realCall("backtick");
+	const source = cmd.indexOf("source /slot/");
+	const [start, rest] = [cmd.slice(0, source), cmd.slice(source)];
+	const end = " < /dev/null && pwd -P";
+	for (const other of [
+		start.replace("'2'|'3'", "*") + rest,
+		start.replace("'2'|'3'", "'2'|'3'|'5'") + rest,
+		start.replace("\\builtin exit 126", "rm -rf /company; \\builtin exit 126") + rest,
+		start.replace(" >&2;", " >/company/x;") + rest,
+		start.replace("} && ", "} ; ") + rest,
+		`${start}${start}${rest}`,
+		`${start}rm -rf /company && ${rest}`,
+		` ${cmd}`,
+		cmd.replace(end, ` < /company/x${end.slice(12)}`),
+		cmd.replace(end, `; rm -rf /company${end.slice(12)}`),
+	]) {
+		expect(other).not.toBe(cmd);
+		expect(cloudClaudeInvocationCommand(other).command).toBe(other);
+	}
+});
+
 it("reads a file tool's call from its hook, and reviews the whole change it makes", () => {
 	expect(CLAUDE_HOME_REVIEW_HOOK).toBe(CLAUDE_REVIEW_HOOK_PATH);
 	expect(CLAUDE_HOME_MCP_CLIENT).toBe(CLAUDE_BOX_PATHS.mcpClient);

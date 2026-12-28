@@ -538,6 +538,31 @@ it("makes a picture whose words name pgrep, which Claude Code hands over as bash
 	await shell.close();
 });
 
+it("knows a picture command in every form Claude Code gives it, and runs none on the machine", async () => {
+	const calls = JSON.parse(
+		readFileSync(join(import.meta.dirname, "fixtures/claude-code-2.1.358-shell-calls.json"), "utf8"),
+	) as { name: string; calls: string[][] }[];
+	const cmd = (name: string) => calls.find((call) => call.name === name)?.calls[0]?.at(-1) as string;
+	const home = pictureHome();
+	const asked: string[] = [];
+	const { shell } = await shellWith(home.channel, {
+		pictures: {
+			make: async (input) => {
+				asked.push(input.prompt);
+				return { png: PNG };
+			},
+		},
+	});
+	const refused = await command(shell.socketPath, { cmd: cmd("picture-refused"), cwd: "/company", env: {} });
+	expect(refused).toEqual({ out: "", err: `${CLAUDE_PICTURE_USAGE}\n`, code: 2 });
+	expect(home.opened).toEqual([]);
+	const made = await command(shell.socketPath, { cmd: cmd("picture-less-than"), cwd: "/company", env: {} });
+	expect(made.code).toBe(0);
+	expect(asked).toEqual(['a sign that says "x < y"']);
+	expect(shell.counts).toMatchObject({ picturesSaved: 1, commands: 0 });
+	await shell.close();
+});
+
 type Said = readonly [method: "output" | "exited" | "closed", params: Record<string, unknown>];
 const said = (text: string, seq: number, stream = "stdout"): Said => [
 	"output",
