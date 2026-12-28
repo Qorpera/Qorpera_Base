@@ -1466,10 +1466,12 @@ class CodexBoundaryRpc {
 			return false;
 		const review = this.#reviews.get(threadId);
 		if (message.id !== undefined) {
+			const value = params!.arguments;
+			const allows = (value as { decision?: unknown } | null | undefined)?.decision === "allow";
 			if (
 				message.method !== "item/tool/call" ||
 				!review ||
-				review.verdict ||
+				(review.verdict && allows) ||
 				params!.namespace !== "qorpera" ||
 				params!.tool !== CLOUD_ACTION_REVIEW_TOOL ||
 				review.turnId === undefined ||
@@ -1481,11 +1483,15 @@ class CodexBoundaryRpc {
 				});
 				return true;
 			}
-			review.verdict = { callId: identifier(params!.callId), value: params!.arguments };
+			review.verdict = { callId: identifier(params!.callId), value };
 			this.#write({
 				id: message.id,
 				result: { contentItems: [{ type: "inputText", text: REVIEW_RECORDED_OUTPUT }], success: true },
 			});
+			if (!allows) {
+				review.resolve(value);
+				void this.request("turn/interrupt", { threadId, turnId: review.turnId }).catch(() => undefined);
+			}
 			return true;
 		}
 		if (message.method === "thread/tokenUsage/updated") {
@@ -1510,6 +1516,10 @@ class CodexBoundaryRpc {
 			else review.turnId = turnId;
 		} else if (message.method === "error" && review && params?.willRetry === false) {
 			if (providerBusy(params.error)) review.busy = true;
+		} else if (message.method === "error" && review?.verdict && params?.willRetry === true) {
+			review.reject(
+				new CloudRuntimeDiagnosticError("provider_failed", "Native review was not answered in one request"),
+			);
 		} else if (message.method === "turn/completed" && review) {
 			const error =
 				params?.turn && typeof params.turn === "object"

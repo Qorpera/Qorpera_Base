@@ -3221,6 +3221,7 @@ describe("side-thread turn/start cancellation", () => {
 			recorded: async () =>
 				JSON.parse(await readFile(started.evidence, "utf8")) as {
 					turns: Array<{ threadId: string; turnId: string }>;
+					interrupts: Array<{ threadId: string; turnId: string }>;
 					replies: Record<string, unknown>;
 					secondFence?: { requestId: string; outputs: Array<{ callId: string; output: string }> };
 				},
@@ -3275,6 +3276,31 @@ describe("side-thread turn/start cancellation", () => {
 			expect.stringMatching(/: Native review ended without a verdict$/),
 			"allow",
 		]);
+	});
+
+	it("settles a deny as it arrives, whatever becomes of its turn, and stops that turn", async () => {
+		const answers: string[] = [];
+		const { result, recorded } = reviewsInOneCall(async (review) => {
+			for (const prompt of ["UNFINISHED DENY_ME one", "NO_END DENY_ME two", "THEN_ALLOW DENY_ME three"])
+				answers.push(await review(prompt, AbortSignal.timeout(5_000)));
+			answers.push(await review("Four"));
+		});
+		await result;
+		expect(answers).toEqual(["deny", "deny", "deny", "allow"]);
+		const { interrupts, replies } = await recorded();
+		expect(interrupts).toEqual(
+			[1, 2, 3].map((number) => ({ threadId: `thread_review_${number}`, turnId: `turn_review_${number}` })),
+		);
+		expect(replies).toMatchObject({ verdict_after_3: -32601 });
+	});
+
+	it("refuses an allow whose answer Codex says broke off", async () => {
+		const answers: string[] = [];
+		const { result } = reviewsInOneCall(async (review) => {
+			for (const prompt of ["BROKEN_OFF one", "Two"]) answers.push(await review(prompt));
+		});
+		await result;
+		expect(answers).toEqual(["provider_failed: Native review was not answered in one request", "allow"]);
 	});
 
 	it("takes a verdict only from the review's own turn", async () => {

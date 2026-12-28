@@ -238,7 +238,7 @@ const reviewVerdict = (id, threadId, turnId, decision) => write({ id, method: "i
 	arguments: { decision, ruleIds: [], builtIn: decision === "deny" ? "not_requested" : "none", reason: decision === "deny" ? "Denied." : "Fine.", proposedRule: "" },
 } });
 let reviewClosingFence;
-const reviewEvidence = { reviewerThread: null, reviewerTurn: null, prewarm: null, verdictReply: null, closingFence: null, interrupt: null, turns: [], replies: {} };
+const reviewEvidence = { reviewerThread: null, reviewerTurn: null, prewarm: null, verdictReply: null, closingFence: null, interrupt: null, interrupts: [], turns: [], replies: {} };
 const usage = (total = {}, last = {}) => ({
 	total: { inputTokens: 23, outputTokens: 7, cachedInputTokens: 3, cacheWriteInputTokens: 5, reasoningOutputTokens: 2, totalTokens: 30, ...total },
 	last: { inputTokens: 2, outputTokens: 1, cachedInputTokens: 0, cacheWriteInputTokens: 0, reasoningOutputTokens: 0, totalTokens: 3, ...last },
@@ -1111,6 +1111,7 @@ async function handle(message) {
 		(message.params.threadId === reviewThreadId || reviewThreadIds.includes(message.params.threadId))
 	) {
 		reviewEvidence.interrupt = message.params;
+		reviewEvidence.interrupts.push(message.params);
 		if (mode === "review-turn-start-stalled") writeFileSync(`${evidencePath}.review-interrupt`, JSON.stringify(message.params));
 		write({ id: message.id, result: {} });
 		if (existsSync(`${evidencePath}.review-waiting`)) reviewVerdict("verdict_late", message.params.threadId, message.params.turnId, "allow");
@@ -1125,6 +1126,12 @@ async function handle(message) {
 			const error = { message: "Rate limit", codexErrorInfo: "rateLimitExceeded" };
 			write({ method: "turn/completed", params: { threadId: at.threadId, turn: { id: at.turnId, status: "failed", error } } });
 			return;
+		}
+		if (prompt.includes("NO_END")) return;
+		if (prompt.includes("THEN_ALLOW")) reviewVerdict(`verdict_after_${number}`, at.threadId, at.turnId, "allow");
+		if (prompt.includes("BROKEN_OFF")) {
+			write({ method: "error", params: { ...at, willRetry: true, error: { message: "Reconnecting... 1/5", codexErrorInfo: null } } });
+			await new Promise((resolve) => setTimeout(resolve, 50));
 		}
 		const verdictOutput = { kind: "function_call_output", callId: message.id, output: message.result.contentItems[0].text };
 		await fence(prompt.includes("TWO_ANSWERS") ? [garbledOutput, verdictOutput] : [verdictOutput], at);

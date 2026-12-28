@@ -60,11 +60,23 @@ function reply(
 	response.end();
 }
 
+const BROKEN_OFF = {
+	"filtered-deny": { decision: "deny", whole: false, ending: "filtered" },
+	"failed-deny": { decision: "deny", whole: false, ending: "server_error" },
+	"dropped-deny": { decision: "deny", whole: false, ending: "dropped" },
+	"deny-then-overloaded": { decision: "deny", whole: true, ending: "server_is_overloaded" },
+	"deny-then-dropped": { decision: "deny", whole: true, ending: "dropped" },
+	"allow-then-overloaded": { decision: "allow", whole: true, ending: "server_is_overloaded" },
+	"allow-then-filtered": { decision: "allow", whole: true, ending: "filtered" },
+	"allow-then-failed": { decision: "allow", whole: true, ending: "server_error" },
+	"allow-then-dropped": { decision: "allow", whole: true, ending: "dropped" },
+} as const;
+
 function breakOff(
 	response: ServerResponse,
 	model: string,
 	item: Record<string, unknown>,
-	ending: "filtered-deny" | "failed-deny" | "dropped-deny",
+	{ whole, ending }: (typeof BROKEN_OFF)[keyof typeof BROKEN_OFF],
 ): void {
 	const base = begin(response, model);
 	const at = { item_id: item.id, output_index: 0 };
@@ -75,14 +87,15 @@ function breakOff(
 	});
 	event(response, { type: "response.function_call_arguments.delta", ...at, delta: item.arguments });
 	event(response, { type: "response.function_call_arguments.done", ...at, arguments: item.arguments });
-	if (ending === "dropped-deny") {
+	if (whole) event(response, { type: "response.output_item.done", output_index: 0, item });
+	if (ending === "dropped") {
 		setTimeout(() => response.destroy(), 50);
 		return;
 	}
 	const how =
-		ending === "filtered-deny"
+		ending === "filtered"
 			? { status: "incomplete", incomplete_details: { reason: "content_filter" } }
-			: { status: "failed", error: { code: "server_error", message: "Synthetic." } };
+			: { status: "failed", error: { code: ending, message: "Synthetic." } };
 	event(response, { type: `response.${how.status}`, response: { ...base, ...how, output: [] } });
 	response.end();
 }
@@ -103,9 +116,7 @@ export type ReviewAnswer =
 	| "cut-off-deny"
 	| "unknown-tool"
 	| "text-goes-on"
-	| "filtered-deny"
-	| "failed-deny"
-	| "dropped-deny"
+	| keyof typeof BROKEN_OFF
 	| "cut-off-deny-and-allow"
 	| "allow-and-deny"
 	| "turned-away";
@@ -238,7 +249,7 @@ export async function runNativeCodexReviewProbe(binary: string, answers: readonl
 						response.writeHead(503).end();
 						return;
 					default:
-						return breakOff(response, parsed.model, verdict("deny"), answer);
+						return breakOff(response, parsed.model, verdict(BROKEN_OFF[answer].decision), BROKEN_OFF[answer]);
 				}
 			}
 			const number = ++agentRequests;
