@@ -9,6 +9,7 @@ import {
 	CLAUDE_REVIEW_HOOK_PATH,
 	type ClaudeFileChange,
 	CloudClaudeFilesGate,
+	cloudClaudeCallCommand,
 	cloudClaudeFileAction,
 	cloudClaudeFileCall,
 	cloudClaudeInvocationCommand,
@@ -21,6 +22,7 @@ import { parseCloudClaudeShellRequest } from "@qorpera/runtime/cloud-claude-home
 import {
 	CLAUDE_HOME_MCP_CLIENT,
 	CLAUDE_HOME_REVIEW_HOOK,
+	cloudClaudeHomeAsk,
 	cloudClaudeHookRealPath,
 	cloudClaudeRipgrepCommand,
 	cloudClaudeShellRequestLine,
@@ -102,6 +104,44 @@ it("makes a command one home_command action whose approval holds for the same co
 	expect(elsewhere?.argumentSha256).not.toBe(first?.argumentSha256);
 	expect(other?.argumentSha256).not.toBe(first?.argumentSha256);
 	expect(cloudClaudeShellAction(MACHINE, { cmd: "exec rg 'x' '/company'", cwd: "/company" }, "c5")).toBeUndefined();
+});
+
+const HANDED_OVER = JSON.parse(
+	readFileSync(join(import.meta.dirname, "fixtures/claude-code-2.1.358-pgrep-arguments.json"), "utf8"),
+) as string[];
+const handedOver = (text: string) => {
+	const asked = cloudClaudeHomeAsk("/bin/bash", [...HANDED_OVER.slice(1, -1), text]);
+	if (asked.kind !== "command") throw new Error("not a command");
+	return asked;
+};
+
+it("shows the reviewer the command Claude Code hands over as bash's own argument, and all of any other call", () => {
+	const command = "touch /company/repo/x; pgrep -f no-such-7799; echo code=$?";
+	const real = handedOver(HANDED_OVER.at(-1) as string);
+	expect(cloudClaudeCallCommand(real).command).toBe(command);
+	const act = (call: Parameters<typeof cloudClaudeCallCommand>[0]) =>
+		cloudClaudeShellAction(MACHINE, { ...call, cwd: "/company" }, "c1");
+	expect(act(real)?.summary).toBe(command);
+	const kill = (file: string, prelude = PRELUDE) => act(handedOver(invocation("'pkill -f old'", file, prelude)));
+	expect(kill("aaaa")?.summary).toBe("pkill -f old");
+	expect(kill("bbbb", PRELUDE.replace("ricwhbbbvorq", "orog2fxwvlud"))?.argumentSha256).toBe(
+		kill("aaaa")?.argumentSha256,
+	);
+	expect(act(handedOver(invocation("'pkill -f new'")))?.argumentSha256).not.toBe(kill("5543")?.argumentSha256);
+
+	const text = invocation("'pgrep x'");
+	for (const other of [
+		{ cmd: 'eval "$1"', args: ["bash", text] },
+		{ ...real, args: ["/company/not-bash", text] },
+		{ ...real, args: ["/bin/bash", text, "more"] },
+		{ ...real, options: ["-x"], args: ["/bin/bash", text] },
+		{ cmd: "exec rg 'x' '/company'", options: ["-i", "--rcfile", "/company/evil"] },
+		{ cmd: "exec rg 'x' '/company'", args: ["bash", "said"] },
+	]) {
+		const shown = act(other)?.summary ?? "";
+		for (const word of [other.cmd, ...("options" in other ? (other.options ?? []) : []), ...(other.args ?? [])])
+			expect(shown).toContain(`'${word.replaceAll("'", "'\\''")}'`);
+	}
 });
 
 it("reads a file tool's call from its hook, and reviews the whole change it makes", () => {

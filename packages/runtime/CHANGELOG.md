@@ -1,6 +1,8 @@
 # Changelog
 
 ## [Unreleased]
+- Claude Code's shell on a machine runs commands that name `pgrep`, `pkill` or `pidwait` (`cloud-claude-home-shell-client.ts`, `cloud-claude-home-command.ts`, `cloud-claude-home-shell.ts`, `cloud-claude-home-review.ts`). Claude Code 2.1.358 gives such a command to bash as an argument of a short carrier script; the client dropped the argument, so nothing ran and Claude read success with no output. Bash's options (but a login shell's) and arguments now reach the machine as given, and the reviewer and the `picture` command read the command itself. This holds for agents' machines and coding sessions.
+- A command's exit code no longer turns into 255 when the machine says `process/closed` before `process/exited`, about 1 in 400 commands (`cloud-exec-process-order.ts`, `cloud-claude-home-shell.ts`). Events are taken in the order of their numbers, with at most 5 seconds' wait for a missing one. A code that never comes is said as `HOME_EXIT_UNKNOWN`, and a lost connection still as `HOME_LOST`.
 - A coding turn that Claude's safety rules stop ends with its own code, `CODING_CLAUDE_DECLINED`, instead of an unnamed failure (`cloud-native-coding-runtime.ts`).
 - For a routine paused as `provider_refused`, `manage_routine` shows the agent why the account that pays refused it and, after a change, says what to tell the member (`cloud-folder-client-indexes.ts`, `cloud-folder-routines.ts`, field `refusal`).
 - Agents are told that Opus 5.6 replaces Opus 5.5, and what to say when a member's Claude organisation does not allow it (`cloud-platform-updates.ts`, update `claude-opus-5-6`).
