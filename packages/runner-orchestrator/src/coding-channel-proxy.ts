@@ -327,11 +327,9 @@ export async function* maskCodingChannelExecLines(
 			});
 			continue;
 		}
-		if (
-			(parsed.method === "process/exited" || parsed.method === "process/closed") &&
-			isRecord(parsed.params) &&
-			parsed.params.processId !== undefined
-		) {
+		// WHY: `process/exited` does not end the masks: output follows it, both late and from children that still write.
+		// `codex exec-server` sends `process/closed` only after a process's last output.
+		if (parsed.method === "process/closed" && isRecord(parsed.params) && parsed.params.processId !== undefined) {
 			const procKey = String(parsed.params.processId);
 			for (const [key, entry] of [...streams.entries()]) {
 				if (entry.kind !== "output" || String(entry.processId) !== procKey) continue;
