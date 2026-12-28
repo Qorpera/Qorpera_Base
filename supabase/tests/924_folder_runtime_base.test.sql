@@ -9,18 +9,6 @@
 -- below is the fixture.
 begin;
 
--- WHY: these fixtures are of a runtime where Claude pays for no conversation, whatever the newest activation among the
--- migrations declares. A test of the engine turns it on itself.
-with made as (
-	insert into public.qorpera_runtime_bundles(bundle_key, version, manifest, sha256)
-	select next.bundle_key, next.version, next.manifest, encode(extensions.digest(convert_to(next.manifest::text, 'utf8'), 'sha256'), 'hex')
-	from (select bundle.bundle_key, (select max(version) + 1 from public.qorpera_runtime_bundles) as version,
-			bundle.manifest #- '{modelPolicy,claudeEngine}' #- '{modelPolicy,claudeKeys}' as manifest
-		from public.qorpera_active_runtime_bundle as active join public.qorpera_runtime_bundles as bundle on bundle.id = active.runtime_bundle_id
-		where active.singleton and bundle.manifest #> '{modelPolicy,claudeEngine}' is not null) as next
-	returning id, sha256)
-update public.qorpera_active_runtime_bundle set runtime_bundle_id = made.id, runtime_bundle_sha256 = made.sha256 from made where singleton;
-
 insert into auth.users(id, email) values
 	('92400000-0000-4000-8000-000000000001', 'base-owner@example.test'),
 	('92400000-0000-4000-8000-000000000002', 'base-member@example.test'),
