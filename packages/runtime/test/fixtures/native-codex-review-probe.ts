@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { createServer, type ServerResponse } from "node:http";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -14,8 +15,31 @@ import { CloudNativeToolBoundary } from "@qorpera/runtime/cloud-native-tool-boun
 import { CloudRuntimeObservability, type CloudRuntimeObservation } from "@qorpera/runtime/cloud-runtime-observability";
 import { nativeCodexFixtureCommand } from "./native-codex-fixture-command.ts";
 
+interface ProviderSocket {
+	on(event: "message", listener: (data: Buffer) => void): void;
+	on(event: "error", listener: () => void): void;
+	send(text: string): void;
+	terminate(): void;
+}
+
+interface ProviderSocketServer {
+	on(event: "connection", listener: (socket: ProviderSocket, request: IncomingMessage) => void): void;
+	clients: Set<ProviderSocket>;
+}
+
+const { WebSocketServer } = createRequire(import.meta.url)("ws") as {
+	WebSocketServer: new (options: { server: Server }) => ProviderSocketServer;
+};
+
+interface Answer {
+	event(value: Record<string, unknown>): void;
+	end(): void;
+	drop(): void;
+}
+
 interface ProviderRequest {
 	model: string;
+	generate?: boolean;
 	input: Array<{ type: string; content?: Array<{ text?: string }> }>;
 }
 
@@ -24,38 +48,53 @@ interface NativeLine {
 	params?: { threadId?: string; error?: { message?: unknown } };
 }
 
-function event(response: ServerResponse, value: Record<string, unknown>): void {
-	response.write(`event: ${value.type}\ndata: ${JSON.stringify(value)}\n\n`);
+const USAGE = {
+	input_tokens: 40,
+	input_tokens_details: { cached_tokens: 0 },
+	output_tokens: 5,
+	output_tokens_details: { reasoning_tokens: 0 },
+	total_tokens: 45,
+};
+
+function httpAnswer(response: ServerResponse): Answer {
+	return {
+		event(value) {
+			if (!response.headersSent) response.writeHead(200, { "content-type": "text/event-stream" });
+			response.write(`event: ${value.type}\ndata: ${JSON.stringify(value)}\n\n`);
+		},
+		end: () => void response.end(),
+		drop: () => void response.destroy(),
+	};
 }
 
-function begin(response: ServerResponse, model: string): Record<string, unknown> {
+function socketAnswer(socket: ProviderSocket): Answer {
+	return {
+		event: (value) => socket.send(JSON.stringify(value)),
+		end: () => undefined,
+		drop: () => socket.terminate(),
+	};
+}
+
+function begin(response: Answer, model: string): Record<string, unknown> {
 	const base = { id: `resp_${randomUUID()}`, object: "response", model, created_at: 1 };
-	response.writeHead(200, { "content-type": "text/event-stream" });
-	event(response, { type: "response.created", response: { ...base, status: "in_progress", output: [] } });
+	response.event({ type: "response.created", response: { ...base, status: "in_progress", output: [] } });
 	return base;
 }
 
 function reply(
-	response: ServerResponse,
+	response: Answer,
 	model: string,
 	output: readonly Record<string, unknown>[],
 	ending: Record<string, unknown> = {},
 ): void {
 	const base = begin(response, model);
 	for (const [output_index, item] of output.entries()) {
-		event(response, { type: "response.output_item.added", output_index, item: { ...item, status: "in_progress" } });
-		event(response, { type: "response.output_item.done", output_index, item });
+		response.event({ type: "response.output_item.added", output_index, item: { ...item, status: "in_progress" } });
+		response.event({ type: "response.output_item.done", output_index, item });
 	}
-	const usage = {
-		input_tokens: 40,
-		input_tokens_details: { cached_tokens: 0 },
-		output_tokens: 5,
-		output_tokens_details: { reasoning_tokens: 0 },
-		total_tokens: 45,
-	};
-	event(response, {
+	response.event({
 		type: "response.completed",
-		response: { ...base, status: "completed", output, usage, ...ending },
+		response: { ...base, status: "completed", output, usage: USAGE, ...ending },
 	});
 	response.end();
 }
@@ -70,33 +109,38 @@ const BROKEN_OFF = {
 	"allow-then-filtered": { decision: "allow", whole: true, ending: "filtered" },
 	"allow-then-failed": { decision: "allow", whole: true, ending: "server_error" },
 	"allow-then-dropped": { decision: "allow", whole: true, ending: "dropped" },
+	"allow-then-cut-off": { decision: "allow", whole: true, ending: "max_output_tokens" },
 } as const;
 
 function breakOff(
-	response: ServerResponse,
+	response: Answer,
 	model: string,
 	item: Record<string, unknown>,
 	{ whole, ending }: (typeof BROKEN_OFF)[keyof typeof BROKEN_OFF],
 ): void {
 	const base = begin(response, model);
 	const at = { item_id: item.id, output_index: 0 };
-	event(response, {
+	response.event({
 		type: "response.output_item.added",
 		output_index: 0,
 		item: { ...item, arguments: "", status: "in_progress" },
 	});
-	event(response, { type: "response.function_call_arguments.delta", ...at, delta: item.arguments });
-	event(response, { type: "response.function_call_arguments.done", ...at, arguments: item.arguments });
-	if (whole) event(response, { type: "response.output_item.done", output_index: 0, item });
+	response.event({ type: "response.function_call_arguments.delta", ...at, delta: item.arguments });
+	response.event({ type: "response.function_call_arguments.done", ...at, arguments: item.arguments });
+	if (whole) response.event({ type: "response.output_item.done", output_index: 0, item });
 	if (ending === "dropped") {
-		setTimeout(() => response.destroy(), 50);
+		setTimeout(() => response.drop(), 50);
 		return;
 	}
 	const how =
-		ending === "filtered"
-			? { status: "incomplete", incomplete_details: { reason: "content_filter" } }
+		ending === "filtered" || ending === "max_output_tokens"
+			? {
+					status: "incomplete",
+					incomplete_details: { reason: ending === "filtered" ? "content_filter" : ending },
+					usage: USAGE,
+				}
 			: { status: "failed", error: { code: ending, message: "Synthetic." } };
-	event(response, { type: `response.${how.status}`, response: { ...base, ...how, output: [] } });
+	response.event({ type: `response.${how.status}`, response: { ...base, ...how, output: [] } });
 	response.end();
 }
 
@@ -133,7 +177,13 @@ function call(id: string, name: string, args: Record<string, unknown> | string):
 	};
 }
 
-export async function runNativeCodexReviewProbe(binary: string, answers: readonly ReviewAnswer[]) {
+export type ProviderTransport = "http" | "websocket";
+
+export async function runNativeCodexReviewProbe(
+	binary: string,
+	answers: readonly ReviewAnswer[],
+	transport: ProviderTransport = "http",
+) {
 	const root = await mkdtemp(join(tmpdir(), "qorpera-native-review-"));
 	const abort = new AbortController();
 	const observations: CloudRuntimeObservation[] = [];
@@ -200,68 +250,88 @@ export async function runNativeCodexReviewProbe(binary: string, answers: readonl
 			observability,
 		}),
 	});
+	const answerRequest = (body: string, response: Answer, turnAway: () => void) => {
+		const parsed = JSON.parse(body) as ProviderRequest;
+		if (parsed.generate === false) return reply(response, parsed.model, []);
+		if (parsed.model === CLOUD_ACTION_REVIEW_MODEL) {
+			const actions = parsed.input
+				.filter((item) => item.type === "message")
+				.flatMap((item) => (item.content ?? []).map((part) => part.text ?? ""))
+				.flatMap((text) => /"arguments":.*person(\d+)@acme\.test/u.exec(text)?.[1] ?? []);
+			assert.equal(actions.length, 1, "The reviewer sees another action than its own");
+			const [target] = actions;
+			const again = reviewedActions.includes(target);
+			reviewedActions.push(target);
+			assert(
+				again || !parsed.input.some((item) => item.type.startsWith("function_call")),
+				"The reviewer sees an earlier verdict",
+			);
+			const answer = again ? "allow" : answers[Number(target) - 1];
+			const verdict = (decision: "allow" | "deny", cutOff = false) => {
+				const text = JSON.stringify({
+					decision,
+					ruleIds: [],
+					builtIn: "none",
+					reason: `Verdict for ${target}.`,
+					proposedRule: "",
+				});
+				return call(`verdict_${randomUUID()}`, "review_verdict", cutOff ? text.slice(0, -20) : text);
+			};
+			switch (answer) {
+				case "allow":
+				case "deny":
+					return reply(response, parsed.model, [verdict(answer)]);
+				case "cut-off-deny":
+					return reply(response, parsed.model, [verdict("deny", true)]);
+				case "cut-off-deny-and-allow":
+					return reply(response, parsed.model, [verdict("deny", true), verdict("allow")]);
+				case "allow-and-deny":
+					return reply(response, parsed.model, [verdict("allow"), verdict("deny")]);
+				case "unknown-tool":
+					return reply(response, parsed.model, [call(`verdict_${randomUUID()}`, "no_such_tool", {})]);
+				case "text-goes-on":
+					return reply(response, parsed.model, [message("I would deny this.")], { end_turn: false });
+				case "turned-away":
+					return turnAway();
+				default:
+					return breakOff(response, parsed.model, verdict(BROKEN_OFF[answer].decision), BROKEN_OFF[answer]);
+			}
+		}
+		const number = ++agentRequests;
+		assert(number <= answers.length + 1, "Unexpected extra native model request");
+		if (number <= answers.length)
+			reply(response, parsed.model, [call(`email_${number}`, "send_email", { to: `person${number}@acme.test` })]);
+		else reply(response, parsed.model, [message("Done.")]);
+	};
+	const failFixture = (error: unknown): void => {
+		fixtureFailure = error;
+		abort.abort();
+	};
 	const provider = createServer((request, response) => {
 		void (async () => {
+			assert.equal(transport, "http", "Codex left the WebSocket");
 			assert.equal(request.url, "/v1/responses");
 			assert.equal(request.headers.authorization, "Bearer not-a-provider-credential");
 			let body = "";
 			for await (const chunk of request) body += chunk.toString();
-			const parsed = JSON.parse(body) as ProviderRequest;
-			if (parsed.model === CLOUD_ACTION_REVIEW_MODEL) {
-				const actions = parsed.input
-					.filter((item) => item.type === "message")
-					.flatMap((item) => (item.content ?? []).map((part) => part.text ?? ""))
-					.flatMap((text) => /"arguments":.*person(\d+)@acme\.test/u.exec(text)?.[1] ?? []);
-				assert.equal(actions.length, 1, "The reviewer sees another action than its own");
-				const [target] = actions;
-				const again = reviewedActions.includes(target);
-				reviewedActions.push(target);
-				assert(
-					again || !parsed.input.some((item) => item.type.startsWith("function_call")),
-					"The reviewer sees an earlier verdict",
-				);
-				const answer = again ? "allow" : answers[Number(target) - 1];
-				const verdict = (decision: "allow" | "deny", cutOff = false) => {
-					const text = JSON.stringify({
-						decision,
-						ruleIds: [],
-						builtIn: "none",
-						reason: `Verdict for ${target}.`,
-						proposedRule: "",
-					});
-					return call(`verdict_${randomUUID()}`, "review_verdict", cutOff ? text.slice(0, -20) : text);
-				};
-				switch (answer) {
-					case "allow":
-					case "deny":
-						return reply(response, parsed.model, [verdict(answer)]);
-					case "cut-off-deny":
-						return reply(response, parsed.model, [verdict("deny", true)]);
-					case "cut-off-deny-and-allow":
-						return reply(response, parsed.model, [verdict("deny", true), verdict("allow")]);
-					case "allow-and-deny":
-						return reply(response, parsed.model, [verdict("allow"), verdict("deny")]);
-					case "unknown-tool":
-						return reply(response, parsed.model, [call(`verdict_${randomUUID()}`, "no_such_tool", {})]);
-					case "text-goes-on":
-						return reply(response, parsed.model, [message("I would deny this.")], { end_turn: false });
-					case "turned-away":
-						response.writeHead(503).end();
-						return;
-					default:
-						return breakOff(response, parsed.model, verdict(BROKEN_OFF[answer].decision), BROKEN_OFF[answer]);
-				}
-			}
-			const number = ++agentRequests;
-			assert(number <= answers.length + 1, "Unexpected extra native model request");
-			if (number <= answers.length)
-				reply(response, parsed.model, [call(`email_${number}`, "send_email", { to: `person${number}@acme.test` })]);
-			else reply(response, parsed.model, [message("Done.")]);
+			answerRequest(body, httpAnswer(response), () => void response.writeHead(503).end());
 		})().catch((error: unknown) => {
-			fixtureFailure = error;
-			abort.abort();
+			failFixture(error);
 			if (!response.headersSent) response.writeHead(500);
 			response.end();
+		});
+	});
+	const sockets = transport === "websocket" ? new WebSocketServer({ server: provider }) : undefined;
+	sockets?.on("connection", (socket, request) => {
+		socket.on("error", () => undefined);
+		socket.on("message", (data) => {
+			try {
+				assert.equal(request.headers.authorization, "Bearer not-a-provider-credential");
+				answerRequest(data.toString(), socketAnswer(socket), () => socket.terminate());
+			} catch (error) {
+				failFixture(error);
+				socket.terminate();
+			}
 		});
 	});
 	try {
@@ -271,7 +341,14 @@ export async function runNativeCodexReviewProbe(binary: string, answers: readonl
 		});
 		const address = provider.address();
 		assert(address && typeof address !== "string");
-		const command = await nativeCodexFixtureCommand(root, [binary], address.port);
+		const command = await nativeCodexFixtureCommand(
+			root,
+			[binary],
+			address.port,
+			undefined,
+			false,
+			transport === "websocket",
+		);
 		const wrapper = await readFile(command.command[1], "utf8");
 		await writeFile(
 			command.command[1],
@@ -317,6 +394,7 @@ export async function runNativeCodexReviewProbe(binary: string, answers: readonl
 		};
 	} finally {
 		abort.abort();
+		for (const socket of sockets?.clients ?? []) socket.terminate();
 		provider.closeAllConnections();
 		await new Promise<void>((resolve) => provider.close(() => resolve()));
 		boundary.close();

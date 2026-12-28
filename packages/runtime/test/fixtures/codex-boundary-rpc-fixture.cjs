@@ -1129,17 +1129,24 @@ async function handle(message) {
 		}
 		if (prompt.includes("NO_END")) return;
 		if (prompt.includes("THEN_ALLOW")) reviewVerdict(`verdict_after_${number}`, at.threadId, at.turnId, "allow");
-		if (prompt.includes("BROKEN_OFF")) {
-			write({ method: "error", params: { ...at, willRetry: true, error: { message: "Reconnecting... 1/5", codexErrorInfo: null } } });
-			await new Promise((resolve) => setTimeout(resolve, 50));
-		}
 		const verdictOutput = { kind: "function_call_output", callId: message.id, output: message.result.contentItems[0].text };
+		// Codex reports the usage of a whole answer only. The report and its next request take separate channels.
+		if (prompt.includes("USAGE_OF_ANOTHER_TURN")) tokenUpdate(usage(), { ...at, turnId: "turn_of_another_review" });
+		else if (!prompt.includes("BROKEN_OFF") && !prompt.includes("USAGE_LATE")) tokenUpdate(usage(), at);
 		await fence(prompt.includes("TWO_ANSWERS") ? [garbledOutput, verdictOutput] : [verdictOutput], at);
+		if (prompt.includes("USAGE_LATE")) {
+			await new Promise((resolve) => setTimeout(resolve, 50));
+			tokenUpdate(usage(), at);
+		}
+		// Codex ends the turn on the output it never sent.
+		const error = { message: "Fatal error: Cloud result boundary unavailable", codexErrorInfo: "other" };
+		write({ method: "turn/completed", params: { threadId: at.threadId, turn: { id: at.turnId, status: "failed", error } } });
 	} else if (message.id === "reviewer_wrong_tool") {
 		reviewEvidence.wrongTool = message;
 		write({ method: "turn/completed", params: { threadId: reviewThreadId, turn: { id: reviewTurnId, status: "completed", error: null } } });
 	} else if (message.id === "verdict_request") {
 		reviewEvidence.verdictReply = message;
+		tokenUpdate(usage(), { threadId: reviewThreadId, turnId: reviewTurnId });
 		reviewClosingFence = fence([{ kind: "function_call_output", callId: "verdict_1", output: message.result.contentItems[0].text }], { threadId: reviewThreadId, turnId: reviewTurnId });
 		reviewEvidence.closingFence = await reviewClosingFence;
 	} else if (message.id === "review_tool") {

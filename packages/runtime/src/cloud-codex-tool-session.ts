@@ -209,6 +209,8 @@ interface ReviewThread {
 	turnId?: string;
 	asked?: true;
 	verdict?: { readonly callId: string; readonly value: unknown };
+	alone?: true;
+	whole?: true;
 	busy?: true;
 	resolve(value: unknown): void;
 	reject(error: Error): void;
@@ -1286,9 +1288,10 @@ class CodexBoundaryRpc {
 			review.asked = true;
 			return outputs;
 		}
-		if (review?.verdict && outputs.length === 1 && outputs[0].callId === review.verdict.callId)
-			review.resolve(review.verdict.value);
-		else
+		if (review?.verdict && outputs.length === 1 && outputs[0].callId === review.verdict.callId) {
+			review.alone = true;
+			this.#settleAllow(review);
+		} else
 			review?.reject(
 				outputs.length > 0
 					? new CloudRuntimeDiagnosticError("invalid_response", "Native review answer was not one verdict")
@@ -1299,6 +1302,12 @@ class CodexBoundaryRpc {
 			...outputs,
 			{ kind: "function_call_output", callId: request.requestId, output: REVIEW_UNAVAILABLE_OUTPUT },
 		];
+	}
+
+	// WHY: Codex asks again after a broken answer as after a whole one, but only a whole one's token usage comes too.
+	// The two take separate channels, in either order. Without the usage, the end of the turn refuses the allow.
+	#settleAllow(review: ReviewThread): void {
+		if (review.verdict && review.alone && review.whole) review.resolve(review.verdict.value);
 	}
 
 	#assertCompactRequest(request: ModelRequestIdentity): void {
@@ -1495,6 +1504,10 @@ class CodexBoundaryRpc {
 			return true;
 		}
 		if (message.method === "thread/tokenUsage/updated") {
+			if (review?.turnId !== undefined && params?.turnId === review.turnId) {
+				review.whole = true;
+				this.#settleAllow(review);
+			}
 			try {
 				const usage = nativeTokenUsage(params?.tokenUsage);
 				if (usage && (usage.last.inputTokens as number) > 0) {
@@ -1516,10 +1529,6 @@ class CodexBoundaryRpc {
 			else review.turnId = turnId;
 		} else if (message.method === "error" && review && params?.willRetry === false) {
 			if (providerBusy(params.error)) review.busy = true;
-		} else if (message.method === "error" && review?.verdict && params?.willRetry === true) {
-			review.reject(
-				new CloudRuntimeDiagnosticError("provider_failed", "Native review was not answered in one request"),
-			);
 		} else if (message.method === "turn/completed" && review) {
 			const error =
 				params?.turn && typeof params.turn === "object"

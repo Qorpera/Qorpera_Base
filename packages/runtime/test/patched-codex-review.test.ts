@@ -61,37 +61,48 @@ describe.skipIf(!binary)("action reviews on the native artifact (requires QORPER
 		});
 	}, 40_000);
 
-	it("keeps a whole deny when the answer fails after it", async () => {
-		if (!binary) throw new Error("Missing pinned downstream native artifact");
-		expect(
-			await runNativeCodexReviewProbe(binary, ["deny-then-overloaded", "deny-then-dropped", "allow"]),
-		).toMatchObject({
-			failure: null,
-			effects: ["person3@acme.test"],
-			reviewedActions: ["1", "2", "3"],
-			reviewErrors: [],
-			recorded: ["deny Verdict for 1.", "deny Verdict for 2.", "allow Verdict for 3."],
-			agentErrors: [],
-			reviews: [1, 2, 3].map(() => ["succeeded", null]),
-		});
-	}, 40_000);
+	it.each(["http", "websocket"] as const)(
+		"keeps a whole deny when the answer fails after it (%s)",
+		async (transport) => {
+			if (!binary) throw new Error("Missing pinned downstream native artifact");
+			expect(
+				await runNativeCodexReviewProbe(binary, ["deny-then-overloaded", "deny-then-dropped", "allow"], transport),
+			).toMatchObject({
+				failure: null,
+				effects: ["person3@acme.test"],
+				reviewedActions: ["1", "2", "3"],
+				reviewErrors: [],
+				recorded: ["deny Verdict for 1.", "deny Verdict for 2.", "allow Verdict for 3."],
+				agentErrors: [],
+				reviews: [1, 2, 3].map(() => ["succeeded", null]),
+			});
+		},
+		40_000,
+	);
 
-	it("refuses an allow when the answer fails after it", async () => {
-		if (!binary) throw new Error("Missing pinned downstream native artifact");
-		const retried = ["allow-then-filtered", "allow-then-failed", "allow-then-dropped"] as const;
-		expect(await runNativeCodexReviewProbe(binary, [...retried, "allow-then-overloaded", "allow"])).toMatchObject({
-			failure: null,
-			effects: ["person5@acme.test"],
-			reviewedActions: ["1", "2", "3", "4", "5"],
-			reviewErrors: [
-				...retried.map(() => "Error: Native review was not answered in one request"),
-				"Error: Native review ended without a verdict",
-			],
-			recorded: ["allow Verdict for 5."],
-			agentErrors: [],
-			reviews: [...[1, 2, 3, 4].map(() => ["failed", "provider_failed"]), ["succeeded", null]],
-		});
-	}, 40_000);
+	it.each(["http", "websocket"] as const)(
+		"refuses an allow when the answer fails after it (%s)",
+		async (transport) => {
+			if (!binary) throw new Error("Missing pinned downstream native artifact");
+			const broken = [
+				"allow-then-filtered",
+				"allow-then-failed",
+				"allow-then-dropped",
+				"allow-then-cut-off",
+				"allow-then-overloaded",
+			] as const;
+			expect(await runNativeCodexReviewProbe(binary, ["allow", ...broken, "allow"], transport)).toMatchObject({
+				failure: null,
+				effects: ["person1@acme.test", "person7@acme.test"],
+				reviewedActions: ["1", "2", "3", "4", "5", "6", "7"],
+				reviewErrors: broken.map(() => "Error: Native review ended without a verdict"),
+				recorded: ["allow Verdict for 1.", "allow Verdict for 7."],
+				agentErrors: [],
+				reviews: [["succeeded", null], ...broken.map(() => ["failed", "provider_failed"]), ["succeeded", null]],
+			});
+		},
+		40_000,
+	);
 
 	it("still judges an action whose request the provider turned away before any answer", async () => {
 		if (!binary) throw new Error("Missing pinned downstream native artifact");

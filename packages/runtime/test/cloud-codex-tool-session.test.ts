@@ -3294,13 +3294,19 @@ describe("side-thread turn/start cancellation", () => {
 		expect(replies).toMatchObject({ verdict_after_3: -32601 });
 	});
 
-	it("refuses an allow whose answer Codex says broke off", async () => {
+	it("takes an allow only once Codex has reported the usage of its answer, before or after the next request", async () => {
 		const answers: string[] = [];
 		const { result } = reviewsInOneCall(async (review) => {
-			for (const prompt of ["BROKEN_OFF one", "Two"]) answers.push(await review(prompt));
+			for (const prompt of ["BROKEN_OFF one", "USAGE_OF_ANOTHER_TURN two", "USAGE_LATE three", "Four"])
+				answers.push(await review(prompt));
 		});
 		await result;
-		expect(answers).toEqual(["provider_failed: Native review was not answered in one request", "allow"]);
+		expect(answers).toEqual([
+			"provider_failed: Native review ended without a verdict",
+			"provider_failed: Native review ended without a verdict",
+			"allow",
+			"allow",
+		]);
 	});
 
 	it("takes a verdict only from the review's own turn", async () => {
