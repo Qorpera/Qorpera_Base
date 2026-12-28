@@ -2607,6 +2607,13 @@ button.studio-svg-stage:focus-visible { outline: 2px solid var(--accent); outlin
 .surface-note-to > .person-avatar { width: 16px; height: 16px; font-size: 7px; font-weight: 650; }
 .surface-note-to > .person-avatar + .person-avatar { margin-left: -4px; }
 .surface-drawer-foot { position: relative; }
+.surface-message-group.is-waiting > .surface-message-face {
+	background: var(--warning);
+	box-shadow: 0 0 0 3px color-mix(in srgb, var(--warning) 35%, transparent);
+}
+.surface-message-group.is-waiting > .surface-message.is-member { color: var(--text-muted); }
+.surface-drawer-usage { padding: 0 4px 10px; }
+.surface-drawer-usage[hidden] { display: none; }
 
 .surface-door-retry { margin-top: 4px; }
 .surface-door-retry[hidden] { display: none; }

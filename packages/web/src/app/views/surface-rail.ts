@@ -50,7 +50,7 @@ import {
 	openExplorations,
 	type SurfacesState,
 	type SurfacesStore,
-	type SurfaceTeammate,
+	type SurfaceTurnHolder,
 } from "../surfaces-store.ts";
 import { CrewFigures, crewLook, explorationCrewLook } from "./surface-crew.ts";
 
@@ -98,7 +98,7 @@ const CREW_SHOWN = 6;
 function crewRowStateKey(
 	state: SurfacesState,
 	surface: SurfaceSummary,
-	turn: (session: SurfaceSession) => SurfaceTeammate | undefined,
+	turn: (session: SurfaceSession) => SurfaceTurnHolder | undefined,
 ): string {
 	const workspace = state.workspaces[surface.id];
 	const sessions = workspace?.activeSessions ?? [];
@@ -119,6 +119,7 @@ function crewRowStateKey(
 				look.alive,
 				holder?.userId ?? "",
 				holder?.name ?? "",
+				holder?.waiting === true,
 				state.highlight?.sessionId === session.id,
 			];
 		}),
@@ -134,7 +135,7 @@ function crewRow(
 	state: SurfacesState,
 	surface: SurfaceSummary,
 	crew: CrewFigures,
-	turn: (session: SurfaceSession) => SurfaceTeammate | undefined,
+	turn: (session: SurfaceSession) => SurfaceTurnHolder | undefined,
 ): HTMLElement | null {
 	const workspace = state.workspaces[surface.id];
 	const sessions = workspace?.activeSessions ?? [];
